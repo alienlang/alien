@@ -4,7 +4,7 @@
 ;;; Linux default LL/SC + --a64-lse / ALIEN_A64_LSE=1, shifted-register ALU fusion, fmsub precision &
 ;;; encoding, ldp/stp pairing, and multi-threaded QEMU contention parity.
 
-(import exp.str :as s)
+(import str :as s)
 
 ;; Record a pass/fail/skip check result into state tuple (pass fail skip).
 (def- ac-record ((st any) (tag str) (label str)) -> any !io

@@ -12,16 +12,16 @@
 ;;; and dtype (an ALIEN_ML_COLRED=0 daemon is the baseline), and the generic f32 sum keeps its f64 accumulator
 ;;; (bitwise the exact sum rounded once, in both daemons); a side stream that once existed costs no extra
 ;;; sync in a reduction batch; a graph-disabled 4,500-op plan parks no more blocks than RT_POOL_EAGER_MAX.
-(import exp.ml.runtime :as rt)
-(import exp.ml.plan_opt_rt :as po)
-(import exp.ml.num :as num)
-(import exp.ml.cuda_ops :as cops)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.ptx_emit :as ptx)
-(import exp.ml.cuda_streams :as cs)
-(import exp.crypto :as cr)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.plan_opt_rt :as po)
+(import ml.num :as num)
+(import ml.cuda_ops :as cops)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as ptx)
+(import ml.cuda_streams :as cs)
+(import crypto :as cr)
+(import sh :as sh)
+(import str :as s)
 
 ;; A reduction of axis 1 of [outer, alen, inner]; special adds NaN, infinities and a -0 column.
 (struct Shape (label str) (outer i64) (alen i64) (inner i64) (special bool))

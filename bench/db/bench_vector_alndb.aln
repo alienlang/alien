@@ -5,7 +5,7 @@
 ;;; Run with: build/alien --lib-dir lib --file bench/db/bench_vector_alndb.aln --run main -O2 --caps io --strict-types
 ;;; Use --run main-clustered for the clustered dataset variant (64 Gaussian-like blobs).
 
-(import exp.db.vector :as vec)
+(import db.vector :as vec)
 
 ;; LCG step matching the C++ benchmark for identical datasets.
 (def- lcg-next ((state i64)) -> i64

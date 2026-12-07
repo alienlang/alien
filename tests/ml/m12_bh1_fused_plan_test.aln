@@ -21,9 +21,9 @@
 ;;; add ALIEN_M12_NO_PERF=1 for sanitized daemons, whose instrumentation cost hides the speedup):
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_bh1_fused_plan_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions

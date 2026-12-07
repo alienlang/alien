@@ -9,13 +9,13 @@
 ;;; TTFT from raw inputs (WAV + RGB -> encoders -> joint MRoPE prefill -> first token), 128-expert CUDA-Graph decode
 ;;; tok/s at B = 1, 4, 8, 16, 32, allocator peak and driver-level VRAM; writes a JSON summary.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.qwen3_omni_enc :as oe)
-(import exp.ml.qwen3_omni_serve :as om)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_omni_enc :as oe)
+(import ml.qwen3_omni_serve :as om)
 
 ;; Unwraps (ok . v) or raises.
 (def must (name res)

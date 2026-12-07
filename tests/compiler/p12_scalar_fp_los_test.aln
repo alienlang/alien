@@ -12,8 +12,8 @@
 ;;;      x86_64-windows (Win64 COFF), plus alien-ir-verify on both x86-64 and aarch64.
 ;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [IRV=...] ./tests/compiler/p12_scalar_fp_los_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

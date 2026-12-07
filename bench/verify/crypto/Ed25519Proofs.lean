@@ -3,12 +3,12 @@ import Init
 /-!
 # Ed25519 and X25519 hand models
 
-The field formulas model `exp.crypto` and `acr_tls` over residues modulo p.
+The field formulas model `crypto` and `acr_tls` over residues modulo p.
 Closed calculations use the numerical RFC parameters. The Euler residue is
 computed in the kernel; the step from that residue to nonsquareness and field
 cancellation uses Fermat's identity as an explicit hypothesis.
 
-The scalar proofs model `exp.crypto_scalar25519` over integer limbs. They
+The scalar proofs model `crypto_scalar25519` over integer limbs. They
 prove congruence of the complete arithmetic schedule. The final stage has an
 explicit input range contract; this file does not prove range propagation
 through the whole schedule or byte packing. No machine-level constant-time

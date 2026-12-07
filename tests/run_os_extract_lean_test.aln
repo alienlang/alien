@@ -11,8 +11,8 @@
 ;;;      theorem confirming ONLY standard Lean axioms (`propext`, `Quot.sound`, `Classical.choice`).
 ;;;   5. Without `lean`: prints `[SKIP] os-extract-lean: lean not found` and exits 0 unless `--require-lean` is passed.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Ordered list of extract Lean 4 modules as `#(module-name namespace-prefix)`.
 (def- extract-lean-modules () -> (list (vec str))

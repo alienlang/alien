@@ -2,7 +2,7 @@
 ;;; Run under stock JIT (`build/alien --lib-dir lib --jit-aln tests/dw/dw_w7_jit_test.aln --run main`)
 ;;; AND AOT fallback (`build/alien -O2 --lib-dir lib --file tests/dw/dw_w7_jit_test.aln --run main`).
 (import result :as res)
-(import exp.dw.udf_jit :as uj)
+(import dw.udf_jit :as uj)
 
 (def main () -> i64 (!io !try !jit)
   (let* ((ps (pvec-push (pvec-empty) "x"))

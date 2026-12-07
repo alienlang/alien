@@ -18,12 +18,12 @@
 ;;; HSTU GFLOP/s counts equivalent causal dot-product work; Torch uses dense
 ;;; matmul and rounds its bf16 QK result and autograd gradients before packing.
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.bin_codec :as bc)
+(import ml.num :as num)
+(import ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
 ;; Utilities: timing, sorting, percentiles, formatting, wrappers
@@ -103,7 +103,7 @@
 (def fmt-stat ((st (list f64))) -> str
   (cat (fmt1 (car st)) " (" (fmt1 (cadr st)) ".." (fmt1 (car (cddr st))) ")"))
 
-;; Converts a list of any values into a vec (required by exp.sjson/encode for JSON arrays).
+;; Converts a list of any values into a vec (required by sjson/encode for JSON arrays).
 (def list->vec ((xs (list any))) -> (vec any)
   (apply vec xs))
 

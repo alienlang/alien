@@ -1,0 +1,216 @@
+;;; tests/r18_audit_test.aln -- Round-18 regressions for sh and testkit (run by tests/run_pkg_test.aln)
+;;;
+;;; Covers:
+;;;   - fail-closed !try helpers: read-file-or, files-equal-p, write-atomic, the exec-timed-rss time-binary probe and
+;;;     testkit/check-assembled return their failure value (never a raw "File I/O error") when the path crosses a
+;;;     symlink loop (ELOOP) or an unsearchable directory (EACCES; skipped when running with CAP_DAC_OVERRIDE)
+;;;   - env-pairs apply in order: the last pair for a name wins in exec-env, exec-in-dir, exec-timeout, run-parallel
+;;;     and in the PATH used to resolve a bare command, while validation still reports the first bad pair
+
+(import sh :as sh)
+(import testkit :as tk)
+
+;; Folds one named check into the running (passed . failed) tally, printing a diagnostic on failure.
+(def check (label ok acc) !io
+  (if ok
+    (cons (fx+ (car acc) 1) (cdr acc))
+    (progn
+      (print (cat "[FAIL] " label))
+      (cons (car acc) (fx+ (cdr acc) 1)))))
+
+;; Folds a check only when its optional tool was found; otherwise prints "[SKIP] <label>: <tool> not found" and
+;; leaves the tally unchanged (a missing tool is never counted as a pass).
+(def check-if-tool (tool-path tool label ok acc) !io
+  (if (null tool-path)
+    (progn
+      (print (cat "[SKIP] " label ": " tool " not found"))
+      acc)
+    (check label ok acc)))
+
+;; Runs a fixture command and aborts the suite unless it exits 0.
+(def fixture (argv) (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      t
+      (error (cat "fixture command failed: " (format-sexp argv) " -> " (format-sexp r))))))
+
+;; Lists the names in dir that start with ".tmp." (write-atomic temp files that a failed write must not leave behind).
+(def tmp-leftovers (dir) !fs-ro
+  (tmp-leftovers-loop (sys-readdir dir) nil))
+
+;; Keeps the directory entries whose name starts with ".tmp.".
+(def tmp-leftovers-loop (names acc)
+  (cond
+    ((null names) acc)
+    ((and (fx>= (len (car names)) 5) (string-eq-at (car names) 0 ".tmp."))
+     (tmp-leftovers-loop (cdr names) (cons (car names) acc)))
+    (t (tmp-leftovers-loop (cdr names) acc))))
+
+;; True when sys-stat of path raises (as it does for EACCES), i.e. the process cannot bypass directory permissions.
+(def stat-raises-p (path) (!fs-ro !try)
+  (not (eq (at (xa-try (lambda () -> (? list) (sys-stat path))) 0) 'ok)))
+
+;; Fail-closed checks for paths through a symlink loop.
+(def test-eloop (td acc) (!io !fs !exec !try)
+  (let* ((loop-p (sh/path-join td "loop"))
+         (ok-p (sh/path-join td "ok.txt"))
+         (a1 (check "read-file-or loop -> fallback" (equal (sh/read-file-or loop-p "FB") "FB") acc))
+         (a2 (check "read-file-or loop/x -> fallback" (equal (sh/read-file-or (cat loop-p "/x") "FB") "FB") a1))
+         (a3 (check "read-file-or regular file still reads" (equal (sh/read-file-or ok-p "FB") "ok\n") a2))
+         (a4 (check "files-equal-p loop vs file -> nil" (null (sh/files-equal-p loop-p ok-p)) a3))
+         (a5 (check "files-equal-p file vs loop/x -> nil" (null (sh/files-equal-p ok-p (cat loop-p "/x"))) a4))
+         (a6 (check "files-equal-p file vs itself -> t" (sh/files-equal-p ok-p ok-p) a5))
+         (a7 (check "write-atomic onto a loop symlink -> nil" (null (sh/write-atomic loop-p "data" nil)) a6))
+         (a8 (check "write-atomic through loop/x -> nil" (null (sh/write-atomic (cat loop-p "/x") "data" nil)) a7))
+         (new-p (sh/path-join td "fresh.txt"))
+         (a9 (check "write-atomic regular path still writes" (sh/write-atomic new-p "fresh" nil) a8))
+         (a10 (check "write-atomic content" (equal (sh/read-file-or new-p "") "fresh") a9))
+         (a11 (check "no write-atomic temp file left" (null (tmp-leftovers td)) a10))
+         (rss (sh/exec-timed-rss loop-p nil (list "true") ""))
+         (a12 (check "exec-timed-rss with a looping time binary runs untimed" (and (fx= (at rss 0) 0) (null (at rss 4))) a11))
+         (asm (tk/check-assembled loop-p)))
+    (check "check-assembled through a loop -> (nil . msg)" (and (pairp asm) (null (car asm)) (stringp (cdr asm))) a12)))
+
+;; Fail-closed checks for paths below an unsearchable directory; skipped when permissions are not enforced.
+(def test-eacces (td acc) (!io !fs !exec !try)
+  (let* ((locked (sh/path-join td "locked"))
+         (inner-f (sh/path-join locked "inner/f.txt"))
+         (_c (fixture (list "chmod" "000" "--" locked)))
+         (enforced (stat-raises-p inner-f))
+         (res
+           (if (not enforced)
+             (progn
+               (print "[SKIP] sh EACCES fail-closed checks: directory permissions are not enforced (root)")
+               acc)
+             (->> (check "read-file-or under unsearchable dir -> fallback" (equal (sh/read-file-or inner-f "FB") "FB") acc)
+               (check "files-equal-p under unsearchable dir -> nil"
+                 (null (sh/files-equal-p inner-f inner-f)))
+               (check "write-atomic under unsearchable dir -> nil"
+                 (null (sh/write-atomic (sh/path-join locked "inner/new") "x" nil)))
+               (check
+                 "check-assembled under unsearchable dir -> (nil . msg)"
+                 (null (car (tk/check-assembled (sh/path-join locked "inner"))))))))
+         (_u (fixture (list "chmod" "755" "--" locked))))
+    res))
+
+;; Runs printenv (pe, nil when not found) for name with env-pairs through exec-env and returns #(rc out err).
+(def printenv-with (pe pairs name) !exec
+  (if (null pe) (vec 127 "" "") (sh/exec-env pairs (list pe name) "")))
+
+;; Ordered env-pairs semantics across the exec wrappers (printenv and timeout checks print [SKIP] when missing).
+(def test-env-order (td acc) (!io !fs !exec !actors !try)
+  (let* ((pe (sh/sys-which "printenv"))
+         (tbin (sh/sys-which "timeout"))
+         (set-unset (list (cons "R18_K" "v") (cons "R18_K" nil)))
+         (unset-set (list (cons "R18_K" nil) (cons "R18_K" "v")))
+         (r1 (printenv-with pe set-unset "R18_K"))
+         (a1 (check-if-tool pe "printenv" "exec-env set then unset -> unset" (and (fx= (at r1 0) 1) (equal (at r1 1) "")) acc))
+         (r2 (printenv-with pe unset-set "R18_K"))
+         (a2 (check-if-tool pe "printenv" "exec-env unset then set -> set" (equal (at r2 1) "v\n") a1))
+         (r3 (sh/exec-env (list (cons "R18_K" "a") (cons "R18_K" "b")) (list "/usr/bin/env") ""))
+         (a3 (check "exec-env set twice -> last value only" (and (fx>= (string-find (at r3 1) "R18_K=b\n" 0) 0)
+                                                                  (fx< (string-find (at r3 1) "R18_K=a" 0) 0))
+                    a2))
+         (r4 (if (null pe) nil (sh/exec-in-dir td set-unset (list pe "R18_K") "")))
+         (a4 (check-if-tool pe "printenv" "exec-in-dir set then unset -> unset" (and r4 (fx= (at r4 0) 1)) a3))
+         (r5 (if (or (null pe) (null tbin)) nil (sh/exec-timeout 30 set-unset (list pe "R18_K") "")))
+         (a5 (check-if-tool (if (null pe) nil tbin) (if (null pe) "printenv" "timeout")
+                            "exec-timeout set then unset -> unset" (and r5 (fx= (at r5 0) 1)) a4))
+         (pr (if (null pe) nil (sh/run-parallel 2 (list (vec "u" (list pe "R18_K") set-unset nil nil)
+                                                        (vec "s" (list pe "R18_K") unset-set nil nil)))))
+         (a6 (check-if-tool pe "printenv" "run-parallel set then unset -> unset" (and pr (fx= (at (car pr) 1) 1)) a5))
+         (a7 (check-if-tool pe "printenv" "run-parallel unset then set -> set" (and pr (equal (at (cadr pr) 2) "v\n")) a6))
+         (bin (sh/path-join td "r18bin"))
+         (_m (sh/mkdir-p bin))
+         (_w (sh/write-atomic (sh/path-join bin "r18tool") "#!/bin/sh\nprintf 'r18tool-ran'\n" 493))
+         (r8 (sh/exec-env (list (cons "PATH" bin) (cons "PATH" nil)) (list "r18tool") ""))
+         (a8 (check "bare command: PATH set then unset is not searched" (fx= (at r8 0) 127) a7))
+         (r9 (sh/exec-env (list (cons "PATH" nil) (cons "PATH" (cat bin ":/usr/bin:/bin"))) (list "r18tool") ""))
+         (a9 (check "bare command: PATH unset then set is searched" (equal (at r9 1) "r18tool-ran") a8))
+         (r10 (if (null pe) nil (sh/exec-in-dir td (list (cons "IFS" ":") (cons "IFS" nil)) (list pe "IFS") "")))
+         (a10 (check-if-tool pe "printenv" "exec-in-dir IFS set then unset -> unset" (and r10 (fx= (at r10 0) 1)) a9))
+         (r11 (sh/exec-env (list (cons "R18_K" "ok") (cons "BAD=NAME" "x")) (list "true") ""))
+         (a11 (check "validation still rejects a later invalid name"
+                     (and (fx= (at r11 0) 127) (fx>= (string-find (at r11 2) "BAD=NAME" 0) 0))
+                     a10))
+         (r12 (sh/exec-env (list (cons "R18_K" (cat "a" (bytes-byte 0))) (cons "R18_K" "ok")) (list "true") "")))
+    (check "validation still rejects a superseded invalid value"
+           (and (fx= (at r12 0) 127) (fx>= (string-find (at r12 2) "invalid value for R18_K" 0) 0))
+           a11)))
+
+;; Verifies malformed dynamic env-pairs/argv/cwd inputs return rc=127 diagnostics instead of trapping with Runtime type error.
+(def test-sh-bad-args (td acc) (!io !fs !exec !actors !try)
+  (let* ((e-key (sh/exec-env (list (cons 42 "x")) (list "true") ""))
+         (a1 (check "exec-env non-string key -> rc=127"
+                    (and (fx= (at e-key 0) 127) (fx>= (string-find (at e-key 2) "invalid environment variable name: 42" 0) 0))
+                    acc))
+         (e-val (sh/exec-env (list (cons "A" 42)) (list "true") ""))
+         (a2 (check "exec-env non-string value -> rc=127"
+                    (and (fx= (at e-val 0) 127) (fx>= (string-find (at e-val 2) "invalid value for A" 0) 0))
+                    a1))
+         (d-val (sh/exec-in-dir td (list (cons "A" 42)) (list "true") ""))
+         (a3 (check "exec-in-dir non-string value -> rc=127"
+                    (and (fx= (at d-val 0) 127) (fx>= (string-find (at d-val 2) "invalid value for A" 0) 0))
+                    a2))
+         (t-val (sh/exec-timeout 5 (list (cons "A" 42)) (list "true") ""))
+         (a4 (check "exec-timeout non-string value -> rc=127"
+                    (and (fx= (at t-val 0) 127) (fx>= (string-find (at t-val 2) "invalid value for A" 0) 0))
+                    a3))
+         (c-mix (apply sh/exec-cmd (list (list "echo" 42) "")))
+         (a5 (check "exec-cmd dynamic non-string argv elem -> rc=127"
+                    (and (fx= (at c-mix 0) 127) (fx>= (string-find (at c-mix 2) "invalid argv" 0) 0))
+                    a4))
+         (c-imp (apply sh/exec-cmd (list (cons "true" 42) "")))
+         (a6 (check "exec-cmd dynamic improper argv -> rc=127"
+                    (and (fx= (at c-imp 0) 127) (fx>= (string-find (at c-imp 2) "invalid argv" 0) 0))
+                    a5))
+         (pr (sh/run-parallel 2 (list (vec "bad-argv" 42 nil nil nil)
+                                      (vec "mix-argv" (list "echo" 42) nil nil nil)
+                                      (vec "imp-argv" (cons "true" 42) nil nil nil)
+                                      (vec "bad-env" (list "true") 42 nil nil)
+                                      (vec "bad-ev" (list "true") (list (cons "A" 42)) nil nil)
+                                      (vec "bad-ek" (list "true") (list (cons 42 "x")) nil nil)
+                                      (vec "bad-cwd" (list "true") nil 42 nil))))
+         (r0 (nth 0 pr))
+         (r1 (nth 1 pr))
+         (r2 (nth 2 pr))
+         (r3 (nth 3 pr))
+         (r4 (nth 4 pr))
+         (r5 (nth 5 pr))
+         (r6 (nth 6 pr)))
+    (->>
+      (check "run-parallel non-list argv -> rc=127"
+             (and (fx= (at r0 1) 127) (fx>= (string-find (at r0 3) "invalid argv" 0) 0)) a6)
+      (check "run-parallel non-string argv elem -> rc=127"
+        (and (fx= (at r1 1) 127) (fx>= (string-find (at r1 3) "invalid argv" 0) 0)))
+      (check "run-parallel improper argv -> rc=127"
+        (and (fx= (at r2 1) 127) (fx>= (string-find (at r2 3) "invalid argv" 0) 0)))
+      (check "run-parallel non-list env-pairs -> rc=127"
+        (and (fx= (at r3 1) 127) (fx>= (string-find (at r3 3) "proper list" 0) 0)))
+      (check "run-parallel non-string env value -> rc=127"
+        (and (fx= (at r4 1) 127) (fx>= (string-find (at r4 3) "invalid value for A" 0) 0)))
+      (check "run-parallel non-string env key -> rc=127"
+        (and (fx= (at r5 1) 127) (fx>= (string-find (at r5 3) "invalid environment variable name: 42" 0) 0)))
+      (check "run-parallel non-string cwd -> rc=127"
+        (and (fx= (at r6 1) 127) (fx>= (string-find (at r6 3) "invalid cwd" 0) 0))))))
+
+;; Builds the fixtures, runs every group, cleans up, and prints ALL_TESTS_PASSED or raises on any failure.
+(def main () (!io !fs !exec !actors !try)
+  (let ((td (sh/mktemp-dir "alien_r18_audit")))
+    (if (null td)
+      (error "could not create private r18 test directory")
+      (let* ((_l (fixture (list "ln" "-s" "loop" (sh/path-join td "loop"))))
+             (_d (sh/mkdir-p (sh/path-join td "locked/inner")))
+             (_f (sh/write-atomic (sh/path-join td "locked/inner/f.txt") "secret\n" nil))
+             (_o (sh/write-atomic (sh/path-join td "ok.txt") "ok\n" nil))
+             (a0 (cons 0 0))
+             (a1 (test-eloop td a0))
+             (a2 (test-eacces td a1))
+             (a3 (test-env-order td a2))
+             (a4 (test-sh-bad-args td a3))
+             (_ch (sh/exec-cmd (list "chmod" "-R" "u+rwx" "--" td) ""))
+             (_rm (sh/rm-rf td)))
+        (print (cat "EXP_R18_AUDIT_TEST: " (str (car a4)) " passed, " (str (cdr a4)) " failed"))
+        (if (fx> (cdr a4) 0)
+          (error (cat "r18_audit_test failed with " (str (cdr a4)) " failures"))
+          (progn (print "ALL_TESTS_PASSED") 0))))))

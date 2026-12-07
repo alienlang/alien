@@ -1,5 +1,5 @@
 ;;; bench/web/bench_w5_live.aln -- W5 live-view fan-out benchmark (AlienWeb ACR).
-;;; Disclosure: no live-diff-table exists in lib/exp/web/live.aln or live_acr.aln, so this
+;;; Disclosure: no live-diff-table exists in lib/web/live.aln or live_acr.aln, so this
 ;;; bench uses a local one-cell before/after diff: each commit changes only cell-0 from
 ;;; "v-<tx-1>" to "v-<tx>", rendered as one PatchSetText op and encoded with the real
 ;;; live-patch-encode-json. Each delivered patch is verified in the subscriber against an
@@ -20,9 +20,9 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.web.live :as live)
-(import exp.web.live_acr :as lacr)
-(import exp.web.types :as wt)
+(import web.live :as live)
+(import web.live_acr :as lacr)
+(import web.types :as wt)
 
 ;; Subscriber-to-aggregator acks are bare fixnum words (0 = ready, tx >= 1 = commit tx), matching the Go
 ;; arm's `chan int`; ACR delivers fixnums as immediate mailbox words with no message-node allocation.

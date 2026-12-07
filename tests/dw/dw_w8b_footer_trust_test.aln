@@ -7,16 +7,16 @@
 ;;; DW_W8B_FOOTER_OK on success.
 
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.thrift_compact :as tc)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.codec_parquet :as cpq)
-(import exp.dw.parquet_scan :as pqs)
-(import exp.dw.aql :as aql)
-(import exp.dw.aql_exec_par :as apar)
-(import exp.dw.aql_exec_vec :as avec)
-(import exp.dw.ref_eval :as ref)
+(import sh :as sh)
+(import thrift_compact :as tc)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.codec_parquet :as cpq)
+(import dw.parquet_scan :as pqs)
+(import dw.aql :as aql)
+(import dw.aql_exec_par :as apar)
+(import dw.aql_exec_vec :as avec)
+(import dw.ref_eval :as ref)
 
 ;; Footer lies, combined as a bit mask: dictionary-only encoding_stats, statistics.null_count = 0, statistics
 ;; min/max narrowed to the int32 range [1, 3], and statistics dropped entirely. LIE-RG1-ONLY applies the others to

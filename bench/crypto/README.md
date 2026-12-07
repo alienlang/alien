@@ -14,7 +14,7 @@ The runner needs `build/alien` (override with `$ALIEN_BIN`), `taskset` and `upti
 | File | Role |
 | --- | --- |
 | [`run.aln`](run.aln) | Pure-Alien runner: builds every arm, checks digest parity, runs pinned interleaved rounds, prints the Markdown report |
-| [`alien_arm.aln`](alien_arm.aln) | Alien arm, compiled `-O2 --strict-types --caps io` (builtins + `lib/exp/crypto*`, `lib/exp/x509_crypto.aln`) |
+| [`alien_arm.aln`](alien_arm.aln) | Alien arm, compiled `-O2 --strict-types --caps io` (builtins + `lib/crypto*`, `lib/x509_crypto.aln`) |
 | [`baseline_openssl.c`](baseline_openssl.c) | OpenSSL EVP arm, `gcc -std=c11 -O3 -march=native -Wall -Wextra -Werror ... -lcrypto` |
 | [`baseline_go.go`](baseline_go.go) | Go stdlib arm, `go build` with no external modules |
 
@@ -29,17 +29,17 @@ Each workload is a fixed-count deterministic loop. Inputs are the shared pattern
 | `chacha20poly1305_16k` | 10,000 | `bytes-chacha20-poly1305-seal` / `-open` (fused 8-block AVX2 / AVX-512VL ChaCha20 + Poly1305) | same chain as AES-GCM |
 | `sha256_64k` | 10,000 | `sha256` builtin (SHA-NI) | hash a fixed 64 KiB buffer |
 | `sha512_64k` | 10,000 | `bytes-sha512` builtin (BMI2 + AVX leaf) | hash a fixed 64 KiB buffer |
-| `sha3_256_16k` | 2,000 | `exp.crypto_sha3/sha3-256` (x86-64 scalar Keccak leaf) | hash a fixed 16 KiB buffer |
-| `x25519` | 1,000 | `exp.crypto/x25519` | RFC 7748 section 5.2 iteration `(k, u) <- (X25519(k, u), k)` |
-| `ed25519_sign` | 1,000 | `exp.crypto/ed25519-sign-expanded` (key from `ed25519-expand-key` once) | RFC 8032 sign, next message = signature |
-| `ed25519_verify` | 1,000 | `exp.crypto/ed25519-verify` | verify one fixed signature |
-| `p256_sign` | 1,000 | `exp.x509_crypto/p256-sign` (`exp.crypto_p256` core) | RFC 6979 ECDSA P-256/SHA-256, next message = `r \|\| s` |
-| `p256_verify` | 1,000 | `exp.x509_crypto/p256-verify` (`exp.crypto_p256` core) | hash + verify one fixed signature |
-| `mlkem768_keygen` | 1,000 | `exp.crypto_mlkem/mlkem768-keygen-internal` | FIPS 203 keygen from `d \|\| z`, next `d` = first 32 bytes of `ek` |
-| `mlkem768_encaps` | 1,000 | `exp.crypto_mlkem/mlkem-encaps-expanded` (key from `mlkem768-expand-ek` once) | derandomized encaps, next `m` = shared secret |
-| `mlkem768_decaps` | 1,000 | `exp.crypto_mlkem/mlkem-decaps-expanded` (key from `mlkem768-expand-dk` once) | decaps one fixed ciphertext, check shared secret |
-| `mldsa65_sign` | 100 | `exp.crypto_mldsa/mldsa-sign-expanded-deterministic` (key from `mldsa-expand-sk` once) | FIPS 204 deterministic (`rnd = 0^32`), empty context, next message = signature |
-| `mldsa65_verify` | 300 | `exp.crypto_mldsa/mldsa-verify-expanded` (key from `mldsa-expand-pk` once) | verify one fixed signature |
+| `sha3_256_16k` | 2,000 | `crypto_sha3/sha3-256` (x86-64 scalar Keccak leaf) | hash a fixed 16 KiB buffer |
+| `x25519` | 1,000 | `crypto/x25519` | RFC 7748 section 5.2 iteration `(k, u) <- (X25519(k, u), k)` |
+| `ed25519_sign` | 1,000 | `crypto/ed25519-sign-expanded` (key from `ed25519-expand-key` once) | RFC 8032 sign, next message = signature |
+| `ed25519_verify` | 1,000 | `crypto/ed25519-verify` | verify one fixed signature |
+| `p256_sign` | 1,000 | `x509_crypto/p256-sign` (`crypto_p256` core) | RFC 6979 ECDSA P-256/SHA-256, next message = `r \|\| s` |
+| `p256_verify` | 1,000 | `x509_crypto/p256-verify` (`crypto_p256` core) | hash + verify one fixed signature |
+| `mlkem768_keygen` | 1,000 | `crypto_mlkem/mlkem768-keygen-internal` | FIPS 203 keygen from `d \|\| z`, next `d` = first 32 bytes of `ek` |
+| `mlkem768_encaps` | 1,000 | `crypto_mlkem/mlkem-encaps-expanded` (key from `mlkem768-expand-ek` once) | derandomized encaps, next `m` = shared secret |
+| `mlkem768_decaps` | 1,000 | `crypto_mlkem/mlkem-decaps-expanded` (key from `mlkem768-expand-dk` once) | decaps one fixed ciphertext, check shared secret |
+| `mldsa65_sign` | 100 | `crypto_mldsa/mldsa-sign-expanded-deterministic` (key from `mldsa-expand-sk` once) | FIPS 204 deterministic (`rnd = 0^32`), empty context, next message = signature |
+| `mldsa65_verify` | 300 | `crypto_mldsa/mldsa-verify-expanded` (key from `mldsa-expand-pk` once) | verify one fixed signature |
 
 Like the OpenSSL `EVP_PKEY` and Go key objects, which decode and expand a key once when it is created, the Alien arm expands each Ed25519, ML-KEM and ML-DSA key once outside the timed loop (the expanded-key calls return the same bytes as the one-shot APIs, and the digest check covers them). The baselines use the matching deterministic entry points. OpenSSL: `OSSL_PKEY_PARAM_ML_KEM_SEED`, the `ikme` encapsulation parameter, `OSSL_PKEY_PARAM_ML_DSA_SEED`, `deterministic=1` message signing, and `nonce-type=1` (RFC 6979) ECDSA. Go: `mlkem.NewDecapsulationKey768`, `mlkemtest.Encapsulate768`, `mldsa.PrivateKey.SignDeterministic`, and `ecdsa.PrivateKey.Sign(nil, ...)` (RFC 6979). Go's standard library does not export ChaCha20-Poly1305 (it lives in `golang.org/x/crypto`), so the Go arm reports that workload as `SKIP` instead of pulling in an external module.
 
@@ -90,14 +90,14 @@ Measured on the same host before Wave 7 (`./bench/crypto/run.aln <dir> 7 3`), be
 
 ### Hardware AEAD and SHA-512 leaves: before vs after
 
-Measured on the same host before Wave 7 (`./bench/crypto/run.aln <dir> 7 5`), before and after the 8-block VAES + VPCLMULQDQ AES-GCM loop with GHASH stitched into the AES rounds and one-pass opens, the fused 8-block AVX2 / AVX-512VL ChaCha20 + radix-2^64 Poly1305 leaf, and the `bytes-sha512` / `bytes-sha384` builtins (BMI2 `rorx` rounds with a 2-word AVX message schedule on x86-64; previously `exp.crypto/sha512` ran pure-Alien split 32-bit lanes, measured here on the same 64 KiB input with the previous library). The before columns are medians of 5 pinned runs of the previous build. All outputs stayed bit-identical: 16/16 digests match OpenSSL and 15/16 match Go. Each AEAD row is one seal plus one open of 16 KiB, so a single seal or open runs at about twice the table figure (16 KiB AES-128-GCM seal: 5.1 GB/s VAES, 2.8 GB/s with `ALIEN_NO_HW_AEAD=2`; AES-256-GCM seal: 4.6 GB/s).
+Measured on the same host before Wave 7 (`./bench/crypto/run.aln <dir> 7 5`), before and after the 8-block VAES + VPCLMULQDQ AES-GCM loop with GHASH stitched into the AES rounds and one-pass opens, the fused 8-block AVX2 / AVX-512VL ChaCha20 + radix-2^64 Poly1305 leaf, and the `bytes-sha512` / `bytes-sha384` builtins (BMI2 `rorx` rounds with a 2-word AVX message schedule on x86-64; previously `crypto/sha512` ran pure-Alien split 32-bit lanes, measured here on the same 64 KiB input with the previous library). The before columns are medians of 5 pinned runs of the previous build. All outputs stayed bit-identical: 16/16 digests match OpenSSL and 15/16 match Go. Each AEAD row is one seal plus one open of 16 KiB, so a single seal or open runs at about twice the table figure (16 KiB AES-128-GCM seal: 5.1 GB/s VAES, 2.8 GB/s with `ALIEN_NO_HW_AEAD=2`; AES-256-GCM seal: 4.6 GB/s).
 
 | Workload | Unit | Before | After | Speedup | After / OpenSSL | After / Go |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | aes128gcm_16k | MB/s | 1,332 | 2,258 | 1.7x | 0.29x | 0.96x |
 | aes256gcm_16k | MB/s | n/a (new workload) | 1,962 | n/a | 0.30x | 0.93x |
 | chacha20poly1305_16k | MB/s | 337 | 1,199 | 3.6x | 0.73x | n/a |
-| sha512_64k | MB/s | 59 (`exp.crypto/sha512`) | 645 | 10.9x | 0.77x | 0.88x |
+| sha512_64k | MB/s | 59 (`crypto/sha512`) | 645 | 10.9x | 0.77x | 0.88x |
 
 ### PQC and SHA-3 acceleration: before vs after
 
@@ -114,7 +114,7 @@ Measured with `./bench/crypto/run.aln <dir> 0 3` (one pinned core, `taskset -c 0
 
 ### P-256 comb and safegcd: before vs after
 
-Measured with `./bench/crypto/run.aln <dir> 7 5` (one pinned core, `taskset -c 7`, 5 interleaved rounds) on the same host, before and after moving P-256 into [`lib/exp/crypto_p256.aln`](../../lib/exp/crypto_p256.aln): allocation-free 5x52-bit Montgomery limbs on unboxed `(values ...)` with an unrolled radix-2^26 product, a precomputed 16 x 8 odd-multiple fixed-base comb for `[k]G` (masked full-table scans, no per-call table build or 256-doubling ladder), constant-time safegcd inversions mod `p` and `n` in place of Fermat chains, and wNAF-7 (G) / wNAF-5 (Q) interleaved verification in place of the BigInt `mod-inv` and Shamir ladder. Every output stayed bit-identical (14/14 OpenSSL digests, 13/14 Go); signing stays constant time.
+Measured with `./bench/crypto/run.aln <dir> 7 5` (one pinned core, `taskset -c 7`, 5 interleaved rounds) on the same host, before and after moving P-256 into [`lib/crypto_p256.aln`](../../lib/crypto_p256.aln): allocation-free 5x52-bit Montgomery limbs on unboxed `(values ...)` with an unrolled radix-2^26 product, a precomputed 16 x 8 odd-multiple fixed-base comb for `[k]G` (masked full-table scans, no per-call table build or 256-doubling ladder), constant-time safegcd inversions mod `p` and `n` in place of Fermat chains, and wNAF-7 (G) / wNAF-5 (Q) interleaved verification in place of the BigInt `mod-inv` and Shamir ladder. Every output stayed bit-identical (14/14 OpenSSL digests, 13/14 Go); signing stays constant time.
 
 | Workload | Unit | Before | After | Speedup | After / OpenSSL | After / Go |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

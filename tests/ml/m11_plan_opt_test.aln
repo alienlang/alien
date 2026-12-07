@@ -4,21 +4,21 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_plan_opt_test.aln --run main
 ;;;   ALIEN_M11_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --file tests/ml/m11_plan_opt_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.hf_gpt2 :as gpt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.quant :as q)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.hf_gpt2 :as gpt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.quant :as q)
+(import ml.plan_opt_rt :as popt)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
 
 ;; ---------------------------------------------------------------------------
 ;; Test assertion helpers

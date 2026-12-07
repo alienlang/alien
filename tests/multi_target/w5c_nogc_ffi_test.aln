@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; x86-64 FFI no-GC regression: inspect module codegen and run the C ABI at O1, O2 and GC64K.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Compile this complete AIR-L call graph together so direct-call GC facts can cross functions.
 (def- w5c-air () -> str

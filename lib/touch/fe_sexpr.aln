@@ -1,0 +1,537 @@
+;;; lib/touch/fe_sexpr.aln -- Internal S-expression reader, ->> expander,
+;;; identifier validation, and pure formatting helpers for touch.fe.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn, macro-free.
+
+(module touch.fe_sexpr
+  (import touch.proto_ids :as p)
+  (import touch.codec :as c)
+  (import result :as res)
+  (export SExpr SNil SBool SInt SBigInt SFloat SStr SSym SList SVec SDotted
+          ParseOut make-parseout parseout-p parseout-expr parseout-next
+          FeStep StepOk StepErr
+          parse-source-forms expand-list expand-sexpr
+          ascii-lower str-starts-with? str-in-list? int-in-list?
+          effect-tag? check-user-ident
+          cap-sym-bit parse-caps-list scan-forbidden-effects
+          parse-case-keys extract-pat-vars
+          wr-u16 enc-sd-name hash-bytes-to-hex-loop
+          escape-str-loop join-strs ints-to-strs
+          fresh-case-keys pat-seen? emit-caps)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Typed S-expression ADT lifted from builtin parse-lisp + format-sexp
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed S-expression node produced by lifting canonical format-sexp output.
+  (data SExpr
+    (SNil)
+    (SBool (v bool))
+    (SInt (v i64))
+    (SBigInt (raw str))
+    (SFloat (raw str))
+    (SStr (v str))
+    (SSym (name str))
+    (SList (items (list SExpr)))
+    (SVec (items (list SExpr)))
+    (SDotted))
+
+  ;; Parsed S-expression paired with the next byte offset in the input string.
+  (struct ParseOut
+    (expr SExpr)
+    (next i64))
+
+  ;; Single reader step result carrying either ParseOut or an error code and message.
+  (data FeStep
+    (StepOk (val ParseOut))
+    (StepErr (code i64) (msg str)))
+
+  ;; Return true iff ASCII byte b is whitespace in canonical format-sexp output.
+  (def- ws-byte? ((b i64)) -> bool
+    (or (= b 32) (= b 9) (= b 10) (= b 13)))
+
+  ;; Return true iff ASCII byte b terminates an atom token.
+  (def- delim-byte? ((b i64)) -> bool
+    (or (ws-byte? b) (= b 40) (= b 41) (= b 34) (= b 59)))
+
+  ;; Advance past ASCII whitespace bytes in s starting at pos.
+  (def- skip-ws ((s str) (pos i64) (n i64)) -> i64
+    (if (and (< pos n) (ws-byte? (byte s pos)))
+      (skip-ws s (+ pos 1) n)
+      pos))
+
+  ;; Fast-path scan for unescaped string literals: zero per-byte allocations until '\\'.
+  (def- scan-str-fast ((s str) (start i64) (pos i64) (n i64)) -> FeStep
+    (if (fx>= pos n)
+      (StepErr (p/AM-ERR-INVALID) "unterminated string literal")
+      (let ((b (byte s pos)))
+        (cond
+          ((fx= b 34)
+           (let ((out (sub s start pos)))
+             (if (c/utf8-valid? out)
+               (StepOk (make-parseout (SStr out) (fx+ pos 1)))
+               (StepErr (p/AM-ERR-UTF8) "invalid UTF-8 in string literal"))))
+          ((fx= b 92)
+           (let ((acc (if (fx> pos start) (list (sub s start pos)) nil)))
+             (scan-str-loop s pos n acc)))
+          (t (scan-str-fast s start (fx+ pos 1) n))))))
+
+  ;; Scan a canonical double-quoted string literal preserving embedded NUL bytes.
+  (def- scan-str-loop ((s str) (pos i64) (n i64) (acc (list str))) -> FeStep
+    (if (fx>= pos n)
+      (StepErr (p/AM-ERR-INVALID) "unterminated string literal")
+      (let ((b (byte s pos)))
+        (cond
+          ((fx= b 34)
+           (let ((out (bytes-concat (reverse acc))))
+             (if (c/utf8-valid? out)
+               (StepOk (make-parseout (SStr out) (fx+ pos 1)))
+               (StepErr (p/AM-ERR-UTF8) "invalid UTF-8 in string literal"))))
+          ((fx= b 92)
+           (if (fx>= (fx+ pos 1) n)
+             (StepErr (p/AM-ERR-INVALID) "unterminated escape in string literal")
+             (let* ((e (byte s (fx+ pos 1)))
+                    (ch (cond
+                          ((fx= e 110) (bytes-byte 10))
+                          ((fx= e 114) (bytes-byte 13))
+                          ((fx= e 116) (bytes-byte 9))
+                          ((fx= e 34) (bytes-byte 34))
+                          ((fx= e 92) (bytes-byte 92))
+                          (t (bytes-byte e)))))
+               (scan-str-loop s (fx+ pos 2) n (cons ch acc)))))
+          (t
+           (scan-str-loop s (fx+ pos 1) n (cons (bytes-byte b) acc)))))))
+
+  ;; Scan a pipe-escaped symbol |...| starting after the opening pipe.
+  (def- scan-pipe-sym ((s str) (pos i64) (n i64) (acc (list str))) -> FeStep
+    (if (>= pos n)
+      (StepErr (p/AM-ERR-INVALID) "unterminated pipe symbol")
+      (let ((b (byte s pos)))
+        (cond
+          ((= b 124)
+           (StepOk (make-parseout (SSym (bytes-concat (reverse acc))) (+ pos 1))))
+          ((= b 92)
+           (if (>= (+ pos 1) n)
+             (StepErr (p/AM-ERR-INVALID) "unterminated escape in pipe symbol")
+             (scan-pipe-sym s (+ pos 2) n (cons (bytes-byte (byte s (+ pos 1))) acc))))
+          (t
+           (scan-pipe-sym s (+ pos 1) n (cons (bytes-byte b) acc)))))))
+
+  ;; Scan raw atom end offset until whitespace or delimiter.
+  (def- scan-atom-end ((s str) (pos i64) (n i64)) -> i64
+    (if (and (< pos n) (not (delim-byte? (byte s pos))))
+      (scan-atom-end s (+ pos 1) n)
+      pos))
+
+  ;; Check whether ASCII byte b is a decimal digit '0'..'9'.
+  (def- digit-byte? ((b i64)) -> bool
+    (and (>= b 48) (<= b 57)))
+
+  ;; Check whether tok[i..n) consists solely of ASCII decimal digits.
+  (def- all-digits? ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((>= i n) t)
+      ((digit-byte? (byte tok i)) (all-digits? tok (+ i 1) n))
+      (t nil)))
+
+  ;; Return true iff tok looks like a float literal (digits with dot or exponent).
+  (def- looks-like-float? ((tok str)) -> bool
+    (let ((n (len tok)))
+      (if (< n 2)
+        nil
+        (let* ((start (if (or (= (byte tok 0) 45) (= (byte tok 0) 43)) 1 0))
+               (rem (- n start)))
+          (cond
+            ((< rem 2) nil)
+            ((not (digit-byte? (byte tok start))) nil)
+            (t (looks-float-loop tok start n nil)))))))
+
+  ;; Helper scanning float token characters and checking for '.' or 'e'/'E'.
+  (def- looks-float-loop ((tok str) (i i64) (n i64) (seen-dot-exp bool)) -> bool
+    (if (>= i n)
+      seen-dot-exp
+      (let ((b (byte tok i)))
+        (cond
+          ((digit-byte? b) (looks-float-loop tok (+ i 1) n seen-dot-exp))
+          ((= b 46) (looks-float-loop tok (+ i 1) n t))
+          ((or (= b 101) (= b 69)) (looks-float-loop tok (+ i 1) n t))
+          ((or (= b 43) (= b 45)) (looks-float-loop tok (+ i 1) n seen-dot-exp))
+          (t nil)))))
+
+  ;; Parse decimal integer string into I_MOB, returning SInt or SBigInt on overflow.
+  (def- parse-int-loop ((tok str) (i i64) (n i64) (neg bool) (acc i64)) -> SExpr
+    (if (>= i n)
+      (let ((v (if neg (- 0 acc) acc)))
+        (if (p/am-i-mob-in-range v)
+          (SInt v)
+          (SBigInt tok)))
+      (let ((d (- (byte tok i) 48)))
+        (if (> acc 28823037615171175)
+          (SBigInt tok)
+          (let ((next (+ (* acc 10) d)))
+            (cond
+              ((and (not neg) (> next (p/AM-I-MOB-MAX))) (SBigInt tok))
+              ((and neg (> next 288230376151711744)) (SBigInt tok))
+              (t (parse-int-loop tok (+ i 1) n neg next))))))))
+
+  ;; Classify a scanned atom token from canonical format-sexp output into SExpr.
+  ;; First-byte dispatch skips numeric/float/keyword checks in 1 compare for >90% of symbols.
+  (def- classify-atom ((tok str)) -> SExpr
+    (let ((n (len tok)))
+      (if (fx= n 0)
+        (SSym tok)
+        (let ((b0 (byte tok 0)))
+          (cond
+            ((and (fx>= b0 48) (fx<= b0 57))
+             (cond
+               ((all-digits? tok 1 n) (parse-int-loop tok 0 n nil 0))
+               ((looks-like-float? tok) (SFloat tok))
+               (t (SSym tok))))
+            ((or (fx= b0 45) (fx= b0 43))
+             (cond
+               ((and (fx> n 1) (all-digits? tok 1 n)) (parse-int-loop tok 1 n (fx= b0 45) 0))
+               ((looks-like-float? tok) (SFloat tok))
+               (t (SSym tok))))
+            ((and (fx= b0 116) (fx= n 1)) (SBool t))
+            ((and (fx= b0 110) (fx= n 3) (equal tok "nil")) (SNil))
+            ((and (fx= b0 102) (fx= n 5) (equal tok "false")) (SBool nil))
+            (t (SSym tok)))))))
+
+  ;; Parse list elements until closing ')' in canonical format-sexp output.
+  (def- parse-list-loop ((s str) (pos i64) (n i64) (acc (list SExpr))
+                         (is-vec bool)) -> FeStep
+    (let ((p0 (skip-ws s pos n)))
+      (cond
+        ((>= p0 n) (StepErr (p/AM-ERR-INVALID) "unterminated list"))
+        ((= (byte s p0) 41)
+         (StepOk (make-parseout (if is-vec
+                                  (SVec (reverse acc))
+                                  (SList (reverse acc)))
+                                (+ p0 1))))
+        (t
+         (match (parse-one s p0 n)
+           ((StepErr code msg) (StepErr code msg))
+           ((StepOk po)
+            (match (parseout-expr po)
+              ((SSym nm)
+               (if (and (not is-vec) (equal nm "."))
+                 (parse-dotted-tail s (parseout-next po) n)
+                 (parse-list-loop s (parseout-next po) n (cons (SSym nm) acc) is-vec)))
+              (_
+               (parse-list-loop s (parseout-next po) n (cons (parseout-expr po) acc) is-vec)))))))))
+
+  ;; Consume dotted pair tail and return SDotted sentinel for fail-closed handling.
+  (def- parse-dotted-tail ((s str) (pos i64) (n i64)) -> FeStep
+    (let ((p0 (skip-ws s pos n)))
+      (match (parse-one s p0 n)
+        ((StepErr code msg) (StepErr code msg))
+        ((StepOk po)
+         (let ((p1 (skip-ws s (parseout-next po) n)))
+           (if (and (< p1 n) (= (byte s p1) 41))
+             (StepOk (make-parseout (SDotted) (+ p1 1)))
+             (StepErr (p/AM-ERR-INVALID) "malformed dotted pair")))))))
+
+  ;; Parse one SExpr from canonical format-sexp string s at offset pos.
+  (def- parse-one ((s str) (pos i64) (n i64)) -> FeStep
+    (let ((p0 (skip-ws s pos n)))
+      (if (>= p0 n)
+        (StepErr (p/AM-ERR-INVALID) "unexpected end of input")
+        (let ((b (byte s p0)))
+          (cond
+            ((= b 40) (parse-list-loop s (+ p0 1) n nil nil))
+            ((and (= b 35) (< (+ p0 1) n) (= (byte s (+ p0 1)) 40))
+             (parse-list-loop s (+ p0 2) n nil t))
+            ((= b 34) (scan-str-fast s (+ p0 1) (+ p0 1) n))
+            ((= b 124) (scan-pipe-sym s (+ p0 1) n nil))
+            (t
+             (let ((end (scan-atom-end s p0 n)))
+               (if (= end p0)
+                 (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
+                 (StepOk (make-parseout (classify-atom (sub s p0 end)) end))))))))))
+
+  ;; Parse source string via builtin parse-lisp (One-Reader) and lift into SExpr list.
+  (def parse-source-forms ((src str)) -> (res/Result (list SExpr) str)
+    (match (res/parse-lisp-result src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw)
+       (let ((canon (format-sexp raw)))
+         (match (parse-one canon 0 (len canon))
+           ((StepErr _ msg) (res/Err msg))
+           ((StepOk po)
+            (match (parseout-expr po)
+              ((SList forms) (res/Ok forms))
+              ((SNil) (res/Ok nil))
+              (_ (res/Err "expected top-level form list")))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; String/symbol utility helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff s[i..n) contains any ASCII uppercase byte 'A'..'Z'.
+  (def- has-ascii-upper? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (and (fx>= b 65) (fx<= b 90))
+          t
+          (has-ascii-upper? s (fx+ i 1) n)))))
+
+  ;; Convert ASCII uppercase letters in s to lowercase for canonical struct aliases.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte s i))
+             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lower-loop s (fx+ i 1) n (cons (bytes-byte lb) acc)))))
+
+  ;; Return ASCII-lowercased copy of string s (zero allocation when already lowercase).
+  (def ascii-lower ((s str)) -> str
+    (let ((n (len s)))
+      (if (has-ascii-upper? s 0 n)
+        (ascii-lower-loop s 0 n nil)
+        s)))
+
+  ;; Return true iff string s starts with prefix pre.
+  (def str-starts-with? ((s str) (pre str)) -> bool
+    (let ((ns (len s))
+          (np (len pre)))
+      (if (< ns np)
+        nil
+        (equal (sub s 0 np) pre))))
+
+  ;; Return true iff string name is present in string list xs.
+  (def str-in-list? ((name str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal name (car xs)) t)
+      (t (str-in-list? name (cdr xs)))))
+
+  ;; Return true iff integer x appears in integer list xs.
+  (def int-in-list? ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((= x (car xs)) t)
+      (t (int-in-list? x (cdr xs)))))
+
+  ;; Return true iff symbol name is an effect tag (!io, !fs, !dyn, etc.).
+  (def effect-tag? ((name str)) -> bool
+    (and (> (len name) 1) (= (byte name 0) 33)))
+
+  ;; True iff byte b may appear in a user identifier: ASCII letters, digits and
+  ;; `- _ ? ! * + < > =`. Excluding `/`, quotes, `\`, `|`, `;`, `#`,
+  ;; whitespace and control bytes keeps every name a plain One-Reader symbol
+  ;; that can never open or close a C comment, start a preprocessor line, or
+  ;; splice a line when a backend interpolates it (R15 C-1).
+  (def- ident-byte? ((b i64)) -> bool
+    (or (and (>= b 97) (<= b 122))
+        (and (>= b 65) (<= b 90))
+        (and (>= b 48) (<= b 57))
+        (= b 45) (= b 95) (= b 63) (= b 33) (= b 42)
+        (= b 43) (= b 60) (= b 62) (= b 61)))
+
+  ;; Scan name bytes [i, n) for any byte outside the identifier alphabet.
+  (def- ident-bytes-ok? ((name str) (i i64) (n i64)) -> bool
+    (cond
+      ((>= i n) t)
+      ((ident-byte? (byte name i)) (ident-bytes-ok? name (+ i 1) n))
+      (t nil)))
+
+  ;; Validate a user-introduced name (type, field, constructor, function,
+  ;; parameter, local or pattern binder): 1..255 identifier bytes starting
+  ;; with an ASCII letter or `_`, never using the `__` prefix that is
+  ;; reserved for compiler-generated temporaries such as `__let_tmp_*`
+  ;; (R15 C-1 + H-4). Returns None when valid, else Some diagnostic.
+  (def check-user-ident ((what str) (name str)) -> (res/Option str)
+    (let ((n (len name)))
+      (cond
+        ((or (< n 1) (> n 255))
+         (res/Some (cat what " name must be 1..255 bytes")))
+        ((not (ident-bytes-ok? name 0 n))
+         (res/Some (cat what " name has a byte outside [A-Za-z0-9-_?!*+<>=]")))
+        ((not (let ((b0 (byte name 0)))
+                (or (and (>= b0 97) (<= b0 122)) (and (>= b0 65) (<= b0 90)) (= b0 95))))
+         (res/Some (cat what " name must start with a letter or underscore: " name)))
+        ((str-starts-with? name "__")
+         (res/Some (cat what " name uses the reserved __ prefix: " name)))
+        (t (res/None)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Thread-last (->>) expansion matching Alien's One-Reader semantics
+  ;; ---------------------------------------------------------------------------
+
+  ;; Expand a list of SExpr forms recursively for ->> threading.
+  (def expand-list ((xs (list SExpr)) (acc (list SExpr))) -> (list SExpr)
+    (if (null xs)
+      (reverse acc)
+      (expand-list (cdr xs) (cons (expand-sexpr (car xs)) acc))))
+
+  ;; Thread val through steps left-to-right as the last argument of each step.
+  (def- thread-last-loop ((val SExpr) (steps (list SExpr))) -> SExpr
+    (if (null steps)
+      val
+      (let ((step (expand-sexpr (car steps))))
+        (match step
+          ((SList elems)
+           (thread-last-loop (SList (append elems (list val))) (cdr steps)))
+          (_
+           (thread-last-loop (SList (list step val)) (cdr steps)))))))
+
+  ;; Recursively expand ->> forms inside SExpr e while preserving all other forms.
+  (def expand-sexpr ((e SExpr)) -> SExpr
+    (match e
+      ((SList items)
+       (if (null items)
+         (SList nil)
+         (match (car items)
+           ((SSym nm)
+            (if (equal nm "->>")
+              (if (null (cdr items))
+                (SList items)
+                (thread-last-loop (expand-sexpr (car (cdr items))) (cdr (cdr items))))
+              (SList (cons (SSym nm) (expand-list (cdr items) nil)))))
+           (_ (SList (expand-list items nil))))))
+      ((SVec items) (SVec (expand-list items nil)))
+      (_ e)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SExpr clause parsers (caps, effect tags, case keys, match pattern vars)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse capability mask bit from a (caps ...) declaration symbol.
+  (def cap-sym-bit ((nm str)) -> i64
+    (cond
+      ((equal nm "none") 0)
+      ((equal nm "timer") (p/AM-CAP-TIMER))
+      ((equal nm "log") (p/AM-CAP-LOG))
+      ((equal nm "haptic") (p/AM-CAP-HAPTIC))
+      ((equal nm "net") (p/AM-CAP-NET))
+      ((equal nm "storage") (p/AM-CAP-STORAGE))
+      ((equal nm "native") (p/AM-CAP-NATIVE))
+      (t -1)))
+
+  ;; Fold capability symbols into a bitmask, returning -1 on unknown cap.
+  (def parse-caps-list ((xs (list SExpr)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (match (car xs)
+        ((SSym nm)
+         (let ((b (cap-sym-bit nm)))
+           (if (< b 0) -1 (parse-caps-list (cdr xs) (fxor acc b)))))
+        (_ -1))))
+
+  ;; Check whether any symbol in a def header tail is an effect tag like !io or !dyn.
+  (def scan-forbidden-effects ((xs (list SExpr))) -> (res/Option str)
+    (if (null xs)
+      (res/None)
+      (match (car xs)
+        ((SSym nm)
+         (if (effect-tag? nm)
+           (res/Some nm)
+           (scan-forbidden-effects (cdr xs))))
+        (_ (scan-forbidden-effects (cdr xs))))))
+
+  ;; Parse integer keys for a case arm.
+  (def parse-case-keys ((ks (list SExpr)) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (null ks)
+      (res/Ok (reverse acc))
+      (match (car ks)
+        ((SInt v) (parse-case-keys (cdr ks) (cons v acc)))
+        (_ (res/Err "case keys must be I_MOB integers")))))
+
+  ;; Extract pattern variable names from a match constructor pattern, validating
+  ;; each binder and rejecting a name bound twice in one pattern (`_` may repeat).
+  (def extract-pat-vars ((ps (list SExpr)) (acc (list str))) -> (res/Result (list str) str)
+    (if (null ps)
+      (res/Ok (reverse acc))
+      (match (car ps)
+        ((SSym v)
+         (cond
+           ((equal v "_") (extract-pat-vars (cdr ps) (cons v acc)))
+           ((str-in-list? v acc) (res/Err (cat "duplicate binder in match pattern: " v)))
+           (t
+            (match (check-user-ident "pattern binder" v)
+              ((res/Some msg) (res/Err msg))
+              ((res/None) (extract-pat-vars (cdr ps) (cons v acc)))))))
+        (_ (res/Err "match pattern bindings must be variable symbols")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure binary encoding and normalized source formatting helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode unsigned 16-bit integer as 2-byte little-endian string.
+  (def wr-u16 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255))
+         (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encode an AMSD name (len:u16 + utf8 bytes), checking 1..255 byte length.
+  (def enc-sd-name ((name str)) -> (res/Result str str)
+    (let ((n (len name)))
+      (cond
+        ((or (< n 1) (> n 255)) (res/Err (cat "AMSD name length invalid: " name)))
+        ((not (c/utf8-valid? name)) (res/Err (cat "AMSD name invalid UTF-8: " name)))
+        (t (res/Ok (cat (wr-u16 n) name))))))
+
+  ;; Format one nibble 0..15 as lowercase ASCII hex character.
+  (def- hex-nibble ((n i64)) -> str
+    (bytes-byte (if (< n 10) (+ 48 n) (+ 87 n))))
+
+  ;; Convert 8-byte LE schema_hash into canonical 16-char lowercase hex (MSB first as u64).
+  (def hash-bytes-to-hex-loop ((bs str) (i i64) (acc (list str))) -> str
+    (if (< i 0)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte bs i))
+             (hi (fxand (fxshr b 4) 15))
+             (lo (fxand b 15)))
+        (hash-bytes-to-hex-loop bs (- i 1) (cons (cat (hex-nibble hi) (hex-nibble lo)) acc)))))
+
+  ;; Escape a string literal for normalized Alien source output.
+  (def escape-str-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (cat "\"" (bytes-concat (reverse acc)) "\"")
+      (let* ((b (byte s i))
+             (ch (cond
+                   ((= b 34) "\\\"")
+                   ((= b 92) "\\\\")
+                   ((= b 10) "\\n")
+                   ((= b 13) "\\r")
+                   ((= b 9) "\\t")
+                   (t (bytes-byte b)))))
+        (escape-str-loop s (+ i 1) n (cons ch acc)))))
+
+  ;; Join a list of strings with a single separator string.
+  (def join-strs ((xs (list str)) (sep str) (acc (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse acc)))
+      ((null (cdr xs)) (bytes-concat (reverse (cons (car xs) acc))))
+      (t (join-strs (cdr xs) sep (cons sep (cons (car xs) acc))))))
+
+  ;; Render integers as decimal strings, preserving order.
+  (def ints-to-strs ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (ints-to-strs (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Keys of ks not seen in earlier arms (or earlier in ks): engines test arms in
+  ;; order, so a repeated key is unreachable and native Alien rejects it.
+  (def fresh-case-keys ((ks (list i64)) (seen (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ks) (reverse acc))
+      ((or (int-in-list? (car ks) seen) (int-in-list? (car ks) acc))
+       (fresh-case-keys (cdr ks) seen acc))
+      (t (fresh-case-keys (cdr ks) seen (cons (car ks) acc)))))
+
+  ;; True iff the (tidx . cid) pattern already appeared in seen.
+  (def pat-seen? ((tidx i64) (cid i64) (seen (list (pair i64 i64)))) -> bool
+    (cond
+      ((null seen) nil)
+      ((and (= (car (car seen)) tidx) (= (cdr (car seen)) cid)) t)
+      (t (pat-seen? tidx cid (cdr seen)))))
+
+  ;; Render the module capability mask as a `(caps ...)` form (none when 0).
+  (def emit-caps ((mask i64)) -> (list str)
+    (let ((names (append (if (= (fxand mask (p/AM-CAP-TIMER)) 0) nil (list "timer"))
+                   (append (if (= (fxand mask (p/AM-CAP-LOG)) 0) nil (list "log"))
+                     (append (if (= (fxand mask (p/AM-CAP-HAPTIC)) 0) nil (list "haptic"))
+                       (append (if (= (fxand mask (p/AM-CAP-NET)) 0) nil (list "net"))
+                         (append (if (= (fxand mask (p/AM-CAP-STORAGE)) 0) nil (list "storage"))
+                                 (if (= (fxand mask (p/AM-CAP-NATIVE)) 0) nil (list "native")))))))))
+      (if (null names) nil (list (cat "(caps " (join-strs names " " nil) ")"))))))

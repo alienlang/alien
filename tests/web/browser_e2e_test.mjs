@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tests/web/browser_e2e_test.mjs -- Live full-stack E2E suite for examples/web/alienweb_fullstack.aln
 // Mode 1 (default, zero external deps, Node 24 native WebSocket + fetch + WebAssembly):
-//   Compiles examples/web/alienweb_fullstack.aln (--acr --strict-types -O2) and lib/exp/web/wasm_rpc.aln
+//   Compiles examples/web/alienweb_fullstack.aln (--acr --strict-types -O2) and lib/web/wasm_rpc.aln
 //   (--target wasm32-web), starts the live native server on 127.0.0.1:0, and verifies SSR + XSS escaping,
 //   Profile A CSP, StaticBundle ETag/304 + Wasm serving, 105+ live wasm32-web ALNR v1 binary RPCs (including
 //   61-bit BigInt boundaries & fail-closed errors), live RFC 6455 WebSocket + SSE fanout with Origin gating,
@@ -21,8 +21,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const ALIEN_BIN = path.join(ROOT, "build/alien");
 const FULLSTACK_SRC = path.join(ROOT, "examples/web/alienweb_fullstack.aln");
-const WASM_RPC_SRC = path.join(ROOT, "lib/exp/web/wasm_rpc.aln");
-const BRIDGE_PATH = path.join(ROOT, "lib/exp/web/wasm_bridge.mjs");
+const WASM_RPC_SRC = path.join(ROOT, "lib/web/wasm_rpc.aln");
+const BRIDGE_PATH = path.join(ROOT, "lib/web/wasm_bridge.mjs");
 const USE_CHROMIUM = process.argv.includes("--chromium") || process.env.ALIEN_E2E_CHROMIUM === "1";
 
 const { createAlienRpcWasmClient } = await import(pathToFileURL(BRIDGE_PATH).href);

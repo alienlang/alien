@@ -2,14 +2,14 @@
 ;;; E4M3FN vs F32/BF16/INT8. Each format gets a fresh daemon and its own warm-up.
 ;;; Measures eager RPC latency including synchronization, not device-kernel time.
 ;;; Use ALIEN_ML_FP8_GPU=1 only inside an exclusive GPU allocation.
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.fp8 :as fp)
-(import exp.ml.cuda_quant :as cq)
-(import exp.ml.cuda_graph :as cg)
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.fp8 :as fp)
+(import ml.cuda_quant :as cq)
+(import ml.cuda_graph :as cg)
 
 ;; Describes a timed RPC and its persistent bytes, without storing an effectful closure.
 (struct Case (label str) (weight-bytes i64) (op sym) (handles (list i64)) (prealloc i64) (bf-out bool))

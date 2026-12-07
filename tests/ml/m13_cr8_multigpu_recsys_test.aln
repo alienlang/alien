@@ -8,14 +8,14 @@
 ;;;   4. Overlapped 4-GPU Sharded HSTU+TBE training step parity (FP32 and BF16-comm vs W=1).
 ;;;   5. Zero-byte edge cases, invalid args, comm_stream=1 info, and zero-leak clean shutdown.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.dist_4gpu :as d4)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
-(import exp.ml.recsys_sharded_hstu_4gpu :as rh4)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.cuda_graph :as cg)
+(import ml.recsys_sharded_4gpu :as rs4)
+(import ml.recsys_sharded_hstu_4gpu :as rh4)
 
 ;; Unwraps an (ok . val) result or raises a contextual failure.
 (def- must ((r (pair sym any)) (ctx str)) -> any !io

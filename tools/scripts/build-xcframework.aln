@@ -8,9 +8,9 @@
 ;;;        [--minos-macos <ver>] [--minos-ios <ver>] [--alien <path>] [--lib-dir <dir>] [-O2] [--plan-only | --dry-run]
 ;;;        [--acr] [--gc-size <bytes|K|M|G>] [--slices <csv>] [--emit-swift-package <dir> [--swift-module <Name>]]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as j)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
 
 ;; The three Apple slices packaged into the XCFramework, with their minos option key.
 (def xcf-slices () -> (list (list str))

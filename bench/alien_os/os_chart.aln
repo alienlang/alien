@@ -1,9 +1,9 @@
 ;;; Render benchmark data as an accessible theme-aware SVG, with no filesystem effects.
 (module os_chart
   (export os-svg)
-  (import exp.bench :as b)
-  (import exp.sjson :as json)
-  (import exp.str :as s)
+  (import bench :as b)
+  (import sjson :as json)
+  (import str :as s)
 
   ;; Escape data-derived labels before they become XML text.
   (def- xml ((x str)) -> str

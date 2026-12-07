@@ -3,7 +3,7 @@
 
 /* -------------------------------------------------------------------------
  * Llama-4 (Scout / Maverick) serving kernels (Wave 6): iRoPE attention and the sigmoid top-1 MoE router
- * (lib/exp/ml/llama4_maverick_tp8.aln drives them).
+ * (lib/ml/llama4_maverick_tp8.aln drives them).
  *
  * iRoPE: Llama-4 interleaves chunked-local RoPE layers with global NoPE layers (config no_rope_layers[l] == 1: RoPE).
  *   RoPE layers  rotate q / k as complex pairs (2i, 2i + 1) (transformers' apply_rotary_emb, view_as_complex), apply

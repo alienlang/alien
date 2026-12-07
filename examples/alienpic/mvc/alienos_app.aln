@@ -1,22 +1,22 @@
 ;;; examples/alienpic/mvc/alienos_app.aln -- Universal AlienPic on AlienOS (2-Domain Capability Isolation)
 ;;; Shares alienpic_schema.aln and alienpic_store.aln (AlienDB) verbatim inside two disjoint os-run
-;;; domains via exp.mvc.os: untrusted `app` (rights=3 R|W on /app, send-only TxCap to compositor) and
+;;; domains via mvc.os: untrusted `app` (rights=3 R|W on /app, send-only TxCap to compositor) and
 ;;; separate `compositor` (recv-only RxCap, zero VFS caps).
 ;;; Persists AlienDB snapshot + (last-frame-seq, hit-bindings) via FileCap CAS (<= 65,536 B), moves
 ;;; renderable CompactDisplayFrame (<= 48 cmds, <= 3,900 B) via zero-copy os-send-move, paints RGBA
 ;;; in compositor, and executes a real (frame-seq, hit-idx) click round-trip to like Photo #1!
 
 (import result :as res)
-(import exp.json :as json)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.os :as os)
-(import exp.raster :as raster)
-(import exp.browser.limits :as blim)
-(import exp.browser.paint :as paint)
-(import exp.mvc.core :as core)
-(import exp.mvc.display :as disp)
-(import exp.mvc.os :as mvcos)
+(import json :as json)
+(import db.types :as dbt)
+(import db.store :as st)
+(import os :as os)
+(import raster :as raster)
+(import browser.limits :as blim)
+(import browser.paint :as paint)
+(import mvc.core :as core)
+(import mvc.display :as disp)
+(import mvc.os :as mvcos)
 (import alienpic_schema :as aps)
 (import alienpic_store :as apdb)
 

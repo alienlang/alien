@@ -3,11 +3,11 @@
 (import acr_raft :as raft)
 (import acr_net :as net)
 (import acr_tls :as tls)
-(import exp.sh :as sh)
-(import exp.db.acr_elastic :as el)
-(import exp.db.acr_cdc_durable :as cdc)
-(import exp.db.acr_mtls :as mtls)
-(import exp.db.acr_raft_tcp :as wire)
+(import sh :as sh)
+(import db.acr_elastic :as el)
+(import db.acr_cdc_durable :as cdc)
+(import db.acr_mtls :as mtls)
+(import db.acr_raft_tcp :as wire)
 
 ;; Keep all test disk writes inside an exception-safe scratch directory.
 (def- (in-storage-scratch !e) ((label str) (body (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)

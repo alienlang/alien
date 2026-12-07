@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Pinned, interleaved automata benchmark: Alien, C, Go, Node and Python.
 ;;; Run from the checkout with build/ on PATH: bench/automata/run.aln --cpu N [--rounds 3].
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
 
 ;; Arm prefixes end immediately before the workload and scratch directory arguments.
 (struct Arm (name str) (argv (list str)))

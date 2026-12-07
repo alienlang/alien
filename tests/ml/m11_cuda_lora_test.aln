@@ -3,15 +3,15 @@
 ;;; Compile with build/alien --lib-dir lib --file tests/ml/m11_cuda_lora_test.aln
 ;;; --out-elf <binary>, then run from the worktree under the gpu0 flock with --call main.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_streams :as stream)
-(import exp.ml.cuda_quant :as quant)
-(import exp.ml.cuda_lora :as lora)
-(import exp.ml.cuda_optim :as optim)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.bin_codec :as bc)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_streams :as stream)
+(import ml.cuda_quant :as quant)
+(import ml.cuda_lora :as lora)
+(import ml.cuda_optim :as optim)
 
 ;; Unwraps successful runtime replies and labels errors with the failing operation.
 (def- must ((label str) (result (pair sym any))) -> any

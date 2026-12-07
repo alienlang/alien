@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Usage: ./bench/graphnet/run.aln CPU SCRATCH BASE_LIB_DIR [ROUNDS]
-(import exp.bench :as b)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as json)
+(import bench :as b)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as json)
 
 (struct Arm (name str) (args (list str)) (version str) (alien bool) (graphnet-only bool))
 (struct Work (name str) (fixture str) (digest str) (signature str))
@@ -194,7 +194,7 @@
            (dir (stdout (checked (list (need "mktemp") "-d" (cat (sh/abs-path base) "/run.XXXXXXXX")) "scratch directory")))
            (timer (cat dir "/timer")) (cc (need "cc")) (uptime (need "uptime")))
       (checked (list (nth 2 tools) "-c" cpu (need "true")) "CPU affinity")
-      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../exp_xlang/timer.c")) "wait4 adapter")
+      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
       (checked (list runner "--strict-types" "--caps" "io,fs" (cat src "/fixtures.aln") dir) "fixture generation")
       (let* ((as (arms root src dir (sh/abs-path before))) (start (stdout (checked (list uptime) "uptime")))
              (body (suite (works) as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))

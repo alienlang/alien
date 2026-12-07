@@ -1,11 +1,11 @@
-;;; bench/xlsx/worker.aln -- Compiled -O2 benchmark worker for exp.xlsx (50,000 rows x 12 cols = 600,000+ cells)
+;;; bench/xlsx/worker.aln -- Compiled -O2 benchmark worker for xlsx (50,000 rows x 12 cols = 600,000+ cells)
 ;;; Usage: worker <write|write-l6|read|eval> <xlsx-path> <rows>
 
-(import exp.xlsx :as xlsx)
-(import exp.xlsx_types :as xt)
-(import exp.xlsx_write :as xw)
-(import exp.xlsx_formula :as xf)
-(import exp.crypto :as cr)
+(import xlsx :as xlsx)
+(import xlsx_types :as xt)
+(import xlsx_write :as xw)
+(import xlsx_formula :as xf)
+(import crypto :as cr)
 (import result :as r)
 
 ;; Region lookup table (8 entries).

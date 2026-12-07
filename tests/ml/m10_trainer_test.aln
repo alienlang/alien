@@ -1,26 +1,26 @@
 ;;; tests/ml/m10_trainer_test.aln -- End-to-end verification suite for the production training pipeline
-;;; (lib/exp/ml/trainer_core.aln + lib/exp/ml/trainer.aln).
+;;; (lib/ml/trainer_core.aln + lib/ml/trainer.aln).
 ;;;
 ;;; Verifies:
-;;;   T1: --caps none purity probe on lib/exp/ml/trainer_core.aln
+;;;   T1: --caps none purity probe on lib/ml/trainer_core.aln
 ;;;   T2: All 5 LR schedulers, GradAccumState (accum=4 == full batch < 1e-5), EarlyStopState, manifests
 ;;;   T3: Multi-shard ALNDATA1 dataset (dense + jagged) + async double-buffered AlnDataLoader + seek
 ;;;   T4: Mixed-precision 'bf16 & 'fp16 training + synthetic Inf-grad injection (skip, scale/2, recover) + compiled plan
 ;;;   T5: Exact 6-step vs 3+3 async sharded checkpoint/resume parity (< 1e-6), SHA-256 tamper rejection, JSONL metrics
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.mixed_precision :as mprec)
-(import exp.ml.data :as mdata)
-(import exp.ml.recsys :as rec)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.trainer_core :as tc)
-(import exp.ml.trainer :as tr)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.mixed_precision :as mprec)
+(import ml.data :as mdata)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.trainer_core :as tc)
+(import ml.trainer :as tr)
 
 ;; ---------------------------------------------------------------------------
 ;; Test assertion helpers
@@ -72,17 +72,17 @@
   (assert-allclose-loop label xs ys tol 0))
 
 ;; ---------------------------------------------------------------------------
-;; T1: Pure --caps none probe on lib/exp/ml/trainer_core.aln
+;; T1: Pure --caps none probe on lib/ml/trainer_core.aln
 ;; ---------------------------------------------------------------------------
 
-;; Compiles and executes a minimal --caps none probe importing exp.ml.trainer_core.
+;; Compiles and executes a minimal --caps none probe importing ml.trainer_core.
 (def test-t1-caps-none-probe! () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m10-caps"))
          (res (xa-try
                 (lambda () -> bool
                   (let* ((probe-src (sh/path-join tmpdir "probe_core.aln"))
                          (probe-bin (sh/path-join tmpdir "probe_core_bin"))
-                         (code (cat "(import exp.ml.trainer_core :as tc)\n"
+                         (code (cat "(import ml.trainer_core :as tc)\n"
                                     "(def main () -> i64\n"
                                     "  (let* ((c (tc/lr-cfg-warmup-cosine 0.01 0.001 2 10))\n"
                                     "         (lr (tc/lr-schedule-at c 2))\n"
@@ -99,7 +99,7 @@
                     t))))
          (_rm (sh/rm-rf tmpdir)))
     (if (eq (at res 0) 'ok)
-      (progn (print "  [OK] T1 --caps none purity probe on lib/exp/ml/trainer_core.aln") t)
+      (progn (print "  [OK] T1 --caps none purity probe on lib/ml/trainer_core.aln") t)
       (error (cat "T1 failed: " (str (at res 1)))))))
 
 ;; ---------------------------------------------------------------------------

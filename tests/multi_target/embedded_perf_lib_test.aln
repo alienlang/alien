@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Linux C-ABI regression. Uses EMBEDDED_PERF_SCRATCH when set, or a temporary directory.
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Check for resident or virtual memory growth after warming up the stock 4 MiB library nursery.
 (def- harness () -> str

@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Check XCFramework argument planning everywhere and the Swift lifecycle on Apple Silicon with Xcode.
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as j)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
 
 ;; Record an assertion and print captured subprocess diagnostics only on failure.
 (def- xcf-check ((ok bool) (label str) (r vec)) -> i64 !io

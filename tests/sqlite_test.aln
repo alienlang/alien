@@ -1,0 +1,826 @@
+;;; sqlite unit and fixture suite (pure: --caps none --strict-types). The four fixtures come from C SQLite
+;;; 3.34 through Python's sqlite3 module and are passed with --file-arg, in this order:
+;;;   tests/data/sqlite/fixture.db   512-byte pages, UTF-8: t(id INTEGER PRIMARY KEY, a INT, b TEXT, r REAL) with
+;;;                                  42 rows in a two-level B-tree (row 100 holds a 1200-byte overflowing TEXT and
+;;;                                  INT64_MIN, row -7 INT64_MAX and a subnormal), index t_a, WITHOUT ROWID table
+;;;                                  w(k TEXT PRIMARY KEY, v BLOB), ALTER TABLE ADD COLUMN z TEXT DEFAULT 'zz' and a view
+;;;   tests/data/sqlite/wal.db       512-byte pages in WAL mode: k(id INTEGER PRIMARY KEY, v TEXT) holding (1, 'main')
+;;;   tests/data/sqlite/wal.db-wal   two committed transactions ((2, 'wal-one'), then id 1 -> 'wal-two' and (3, 'x'))
+;;;                                  followed by three uncommitted spilled frames
+;;;   tests/data/sqlite/utf16be.db   1024-byte pages, UTF-16BE: s(t TEXT, n NUMERIC) with an astral character and a
+;;;                                  lone surrogate stored through CAST(x'd83d0041dc00' AS TEXT)
+;;;   tests/data/sqlite/regress.db   512-byte pages: one table per adversarial-review reproducer (a REAL NULL, ON DELETE
+;;;                                  SET DEFAULT clauses, PRIMARY KEY(id, id), folded ADD COLUMN defaults including
+;;;                                  numerified text operands, CURRENT_* defaults, a 4-page overflow chain); expected
+;;;                                  values come from C SQLite 3.34.1
+;;; Hostile variants (cycles, bad pointers, huge varints, truncation, limits) are derived by patching these bytes.
+;;; Run: alien -O2 --strict-types --caps none --lib-dir lib --file tests/sqlite_test.aln --run main
+;;;      --file-arg tests/data/sqlite/fixture.db --file-arg tests/data/sqlite/wal.db
+;;;      --file-arg tests/data/sqlite/wal.db-wal --file-arg tests/data/sqlite/utf16be.db --file-arg tests/data/sqlite/regress.db
+(import result :as res)
+(import sqlite :as sq)
+(import sqlite_record :as sv)
+(import sqlite_hdr :as h)
+(import sqlite_ddl :as ddl)
+(import sqlite_schema :as sc)
+(import sqlite_wal :as wl)
+(import sqlite_num :as nm)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and byte helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a labelled failure when ok is false.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwraps an Ok database or raises with the error.
+(def- db-of ((label str) (r (res/Result sq/SqliteDb str))) -> sq/SqliteDb
+  (match r ((res/Ok db) db) ((res/Err m) (error (cat "FAIL: " label ": " m)))))
+
+;; True when r is an Err whose message contains needle.
+(def- err-with? ((r (res/Result sq/SqliteDb str)) (needle str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err m) (fx>= (string-find m needle 0) 0))))
+
+;; Rows of a scan, raising on Err.
+(def- rows-of ((label str) (r (res/Result (list sv/SqliteRow) str))) -> (list sv/SqliteRow)
+  (match r ((res/Ok rs) rs) ((res/Err m) (error (cat "FAIL: " label ": " m)))))
+
+;; True when a scan result is an Err containing needle.
+(def- scan-err? ((r (res/Result (list sv/SqliteRow) str)) (needle str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err m) (fx>= (string-find m needle 0) 0))))
+
+;; s with byte i replaced by b.
+(def- put-byte ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; s with the low bit of byte i flipped.
+(def- flip ((s str) (i i64)) -> str
+  (put-byte s i (fxxor (byte s i) 1)))
+
+;; s with a big-endian 16-bit value at i.
+(def- put-be16 ((s str) (i i64) (v i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxshr v 8)) (bytes-byte v) (sub s (fx+ i 2) (len s))))
+
+;; s with a big-endian 32-bit value at i.
+(def- put-be32 ((s str) (i i64) (v i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxshr v 24)) (bytes-byte (fxshr v 16)) (bytes-byte (fxshr v 8)) (bytes-byte v) (sub s (fx+ i 4) (len s))))
+
+;; Bytes of a lower-case hex string.
+(def- unhex ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= (fx+ i 1) (len s)) (strbuf-to-str out)
+    (let ((hi (byte s i)) (lo (byte s (fx+ i 1))))
+      (unhex s (fx+ i 2) (strbuf-push-byte! out (fxor (fxshl (if (fx<= hi 57) (fx- hi 48) (fx- hi 87)) 4) (if (fx<= lo 57) (fx- lo 48) (fx- lo 87))))))))
+
+;; Bytes of hex text.
+(def- hx ((s str)) -> str (unhex s 0 (strbuf-new (fx+ 1 (fxshr (len s) 1)))))
+
+;; n copies of byte b.
+(def- rep ((b i64) (n i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (rep b (fx- n 1) (strbuf-push-byte! out b))))
+
+;; True when v is the INTEGER i.
+(def- int? ((v sv/SqliteValue) (i int)) -> bool
+  (match v ((sv/SqlInt x) (= x i)) (_ nil)))
+
+;; True when v is the REAL x (bitwise: -0.0 differs from 0.0).
+(def- real? ((v sv/SqliteValue) (x f64)) -> bool
+  (match v ((sv/SqlReal y) (and (f64= x y) (eq (f64< (f64/ 1.0 x) 0.0) (f64< (f64/ 1.0 y) 0.0)))) (_ nil)))
+
+;; True when v is the TEXT s.
+(def- text? ((v sv/SqliteValue) (s str)) -> bool
+  (match v ((sv/SqlText x) (equal x s)) (_ nil)))
+
+;; True when v is NULL.
+(def- null? ((v sv/SqliteValue)) -> bool
+  (match v ((sv/SqlNull) t) (_ nil)))
+
+;; Values of a row.
+(def- vals ((r sv/SqliteRow)) -> (vec sv/SqliteValue)
+  (sv/sqliterow-values r))
+
+;; ---------------------------------------------------------------------------
+;; Varints, integers and reals
+;; ---------------------------------------------------------------------------
+
+;; SQLite varint encoding of the unsigned 64-bit pattern of x (reference encoder for round trips).
+(def- enc-varint ((x int)) -> str
+  (bind ((hi i64) (lo i64)) (h/int64-hi-lo x)
+    (if (fx>= hi 16777216)
+      (cat (enc-hi7 (fxor (fxshl hi 24) (fxshr lo 8)) 8 nil) (bytes-byte (fxand lo 255)))
+      (enc-small (fxor (fxshl hi 32) lo)))))
+
+;; Eight 7-bit groups (each with the continuation bit) of a 56-bit value, most significant first.
+(def- enc-hi7 ((v i64) (n i64) (acc (list str))) -> str
+  (if (fx= n 0) (bytes-concat acc) (enc-hi7 (fxshr v 7) (fx- n 1) (cons (bytes-byte (fxor 128 (fxand v 127))) acc))))
+
+;; Minimal varint of a value below 2^56.
+(def- enc-small ((v i64)) -> str
+  (enc-small-loop (fxshr v 7) (list (bytes-byte (fxand v 127)))))
+
+;; Prepends continuation groups.
+(def- enc-small-loop ((v i64) (acc (list str))) -> str
+  (if (fx= v 0) (bytes-concat acc) (enc-small-loop (fxshr v 7) (cons (bytes-byte (fxor 128 (fxand v 127))) acc))))
+
+;; Decodes s as one varint and requires value x consuming all bytes.
+(def- varint-is? ((s str) (x int)) -> bool
+  (bind ((v int) (q i64)) (h/varint s 0 (len s)) (and (= v x) (fx= q (len s)))))
+
+;; Varint decoding, round trips across every length, truncation and saturation.
+(def- test-varints () -> bool
+  (and (check "varint 0" (varint-is? (hx "00") 0))
+       (check "varint 127" (varint-is? (hx "7f") 127))
+       (check "varint 128" (varint-is? (hx "8100") 128))
+       (check "varint 16383" (varint-is? (hx "ff7f") 16383))
+       (check "varint 9-byte -1" (varint-is? (hx "ffffffffffffffffff") -1))
+       (check "varint 9-byte non-canonical 1" (varint-is? (hx "808080808080808001") 1))
+       (check "varint INT64_MIN" (varint-is? (hx "c08080808080808000") -9223372036854775808))
+       (check "varint INT64_MAX" (varint-is? (hx "bfffffffffffffffff") 9223372036854775807))
+       (check "varint round trips" (round-trips (list 0 1 127 128 240 2287 67823 16777215 16777216 4294967295 72057594037927935
+                                                      72057594037927936 1152921504606846975 1152921504606846976 1152921504606846977
+                                                      9223372036854775807 -9223372036854775808 -1 -2 -1152921504606846977)))
+       (check "varint truncated" (bind ((v int) (q i64)) (h/varint (hx "8180") 0 2) (fx= q -1)))
+       (check "varint empty" (bind ((v int) (q i64)) (h/varint "" 0 0) (fx= q -1)))
+       (check "varint-size saturates" (bind ((v i64) (q i64)) (h/varint-size (hx "ffffffffffffffffff") 0 9) (and (fx= v 140737488355328) (fx= q 9))))
+       (check "varint-size small" (bind ((v i64) (q i64)) (h/varint-size (hx "8f7f") 0 2) (fx= v 2047)))))
+
+;; Every value of xs survives encode then decode.
+(def- round-trips ((xs (list int))) -> bool
+  (or (null xs) (and (varint-is? (enc-varint (car xs)) (car xs)) (round-trips (cdr xs)))))
+
+;; IEEE-754 bit patterns to f64 and correctly rounded int64 to f64.
+(def- test-reals () -> bool
+  (let ((tab (h/pow2-table)) (inf (f64/ 1.0 0.0)))
+    (and (check "bits 0" (real? (sv/SqlReal (h/f64-from-bits tab 0 0)) 0.0))
+         (check "bits -0" (real? (sv/SqlReal (h/f64-from-bits tab 2147483648 0)) (f64* 0.0 -1.0)))
+         (check "bits +inf" (f64= (h/f64-from-bits tab 2146435072 0) inf))
+         (check "bits -inf" (f64= (h/f64-from-bits tab 4293918720 0) (f64* inf -1.0)))
+         (check "bits nan" (let ((x (h/f64-from-bits tab 2146959360 0))) (not (f64= x x))))
+         (check "bits min subnormal" (f64= (h/f64-from-bits tab 0 1) 4.9e-324))
+         (check "bits max subnormal" (f64= (h/f64-from-bits tab 1048575 4294967295) 2.225073858507201e-308))
+         (check "bits max normal" (f64= (h/f64-from-bits tab 2146435071 4294967295) 1.7976931348623157e308))
+         (check "bits 1.0" (f64= (h/f64-from-bits tab 1072693248 0) 1.0))
+         (check "bits pi" (f64= (h/f64-from-bits tab 1074340347 1413754136) 3.141592653589793))
+         (check "int->f64 2^53+1 ties to even" (f64= (h/int-to-f64 tab 9007199254740993) 9007199254740992.0))
+         (check "int->f64 2^53+3" (f64= (h/int-to-f64 tab 9007199254740995) 9007199254740996.0))
+         (check "int->f64 INT64_MAX" (f64= (h/int-to-f64 tab 9223372036854775807) 9.223372036854775807e18))
+         (check "int->f64 INT64_MIN" (f64= (h/int-to-f64 tab -9223372036854775808) -9.223372036854775807e18))
+         (check "int->f64 -(2^53+1)" (f64= (h/int-to-f64 tab -9007199254740993) -9007199254740992.0))
+         (check "int->f64 2^62+1025 rounds down" (f64= (h/int-to-f64 tab 4611686018427388929) 4611686018427388928.0))
+         (check "int->f64 2^62+1537 rounds up" (f64= (h/int-to-f64 tab 4611686018427389441) 4611686018427389952.0))
+         (check "int->f64 2^62+1536 ties to even" (f64= (h/int-to-f64 tab 4611686018427389440) 4611686018427389952.0))
+         (check "int->f64 2^62+512 ties to even" (f64= (h/int-to-f64 tab 4611686018427388416) 4611686018427387904.0))
+         (check "int64-of extremes" (and (= (h/int64-of 2147483648 0) -9223372036854775808) (= (h/int64-of 2147483647 4294967295) 9223372036854775807)
+                                         (= (h/int64-of 4294967295 4294967295) -1) (= (h/int64-of 268435456 0) 1152921504606846976))))))
+
+;; UTF-16LE/BE to UTF-8 exactly as SQLite translates, including unpaired surrogates and odd lengths.
+(def- test-utf16 () -> bool
+  (let ((le (lambda ((s str)) -> str (let ((r (sv/utf16-to-utf8 s 0 (len s) nil))) (if (null r) "<nil>" r))))
+        (be (lambda ((s str)) -> str (let ((r (sv/utf16-to-utf8 s 0 (len s) t))) (if (null r) "<nil>" r)))))
+    (and (check "utf16 ascii" (equal (le (hx "41004200")) "AB"))
+         (check "utf16 2-byte" (equal (le (hx "e900")) (hx "c3a9")))
+         (check "utf16 3-byte" (equal (be (hx "20ac")) (hx "e282ac")))
+         (check "utf16 surrogate pair" (equal (le (hx "3dd800de")) (hx "f09f9880")))
+         (check "utf16 lone high at end" (equal (le (hx "410000d8")) (cat "A" (hx "eda080"))))
+         (check "utf16 lone high" (equal (be (hx "d800")) (hx "eda080")))
+         (check "utf16 low then letter combines" (equal (le (hx "00dc4100")) (hx "f0908181")))
+         (check "utf16 odd byte dropped" (equal (le (hx "410042")) "A"))
+         (check "utf16 nul" (equal (le (hx "0000")) (bytes-byte 0)))
+         (check "utf16 empty" (equal (be "") "")))))
+
+;; Decoded fields of a hand-built record under a field limit (nil when rejected).
+(def- rec ((hexrec str) (maxn i64)) -> (? (vec sv/SqliteValue))
+  (let* ((lm (sq/sqlite-limits 64 100 67108864 1000 1000 1000000 1000 1000 maxn 1000))
+         (pg (h/make-pager "" "" (i64-vec-make 0 0) 512 512 0 0 1 1 (h/pow2-table) lm (map) (i64-vec-make 0 0)))
+         (r (hx hexrec)))
+    (sv/decode-fields (sv/dec-of pg) r 0 (len r))))
+
+;; Record format: every serial type, short and long headers, and corrupt size fields.
+(def- test-records () -> bool
+  (and (check "record int widths" (let ((v (rec "07010203040506ff7ffffff800000000017fffffffffff8000000000000000" 100)))
+                                    (and (not (null v)) (int? (at v 0) -1) (int? (at v 1) 32767) (int? (at v 2) -2048) (int? (at v 3) 1)
+                                         (int? (at v 4) 140737488355327) (int? (at v 5) -9223372036854775808))))
+       (check "record 0/1/null/reserved" (let ((v (rec "0600080a0b09" 100))) (and (not (null v)) (null? (at v 0)) (int? (at v 1) 0) (null? (at v 2)) (null? (at v 3)) (int? (at v 4) 1))))
+       (check "record empty blob and text" (let ((v (rec "030c0d" 100))) (and (not (null v)) (text? (at v 1) "") (match (at v 0) ((sv/SqlBlob b) (fx= (len b) 0)) (_ nil)))))
+       (check "record real" (let ((v (rec "0207400921fb54442d18" 100))) (and (not (null v)) (real? (at v 0) 3.141592653589793))))
+       (check "record field limit" (and (not (null (rec "050101010101020304" 4))) (null (rec "050101010101020304" 3))))
+       (check "record zero fields" (let ((v (rec "01" 100))) (and (not (null v)) (fx= (len v) 0))))
+       (check "record header size 0" (null (rec "00" 100)))
+       (check "record header past payload" (null (rec "0901" 100)))
+       (check "record body too long" (null (rec "020101ff" 100)))
+       (check "record body too short" (null (rec "030101ff" 100)))
+       (check "record truncated serial varint" (null (rec "0281" 100)))
+       (check "record huge serial type" (null (rec "0a8fffffffffffffff7f" 100)))
+       (check "record header bound" (null (rec (cat "8680" "04") 100)))))
+
+;; ---------------------------------------------------------------------------
+;; Header, schema SQL and affinity
+;; ---------------------------------------------------------------------------
+
+;; Header validation rules on a real header and patched variants.
+(def- test-header ((fx str)) -> bool
+  (let ((ok? (lambda ((s str)) -> bool (match (h/parse-header s 0) ((res/Ok _) t) ((res/Err _) nil)))))
+    (and (check "header parses" (match (h/parse-header fx 0)
+                                  ((res/Ok hd) (and (fx= (h/sqliteheader-page-size hd) 512) (fx= (h/sqliteheader-encoding hd) 1)
+                                                    (fx= (h/sqliteheader-usable-size hd) 512) (fx= (h/sqliteheader-schema-format hd) 4)))
+                                  ((res/Err _) nil)))
+         (check "page size 1 means 65536" (fx= (h/raw-page-size (put-be16 fx 16 1) 0) 65536))
+         (check "page size 65536 header accepted" (ok? (put-be16 fx 16 1)))
+         (check "bad magic" (not (ok? (put-byte fx 0 115))))
+         (check "page size 256" (not (ok? (put-be16 fx 16 256))))
+         (check "page size not power of two" (not (ok? (put-be16 fx 16 768))))
+         (check "read version 3" (not (ok? (put-byte fx 19 3))))
+         (check "usable below 480" (not (ok? (put-byte fx 20 33))))
+         (check "usable 480 accepted" (ok? (put-byte fx 20 32)))
+         (check "bad payload fraction" (not (ok? (put-byte fx 21 65))))
+         (check "schema format 5" (not (ok? (put-be32 fx 44 5))))
+         (check "short header" (not (ok? (sub fx 0 99))))
+         (check "lock-byte page numbers" (and (fx= (h/lock-page-of 512) 2097153) (fx= (h/lock-page-of 4096) 262145) (fx= (h/lock-page-of 65536) 16385))))))
+
+;; Affinity of a declared type, compared with SQLite's rules.
+(def- aff ((decl str)) -> str
+  (ddl/affinity-name (ddl/affinity-of decl)))
+
+;; sqlite3AffinityType rules, including the substring quirks.
+(def- test-affinity () -> bool
+  (and (check "aff INT" (equal (aff "INT") "INTEGER")) (check "aff TINYINT" (equal (aff "tinyint") "INTEGER"))
+       (check "aff UNSIGNED BIG INT" (equal (aff "UNSIGNED BIG INT") "INTEGER"))
+       (check "aff VARCHAR(255)" (equal (aff "VARCHAR(255)") "TEXT")) (check "aff NCHAR" (equal (aff "NCHAR(5)") "TEXT"))
+       (check "aff CLOB" (equal (aff "CLOB") "TEXT")) (check "aff BLOB" (equal (aff "BLOB") "BLOB")) (check "aff none" (equal (aff "") "BLOB"))
+       (check "aff REAL" (equal (aff "REAL") "REAL")) (check "aff DOUBLE PRECISION" (equal (aff "DOUBLE PRECISION") "REAL"))
+       (check "aff FLOAT" (equal (aff "FLOAT") "REAL")) (check "aff NUMERIC" (equal (aff "NUMERIC") "NUMERIC"))
+       (check "aff DECIMAL(10,5)" (equal (aff "DECIMAL(10,5)") "NUMERIC")) (check "aff BOOLEAN" (equal (aff "BOOLEAN") "NUMERIC"))
+       (check "aff FLOATING POINT is INTEGER" (equal (aff "FLOATING POINT") "INTEGER"))
+       (check "aff STRING is NUMERIC" (equal (aff "STRING") "NUMERIC"))
+       (check "aff BLOBREAL is BLOB" (equal (aff "REALBLOB") "BLOB")) (check "aff TEXTBLOB is TEXT" (equal (aff "TEXTBLOB") "TEXT"))
+       (check "aff CHARINT is INTEGER" (equal (aff "CHARINT") "INTEGER"))))
+
+;; Default value of a one-column table's column under its declared type.
+(def- dflt ((coldef str)) -> sv/SqliteValue
+  (match (ddl/parse-create-table (cat "CREATE TABLE x(" coldef ")"))
+    ((res/Ok td) (let ((c (car (ddl/tabledef-cols td)))) (ddl/default-value (ddl/coldef-default c) (ddl/affinity-of (ddl/coldef-decl c)))))
+    ((res/Err m) (sv/SqlBlob m))))
+
+;; CREATE TABLE parsing: names, IPK detection, WITHOUT ROWID, defaults with affinity, numeric text.
+(def- test-ddl () -> bool
+  (let ((ipk (lambda ((sql str)) -> i64
+               (match (ddl/parse-create-table sql)
+                 ((res/Ok td) (td-ipk td))
+                 ((res/Err _) -99)))))
+    (and (check "ipk column" (fx= (ipk "CREATE TABLE x(a, id INTEGER PRIMARY KEY)") 1))
+         (check "ipk lower case" (fx= (ipk "create table x(id integer primary key autoincrement, b)") 0))
+         (check "ipk desc column constraint is not an alias" (fx= (ipk "CREATE TABLE x(id INTEGER PRIMARY KEY DESC)") -1))
+         (check "ipk desc table constraint is an alias" (fx= (ipk "CREATE TABLE x(id integer, b, PRIMARY KEY(id DESC))") 0))
+         (check "INT is not an alias" (fx= (ipk "CREATE TABLE x(id INT PRIMARY KEY)") -1))
+         (check "INTEGER(8) is not an alias" (fx= (ipk "CREATE TABLE x(id INTEGER(8) PRIMARY KEY)") -1))
+         (check "composite key has no alias" (fx= (ipk "CREATE TABLE x(a INTEGER, b, PRIMARY KEY(a, b))") -1))
+         (check "without rowid has no alias" (fx= (ipk "CREATE TABLE x(id INTEGER PRIMARY KEY, b) WITHOUT ROWID") -1))
+         (check "quoted names" (match (ddl/parse-create-table "CREATE TABLE \"a b\"([c d] text, `e``f` int, 'g' /* c */ blob -- x\n)")
+                                 ((res/Ok td) (and (equal (ddl/tabledef-name td) "a b")
+                                                   (equal (names (ddl/tabledef-cols td) nil) (list "c d" "e`f" "g"))))
+                                 ((res/Err _) nil)))
+         (check "default int" (int? (dflt "a INTEGER DEFAULT 42") 42))
+         (check "default string numeric affinity" (int? (dflt "a INTEGER DEFAULT '42'") 42))
+         (check "default string stays text" (text? (dflt "a INTEGER DEFAULT 'abc'") "abc"))
+         (check "default float on text keeps token" (text? (dflt "a TEXT DEFAULT 1.50") "1.50"))
+         (check "default negative on text" (text? (dflt "a TEXT DEFAULT -7") "-7"))
+         (check "default blob" (match (dflt "a DEFAULT x'00ff'") ((sv/SqlBlob b) (equal b (hx "00ff"))) (_ nil)))
+         (check "default true" (int? (dflt "a DEFAULT TRUE") 1))
+         (check "default null" (null? (dflt "a DEFAULT NULL")))
+         (check "default expression is not folded" (null? (dflt "a DEFAULT (1 + 2)")))
+         (check "default number under blob affinity" (int? (dflt "a DEFAULT 1e2") 100))
+         (check "default real string under real" (real? (dflt "a REAL DEFAULT '2.5'") 2.5))
+         (check "text-to-number" (and (int? (num " 12 ") 12) (int? (num "1.0") 1) (real? (num "1.5") 1.5) (real? (num "1e400") (f64/ 1.0 0.0))
+                                      (null (ddl/text-to-number "abc")) (null (ddl/text-to-number "")) (null (ddl/text-to-number "1e"))
+                                      (real? (num "9223372036854775808") 9.223372036854775807e18) (int? (num "-9223372036854775808") -9223372036854775808))))))
+
+;; Numeric value of text (NULL when not numeric).
+(def- num ((s str)) -> sv/SqliteValue
+  (let ((v (ddl/text-to-number s))) (if (null v) (sv/SqlNull) v)))
+
+;; Column names in order.
+(def- names ((cs (list ddl/ColDef)) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (names (cdr cs) (cons (ddl/coldef-name (car cs)) acc))))
+
+;; INTEGER PRIMARY KEY column of a parsed table, via the schema reader's rules.
+(def- td-ipk ((td ddl/TableDef)) -> i64
+  (let ((cols (ddl/tabledef-cols td)))
+    (if (ddl/tabledef-without-rowid td) -1
+      (let ((keys (if (pairp (ddl/tabledef-pk td)) (ddl/tabledef-pk td) (pk-names cols nil))))
+        (if (not (fx= (length keys) 1)) -1
+          (let ((i (col-pos cols (car keys) 0)))
+            (if (and (fx>= i 0) (ddl/ci= (ddl/coldef-decl (nth i cols)) "INTEGER")
+                     (or (pairp (ddl/tabledef-pk td)) (not (fx= (ddl/coldef-pk (nth i cols)) 2))))
+              i -1)))))))
+
+;; Names of columns with a PRIMARY KEY column constraint.
+(def- pk-names ((cs (list ddl/ColDef)) (acc (list str))) -> (list str)
+  (cond ((null cs) (reverse acc))
+        ((fx> (ddl/coldef-pk (car cs)) 0) (pk-names (cdr cs) (cons (ddl/coldef-name (car cs)) acc)))
+        (t (pk-names (cdr cs) acc))))
+
+;; Index of the column named n, or -1.
+(def- col-pos ((cs (list ddl/ColDef)) (n str) (i i64)) -> i64
+  (cond ((null cs) -1) ((ddl/ci= (ddl/coldef-name (car cs)) n) i) (t (col-pos (cdr cs) n (fx+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; The fixture database
+;; ---------------------------------------------------------------------------
+
+;; Row of table t with the given rowid in a scan.
+(def- find-row ((rs (list sv/SqliteRow)) (rid int)) -> (? sv/SqliteRow)
+  (cond ((null rs) nil) ((let ((r (sv/sqliterow-rowid (car rs)))) (and (not (null r)) (= r rid))) (car rs)) (t (find-row (cdr rs) rid))))
+
+;; Metadata, scans, projections, lookups, indexes and WITHOUT ROWID order on fixture.db.
+(def- test-fixture ((fx str)) -> bool
+  (let* ((db (db-of "open fixture" (sq/sqlite-open fx)))
+         (rows (rows-of "scan t" (sq/sqlite-scan-table db "t")))
+         (first (car rows)) (r1 (find-row rows 1)) (r2 (find-row rows 2)) (r100 (find-row rows 100)) (r41 (find-row rows 41)))
+    (and (check "page size and count" (and (fx= (sq/sqlite-page-size db) 512) (fx= (sq/sqlite-page-count db) 9)))
+         (check "encoding" (equal (sq/sqlite-encoding-name db) "UTF-8"))
+         (check "tables" (equal (sq/sqlite-tables db) (list "t" "w")))
+         (check "indexes" (equal (sq/sqlite-indexes db) (list "t_a")))
+         (check "schema entries" (fx= (length (sq/sqlite-schema db)) 4))
+         (check "columns" (match (sq/sqlite-table-columns db "T") ((res/Ok cs) (equal cs (list "id" "a" "b" "r" "z"))) (_ nil)))
+         (check "table info" (match (sq/sqlite-table-info db "t")
+                               ((res/Ok tb) (and (fx= (sc/sqlitetable-ipk tb) 0) (not (sc/sqlitetable-without-rowid tb))
+                                                 (equal (sc/sqlitecolumn-affinity (at (sc/sqlitetable-columns tb) 3)) "REAL")
+                                                 (text? (sc/sqlitecolumn-default (at (sc/sqlitetable-columns tb) 4)) "zz")))
+                               (_ nil)))
+         (check "row count" (and (fx= (length rows) 43) (match (sq/sqlite-count db "t") ((res/Ok n) (fx= n 43)) (_ nil))))
+         (check "rowid order starts at -7" (let ((v (vals first))) (and (int? (at v 0) -7) (int? (at v 1) 9223372036854775807) (null? (at v 2))
+                                                                         (real? (at v 3) 1e-310) (text? (at v 4) "zz"))))
+         (check "REAL affinity and ADD COLUMN default" (and (not (null r1)) (let ((v (vals r1))) (and (int? (at v 1) -49) (text? (at v 2) "row01") (real? (at v 3) 1.0) (text? (at v 4) "zz")))))
+         (check "real 2.5" (and (not (null r2)) (real? (at (vals r2) 3) 2.5)))
+         (check "overflow row" (and (not (null r100)) (let ((v (vals r100))) (and (int? (at v 1) -9223372036854775808) (text? (at v 2) (rep 66 1200 (strbuf-new 1200)))
+                                                                                  (real? (at v 3) 0.0)))))
+         (check "explicit NULL beats default" (and (not (null r41)) (null? (at (vals r41) 4)) (real? (at (vals r41) 3) 2.0)))
+         (test-fixture-access db rows))))
+
+;; Lookups, caps, projections, cursors, indexes and the WITHOUT ROWID table of fixture.db.
+(def- test-fixture-access ((db sq/SqliteDb) (rows (list sv/SqliteRow))) -> bool
+  (and (check "lookup hits" (and (lookup-is? db 1 "row01") (lookup-is? db 41 "late") (lookup-is? db 2 "row02")
+                                 (match (sq/sqlite-get-rowid db "t" 100) ((res/Ok r) (not (null r))) (_ nil))))
+       (check "lookup misses" (and (lookup-miss? db 0) (lookup-miss? db 42) (lookup-miss? db 9223372036854775807) (lookup-miss? db -9223372036854775808)))
+       (check "row cap" (fx= (length (rows-of "cap" (sq/sqlite-scan-table-opts db "t" (sq/make-sqlitescan 3 nil)))) 3))
+       (check "projection" (let ((r (car (rows-of "proj" (sq/sqlite-scan-table-opts db "t" (sq/make-sqlitescan 1 (list "b" "ID" "z")))))))
+                             (and (fx= (len (vals r)) 3) (null? (at (vals r) 0)) (int? (at (vals r) 1) -7) (text? (at (vals r) 2) "zz"))))
+       (check "unknown column" (scan-err? (sq/sqlite-scan-table-opts db "t" (sq/make-sqlitescan -1 (list "nope"))) "no such column"))
+       (check "unknown table" (scan-err? (sq/sqlite-scan-table db "missing") "no such table"))
+       (check "fold sum" (match (sq/sqlite-fold-table db "t" 0 (lambda ((acc i64) (r sv/SqliteRow)) -> i64 (fx+ acc (len (vals r)))))
+                           ((res/Ok n) (fx= n 215)) (_ nil)))
+       (check "cursor equals rows" (match (sq/sqlite-fold-cursor db "t" rows cursor-matches)
+                                     ((res/Ok rest) (null rest)) (_ nil)))
+       (check "cursor typed reads" (match (sq/sqlite-fold-cursor db "t" 0 cursor-sum) ((res/Ok n) (fx> n 0)) (_ nil)))
+       (check "projected cursor equals projected rows"
+              (let ((opts (sq/make-sqlitescan 50 (list "r" "z" "id" "b"))))
+                (match (sq/sqlite-fold-cursor-opts db "t" opts (rows-of "proj all" (sq/sqlite-scan-table-opts db "t" opts)) cursor-matches)
+                  ((res/Ok rest) (null rest)) (_ nil))))
+       (check "cursor out-of-range columns" (match (sq/sqlite-fold-cursor db "t" 0 (lambda ((n i64) (cu sv/SqliteCursor)) -> i64
+                                                                                   (if (and (sq/sqlite-cursor-null? cu 99) (sq/sqlite-cursor-null? cu -1)
+                                                                                            (= (sq/sqlite-cursor-int cu 99 7) 7) (fx= (sq/sqlite-cursor-bytes cu 99) -1)
+                                                                                            (fx= (sq/sqlite-cursor-count cu) 5))
+                                                                                     (fx+ n 1) n)))
+                                              ((res/Ok n) (fx= n 43)) (_ nil)))
+       (check "index entries in key order" (match (sq/sqlite-scan-index db "t_a")
+                                             ((res/Ok es) (and (fx= (length es) 43) (int? (at (car es) 0) -9223372036854775808) (int? (at (car es) 1) 100)
+                                                               (int? (at (car (reverse es)) 0) 9223372036854775807)))
+                                             (_ nil)))
+       (check "index count" (match (sq/sqlite-count db "t_a") ((res/Ok n) (fx= n 43)) (_ nil)))
+       (check "unknown index" (match (sq/sqlite-scan-index db "nope") ((res/Ok _) nil) ((res/Err _) t)))
+       (check "without rowid key order" (let ((ws (rows-of "w" (sq/sqlite-scan-table db "w"))))
+                                          (and (equal (keys ws nil) (list "apple" "fig" "kiwi" "pear")) (null (sv/sqliterow-rowid (car ws)))
+                                               (match (at (vals (car ws)) 1) ((sv/SqlBlob b) (equal b "elppa")) (_ nil)))))
+       (check "without rowid has no rowid lookup" (match (sq/sqlite-get-rowid db "w" 1) ((res/Ok _) nil) ((res/Err _) t)))
+       (check "schema table" (fx= (length (rows-of "master" (sq/sqlite-scan-table db "sqlite_master"))) 4))
+       (check "value helpers" (and (eq (sq/sqlite-value-kind (sv/SqlBlob "")) 'blob) (equal (sq/sqlite-value-str (sv/SqlBlob (hx "00ff"))) "X'00FF'")
+                                   (equal (sq/sqlite-value-str (sv/SqlNull)) "NULL") (= (sq/sqlite-value-int (sv/SqlInt 5)) 5)))))
+
+;; True when rowid k of t has TEXT b.
+(def- lookup-is? ((db sq/SqliteDb) (k int) (b str)) -> bool
+  (match (sq/sqlite-get-rowid db "t" k) ((res/Ok r) (and (not (null r)) (text? (at (vals r) 2) b) (int? (at (vals r) 0) k))) (_ nil)))
+
+;; True when rowid k of t is absent.
+(def- lookup-miss? ((db sq/SqliteDb) (k int)) -> bool
+  (match (sq/sqlite-get-rowid db "t" k) ((res/Ok r) (null r)) (_ nil)))
+
+;; First-column text of each row.
+(def- keys ((rs (list sv/SqliteRow)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (keys (cdr rs) (cons (match (at (vals (car rs)) 0) ((sv/SqlText s) s) (_ "?")) acc))))
+
+;; Consumes the next expected row when every cursor column equals it (the rest of the list, else a marker).
+(def- cursor-matches ((rest (list sv/SqliteRow)) (cu sv/SqliteCursor)) -> (list sv/SqliteRow)
+  (if (and (pairp rest) (equal (sq/sqlite-cursor-values cu) (vals (car rest))) (equal (sq/sqlite-cursor-rowid cu) (sv/sqliterow-rowid (car rest))))
+    (cdr rest)
+    (list (car rest) (car rest))))
+
+;; Sum over typed cursor reads (exercises int, real, bytes, null and text accessors).
+(def- cursor-sum ((acc i64) (cu sv/SqliteCursor)) -> i64
+  (let ((a (sq/sqlite-cursor-int cu 1 0)) (r (sq/sqlite-cursor-real cu 3 -1.0)) (t2 (sq/sqlite-cursor-text cu 2)))
+    (fx+ acc (fx+ (if (fixnump a) (fxand a 1) 1) (fx+ (if (f64> r 0.0) 1 0) (fx+ (if (null t2) 0 (len t2)) (if (sq/sqlite-cursor-null? cu 4) 1 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; WAL and UTF-16
+;; ---------------------------------------------------------------------------
+
+;; Second-column texts of table k, in rowid order.
+(def- k-texts ((db sq/SqliteDb)) -> (list str)
+  (match (sq/sqlite-scan-table db "k")
+    ((res/Ok rs) (map-texts rs nil))
+    ((res/Err m) (list m))))
+
+;; Column-1 texts of rows.
+(def- map-texts ((rs (list sv/SqliteRow)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (map-texts (cdr rs) (cons (match (at (vals (car rs)) 1) ((sv/SqlText s) s) (_ "?")) acc))))
+
+;; WAL header with its checksum recomputed (little-endian words, magic 0x377f0682).
+(def- rehash-wal ((w str)) -> str
+  (bind ((a i64) (b i64)) (le-checksum w 0 24 0 0) (put-be32 (put-be32 w 24 a) 28 b)))
+
+;; walChecksumBytes over little-endian words of [p, end).
+(def- le-checksum ((s str) (p i64) (end i64) (s0 i64) (s1 i64)) -> (values i64 i64)
+  (if (fx>= p end) (values s0 s1)
+    (let* ((a (fxand (fx+ (fx+ s0 (bytes-u32-at s p)) s1) 4294967295)) (b (fxand (fx+ (fx+ s1 (bytes-u32-at s (fx+ p 4))) a) 4294967295)))
+      (le-checksum s (fx+ p 8) end a b))))
+
+;; WAL overlay, commit boundaries, checksum stop, truncation, ignored and rejected headers.
+(def- test-wal ((wdb str) (wal str)) -> bool
+  (let ((with (lambda ((w str)) -> (list str) (match (sq/sqlite-open-with-wal wdb w) ((res/Ok db) (k-texts db)) ((res/Err m) (list m))))))
+    (and (check "main file only" (equal (k-texts (db-of "wal main" (sq/sqlite-open wdb))) (list "main")))
+         (check "committed overlay" (equal (with wal) (list "wal-two" "wal-one" "x")))
+         (check "wal info" (match (sq/sqlite-open-with-wal wdb wal)
+                             ((res/Ok db) (let ((wi (sq/sqlite-wal-info db)))
+                                            (and (wl/walinfo-valid wi) (fx= (wl/walinfo-frames wi) 5) (fx= (wl/walinfo-valid-frames wi) 5)
+                                                 (fx= (wl/walinfo-committed-frames wi) 2) (fx= (wl/walinfo-db-pages wi) 2) (fx= (sq/sqlite-page-count db) 2))))
+                             (_ nil)))
+         (check "checksum stop after frame 0" (equal (with (flip wal (fx+ (wl/frame-offset 512 1) 100))) (list "main" "wal-one")))
+         (check "salt mismatch stops" (equal (with (flip wal (fx+ (wl/frame-offset 512 1) 9))) (list "main" "wal-one")))
+         (check "truncated second frame" (equal (with (sub wal 0 (fx+ (wl/frame-offset 512 1) 100))) (list "main" "wal-one")))
+         (check "bad magic ignored" (equal (with (flip wal 0)) (list "main")))
+         (check "bad header checksum ignored" (equal (with (flip wal 25)) (list "main")))
+         (check "empty wal" (equal (with "") (list "main")))
+         (check "unknown version rejected" (err-with? (sq/sqlite-open-with-wal wdb (rehash-wal (put-be32 wal 4 3007001))) "WAL format version"))
+         (check "page size field alone invalidates frames" (equal (with (rehash-wal (put-be32 wal 8 1024))) (list "main")))
+         (check "page size mismatch rejected" (err-with? (sq/sqlite-open-with-wal wdb (wal-of 1024 (list (make-fr 1 1 (rep 0 1024 (strbuf-new 1024)))))) "WAL page size")))))
+
+;; Four big-endian bytes of v.
+(def- be32-str ((v i64)) -> str
+  (cat (bytes-byte (fxshr v 24)) (bytes-byte (fxshr v 16)) (bytes-byte (fxshr v 8)) (bytes-byte v)))
+
+;; A WAL frame to build: page number, database size after commit (0 inside a transaction) and page bytes.
+(struct Fr (pgno i64) (commit i64) (data str))
+
+;; A valid WAL (little-endian checksums, salts 17 and 34) of page size ps holding frames in order.
+(def- wal-of ((ps i64) (frames (list Fr))) -> str
+  (let ((hdr (rehash-wal (cat (be32-str 931071618) (be32-str 3007000) (be32-str ps) (be32-str 0) (be32-str 17) (be32-str 34)
+                              (be32-str 0) (be32-str 0)))))
+    (bind ((a i64) (b i64)) (le-checksum hdr 0 24 0 0)
+      (wal-frames-of frames a b (list hdr)))))
+
+;; Appends frames, continuing the running checksum (s0, s1).
+(def- wal-frames-of ((frames (list Fr)) (s0 i64) (s1 i64) (acc (list str))) -> str
+  (if (null frames) (bytes-concat (reverse acc))
+    (let* ((f (car frames)) (fh (cat (be32-str (fr-pgno f)) (be32-str (fr-commit f)) (be32-str 17) (be32-str 34))))
+      (bind ((c i64) (d i64)) (le-checksum fh 0 8 s0 s1)
+        (bind ((e i64) (g i64)) (le-checksum (fr-data f) 0 (len (fr-data f)) c d)
+          (wal-frames-of (cdr frames) e g (cons (cat fh (be32-str e) (be32-str g) (fr-data f)) acc)))))))
+
+;; A 512-byte interior table page with no cells and the given right child.
+(def- interior-512 ((right i64)) -> str
+  (cat (bytes-byte 5) (rep 0 6 (strbuf-new 8)) (bytes-byte 0) (be32-str right) (rep 0 500 (strbuf-new 512))))
+
+;; UTF-16BE text decoding through a real database.
+(def- test-utf16-db ((u16 str)) -> bool
+  (let* ((db (db-of "open utf16be" (sq/sqlite-open u16))) (rs (rows-of "scan s" (sq/sqlite-scan-table db "s"))))
+    (and (check "utf16 encoding" (equal (sq/sqlite-encoding-name db) "UTF-16be"))
+         (check "utf16 astral" (and (text? (at (vals (car rs)) 0) (hx "68c3a96c6c6f20f09f9880")) (int? (at (vals (car rs)) 1) 12)))
+         (check "utf16 lone surrogate" (and (text? (at (vals (cadr rs)) 0) (hx "f09f9181edb080")) (real? (at (vals (cadr rs)) 1) 1.5))))))
+
+;; ---------------------------------------------------------------------------
+;; Hostile inputs
+;; ---------------------------------------------------------------------------
+
+;; Root page and page base offset of table t in fixture bytes.
+(def- t-root ((db sq/SqliteDb)) -> i64
+  (match (sq/sqlite-table-info db "t") ((res/Ok tb) (sc/sqlitetable-root tb)) (_ 0)))
+
+;; Opening the patched bytes, or else scanning table t, fails with an Err containing needle; counting,
+;; cursor folds and lookups on the same bytes return results without raising.
+(def- t-fails? ((s str) (needle str)) -> bool
+  (match (sq/sqlite-open s)
+    ((res/Err m) (fx>= (string-find m needle 0) 0))
+    ((res/Ok db) (and (scan-err? (sq/sqlite-scan-table db "t") needle)
+                      (match (sq/sqlite-count db "t") ((res/Ok n) (fx>= n 0)) ((res/Err m) (fx> (len m) 0)))
+                      (match (sq/sqlite-fold-cursor db "t" 0 (lambda ((n i64) (cu sv/SqliteCursor)) -> i64 (fx+ n 1)))
+                        ((res/Ok _) nil) ((res/Err m) t))
+                      (match (sq/sqlite-get-rowid db "t" 2) ((res/Ok _) t) ((res/Err m) t))))))
+
+;; Cycles, out-of-range children, bad cell pointers and page types, payload bombs and limits on fixture.db.
+(def- test-hostile ((fx str)) -> bool
+  (let* ((db (db-of "open fixture" (sq/sqlite-open fx))) (root (t-root db)) (base (fx* (fx- root 1) 512))
+         (left (h/be32 fx (fx+ base (h/be16 fx (fx+ base 12)))))
+         (lbase (fx* (fx- left 1) 512)))
+    (and (check "t root is interior" (fx= (byte fx base) 5))
+         (check "right child self-cycle" (t-fails? (put-be32 fx (fx+ base 8) root) "cycle"))
+         (check "self-cycle lookup is bounded" (match (sq/sqlite-get-rowid (db-of "cyc" (sq/sqlite-open (put-be32 fx (fx+ base 8) root))) "t" 100)
+                                                 ((res/Ok _) nil) ((res/Err m) (fx>= (string-find m "depth" 0) 0))))
+         (check "child out of range" (t-fails? (put-be32 fx (fx+ base 8) 77) "invalid page number"))
+         (check "child zero" (t-fails? (put-be32 fx (fx+ base 8) 0) "invalid page number"))
+         (check "bad page type" (t-fails? (put-byte fx lbase 10) "page type"))
+         (check "cell count overflow" (t-fails? (put-be16 fx (fx+ lbase 3) 65535) "cell count"))
+         (check "cell pointer out of range" (t-fails? (put-be16 fx (fx+ lbase 8) 65535) "cell pointer"))
+         (check "huge payload varint" (t-fails? (put-byte (put-byte (put-byte fx (fx+ lbase (h/be16 fx (fx+ lbase 8))) 255) (fx+ 1 (fx+ lbase (h/be16 fx (fx+ lbase 8)))) 255) (fx+ 2 (fx+ lbase (h/be16 fx (fx+ lbase 8)))) 255) "sqlite:"))
+         (check "record header past payload" (t-fails? (put-byte fx (fx+ 2 (fx+ lbase (h/be16 fx (fx+ lbase 8)))) 120) "corrupt"))
+         (test-hostile-files fx db))))
+
+;; Overflow cycles, truncation, garbage, empty files and every resource limit.
+(def- test-hostile-files ((fx str) (db sq/SqliteDb)) -> bool
+  (let* ((lim (lambda ((depth i64) (rows i64) (payload i64) (bytes i64) (cells i64) (pages i64) (cols i64)) -> (res/Result sq/SqliteDb str)
+                (sq/sqlite-open fx (sq/sqlite-limits depth 1048576 payload rows cells bytes pages 1000 cols 1000))))
+         (ovfl (overflow-page fx db)))
+    (and (check "overflow page found" (fx> ovfl 0))
+         (check "overflow self-cycle" (t-fails? (put-be32 fx (fx* (fx- ovfl 1) 512) ovfl) "overflow"))
+         (check "overflow cycle lookup" (match (sq/sqlite-get-rowid (db-of "ocyc" (sq/sqlite-open (put-be32 fx (fx* (fx- ovfl 1) 512) ovfl))) "t" 100)
+                                          ((res/Ok _) nil) ((res/Err _) t)))
+         (check "truncated file" (match (sq/sqlite-open (sub fx 0 1000)) ((res/Ok _) nil) ((res/Err m) (fx>= (string-find m "malformed" 0) 0))))
+         (check "empty file" (match (sq/sqlite-open "") ((res/Ok d) (and (null (sq/sqlite-tables d)) (fx= (sq/sqlite-page-count d) 0))) (_ nil)))
+         (check "garbage" (err-with? (sq/sqlite-open (rep 7 4096 (strbuf-new 4096))) "not a database"))
+         (check "tiny file" (err-with? (sq/sqlite-open "SQLite format 3") "not a database"))
+         (check "depth limit" (match (lim 1 1000 67108864 100000000 100000 1000 100) ((res/Ok d) (scan-err? (sq/sqlite-scan-table d "t") "depth")) (_ nil)))
+         (check "row limit" (match (lim 64 10 67108864 100000000 100000 1000 100) ((res/Ok d) (scan-err? (sq/sqlite-scan-table d "t") "row limit")) (_ nil)))
+         (check "payload limit" (match (lim 64 1000 1000 100000000 100000 1000 100) ((res/Ok d) (scan-err? (sq/sqlite-scan-table d "t") "payload")) (_ nil)))
+         (check "byte limit (schema read)" (err-with? (lim 64 1000 67108864 100 100000 1000 100) "byte limit"))
+         (check "byte limit (scan)" (match (lim 64 1000 67108864 1500 100000 1000 100) ((res/Ok d) (scan-err? (sq/sqlite-scan-table d "t") "byte limit")) (_ nil)))
+         (check "cell limit" (match (lim 64 1000 67108864 100000000 5 1000 100) ((res/Ok d) (scan-err? (sq/sqlite-scan-table d "t") "cell limit")) (_ nil)))
+         (check "page limit" (err-with? (lim 64 1000 67108864 100000000 100000 3 100) "page count exceeds limit"))
+         (check "column limit below the schema width" (err-with? (lim 64 1000 67108864 100000000 100000 1000 2) "corrupt record"))
+         (check "limits clamp" (fx= (h/sqlitelimits-max-depth (sq/sqlite-limits -5 0 0 0 0 0 0 0 0 0)) 1)))))
+
+;; First overflow page of row 100 (the 1200-byte TEXT), found from the leaf that holds it; 0 when absent.
+(def- overflow-page ((fx str) (db sq/SqliteDb)) -> i64
+  (let* ((root (t-root db)) (base (fx* (fx- root 1) 512)) (right (h/be32 fx (fx+ base 8))) (lb (fx* (fx- right 1) 512)))
+    (find-ovfl fx lb 0 (h/be16 fx (fx+ lb 3)))))
+
+;; Scans leaf cells i..n-1 at lb for the cell with rowid 100 and returns its overflow page number.
+(def- find-ovfl ((fx str) (lb i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0
+    (let ((cp (fx+ lb (h/be16 fx (fx+ lb (fx+ 8 (fx* 2 i)))))))
+      (bind ((plen i64) (q i64)) (h/varint-size fx cp (fx+ lb 512))
+        (bind ((rid int) (q2 i64)) (h/varint fx q (fx+ lb 512))
+          (if (= rid 100) (h/be32 fx (fx+ q2 (bt-local plen)))
+            (find-ovfl fx lb (fx+ i 1) n)))))))
+
+;; sqlite_btree/local-size for 512-byte table leaves (U-35 = 477, M = 39).
+(def- bt-local ((plen i64)) -> i64
+  (if (fx<= plen 477) plen (let ((k (fx+ 39 (fxmod (fx- plen 39) 508)))) (if (fx<= k 477) k 39))))
+
+;; ---------------------------------------------------------------------------
+;; Adversarial-review regressions (review of 5057c35e2: C1, H1-H3, M1-M5)
+;; ---------------------------------------------------------------------------
+
+;; True when wdb opened with w is Ok, reports npages pages and table k reads texts.
+(def- wal-k? ((wdb str) (w str) (npages i64) (texts (list str))) -> bool
+  (match (sq/sqlite-open-with-wal wdb w)
+    ((res/Ok db) (and (fx= (sq/sqlite-page-count db) npages) (equal (k-texts db) texts)))
+    ((res/Err m) nil)))
+
+;; C1: 568-byte WALs naming huge page numbers open in bounded memory, and sparse pages work end to end. A
+;; valid page count in page 1's header still wins over the WAL's (btreePagecount), so the chain tests also
+;; overlay page 1 with a header whose change counter no longer matches version-valid-for.
+(def- test-sparse-wal ((wdb str)) -> bool
+  (let* ((page2 (sub wdb 512 1024))
+         (p1 (put-be32 (sub wdb 0 512) 24 (fx+ (h/be32 wdb 92) 1)))
+         (w50 (wal-of 512 (list (make-fr 50000000 50000000 page2))))
+         (chain (wal-of 512 (list (make-fr 1 0 p1) (make-fr 2 0 (interior-512 50000000)) (make-fr 50000000 50000000 page2))))
+         (loop (wal-of 512 (list (make-fr 1 0 p1) (make-fr 2 0 (interior-512 50000000)) (make-fr 50000000 50000000 (interior-512 50000000))))))
+    (and (check "C1 568-byte WAL naming page 50,000,000" (and (fx= (len w50) 568) (wal-k? wdb w50 2 (list "main"))))
+         (check "C1 WAL naming page 1,073,741,823" (wal-k? wdb (wal-of 512 (list (make-fr 1073741823 1073741823 page2))) 2 (list "main")))
+         (check "C1 WAL page count 1,073,741,823 in use" (wal-k? wdb (wal-of 512 (list (make-fr 1 0 p1) (make-fr 1073741823 1073741823 page2))) 1073741823 (list "main")))
+         (check "C1 WAL naming page 2,147,483,647" (err-with? (sq/sqlite-open-with-wal wdb (wal-of 512 (list (make-fr 2147483647 2147483647 page2))))
+                                                              "page count exceeds limit"))
+         (check "C1 B-tree through a sparse WAL page" (and (wal-k? wdb chain 50000000 (list "main"))
+                                                           (match (sq/sqlite-open-with-wal wdb chain)
+                                                             ((res/Ok db) (and (match (sq/sqlite-count db "k") ((res/Ok n) (fx= n 1)) (_ nil))
+                                                                               (match (sq/sqlite-get-rowid db "k" 1) ((res/Ok r) (not (null r))) (_ nil))))
+                                                             (_ nil))))
+         (check "C1 cycle through a sparse WAL page" (match (sq/sqlite-open-with-wal wdb loop)
+                                                       ((res/Ok db) (and (scan-err? (sq/sqlite-scan-table db "k") "cycle")
+                                                                         (match (sq/sqlite-get-rowid db "k" 1) ((res/Ok _) nil) ((res/Err _) t))))
+                                                       (_ nil))))))
+
+;; M4: hitting max-wal-frames with another complete frame present is an error, not a silent truncation.
+(def- test-wal-frame-limit ((wdb str) (wal str)) -> bool
+  (let ((lim (lambda ((f i64)) -> h/SqliteLimits (sq/sqlite-limits 64 1048576 67108864 1000000000 17179869184 1099511627776 1073741823 f 32767 1000000))))
+    (and (check "M4 frame limit 1 of 5" (err-with? (sq/sqlite-open-with-wal wdb wal (lim 1)) "WAL frame limit exceeded"))
+         (check "M4 frame limit 4 of 5" (err-with? (sq/sqlite-open-with-wal wdb wal (lim 4)) "WAL frame limit exceeded"))
+         (check "M4 frame limit 5 of 5" (match (sq/sqlite-open-with-wal wdb wal (lim 5)) ((res/Ok db) (equal (k-texts db) (list "wal-two" "wal-one" "x"))) (_ nil))))))
+
+;; Rows of table t in rg.
+(def- rg-rows ((db sq/SqliteDb) (t1 str)) -> (list sv/SqliteRow)
+  (rows-of t1 (sq/sqlite-scan-table db t1)))
+
+;; True when every value of v satisfies the matching predicate.
+(def- vals-are? ((v (vec sv/SqliteValue)) (ps (list (fn (sv/SqliteValue) bool !pure))) (i i64)) -> bool
+  (cond ((null ps) (fx= i (len v)))
+        ((fx>= i (len v)) nil)
+        (t (and (funcall (car ps) (at v i)) (vals-are? v (cdr ps) (fx+ i 1))))))
+
+;; Predicate: INTEGER i.
+(def- is-int ((i int)) -> (fn (sv/SqliteValue) bool !pure) (lambda ((v sv/SqliteValue)) -> bool (int? v i)))
+;; Predicate: REAL x (bitwise).
+(def- is-real ((x f64)) -> (fn (sv/SqliteValue) bool !pure) (lambda ((v sv/SqliteValue)) -> bool (real? v x)))
+;; Predicate: TEXT s.
+(def- is-text ((s str)) -> (fn (sv/SqliteValue) bool !pure) (lambda ((v sv/SqliteValue)) -> bool (text? v s)))
+;; Predicate: NULL.
+(def- is-null () -> (fn (sv/SqliteValue) bool !pure) (lambda ((v sv/SqliteValue)) -> bool (null? v)))
+
+;; H1, H2, M2, M3 on regress.db (expected values from C SQLite 3.34.1) and M1 on fixture.db.
+(def- test-review-tables ((fx str) (rg str)) -> bool
+  (let ((db (db-of "open regress" (sq/sqlite-open rg))) (fdb (db-of "open fixture" (sq/sqlite-open fx))))
+    (and (check "H1 cursor-real of a REAL NULL is the default"
+                (match (sq/sqlite-fold-cursor db "rnull" nil (lambda ((acc (list sv/SqliteValue)) (cu sv/SqliteCursor)) -> (list sv/SqliteValue)
+                                                               (cons (sv/SqlReal (sq/sqlite-cursor-real cu 1 -999.0)) acc)))
+                  ((res/Ok xs) (vals-are? (apply vec (reverse xs)) (list (is-real -999.0) (is-real 2.5) (is-real 7.0)) 0))
+                  (_ nil)))
+         (check "H2 ON DELETE SET DEFAULT after DEFAULT" (and (match (sq/sqlite-table-columns db "child1") ((res/Ok cs) (equal cs (list "id" "pid"))) (_ nil))
+                                                              (vals-are? (vals (car (rg-rows db "child1"))) (list (is-int 1) (is-int 42)) 0)))
+         (check "H2 ADD COLUMN with ON DELETE SET DEFAULT ON UPDATE CASCADE" (vals-are? (vals (car (rg-rows db "child2"))) (list (is-int 1) (is-text "keep")) 0))
+         (check "H2 SET DEFAULT before the next column" (and (match (sq/sqlite-table-columns db "child3") ((res/Ok cs) (equal cs (list "id" "pid" "b"))) (_ nil))
+                                                             (vals-are? (vals (car (rg-rows db "child3"))) (list (is-int 1) (is-int 5) (is-text "bee")) 0)))
+         (check "M3 PRIMARY KEY(id, id) is not a rowid alias" (and (vals-are? (vals (car (rg-rows db "dup_pk"))) (list (is-int 7) (is-text "ok")) 0)
+                                                                   (match (sq/sqlite-table-info db "dup_pk") ((res/Ok tb) (fx= (sc/sqlitetable-ipk tb) -1)) (_ nil))))
+         (check "M2 folded ADD COLUMN defaults" (vals-are? (vals (car (rg-rows db "df")))
+                                                          (list (is-int 1) (is-int 5) (is-int -5) (is-text "5") (is-text "1.5") (is-real 2.0) (is-int -5) (is-int -1000)
+                                                                (is-text "0") (is-int -5) (is-real 9.223372036854775807e18) (is-text "-7") (is-int 7) (is-text "0.1")
+                                                                (is-text "1.0e+20") (is-real -2.5) (is-text "123456789012345678") (is-int -3)) 0))
+         (check "M2 numerified text operands" (vals-are? (vals (car (rg-rows db "dn")))
+                                                        (list (is-int 1) (is-int -12) (is-int -5) (is-int 0) (is-real -1.5) (is-int -2) (is-int -1000) (is-real -1e17)
+                                                              (is-real -9.223372036854775807e18) (is-real 9.223372036854775807e18) (is-real -1.5) (is-real -0.5) (is-int 0)
+                                                              (is-int -1) (is-int 70) (is-int 0) (is-real (f64/ -1.0 0.0))) 0))
+         (check "M2 %!.15g REAL text" (equal (map-fmt (list 1.5 0.1 1e20 100.0 123456789012345678.0 2.5e-5 (f64/ 1.0 3.0) 0.0001 1e15 1e14 123456789.0 4.9e-324
+                                                              1.7976931348623157e308 -0.5 1152921504606846976.0) nil)
+                                                        (list "1.5" "0.1" "1.0e+20" "100.0" "1.23456789012346e+17" "2.5e-05" "0.333333333333333" "0.0001" "1.0e+15"
+                                                              "100000000000000.0" "123456789.0" "4.94065645841247e-324" "1.79769313486232e+308" "-0.5" "1.15292150460685e+18")))
+         (check "M2 non-constant and CURRENT_* defaults read NULL" (match (sq/sqlite-table-info db "dmeta") ((res/Ok tb) (all-null-defaults? (sc/sqlitetable-columns tb) 0)) (_ nil)))
+         (check "M2 parenthesized expressions are not truncated" (and (null? (dflt "a INT DEFAULT ((1) + (2))")) (null? (dflt "a INT DEFAULT ((-5) + 10)"))
+                                                                      (int? (dflt "a INT DEFAULT ((((7))))") 7) (null? (dflt "a TEXT DEFAULT CURRENT_TIMESTAMP"))))
+         (check "M1 repeated projected INTEGER PRIMARY KEY" (let ((r (car (rows-of "proj" (sq/sqlite-scan-table-opts fdb "t" (sq/make-sqlitescan 1 (list "id" "a" "id" "ID")))))))
+                                                              (vals-are? (vals r) (list (is-int -7) (is-int 9223372036854775807) (is-int -7) (is-int -7)) 0)))
+         (check "M1 repeated INTEGER PRIMARY KEY through cursors" (match (sq/sqlite-fold-cursor-opts fdb "t" (sq/make-sqlitescan 1 (list "id" "a" "id")) 0
+                                                                                              (lambda ((acc int) (cu sv/SqliteCursor)) -> int (+ acc (sq/sqlite-cursor-int cu 2 999))))
+                                                                    ((res/Ok n) (= n -7)) (_ nil))))))
+
+;; fmt15 of each value.
+(def- map-fmt ((xs (list f64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-fmt (cdr xs) (cons (nm/fmt15 (car xs)) acc))))
+
+;; True when every column default is NULL.
+(def- all-null-defaults? ((cs (vec sc/SqliteColumn)) (i i64)) -> bool
+  (or (fx>= i (len cs)) (and (null? (sc/sqlitecolumn-default (at cs i))) (all-null-defaults? cs (fx+ i 1)))))
+
+;; Overflow pages of the single row of table ov in rg: the chain read from its leaf cell.
+(def- ov-chain ((rg str) (db sq/SqliteDb)) -> (list i64)
+  (let* ((root (match (sq/sqlite-table-info db "ov") ((res/Ok tb) (sc/sqlitetable-root tb)) (_ 0)))
+         (lb (fx* (fx- root 1) 512)) (cp (fx+ lb (h/be16 rg (fx+ lb 8)))))
+    (bind ((plen i64) (q i64)) (h/varint-size rg cp (fx+ lb 512))
+      (bind ((rid int) (q2 i64)) (h/varint rg q (fx+ lb 512))
+        (chain-pages rg (h/be32 rg (fx+ q2 (bt-local plen))) 4 nil)))))
+
+;; n chain pages from p, following next pointers.
+(def- chain-pages ((rg str) (p i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (fx< p 1)) (reverse acc) (chain-pages rg (h/be32 rg (fx* (fx- p 1) 512)) (fx- n 1) (cons p acc))))
+
+;; M5: a short overflow cycle is rejected by lookups as by scans, and the overflow page limit is reported
+;; before any chain walk.
+(def- test-overflow-chain ((rg str)) -> bool
+  (let* ((db (db-of "open regress" (sq/sqlite-open rg))) (pages (ov-chain rg db))
+         (bad (if (fx= (length pages) 4) (put-be32 rg (fx* (fx- (nth 2 pages) 1) 512) (nth 1 pages)) rg))
+         (bdb (db-of "open patched" (sq/sqlite-open bad)))
+         (ldb (db-of "open limited" (sq/sqlite-open rg (sq/sqlite-limits 64 2 67108864 1000000000 17179869184 1099511627776 1073741823 16777216 32767 1000000)))))
+    (and (check "M5 four-page overflow chain" (and (fx= (length pages) 4)
+                                                   (match (sq/sqlite-get-rowid db "ov" 1) ((res/Ok r) (and (not (null r)) (match (at (vals r) 1) ((sv/SqlBlob b) (fx= (len b) 2061)) (_ nil)))) (_ nil))))
+         (check "M5 short cycle rejected by scans" (scan-err? (sq/sqlite-scan-table bdb "ov") "overflow"))
+         (check "M5 short cycle rejected by lookups" (match (sq/sqlite-get-rowid bdb "ov" 1) ((res/Ok _) nil) ((res/Err _) t)))
+         (check "M5 overflow page limit (scan)" (scan-err? (sq/sqlite-scan-table ldb "ov") "overflow page limit exceeded"))
+         (check "M5 overflow page limit (lookup)" (match (sq/sqlite-get-rowid ldb "ov" 1) ((res/Ok _) nil) ((res/Err m) (fx>= (string-find m "overflow page limit exceeded" 0) 0)))))))
+
+;; A UTF-8 database with 65536-byte pages whose schema holds the single table "w" created by sql (padded
+;; with trailing spaces so an overflowing row keeps the minimum local share), rooted at an empty leaf on
+;; page 2; a schema row too long for page 1 continues on overflow pages from page 3.
+(def- schema-db ((fx str) (sql0 str)) -> str
+  (let* ((rec (schema-rec (pad-for-overflow sql0)))
+         (plen (len rec)) (lsz (if (fx<= plen 65000) plen 8199))
+         (novfl (if (fx= lsz plen) 0 (fx/ (fx+ (fx- plen lsz) 65531) 65532)))
+         (cell (cat (enc-small plen) (enc-small 1) (sub rec 0 lsz) (if (fx= novfl 0) "" (be32-str 3))))
+         (cstart (fx- 65536 (len cell)))
+         (head (put-be32 (put-be32 (put-be32 (put-byte (put-byte (sub fx 0 100) 16 0) 17 1) 24 1) 28 (fx+ 2 novfl)) 92 1)))
+    (cat head (bytes-byte 13) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) (bytes-byte (fxshr cstart 8)) (bytes-byte (fxand cstart 255))
+         (bytes-byte 0) (bytes-byte (fxshr cstart 8)) (bytes-byte (fxand cstart 255)) (rep 0 (fx- cstart 110) (strbuf-new 16)) cell
+         (bytes-byte 13) (rep 0 65535 (strbuf-new 16)) (ovfl-pages rec lsz 3 novfl nil))))
+
+;; The sqlite_schema record ("table", "w", "w", 2, sql).
+(def- schema-rec ((sql str)) -> str
+  (let ((hdr (cat (bytes-byte 23) (bytes-byte 15) (bytes-byte 15) (bytes-byte 1) (enc-small (fx+ 13 (fx* 2 (len sql)))))))
+    (cat (enc-small (fx+ 1 (len hdr))) hdr "table" "w" "w" (bytes-byte 2) sql)))
+
+;; sql with trailing spaces so that, when its schema row overflows, (P - M) mod (U - 4) = 0 and the local
+;; share is the minimum M = 8199 (a short row is returned unchanged; padding never changes the header size
+;; for the lengths used here).
+(def- pad-for-overflow ((sql str)) -> str
+  (let* ((plen (len (schema-rec sql))) (r (fxmod (fx- plen 8199) 65532)))
+    (if (fx<= plen 65000) sql (cat sql (rep 32 (fxmod (fx- 65532 r) 65532) (strbuf-new 16))))))
+
+;; Overflow pages from page pg holding rec[off..] (n pages, each a next pointer and 65532 bytes).
+(def- ovfl-pages ((rec str) (off i64) (pg i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat (reverse acc))
+    (let* ((end (if (fx< (fx+ off 65532) (len rec)) (fx+ off 65532) (len rec))) (chunk (sub rec off end)))
+      (ovfl-pages rec end (fx+ pg 1) (fx- n 1)
+                  (cons (cat (be32-str (if (fx= n 1) 0 (fx+ pg 1))) chunk (rep 0 (fx- 65532 (len chunk)) (strbuf-new 16))) acc)))))
+
+;; s repeated n times, joined by sep.
+(def- repeat-join ((f (fn (i64) str !pure)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (repeat-join f (fx+ i 1) n (cons (funcall f i) acc))))
+
+;; The hostile schemas of H3: a 4,000-column WITHOUT ROWID table with a 2,000-column key, a DEFAULT nested
+;; in 20,000 parentheses, a 100,000-digit DEFAULT and a 40,000-column table.
+(def- h3-sqls () -> (list str)
+  (list (cat "CREATE TABLE w(" (string-join (repeat-join (lambda ((i i64)) -> str (cat "c" (str i) " INT")) 0 4000 nil) ", ")
+             ", PRIMARY KEY(" (string-join (repeat-join (lambda ((i i64)) -> str (cat "c" (str i))) 0 2000 nil) ", ") ")) WITHOUT ROWID")
+        (cat "CREATE TABLE w(a INT DEFAULT " (rep 40 20000 (strbuf-new 16)) "1" (rep 41 20000 (strbuf-new 16)) ")")
+        (cat "CREATE TABLE w(a INT DEFAULT " (rep 57 100000 (strbuf-new 16)) ")")
+        (cat "CREATE TABLE w(" (string-join (repeat-join (lambda ((i i64)) -> str (cat "c" (str i))) 0 40000 nil) ", ") ")")))
+
+;; H3 (correctness side; timing is gated by the scale test): the hostile schemas read correctly, and the
+;; column limit is enforced on schema parsing.
+(def- test-hostile-schemas ((fx str)) -> bool
+  (let ((dbs (map-dbs fx (h3-sqls) nil)))
+    (and (check "H3 4,000-column WITHOUT ROWID schema" (match (sq/sqlite-open (nth 0 dbs))
+                                                         ((res/Ok db) (match (sq/sqlite-table-info db "w")
+                                                                        ((res/Ok tb) (and (fx= (len (sc/sqlitetable-columns tb)) 4000) (sc/sqlitetable-without-rowid tb)
+                                                                                          (fx= (sc/sqlitecolumn-pk (at (sc/sqlitetable-columns tb) 1999)) 2000)
+                                                                                          (fx= (sc/sqlitecolumn-pk (at (sc/sqlitetable-columns tb) 2000)) 0)))
+                                                                        (_ nil)))
+                                                         (_ nil)))
+         (check "H3 DEFAULT nested in 20,000 parentheses" (match (sq/sqlite-open (nth 1 dbs))
+                                                           ((res/Ok db) (match (sq/sqlite-table-info db "w") ((res/Ok tb) (int? (sc/sqlitecolumn-default (at (sc/sqlitetable-columns tb) 0)) 1)) (_ nil)))
+                                                           (_ nil)))
+         (check "H3 100,000-digit DEFAULT reads Inf as in C SQLite" (match (sq/sqlite-open (nth 2 dbs))
+                                                                     ((res/Ok db) (match (sq/sqlite-table-info db "w") ((res/Ok tb) (real? (sc/sqlitecolumn-default (at (sc/sqlitetable-columns tb) 0)) (f64/ 1.0 0.0))) (_ nil)))
+                                                                     (_ nil)))
+         (check "H3 column limit on schema parsing" (match (sq/sqlite-open (nth 3 dbs))
+                                                      ((res/Ok db) (match (sq/sqlite-table-info db "w") ((res/Ok _) nil) ((res/Err m) (fx>= (string-find m "column limit" 0) 0))))
+                                                      (_ nil))))))
+
+;; Schema databases of sqls.
+(def- map-dbs ((fx str) (sqls (list str)) (acc (list str))) -> (list str)
+  (if (null sqls) (reverse acc) (map-dbs fx (cdr sqls) (cons (schema-db fx (car sqls)) acc))))
+
+;; R58 Bug 4: GENERATED is only a generated-column constraint when followed by ALWAYS AS, else part of the type name.
+(def- test-r58-generated-type ((fx str)) -> bool
+  (let* ((sql "CREATE TABLE t(a GENERATED REAL, b MY GENERATED REAL, c GENERATED ALWAYS REAL, d INT GENERATED ALWAYS AS (a+1) VIRTUAL, e GENERATED REAL GENERATED ALWAYS AS (a+2) STORED)")
+         (ok-ddl
+           (match (ddl/parse-create-table sql)
+             ((res/Err _) nil)
+             ((res/Ok td)
+              (let ((cs (ddl/tabledef-cols td)))
+                (and (fx= (length cs) 5)
+                     (equal (ddl/coldef-decl (nth 0 cs)) "GENERATED REAL")
+                     (fx= (ddl/affinity-of (ddl/coldef-decl (nth 0 cs))) 5)
+                     (fx= (ddl/coldef-gen (nth 0 cs)) 0)
+                     (equal (ddl/coldef-decl (nth 1 cs)) "MY GENERATED REAL")
+                     (fx= (ddl/affinity-of (ddl/coldef-decl (nth 1 cs))) 5)
+                     (fx= (ddl/coldef-gen (nth 1 cs)) 0)
+                     (equal (ddl/coldef-decl (nth 2 cs)) "GENERATED ALWAYS REAL")
+                     (fx= (ddl/affinity-of (ddl/coldef-decl (nth 2 cs))) 5)
+                     (fx= (ddl/coldef-gen (nth 2 cs)) 0)
+                     (equal (ddl/coldef-decl (nth 3 cs)) "INT")
+                     (fx= (ddl/coldef-gen (nth 3 cs)) 1)
+                     (equal (ddl/coldef-decl (nth 4 cs)) "GENERATED REAL")
+                     (fx= (ddl/affinity-of (ddl/coldef-decl (nth 4 cs))) 5)
+                     (fx= (ddl/coldef-gen (nth 4 cs)) 2))))))
+         (db-bytes (schema-db fx "CREATE TABLE w(a GENERATED REAL DEFAULT 8, b GENERATED ALWAYS REAL DEFAULT 9)"))
+         (ok-sc
+           (match (sq/sqlite-open db-bytes)
+             ((res/Err _) nil)
+             ((res/Ok db)
+              (match (sq/sqlite-table-info db "w")
+                ((res/Err _) nil)
+                ((res/Ok tb)
+                 (let ((c0 (at (sc/sqlitetable-columns tb) 0))
+                       (c1 (at (sc/sqlitetable-columns tb) 1)))
+                   (and (equal (sc/sqlitecolumn-affinity c0) "REAL")
+                        (equal (sc/sqlitecolumn-affinity c1) "REAL")
+                        (fx= (at (sv/shape-real (sc/sqlitetable-shape tb)) 0) 1)
+                        (fx= (at (sv/shape-real (sc/sqlitetable-shape tb)) 1) 1)
+                        (int? (sc/sqlitecolumn-default c0) 8)
+                        (int? (sc/sqlitecolumn-default c1) 9)))))))))
+    (and (check "R58 Bug4 GENERATED type words keep REAL affinity" ok-ddl)
+         (check "R58 Bug4 GENERATED REAL schema shape real-affinity flags" ok-sc))))
+
+;; Runs every group; prints nothing (the result marker is the return value).
+(def main ((fx str) (wdb str) (wal str) (u16 str) (rg str)) -> str
+  (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
+           (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
+           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-r58-generated-type fx))
+    "ALL_TESTS_PASSED sqlite"
+    "FAIL sqlite"))

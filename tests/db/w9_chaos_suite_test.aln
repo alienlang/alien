@@ -2,14 +2,14 @@
 ;;; Compile with --lib-dir lib --strict-types -O2; preflight mktemp/rm before running.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as disk)
-(import exp.db.pitr :as pitr)
-(import exp.db.wal :as wal)
-(import exp.db.fts :as fts)
-(import exp.db.jsonb :as jb)
-(import exp.db.ssi :as ssi)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as disk)
+(import db.pitr :as pitr)
+(import db.wal :as wal)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.ssi :as ssi)
 
 ;; Stable fixture identity, shared by the live database and its WAL headers.
 (def- uuid () -> str "w9-chaos-db-0001")

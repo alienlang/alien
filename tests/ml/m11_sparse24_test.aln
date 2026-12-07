@@ -1,4 +1,4 @@
-;;; tests/ml/m11_sparse24_test.aln -- Live-GPU certification of exp.ml.sparse24 (Ampere/Hopper 2:4 mma.sp)
+;;; tests/ml/m11_sparse24_test.aln -- Live-GPU certification of ml.sparse24 (Ampere/Hopper 2:4 mma.sp)
 ;;;
 ;;; Verifies:
 ;;;   1. Bit-exact on-GPU 2:4 magnitude pruning, compression, and decompression (BF16 and FP16, aligned and
@@ -10,12 +10,12 @@
 ;;;   3. CUDA Graph capture & replay bit-equality for BF16 and FP16 sparse GEMM.
 ;;;   4. Hostile bounds, overflow, dtype, and aliasing validation probes with zero leaked runtime handles.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_cublaslt :as lt)
-(import exp.ml.sparse24 :as sp)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.sparse24 :as sp)
 
 ;; Unwraps an (ok . value) result or raises a labelled error.
 (def must ((name str) (res (pair sym any))) -> any

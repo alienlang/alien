@@ -1,14 +1,14 @@
 #!/usr/bin/env alien-run
-;; Cross-language benchmark runner for exp.tsdb: Gorilla compression of 1,000,000 telemetry samples, decompression
+;; Cross-language benchmark runner for tsdb: Gorilla compression of 1,000,000 telemetry samples, decompression
 ;; plus a range aggregate, and a 1,000-series label query + rate + 1-minute rollup, Alien against C -O3, Rust -O,
 ;; Go, Node and Python. Every arm's full canonical output must match the Alien arm's SHA-256 before any timing;
 ;; samples run pinned with taskset in rotated interleaved rounds, measured with wait4 (wall, CPU, peak RSS) next to
 ;; each arm's own best in-process kernel time, and uptime is recorded before and after the run.
 ;; Usage: bench/tsdb/run.aln [--rounds N] [--reps K] [--cpu LIST] [--par-cpus LIST] [--only w1,w2] [--out FILE]
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as s)
+(import bench :as bench)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
 
 (struct Arm (name str) (argv (list str)) (works (list str)) (missing str) (version str) (reps-div i64) (par bool))
 (struct Options (out str) (only str) (rounds i64) (reps i64) (cpu str) (par-cpus str))

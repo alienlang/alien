@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PyTorch reference for the fused-kernel GPT-4L training step (bench_gpt4l_xform.aln).
 
-Builds the exact exp.ml.nn MiniGPT (RMSNorm, NeoX RoPE, causal SDPA, SwiGLU, CE ignore_index=-100)
+Builds the exact ml.nn MiniGPT (RMSNorm, NeoX RoPE, causal SDPA, SwiGLU, CE ignore_index=-100)
 at the GPT-4L config, dumps its initial weights in the flat layout used by the Alien benchmark
 (per layer: norm1 | Wq;Wk;Wv | Wo | norm2 | Wgate;Wup | Wdown), the token/target ids, and the
 reference losses + final flat parameters after K steps of clip_grad_norm_(1.0) + AdamW

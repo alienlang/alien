@@ -18,15 +18,15 @@
 ;;;   /tmp/m11_8gpu --call main -- [--ckpt-70b DIR] [--ckpt-235b DIR]
 ;;; Prints M11_8GPU_MEGA_SERVE_PASSED (or M11_8GPU_MEGA_SERVE_SKIPPED with "8 CUDA GPUs required").
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.dist_4gpu :as d4)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_70b_tp4 :as l3)
-(import exp.ml.qwen3_serve :as q3)
-(import exp.ml.qwen3_tp8 :as q8)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.dist_4gpu :as d4)
+(import ml.safetensors :as st)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.qwen3_serve :as q3)
+(import ml.qwen3_tp8 :as q8)
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers

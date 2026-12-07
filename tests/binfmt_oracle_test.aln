@@ -1,0 +1,667 @@
+;;; tests/binfmt_oracle_test.aln -- Bit-exact differential oracle vs GNU readelf, nm, objdump, and addr2line
+;;;
+;;; Verifies elf, dwarf_line, macho, pe, and binfmt against real host and cross-target binaries:
+;;;   - build/alien-compiler (28 MB static ELF64)
+;;;   - build/alien (CLI ELF64)
+;;;   - build/alien -g x86-64 ELF64 + --out-obj ELF64 .o
+;;;   - build/alien --target aarch64-linux ELF64
+;;;   - build/alien --target aarch64-apple-darwin --out-obj Mach-O 64 .o
+;;;   - build/alien --target x86-64-pc-windows-msvc --out-obj PE/COFF .obj
+;;;   - gcc -gdwarf-4 and gcc -g (DWARF 5) C executables
+;;;   - /usr/bin/env and /bin/sh
+;;; Compares every ELF header field, program header, section header (name, type, addr, off, size), symbol
+;;; (name, value, size, bind, type), relocation (section, offset, sym, type), DT_NEEDED, GNU build-id, Mach-O/COFF
+;;; sections & symbols, and addr2line (file, line) bit-for-bit.
+;;;
+;;; Usage: build/alien -O2 --lib-dir lib --file tests/binfmt_oracle_test.aln --run main
+
+(import result :as r)
+(import binfmt_wire :as w)
+(import elf :as elf)
+(import dwarf_line :as dw)
+(import macho :as macho)
+(import pe :as pe)
+(import binfmt :as bf)
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Parsing helpers for GNU readelf / nm / objdump / addr2line text output
+;; ---------------------------------------------------------------------------
+
+;; Parse a non-negative hexadecimal string (with optional leading 0x) into an exact integer, or -1.
+(def- parse-hex ((txt str)) -> int
+  (let* ((t0 (s/trim txt))
+         (st (if (or (s/starts-with t0 "0x") (s/starts-with t0 "0X")) (sub t0 2 (len t0)) t0)))
+    (if (fx= (len st) 0) -1 (parse-hex-loop st 0 (len st) 0))))
+
+;; Accumulate hex digits across s[i..end).
+(def- parse-hex-loop ((st str) (i i64) (end i64) (acc int)) -> int
+  (if (fx>= i end)
+    acc
+    (let* ((c (byte st i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                (t -1))))
+      (if (fx< d 0) -1 (parse-hex-loop st (fx+ i 1) end (+ (* acc 16) d))))))
+
+;; Parse a decimal or 0x-prefixed hex non-negative integer, or -1.
+(def- parse-num ((txt str)) -> int
+  (let ((t0 (s/trim txt)))
+    (cond
+      ((fx= (len t0) 0) -1)
+      ((or (s/starts-with t0 "0x") (s/starts-with t0 "0X")) (parse-hex t0))
+      (t (parse-dec-loop t0 0 (len t0) 0)))))
+
+;; Accumulate decimal digits across st[i..end).
+(def- parse-dec-loop ((st str) (i i64) (end i64) (acc int)) -> int
+  (if (fx>= i end)
+    acc
+    (let ((c (byte st i)))
+      (if (or (fx< c 48) (fx> c 57)) -1 (parse-dec-loop st (fx+ i 1) end (+ (* acc 10) (fx- c 48)))))))
+
+;; Split string by ASCII spaces/tabs, omitting empty pieces.
+(def- split-ws ((line str)) -> (list str)
+  (split-ws-loop line 0 (len line) -1 nil))
+
+;; Scan token spans separated by spaces (32) or tabs (9).
+(def- split-ws-loop ((line str) (i i64) (n i64) (tok-start i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (if (fx>= tok-start 0) (cons (sub line tok-start n) acc) acc))
+    (let* ((c (byte line i))
+           (ws (or (fx= c 32) (fx= c 9))))
+      (cond
+        ((and ws (fx>= tok-start 0)) (split-ws-loop line (fx+ i 1) n -1 (cons (sub line tok-start i) acc)))
+        ((and (not ws) (fx< tok-start 0)) (split-ws-loop line (fx+ i 1) n i acc))
+        (t (split-ws-loop line (fx+ i 1) n tok-start acc))))))
+
+;; Strip optional @VERSION or @@VERSION suffix that readelf/nm display on versioned dynsyms.
+(def- strip-sym-ver ((name str)) -> str
+  (let ((at-i (string-find name "@" 0)))
+    (if (fx< at-i 0) name (sub name 0 at-i))))
+
+;; Return the substring after the first occurrence of sep, trimmed, or "" if absent.
+(def- after-str ((line str) (sep str)) -> str
+  (let ((i (string-find line sep 0)))
+    (if (fx< i 0) "" (s/trim (sub line (fx+ i (len sep)) (len line))))))
+
+;; First whitespace-delimited token of s, or "".
+(def- first-tok ((txt str)) -> str
+  (let ((xs (split-ws txt))) (if (null xs) "" (car xs))))
+
+;; Assert helper appending failure descriptions onto fails.
+(def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
+  (if ok fails (cons msg fails)))
+
+;; Run a command and return stdout if exit code is 0, else "" (recording a failure).
+(def- exec-out ((argv (list str))) -> (pair bool str) !exec
+  (let ((res (sh/exec-cmd argv "")))
+    (cons (fx= (at res 0) 0) (at res 1))))
+
+;; ---------------------------------------------------------------------------
+;; ELF differential oracle vs readelf -W -h -l -S -s -r -d -n
+;; ---------------------------------------------------------------------------
+
+;; Verify ELF Ehdr fields against `readelf -W -h`.
+(def- check-readelf-h ((label str) (eh elf/ElfEhdr) (out str) (fails (list str))) -> (list str)
+  (check-ehdr-lines label eh (s/split-lines out) fails))
+
+;; Scan `readelf -W -h` lines and verify entry, phoff, shoff, phnum, shnum, shstrndx.
+(def- check-ehdr-lines ((label str) (eh elf/ElfEhdr) (lines (list str)) (fails (list str))) -> (list str)
+  (if (null lines)
+    fails
+    (let ((ln (s/trim (car lines))))
+      (check-ehdr-lines label eh (cdr lines)
+        (cond
+          ((s/starts-with ln "Entry point address:")
+           (chk (= (elf/elfehdr-entry eh) (parse-hex (after-str ln ":"))) (cat label ": entry mismatch") fails))
+          ((s/starts-with ln "Start of program headers:")
+           (chk (= (elf/elfehdr-phoff eh) (parse-num (first-tok (after-str ln ":")))) (cat label ": phoff mismatch") fails))
+          ((s/starts-with ln "Start of section headers:")
+           (chk (= (elf/elfehdr-shoff eh) (parse-num (first-tok (after-str ln ":")))) (cat label ": shoff mismatch") fails))
+          ((s/starts-with ln "Number of program headers:")
+           (chk (= (elf/elfehdr-phnum eh) (parse-num (first-tok (after-str ln ":")))) (cat label ": phnum mismatch") fails))
+          ((s/starts-with ln "Number of section headers:")
+           (chk (= (elf/elfehdr-shnum eh) (parse-num (first-tok (after-str ln ":")))) (cat label ": shnum mismatch") fails))
+          ((s/starts-with ln "Section header string table index:")
+           (chk (= (elf/elfehdr-shstrndx eh) (parse-num (first-tok (after-str ln ":")))) (cat label ": shstrndx mismatch") fails))
+          (t fails))))))
+
+;; Extract parsed program header rows from `readelf -W -l` lines.
+(def- parse-readelf-phdrs ((lines (list str)) (in-tbl bool) (acc (list (list str)))) -> (list (list str))
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((s/starts-with ln "Type ") (parse-readelf-phdrs (cdr lines) t acc))
+        ((not in-tbl) (parse-readelf-phdrs (cdr lines) nil acc))
+        ((or (fx= (len ln) 0) (s/starts-with ln "Section to Segment")) (reverse acc))
+        ((s/starts-with ln "[Requesting") (parse-readelf-phdrs (cdr lines) t acc))
+        (t
+         (let ((toks (split-ws ln)))
+           (if (fx>= (length toks) 7)
+             (parse-readelf-phdrs (cdr lines) t (cons toks acc))
+             (parse-readelf-phdrs (cdr lines) t acc))))))))
+
+;; Compare every program header (type, offset, vaddr, paddr, filesz, memsz) against `readelf -W -l`.
+(def- check-readelf-l ((label str) (ef elf/ElfFile) (out str) (fails (list str))) -> (list str)
+  (let* ((rows (parse-readelf-phdrs (s/split-lines out) nil nil))
+         (phdrs (elf/elffile-phdrs ef))
+         (f1 (chk (fx= (length rows) (len phdrs))
+               (cat label ": phdr count " (str (len phdrs)) " vs readelf " (str (length rows))) fails)))
+    (if (not (fx= (length rows) (len phdrs)))
+      f1
+      (check-phdr-rows label phdrs rows 0 f1))))
+
+;; Compare program header i against readelf row toks.
+(def- check-phdr-rows ((label str) (phdrs (vec elf/ElfPhdr)) (rows (list (list str))) (i i64) (fails (list str)))
+  -> (list str)
+  (if (null rows)
+    fails
+    (let* ((toks (car rows))
+           (ph (at phdrs i))
+           (ok (and (equal (elf/elf-ptype-name (elf/elfphdr-type ph)) (nth 0 toks))
+                    (= (elf/elfphdr-offset ph) (parse-hex (nth 1 toks)))
+                    (= (elf/elfphdr-vaddr ph) (parse-hex (nth 2 toks)))
+                    (= (elf/elfphdr-paddr ph) (parse-hex (nth 3 toks)))
+                    (= (elf/elfphdr-filesz ph) (parse-hex (nth 4 toks)))
+                    (= (elf/elfphdr-memsz ph) (parse-hex (nth 5 toks))))))
+      (check-phdr-rows label phdrs (cdr rows) (fx+ i 1)
+        (chk ok (cat label ": phdr[" (str i) "] mismatch (" (nth 0 toks) ")") fails)))))
+
+;; Extract section rows `(index name type addr off size)` from `readelf -W -S`.
+(def- parse-readelf-shdrs ((lines (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (s/trim (car lines)))
+           (rb (string-find ln "]" 0)))
+      (if (and (s/starts-with ln "[") (fx> rb 1))
+        (let* ((idx-s (s/trim (sub ln 1 rb)))
+               (idx (parse-num idx-s))
+               (toks (split-ws (sub ln (fx+ rb 1) (len ln)))))
+          (if (and (>= idx 0) (fx>= (length toks) 5))
+            (let ((row (if (and (equal (nth 0 toks) "NULL") (fx= (len (nth 1 toks)) 16))
+                         (list idx-s "" (nth 0 toks) (nth 1 toks) (nth 2 toks) (nth 3 toks))
+                         (list idx-s (nth 0 toks) (nth 1 toks) (nth 2 toks) (nth 3 toks) (nth 4 toks)))))
+              (parse-readelf-shdrs (cdr lines) (cons row acc)))
+            (parse-readelf-shdrs (cdr lines) acc)))
+        (parse-readelf-shdrs (cdr lines) acc)))))
+
+;; Compare EVERY section header (name, type, addr, off, size) against `readelf -W -S`.
+(def- check-readelf-S ((label str) (ef elf/ElfFile) (out str) (fails (list str))) -> (list str)
+  (let* ((rows (parse-readelf-shdrs (s/split-lines out) nil))
+         (shdrs (elf/elffile-shdrs ef))
+         (f1 (chk (fx= (length rows) (len shdrs))
+               (cat label ": shdr count " (str (len shdrs)) " vs readelf " (str (length rows))) fails)))
+    (if (not (fx= (length rows) (len shdrs)))
+      f1
+      (check-shdr-rows label shdrs rows 0 f1))))
+
+;; Compare section header i against readelf row.
+(def- check-shdr-rows ((label str) (shdrs (vec elf/ElfShdr)) (rows (list (list str))) (i i64) (fails (list str)))
+  -> (list str)
+  (if (null rows)
+    fails
+    (let* ((r (car rows))
+           (sh (at shdrs i))
+           (ok (and (equal (elf/elfshdr-name sh) (nth 1 r))
+                    (equal (elf/elf-shtype-name (elf/elfshdr-type sh)) (nth 2 r))
+                    (= (elf/elfshdr-addr sh) (parse-hex (nth 3 r)))
+                    (= (elf/elfshdr-offset sh) (parse-hex (nth 4 r)))
+                    (= (elf/elfshdr-size sh) (parse-hex (nth 5 r))))))
+      (check-shdr-rows label shdrs (cdr rows) (fx+ i 1)
+        (chk ok (cat label ": shdr[" (str i) "] mismatch (" (nth 1 r) ")") fails)))))
+
+;; Parse `readelf -W -s` into (symtab-rows . dynsym-rows), each row = (val size type bind name).
+(def- parse-readelf-syms ((lines (list str)) (cur sym) (st (list (list str))) (ds (list (list str))))
+  -> (pair (list (list str)) (list (list str)))
+  (if (null lines)
+    (cons (reverse st) (reverse ds))
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((s/contains ln "Symbol table '.symtab'") (parse-readelf-syms (cdr lines) 'symtab st ds))
+        ((s/contains ln "Symbol table '.dynsym'") (parse-readelf-syms (cdr lines) 'dynsym st ds))
+        ((or (eq cur 'none) (fx= (len ln) 0) (s/starts-with ln "Num:"))
+         (parse-readelf-syms (cdr lines) cur st ds))
+        (t
+         (let ((toks (split-ws ln)))
+           (if (and (fx>= (length toks) 7) (s/ends-with (nth 0 toks) ":"))
+             (let* ((raw-nm (if (fx>= (length toks) 8) (nth 7 toks) ""))
+                    (nm (if (eq cur 'dynsym) (strip-sym-ver raw-nm) raw-nm))
+                    (row (list (nth 1 toks) (nth 2 toks) (nth 3 toks) (nth 4 toks) nm)))
+               (if (eq cur 'symtab)
+                 (parse-readelf-syms (cdr lines) cur (cons row st) ds)
+                 (parse-readelf-syms (cdr lines) cur st (cons row ds))))
+             (parse-readelf-syms (cdr lines) cur st ds))))))))
+
+;; Compare every symbol in a symbol table against readelf rows (value, size, type, bind, name).
+(def- check-sym-table ((label str) (syms (vec elf/ElfSym)) (rows (list (list str))) (i i64) (fails (list str)))
+  -> (list str)
+  (if (null rows)
+    fails
+    (let* ((r (car rows))
+           (sym (at syms i))
+           (ok (and (= (elf/elfsym-value sym) (parse-hex (nth 0 r)))
+                    (= (elf/elfsym-size sym) (parse-num (nth 1 r)))
+                    (equal (elf/elf-sym-type-name (elf/elfsym-type sym)) (nth 2 r))
+                    (equal (elf/elf-sym-bind-name (elf/elfsym-bind sym)) (nth 3 r))
+                    (equal (elf/elfsym-name sym) (nth 4 r)))))
+      (check-sym-table label syms (cdr rows) (fx+ i 1)
+        (chk ok (cat label "[" (str i) "] mismatch (" (nth 4 r) " vs " (elf/elfsym-name sym) ")") fails)))))
+
+;; Compare BOTH .symtab and .dynsym against `readelf -W -s`.
+(def- check-readelf-s ((label str) (ef elf/ElfFile) (out str) (fails (list str))) -> (list str)
+  (let* ((pr (parse-readelf-syms (s/split-lines out) 'none nil nil))
+         (st-rows (car pr))
+         (ds-rows (cdr pr))
+         (st (elf/elffile-symtab ef))
+         (ds (elf/elffile-dynsym ef))
+         (f1 (chk (fx= (length st-rows) (len st))
+               (cat label ": symtab len " (str (len st)) " vs " (str (length st-rows))) fails))
+         (f2 (if (fx= (length st-rows) (len st))
+               (check-sym-table (cat label " .symtab") st st-rows 0 f1) f1))
+         (f3 (chk (fx= (length ds-rows) (len ds))
+               (cat label ": dynsym len " (str (len ds)) " vs " (str (length ds-rows))) f2)))
+    (if (fx= (length ds-rows) (len ds))
+      (check-sym-table (cat label " .dynsym") ds ds-rows 0 f3) f3)))
+
+;; Parse `readelf -W -r` into a list of (sec-name offset info) rows.
+(def- parse-readelf-relas ((lines (list str)) (sec str) (acc (list (list str)))) -> (list (list str))
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((s/starts-with ln "Relocation section '")
+         (let* ((q1 (string-find ln "'" 0))
+                (q2 (string-find ln "'" (fx+ q1 1)))
+                (sn (if (and (fx>= q1 0) (fx> q2 q1)) (sub ln (fx+ q1 1) q2) "")))
+           (parse-readelf-relas (cdr lines) sn acc)))
+        ((fx= (len sec) 0) (parse-readelf-relas (cdr lines) sec acc))
+        (t
+         (let ((toks (split-ws ln)))
+           (if (and (fx>= (length toks) 3) (fx= (len (nth 0 toks)) 16) (>= (parse-hex (nth 0 toks)) 0)
+                    (fx= (len (nth 1 toks)) 16) (>= (parse-hex (nth 1 toks)) 0))
+             (parse-readelf-relas (cdr lines) sec (cons (list sec (nth 0 toks) (nth 1 toks)) acc))
+             (parse-readelf-relas (cdr lines) sec acc))))))))
+
+;; Compare EVERY relocation entry (section, offset, sym-index, type) against `readelf -W -r`.
+(def- check-readelf-r ((label str) (ef elf/ElfFile) (out str) (fails (list str))) -> (list str)
+  (let* ((rows (parse-readelf-relas (s/split-lines out) "" nil))
+         (relas (elf/elffile-relas ef))
+         (f1 (chk (fx= (length rows) (len relas))
+               (cat label ": rela len " (str (len relas)) " vs " (str (length rows))) fails)))
+    (if (not (fx= (length rows) (len relas)))
+      f1
+      (check-rela-rows label relas rows 0 f1))))
+
+;; Compare relocation i against readelf row (sec, offset, info).
+(def- check-rela-rows ((label str) (relas (vec elf/ElfRela)) (rows (list (list str))) (i i64) (fails (list str)))
+  -> (list str)
+  (if (null rows)
+    fails
+    (let* ((r (car rows))
+           (rl (at relas i))
+           (info (+ (* (elf/elfrela-sym-index rl) 4294967296) (elf/elfrela-type rl)))
+           (ok (and (equal (elf/elfrela-section rl) (nth 0 r))
+                    (= (elf/elfrela-offset rl) (parse-hex (nth 1 r)))
+                    (= info (parse-hex (nth 2 r))))))
+      (check-rela-rows label relas (cdr rows) (fx+ i 1)
+        (chk ok (cat label ": rela[" (str i) "] mismatch") fails)))))
+
+;; Extract DT_NEEDED library names from `readelf -W -d`.
+(def- parse-readelf-needed ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (s/contains ln "(NEEDED)")
+        (let* ((lb (string-find ln "[" 0))
+               (rb (string-find ln "]" (if (fx>= lb 0) lb 0))))
+          (if (and (fx>= lb 0) (fx> rb lb))
+            (parse-readelf-needed (cdr lines) (cons (sub ln (fx+ lb 1) rb) acc))
+            (parse-readelf-needed (cdr lines) acc)))
+        (parse-readelf-needed (cdr lines) acc)))))
+
+;; Extract Build ID hex string from `readelf -W -n`, or None.
+(def- parse-readelf-build-id ((lines (list str))) -> (r/Option str)
+  (if (null lines)
+    (r/None)
+    (let ((ln (s/trim (car lines))))
+      (if (s/contains ln "Build ID:")
+        (r/Some (first-tok (after-str ln "Build ID:")))
+        (parse-readelf-build-id (cdr lines))))))
+
+;; Verify one ELF binary completely against readelf -W -h/-l/-S/-s/-r/-d/-n.
+(def- verify-elf-binary ((readelf str) (label str) (path str) (fails (list str))) -> (list str) (!fs-ro !exec)
+  (let* ((bytes (read-file path))
+         (pres (elf/elf-parse bytes)))
+    (match pres
+      ((r/Err e) (cons (cat label ": elf-parse failed: " e) fails))
+      ((r/Ok ef)
+       (let* ((rh (exec-out (list readelf "-W" "-h" path)))
+              (rl (exec-out (list readelf "-W" "-l" path)))
+              (rS (exec-out (list readelf "-W" "-S" path)))
+              (rs (exec-out (list readelf "-W" "-s" path)))
+              (rr (exec-out (list readelf "-W" "-r" path)))
+              (rd (exec-out (list readelf "-W" "-d" path)))
+              (rn (exec-out (list readelf "-W" "-n" path)))
+              (f0 (chk (and (car rh) (car rl) (car rS) (car rs) (car rr) (car rd) (car rn))
+                    (cat label ": readelf execution failed") fails))
+              (f1 (check-readelf-h label (elf/elffile-ehdr ef) (cdr rh) f0))
+              (f2 (check-readelf-l label ef (cdr rl) f1))
+              (f3 (check-readelf-S label ef (cdr rS) f2))
+              (f4 (check-readelf-s label ef (cdr rs) f3))
+              (f5 (check-readelf-r label ef (cdr rr) f4))
+              (f6 (chk (equal (elf/elf-needed ef) (parse-readelf-needed (s/split-lines (cdr rd)) nil))
+                    (cat label ": DT_NEEDED mismatch") f5))
+              (f7 (chk (equal (elf/elf-build-id ef) (parse-readelf-build-id (s/split-lines (cdr rn))))
+                    (cat label ": GNU build-id mismatch") f6)))
+         f7)))))
+
+;; ---------------------------------------------------------------------------
+;; addr2line & nm differential oracle for DWARF 4 (alien -g, gcc -gdwarf-4) and DWARF 5 (gcc -g)
+;; ---------------------------------------------------------------------------
+
+;; Collect up to max-n representative code addresses (start + midpoints) from DWARF line ranges.
+(def- sample-dwarf-addrs ((ranges (vec dw/DwarfLineRange)) (i i64) (step i64) (acc (list int))) -> (list int)
+  (if (fx>= i (len ranges))
+    (reverse acc)
+    (let* ((rg (at ranges i))
+           (st (dw/dwarflinerange-start rg))
+           (en (dw/dwarflinerange-end rg))
+           (mid (+ st (/ (- en st) 2))))
+      (sample-dwarf-addrs ranges (fx+ i step) step
+        (if (> mid st) (cons mid (cons st acc)) (cons st acc))))))
+
+;; Format addresses as 0x... CLI arguments for addr2line.
+(def- hex-args ((addrs (list int)) (acc (list str))) -> (list str)
+  (if (null addrs) (reverse acc) (hex-args (cdr addrs) (cons (cat "0x" (w/int-to-hex (car addrs) 1)) acc))))
+
+;; Compare each addr2line output line against binfmt-resolve-addr (file, line).
+(def- check-addr2line-lines ((label str) (doc bf/BinfmtDoc) (addrs (list int)) (lines (list str)) (fails (list str)))
+  -> (list str)
+  (if (or (null addrs) (null lines))
+    fails
+    (let* ((addr (car addrs))
+           (ln (s/trim (car lines)))
+           (sp (string-find ln " " 0))
+           (fl (if (fx>= sp 0) (sub ln 0 sp) ln))
+           (col (s/last-index-of fl ":"))
+           (ref-file (if (fx> col 0) (sub fl 0 col) ""))
+           (ref-line (if (fx> col 0) (parse-num (sub fl (fx+ col 1) (len fl))) -1))
+           (res (bf/binfmt-resolve-addr doc addr))
+           (ok (cond
+                 ((or (equal ref-file "??") (< ref-line 0)) t)
+                 (t
+                  (match (bf/binfmtresolution-file res)
+                    ((r/None) nil)
+                    ((r/Some got-file)
+                     (and (= (bf/binfmtresolution-line res) ref-line)
+                          (or (equal got-file ref-file)
+                              (s/ends-with got-file (cat "/" ref-file))
+                              (s/ends-with ref-file (cat "/" got-file))))))))))
+      (check-addr2line-lines label doc (cdr addrs) (cdr lines)
+        (chk ok (cat label ": addr2line mismatch at 0x" (w/int-to-hex addr 1)
+                     " ref=" fl " got=" (r/option-unwrap-or (bf/binfmtresolution-file res) "??")
+                     ":" (str (bf/binfmtresolution-line res))) fails)))))
+
+;; Verify DWARF .debug_line + O(log N) binfmt-resolve-addr against GNU addr2line and nm.
+(def- verify-debug-binary ((addr2line str) (nm-bin str) (label str) (path str) (fails (list str)))
+  -> (list str) (!fs-ro !exec)
+  (let ((bytes (read-file path)))
+    (match (bf/binfmt-inspect bytes)
+      ((r/Err e) (cons (cat label ": binfmt-inspect failed: " e) fails))
+      ((r/Ok doc)
+       (match doc
+         ((bf/BfElf _ lopt _ _)
+          (match lopt
+            ((r/None) (cons (cat label ": missing parsed .debug_line") fails))
+            ((r/Some tbl)
+             (let* ((rgs (dw/dwarflinetable-ranges tbl))
+                    (n (len rgs))
+                    (step (if (fx> n 80) (fx/ n 80) 1))
+                    (addrs (sample-dwarf-addrs rgs 0 step nil))
+                    (a2l (exec-out (append (list addr2line "-e" path) (hex-args addrs nil))))
+                    (f1 (chk (and (car a2l) (fx> (len rgs) 0)) (cat label ": addr2line exec or empty ranges") fails))
+                    (f2 (check-addr2line-lines label doc addrs (s/split-lines (cdr a2l)) f1))
+                    ;; Also cross-check nm defined function addresses via binfmt-resolve-addr!
+                    (nmr (exec-out (list nm-bin "-n" path)))
+                    (f3 (chk (car nmr) (cat label ": nm exec failed") f2)))
+               (check-nm-symbols label doc (s/split-lines (cdr nmr)) 0 f3)))))
+         (_ (cons (cat label ": expected ELF BinfmtDoc") fails)))))))
+
+;; True when name is an ARM/AArch64/RISC-V mapping symbol ($x, $d, $a, $t).
+(def- mapping-name? ((nm str)) -> bool
+  (and (fx>= (len nm) 2) (fx= (byte nm 0) 36)
+       (or (fx= (byte nm 1) 120) (fx= (byte nm 1) 100) (fx= (byte nm 1) 97) (fx= (byte nm 1) 116))
+       (or (fx= (len nm) 2) (fx= (byte nm 2) 46))))
+
+;; Verify defined text/function symbols from `nm -n` resolve cleanly and are never shadowed by mapping symbols.
+(def- check-nm-symbols ((label str) (doc bf/BinfmtDoc) (lines (list str)) (checked i64) (fails (list str))) -> (list str)
+  (if (or (null lines) (fx>= checked 40))
+    fails
+    (let ((toks (split-ws (car lines))))
+      (if (and (fx= (length toks) 3) (or (equal (nth 1 toks) "T") (equal (nth 1 toks) "t")))
+        (let* ((addr (parse-hex (nth 0 toks)))
+               (nm-name (strip-sym-ver (nth 2 toks)))
+               (res (bf/binfmt-resolve-addr doc addr))
+               (ok (if (mapping-name? nm-name)
+                     t
+                     (match (bf/binfmtresolution-symbol res)
+                       ((r/Some s)
+                        (and (not (mapping-name? s))
+                             (or (equal s nm-name) (= (bf/binfmtresolution-sym-offset res) 0))))
+                       ((r/None) nil)))))
+          (check-nm-symbols label doc (cdr lines) (fx+ checked 1)
+            (chk ok (cat label ": nm symbol resolve failed for " nm-name) fails)))
+        (check-nm-symbols label doc (cdr lines) checked fails)))))
+
+;; ---------------------------------------------------------------------------
+;; Mach-O 64 (.o) & PE/COFF (.obj) differential oracle vs objdump -h and nm
+;; ---------------------------------------------------------------------------
+
+;; Extract section rows (name size vma fileoff) from `objdump -h`.
+(def- parse-objdump-secs ((lines (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null lines)
+    (reverse acc)
+    (let ((toks (split-ws (car lines))))
+      (if (and (fx>= (length toks) 7) (>= (parse-num (nth 0 toks)) 0)
+               (>= (parse-hex (nth 2 toks)) 0) (>= (parse-hex (nth 5 toks)) 0))
+        (parse-objdump-secs (cdr lines) (cons (list (nth 1 toks) (nth 2 toks) (nth 3 toks) (nth 5 toks)) acc))
+        (parse-objdump-secs (cdr lines) acc)))))
+
+;; Try running tool on path, falling back to /usr/local/bin/<name> when /usr/bin/<name> lacks Mach-O BFD support.
+(def- exec-macho-tool ((primary str) (alt str) (args (list str))) -> (pair bool str) (!fs-ro !exec)
+  (let ((r1 (exec-out (cons primary args))))
+    (cond
+      ((car r1) r1)
+      ((and (sh/file-p alt) (sh/exec-p alt)) (exec-out (cons alt args)))
+      (t r1))))
+
+;; Verify Alien's Mach-O 64 arm64 .o structurally and against objdump -h and nm when Mach-O-capable tools exist.
+(def- verify-macho-obj ((objdump str) (nm-bin str) (label str) (path str) (fails (list str)))
+  -> (list str) (!io !fs-ro !exec)
+  (let ((bytes (read-file path)))
+    (match (bf/binfmt-inspect bytes)
+      ((r/Err e) (cons (cat label ": macho inspect failed: " e) fails))
+      ((r/Ok doc)
+       (match doc
+         ((bf/BfMacho mf _ _ _)
+          (let* ((secs (macho/machosegment64-sections (at (macho/machofile-segments mf) 0)))
+                 (f0 (->> fails
+                       (chk (equal (macho/macho-cputype-name (macho/machoheader-cputype (macho/machofile-header mf))) "arm64")
+                         (cat label ": expected arm64 cputype"))
+                       (chk (fx= (len secs) 3) (cat label ": expected 3 Mach-O sections"))
+                       (chk (r/some-p (macho/macho-section-by-name mf "__TEXT" "__text")) (cat label ": missing __text"))
+                       (chk (r/some-p (macho/macho-section-by-name mf "__DATA" "__data")) (cat label ": missing __data"))
+                       (chk (r/some-p (macho/macho-section-by-name mf "__DATA" "__bss")) (cat label ": missing __bss"))
+                       (chk (r/some-p (macho/machofile-build-version mf)) (cat label ": missing LC_BUILD_VERSION"))
+                       (chk (fx> (len (macho/machofile-syms mf)) 10) (cat label ": too few macho syms"))))
+                 (od (exec-macho-tool objdump "/usr/local/bin/objdump" (list "-h" path)))
+                 (nmr (exec-macho-tool nm-bin "/usr/local/bin/nm" (list path))))
+            (if (and (car od) (car nmr))
+              (let* ((od-rows (parse-objdump-secs (s/split-lines (cdr od)) nil))
+                     (f1 (chk (fx= (len secs) (length od-rows))
+                           (cat label ": macho section count " (str (len secs)) " vs " (str (length od-rows))) f0))
+                     (f2 (if (fx= (len secs) (length od-rows)) (check-macho-secs label secs od-rows 0 f1) f1)))
+                (check-nm-present label (bf/binfmt-symbols doc) (s/split-lines (cdr nmr)) 0 f2))
+              (progn
+                (print "[SKIP] alien-darwin-o external objdump/nm cross-check: host binutils lacks Mach-O support")
+                f0))))
+         (_ (cons (cat label ": expected BfMacho") fails)))))))
+
+;; Compare each Mach-O section's size, VMA, and file offset against objdump -h.
+(def- check-macho-secs ((label str) (secs (vec macho/MachoSection64)) (rows (list (list str))) (i i64) (fails (list str)))
+  -> (list str)
+  (if (null rows)
+    fails
+    (let* ((r (car rows))
+           (sc (at secs i))
+           (ok (and (= (macho/machosection64-size sc) (parse-hex (nth 1 r)))
+                    (= (macho/machosection64-addr sc) (parse-hex (nth 2 r)))
+                    (= (macho/machosection64-offset sc) (parse-hex (nth 3 r))))))
+      (check-macho-secs label secs (cdr rows) (fx+ i 1)
+        (chk ok (cat label ": macho sec[" (str i) "] mismatch (" (macho/machosection64-sectname sc) ")") fails)))))
+
+;; Verify Alien's PE/COFF x86-64 .obj against objdump -h and nm.
+(def- verify-coff-obj ((objdump str) (nm-bin str) (label str) (path str) (fails (list str))) -> (list str) (!fs-ro !exec)
+  (let ((bytes (read-file path)))
+    (match (bf/binfmt-inspect bytes)
+      ((r/Err e) (cons (cat label ": coff inspect failed: " e) fails))
+      ((r/Ok doc)
+       (match doc
+         ((bf/BfPe pf _)
+          (let* ((od (exec-out (list objdump "-h" path)))
+                 (nmr (exec-out (list nm-bin path)))
+                 (secs (pe/pefile-sections pf))
+                 (od-rows (parse-objdump-secs (s/split-lines (cdr od)) nil))
+                 (f1 (chk (and (car od) (car nmr)) (cat label ": objdump/nm exec failed") fails))
+                 (f2 (chk (fx= (len secs) (length od-rows))
+                       (cat label ": coff section count " (str (len secs)) " vs " (str (length od-rows))) f1))
+                 (f3 (if (fx= (len secs) (length od-rows))
+                       (check-coff-secs label secs od-rows 0 f2) f2)))
+            (check-nm-present label (bf/binfmt-symbols doc) (s/split-lines (cdr nmr)) 0 f3)))
+         (_ (cons (cat label ": expected BfPe") fails)))))))
+
+;; Compare each COFF section's name, size, and raw file offset against objdump -h.
+(def- check-coff-secs ((label str) (secs (vec pe/PeSection)) (rows (list (list str))) (i i64) (fails (list str)))
+  -> (list str)
+  (if (null rows)
+    fails
+    (let* ((r (car rows))
+           (sc (at secs i))
+           (ok (and (equal (pe/pesection-name sc) (nth 0 r))
+                    (or (= (pe/pesection-raw-size sc) (parse-hex (nth 1 r)))
+                        (= (pe/pesection-virtual-size sc) (parse-hex (nth 1 r))))
+                    (= (pe/pesection-raw-ptr sc) (parse-hex (nth 3 r))))))
+      (check-coff-secs label secs (cdr rows) (fx+ i 1)
+        (chk ok (cat label ": coff sec[" (str i) "] mismatch (" (pe/pesection-name sc) ")") fails)))))
+
+;; Build a lookup set of symbol names from BinfmtSymbol vector.
+(def- sym-name-set ((syms (vec bf/BinfmtSymbol)) (i i64) (m (map str bool))) -> (map str bool)
+  (if (fx>= i (len syms)) m (sym-name-set syms (fx+ i 1) (put m (bf/binfmtsymbol-name (at syms i)) t))))
+
+;; Check that symbols reported by `nm` appear in our parsed BinfmtSymbol table.
+(def- check-nm-present ((label str) (syms (vec bf/BinfmtSymbol)) (lines (list str)) (checked i64) (fails (list str)))
+  -> (list str)
+  (let ((names (sym-name-set syms 0 (map))))
+    (check-nm-present-loop label names lines checked fails)))
+
+;; Walk `nm` lines checking membership in names map.
+(def- check-nm-present-loop ((label str) (names (map str bool)) (lines (list str)) (checked i64) (fails (list str)))
+  -> (list str)
+  (if (null lines)
+    (chk (fx> checked 5) (cat label ": nm produced too few symbols") fails)
+    (let ((toks (split-ws (car lines))))
+      (cond
+        ((fx= (length toks) 2)
+         (let ((nm (nth 1 toks)))
+           (check-nm-present-loop label names (cdr lines) (fx+ checked 1)
+             (chk (has names nm) (cat label ": missing nm undef sym " nm) fails))))
+        ((fx= (length toks) 3)
+         (let ((nm (nth 2 toks)))
+           (check-nm-present-loop label names (cdr lines) (fx+ checked 1)
+             (chk (has names nm) (cat label ": missing nm def sym " nm) fails))))
+        (t (check-nm-present-loop label names (cdr lines) checked fails))))))
+
+;; ---------------------------------------------------------------------------
+;; Main oracle driver
+;; ---------------------------------------------------------------------------
+
+;; Sample Alien source compiled to ELF -g, ELF .o, AArch64 ELF, Mach-O arm64 .o, and PE/COFF x64 .obj.
+(def- sample-aln-src () -> str
+  "(def sum-to ((n i64)) -> i64\n  (if (fx<= n 1) 1 (fx+ n (sum-to (fx- n 1)))))\n(def main () -> i64\n  (sum-to 12))\n")
+
+;; Sample C source compiled with gcc -gdwarf-4 and gcc -g (DWARF 5).
+(def- sample-c-src () -> str
+  "#include <stdio.h>\nint fib(int n) {\n  if (n <= 1) return n;\n  return fib(n - 1) + fib(n - 2);\n}\nint main(void) {\n  printf(\"%d\\n\", fib(8));\n  return 0;\n}\n")
+
+;; Run the full differential oracle across all real binaries.
+(def main () -> str (!io !fs !exec)
+  (let ((readelf (sh/which "readelf"))
+        (nm-bin (sh/which "nm"))
+        (addr2line (sh/which "addr2line"))
+        (objdump (sh/which "objdump"))
+        (gcc (sh/which "gcc"))
+        (alien "build/alien"))
+    (cond
+      ((or (null readelf) (null nm-bin) (null addr2line) (null objdump))
+       (progn
+         (print "[SKIP] exp_binfmt_oracle: binutils (readelf/nm/addr2line/objdump) not found")
+         "BINFMT_ORACLE_SKIP"))
+      ((not (and (sh/file-p alien) (sh/file-p "build/alien-compiler")))
+       (progn
+         (print "[SKIP] exp_binfmt_oracle: build/alien or build/alien-compiler not found")
+         "BINFMT_ORACLE_SKIP"))
+      (t
+       (let ((td (sh/mktemp-dir "binfmt_oracle")))
+         (if (null td)
+           "FAIL: mktemp-dir failed"
+           (let* ((aln-p (sh/path-join td "prog.aln"))
+                  (c-p (sh/path-join td "prog.c"))
+                  (g-elf (sh/path-join td "prog_g.elf"))
+                  (g-obj (sh/path-join td "prog_g.o"))
+                  (a64-elf (sh/path-join td "prog_a64.elf"))
+                  (dar-obj (sh/path-join td "prog_darwin.o"))
+                  (win-obj (sh/path-join td "prog_win.obj"))
+                  (c-g4 (sh/path-join td "prog_c_g4"))
+                  (c-g5 (sh/path-join td "prog_c_g5"))
+                  (_w1 (write-file aln-p (sample-aln-src)))
+                  (_w2 (write-file c-p (sample-c-src)))
+                  (b1 (exec-out (list alien "-g" "--file" aln-p "--bin" g-elf)))
+                  (b2 (exec-out (list alien "-g" "--file" aln-p "--out-obj" g-obj)))
+                  (b3 (exec-out (list alien "-g" "--target" "aarch64-linux" "--file" aln-p "--bin" a64-elf)))
+                  (b4 (exec-out (list alien "--target" "aarch64-apple-darwin" "--file" aln-p "--out-obj" dar-obj)))
+                  (b5 (exec-out (list alien "--target" "x86-64-pc-windows-msvc" "--file" aln-p "--out-obj" win-obj)))
+                  (bg4 (if (not (null gcc)) (exec-out (list gcc "-gdwarf-4" "-O0" c-p "-o" c-g4)) (cons nil "")))
+                  (bg5 (if (not (null gcc)) (exec-out (list gcc "-g" "-O0" c-p "-o" c-g5)) (cons nil "")))
+                  (f0 (chk (and (car b1) (car b2) (car b3) (car b4) (car b5)) "build sample binaries failed" nil))
+                  (f1 (verify-elf-binary readelf "alien-compiler" "build/alien-compiler" f0))
+                  (f2 (verify-elf-binary readelf "alien" "build/alien" f1))
+                  (f3 (verify-elf-binary readelf "alien-g-elf" g-elf f2))
+                  (f4 (verify-debug-binary addr2line nm-bin "alien-g-elf" g-elf f3))
+                  (f5 (verify-elf-binary readelf "alien-g-obj" g-obj f4))
+                  (f6 (verify-debug-binary addr2line nm-bin "alien-a64-g" a64-elf
+                        (verify-elf-binary readelf "alien-a64-g" a64-elf f5)))
+                  (f7 (verify-macho-obj objdump nm-bin "alien-darwin-o" dar-obj f6))
+                  (f8 (verify-coff-obj objdump nm-bin "alien-win-obj" win-obj f7))
+                  (f9 (if (sh/file-p "/usr/bin/env")
+                        (verify-elf-binary readelf "/usr/bin/env" "/usr/bin/env" f8) f8))
+                  (f10 (if (sh/file-p "/bin/sh")
+                         (verify-elf-binary readelf "/bin/sh" "/bin/sh" f9) f9))
+                  (f11 (if (car bg4)
+                         (verify-debug-binary addr2line nm-bin "gcc-dwarf4" c-g4
+                           (verify-elf-binary readelf "gcc-dwarf4" c-g4 f10))
+                         (progn (print "[SKIP] gcc -gdwarf-4 check: gcc not available") f10)))
+                  (f12 (if (car bg5)
+                         (verify-debug-binary addr2line nm-bin "gcc-dwarf5" c-g5
+                           (verify-elf-binary readelf "gcc-dwarf5" c-g5 f11))
+                         (progn (print "[SKIP] gcc -g (DWARF5) check: gcc not available") f11)))
+                  (f13 (if (sh/file-p "/usr/bin/gofmt")
+                         (verify-debug-binary addr2line nm-bin "gofmt-compressed-dwarf" "/usr/bin/gofmt" f12)
+                         f12))
+                  (_rm (sh/rm-rf td)))
+             (if (null f13)
+               "BINFMT_ORACLE_OK ALL_TESTS_PASSED"
+               (cat "FAIL: " (string-join (reverse f13) "; "))))))))))

@@ -1729,12 +1729,12 @@ theorem kernel_reachable_witness :
 
 /-! ## Wave 9/10 Formal Invariants (T15..T18): VFS Manifest, VFS CAS/Quota, Launcher & Atomic Rollback -/
 
-/-! ### T15: VFS Manifest Ancestor-Conflict Order Independence & `VfsInv` Bridge (`lib/exp/os_vfs.aln:52-70`) -/
+/-! ### T15: VFS Manifest Ancestor-Conflict Order Independence & `VfsInv` Bridge (`lib/os_vfs.aln:52-70`) -/
 
 /-- Canonical VFS path represented as a list of validated path segments (`[]` denotes root `"/"`). -/
 abbrev VfsPath := List String
 
-/-- Largest exact 52-bit counter value (`os-ctr-max` = `2^52 - 1` in `lib/exp/os_sys.aln`). -/
+/-- Largest exact 52-bit counter value (`os-ctr-max` = `2^52 - 1` in `lib/os_sys.aln`). -/
 def VFS_CTR_MAX : Nat := 4503599627370495
 
 /-- One entry of a finite initial VFS manifest `(path, byte-size, syntactic-validity)`. -/
@@ -1751,7 +1751,7 @@ structure VfsFileEntry where
   rev  : Nat
   deriving DecidableEq, Repr
 
-/-- Complete VFS state modeled directly from `os-vfs-new` (`lib/exp/os_vfs.aln:63-70`). -/
+/-- Complete VFS state modeled directly from `os-vfs-new` (`lib/os_vfs.aln:63-70`). -/
 structure VfsState where
   files       : List VfsFileEntry
   immutable   : List VfsPath
@@ -1770,13 +1770,13 @@ def vfsStrictPrefix : VfsPath → VfsPath → Bool
   | x :: xs, y :: ys => (x == y) && vfsStrictPrefix xs ys
   | _, _ => false
 
-/-- Segment-exact containment (`os-vfs-under-p`, `lib/exp/os_vfs.aln:46-48`): `scope = []` (`"/"`)
+/-- Segment-exact containment (`os-vfs-under-p`, `lib/os_vfs.aln:46-48`): `scope = []` (`"/"`)
     contains every path, otherwise `path` equals `scope` or lies strictly beneath `scope`. -/
 def vfsUnder (path scope : VfsPath) : Bool :=
   scope.isEmpty || (path == scope) || vfsStrictPrefix scope path
 
 /-- True when some non-root entry in `all` is a proper ancestor of `p` (`parent-file-p`,
-    `lib/exp/os_vfs.aln:121-123`). -/
+    `lib/os_vfs.aln:121-123`). -/
 def vfsHasAncestorIn (all : List VfsManifestEntry) (p : VfsPath) : Bool :=
   all.any (fun e => !e.path.isEmpty && vfsStrictPrefix e.path p)
 
@@ -1802,7 +1802,7 @@ def VfsInv (s : VfsState) : Prop :=
   s.files.length ≤ s.max_files ∧
   s.rev ≤ VFS_CTR_MAX
 
-/-- Exact functional model of `init-files` (`lib/exp/os_vfs.aln:52-60`): validates each entry
+/-- Exact functional model of `init-files` (`lib/os_vfs.aln:52-60`): validates each entry
     against per-file quota `qfile`, running total `qtotal`, and `parent-file-p init p 1` against
     the whole input manifest `all`. -/
 def vfsInitFold (all : List VfsManifestEntry) (qfile qtotal : Nat) :
@@ -1815,7 +1815,7 @@ def vfsInitFold (all : List VfsManifestEntry) (qfile qtotal : Nat) :
     else
       none
 
-/-- Initialize a VFS manifest (`os-vfs-new` + `init-files`, `lib/exp/os_vfs.aln:52-70`), enforcing
+/-- Initialize a VFS manifest (`os-vfs-new` + `init-files`, `lib/os_vfs.aln:52-70`), enforcing
     the file-count bound `m.length ≤ maxFiles`, per-file quota `qfile`, total byte quota `qtotal`,
     and whole-manifest ancestor-conflict checks. -/
 def vfsInitManifest (m : List VfsManifestEntry) (qfile qtotal maxFiles : Nat) : Option Nat :=
@@ -1824,7 +1824,7 @@ def vfsInitManifest (m : List VfsManifestEntry) (qfile qtotal maxFiles : Nat) : 
   else
     none
 
-/-- Materialize the initial `VfsState` returned by `os-vfs-new` (`lib/exp/os_vfs.aln:63-70`),
+/-- Materialize the initial `VfsState` returned by `os-vfs-new` (`lib/os_vfs.aln:63-70`),
     assigning initial per-file and global revision `1`. -/
 def vfsStateOfManifest (m : List VfsManifestEntry) (immut : List VfsPath)
     (qfile qtotal maxFiles used : Nat) : VfsState :=
@@ -1921,7 +1921,7 @@ private theorem vfsInitFold_some_iff (all : List VfsManifestEntry) (qfile qtotal
       simp [he.1, hneB, he.2.2.1, hstepLe, he.2.2.2]
 
 /-- T15->T16 bridge (`vfs_init_establishes_vfs_inv`): any duplicate-free manifest accepted by
-    `vfsInitManifest` (`os-vfs-new` + `init-files`, `lib/exp/os_vfs.aln:52-70`, where the input is
+    `vfsInitManifest` (`os-vfs-new` + `init-files`, `lib/os_vfs.aln:52-70`, where the input is
     a map with unique keys) produces a `VfsState` directly satisfying T16's `VfsInv` precondition. -/
 theorem vfs_init_establishes_vfs_inv {m : List VfsManifestEntry} {immut : List VfsPath}
     {qfile qtotal maxFiles used : Nat}
@@ -1961,7 +1961,7 @@ theorem vfs_init_establishes_vfs_inv {m : List VfsManifestEntry} {immut : List V
   · simp [hlen] at hok
 
 /-- T15 (`vfs_ancestor_conflict_order_independent`): whole-manifest VFS initialization
-    (`os-vfs-new` + `init-files`, `lib/exp/os_vfs.aln:52-70`, checking `parent-file-p init p 1`
+    (`os-vfs-new` + `init-files`, `lib/os_vfs.aln:52-70`, checking `parent-file-p init p 1`
     against the whole input map and `map-len init ≤ maxf`) produces the exact same accept/reject
     outcome and byte total under ANY permutation of insertion order, forces rejection on any
     ancestor/descendant pair regardless of order, and establishes T16's `VfsInv` on every accepted
@@ -2036,9 +2036,9 @@ theorem vfs_ancestor_conflict_order_independent {m1 m2 : List VfsManifestEntry}
       (hperm.map VfsManifestEntry.path).nodup_iff.mp hnd1
     exact ⟨vfs_init_establishes_vfs_inv hok1 hnd1, vfs_init_establishes_vfs_inv hok2 hnd2⟩
 
-/-! ### T16: VFS Write Rejection Non-Mutation & Quota / Invariant Preservation (`lib/exp/os_vfs.aln:126-154`) -/
+/-! ### T16: VFS Write Rejection Non-Mutation & Quota / Invariant Preservation (`lib/os_vfs.aln:126-154`) -/
 
-/-- Error registry codes returned by `os-vfs-write` (`lib/exp/os_vfs.aln:130-154`). -/
+/-- Error registry codes returned by `os-vfs-write` (`lib/os_vfs.aln:130-154`). -/
 inductive VfsErr where
   | ok | errPath | errArg | errRo | errExist | errEnoent | errCas | errQuota | errLimit
   deriving DecidableEq, Repr
@@ -2065,21 +2065,21 @@ def vfsReplace (files : List VfsFileEntry) (path : VfsPath) (newSize newRev : Na
     else f :: vfsReplace rest path newSize newRev
 
 /-- True when `path` lies under any configured immutable scope (`os-vfs-immutable-p`,
-    `lib/exp/os_vfs.aln:76-82`). -/
+    `lib/os_vfs.aln:76-82`). -/
 def vfsUnderAny (immut : List VfsPath) (path : VfsPath) : Bool :=
   immut.any (fun sc => vfsUnder path sc)
 
 /-- True when some existing file is a proper ancestor of `path` (`parent-file-p`,
-    `lib/exp/os_vfs.aln:121-123`). -/
+    `lib/os_vfs.aln:121-123`). -/
 def vfsHasParentFile (files : List VfsFileEntry) (path : VfsPath) : Bool :=
   files.any (fun f => vfsStrictPrefix f.path path)
 
 /-- True when some existing file lies strictly below `path`, making `path` an implicit directory
-    (`dir-p`, `lib/exp/os_vfs.aln:116-118`). -/
+    (`dir-p`, `lib/os_vfs.aln:116-118`). -/
 def vfsIsImplicitDir (files : List VfsFileEntry) (path : VfsPath) : Bool :=
   files.any (fun f => vfsStrictPrefix path f.path)
 
-/-- Exact pure functional guard-then-commit model of `os-vfs-write` (`lib/exp/os_vfs.aln:130-154`,
+/-- Exact pure functional guard-then-commit model of `os-vfs-write` (`lib/os_vfs.aln:130-154`,
     calling `reject-write` at lines `126-127` to return `v` untouched on every reject arm):
     checks all 12 guard classes (1: invalid path, 2: root `"/"`, 3: immutable prefix,
     4: create-on-existing, 5: update-on-missing, 6: create-CAS `expectedRev ≠ 0`,
@@ -2240,7 +2240,7 @@ private theorem vfsWrite_ok_false_state (s : VfsState) (pathValid : Bool) (path 
   cases hrej
 
 /-- T16 (`vfs_write_no_mutation_on_reject_and_quota`): exact pure functional guard-then-commit
-    specification of `os-vfs-write` (`lib/exp/os_vfs.aln:130-154`, `reject-write` at lines
+    specification of `os-vfs-write` (`lib/os_vfs.aln:130-154`, `reject-write` at lines
     `126-127`): any rejected write across all 12 guard classes (invalid path, root `"/"`,
     immutable scope, create-on-existing, update-on-missing, create-CAS `expectedRev ≠ 0`,
     update-CAS `expectedRev ≠ f.rev`, file/dir ancestor or descendant overlap, file-count quota,
@@ -2405,9 +2405,9 @@ theorem vfs_write_no_mutation_on_reject_and_quota {s : VfsState} (hinv : VfsInv 
           · rw [hsumRep, husedEq]
         exact ⟨hinv', hqtLe, hlenRep, trivial, hrevSuccLe⟩
 
-/-! ### T17: Role Intersection Containment & Zero Grants for Undeclared Roles (`lib/exp/os.aln:664-751`) -/
+/-! ### T17: Role Intersection Containment & Zero Grants for Undeclared Roles (`lib/os.aln:664-751`) -/
 
-/-- Principal identity bound to a launched role (`Principal` in `lib/exp/os_sys.aln`). -/
+/-- Principal identity bound to a launched role (`Principal` in `lib/os_sys.aln`). -/
 structure LaunchPrincipal where
   bootId : Nat
   dom    : String
@@ -2443,12 +2443,12 @@ structure LaunchResult (K : Type) where
   deriving DecidableEq, Repr
 
 /-- Filter host launch rows strictly to roles declared by the AppSpec (`filter-role-rows`,
-    `lib/exp/os.aln:721-726`). -/
+    `lib/os.aln:721-726`). -/
 def filterRoleRows (rows : List LaunchRow) (declared : List String) : List LaunchRow :=
   rows.filter (fun r => declared.contains r.role)
 
 /-- Validate and mint grants for one role sequentially, enforcing non-empty unique grant names
-    and 8-bit masks (`grants-loop` + `grant-one`, `lib/exp/os.aln:664-712`). -/
+    and 8-bit masks (`grants-loop` + `grant-one`, `lib/os.aln:664-712`). -/
 def launchGrantsLoop {K : Type} (kst : K) (p : LaunchPrincipal)
     (grantStep : K → LaunchPrincipal → LaunchGrant → Option K)
     (seen : List String) : List LaunchGrant → Option K
@@ -2461,7 +2461,7 @@ def launchGrantsLoop {K : Type} (kst : K) (p : LaunchPrincipal)
       | none => none
       | some kst' => launchGrantsLoop kst' p grantStep (g.name :: seen) rest
 
-/-- Atomic fold over filtered role rows (`launch-loop`, `lib/exp/os.aln:736-751`), rolling back to
+/-- Atomic fold over filtered role rows (`launch-loop`, `lib/os.aln:736-751`), rolling back to
     `kst0` with zero admitted roles on any duplicate, empty-name, or grant failure. -/
 def launchLoop {K : Type} (kst0 kst : K)
     (grantStep : K → LaunchPrincipal → LaunchGrant → Option K)
@@ -2477,7 +2477,7 @@ def launchLoop {K : Type} (kst0 kst : K)
         let entry : AdmittedRole := { role := row.role, principal := row.principal, grants := row.grants }
         launchLoop kst0 kst' grantStep (entry :: acc) rest
 
-/-- Exact functional model of `os-launch-for` (`lib/exp/os.aln:729-733`, delegating to `os-launch`
+/-- Exact functional model of `os-launch-for` (`lib/os.aln:729-733`, delegating to `os-launch`
     at lines `717-718` and `launch-loop` at lines `736-751`). -/
 def osLaunchFor {K : Type} (kst0 : K) (hostRows : List LaunchRow) (declaredRoles : List String)
     (grantStep : K → LaunchPrincipal → LaunchGrant → Option K) : LaunchResult K :=
@@ -2555,7 +2555,7 @@ private theorem filter_empty_of_forall_false {α : Type} {xs : List α} {p : α 
   | cons x rest ih =>
     simp [h x (List.mem_cons_self ..), ih (fun y hy => h y (List.mem_cons_of_mem x hy))]
 
-/-- T17 (`launch_role_intersection_containment`): models `os-launch-for` (`lib/exp/os.aln:729-733`),
+/-- T17 (`launch_role_intersection_containment`): models `os-launch-for` (`lib/os.aln:729-733`),
     `filter-role-rows` (`721-726`), `grants-loop` (`699-712`), and `launch-loop` (`736-751`): every
     launched `(role, principal)` admitted lies strictly in `declaredRoles ∩ hostRows`, undeclared
     roles receive zero capability grants (and never alter `kst` or consume derived kernel slots),
@@ -2627,10 +2627,10 @@ theorem launch_role_intersection_containment {K : Type} (kst0 : K)
         filter_empty_of_forall_false (fun a ha => beq_false_of_ne (hne a ha))
       exact ⟨by simp [roleGrantCount, hfiltNil], hne⟩
 
-/-! ### T18: Atomic Scheduler Step Rollback & Effect-Log Consistency (`lib/exp/os_sys.aln:116-125`, `lib/exp/os.aln:275-292,510-523,594-621`) -/
+/-! ### T18: Atomic Scheduler Step Rollback & Effect-Log Consistency (`lib/os_sys.aln:116-125`, `lib/os.aln:275-292,510-523,594-621`) -/
 
-/-- Effect-log hard ceiling enforced by `trap` (`lib/exp/os.aln:280-292`) and `run-loop`
-    (`lib/exp/os.aln:594-603`). -/
+/-- Effect-log hard ceiling enforced by `trap` (`lib/os.aln:280-292`) and `run-loop`
+    (`lib/os.aln:594-603`). -/
 def EFFECT_LOG_MAX : Nat := 1024
 
 /-- Raw outcome returned by an untrusted or custom `OsDriver` trap callback (which may return
@@ -2640,7 +2640,7 @@ inductive RawTrapOutcome (K : Type) where
   | failed (kstMut : K)
   | ok (kstNext : K)
 
-/-- Scheduler runtime state mirroring `lib/exp/os.aln` (`kst`, reversed `effects-rev`, `effects-len`,
+/-- Scheduler runtime state mirroring `lib/os.aln` (`kst`, reversed `effects-rev`, `effects-len`,
     `steps`, and `overflow` flag). -/
 structure SchedRun (K E : Type) where
   kst        : K
@@ -2650,7 +2650,7 @@ structure SchedRun (K E : Type) where
   overflow   : Bool
 
 /-- Materialize the reversed effect accumulator into chronological order (`rev-list-to-vec` /
-    `rev-fill-vec` in `finish`, `lib/exp/os.aln:607-621`). -/
+    `rev-fill-vec` in `finish`, `lib/os.aln:607-621`). -/
 def schedMaterializeEffects {K E : Type} (r : SchedRun K E) : List E :=
   r.effectsRev.reverse
 
@@ -2659,7 +2659,7 @@ def schedMaterializeEffects {K E : Type} (r : SchedRun K E) : List E :=
 def SchedRunInv {K E : Type} (r : SchedRun K E) : Prop :=
   r.effectsLen = r.effectsRev.length ∧ r.effectsLen ≤ EFFECT_LOG_MAX ∧ r.overflow = false
 
-/-- Exact model of `os-trap` (`lib/exp/os_sys.aln:120-125`, validated by `trap-result-p` at lines
+/-- Exact model of `os-trap` (`lib/os_sys.aln:120-125`, validated by `trap-result-p` at lines
     `116-117`): discards mutated state on failure and converts malformed driver results into failed
     traps with input `kst` preserved. -/
 def osTrapSafe {K : Type} (rawTrap : K → RawTrapOutcome K) (kst : K) : Bool × K :=
@@ -2668,12 +2668,12 @@ def osTrapSafe {K : Type} (rawTrap : K → RawTrapOutcome K) (kst : K) : Bool ×
   | .failed _  => (false, kst)
   | .ok kst'   => (true, kst')
 
-/-- Exact model of `push-effects` (`lib/exp/os.aln:275-276`): folds newly drained effects onto the
+/-- Exact model of `push-effects` (`lib/os.aln:275-276`): folds newly drained effects onto the
     reversed accumulator in O(m) time. -/
 def pushEffects {E : Type} (add acc : List E) : List E :=
   add.foldl (fun xs e => e :: xs) acc
 
-/-- Exact model of `trap` (`lib/exp/os.aln:280-292`): skips drain on failure, checks
+/-- Exact model of `trap` (`lib/os.aln:280-292`): skips drain on failure, checks
     `effectsLen + m ≤ 1024` before updating `kst` or `effectsRev`, and flags `overflow := true` on
     overflow without mutating `kst` or `effectsRev`. -/
 def schedTrap {K E : Type} (run : SchedRun K E)
@@ -2695,14 +2695,14 @@ def schedTrap {K E : Type} (run : SchedRun K E)
 
 /-- Tier-1 scheduler request model covering both single-trap ops and the two-trap compound
     `advance` op (`yield` followed by `clock_ns` with atomic rollback in `h-clock`,
-    `lib/exp/os.aln:510-523`). -/
+    `lib/os.aln:510-523`). -/
 inductive SchedStepReq (K E : Type) where
   | singleTrap (rawTrap : K → RawTrapOutcome K) (rawDrain : K → K × List E)
   | compoundAdvance (rawYield : K → RawTrapOutcome K) (rawClock : K → RawTrapOutcome K)
       (rawDrain : K → K × List E)
 
 /-- Execute one Tier-1 request (`exec-req` + `h-clock advance` atomic rollback,
-    `lib/exp/os.aln:510-523`). -/
+    `lib/os.aln:510-523`). -/
 def schedExecReq {K E : Type} (run : SchedRun K E) (req : SchedStepReq K E) : Bool × SchedRun K E :=
   match req with
   | .singleTrap rt rd => schedTrap run rt rd
@@ -2715,13 +2715,13 @@ def schedExecReq {K E : Type} (run : SchedRun K E) (req : SchedStepReq K E) : Bo
       else if ck.2.overflow then ck
       else (false, run)
 
-/-- Outcome of one `run-loop` step (`lib/exp/os.aln:594-603`). -/
+/-- Outcome of one `run-loop` step (`lib/os.aln:594-603`). -/
 inductive SchedStepOutcome (K E : Type) where
   | haltedOverflow (kstOut : K) (effectsOut : List E) (stepsOut : Nat)
   | stepFailed (kstOut : K) (effectsOut : List E) (stepsOut : Nat) (nextRun : SchedRun K E)
   | stepOk (kstOut : K) (effectsOut : List E) (stepsOut : Nat) (nextRun : SchedRun K E)
 
-/-- Exact model of one `OsStep` iteration in `run-loop` (`lib/exp/os.aln:594-603`): on
+/-- Exact model of one `OsStep` iteration in `run-loop` (`lib/os.aln:594-603`): on
     `next.overflow`, terminates with pre-step `run` (`finish run 1 ERR_LIMIT`) rolling back the
     entire step atomically. -/
 def schedRunStep {K E : Type} (run : SchedRun K E) (req : SchedStepReq K E) :
@@ -2793,9 +2793,9 @@ private theorem schedTrap_spec {K E : Type} {run : SchedRun K E} (hinv : SchedRu
           unfold schedMaterializeEffects
           rw [pushEffects_eq_reverse_append, List.reverse_append, List.reverse_reverse]
 
-/-- T18 (`atomic_step_rollback_consistency`): models `os-trap` (`lib/exp/os_sys.aln:120-125`),
-    `trap` (`lib/exp/os.aln:280-292`), compound `h-clock advance` (`lib/exp/os.aln:510-523`), and
-    `run-loop` / `finish` (`lib/exp/os.aln:594-621`). On any failed trap (including buggy custom
+/-- T18 (`atomic_step_rollback_consistency`): models `os-trap` (`lib/os_sys.aln:120-125`),
+    `trap` (`lib/os.aln:280-292`), compound `h-clock advance` (`lib/os.aln:510-523`), and
+    `run-loop` / `finish` (`lib/os.aln:594-621`). On any failed trap (including buggy custom
     drivers returning mutated state or compound `advance` failing on `clock_ns` after `yield`) OR
     on any effect-log overflow (`> 1024`), the step output state and materialized effect log remain
     1-to-1 equal to pre-step state and pre-step effects; on any accepted step, `SchedRunInv` is
@@ -3445,7 +3445,7 @@ theorem ipc_ring32_modular_distance_sound {α : Type} (r : Ring32 α) (x : α)
       rw [ite_eq_right hne]
 
 
-/-! ### T22: Staged Transfer Sequence Reservation, Quarantine & Commit-Time `SEND` Recheck (`lib/exp/os_ref_ipc.aln:203-339`) -/
+/-! ### T22: Staged Transfer Sequence Reservation, Quarantine & Commit-Time `SEND` Recheck (`lib/os_ref_ipc.aln:203-339`) -/
 
 /-- `os-ctr-max` (`2^52 - 1`), the JSON-safe ceiling of the reference kernel's `next_ipc` counter. -/
 def IPC_SEQ_MAX : Nat := 4503599627370495
@@ -4156,7 +4156,7 @@ private theorem staged_commit_revoked_step {s : StagedState} (h : StagedInv s) {
 
 
 /-- T22 (`staged_xfer_seq_reservation_send_recheck`): over the staged transfer state machine of
-    `lib/exp/os_ref_ipc.aln` (`send-seq-room-p` admission, reservation, commit, quarantine, abort,
+    `lib/os_ref_ipc.aln` (`send-seq-room-p` admission, reservation, commit, quarantine, abort,
     receive and sender-slot revocation): (a) `StagedInv` holds at boot and along every finite trace,
     where the ghost audit log only grows, `next_ipc` never decreases and never passes
     `os-ctr-max`, and the issued sequence numbers (audit and queue) are strictly increasing, hence

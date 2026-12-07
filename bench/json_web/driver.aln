@@ -1,30 +1,30 @@
 ;;; Alien worker for bench/json_web: runs one public-library workload per process. A timed run prints the output
 ;;; length and a 64-byte sampled signature, then the in-process nanoseconds of the library work (file read and
 ;;; output write excluded); a verification run writes the complete output instead.
-(import exp.json :as json)
-(import exp.sjson :as sj)
-(import exp.jsonl :as jsonl)
-(import exp.jsonrpc :as rpc)
-(import exp.sse :as sse)
-(import exp.webauth :as wa)
-(import exp.crypto :as crypto)
-(import exp.semver :as sv)
-(import exp.glob :as g)
+(import json :as json)
+(import sjson :as sj)
+(import jsonl :as jsonl)
+(import jsonrpc :as rpc)
+(import sse :as sse)
+(import webauth :as wa)
+(import crypto :as crypto)
+(import semver :as sv)
+(import glob :as g)
 (import result :as r)
 
 ;; Reports an unexpected library failure instead of timing a fast error path.
 (def- (need a) ((res (r/Result a str))) -> a
   (match res ((r/Ok x) x) ((r/Err why) (error why))))
 
-;; exp.json parse of the API payload, then compact stringify (map keys come out sorted).
+;; json parse of the API payload, then compact stringify (map keys come out sorted).
 (def- json-roundtrip ((input str)) -> str
   (let ((pr (json/parse input)))
-    (if (car pr) (json/stringify (cdr pr)) (error "exp.json parse failed"))))
+    (if (car pr) (json/stringify (cdr pr)) (error "json parse failed"))))
 
-;; exp.sjson strict decode, then compact encode.
+;; sjson strict decode, then compact encode.
 (def- sjson-roundtrip ((input str)) -> str
   (let ((d (sj/decode input)))
-    (if (eq (car d) 'ok) (sj/encode (cdr d)) (error "exp.sjson decode failed"))))
+    (if (eq (car d) 'ok) (sj/encode (cdr d)) (error "sjson decode failed"))))
 
 ;; Keeps warnings, errors, server failures and requests slower than 950 ms.
 (def- keep-log-p ((rec any)) -> bool
@@ -37,10 +37,10 @@
 (def- keep-step ((acc (list any)) (rec any) (line i64)) -> (list any)
   (if (keep-log-p rec) (cons rec acc) acc))
 
-;; exp.jsonl streaming fold over every line with the filter, then one JSONL encode of the kept records.
+;; jsonl streaming fold over every line with the filter, then one JSONL encode of the kept records.
 (def- jsonl-filter ((input str)) -> str
   (let ((r (jsonl/fold-lines input nil keep-step)))
-    (if (car r) (jsonl/encode-lines (reverse (cdr r))) (error "exp.jsonl parse failed"))))
+    (if (car r) (jsonl/encode-lines (reverse (cdr r))) (error "jsonl parse failed"))))
 
 ;; Sums a params array of fixnums.
 (def- sum-params ((p (vec any)) (i i64) (acc i64)) -> i64
@@ -55,7 +55,7 @@
           ((equal m "log") nil)
           (t (rpc/encode-error id -32601 "Method not found")))))
 
-;; Dispatches every NDJSON frame through exp.jsonrpc, appending each non-nil reply and a LF.
+;; Dispatches every NDJSON frame through jsonrpc, appending each non-nil reply and a LF.
 (def- rpc-lines ((input str) (pos i64) (n i64) (out !strbuf)) -> str
   (if (fx>= pos n)
     (strbuf-to-str out)
@@ -63,12 +63,12 @@
            (reply (rpc/dispatch-frame (sub input pos end) rpc-handler)))
       (rpc-lines input (fx+ end 1) n (if (stringp reply) (strbuf-push-byte! (strbuf-push-str! out reply) 10) out)))))
 
-;; exp.sse OpenAI stream accumulation, then the content and tool calls as one JSON object.
+;; sse OpenAI stream accumulation, then the content and tool calls as one JSON object.
 (def- sse-accumulate ((input str)) -> str
   (let ((res (sse/parse-openai-stream input)))
     (if (car res)
       (json/stringify (map "content" (car (cdr res)) "tool_calls" (apply vec (car (cdr (cdr res))))))
-      (error "exp.sse stream failed"))))
+      (error "sse stream failed"))))
 
 ;; Decodes one lowercase hex digit.
 (def- nib ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
@@ -103,7 +103,7 @@
          (pub (if eddsa (need (crypto/ed25519-public-key key)) "")))
     (jwt-loop eddsa key pub (cdr (cdr ls)) (strbuf-new 4000000) 0)))
 
-;; Parses every version line with exp.semver.
+;; Parses every version line with semver.
 (def- parse-versions ((vs (list str)) (acc (list sv/SemVer))) -> (list sv/SemVer)
   (if (null vs) (reverse acc) (parse-versions (cdr vs) (cons (need (sv/semver-parse (car vs))) acc))))
 

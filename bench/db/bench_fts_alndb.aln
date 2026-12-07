@@ -4,10 +4,10 @@
 ;;; Run: build/alien --lib-dir lib --file bench/db/bench_fts_alndb.aln --run main -O2 --caps io --strict-types
 
 (import result :as res)
-(import exp.db.fts :as fts)
-(import exp.db.jsonb :as jb)
-(import exp.db.jsonb_gin :as jg)
-(import exp.db.vector :as vec)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as jg)
+(import db.vector :as vec)
 
 ;; 30-bit LCG matching bench_fts_oss.c bit-for-bit.
 (def- lcg-next ((st i64)) -> i64

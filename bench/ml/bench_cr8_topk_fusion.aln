@@ -11,15 +11,15 @@
 ;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_cr8_topk_fusion.aln --bin /tmp/cr8-bench
 ;;;   /tmp/cr8-bench --call main
 
-(import exp.ml.exec_rt :as ex)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.graph :as gr)
-(import exp.ml.ops :as ops)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.exec_rt :as ex)
+(import ml.fuse_rt :as frt)
+(import ml.graph :as gr)
+(import ml.ops :as ops)
+(import ml.plan_opt_rt :as popt)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
 
 ;; Model width, stage-1 candidates, final K, cross rank and MLP width.
 (def- dim () -> i64 64)

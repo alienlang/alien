@@ -3,9 +3,9 @@
 ;;; Run from the repo root with ALIEN_ML_SHM=1. Set ALIEN_ML_STRICT_PERF=1
 ;;; on an isolated CPU pair to enforce the 2.5 us PING budget.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime :as rt)
 
 ;; Reports the failing invariant without silently passing an unavailable check.
 (def- check ((label str) (condition bool)) -> bool

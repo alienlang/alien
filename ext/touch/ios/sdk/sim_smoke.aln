@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Compile on Linux with --target aarch64-apple-darwin, then run at the repo
 ;;; root on a Mac with Xcode and coreutils (gtimeout or timeout on PATH).
-(import exp.sh :as sh)
-(import exp.str :as strings)
-(import exp.sjson :as json)
+(import sh :as sh)
+(import str :as strings)
+(import sjson :as json)
 
 (struct Tools (xcrun str) (timeout-bin str) (sdk str) (target str) (clang str) (swift str) (out str))
 

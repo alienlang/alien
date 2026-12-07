@@ -10,18 +10,18 @@
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin /tmp/treg && /tmp/treg --call main
 
 (import result :as res)
-(import exp.raster :as r)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_validate :as sv)
-(import exp.browser.aml_ast :as ast)
-(import exp.browser.layout :as lay)
-(import exp.browser.paint :as pt)
-(import exp.browser.session :as sess)
-(import exp.browser.css_parse :as css)
-(import exp.browser.js_vm :as js)
-(import exp.browser.js_compile :as jc)
-(import exp.browser.legacy_html :as lh)
-(import exp.browser.decode :as dec)
+(import raster :as r)
+(import browser.limits :as lim)
+(import browser.sec_validate :as sv)
+(import browser.aml_ast :as ast)
+(import browser.layout :as lay)
+(import browser.paint :as pt)
+(import browser.session :as sess)
+(import browser.css_parse :as css)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
+(import browser.legacy_html :as lh)
+(import browser.decode :as dec)
 
 ;; Counts a passing check, or prints the case name and poisons the count.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io

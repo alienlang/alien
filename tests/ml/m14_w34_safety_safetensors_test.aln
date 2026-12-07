@@ -10,7 +10,7 @@
 ;;;    daemon-owned write targets (also a symlink-configured cache dir), atomic 0600 commits, 8 threads committing into
 ;;;    the 64-file session table, and 8 racing first safetensors requests sharing one loader state.
 ;;;    It is built with strict C11 (-Wall -Wextra -Werror), then again under ASan+UBSan and under TSan.
-;;; 2. ext/ml/rt_safetensors.h + lib/exp/ml/safetensors.aln: the pure-Alien writer builds valid and deliberately
+;;; 2. ext/ml/rt_safetensors.h + lib/ml/safetensors.aln: the pure-Alien writer builds valid and deliberately
 ;;;    malformed files and the C loader (rt_st_open_single_into) must accept exactly the valid ones, with the exact
 ;;;    dtype, shape and offsets, and reject bad dtypes, shape/offset mismatches, gaps, overlaps, overflow, truncated or
 ;;;    trailing JSON, bad UTF-8 and confinement violations (plain and ASan+UBSan builds). st-encode-raw returns Err,
@@ -25,9 +25,9 @@
 ;;; M14_W34_FUZZ_RUNS scales the smoke passes. Missing tools print "[SKIP] <check>: <tool> not found" and are counted
 ;;; in the summary, never reported as passes.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.safetensors :as st)
+(import sh :as sh)
+(import str :as s)
+(import ml.safetensors :as st)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -75,7 +75,7 @@
 (def- asan-flags () -> (list str)
   (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
 
-;; One build job #(label argv nil nil timeout) for exp.sh run-parallel.
+;; One build job #(label argv nil nil timeout) for sh run-parallel.
 (def- job ((label str) (argv (list str))) -> any
   (vec label argv nil nil 1800))
 

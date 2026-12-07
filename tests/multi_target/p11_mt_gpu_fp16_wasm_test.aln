@@ -7,8 +7,8 @@
 ;;;   4. Vulkan 15-kernel SPIR-V validation (spirv-val --target-env vulkan1.1) + live GPU parity for
 ;;;      cast_f32_to_f16, cast_f16_to_f32, copy_strided_f32, and q4_g32_gemm.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Record one result into the (pass fail skip optional-skip) state tuple and print it.
 (def- p11-record ((st any) (tag str) (label str)) -> any !io

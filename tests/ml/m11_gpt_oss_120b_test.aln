@@ -11,13 +11,13 @@
 ;;;   F. Optional live checkpoint smoke (--ckpt-dir PATH) verifying real MXFP4 shard load & dequant
 ;;; Prints M11_GPT_OSS_120B_TESTS_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.gpt_oss_serve :as go)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_xform_ops :as xf)
+(import ml.math_pure :as mp)
+(import ml.gpt_oss_serve :as go)
 
 (def must (name res)
   (if (and (pairp res) (eq (car res) 'ok))

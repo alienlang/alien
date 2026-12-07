@@ -7,12 +7,12 @@
 ;;; Run: build/alien -O1 --lib-dir lib --file tests/ml/m12_opt4_ann_hstu_tbe_test.aln --run main
 ;;; Optional env: ALIEN_ML_RT_BIN=<daemon> (e.g. ASan+UBSan or TSan build).
 
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.ann :as ann)
-(import exp.ml.ann_rt :as art)
-(import exp.ml.tbe_rt :as tbrt)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
+(import ml.tbe_rt :as tbrt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, deterministic data generators, and daemon lifecycle helpers

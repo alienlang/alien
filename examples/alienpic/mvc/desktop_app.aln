@@ -1,17 +1,17 @@
 ;;; examples/alienpic/mvc/desktop_app.aln -- Universal AlienPic Native Desktop app
 ;;; Shares alienpic_schema.aln and alienpic_store.aln (AlienDB) verbatim on ONE authoritative DiskDb
-;;; (tables 10..14 + Desktop reserved sync table 65500), rendering via exp.mvc.display (RGBA/PNG +
+;;; (tables 10..14 + Desktop reserved sync table 65500), rendering via mvc.display (RGBA/PNG +
 ;;; SHA-256 pixel diff + click hit-testing) and verifying restart durability & SyncDelta sync.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as stg)
-(import exp.raster :as raster)
-(import exp.browser.limits :as blim)
-(import exp.mvc.display :as disp)
-(import exp.mvc.desktop :as desk)
-(import exp.mvc.sync :as sy)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stg)
+(import raster :as raster)
+(import browser.limits :as blim)
+(import mvc.display :as disp)
+(import mvc.desktop :as desk)
+(import mvc.sync :as sy)
 (import alienpic_schema :as aps)
 (import alienpic_store :as apdb)
 

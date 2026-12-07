@@ -6,11 +6,11 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.web.types :as wt)
-(import exp.web.mw :as mw)
-(import exp.web.static_bundle :as sb)
-(import exp.web.ws :as ws)
-(import exp.web.dev_reload :as dr)
+(import web.types :as wt)
+(import web.mw :as mw)
+(import web.static_bundle :as sb)
+(import web.ws :as ws)
+(import web.dev_reload :as dr)
 
 ;; Fail loudly with label if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool
@@ -36,7 +36,7 @@
   (wt/make-reqenv 1700000000 1700000000000 nonce nil "" ""))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Profile A CSP Tests (exp.web.mw)
+;; 1. Profile A CSP Tests (web.mw)
 ;; ---------------------------------------------------------------------------
 
 ;; Verify default CSP is unchanged when allow-wasm-eval=nil and emits Profile A when allow-wasm-eval=t.
@@ -75,7 +75,7 @@
       (chk "csp-wasm-nosniff" (equal nosniff "nosniff")))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Verified Static Bundle Tests (exp.web.static_bundle)
+;; 2. Verified Static Bundle Tests (web.static_bundle)
 ;; ---------------------------------------------------------------------------
 
 ;; Unwrap Result StaticBundle or fail loudly.
@@ -152,7 +152,7 @@
                                    (fx< (string-find wasm-csp "'unsafe-eval'" 0) 0))))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Live TCP Dev Reload Server Helpers & Tests (exp.web.dev_reload)
+;; 3. Live TCP Dev Reload Server Helpers & Tests (web.dev_reload)
 ;; ---------------------------------------------------------------------------
 
 ;; Write all bytes of data to fd within timeout-ms.

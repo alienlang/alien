@@ -4,10 +4,10 @@
 (module os_shell
   (export os-exec-cmd os-exec-cmd-fx os-run-app)
 
-  (import exp.str :as s)
-  (import exp.json_scan :as utf8)
-  (import exp.os :as os)
-  (import exp.os_sys :as y)
+  (import str :as s)
+  (import json_scan :as utf8)
+  (import os :as os)
+  (import os_sys :as y)
   (import os_kernel :as k)
   (import os_app_driver :as drv)
   (import os_apps :as apps)
@@ -164,7 +164,7 @@
 
   ;; Listing of registered SDK apps with roles and help.
   (def- apps-text () -> str
-    (cat "SDK APPS (Tier 1 exp.os, run with loader-derived caps over the AlienOS driver):\n"
+    (cat "SDK APPS (Tier 1 os, run with loader-derived caps over the AlienOS driver):\n"
          (string-join (apps-lines (apps/os-app-specs) nil) "\n")))
 
   ;; Format one line per registered app.
@@ -228,7 +228,7 @@
          "  ls | cat <path> [dom] | write <path> <dom> <text>\n"
          "  crash <dom>                   Inject fault + Layer-0 reclaim + init supervisor restart\n"
          "  mir-demo [case]               Simulate Phase V1 alien-ir-verify MIR policy checks\n"
-         "  apps | run <app> [args]       List / run SDK apps (exp.os, injected caps only)\n"
+         "  apps | run <app> [args]       List / run SDK apps (os, injected caps only)\n"
          "  tick [n] | reset | help"))
 
   ;; Validate numeric argument for `tick`, rejecting zero or non-decimal tokens without advancing time.

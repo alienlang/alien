@@ -1,0 +1,958 @@
+;;; lib/ml/awq_gptq_serve.aln -- Native AWQ & GPTQ W4A16 LLM serving engine (Wave 5 Stream 11)
+;;;
+;;; Streams industry-standard pre-quantized AWQ GEMM (qweight [K, N/8], qzeros [K/g, N/8],
+;;; scales [K/g, N], 4-bit interleave [0,2,4,6,1,3,5,7]) and GPTQ (qweight [K/8, N],
+;;; qzeros [K/g, N/8] + zero_bias, scales [K/g, N], optional g_idx permutation) checkpoints
+;;; directly from .safetensors onto GPU with zero CPU dequantization.
+;;;
+;;; Serves dense Qwen3 (with per-head QK-Norm) and Llama-style models with:
+;;;   - Asymmetric zero-point W4A16 decode GEMV (M=1) and Tensor-Core MMA GEMM (M=2..64+)
+;;;   - Both BF16 and OCP FP8-E4M3FN paged KV caches (2x context capacity via FP8)
+;;;   - Full CUDA Graph capture for 64-layer decode steps + FlashAttention-2 prefill
+
+(module ml.awq_gptq_serve
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import ml.runtime :as rt)
+  (import ml.safetensors :as st)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_xform_ops :as xf)
+  (import ml.cuda_paged_attn :as pa)
+  (import ml.cuda_sampling :as cs)
+  (import ml.cuda_quant_w4_turbo :as w4t)
+  (import ml.llama3_serve :as l3)
+  (export AwqConfig make-awqconfig awqconfig-n-layers awqconfig-dim awqconfig-n-heads awqconfig-n-kv
+          awqconfig-head-dim awqconfig-ffn awqconfig-vocab awqconfig-theta awqconfig-eps
+          awqconfig-tie-embed awqconfig-has-qknorm awqconfig-quant-method awqconfig-group-size
+          awqconfig-zero-bias
+          awq-config-qwen3-32b awq-parse-config-json
+          awq-prepare! awq-plan! awq-repack-awq! awq-repack-gptq!
+          awq-load-safetensors-awq! awq-load-safetensors-gptq!
+          awq-w4-gemm! awq-w4-dequant! awq-qknorm-rope-kv-fp8! awq-trim-scratch!
+          AwqSampling make-awqsampling awq-greedy
+          AwqModel awqmodel-cfg awqmodel-handles awqmodel-load-ms awqmodel-weight-bytes
+          awq-load! awq-load-dir! awq-model-free!
+          AwqEngine awqengine-model awqengine-max-batch awqengine-max-ctx awqengine-gid
+          awqengine-logits awqengine-kv-bytes awqengine-kv-dtype
+          awq-engine-new! awq-engine-free!
+          awq-prefill! awq-decode-step! awq-decode-eager! awq-set-tokens!
+          awq-generate! awq-generate-batch! awq-teacher-force-logits!
+          awq-download-logits awq-step-active-bytes)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration & JSON parsing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Dense pre-quantized (AWQ / GPTQ) model architecture and quantization metadata.
+  (struct AwqConfig
+    (n-layers i64)
+    (dim i64)
+    (n-heads i64)
+    (n-kv i64)
+    (head-dim i64)
+    (ffn i64)
+    (vocab i64)
+    (theta f64)
+    (eps f64)
+    (tie-embed bool)
+    (has-qknorm bool)
+    (quant-method sym)
+    (group-size i64)
+    (zero-bias i64))
+
+  ;; Sampling controls; temperature <= 0.0 selects greedy argmax.
+  (struct AwqSampling
+    (temperature f64)
+    (top-k i64)
+    (top-p f64)
+    (seed i64))
+
+  ;; Greedy decoding parameters.
+  (def awq-greedy () -> AwqSampling
+    (make-awqsampling 0.0 0 1.0 0))
+
+  ;; Qwen3-32B-AWQ preset: 64L, dim=5120, 64Q/8KV heads of 128, FFN=25600, vocab=151936, QK-Norm, AWQ g128.
+  (def awq-config-qwen3-32b () -> AwqConfig
+    (make-awqconfig 64 5120 64 8 128 25600 151936 1000000.0 0.000001 nil t 'awq 128 0))
+
+  ;; Parses HuggingFace config.json (including quantization_config for AWQ or GPTQ): (ok . AwqConfig) | (err . msg).
+  (def awq-parse-config-json ((src str)) -> (pair sym any)
+    (let ((dec (sj/decode src)))
+      (if (not (eq (car dec) 'ok))
+        dec
+        (let ((m (cdr dec)))
+          (if (not (mapp m))
+            (cons 'err "awq-parse-config-json: root must be a JSON object")
+            (let* ((nl (sj/jget-int m "num_hidden_layers" 0))
+                   (d (sj/jget-int m "hidden_size" 0))
+                   (nh (sj/jget-int m "num_attention_heads" 0))
+                   (nkv (sj/jget-int m "num_key_value_heads" nh))
+                   (hd-def (if (and (fx> nh 0) (fx= (fxmod d nh) 0)) (fx/ d nh) 128))
+                   (hd (sj/jget-int m "head_dim" hd-def))
+                   (ffn (sj/jget-int m "intermediate_size" 0))
+                   (v (sj/jget-int m "vocab_size" 0))
+                   (theta (sj/jget-f64 m "rope_theta" 1000000.0))
+                   (eps (sj/jget-f64 m "rms_norm_eps" 0.000001))
+                   (tie (sj/jget-bool m "tie_word_embeddings" nil))
+                   (mtype (sj/jget-str m "model_type" ""))
+                   (has-qk (equal mtype "qwen3"))
+                   (qc (sj/jget-map m "quantization_config" nil))
+                   (qm-str (if (null qc) "awq" (sj/jget-str qc "quant_method" "awq")))
+                   (qm (if (equal qm-str "gptq") 'gptq 'awq))
+                   (gsz (if (null qc) 128 (sj/jget-int qc "group_size" 128)))
+                   (bits (if (null qc) 4 (sj/jget-int qc "bits" 4)))
+                   (zbias (if (eq qm 'gptq) 1 0)))
+              (if (or (fx< nl 1) (fx< d 128) (fx< nh 1) (fx< nkv 1) (fx< hd 2) (fx< ffn 128) (fx< v 1)
+                      (not (fx= bits 4)) (not (fx= gsz 128)))
+                (cons 'err "awq-parse-config-json: invalid or unsupported architecture/quantization_config")
+                (cons 'ok (make-awqconfig nl d nh nkv hd ffn v theta eps tie has-qk qm gsz zbias)))))))))
+
+  ;; Width of Q projection (Hq * head_dim).
+  (def- q-width ((c AwqConfig)) -> i64
+    (fx* (awqconfig-n-heads c) (awqconfig-head-dim c)))
+
+  ;; Width of K or V projection (Hkv * head_dim).
+  (def- kv-width ((c AwqConfig)) -> i64
+    (fx* (awqconfig-n-kv c) (awqconfig-head-dim c)))
+
+  ;; Width of fused QKV projection.
+  (def- qkv-width ((c AwqConfig)) -> i64
+    (fx+ (q-width c) (fx* 2 (kv-width c))))
+
+  ;; Builds HF layer tensor name prefix.
+  (def- lname ((l i64) (suffix str)) -> str
+    (cat "model.layers." (str l) "." suffix))
+
+  ;; Joins command arguments with single spaces.
+  (def- j ((xs (list any))) -> str
+    (string-join (map-str xs) " "))
+
+  ;; Converts every element of xs to string.
+  (def- map-str ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
+
+  ;; Unwraps an (ok . v) result or raises with context.
+  (def- ok! ((what str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "awq_gptq_serve: " what ": " (str (cdr r))))))
+
+  ;; Repeats integer v n times.
+  (def- rep ((v i64) (n i64)) -> (list i64)
+    (rep-go v n nil))
+
+  ;; Tail-recursive accumulator for rep.
+  (def- rep-go ((v i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep-go v (fx- n 1) (cons v acc))))
+
+  ;; List of n nils.
+  (def- rep-nil ((n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (rep-nil (fx- n 1) (cons nil acc))))
+
+  ;; Allocates and zero-fills a device slot.
+  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((h (l3/l3-alloc! sess dt n)))
+      (l3/l3-call! sess (j (list "XFORM_ZERO" h n)))
+      h))
+
+  ;; Fills a mutable i32-vec from a list.
+  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Uploads an i32 list into a fresh device slot.
+  (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+    (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+      (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+
+  ;; Overwrites an existing i32 slot in place (keeps device address stable for CUDA Graphs).
+  (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)
+    (let ((src (upload-i32! sess xs)))
+      (l3/l3-call! sess (cat "COPY_INTO " (str src) " " (str dst)))
+      (l3/l3-call! sess (cat "FREE " (str src)))
+      t))
+
+  ;; Decodes one hex digit byte.
+  (def- hexdig ((b i64)) -> i64
+    (cond ((fx<= b 57) (fx- b 48)) ((fx<= b 70) (fx- b 55)) (t (fx- b 87))))
+
+  ;; Decodes two hex digits at offset o into one byte.
+  (def- hexbyte ((h str) (o i64)) -> i64
+    (fx+ (fx* 16 (hexdig (byte h o))) (hexdig (byte h (fx+ o 1)))))
+
+  ;; Decodes little-endian i32 values from hex.
+  (def- hex-i32s ((hex str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((o (fx* i 8))
+             (u (fxor (fxor (hexbyte hex o) (fxshl (hexbyte hex (fx+ o 2)) 8))
+                      (fxor (fxshl (hexbyte hex (fx+ o 4)) 16) (fxshl (hexbyte hex (fx+ o 6)) 24)))))
+        (hex-i32s hex (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
+
+  ;; Converts first n entries of an i32-vec to a list.
+  (def- i32-list ((v i32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (i32-list v (fx+ i 1) n (cons (i32-vec-ref v i) acc))))
+
+  ;; Reads n i32 values via DOWNLOAD_INLINE fast path.
+  (def- download-i32! ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)
+    (let* ((p (l3/l3-call! sess (cat "DOWNLOAD_INLINE " (str h))))
+           (parts (s/split-ws p)))
+      (if (and (fx= (length parts) 3) (equal (car parts) "INLINE"))
+        (hex-i32s (nth 2 parts) 0 n nil)
+        (i32-list (ok! "download i32" (rt/rt-download-i32 sess h)) 0 n nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Low-level AWQ / GPTQ kernel RPC wrappers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads all AWQ/GPTQ, L3, Q3, and W4T CUDA modules prior to graph capture.
+  (def awq-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess "AWQ_PREPARE"))
+
+  ;; Queries default split-K plan and workspace sizes: (ok . (splits ws sem xgsum)).
+  (def awq-plan! ((sess rt/RtSession) (m i64) (n i64) (k i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (l3/l3-x! sess (j (list "AWQ_PLAN" m n k)))))
+      (if (eq (car r) 'err)
+        r
+        (let ((ps (s/split-ws (cdr r))))
+          (cons 'ok (list (s/parse-int-strict (nth 0 ps)) (s/parse-int-strict (nth 1 ps))
+                          (s/parse-int-strict (nth 2 ps)) (s/parse-int-strict (nth 3 ps))))))))
+
+  ;; Repacks GPU AWQ tensors (qweight, qzeros, scales) into W4T L3 packed + f32 scales + u8 zeros.
+  (def awq-repack-awq! ((sess rt/RtSession) (qw i64) (qz i64) (sc i64) (pk i64) (so i64) (zo i64)
+                        (n i64) (k i64) (gsz i64) (roff i64)) -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess (j (list "AWQ_REPACK_AWQ" qw qz sc pk so zo n k gsz roff))))
+
+  ;; Repacks GPU GPTQ tensors (qweight, qzeros, scales, optional g_idx) into W4T L3 + perm.
+  (def awq-repack-gptq! ((sess rt/RtSession) (qw i64) (qz i64) (sc i64) (gidx i64) (pk i64) (so i64)
+                         (zo i64) (pout i64) (n i64) (k i64) (gsz i64) (zbias i64) (roff i64))
+    -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess (j (list "AWQ_REPACK_GPTQ" qw qz sc gidx pk so zo pout n k gsz zbias roff))))
+
+  ;; Streams and repacks 1..8 AWQ projections directly from an open safetensors fid.
+  (def awq-load-safetensors-awq! ((sess rt/RtSession) (fid i64) (pk i64) (so i64) (zo i64)
+                                  (gsz i64) (prefixes (list str))) -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess (j (append (list "AWQ_LOAD_SAFETENSORS_AWQ" fid pk so zo gsz) prefixes))))
+
+  ;; Streams and repacks 1..8 GPTQ projections directly from an open safetensors fid.
+  (def awq-load-safetensors-gptq! ((sess rt/RtSession) (fid i64) (pk i64) (so i64) (zo i64) (pout i64)
+                                   (gsz i64) (zbias i64) (prefixes (list str))) -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess (j (append (list "AWQ_LOAD_SAFETENSORS_GPTQ" fid pk so zo pout gsz zbias) prefixes))))
+
+  ;; Executes asymmetric W4A16 GEMV/GEMM: out[M, N] = x[M, K] @ W_awq^T (+ residual).
+  (def awq-w4-gemm! ((sess rt/RtSession) (x i64) (pk i64) (sc i64) (zr i64) (perm i64) (res i64)
+                     (out i64) (ws i64) (sem i64) (xgsum i64) (m i64) (n i64) (k i64) (splits i64))
+    -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess (j (list "AWQ_W4_GEMM" x pk sc zr perm res out ws sem xgsum m n k splits))))
+
+  ;; Dequantizes asymmetric W4T weights into bf16 or f32 [N, K] (unpermuting perm when given).
+  (def awq-w4-dequant! ((sess rt/RtSession) (pk i64) (sc i64) (zr i64) (perm i64) (out i64)
+                        (n i64) (k i64)) -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess (j (list "AWQ_W4_DEQUANT" pk sc zr perm out n k))))
+
+  ;; Fused Qwen3 QK-Norm + RoPE + OCP FP8-E4M3FN Paged KV-Write for decode.
+  (def awq-qknorm-rope-kv-fp8! ((sess rt/RtSession) (qkv i64) (qnw i64) (knw i64) (cr i64) (sr i64)
+                                (slots i64) (qo i64) (kc i64) (vc i64) (ks i64) (vs i64)
+                                (b i64) (hq i64) (hkv i64) (d i64) (bs i64) (eps f64))
+    -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess (j (list "AWQ_QKNORM_ROPE_KV_WRITE_FP8" qkv qnw knw cr sr slots qo kc vc ks vs
+                            b hq hkv d bs eps))))
+
+  ;; Frees reusable repack scratch buffers on the daemon.
+  (def awq-trim-scratch! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (l3/l3-x! sess "AWQ_TRIM_SCRATCH"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Model representation & direct GPU streaming loader
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-layer asymmetric W4A16 weight handles.
+  (struct AwqLayer
+    (attn-norm i64) (ffn-norm i64)
+    (q-norm i64) (k-norm i64)
+    (qkv-p i64) (qkv-s i64) (qkv-z i64)
+    (o-p i64) (o-s i64) (o-z i64)
+    (gu-p i64) (gu-s i64) (gu-z i64)
+    (dn-p i64) (dn-s i64) (dn-z i64))
+
+  ;; Loaded pre-quantized AWQ/GPTQ model in GPU VRAM.
+  (struct AwqModel
+    (cfg AwqConfig)
+    (embed i64) (final-norm i64) (lm-head i64)
+    (layers (list AwqLayer))
+    (handles (list i64))
+    (load-ms f64)
+    (weight-bytes i64))
+
+  ;; Allocates asymmetric W4T storage for [n, k]: (packed scales zeros).
+  (def- alloc-awq-w4! ((sess rt/RtSession) (n i64) (k i64)) -> (list i64) (!io !net !try)
+    (let ((ng (fx* n (fx/ k 128))))
+      (list (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel n k))
+            (l3/l3-alloc! sess "f32" ng)
+            (l3/l3-alloc! sess "u8" ng))))
+
+  ;; Streams and repacks one fused AWQ or GPTQ projection directly from fid.
+  (def- load-proj! ((sess rt/RtSession) (fid i64) (c AwqConfig) (n i64) (k i64) (prefixes (list str)))
+    -> (list i64) (!io !net !try)
+    (let ((psz (alloc-awq-w4! sess n k)))
+      (if (eq (awqconfig-quant-method c) 'gptq)
+        (ok! (cat "gptq " (car prefixes))
+             (awq-load-safetensors-gptq! sess fid (nth 0 psz) (nth 1 psz) (nth 2 psz) 0
+                                         (awqconfig-group-size c) (awqconfig-zero-bias c) prefixes))
+        (ok! (cat "awq " (car prefixes))
+             (awq-load-safetensors-awq! sess fid (nth 0 psz) (nth 1 psz) (nth 2 psz)
+                                        (awqconfig-group-size c) prefixes)))
+      psz))
+
+  ;; Resident bytes of one asymmetric W4T projection [n, k] (packed + f32 scales + u8 zeros).
+  (def- awq-w4-bytes ((n i64) (k i64)) -> i64
+    (let ((ng (fx* n (fx/ k 128))))
+      (fx+ (fx* 4 (w4t/w4t-packed-numel n k)) (fx* 5 ng))))
+
+  ;; Loads one transformer decoder layer directly from safetensors fid onto GPU.
+  (def- load-one-layer! ((sess rt/RtSession) (fid i64) (c AwqConfig) (l i64)) -> AwqLayer (!io !net !try)
+    (let* ((d (awqconfig-dim c)) (f (awqconfig-ffn c)) (qk (awqconfig-has-qknorm c))
+           (an (ok! "attn norm" (st/st-load! sess fid (lname l "input_layernorm.weight") "bf16")))
+           (fn (ok! "ffn norm" (st/st-load! sess fid (lname l "post_attention_layernorm.weight") "bf16")))
+           (qn (if qk (ok! "q norm" (st/st-load! sess fid (lname l "self_attn.q_norm.weight") "bf16")) 0))
+           (kn (if qk (ok! "k norm" (st/st-load! sess fid (lname l "self_attn.k_norm.weight") "bf16")) 0))
+           (qkv (load-proj! sess fid c (qkv-width c) d
+                            (list (lname l "self_attn.q_proj") (lname l "self_attn.k_proj") (lname l "self_attn.v_proj"))))
+           (op (load-proj! sess fid c d (q-width c) (list (lname l "self_attn.o_proj"))))
+           (gu (load-proj! sess fid c (fx* 2 f) d (list (lname l "mlp.gate_proj") (lname l "mlp.up_proj"))))
+           (dn (load-proj! sess fid c d f (list (lname l "mlp.down_proj")))))
+      (make-awqlayer an fn qn kn
+                     (nth 0 qkv) (nth 1 qkv) (nth 2 qkv)
+                     (nth 0 op) (nth 1 op) (nth 2 op)
+                     (nth 0 gu) (nth 1 gu) (nth 2 gu)
+                     (nth 0 dn) (nth 1 dn) (nth 2 dn))))
+
+  ;; Loads layers l..n-layers-1 into a list.
+  (def- load-layers ((sess rt/RtSession) (fid i64) (c AwqConfig) (l i64) (acc (list AwqLayer)))
+    -> (list AwqLayer) (!io !net !try)
+    (if (fx>= l (awqconfig-n-layers c))
+      (reverse acc)
+      (load-layers sess fid c (fx+ l 1) (cons (load-one-layer! sess fid c l) acc))))
+
+  ;; Collects all non-zero device handles owned by layers.
+  (def- layer-handles ((ls (list AwqLayer)) (acc (list i64))) -> (list i64)
+    (if (null ls)
+      acc
+      (let* ((x (car ls))
+             (base (list (awqlayer-attn-norm x) (awqlayer-ffn-norm x)
+                         (awqlayer-qkv-p x) (awqlayer-qkv-s x) (awqlayer-qkv-z x)
+                         (awqlayer-o-p x) (awqlayer-o-s x) (awqlayer-o-z x)
+                         (awqlayer-gu-p x) (awqlayer-gu-s x) (awqlayer-gu-z x)
+                         (awqlayer-dn-p x) (awqlayer-dn-s x) (awqlayer-dn-z x)))
+             (all (if (fx> (awqlayer-q-norm x) 0)
+                    (cons (awqlayer-q-norm x) (cons (awqlayer-k-norm x) base))
+                    base)))
+        (layer-handles (cdr ls) (append all acc)))))
+
+  ;; Total resident weight bytes for the model (packed W4 + scales + u8 zeros + BF16 embed/norms/lm_head).
+  (def- model-weight-bytes ((c AwqConfig)) -> i64
+    (let* ((d (awqconfig-dim c)) (hd (awqconfig-head-dim c)) (f (awqconfig-ffn c))
+           (v (awqconfig-vocab c)) (nl (awqconfig-n-layers c))
+           (nrm-b (fx+ (fx* 4 d) (if (awqconfig-has-qknorm c) (fx* 4 hd) 0)))
+           (lin-b (fx+ (fx+ (awq-w4-bytes (qkv-width c) d) (awq-w4-bytes d (q-width c)))
+                       (fx+ (awq-w4-bytes (fx* 2 f) d) (awq-w4-bytes d f))))
+           (emb-b (fx* 2 (fx* v d)))
+           (lm-b (if (awqconfig-tie-embed c) 0 emb-b)))
+      (fx+ (fx* nl (fx+ nrm-b lin-b)) (fx+ emb-b (fx+ (fx* 2 d) lm-b)))))
+
+  ;; Opens a single .safetensors file or a sharded .index.json.
+  (def- open-ckpt! ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !net !try)
+    (if (s/ends-with path ".index.json") (st/st-open-index! sess path) (st/st-open! sess path)))
+
+  ;; Model loading body inside an open epoch: (ok . AwqModel) | (err . msg).
+  (def- load-body ((sess rt/RtSession) (c AwqConfig) (fid i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((t0 (sys-time-ns))
+                              (_p (ok! "prepare" (awq-prepare! sess)))
+                              (emb (ok! "embed" (st/st-load! sess fid "model.embed_tokens.weight" "bf16")))
+                              (layers (load-layers sess fid c 0 nil))
+                              (fnorm (ok! "final norm" (st/st-load! sess fid "model.norm.weight" "bf16")))
+                              (lmh (if (awqconfig-tie-embed c)
+                                     emb
+                                     (ok! "lm head" (st/st-load! sess fid "lm_head.weight" "bf16"))))
+                              (_tr (ok! "trim scratch" (awq-trim-scratch! sess)))
+                              (_s (l3/l3-call! sess "SYNC"))
+                              (lm-hs (if (awqconfig-tie-embed c) nil (list lmh)))
+                              (hs (append (list emb fnorm) (append lm-hs (layer-handles layers nil)))))
+                         (make-awqmodel c emb fnorm lmh layers hs
+                                        (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)
+                                        (model-weight-bytes c)))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Loads an AWQ or GPTQ checkpoint from path (.safetensors or .index.json): (ok . AwqModel).
+  (def awq-load! ((sess rt/RtSession) (c AwqConfig) (path str)) -> (pair sym any) (!io !net !try)
+    (let ((o (open-ckpt! sess path)))
+      (if (eq (car o) 'err)
+        o
+        (let* ((fid (car (cdr o)))
+               (_e (rt/rt-epoch-push sess))
+               (r (load-body sess c fid))
+               (_c (st/st-close! sess fid)))
+          (if (eq (car r) 'ok)
+            (let ((p (rt/rt-epoch-pop sess (awqmodel-handles (cdr r))))) (if (eq (car p) 'err) p r))
+            (let ((_p (rt/rt-epoch-pop sess nil))) r))))))
+
+  ;; Loads a HuggingFace AWQ/GPTQ checkpoint directory (config.json + safetensors): (ok . AwqModel).
+  (def awq-load-dir! ((sess rt/RtSession) (dir str)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let* ((cfg-path (sh/path-join dir "config.json"))
+           (idx-path (sh/path-join dir "model.safetensors.index.json"))
+           (one-path (sh/path-join dir "model.safetensors"))
+           (ckpt-path (cond ((sh/file-p idx-path) idx-path) ((sh/file-p one-path) one-path) (t ""))))
+      (cond
+        ((not (sh/file-p cfg-path)) (cons 'err (cat "awq-load-dir!: missing " cfg-path)))
+        ((fx= (len ckpt-path) 0) (cons 'err (cat "awq-load-dir!: missing safetensors in " dir)))
+        (t
+         (let ((raw (xa-try (lambda () (read-file cfg-path)))))
+           (if (not (eq (at raw 0) 'ok))
+             (cons 'err (cat "awq-load-dir!: failed to read " cfg-path))
+             (let ((parsed (awq-parse-config-json (at raw 1))))
+               (if (eq (car parsed) 'err) parsed (awq-load! sess (cdr parsed) ckpt-path)))))))))
+
+  ;; Releases every device slot owned by the model.
+  (def awq-model-free! ((sess rt/RtSession) (m AwqModel)) -> bool (!io !net !try)
+    (l3/l3-free-all! sess (awqmodel-handles m)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine (BF16 or FP8 paged KV cache, CUDA Graph capture)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode-time engine state; all device slot addresses stay fixed for CUDA Graph replay.
+  (struct AwqEngine
+    (model AwqModel)
+    (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64)
+    (sampling AwqSampling) (kv-dtype sym)
+    (kc (list i64)) (vc (list i64)) (ks (list i64)) (vs (list i64))
+    (tok i64) (ctx i64) (bt i64) (pos i64) (slots i64) (attn-len i64) (err i64) (step i64)
+    (cos-tab i64) (sin-tab i64) (cos-rows i64) (sin-rows i64)
+    (h i64) (h2 i64) (xn i64) (qkv i64) (q i64) (attn i64) (gu i64) (act i64)
+    (logits i64) (ws i64) (sem i64) (xgsum i64) (wbuf i64)
+    (gid i64)
+    (handles (list i64))
+    (kv-bytes i64))
+
+  ;; Computes maximum (ws sem xgsum) across projection shapes for batch b.
+  (def- plan-max ((sess rt/RtSession) (b i64) (shapes (list any)) (ws i64) (sem i64) (xg i64))
+    -> (list i64) (!io !net !try)
+    (if (null shapes)
+      (list ws sem xg)
+      (let* ((sh (car shapes))
+             (p (ok! "plan" (awq-plan! sess b (nth 0 sh) (nth 1 sh))))
+             (w1 (nth 1 p)) (s1 (nth 2 p)) (x1 (nth 3 p)))
+        (plan-max sess b (cdr shapes)
+                  (if (fx> w1 ws) w1 ws) (if (fx> s1 sem) s1 sem) (if (fx> x1 xg) x1 xg)))))
+
+  ;; Largest dequantized BF16 weight matrix needed during prefill.
+  (def- max-wbuf ((c AwqConfig)) -> i64
+    (let* ((d (awqconfig-dim c)) (f (awqconfig-ffn c))
+           (a (fx* (qkv-width c) d)) (b (fx* d (q-width c))) (g (fx* (fx* 2 f) d))
+           (ab (if (fx> a b) a b)))
+      (if (fx> g ab) g ab)))
+
+  ;; Allocates n per-layer KV pool handles of dtype dt.
+  (def- alloc-pools ((sess rt/RtSession) (dt str) (n i64) (numel i64) (acc (list i64)))
+    -> (list i64) (!io !net !try)
+    (if (fx<= n 0) acc (alloc-pools sess dt (fx- n 1) numel (cons (l3/l3-alloc! sess dt numel) acc))))
+
+  ;; Runs asymmetric W4A16 GEMM for x[m, k] @ W^T -> out[m, n].
+  (def- gemm! ((sess rt/RtSession) (e AwqEngine) (x i64) (wp i64) (ws i64) (wz i64) (out i64)
+               (m i64) (n i64) (k i64)) -> bool (!io !net !try)
+    (ok! "awq gemm" (awq-w4-gemm! sess x wp ws wz 0 0 out (awqengine-ws e) (awqengine-sem e)
+                                  (awqengine-xgsum e) m n k 0))
+    t)
+
+  ;; Emits QK-Norm (when enabled) + RoPE + Paged KV-Write for decode (BF16 or FP8).
+  (def- decode-rope-kv! ((sess rt/RtSession) (e AwqEngine) (ly AwqLayer) (kc i64) (vc i64) (ks i64) (vs i64))
+    -> bool (!io !net !try)
+    (let* ((c (awqmodel-cfg (awqengine-model e))) (b (awqengine-max-batch e))
+           (hq (awqconfig-n-heads c)) (hkv (awqconfig-n-kv c)) (hd (awqconfig-head-dim c))
+           (eps (awqconfig-eps c)) (kdt (awqengine-kv-dtype e)) (qk (awqconfig-has-qknorm c)))
+      (cond
+        ((and qk (eq kdt 'bf16))
+         (l3/l3-call! sess (j (list "Q3_QKNORM_ROPE_KV_WRITE_BF16" (awqengine-qkv e) (awqlayer-q-norm ly)
+                                    (awqlayer-k-norm ly) (awqengine-cos-rows e) (awqengine-sin-rows e)
+                                    (awqengine-slots e) (awqengine-q e) kc vc b hq hkv hd 16 eps))))
+        ((and qk (eq kdt 'fp8))
+         (ok! "qknorm fp8 kv" (awq-qknorm-rope-kv-fp8! sess (awqengine-qkv e) (awqlayer-q-norm ly)
+                                                       (awqlayer-k-norm ly) (awqengine-cos-rows e)
+                                                       (awqengine-sin-rows e) (awqengine-slots e)
+                                                       (awqengine-q e) kc vc ks vs b hq hkv hd 16 eps)))
+        ((eq kdt 'bf16)
+         (l3/l3-call! sess (j (list "L3_ROPE_KV_WRITE_BF16" (awqengine-qkv e) (awqengine-cos-rows e)
+                                    (awqengine-sin-rows e) (awqengine-slots e) (awqengine-q e) kc vc b hq hkv hd 16))))
+        (t
+         (l3/l3-call! sess (j (list "L3_ROPE_KV_WRITE_FP8" (awqengine-qkv e) (awqengine-cos-rows e)
+                                    (awqengine-sin-rows e) (awqengine-slots e) (awqengine-q e) kc vc ks vs
+                                    b hq hkv hd 16)))))
+      t))
+
+  ;; Emits one decoder layer of the decode step.
+  (def- decode-layer! ((sess rt/RtSession) (e AwqEngine) (ly AwqLayer) (next-norm i64)
+                       (kc i64) (vc i64) (ks i64) (vs i64)) -> bool (!io !net !try)
+    (let* ((c (awqmodel-cfg (awqengine-model e))) (b (awqengine-max-batch e))
+           (d (awqconfig-dim c)) (f (awqconfig-ffn c)) (hq (awqconfig-n-heads c)) (hkv (awqconfig-n-kv c))
+           (hd (awqconfig-head-dim c)) (eps (awqconfig-eps c)) (kdt (awqengine-kv-dtype e))
+           (sc (f64/ 1.0 (f64sqrt (f64 hd)))))
+      (gemm! sess e (awqengine-xn e) (awqlayer-qkv-p ly) (awqlayer-qkv-s ly) (awqlayer-qkv-z ly)
+             (awqengine-qkv e) b (qkv-width c) d)
+      (decode-rope-kv! sess e ly kc vc ks vs)
+      (if (eq kdt 'bf16)
+        (ok! "paged attn" (pa/pa-decode! sess (awqengine-attn e) (awqengine-q e) kc vc (awqengine-bt e)
+                                         (awqengine-attn-len e) b hq hkv hd 16 (awqengine-mbps e) sc))
+        (l3/l3-call! sess (j (list "PAGED_ATTN_DECODE_FP8" (awqengine-attn e) (awqengine-q e) kc vc ks vs
+                                   (awqengine-bt e) (awqengine-attn-len e) b hq hkv hd 16 (awqengine-mbps e) sc 0 0))))
+      (gemm! sess e (awqengine-attn e) (awqlayer-o-p ly) (awqlayer-o-s ly) (awqlayer-o-z ly)
+             (awqengine-h2 e) b d (q-width c))
+      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (awqengine-h e) (awqengine-h2 e) (awqlayer-ffn-norm ly)
+                                 (awqengine-h e) (awqengine-xn e) b d eps)))
+      (gemm! sess e (awqengine-xn e) (awqlayer-gu-p ly) (awqlayer-gu-s ly) (awqlayer-gu-z ly)
+             (awqengine-gu e) b (fx* 2 f) d)
+      (l3/l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" (awqengine-gu e) (awqengine-act e) b f)))
+      (gemm! sess e (awqengine-act e) (awqlayer-dn-p ly) (awqlayer-dn-s ly) (awqlayer-dn-z ly)
+             (awqengine-h2 e) b d f)
+      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (awqengine-h e) (awqengine-h2 e) next-norm
+                                 (awqengine-h e) (awqengine-xn e) b d eps)))
+      t))
+
+  ;; Emits all decoder layers for one decode step.
+  (def- decode-layers! ((sess rt/RtSession) (e AwqEngine) (ls (list AwqLayer)) (kcs (list i64)) (vcs (list i64))
+                        (kss (list i64)) (vss (list i64))) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let ((next (if (null (cdr ls)) (awqmodel-final-norm (awqengine-model e)) (awqlayer-attn-norm (car (cdr ls))))))
+        (decode-layer! sess e (car ls) next (car kcs) (car vcs)
+                       (if (null kss) 0 (car kss)) (if (null vss) 0 (car vss)))
+        (decode-layers! sess e (cdr ls) (cdr kcs) (cdr vcs)
+                        (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss))))))
+
+  ;; LM head projection [m, D] -> f32 logits [m, V].
+  (def- lm-head! ((sess rt/RtSession) (e AwqEngine) (x i64) (logits i64) (m i64)) -> bool (!io !net !try)
+    (let* ((md (awqengine-model e)) (c (awqmodel-cfg md)))
+      (ok! "lm head" (xf/xf-gemm! sess x (awqmodel-lm-head md) logits 1 m (awqconfig-vocab c) (awqconfig-dim c)
+                                  nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+      t))
+
+  ;; Samples next token ids from f32 logits [m, V].
+  (def- sample! ((sess rt/RtSession) (e AwqEngine) (logits i64) (tok i64) (m i64)) -> bool (!io !net !try)
+    (let* ((sp (awqengine-sampling e)) (v (awqconfig-vocab (awqmodel-cfg (awqengine-model e)))))
+      (if (not (f64> (awqsampling-temperature sp) 0.0))
+        (ok! "argmax" (cs/cs-argmax! sess logits tok m v))
+        (ok! "sample" (cs/cs-topk-topp! sess logits tok (awqengine-step e) m v (awqsampling-top-k sp)
+                                        (awqsampling-top-p sp) (awqsampling-temperature sp)
+                                        (awqsampling-seed sp) t)))
+      t))
+
+  ;; Emits one complete decode step (eager or inside CUDA Graph capture).
+  (def- decode-step-ops! ((sess rt/RtSession) (e AwqEngine)) -> bool (!io !net !try)
+    (let* ((md (awqengine-model e)) (c (awqmodel-cfg md)) (b (awqengine-max-batch e))
+           (first-norm (awqlayer-attn-norm (car (awqmodel-layers md)))))
+      (l3/l3-call! sess (j (list "L3_STEP_PREP" (awqengine-ctx e) (awqengine-bt e) (awqengine-tok e) 0
+                                 (awqengine-pos e) (awqengine-slots e) (awqengine-attn-len e) (awqengine-cos-tab e)
+                                 (awqengine-sin-tab e) (awqengine-cos-rows e) (awqengine-sin-rows e) b (awqengine-mbps e)
+                                 (awqengine-max-ctx e) (awqengine-err e))))
+      (ok! "embed" (xf/xf-embed-fwd-v! sess (awqmodel-embed md) (awqengine-tok e) nil (awqengine-h e) b (awqconfig-dim c)
+                                       1 1 nil (awqconfig-vocab c) 0))
+      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (awqengine-h e) 0 first-norm 0 (awqengine-xn e)
+                                 b (awqconfig-dim c) (awqconfig-eps c))))
+      (decode-layers! sess e (awqmodel-layers md) (awqengine-kc e) (awqengine-vc e) (awqengine-ks e) (awqengine-vs e))
+      (lm-head! sess e (awqengine-xn e) (awqengine-logits e) b)
+      (sample! sess e (awqengine-logits e) (awqengine-tok e) b)
+      t))
+
+  ;; Returns a copy of engine e with captured CUDA Graph id gid.
+  (def- set-gid ((e AwqEngine) (gid i64)) -> AwqEngine
+    (make-awqengine (awqengine-model e) (awqengine-max-batch e) (awqengine-max-ctx e) (awqengine-mbps e)
+                    (awqengine-nblocks e) (awqengine-sampling e) (awqengine-kv-dtype e)
+                    (awqengine-kc e) (awqengine-vc e) (awqengine-ks e) (awqengine-vs e)
+                    (awqengine-tok e) (awqengine-ctx e) (awqengine-bt e) (awqengine-pos e) (awqengine-slots e)
+                    (awqengine-attn-len e) (awqengine-err e) (awqengine-step e) (awqengine-cos-tab e)
+                    (awqengine-sin-tab e) (awqengine-cos-rows e) (awqengine-sin-rows e)
+                    (awqengine-h e) (awqengine-h2 e) (awqengine-xn e) (awqengine-qkv e) (awqengine-q e)
+                    (awqengine-attn e) (awqengine-gu e) (awqengine-act e) (awqengine-logits e)
+                    (awqengine-ws e) (awqengine-sem e) (awqengine-xgsum e) (awqengine-wbuf e)
+                    gid (awqengine-handles e) (awqengine-kv-bytes e)))
+
+  ;; Builds an AWQ/GPTQ serving engine with kv-dtype ('bf16 or 'fp8) and optional CUDA Graph capture.
+  (def awq-engine-new! ((sess rt/RtSession) (md AwqModel) (max-batch i64) (max-ctx i64) (sp AwqSampling)
+                        (kv-dtype sym) (use-graph bool)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((_e (rt/rt-epoch-push sess))
+           (r (xa-try (lambda () (engine-new sess md max-batch max-ctx sp kv-dtype use-graph)))))
+      (if (eq (at r 0) 'ok)
+        (let ((p (rt/rt-epoch-pop sess (awqengine-handles (at r 1)))))
+          (if (eq (car p) 'err) p (cons 'ok (at r 1))))
+        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Allocates engine buffers, warms up kernels, and captures the decode CUDA Graph when requested.
+  (def- engine-new ((sess rt/RtSession) (md AwqModel) (b i64) (max-ctx i64) (sp AwqSampling)
+                    (kv-dtype sym) (use-graph bool)) -> AwqEngine (!io !fs !net !try)
+    (if (or (fx< b 1) (fx> b 64) (fx< max-ctx 16) (and (not (eq kv-dtype 'bf16)) (not (eq kv-dtype 'fp8))))
+      (error "awq_gptq_serve: max-batch must be 1..64, max-ctx >= 16, kv-dtype bf16|fp8")
+      nil)
+    (let* ((_t (l3/l3-call! sess "L3_TRIM_POOL"))
+           (c (awqmodel-cfg md)) (d (awqconfig-dim c)) (hd (awqconfig-head-dim c)) (half (fx/ hd 2))
+           (f (awqconfig-ffn c)) (v (awqconfig-vocab c)) (hkv (awqconfig-n-kv c)) (nl (awqconfig-n-layers c))
+           (mbps (fx/ (fx+ max-ctx 15) 16)) (nblocks (fx* b mbps))
+           (pool (fx* nblocks (fx* hkv (fx* 16 hd))))
+           (sc-pool (fx* nblocks (fx* hkv 16)))
+           (fp8 (eq kv-dtype 'fp8))
+           (kc (alloc-pools sess (if fp8 "u8" "bf16") nl pool nil))
+           (vc (alloc-pools sess (if fp8 "u8" "bf16") nl pool nil))
+           (ks (if fp8 (alloc-pools sess "f16" nl sc-pool nil) nil))
+           (vs (if fp8 (alloc-pools sess "f16" nl sc-pool nil) nil))
+           (kv-bytes (if fp8 (fx* 2 (fx* nl (fx+ pool (fx* 2 sc-pool)))) (fx* 4 (fx* nl pool))))
+           (tok (zalloc! sess "i32" b)) (ctx (upload-i32! sess (rep -1 b))) (bt (zalloc! sess "i32" (fx* b mbps)))
+           (pos (zalloc! sess "i32" b)) (slots (zalloc! sess "i32" b)) (attn-len (zalloc! sess "i32" b))
+           (err (zalloc! sess "i32" 1)) (step (ok! "step" (cs/cs-new-step! sess 0)))
+           (cos-tab (l3/l3-alloc! sess "f32" (fx* max-ctx half))) (sin-tab (l3/l3-alloc! sess "f32" (fx* max-ctx half)))
+           (_rt (l3/l3-call! sess (j (list "L3_ROPE_TABLE" cos-tab sin-tab max-ctx half (awqconfig-theta c)))))
+           (cos-rows (zalloc! sess "f32" (fx* b half))) (sin-rows (zalloc! sess "f32" (fx* b half)))
+           (h (zalloc! sess "bf16" (fx* b d))) (h2 (zalloc! sess "bf16" (fx* b d))) (xn (zalloc! sess "bf16" (fx* b d)))
+           (qkv (zalloc! sess "bf16" (fx* b (qkv-width c)))) (q (zalloc! sess "bf16" (fx* b (q-width c))))
+           (attn (zalloc! sess "bf16" (fx* b (q-width c))))
+           (gu (zalloc! sess "bf16" (fx* b (fx* 2 f)))) (act (zalloc! sess "bf16" (fx* b f)))
+           (logits (zalloc! sess "f32" (fx* b v)))
+           (shapes (list (list (qkv-width c) d) (list d (q-width c)) (list (fx* 2 f) d) (list d f)))
+           (pm (plan-max sess b shapes 1 1 1))
+           (ws (l3/l3-alloc! sess "f32" (nth 0 pm)))
+           (sem (zalloc! sess "i32" (nth 1 pm)))
+           (xgsum (zalloc! sess "f32" (nth 2 pm)))
+           (wbuf (l3/l3-alloc! sess "bf16" (max-wbuf c)))
+           (hs (append kc (append vc (append ks (append vs
+                 (list tok ctx bt pos slots attn-len err step cos-tab sin-tab cos-rows sin-rows
+                       h h2 xn qkv q attn gu act logits ws sem xgsum wbuf))))))
+           (e0 (make-awqengine md b max-ctx mbps nblocks sp kv-dtype kc vc ks vs tok ctx bt pos slots attn-len err
+                               step cos-tab sin-tab cos-rows sin-rows h h2 xn qkv q attn gu act logits ws sem xgsum
+                               wbuf 0 hs kv-bytes)))
+      (ok! "flash prepare" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE"))
+      (decode-step-ops! sess e0)
+      (l3/l3-call! sess "SYNC")
+      (l3/l3-call! sess "L3_TRIM_POOL")
+      (if (not use-graph)
+        e0
+        (let* ((_b (ok! "graph begin" (cg/cg-begin! sess)))
+               (cap (xa-try (lambda () (decode-step-ops! sess e0))))
+               (gid (if (eq (at cap 0) 'ok)
+                      (ok! "graph end" (cg/cg-end! sess))
+                      (error (cat "awq_gptq_serve: decode capture failed: " (str (at cap 1)))))))
+          (set-gid e0 gid)))))
+
+  ;; Releases the engine CUDA Graph and device slots (model weights stay loaded).
+  (def awq-engine-free! ((sess rt/RtSession) (e AwqEngine)) -> bool (!io !net !try)
+    (if (fx> (awqengine-gid e) 0) (ok! "graph free" (cg/cg-free! sess (awqengine-gid e))) nil)
+    (l3/l3-free-all! sess (awqengine-handles e)))
+
+  ;; Runs one decode step (CUDA Graph replay when captured, else eager) and returns B token ids.
+  (def awq-decode-step! ((sess rt/RtSession) (e AwqEngine)) -> (list i64) (!io !fs-ro !net !try)
+    (if (fx> (awqengine-gid e) 0)
+      (ok! "graph run" (cg/cg-run! sess (awqengine-gid e) nil 1))
+      (decode-step-ops! sess e))
+    (download-i32! sess (awqengine-tok e) (awqengine-max-batch e)))
+
+  ;; Runs one eager (uncaptured) decode step regardless of graph state.
+  (def awq-decode-eager! ((sess rt/RtSession) (e AwqEngine)) -> (list i64) (!io !fs-ro !net !try)
+    (decode-step-ops! sess e)
+    (download-i32! sess (awqengine-tok e) (awqengine-max-batch e)))
+
+  ;; Overwrites the next decode step's input token ids in place.
+  (def awq-set-tokens! ((sess rt/RtSession) (e AwqEngine) (toks (list i64))) -> bool (!io !fs !net !try)
+    (update-i32! sess (awqengine-tok e) toks))
+
+  ;; Downloads f32 logits from handle h.
+  (def awq-download-logits ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+    (l3/l3-download-logits sess h))
+
+  ;; Active HBM bytes read by one decode step at total context ctx-tokens (weights + BF16 or FP8 KV).
+  (def awq-step-active-bytes ((md AwqModel) (ctx-tokens i64) (kv-dtype sym)) -> i64
+    (let* ((c (awqmodel-cfg md))
+           (kv-per-tok (if (eq kv-dtype 'fp8)
+                         (fx* 2 (fx+ (kv-width c) (fx* 2 (awqconfig-n-kv c))))
+                         (fx* 4 (kv-width c)))))
+      (fx+ (fx- (awqmodel-weight-bytes md) (fx* 2 (fx* (awqconfig-vocab c) (awqconfig-dim c))))
+           (fx* ctx-tokens (fx* (awqconfig-n-layers c) kv-per-tok)))))
+
+  ;; Checks and clears the device step-prep error flag.
+  (def- check-err! ((sess rt/RtSession) (e AwqEngine)) -> bool (!io !fs-ro !net !try)
+    (let ((v (car (download-i32! sess (awqengine-err e) 1))))
+      (if (fx= v 0)
+        t
+        (progn (l3/l3-call! sess (j (list "XFORM_ZERO" (awqengine-err e) 1)))
+               (error (cat "awq_gptq_serve: decode step fault (err=" (str v) ")"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prefill (asymmetric W4 dequant + cuBLASLt GEMM + QK-Norm + FlashAttention-2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one prefill layer over T = bp * sl tokens.
+  (def- prefill-layer! ((sess rt/RtSession) (e AwqEngine) (ly AwqLayer) (next-norm i64)
+                        (kc i64) (vc i64) (ks i64) (vs i64) (bufs (list i64)) (bp i64) (sl i64))
+    -> bool (!io !net !try)
+    (let* ((c (awqmodel-cfg (awqengine-model e))) (tt (fx* bp sl)) (d (awqconfig-dim c))
+           (f (awqconfig-ffn c)) (hq (awqconfig-n-heads c)) (hkv (awqconfig-n-kv c))
+           (hd (awqconfig-head-dim c)) (qw (qkv-width c)) (kvw (kv-width c)) (qd (q-width c))
+           (eps (awqconfig-eps c)) (wb (awqengine-wbuf e)) (ct (awqengine-cos-tab e))
+           (stb (awqengine-sin-tab e)) (kdt (awqengine-kv-dtype e))
+           (h (nth 0 bufs)) (h2 (nth 1 bufs)) (xn (nth 2 bufs)) (qkv (nth 3 bufs)) (q4 (nth 4 bufs))
+           (ktok (nth 5 bufs)) (vtok (nth 6 bufs)) (kb (nth 7 bufs)) (vb (nth 8 bufs)) (o4 (nth 9 bufs))
+           (lse (nth 10 bufs)) (attn (nth 11 bufs)) (proj (nth 12 bufs)) (gu (nth 13 bufs))
+           (act (nth 14 bufs)) (slots (nth 15 bufs)))
+      (ok! "dq qkv" (awq-w4-dequant! sess (awqlayer-qkv-p ly) (awqlayer-qkv-s ly) (awqlayer-qkv-z ly) 0 wb qw d))
+      (l3/l3-call! sess (j (list "LT_GEMM" "none" xn wb qkv tt qw d 0 1 0 0)))
+      (if (awqconfig-has-qknorm c)
+        (l3/l3-call! sess (j (list "Q3_QKNORM_QKV_BF16" qkv (awqlayer-q-norm ly) (awqlayer-k-norm ly)
+                                   tt hq hkv hd eps)))
+        nil)
+      (l3/l3-call! sess (j (list "XFORM_ROPE_FWD" qkv 0 0 q4 0 0 ct stb bp sl hq hd 1 0 qw 1 0 0 0)))
+      (l3/l3-call! sess (j (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
+                                 bp sl hkv hd 1 0 qw 0 kvw 0 0)))
+      (if (eq kdt 'fp8)
+        (l3/l3-call! sess (j (list "PAGED_KV_WRITE_FP8" ktok vtok kc vc ks vs slots hkv hd 16)))
+        (l3/l3-call! sess (j (list "PAGED_KV_WRITE" ktok vtok kc vc slots hkv hd 16))))
+      (l3/l3-call! sess (j (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb 0 0 0 bp sl hkv hd 0 0 kvw 1 0 0 0)))
+      (l3/l3-call! sess (j (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 bp hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
+      (l3/l3-call! sess (j (list "XFORM_ROPE_FWD" o4 0 0 attn 0 0 0 0 bp sl hq hd 0 1 0 0 qd 0 0)))
+      (ok! "dq o" (awq-w4-dequant! sess (awqlayer-o-p ly) (awqlayer-o-s ly) (awqlayer-o-z ly) 0 wb d qd))
+      (l3/l3-call! sess (j (list "LT_GEMM" "none" attn wb proj tt d qd 0 1 0 0)))
+      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h proj (awqlayer-ffn-norm ly) h2 xn tt d eps)))
+      (ok! "dq gu" (awq-w4-dequant! sess (awqlayer-gu-p ly) (awqlayer-gu-s ly) (awqlayer-gu-z ly) 0 wb (fx* 2 f) d))
+      (l3/l3-call! sess (j (list "LT_GEMM" "none" xn wb gu tt (fx* 2 f) d 0 1 0 0)))
+      (l3/l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" gu act tt f)))
+      (ok! "dq dn" (awq-w4-dequant! sess (awqlayer-dn-p ly) (awqlayer-dn-s ly) (awqlayer-dn-z ly) 0 wb d f))
+      (l3/l3-call! sess (j (list "LT_GEMM" "none" act wb proj tt d f 0 1 0 0)))
+      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn tt d eps)))
+      t))
+
+  ;; Emits all prefill layers.
+  (def- prefill-layers! ((sess rt/RtSession) (e AwqEngine) (ls (list AwqLayer)) (kcs (list i64)) (vcs (list i64))
+                         (kss (list i64)) (vss (list i64)) (bufs (list i64)) (bp i64) (sl i64))
+    -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let ((next (if (null (cdr ls)) (awqmodel-final-norm (awqengine-model e)) (awqlayer-attn-norm (car (cdr ls))))))
+        (prefill-layer! sess e (car ls) next (car kcs) (car vcs)
+                        (if (null kss) 0 (car kss)) (if (null vss) 0 (car vss)) bufs bp sl)
+        (prefill-layers! sess e (cdr ls) (cdr kcs) (cdr vcs)
+                         (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss)) bufs bp sl))))
+
+  ;; True when every prompt has length n.
+  (def- same-len ((ps (list any)) (n i64)) -> bool
+    (cond ((null ps) t) ((not (fx= (length (car ps)) n)) nil) (t (same-len (cdr ps) n))))
+
+  ;; Reverses xs onto acc.
+  (def- rev-onto ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Flattens a list of token lists.
+  (def- flat ((xs (list any)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (flat (cdr xs) (rev-onto (car xs) acc))))
+
+  ;; Paged-KV slots for positions p..sl-1 of one block list.
+  (def- seq-slots ((bl (list i64)) (p i64) (sl i64) (acc (list i64))) -> (list i64)
+    (pa/pa-slots-onto bl p sl 16 acc))
+
+  ;; Paged-KV slot mapping for all prompts.
+  (def- prefill-slots ((blocks (list any)) (sl i64) (acc (list i64))) -> (list i64)
+    (if (null blocks) (reverse acc) (prefill-slots (cdr blocks) sl (seq-slots (car blocks) 0 sl acc))))
+
+  ;; Index of the last prompt token of each sequence.
+  (def- last-idx ((bp i64) (sl i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i bp) (reverse acc) (last-idx bp sl (fx+ i 1) (cons (fx- (fx* (fx+ i 1) sl) 1) acc))))
+
+  ;; Prefills bp equal-length prompts into paged KV blocks and samples first tokens: (first-tokens . logits-or-0).
+  (def awq-prefill! ((sess rt/RtSession) (e AwqEngine) (prompts (list any)) (blocks (list any)) (keep-logits bool))
+    -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
+    (let* ((_e (ok! "epoch push" (rt/rt-epoch-push sess)))
+           (r (xa-try (lambda () (prefill-body sess e prompts blocks keep-logits)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (let ((_p (rt/rt-epoch-pop sess nil))) (error (str (at r 1)))))))
+
+  ;; Prefill body inside an open epoch.
+  (def- prefill-body ((sess rt/RtSession) (e AwqEngine) (prompts (list any)) (blocks (list any)) (keep-logits bool))
+    -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
+    (let* ((md (awqengine-model e)) (c (awqmodel-cfg md))
+           (bp (length prompts)) (sl (length (car prompts))) (tt (fx* bp sl))
+           (d (awqconfig-dim c)) (f (awqconfig-ffn c)) (hq (awqconfig-n-heads c)) (v (awqconfig-vocab c))
+           (qd (q-width c)) (kvw (kv-width c))
+           (_chk (if (or (fx> sl (awqengine-max-ctx e)) (fx< sl 1) (fx> bp 64) (not (same-len prompts sl))
+                         (not (fx= (length blocks) bp)))
+                   (error "awq_gptq_serve: invalid prefill prompt/block dimensions")
+                   nil))
+           (ids (upload-i32! sess (flat prompts nil)))
+           (slots (upload-i32! sess (prefill-slots blocks sl nil)))
+           (lidx (upload-i32! sess (last-idx bp sl 0 nil)))
+           (bufs (list (l3/l3-alloc! sess "bf16" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt d))
+                       (l3/l3-alloc! sess "bf16" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt (qkv-width c)))
+                       (l3/l3-alloc! sess "bf16" (fx* tt qd)) (l3/l3-alloc! sess "bf16" (fx* tt kvw))
+                       (l3/l3-alloc! sess "bf16" (fx* tt kvw)) (l3/l3-alloc! sess "bf16" (fx* tt kvw))
+                       (l3/l3-alloc! sess "bf16" (fx* tt kvw)) (l3/l3-alloc! sess "bf16" (fx* tt qd))
+                       (l3/l3-alloc! sess "f32" (fx* bp (fx* hq sl))) (l3/l3-alloc! sess "bf16" (fx* tt qd))
+                       (l3/l3-alloc! sess "bf16" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt (fx* 2 f)))
+                       (l3/l3-alloc! sess "bf16" (fx* tt f)) slots))
+           (xlast (l3/l3-alloc! sess "bf16" (fx* bp d)))
+           (logits (l3/l3-alloc! sess "f32" (fx* bp v)))
+           (tok (l3/l3-alloc! sess "i32" bp))
+           (first-norm (awqlayer-attn-norm (car (awqmodel-layers md)))))
+      (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (awqmodel-embed md) ids 0 (nth 0 bufs) tt d 1 1 0 v 0)))
+      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (awqconfig-eps c))))
+      (prefill-layers! sess e (awqmodel-layers md) (awqengine-kc e) (awqengine-vc e)
+                       (awqengine-ks e) (awqengine-vs e) bufs bp sl)
+      (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d 1 1 0 tt 0)))
+      (lm-head! sess e xlast logits bp)
+      (sample! sess e logits tok bp)
+      (let* ((toks (download-i32! sess tok bp))
+             (_p (ok! "epoch pop" (rt/rt-epoch-pop sess (if keep-logits (list logits) nil)))))
+        (cons toks (if keep-logits logits 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Generation, teacher-forcing & static-batch benchmarking
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pads one block-table row to n entries with -1.
+  (def- bt-row ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((fx<= n 0) (reverse acc))
+          ((null xs) (bt-row nil (fx- n 1) (cons -1 acc)))
+          (t (bt-row (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
+  ;; Flattens per-sequence block lists into a row-major [B, mbps] table.
+  (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)
+    (if (null seqs) nil (append (bt-row (car seqs) mbps nil) (block-table (cdr seqs) mbps))))
+
+  ;; Splits xs into the first n elements and the remainder.
+  (def- take ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Allocates block lists for n sequences of need blocks each.
+  (def- alloc-seqs ((free (list i64)) (n i64) (need i64) (acc (list any))) -> (pair (list any) (list i64))
+    (if (fx<= n 0)
+      (cons (reverse acc) free)
+      (let ((al (pa/pa-bm-alloc free need)))
+        (if (eq (car al) 'err) (error (cat "awq_gptq_serve: " (str (cdr al)))) nil)
+        (alloc-seqs (cdr (cdr al)) (fx- n 1) need (cons (car (cdr al)) acc)))))
+
+  ;; Prefills equal-length prompt chunks and collects first tokens.
+  (def- prefill-chunks ((sess rt/RtSession) (e AwqEngine) (prompts (list any)) (blocks (list any)) (chunk i64)
+                        (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+    (if (null prompts)
+      acc
+      (let* ((pt (take prompts chunk nil)) (bt (take blocks chunk nil))
+             (toks (car (awq-prefill! sess e (car pt) (car bt) nil))))
+        (prefill-chunks sess e (cdr pt) (cdr bt) chunk (append acc toks)))))
+
+  ;; Runs n decode steps and returns token lists (reversed).
+  (def- run-steps ((sess rt/RtSession) (e AwqEngine) (n i64) (acc (list any))) -> (list any) (!io !fs-ro !net !try)
+    (if (fx<= n 0) acc (run-steps sess e (fx- n 1) (cons (awq-decode-step! sess e) acc))))
+
+  ;; Single-prompt autoregressive generation: (ok . generated-token-ids).
+  (def awq-generate! ((sess rt/RtSession) (e AwqEngine) (prompt (list i64)) (max-new i64) (stop-token i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((r (xa-try (lambda () (gen-one sess e prompt max-new stop-token)))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Single-prompt generation body.
+  (def- gen-one ((sess rt/RtSession) (e AwqEngine) (prompt (list i64)) (max-new i64) (stop-token i64))
+    -> (list i64) (!io !fs !fs-ro !net !try)
+    (let* ((sl (length prompt)) (b (awqengine-max-batch e))
+           (need (pa/pa-blocks-needed (fx+ sl max-new) 16))
+           (al (pa/pa-bm-alloc (pa/pa-bm-new (awqengine-nblocks e)) need))
+           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "awq_gptq_serve: " (str (cdr al))))))
+           (first (car (car (awq-prefill! sess e (list prompt) (list blocks) nil)))))
+      (if (or (fx<= max-new 1) (fx= first stop-token))
+        (list first)
+        (let ((ctxs (cons sl (rep -1 (fx- b 1))))
+              (toks (cons first (rep 0 (fx- b 1))))
+              (tables (cons blocks (rep-nil (fx- b 1) nil))))
+          (update-i32! sess (awqengine-bt e) (block-table tables (awqengine-mbps e)))
+          (update-i32! sess (awqengine-ctx e) ctxs)
+          (update-i32! sess (awqengine-tok e) toks)
+          (gen-one-steps sess e (fx- max-new 1) stop-token (list first))))))
+
+  ;; Steps slot 0 until rem == 0 or stop-token is generated.
+  (def- gen-one-steps ((sess rt/RtSession) (e AwqEngine) (rem i64) (stop i64) (acc (list i64)))
+    -> (list i64) (!io !fs-ro !net !try)
+    (if (fx<= rem 0)
+      (reverse acc)
+      (let ((tk (car (awq-decode-step! sess e))))
+        (check-err! sess e)
+        (if (fx= tk stop) (reverse (cons tk acc)) (gen-one-steps sess e (fx- rem 1) stop (cons tk acc))))))
+
+  ;; Captures teacher-forced f32 logits [V] for prompt + targets[0..n-2] into out-path (.safetensors): (ok . bytes).
+  (def awq-teacher-force-logits! ((sess rt/RtSession) (e AwqEngine) (prompt (list i64)) (targets (list i64))
+                                  (out-path str)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((b (st/st-save-begin! sess out-path)))
+      (if (eq (car b) 'err)
+        b
+        (let* ((wid (cdr b))
+               (_e (rt/rt-epoch-push sess))
+               (r (xa-try (lambda () (tf-logits-body sess e wid prompt targets))))
+               (_p (rt/rt-epoch-pop sess nil)))
+          (if (eq (at r 0) 'ok)
+            (cons 'ok (at r 1))
+            (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
+
+  ;; Teacher-forced logits capture body inside an open epoch.
+  (def- tf-logits-body ((sess rt/RtSession) (e AwqEngine) (wid i64) (prompt (list i64)) (targets (list i64)))
+    -> i64 (!io !fs !fs-ro !net !try)
+    (let* ((c (awqmodel-cfg (awqengine-model e))) (v (awqconfig-vocab c)) (b (awqengine-max-batch e))
+           (sl (length prompt)) (ntf (length targets))
+           (need (pa/pa-blocks-needed (fx+ sl (fx+ ntf 2)) 16))
+           (al (pa/pa-bm-alloc (pa/pa-bm-new (awqengine-nblocks e)) need))
+           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "awq_gptq_serve: " (str (cdr al))))))
+           (pre (awq-prefill! sess e (list prompt) (list blocks) t))
+           (lg0 (cdr pre))
+           (_a0 (ok! "save p0" (st/st-save-add! sess wid "p0" (list v) lg0)))
+           (ctxs (cons sl (rep -1 (fx- b 1))))
+           (tables (cons blocks (rep-nil (fx- b 1) nil))))
+      (update-i32! sess (awqengine-bt e) (block-table tables (awqengine-mbps e)))
+      (update-i32! sess (awqengine-ctx e) ctxs)
+      (tf-logits-steps sess e wid targets 1 ntf v b)
+      (ok! "save commit" (st/st-save-commit! sess wid))))
+
+  ;; Steps teacher-forced targets[0..ntf-2], saving each step's [V] logits as "p<i>".
+  (def- tf-logits-steps ((sess rt/RtSession) (e AwqEngine) (wid i64) (targets (list i64)) (i i64) (ntf i64)
+                         (v i64) (b i64)) -> bool (!io !fs !fs-ro !net !try)
+    (if (fx>= i ntf)
+      t
+      (let* ((_st (update-i32! sess (awqengine-tok e) (cons (car targets) (rep 0 (fx- b 1)))))
+             (_dp (awq-decode-step! sess e))
+             (_ce (check-err! sess e))
+             (dst (l3/l3-alloc! sess "f32" v)))
+        (l3/l3-call! sess (cat "COPY_INTO " (str (awqengine-logits e)) " " (str dst)))
+        (ok! "save pi" (st/st-save-add! sess wid (cat "p" (str i)) (list v) dst))
+        (tf-logits-steps sess e wid (cdr targets) (fx+ i 1) ntf v b))))
+
+  ;; Static-batch benchmark runner: (ok . (prefill-ns decode-ns first-tokens step-token-lists)).
+  (def awq-generate-batch! ((sess rt/RtSession) (e AwqEngine) (prompts (list any)) (warmup i64) (steps i64) (chunk i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((r (xa-try (lambda () (batch-run sess e prompts warmup steps chunk)))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Static-batch benchmark body.
+  (def- batch-run ((sess rt/RtSession) (e AwqEngine) (prompts (list any)) (warmup i64) (steps i64) (chunk i64))
+    -> (list any) (!io !fs !fs-ro !net !try)
+    (let* ((b (length prompts)) (sl (length (car prompts)))
+           (_c (if (or (fx> b (awqengine-max-batch e)) (fx> (fx+ sl (fx+ warmup (fx+ steps 1))) (awqengine-max-ctx e)))
+                 (error "awq_gptq_serve: batch exceeds engine max-batch or max-ctx")
+                 nil))
+           (need (pa/pa-blocks-needed (fx+ sl (fx+ warmup (fx+ steps 1))) 16))
+           (blocks (car (alloc-seqs (pa/pa-bm-new (awqengine-nblocks e)) b need nil)))
+           (ck (cond ((fx> chunk 64) 64) ((fx< chunk 1) 1) (t chunk)))
+           (_w (awq-prefill! sess e (car (take prompts ck nil)) (car (take blocks ck nil)) nil))
+           (_s (l3/l3-call! sess "SYNC"))
+           (t0 (sys-time-ns))
+           (firsts (prefill-chunks sess e prompts blocks ck nil))
+           (t1 (sys-time-ns))
+           (ctxs (append (rep sl b) (rep -1 (fx- (awqengine-max-batch e) b))))
+           (toks (append firsts (rep 0 (fx- (awqengine-max-batch e) b))))
+           (tables (append blocks (rep-nil (fx- (awqengine-max-batch e) b) nil))))
+      (update-i32! sess (awqengine-bt e) (block-table tables (awqengine-mbps e)))
+      (update-i32! sess (awqengine-ctx e) ctxs)
+      (update-i32! sess (awqengine-tok e) toks)
+      (l3/l3-call! sess "SYNC")
+      (run-steps sess e warmup nil)
+      (let* ((t2 (sys-time-ns))
+             (outs (run-steps sess e steps nil))
+             (t3 (sys-time-ns))
+             (_e (check-err! sess e)))
+        (list (fx- t1 t0) (fx- t3 t2) firsts (reverse outs))))))

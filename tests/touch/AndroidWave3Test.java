@@ -10,7 +10,7 @@ import java.util.Set;
 
 /**
  * Comprehensive headless OpenJDK 17 -Xcheck:jni test suite for Wave 3 Android
- * host semantics (docs/EXP-TOUCH-WAVE3.md sections A.2-A.6 and C.1-C.3):
+ * host semantics (docs/TOUCH-WAVE3.md sections A.2-A.6 and C.1-C.3):
  * URI/route grammar, bounded LruCache async IMAGE lifecycle, gesture &
  * pull-to-refresh classifier, WindowInsets/IME tracker, navigation transitions,
  * deep-link ingress FIFO, TalkBack accessibility, Wave 3 reconciler Pass 1/2,

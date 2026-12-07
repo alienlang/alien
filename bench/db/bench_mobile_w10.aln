@@ -1,19 +1,19 @@
 #!/usr/bin/env alien-run
 ;;; bench/db/bench_mobile_w10.aln -- Pure AlienQL (AQL) multi-target native/mobile benchmark
 ;;; Zero SQL parser; exercises real AlienDB subsystems:
-;;;   1. exp.db.store (DbSnap + TableSchema + B+Tree idx_code + ColSegment)
+;;;   1. db.store (DbSnap + TableSchema + B+Tree idx_code + ColSegment)
 ;;;   2. Real DbSnap incremental reactive view (10k ticks, ColSegment-verified)
-;;;   3. exp.db.vector (HNSW 1k x 64-d + exact brute-force Recall@10)
-;;;   4. exp.db.fts (BM25 2k docs + 200 queries + exact ground-truth check)
-;;;   5. exp.db.pager (durable file-backed 10k inserts + 50k gets, mktemp -d + rm -rf cleanup)
+;;;   3. db.vector (HNSW 1k x 64-d + exact brute-force Recall@10)
+;;;   4. db.fts (BM25 2k docs + 200 queries + exact ground-truth check)
+;;;   5. db.pager (durable file-backed 10k inserts + 50k gets, mktemp -d + rm -rf cleanup)
 ;;; Runs identically via --run xa-cli-main and standalone --bin (x86-64-linux, aarch64-linux).
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.vector :as vec)
-(import exp.db.fts :as fts)
-(import exp.db.pager :as pg)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.vector :as vec)
+(import db.fts :as fts)
+(import db.pager :as pg)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Formatting & Dataset Generators (identical to embed_wasm.aln / bench_sqlite3_ref.py)

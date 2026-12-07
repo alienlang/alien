@@ -2,9 +2,9 @@
 ;;; tests/run_alien_s_selftest.aln -- Build and run the typed Alien-S and portable data-leaf self-tests
 ;;; Usage: [COMPILER=build/alien-compiler] ./tests/run_alien_s_selftest.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec

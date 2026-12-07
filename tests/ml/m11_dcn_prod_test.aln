@@ -1,4 +1,4 @@
-;;; tests/ml/m11_dcn_prod_test.aln -- Live-GPU test of exp.ml.cuda_dcn_prod (fused DCNv2 / DIN / multi-task)
+;;; tests/ml/m11_dcn_prod_test.aln -- Live-GPU test of ml.cuda_dcn_prod (fused DCNv2 / DIN / multi-task)
 ;;;
 ;;; Compile and run on a CUDA host:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_dcn_prod_test.aln --out-elf /tmp/m11 && \
@@ -10,15 +10,15 @@
 ;;; argument validation, malformed jagged offsets, and that no runtime handles leak.
 ;;; Without a GPU it prints a skip notice unless --require-gpu (or ALIEN_ML_REQUIRE_GPU=1) is given.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as js)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_cublaslt :as lt)
-(import exp.ml.cuda_dcn_prod :as dp)
-(import exp.ml.cuda_streams :as cs)
-(import exp.ml.math_pure :as mp)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as js)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.cuda_dcn_prod :as dp)
+(import ml.cuda_streams :as cs)
+(import ml.math_pure :as mp)
 
 ;; Unwraps an (ok . v) result or raises a labelled failure.
 (def must (name res)

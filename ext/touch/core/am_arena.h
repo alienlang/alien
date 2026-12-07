@@ -1,6 +1,6 @@
 /*
  * ext/touch/core/am_arena.h -- Freestanding 8-byte aligned bump arenas with
- * provenance verification for AlienTouch (exp.touch, EXP-TOUCH.md 2.2/4.3).
+ * provenance verification for AlienTouch (touch, TOUCH.md 2.2/4.3).
  *
  * Every heap object starts with an 8-byte AmObjHdr (kind_tag, arena_id,
  * flags, payload_len) and is 8-byte aligned. Raw scratch blocks (no header)
@@ -98,7 +98,7 @@ static inline size_t am_obj_total_bytes(const AmObjHdr *h) {
 }
 
 /*
- * Provenance check (EXP-TOUCH 2.2): 8-byte aligned, header and payload fully
+ * Provenance check (TOUCH 2.2): 8-byte aligned, header and payload fully
  * inside [base, base + used], header arena_id matches, and kind_tag matches.
  */
 static inline bool am_ptr_valid(const AmArena *a, const void *p, uint8_t kind_tag) {

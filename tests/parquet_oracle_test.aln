@@ -1,0 +1,517 @@
+;;; Differential oracle for parquet against pyarrow. The embedded Python program writes a corpus covering every
+;;; physical and logical type, encoding (PLAIN, dictionary, RLE, delta, byte stream split), codec, page version, null
+;;; pattern and nesting shape plus edge values, then dumps each file in the canonical text of parquet_dump; every
+;;; dump must match the Alien reader's exactly. Files written by parquet_write are checked the other way round.
+;;; Optional: PARQUET_TESTING_DIR=<apache/parquet-testing checkout> reports pass / unsupported / other counts for its
+;;; data/*.parquet files (informational, not gating). Python comes from ALIEN_PYTHON_BIN, else python3 on PATH;
+;;; without Python or pyarrow the test prints [SKIP] lines and PARQUET_ORACLE_SKIP.
+;;; Usage: build/alien -O2 --lib-dir lib --file tests/parquet_oracle_test.aln --run main
+(import parquet :as pq)
+(import parquet_dump :as pd)
+(import parquet_write :as pw)
+(import sh :as sh)
+(import result :as r)
+
+;; The embedded reference program (pyarrow corpus generator and canonical dumper), kept in parts of at most 150
+;; lines each.
+(def- oracle-source () -> str (cat (oracle-part-1) (oracle-part-2) (oracle-part-3)))
+
+;; Part 1 of the reference program.
+(def- oracle-part-1 () -> str
+  "\"\"\"Reference oracle for parquet: writes a corpus with pyarrow (mode gen DIR) and dumps files in the
+canonical text form of tests/parquet_oracle_test.aln (mode dump FILE...).\"\"\"
+import decimal, math, os, random, struct, sys
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+
+def leaf_infos(pf):
+    out = []
+    s = pf.schema
+    for i in range(len(s)):
+        c = s.column(i)
+        out.append((c.path, c.physical_type, c.max_definition_level, c.max_repetition_level,
+                    getattr(c, 'length', 0) or 0))
+    return out
+
+def canon(v, phys, tlen):
+    if v is None:
+        return \".\"
+    if phys == \"BOOLEAN\":
+        return \"1\" if v else \"0\"
+    if phys in (\"INT32\", \"INT64\"):
+        if isinstance(v, decimal.Decimal):
+            v = int(v.scaleb(-v.as_tuple().exponent)) if False else int(v * (10 ** -v.as_tuple().exponent)) if v.as_tuple().exponent < 0 else int(v)
+        if isinstance(v, bool):
+            v = int(v)
+        bits = 32 if phys == \"INT32\" else 64
+        v = int(v)
+        if v >= 2 ** (bits - 1):
+            v -= 2 ** bits
+        return str(v)
+    if phys == \"INT96\":
+        return \"t\" + str(int(v))
+    if phys == \"FLOAT\":
+        return struct.pack(\"<f\", v)[::-1].hex()
+    if phys == \"DOUBLE\":
+        return struct.pack(\"<d\", v)[::-1].hex()
+    if isinstance(v, str):
+        v = v.encode(\"utf-8\")
+    if isinstance(v, float):
+        import numpy as np
+        v = np.array([v], dtype=np.float16).tobytes()
+    if isinstance(v, decimal.Decimal):
+        t = v.as_tuple()
+        unscaled = int(\"\".join(map(str, t.digits)) or \"0\") * (-1 if t.sign else 1)
+        n = tlen if tlen else max(1, (unscaled.bit_length() + 8) // 8)
+        v = unscaled.to_bytes(n, \"big\", signed=True)
+    if hasattr(v, \"tobytes\"):
+        v = v.tobytes()
+    return \"x\" + bytes(v).hex()
+
+def physicalize(arr):
+    \"\"\"Cast temporal leaves to their integer storage so to_pylist is exact.\"\"\"
+    t = arr.type
+    if pa.types.is_timestamp(t) or pa.types.is_time64(t) or pa.types.is_duration(t) or pa.types.is_date64(t):
+        return arr.cast(pa.int64())
+    if pa.types.is_date32(t) or pa.types.is_time32(t):
+        return arr.cast(pa.int32())
+    if pa.types.is_dictionary(t):
+        return physicalize(arr.dictionary_decode())
+    if pa.types.is_float16(t):
+        return arr.view(pa.uint16()).cast(pa.int32()).cast(pa.binary()) if False else arr
+    if pa.types.is_struct(t):
+        kids = [physicalize(arr.field(i)) for i in range(t.num_fields)]
+        return pa.StructArray.from_arrays(kids, fields=[pa.field(t.field(i).name, kids[i].type, t.field(i).nullable) for i in range(t.num_fields)], mask=arr.is_null())
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        vals = physicalize(arr.values)
+        if vals.type == arr.values.type:
+            return arr
+        offs = arr.offsets
+        lt = (pa.large_list if pa.types.is_large_list(t) else pa.list_)(t.value_field.with_type(vals.type))
+        cls = pa.LargeListArray if pa.types.is_large_list(t) else pa.ListArray
+        return cls.from_arrays(offs, vals, type=lt, mask=arr.is_null()) if arr.null_count else cls.from_arrays(offs, vals, type=lt)
+    return arr
+
+class Shredder:
+    def __init__(self, leaves):
+        self.leaves = leaves
+        self.out = [[] for _ in leaves]
+
+    def count_leaves(self, t):
+        if pa.types.is_struct(t):
+            return sum(self.count_leaves(t.field(i).type) for i in range(t.num_fields))
+        if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
+            return self.count_leaves(t.value_type)
+        if pa.types.is_map(t):
+            return self.count_leaves(t.key_type) + self.count_leaves(t.item_type)
+        return 1
+
+    def nulls(self, t, li, r, d):
+        for k in range(self.count_leaves(t)):
+            self.out[li + k].append((r, d, None))
+
+    def shred(self, v, t, nullable, li, d, r, R):
+        \"\"\"v: python value; li: first leaf index; d: def level of parent; r: rep of first entry; R: repeated depth.\"\"\"
+        if nullable:
+            if v is None:
+                self.nulls(t, li, r, d)
+                return
+            d += 1
+        if pa.types.is_struct(t):
+            k = li
+            for i in range(t.num_fields):
+                f = t.field(i)
+                self.shred(None if v is None else v.get(f.name), f.type, f.nullable, k, d, r, R)
+                k += self.count_leaves(f.type)
+            return
+        if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t) or pa.types.is_map(t):
+            if pa.types.is_map(t):
+                et = pa.struct([pa.field(\"key\", t.key_type, False), pa.field(\"value\", t.item_type, t.item_field.nullable)])
+                items = [{\"key\": a, \"value\": b} for (a, b) in v]
+                enull = False
+            else:
+                et = t.value_type
+                items = v
+                enull = t.value_field.nullable
+            if len(items) == 0:
+                self.nulls(et, li, r, d)
+                return
+            for j, e in enumerate(items):
+                self.shred(e, et, enull, li, d + 1, r if j == 0 else R + 1, R + 1)
+            return
+        self.out[li].append((r, d, v))
+
+def dump(path, out):
+    pf = pq.ParquetFile(path)
+    leaves = leaf_infos(pf)
+    arrow_schema = pf.schema_arrow
+    for g in range(pf.num_row_groups):
+        tbl = pf.read_row_group(g)
+        sh = Shredder(leaves)
+        li = 0
+        for ci, field in enumerate(arrow_schema):
+            col = tbl.column(ci).combine_chunks() if tbl.num_rows else pa.array([], type=field.type)
+            col = physicalize(col)
+            vals = col.to_pylist()
+            for v in vals:
+                sh.shred(v, col.type, field.nullable, li, 0, 0, 0)
+            li += sh.count_leaves(field.type)
+        for i, (lpath, phys, mdef, mrep, tlen) in enumerate(leaves):
+            es = sh.out[i]
+            out.write(\"G %d L %d %s N %d\" % (g, i, lpath, len(es)) + chr(10))
+            for (r, d, v) in es:
+                out.write(\"%d %d %s\" % (r, d, canon(v, phys, tlen)) + chr(10))
+
+")
+
+;; Part 2 of the reference program.
+(def- oracle-part-2 () -> str
+  "
+
+def gen(OUT):
+    os.makedirs(OUT, exist_ok=True)
+    global rng
+    rng = random.Random(12345)
+
+    def f32_from_bits(b):
+        return np.array([b], dtype=np.uint32).view(np.float32)[0]
+
+    def f64_from_bits(b):
+        return np.array([b], dtype=np.uint64).view(np.float64)[0]
+
+    def nullify(xs, pattern):
+        out = []
+        for i, x in enumerate(xs):
+            if pattern == \"none\":
+                out.append(x)
+            elif pattern == \"all\":
+                out.append(None)
+            elif pattern == \"alt\":
+                out.append(None if i % 2 else x)
+            else:
+                out.append(None if rng.random() < 0.3 else x)
+        return out
+
+    def edge_doubles(n):
+        base = [0.0, -0.0, 1.0, -1.0, float(\"inf\"), float(\"-inf\"), float(\"nan\"), 5e-324, -5e-324, 2.2250738585072014e-308,
+                1.7976931348623157e308, f64_from_bits(0xFFF8000000000000), f64_from_bits(0x7FF8000000000001),
+                f64_from_bits(0x7FF0000000000001), 3.141592653589793, 1e-300, 123456.789]
+        return [base[i % len(base)] if i < len(base) else rng.uniform(-1e6, 1e6) for i in range(n)]
+
+    def edge_floats(n):
+        base = [0.0, -0.0, 1.0, -1.0, float(\"inf\"), float(\"-inf\"), float(\"nan\"), f32_from_bits(1), f32_from_bits(0x80000001),
+                f32_from_bits(0xFFC00000), f32_from_bits(0x7FC00001), 3.4028234663852886e38, 1.5, 0.1]
+        return [np.float32(base[i % len(base)]) if i < len(base) else np.float32(rng.uniform(-1e3, 1e3)) for i in range(n)]
+
+    def edge_i64(n):
+        base = [-(2 ** 63), 2 ** 63 - 1, 0, -1, 1, 2 ** 60, -(2 ** 60), 2 ** 60 - 1, -(2 ** 60) - 1, 1767225600000000000]
+        return [base[i % len(base)] if i < len(base) else rng.randrange(-(2 ** 63), 2 ** 63) for i in range(n)]
+
+    def small_i64(n):
+        return [rng.randrange(-1000, 1000) for _ in range(n)]
+
+    def strings(n, card=None):
+        pool = [\"\", \"a\", \"hello\", chr(233) + \"t\" + chr(233), chr(0x1F600), \"x\" * 300] + [\"s%d\" % i for i in range(50)]
+        if card:
+            pool = pool[:card]
+        return [pool[rng.randrange(len(pool))] for _ in range(n)]
+
+    def flat_table(n, pattern):
+        cols = {
+            \"b\": pa.array(nullify([rng.random() < 0.5 for _ in range(n)], pattern), pa.bool_()),
+            \"i8\": pa.array(nullify([rng.randrange(-128, 128) for _ in range(n)], pattern), pa.int8()),
+            \"i16\": pa.array(nullify([rng.randrange(-32768, 32768) for _ in range(n)], pattern), pa.int16()),
+            \"i32\": pa.array(nullify([rng.randrange(-2 ** 31, 2 ** 31) for _ in range(n)], pattern), pa.int32()),
+            \"i64\": pa.array(nullify(edge_i64(n), pattern), pa.int64()),
+            \"i64s\": pa.array(nullify(small_i64(n), pattern), pa.int64()),
+            \"u8\": pa.array(nullify([rng.randrange(0, 256) for _ in range(n)], pattern), pa.uint8()),
+            \"u16\": pa.array(nullify([rng.randrange(0, 65536) for _ in range(n)], pattern), pa.uint16()),
+            \"u32\": pa.array(nullify([rng.randrange(0, 2 ** 32) for _ in range(n)], pattern), pa.uint32()),
+            \"u64\": pa.array(nullify([rng.randrange(0, 2 ** 64) for _ in range(n)], pattern), pa.uint64()),
+            \"f32\": pa.array(nullify(edge_floats(n), pattern), pa.float32()),
+            \"f64\": pa.array(nullify(edge_doubles(n), pattern), pa.float64()),
+            \"s\": pa.array(nullify(strings(n), pattern), pa.string()),
+            \"bin\": pa.array(nullify([bytes(rng.randrange(256) for _ in range(rng.randrange(0, 20))) for _ in range(n)], pattern), pa.binary()),
+            \"fsb\": pa.array(nullify([bytes(rng.randrange(256) for _ in range(5)) for _ in range(n)], pattern), pa.binary(5)),
+            \"dec9\": pa.array(nullify([decimal.Decimal(rng.randrange(-10 ** 9 + 1, 10 ** 9)).scaleb(-3) for _ in range(n)], pattern), pa.decimal128(9, 3)),
+            \"dec18\": pa.array(nullify([decimal.Decimal(rng.randrange(-10 ** 18 + 1, 10 ** 18)).scaleb(-4) for _ in range(n)], pattern), pa.decimal128(18, 4)),
+            \"dec38\": pa.array(nullify([decimal.Decimal(rng.randrange(-10 ** 38 + 1, 10 ** 38)).scaleb(-10) for _ in range(n)], pattern), pa.decimal128(38, 10)),
+            \"d32\": pa.array(nullify([rng.randrange(-100000, 100000) for _ in range(n)], pattern), pa.int32()).cast(pa.date32()),
+            \"t_ms\": pa.array(nullify([rng.randrange(0, 86400000) for _ in range(n)], pattern), pa.int32()).cast(pa.time32(\"ms\")),
+            \"t_us\": pa.array(nullify([rng.randrange(0, 86400000000) for _ in range(n)], pattern), pa.int64()).cast(pa.time64(\"us\")),
+            \"ts_ms\": pa.array(nullify([rng.randrange(-2 ** 40, 2 ** 40) for _ in range(n)], pattern), pa.int64()).cast(pa.timestamp(\"ms\")),
+            \"ts_us_tz\": pa.array(nullify([rng.randrange(-2 ** 50, 2 ** 50) for _ in range(n)], pattern), pa.int64()).cast(pa.timestamp(\"us\", tz=\"UTC\")),
+            \"ts_ns\": pa.array(nullify([rng.randrange(-2 ** 62, 2 ** 62) for _ in range(n)], pattern), pa.int64()).cast(pa.timestamp(\"ns\")),
+            \"f16\": pa.array(nullify([np.float16(rng.uniform(-100, 100)) for _ in range(n)], pattern), pa.float16()),
+            \"cat\": pa.array(nullify(strings(n, 8), pattern), pa.string()).dictionary_encode(),
+        }
+        return pa.table(cols)
+
+    def nested_table(n, pattern):
+        def lst(f, maxlen=4):
+            out = []
+            for i in range(n):
+                r = rng.random()
+                if pattern != \"none\" and r < 0.15:
+                    out.append(None)
+                elif r < 0.25:
+                    out.append([])
+                else:
+                    out.append([f() for _ in range(rng.randrange(1, maxlen + 1))])
+            return out
+        def maybe(f):
+            return lambda: (None if pattern != \"none\" and rng.random() < 0.2 else f())
+        cols = {
+            \"li\": pa.array(lst(maybe(lambda: rng.randrange(-50, 50))), pa.list_(pa.int64())),
+            \"ls\": pa.array(lst(maybe(lambda: rng.choice([\"\", \"a\", \"bb\", \"ccc\"]))), pa.list_(pa.string())),
+            \"ld\": pa.array(lst(maybe(lambda: rng.uniform(-1, 1))), pa.list_(pa.float64())),
+            \"lli\": pa.array(lst(lambda: [rng.randrange(10) for _ in range(rng.randrange(0, 3))]), pa.list_(pa.list_(pa.int32()))),
+            \"st\": pa.array([None if pattern != \"none\" and rng.random() < 0.2 else
+                            {\"x\": maybe(lambda: rng.randrange(100))(), \"y\": maybe(lambda: rng.choice([\"p\", \"q\"]))()} for _ in range(n)],
+                           pa.struct([pa.field(\"x\", pa.int32()), pa.field(\"y\", pa.string())])),
+            \"lst\": pa.array(lst(lambda: {\"a\": rng.randrange(5), \"b\": [rng.random() < 0.5 for _ in range(rng.randrange(0, 3))]}),
+                            pa.list_(pa.struct([pa.field(\"a\", pa.int16()), pa.field(\"b\", pa.list_(pa.bool_()))]))),
+            \"m\": pa.array(lst(lambda: (\"k%d\" % rng.randrange(20), maybe(lambda: rng.randrange(1000))())), pa.map_(pa.string(), pa.int64())),
+            \"req\": pa.array([rng.randrange(100) for _ in range(n)], pa.int64()),
+        }
+        schema = pa.schema([pa.field(k, v.type, k != \"req\") for k, v in cols.items()])
+        return pa.table(cols, schema=schema)
+
+    def write(name, table, **kw):
+        path = os.path.join(OUT, name + \".parquet\")
+        pq.write_table(table, path, **kw)
+        return path
+
+    n = int(os.environ.get(\"CORPUS_ROWS\", \"200\"))
+    made = []
+    for pattern in [\"none\", \"alt\", \"random\", \"all\"]:
+        ft = flat_table(n, pattern)
+        for codec in [\"NONE\", \"SNAPPY\", \"GZIP\"]:
+            for ver in [\"1.0\", \"2.0\"]:
+                for dic in [True, False]:
+                    nm = \"flat_%s_%s_v%s_%s\" % (pattern, codec.lower(), ver[0], \"dict\" if dic else \"plain\")
+                    made.append(write(nm, ft, compression=codec, data_page_version=ver, use_dictionary=dic,
+                                      row_group_size=max(1, n // 3), data_page_size=2048, write_page_checksum=(ver == \"2.0\")))
+        nt = nested_table(n, pattern)
+        for codec in [\"NONE\", \"SNAPPY\"]:
+            for ver in [\"1.0\", \"2.0\"]:
+                nm = \"nested_%s_%s_v%s\" % (pattern, codec.lower(), ver[0])
+                made.append(write(nm, nt, compression=codec, data_page_version=ver, row_group_size=max(1, n // 2), data_page_size=1024))
+
+")
+
+;; Part 3 of the reference program.
+(def- oracle-part-3 () -> str
+  "    # Explicit encodings (dictionary off for those columns).
+    et = pa.table({
+        \"dbp32\": pa.array([rng.randrange(-2 ** 31, 2 ** 31) for _ in range(n)], pa.int32()),
+        \"dbp64\": pa.array(edge_i64(n), pa.int64()),
+        \"dbp64s\": pa.array(sorted(small_i64(n)), pa.int64()),
+        \"dlba\": pa.array(strings(n), pa.string()),
+        \"dba\": pa.array(sorted(strings(n)), pa.string()),
+        \"bss32\": pa.array(edge_floats(n), pa.float32()),
+        \"bss64\": pa.array(edge_doubles(n), pa.float64()),
+        \"bssi32\": pa.array([rng.randrange(-2 ** 31, 2 ** 31) for _ in range(n)], pa.int32()),
+        \"bssi64\": pa.array(edge_i64(n), pa.int64()),
+        \"bssfsb\": pa.array([bytes(rng.randrange(256) for _ in range(3)) for _ in range(n)], pa.binary(3)),
+        \"rleb\": pa.array([rng.random() < 0.9 for _ in range(n)], pa.bool_()),
+        \"dbafsb\": pa.array([bytes([65 + rng.randrange(3)] * 4) for _ in range(n)], pa.binary(4)),
+    })
+    enc = {\"dbp32\": \"DELTA_BINARY_PACKED\", \"dbp64\": \"DELTA_BINARY_PACKED\", \"dbp64s\": \"DELTA_BINARY_PACKED\",
+           \"dlba\": \"DELTA_LENGTH_BYTE_ARRAY\", \"dba\": \"DELTA_BYTE_ARRAY\", \"bss32\": \"BYTE_STREAM_SPLIT\",
+           \"bss64\": \"BYTE_STREAM_SPLIT\", \"bssi32\": \"BYTE_STREAM_SPLIT\", \"bssi64\": \"BYTE_STREAM_SPLIT\",
+           \"bssfsb\": \"BYTE_STREAM_SPLIT\", \"rleb\": \"RLE\", \"dbafsb\": \"DELTA_BYTE_ARRAY\"}
+    for nullable in [False, True]:
+        t = et if not nullable else pa.table({k: pa.array(nullify(v.to_pylist(), \"random\"), v.type) for k, v in zip(et.column_names, et.columns)})
+        for codec in [\"NONE\", \"SNAPPY\"]:
+            for ver in [\"1.0\", \"2.0\"]:
+                nm = \"enc_%s_%s_v%s\" % (\"opt\" if nullable else \"req\", codec.lower(), ver[0])
+                try:
+                    made.append(write(nm, t, compression=codec, data_page_version=ver, use_dictionary=False,
+                                      column_encoding=enc, row_group_size=max(1, n // 2), data_page_size=512))
+                except Exception as ex:
+                    print(\"skip\", nm, ex, file=sys.stderr)
+
+    # INT96, dictionary fallback, tiny pages, unsupported codecs.
+    it = pa.table({\"ts\": pa.array([rng.randrange(-2 ** 60, 2 ** 60) for _ in range(n)], pa.int64()).cast(pa.timestamp(\"ns\")),
+                   \"v\": pa.array(small_i64(n), pa.int64())})
+    made.append(write(\"int96\", it, use_deprecated_int96_timestamps=True))
+    fb = pa.table({\"s\": pa.array([\"v%d\" % i for i in range(5000)], pa.string()), \"i\": pa.array(list(range(5000)), pa.int64())})
+    made.append(write(\"dict_fallback\", fb, dictionary_pagesize_limit=1024, data_page_size=512))
+    made.append(write(\"tiny_pages\", flat_table(200, \"random\"), data_page_size=64, row_group_size=50))
+    made.append(write(\"empty\", flat_table(0, \"none\")))
+    for codec in [\"ZSTD\", \"LZ4\", \"BROTLI\"]:
+        try:
+            made.append(write(\"codec_\" + codec.lower(), flat_table(50, \"random\"), compression=codec))
+        except Exception as ex:
+            print(\"skip\", codec, ex, file=sys.stderr)
+    print(chr(10).join(made))
+
+
+if __name__ == \"__main__\":
+    if sys.argv[1] == \"gen\":
+        gen(sys.argv[2])
+    else:
+        for path in sys.argv[2:]:
+            sys.stdout.write(\"=== \" + path + chr(10))
+            try:
+                dump(path, sys.stdout)
+            except Exception as ex:
+                sys.stdout.write(\"ORACLE-ERROR \" + type(ex).__name__ + \": \" + str(ex).replace(chr(10), \" \") + chr(10))
+            sys.stdout.flush()
+")
+;; Resolves the Python interpreter: ALIEN_PYTHON_BIN, else python3 found by sh.
+(def- python-bin () -> (? str) (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_PYTHON_BIN")))
+    (if (and (stringp e) (fx> (len e) 0)) e (sh/which "python3"))))
+
+;; Decodes a file with parquet and returns its canonical dump, or an ALIEN-ERROR line.
+(def- our-dump ((bytes str)) -> str
+  (match (pq/open bytes)
+    ((r/Err e) (cat "ALIEN-ERROR " e))
+    ((r/Ok f) (match (pq/read f) ((r/Err e) (cat "ALIEN-ERROR " e)) ((r/Ok bs) (pd/dump bs))))))
+
+;; Splits the dumper's output into (path . text) pairs at "=== <path>" lines.
+(def- split-dumps ((out str) (p i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (or (fx>= p (len out)) (not (string-eq-at out p "=== "))) (reverse acc)
+    (let* ((nl (string-find out "\n" p)) (path (sub out (fx+ p 4) (if (fx< nl 0) (len out) nl)))
+           (body-start (if (fx< nl 0) (len out) (fx+ nl 1))) (next (string-find out "\n=== " (fx- body-start 1)))
+           (body-end (if (fx< next 0) (len out) (fx+ next 1))))
+      (split-dumps out body-end (cons (cons path (sub out body-start body-end)) acc)))))
+
+;; Tallies (pass unsupported pyarrow-only alien-only both-fail mismatch) and the first problem descriptions.
+(struct Tally (pass i64) (unsupported i64) (oracle-only i64) (rejected i64) (both i64) (mismatch i64) (notes (list str)))
+
+;; Classifies one file's two dumps.
+(def- classify ((t0 Tally) (path str) (theirs str) (ours str)) -> Tally
+  (let ((oerr (string-eq-at theirs 0 "ORACLE-ERROR")) (aerr (string-eq-at ours 0 "ALIEN-ERROR"))
+        (unsup (fx>= (string-find ours "codec not supported" 0) 0)))
+    (cond
+      ((and oerr aerr) (tally-with-both t0 (fx+ (tally-both t0) 1)))
+      (oerr (tally-with-oracle-only t0 (fx+ (tally-oracle-only t0) 1)))
+      ((and aerr unsup) (tally-with-unsupported t0 (fx+ (tally-unsupported t0) 1)))
+      (aerr (make-tally (tally-pass t0) (tally-unsupported t0) (tally-oracle-only t0) (fx+ (tally-rejected t0) 1)
+                        (tally-both t0) (tally-mismatch t0) (cons (cat "rejected " path ": " (sub ours 0 (if (fx< (len ours) 160) (len ours) 160))) (tally-notes t0))))
+      ((equal theirs ours) (tally-with-pass t0 (fx+ (tally-pass t0) 1)))
+      (t (make-tally (tally-pass t0) (tally-unsupported t0) (tally-oracle-only t0) (tally-rejected t0) (tally-both t0)
+                     (fx+ (tally-mismatch t0) 1) (cons (cat "mismatch " path) (tally-notes t0)))))))
+
+;; Compares every dumped file with the Alien reader.
+(def- compare ((xs (list (pair str str))) (t0 Tally)) -> Tally !fs-ro
+  (if (null xs) t0
+    (compare (cdr xs) (classify t0 (car (car xs)) (cdr (car xs)) (our-dump (read-file (car (car xs))))))))
+
+;; Runs the dumper over paths in one Python process.
+(def- dump-all ((py str) (script str) (paths (list str))) -> (list (pair str str)) !exec
+  (let ((res (sh/exec-cmd (append (list py script "dump") paths) "")))
+    (if (fx= (at res 0) 0) (split-dumps (at res 1) 0 nil) nil)))
+
+;; A writer table with nulls, extremes and every supported column type.
+(def- writer-columns () -> (list pw/WColumn)
+  (list (pw/int64-column "i" (i64-vec-from-list (list -9223372036854775808 9223372036854775807 0 -1 5)) (list t t nil t t))
+        (pw/int32-column "j" (i64-vec-from-list (list -2147483648 2147483647 0 7 -7)) nil)
+        (pw/double-column "d" (f64-vec-from-list (list 1.5 -0.0 (f64 "inf") (f64 "nan") 2.5e-310)) (list t t t t nil))
+        (pw/float-column "f" (f64-vec-from-list (list 1.5 -0.25 3.0 0.0 65504.0)) nil)
+        (pw/string-column "s" (list "" "abc" "z" "" "longer string value") (list t t t nil t))
+        (pw/binary-column "b" (list "x" "" "yz" "q" "") nil)
+        (pw/bool-column "t" (list t nil t t nil) (list t t nil t t))
+        (pw/fixed-column "x" 3 (list "abc" "def" "ghi" "jkl" "mno") nil)))
+
+;; Writes the writer files into dir; returns their paths.
+(def- write-files ((dir str)) -> (list str) !fs
+  (write-each dir (list (cons "plain" 0) (cons "snappy" 1) (cons "lz4_hadoop" 5) (cons "lz4_raw" 7)) nil))
+
+;; Writes one file per (name . codec) pair (row groups of 2 rows); stops at the first writer error.
+(def- write-each ((dir str) (xs (list (pair str i64))) (acc (list str))) -> (list str) !fs
+  (if (null xs) (reverse acc)
+    (match (pw/write (writer-columns) (cdr (car xs)) 2)
+      ((r/Ok x) (let ((path (cat dir "/writer_" (car (car xs)) ".parquet"))) (bytes-write-file x path 420)
+                  (write-each dir (cdr xs) (cons path acc))))
+      (_ nil))))
+
+;; The data/*.parquet files of a parquet-testing checkout, sorted.
+(def- testing-files ((dir str)) -> (list str) (!fs-ro !exec)
+  (let ((d (cat dir "/data")))
+    (if (not (sh/dir-p d)) nil (map-paths d (reverse (sort-names (filter-parquet (sys-readdir d) nil) nil)) nil))))
+
+;; Keeps names ending in .parquet.
+(def- filter-parquet ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) acc)
+        ((and (fx> (len (car xs)) 8) (string-eq-at (car xs) (fx- (len (car xs)) 8) ".parquet")) (filter-parquet (cdr xs) (cons (car xs) acc)))
+        (t (filter-parquet (cdr xs) acc))))
+
+;; Insertion sort of file names (small lists).
+(def- sort-names ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-names (cdr xs) (insert-name (car xs) acc))))
+
+;; Inserts a name into a sorted list.
+(def- insert-name ((x str) (xs (list str))) -> (list str)
+  (cond ((null xs) (list x)) ((name<? x (car xs)) (cons x xs)) (t (cons (car xs) (insert-name x (cdr xs))))))
+
+;; Bytewise string order.
+(def- name<? ((a str) (b str)) -> bool
+  (let ((n (if (fx< (len a) (len b)) (len a) (len b))))
+    (name-loop a b 0 n)))
+
+;; Compares the common prefix, then lengths.
+(def- name-loop ((a str) (b str) (i i64) (n i64)) -> bool
+  (cond ((fx= i n) (fx< (len a) (len b))) ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil)
+        (t (name-loop a b (fx+ i 1) n))))
+
+;; Joins a directory onto names.
+(def- map-paths ((d str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-paths d (cdr xs) (cons (cat d "/" (car xs)) acc))))
+
+;; Formats a tally.
+(def- tally-text ((t0 Tally)) -> str
+  (cat "pass=" (str (tally-pass t0)) " unsupported-codec=" (str (tally-unsupported t0)) " pyarrow-unreadable=" (str (tally-oracle-only t0))
+       " rejected=" (str (tally-rejected t0)) " both-fail=" (str (tally-both t0)) " mismatch=" (str (tally-mismatch t0))))
+
+;; Prints the notes of a tally.
+(def- print-notes ((xs (list str))) -> bool !io
+  (if (null xs) t (progn (print (cat "  " (car xs))) (print-notes (cdr xs)))))
+
+;; Runs the corpus, writer and optional parquet-testing comparisons.
+(def- run ((py str) (dir str)) -> str (!io !fs !exec)
+  (let* ((script (cat dir "/oracle.py")) (_w (write-file script (oracle-source)))
+         (gen (sh/exec-cmd (list py script "gen" (cat dir "/corpus")) ""))
+         (files (if (fx= (at gen 0) 0) (sh-lines (at gen 1)) nil))
+         (wf (write-files dir))
+         (main (compare (dump-all py script (append files wf)) (make-tally 0 0 0 0 0 0 nil)))
+         (ptd (sh/getenv "PARQUET_TESTING_DIR"))
+         (pt (if (and (stringp ptd) (fx> (len ptd) 0)) (testing-files ptd) nil)))
+    (print-notes (reverse (tally-notes main)))
+    (if (not (null pt))
+      (let ((tt (compare (dump-all py script pt) (make-tally 0 0 0 0 0 0 nil))))
+        (print (cat "parquet-testing: files=" (str (len pt)) " " (tally-text tt)))
+        (print-notes (reverse (tally-notes tt))))
+      nil)
+    (cat (if (and (fx> (len files) 40) (fx= (len wf) 4) (fx= (tally-mismatch main) 0) (fx= (tally-rejected main) 0)
+                  (fx= (tally-oracle-only main) 0) (fx= (tally-pass main) (fx- (fx+ (len files) 4) (tally-unsupported main))))
+           "PARQUET_ORACLE_OK" "FAIL: parquet oracle")
+         " corpus=" (str (len files)) " writer=" (str (len wf)) " " (tally-text main))))
+
+;; Splits stdout into nonempty lines.
+(def- sh-lines ((s str)) -> (list str) (keep-nonempty (string-split-lines s 0 nil) nil))
+
+;; Splits on newlines.
+(def- string-split-lines ((s str) (p i64) (acc (list str))) -> (list str)
+  (let ((nl (string-find s "\n" p)))
+    (if (fx< nl 0) (reverse (cons (sub s p (len s)) acc)) (string-split-lines s (fx+ nl 1) (cons (sub s p nl) acc)))))
+
+;; Drops empty lines.
+(def- keep-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((fx= (len (car xs)) 0) (keep-nonempty (cdr xs) acc)) (t (keep-nonempty (cdr xs) (cons (car xs) acc)))))
+
+;; Entry point: skips cleanly without Python or pyarrow.
+(def main () -> str (!io !fs !exec)
+  (let ((py (python-bin)))
+    (cond
+      ((null py) (progn (print "[SKIP] parquet oracle: python3 not found") "PARQUET_ORACLE_SKIP"))
+      ((not (fx= (at (sh/exec-cmd (list py "-c" "import pyarrow.parquet") "") 0) 0))
+       (progn (print "[SKIP] parquet oracle: pyarrow not importable") "PARQUET_ORACLE_SKIP"))
+      (t (let ((dir (sh/mktemp-dir "parquet_oracle")))
+           (if (null dir) "FAIL: parquet oracle: no temporary directory"
+             (let ((res (run py dir))) (sh/rm-rf dir) res)))))))

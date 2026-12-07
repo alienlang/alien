@@ -1,16 +1,16 @@
-;;; tests/db/fts_jsonb_test.aln -- Comprehensive Test Suite for exp.db.fts & exp.db.jsonb
+;;; tests/db/fts_jsonb_test.aln -- Comprehensive Test Suite for db.fts & db.jsonb
 ;;; Verifies BM25 math, AND/OR/phrase/prefix, stemming/stopwords, incremental add/delete/compact,
 ;;; AFTS v1 roundtrip & CRC32C rejection, Hybrid HNSW/Flat/DbSnap RRF, AJNB v1 JSONB parse/render,
 ;;; PostgreSQL operators (->, ->>, #>, #>>, @>, ?, ?|, ?&, jsonb-set, delete), and GIN parity.
 ;;; Run: build/alien --lib-dir lib --file tests/db/fts_jsonb_test.aln --run main -O2 --caps io --strict-types
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.vector :as vec)
-(import exp.db.fts :as fts)
-(import exp.db.jsonb :as jb)
-(import exp.db.jsonb_gin :as jg)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.vector :as vec)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as jg)
 
 ;; Return absolute difference between two f64 values.
 (def- f64-abs-diff ((a f64) (b f64)) -> f64

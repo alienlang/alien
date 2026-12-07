@@ -6,10 +6,10 @@
 ;;; `bytes-keccak-xof4x` are checked against the 1-way builtins, and every expanded-key API against its one-shot
 ;;; counterpart.
 (import result :as res)
-(import exp.crypto :as c)
-(import exp.crypto_sha3 :as s3)
-(import exp.crypto_mlkem :as kem)
-(import exp.crypto_mldsa :as dsa)
+(import crypto :as c)
+(import crypto_sha3 :as s3)
+(import crypto_mlkem :as kem)
+(import crypto_mldsa :as dsa)
 
 ;; Fail before emitting any success marker, naming the failing check.
 (def- check ((label str) (ok bool)) -> bool

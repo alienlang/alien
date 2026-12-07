@@ -2,22 +2,22 @@
 ;;; Run from the checkout: build/alien-run tests/web/run_web_tests.aln [--fast|--full] [-j N]
 ;;; Set NODE_BIN to an absolute path to select a different Node.js executable.
 
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.testkit :as tk)
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
 
 ;; Command metadata, kept with the result even when a parallel worker fails.
 (type web-case (tuple str str))
 ;; Environment overrides for a single command.
 (type web-env (list (pair str str)))
-;; A timed exp.sh job and its captured result.
+;; A timed sh job and its captured result.
 (type web-job (tuple web-case (list str) (? web-env) str i64))
 (type web-result (tuple web-case i64 str str i64))
 ;; Passed suites, failed suites, skipped suites, skipped individual checks.
 (type web-counts (tuple i64 i64 i64 i64))
 
-;; Declare only web-specific options; bound concurrency to the exp.sh worker pool.
+;; Declare only web-specific options; bound concurrency to the sh worker pool.
 (def- web-options ()
   (list (list "fast" 'flag nil nil "Run the default regression suite")
         (list "full" 'flag nil nil "Also run long fuzzers and deterministic stress tests")
@@ -117,7 +117,7 @@
 (def- wasm-rpc-command () -> str
   (cat "set -eu\n"
        "alien=$1; dir=$2; node=$3; sleep=$4\n"
-       "\"$alien\" --target wasm32-web --lib-dir lib --file lib/exp/web/wasm_rpc.aln --out-obj \"$dir/client.wasm\"\n"
+       "\"$alien\" --target wasm32-web --lib-dir lib --file lib/web/wasm_rpc.aln --out-obj \"$dir/client.wasm\"\n"
        "\"$alien\" --acr --strict-types -O2 --lib-dir lib --file tests/web/wasm_rpc_srv.aln --out-elf \"$dir/server\"\n"
        "pid=\n"
        "trap 'if [ -n \"$pid\" ]; then kill \"$pid\" 2>/dev/null || :; wait \"$pid\" 2>/dev/null || :; fi' EXIT\n"

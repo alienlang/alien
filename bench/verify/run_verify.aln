@@ -4,11 +4,11 @@
 ;;; Supports --summary-selftest, --audit-lean-file, --scan-lean-file, --verify-acr-file, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
 
 (import macros)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as j)
-(import exp.cli :as cli)
-(import exp.testkit :as tk)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import cli :as cli)
+(import testkit :as tk)
 (import opt_law_obligations :as olo)
 (import rv_pins :as rvp)
 (import rv_w7_vectors :as rvw7)
@@ -283,7 +283,7 @@
        (rv-parse-hex-loop tok 2 n 0))
       (t (s/parse-uint tok)))))
 
-;; Convert a list of strings to a flat vector for exp.sjson array encoding.
+;; Convert a list of strings to a flat vector for sjson array encoding.
 (def rv-list-to-vec (xs)
   (if (null xs) (vec) (apply vec xs)))
 
@@ -3512,26 +3512,26 @@
 ;; and axiom audit as the importing file.
 (def rv-crypto-modules ()
   (list
-    (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/exp/crypto_field25519.aln"
+    (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/crypto_field25519.aln"
          "fp-add,fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask")
     (vec "Field25519Proofs" 'proof "bench/verify/crypto/Field25519Proofs.lean" nil nil)
     (vec "Scalar25519Extracted" 'extracted "bench/verify/crypto/Scalar25519Extracted.lean"
-         "lib/exp/crypto_scalar25519.aln" "cond-add-l,sub-l-borrow,muladd-inner")
+         "lib/crypto_scalar25519.aln" "cond-add-l,sub-l-borrow,muladd-inner")
     (vec "Ed25519Proofs" 'proof "bench/verify/crypto/Ed25519Proofs.lean" nil nil)
-    (vec "MlKemNttExtracted" 'extracted "bench/verify/crypto/MlKemNttExtracted.lean" "lib/exp/crypto_mlkem_ntt.aln"
+    (vec "MlKemNttExtracted" 'extracted "bench/verify/crypto/MlKemNttExtracted.lean" "lib/crypto_mlkem_ntt.aln"
          "montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")
     (vec "MlKemProofs" 'proof "bench/verify/crypto/MlKemProofs.lean" nil nil)
-    (vec "AesCtExtracted" 'extracted "bench/verify/crypto/AesCtExtracted.lean" "lib/exp/crypto_aes_ct.aln"
+    (vec "AesCtExtracted" 'extracted "bench/verify/crypto/AesCtExtracted.lean" "lib/crypto_aes_ct.aln"
          "aes-ct-sub-word,shift-rows,rot-r1,rot-r2,mix-out,rcon-next")
     (vec "ChaChaGhashAesProofs" 'proof "bench/verify/crypto/ChaChaGhashAesProofs.lean" nil nil)
-    (vec "Poly1305Extracted" 'extracted "bench/verify/crypto/Poly1305Extracted.lean" "lib/exp/crypto.aln"
+    (vec "Poly1305Extracted" 'extracted "bench/verify/crypto/Poly1305Extracted.lean" "lib/crypto.aln"
          "poly1305-clamp-limb,poly1305-mulred-limb,poly1305-freeze-limb"
          (list "  (def- poly1305-clamp-limb " "  (defmacro poly1305-mulred " "  (def- poly1305-mulred-limb "
                "  (def- poly1305-freeze-limb "))
     (vec "Poly1305Proofs" 'proof "bench/verify/crypto/Poly1305Proofs.lean" nil nil)
     (vec "ChaChaGhashExtracted" 'extracted "bench/verify/crypto/ChaChaGhashExtracted.lean"
-         "lib/exp/crypto.aln,lib/exp/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
-    (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/exp/crypto_mldsa_ntt.aln"
+         "lib/crypto.aln,lib/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
+    (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
          (list "  (def mldsa-q " "  (def sign-mask " "  (def eq-mask " "  (def select-mask " "  (def- signed32 "
@@ -3539,7 +3539,7 @@
                "  (def- power-high " "  (def- power-low " "  (def power2-round " "  (def- raw-high " "  (def- high-modulus "
                "  (def high-bits " "  (def low-bits " "  (def decompose " "  (def make-hint " "  (def use-hint "
                "  (def- norm-step " "  (def- reject-combine "))
-    (vec "P256Extracted" 'extracted "bench/verify/crypto/P256Extracted.lean" "lib/exp/crypto_p256.aln"
+    (vec "P256Extracted" 'extracted "bench/verify/crypto/P256Extracted.lean" "lib/crypto_p256.aln"
          (cat "p256-fe-add,p256-fe-sub,p256-fe-neg,p256-fe-mul,p256-fe-sqr,p256-fe-cond-sel,p256-scalar-add-n,"
               "p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-from-mont,fe-to-mont,fe-lt-p,ct-eq-mask,ct-zero-mask,"
               "sn-neg,sn-r2,sn-reduce")
@@ -3558,7 +3558,7 @@
   (cat "chacha20-qr-word,bswap32,clmul-32x16,clmul-32x32-word,clmul-64x64-word,shr128-word,ghash-shr-mix,"
        "ghash-reduce-word,ghash-mul-word"))
 
-;; Declaration heads sliced from lib/exp/crypto.aln and lib/exp/crypto_hpke.aln for ChaChaGhashExtracted.
+;; Declaration heads sliced from lib/crypto.aln and lib/crypto_hpke.aln for ChaChaGhashExtracted.
 (def rv-chacha-ghash-heads ()
   (list "  (defmacro chacha20-qr " "  (def- chacha20-qr-word " "  (def- bswap32 " "  (def- clmul-32x16 "
         "  (defmacro clmul-32x32-let " "  (def- clmul-32x32-word " "  (defmacro clmul-64x64-let "
@@ -6830,7 +6830,7 @@
 ;; Parallel Wave Orchestration & Full Verification Pipeline
 ;; ===========================================================================
 
-;; Index a list of exp.sh/run-parallel result vectors #(id rc out err ms) into a HAMT map keyed by id.
+;; Index a list of sh/run-parallel result vectors #(id rc out err ms) into a HAMT map keyed by id.
 (def rv-index-par-results (results acc)
   (if (null results)
     acc

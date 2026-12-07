@@ -1,7 +1,7 @@
 ;;; Run this ELF once per backend and dispatch setting: native auto and ALIEN_NO_HW_SHA=1 (portable runtime
 ;;; compressor), and under `qemu-aarch64 -cpu max` with and without ALIEN_NO_HW_SHA=1 (SHA512H/SHA512H2 leaf).
 ;;; Every run checks the same pinned transcript, so the hardware and portable compressors agree bit for bit.
-(import exp.crypto :as c)
+(import crypto :as c)
 
 ;; Non-periodic-at-block-boundaries binary pattern for the length sweep (as in sha256_hw_parity_test.aln).
 (def- pattern ((buf !strbuf) (i i64)) -> str

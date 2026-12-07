@@ -10,8 +10,8 @@
 ;;; `qemu-aarch64 -cpu max` (both dispatch settings, with QEMU op-log evidence that AESE/PMULL ran only when enabled).
 ;;; Every digest set must equal the live OpenSSL libcrypto oracle (python3 ctypes). Missing tools report [SKIP].
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 (type StrList (list str))
 

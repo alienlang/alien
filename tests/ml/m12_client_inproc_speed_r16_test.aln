@@ -13,21 +13,21 @@
 ;;;       attrs and slice-matmul VJP IDs equal to main, order-insensitive axis swaps, BigInt deferral, and
 ;;;       malformed user CPU fusion hints returning main's errors with 0 leaked handles
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.shape :as shml)
-(import exp.ml.shape_fast :as shf)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.hf_gpt2 :as gpt2)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.shape :as shml)
+(import ml.shape_fast :as shf)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; Unwraps an (ok . v) result or raises an error naming the failing step.
 (def- ok-or-err ((label str) (r (pair sym any))) -> any
@@ -397,7 +397,7 @@
       (let ((z (ten/tensor-zeros (car shs) 'f32)))
         (and (ten/tensor-contiguous-p z) (eq (ten/t-contiguous z) z) (all-contiguous-p (cdr shs))))))
 
-;; Returns fn's result or raised message, as a string, so fast helpers can be compared with exp.ml.shape.
+;; Returns fn's result or raised message, as a string, so fast helpers can be compared with ml.shape.
 (def- outcome-str ((f (fn () any))) -> str !try
   (str (at (xa-try f) 1)))
 
@@ -406,7 +406,7 @@
   (let* ((_c1 (must "valid contiguous rank-3/4 tensors with an inner dim >= 2^30 stay contiguous"
                     (all-contiguous-p (list '(2 1 1073741824) '(2 2 2000000000) '(1 2 1073741824 1)
                                             '(2 2 2 1073741824)))))
-         (_c2 (must "huge-dim contiguity agrees with exp.ml.shape on contiguous and permuted strides"
+         (_c2 (must "huge-dim contiguity agrees with ml.shape on contiguous and permuted strides"
                     (and (shf/fast-is-contiguous-p '(2 2 2000000000) '(4000000000 2000000000 1))
                          (equal (shf/fast-is-contiguous-p '(2 1073741824 3) '(3 6 1))
                                 (shml/shape-is-contiguous-p '(2 1073741824 3) '(3 6 1))))))
@@ -443,7 +443,7 @@
                          (equal (shf/fast-swap-axes '(2 3 4 5) 4 3 1) '(2 5 4 3))
                          (null (shf/fast-swap-axes '(2 3 4) 3 0 3)))))
          (big (list 2 9223372036854775807 3))
-         (_c7 (must "BigInt dims defer to exp.ml.shape instead of a fixnum type error"
+         (_c7 (must "BigInt dims defer to ml.shape instead of a fixnum type error"
                     (and (equal (outcome-str (lambda () (ten/fast-contiguous-strides big)))
                                 (outcome-str (lambda () (shml/shape-contiguous-strides big))))
                          (equal (outcome-str (lambda () (ten/fast-shape-numel big)))
@@ -483,11 +483,11 @@
           (and (eq (car pr) 'err) (s/contains (str (cdr pr)) "ERR_STALE_HANDLE")))))
 
 ;; Source of a program that lets an effectful closure over ml-run! escape as a first-class value: the CPU
-;; lowerer's callbacks must stay statically tracked so such programs compile without !dyn in exp.ml.
+;; lowerer's callbacks must stay statically tracked so such programs compile without !dyn in ml.
 (def- escaping-closure-probe-src () -> str
-  "(import exp.ml.tensor :as ten)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+  "(import ml.tensor :as ten)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; Calls a first-class effectful thunk.
 (def- call! ((f (fn () (pair sym any)))) -> (pair sym any) (!io !net !try !dyn)
@@ -501,7 +501,7 @@
       0)))
 ")
 
-;; T7 (compile): the escaping-closure probe type-checks and lowers to AIR against this tree's exp.ml.
+;; T7 (compile): the escaping-closure probe type-checks and lowers to AIR against this tree's ml.
 (def- test-t7-escaping-closure-compile () -> bool (!io !fs !exec !try)
   (let* ((tmp (sh/mktemp-dir "m12_r16_t7"))
          (src (sh/path-join tmp "probe.aln"))
@@ -514,19 +514,19 @@
 
 ;; Source code of the --link-exe driver verifying zero-IPC libalien_ml_rt.so vs daemon SHM IPC parity.
 (def- inproc-driver-source () -> str
-  "(import exp.str :as s)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.hf_gpt2 :as gpt2)
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_ffi :as rf)
-(import exp.ml.exec_rt :as xrt)
+  "(import str :as s)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.runtime :as rt)
+(import ml.runtime_ffi :as rf)
+(import ml.exec_rt :as xrt)
 
 ;; Unwraps (ok . v) or aborts with lbl.
 (def- ok ((lbl str) (r (pair sym any))) -> any

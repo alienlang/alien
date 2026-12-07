@@ -1,10 +1,10 @@
 ;;; Differential corpus for the word-access fast paths. Run this same file against both library trees.
 (import corpus :as c)
-(import exp.dns :as dns)
-(import exp.asn1 :as a)
-(import exp.archive :as arc)
-(import exp.http1 :as h)
-(import exp.crypto :as k)
+(import dns :as dns)
+(import asn1 :as a)
+(import archive :as arc)
+(import http1 :as h)
+(import crypto :as k)
 (import result :as r)
 
 ;; Pin the status, error text and payload that crossed the API boundary.

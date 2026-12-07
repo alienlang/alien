@@ -14,7 +14,7 @@
  *   - Exact O(1) LRU doubly-linked list or exact O(log N) LFU indexed
  *     min-heap (LRU tie-breaking on equal frequency).
  *   - Deterministic counter-based Philox-4x32-10 row initialization
- *     matching lib/exp/ml/dyn_emb.aln bit-for-bit.
+ *     matching lib/ml/dyn_emb.aln bit-for-bit.
  *   - Sparse active-row RowWiseAdagrad backward (f32 / bf16).
  *   - Generation-tagged handles with low RT_HANDLE_SLOT_BITS == 0 so they
  *     never alias RtSlot handles yet participate seamlessly in FREE,
@@ -380,7 +380,7 @@ static inline int32_t rt_dyn_emb_alloc_or_evict(RtDynEmb *e, int64_t key) {
 }
 
 /* -------------------------------------------------------------------------
- * Deterministic Philox-4x32-10 Row Initialization (matches exp.ml.dyn_emb)
+ * Deterministic Philox-4x32-10 Row Initialization (matches ml.dyn_emb)
  * ------------------------------------------------------------------------- */
 
 static inline void rt_dyn_emb_init_row(RtDynEmb *e, int32_t slot, int64_t key) {

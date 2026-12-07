@@ -2,7 +2,7 @@
 """Alien-First exception: Python is used strictly as an independent RFC 9180 / X-Wing reference oracle backed by
 OpenSSL 3.5+ (libcrypto via ctypes for the AEADs and X25519, the `openssl` CLI for ML-KEM-768) and hashlib / hmac.
 
-Bidirectional differential test of lib/exp/crypto_hpke.aln:
+Bidirectional differential test of lib/crypto_hpke.aln:
   * RFC 9180 HPKE with DHKEM(X25519, HKDF-SHA256) in all 4 modes (Base, PSK, Auth, AuthPSK) x AES-128-GCM,
     AES-256-GCM and ChaCha20-Poly1305: DeriveKeyPair, Encap / AuthEncap, KeySchedule (key, base_nonce,
     exporter_secret), multi-message Seal / Open with sequence numbers, Export, and tampered ciphertext / AAD / tag /

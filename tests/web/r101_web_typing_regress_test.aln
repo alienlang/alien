@@ -1,8 +1,8 @@
 ;;; tests/web/r101_web_typing_regress_test.aln -- R101 regressions for deferred SafeHtml table pages on both servers
 ;;; A SafeHtml table page now defers its pure cell functions to serialization, so SafeHtml (and WebResp around it)
 ;;; makes an effect claim and an untyped value can no longer flow into either type. Two library builds broke and
-;;; this program fails to compile on them: exp.web.server in every non-strict program (an untyped binding in its
-;;; response writer) and exp.web.h3_server even under --strict-types (an untyped xa-try result returned as WebResp).
+;;; this program fails to compile on them: web.server in every non-strict program (an untyped binding in its
+;;; response writer) and web.h3_server even under --strict-types (an untyped xa-try result returned as WebResp).
 ;;; Live checks: deferred pages over HTTP/1.1 and HTTP/3 carry the exact document bytes, HEAD keeps the length
 ;;; without a body, and a cell function that crashes while the page renders is a 500 on its own HTTP/3 stream (the
 ;;; connection keeps serving) instead of a stream reset, with the gate counting it as a panic.
@@ -13,10 +13,10 @@
 (import result :as res)
 (import acr_net :as net)
 (import acr_h3 :as h3)
-(import exp.web.html :as html)
-(import exp.web.types :as wt)
-(import exp.web.server :as srv)
-(import exp.web.h3_server :as h3s)
+(import web.html :as html)
+(import web.types :as wt)
+(import web.server :as srv)
+(import web.h3_server :as h3s)
 
 ;; Abort on the first failing check so a broken path can never print PASS.
 (def- check ((label str) (ok bool)) -> bool
@@ -55,7 +55,7 @@
       (t (wt/resp-text 404 "Not Found")))))
 
 ;; ---------------------------------------------------------------------------
-;; HTTP/1.1 (exp.web.server streams deferred pages through its reusable buffers)
+;; HTTP/1.1 (web.server streams deferred pages through its reusable buffers)
 ;; ---------------------------------------------------------------------------
 
 ;; Read fd to EOF (bounded by 2 s per read), or nil on a timeout.
@@ -101,7 +101,7 @@
        3))))
 
 ;; ---------------------------------------------------------------------------
-;; HTTP/3 (exp.web.h3_server renders deferred pages inside its per-stream guard)
+;; HTTP/3 (web.h3_server renders deferred pages inside its per-stream guard)
 ;; ---------------------------------------------------------------------------
 
 ;; Status of a response, or -1 when the stream gave none (reset, timeout).

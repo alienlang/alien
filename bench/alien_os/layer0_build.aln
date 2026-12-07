@@ -2,8 +2,8 @@
 ;; From the repo root: bench/alien_os/layer0_build.aln WORKDIR
 ;; Emits layer0-x86-64 and layer0-aarch64. Each runs as ELF {ring|cap|frame} N.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Runs the native emitter and requires its success sentinel before returning to the driver.
 (def- emit-layer0 ((emitter str) (work str) (target str)) -> bool (!io !exec)

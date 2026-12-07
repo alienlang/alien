@@ -16,10 +16,10 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import result :as r)
-(import exp.x509_pqc :as pqc)
-(import exp.pem :as pem)
+(import x509_pqc :as pqc)
+(import pem :as pem)
 (import acr_tls_vault :as tv)
-(import exp.crypto_secret :as cs)
+(import crypto_secret :as cs)
 
 ;; Abort with a diagnostic when ok is false, printing each passing check.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -66,7 +66,7 @@
         (bc (tlv 48 (cat (oid3 85 29 19) (tlv 1 (bytes-byte 255)) (tlv 4 (tlv 48 (tlv 1 (bytes-byte 255))))))))
     (tlv 163 (tlv 48 (cat san bc)))))
 
-;; Self-signed ML-DSA-level certificate for cn from a 32-byte seed, as (cert-der . seed), signed with exp.x509_pqc.
+;; Self-signed ML-DSA-level certificate for cn from a 32-byte seed, as (cert-der . seed), signed with x509_pqc.
 (def- mldsa-cert ((level i64) (cn str) (seed str)) -> (pair str str)
   (let* ((k (match (pqc/mldsa-key-from-seed level seed)
               ((r/Ok k) k)

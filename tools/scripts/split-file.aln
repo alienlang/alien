@@ -8,10 +8,10 @@
 ;;; Phase 0 size lint (xat-sl-* in tools/xa_self_test.aln) keys them, so every manifest rule and ratchet entry that
 ;;; Phase 0 accepts names the same definition here.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.path :as path)
-(import exp.cli :as cli)
+(import str :as s)
+(import sh :as sh)
+(import path :as path)
+(import cli :as cli)
 
 ;;; --- Character, Scope & Formatting Helpers ---
 

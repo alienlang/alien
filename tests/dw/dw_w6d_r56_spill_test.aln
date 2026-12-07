@@ -3,8 +3,8 @@
 ;;; partitions already written) and spill keys outside the 61-bit fixnum range (INT64_MIN read back from an i64-vec
 ;;; as a BigInt made every fx comparison raise) both return DwErr before any file is created. main returns its marker.
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.exec_spill :as sp)
+(import dw.schema :as s)
+(import dw.exec_spill :as sp)
 
 ;; Fill n rows of key k (value 1.0).
 (def- fill-lp ((i i64) (n i64) (k i64) (ks !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)

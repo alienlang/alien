@@ -2,7 +2,7 @@
    weight quantizers: `rt_quant_compute_scale_f32`, `rt_quant_pack_worker`,
    `rt_quant_pack_q4_chunk_avx512` and `rt_op_quant_pack` in `ext/ml/rt_ops.h`,
    the q4 decode table of the QGEMM kernels, and `packed-row-bytes` /
-   `quantize-weight!` in `lib/exp/ml/quant.aln`.
+   `quantize-weight!` in `lib/ml/quant.aln`.
 
    Pure Lean 4 `Init` only (no Mathlib). What is proved (0 sorry, 0 axiom, 0 admit):
    1. Clamp safety.  The packer's sequential clamps keep every rounded value in

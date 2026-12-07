@@ -1,0 +1,73 @@
+;;; Pure conformance and the compiled side of the Bzip2/XZ live-oracle harness.
+(import bzip2 :as bz)
+(import xz :as xz)
+(import lzma :as lz)
+(import codec_limits :as lim)
+(import compress_bytes :as b)
+(import crypto :as cr)
+(import result :as res)
+
+;; Test dispatch covers the four distinct wire interfaces.
+(def- decode ((kind i64) (s str)) -> (res/Result str str)
+  (cond ((fx= kind 0) (bz/bzip2-decode s))
+        ((fx= kind 1) (xz/xz-decode s))
+        ((fx= kind 2) (lz/lzma-decode s))
+        ((fx= kind 3) (lz/lzma2-decode s 8))
+        (t (res/Err "unknown oracle codec"))))
+
+;; Reads length-framed compressed fixtures and verifies the exact digest of every decoded result.
+(def- fixtures ((s str) (p i64) (n i64)) -> str
+  (cond ((fx= p (len s)) (cat "BZIP2_XZ_ORACLE_DECODE_OK " (str n)))
+        ((fx> (fx+ p 37) (len s)) "truncated oracle frame")
+        (t (let* ((kind (byte s p)) (start (fx+ p 37)) (end (fx+ start (bytes-u32-at s (fx+ p 1)))))
+             (if (fx> end (len s)) "truncated oracle payload"
+               (match (decode kind (sub s start end))
+                 ((res/Err msg) (cat "oracle fixture " (str n) ": " msg))
+                 ((res/Ok data)
+                  (if (not (string-eq-at s (fx+ p 5) (sha256 data))) (cat "oracle digest mismatch at " (str n))
+                    (fixtures s end (fx+ n 1))))))))))
+
+;; Runs the whole decode corpus with one compiler-mode/architecture invocation.
+(def oracle-decode ((s str)) -> str (fixtures s 0 0))
+
+;; Uses hex transport so NULs and newlines survive --call without a filesystem capability.
+(def oracle-encode ((s str)) -> str
+  (if (fx< (len s) 2) "truncated oracle request"
+    (let* ((kind (byte s 0)) (arg (byte s 1)) (source (sub s 2 (len s))) (options (lim/default-limits))
+           (encoded (cond ((fx= kind 0) (bz/bzip2-encode-opts source arg options))
+                          ((fx= kind 1) (if (fx= arg 128) (xz/xz-encode source)
+                                          (xz/xz-encode-opts source arg 8 80000 options)))
+                          ((fx= kind 2) (lz/lzma-encode source))
+                          ((fx= kind 3) (lz/lzma2-encode source))
+                          (t (res/Err "unknown oracle codec")))))
+      (match encoded
+        ((res/Err msg) msg)
+        ((res/Ok data) (cr/hex-encode data))))))
+
+;; Verifies encoder output using a decoder and original binary bytes, not a display comparison.
+(def- roundtrip ((kind i64) (encoded (res/Result str str)) (plain str)) -> bool
+  (match encoded
+    ((res/Err _) nil)
+    ((res/Ok data) (match (decode kind data) ((res/Ok s) (equal s plain)) ((res/Err _) nil)))))
+
+;; Pins every standardized XZ Check against a multi-block stream and concatenation with padding.
+(def- check-xz ((s str) (checks (list i64))) -> bool
+  (if (null checks) t
+    (let ((wire (xz/xz-encode-opts s (car checks) 0 257 (lim/default-limits))))
+      (match wire
+        ((res/Err _) nil)
+        ((res/Ok data)
+         (and (roundtrip 1 (res/Ok (cat data (bytes-u32 0) data (bytes-u32 0))) (cat s s))
+              (check-xz s (cdr checks))))))))
+
+;; Covers empty, literal-only, repeating and overlapping-match streams without external tools.
+(def- check-sources ((xs (list str))) -> bool
+  (if (null xs) t
+    (let ((s (car xs)))
+      (and (roundtrip 0 (bz/bzip2-encode s) s) (roundtrip 2 (lz/lzma-encode s) s)
+           (roundtrip 3 (lz/lzma2-encode s) s) (check-xz s (list 0 1 4 10)) (check-sources (cdr xs))))))
+
+;; Returns a stable marker on success in every native and emulated backend mode.
+(def main () -> str
+  (if (check-sources (list "" (bytes-byte 0) (b/repeat-pattern (cat "abracadabra" (bytes-u32 4278190080)) 1234)))
+    "BZIP2_XZ_PURE_OK" "BZIP2_XZ_PURE_FAILURE"))

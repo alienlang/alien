@@ -2,7 +2,7 @@ package com.alien.touch;
 
 /**
  * Pure Wave 3 window-insets and IME geometry tracker implementing the exact
- * arithmetic and freshness rules from docs/EXP-TOUCH-WAVE3.md section A.5.3:
+ * arithmetic and freshness rules from docs/TOUCH-WAVE3.md section A.5.3:
  *
  * <ul>
  *   <li>Per-edge safe-area merge (system bars + display cutout) via max, never addition.</li>

@@ -1,5 +1,5 @@
 ;;; tests/ml/m11_wan_video_test.aln -- Wave 5: Wan2.2 3D-DiT + causal 3D video VAE (rt_cuda_video_dit.h,
-;;; exp.ml.wan_video_serve)
+;;; ml.wan_video_serve)
 ;;;
 ;;; Run on a CUDA host (PYTHON3 = a Python with PyTorch enables the parity sections):
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_wan_video_test.aln --run main -- [--require-gpu]
@@ -17,12 +17,12 @@
 ;;;   5. Zero leaked handles, graphs and safetensors mappings
 ;;; Prints M11_WAN_VIDEO_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.wan_video_serve :as wv)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.wan_video_serve :as wv)
 
 ;; Unwraps an (ok . v) pair or raises with a clear label.
 (def must (name res)

@@ -15,7 +15,7 @@
 (import acr_http_pool :as hp)
 (import acr_proto :as pb)
 (import acr_grpc :as grpc)
-(import exp.str :as strings)
+(import str :as strings)
 (import result)
 
 ;; Mark connected clients and carry verified reply totals plus latency samples to the coordinator.

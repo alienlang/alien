@@ -11,8 +11,8 @@
 ;;;      unchanged/changed/refined-alias back-edge SSA obligations.
 ;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [REGRESS_DIR=...] ./tests/compiler/t21c_bce_airl_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

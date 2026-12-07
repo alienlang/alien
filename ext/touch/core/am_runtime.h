@@ -1,6 +1,6 @@
 /*
  * ext/touch/core/am_runtime.h -- Internal shared contract of the AlienTouch
- * C11 core engine (exp.touch, EXP-TOUCH.md 3, 4): AmApp layout, flat
+ * C11 core engine (touch, TOUCH.md 3, 4): AmApp layout, flat
  * tree_snapshot format, measurement cache, code slots, AMSD schema grammar,
  * codec/layout/reconcile/VM/GC cross-module prototypes.
  *
@@ -481,7 +481,7 @@ typedef struct {
     uint32_t       desc_len;
 } AmBcView;
 
-/* Load-time verifier (EXP-TOUCH 3.3). scratch_bytes bounds the string-pool
+/* Load-time verifier (TOUCH 3.3). scratch_bytes bounds the string-pool
  * overlap bitmap; am_bc_verify() assumes scratch >= AM_BC_VERIFY_SCRATCH. */
 int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
                        uint8_t *scratch, size_t scratch_bytes, AmBcView *out);
@@ -685,7 +685,7 @@ typedef struct {
     int32_t shrink;
 } AmFlexItem;
 
-/* Exact frozen integer Flexbox main-axis resolution (EXP-TOUCH 4.1). */
+/* Exact frozen integer Flexbox main-axis resolution (TOUCH 4.1). */
 int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t total_gaps,
                     int64_t *sizes, uint8_t *scratch_flags, uint32_t *scratch_idx,
                     int64_t *work_budget);
@@ -729,7 +729,7 @@ void am_mcache_flush(AmApp *app, uint32_t env_gen);
  * slab tier's cache (restarted layout rounds would only evict and re-request their own entries). */
 int  am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h);
 
-/* LIS move planner (EXP-TOUCH 4.2). old_pos[k] = old relative index of
+/* LIS move planner (TOUCH 4.2). old_pos[k] = old relative index of
  * target[k]. Emits moves as (k, target_index). scratch >= AM_LIS_SCRATCH(m). */
 #define AM_LIS_SCRATCH(m) (10U * (uint32_t)(m) + 8U)
 uint32_t am_lis_moves(const uint32_t *old_pos, uint32_t m, uint32_t *out_k,
@@ -765,7 +765,7 @@ int  am_viewport_admit(AmApp *app, const AmEvRec *r);
 int  am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec);
 
 #ifndef ALIEN_TOUCH_RELEASE
-/* Mutual HMAC-SHA256 reload handshake (EXP-TOUCH 5.3). */
+/* Mutual HMAC-SHA256 reload handshake (TOUCH 5.3). */
 #define AM_RELOAD_NONCE_BYTES 16U
 #define AM_RELOAD_KEY_BYTES   32U
 #define AM_RELOAD_REQ_HDR     (16U + 8U + 4U + 32U)

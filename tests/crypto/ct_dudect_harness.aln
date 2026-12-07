@@ -1,11 +1,11 @@
-;;; tests/crypto/ct_dudect_harness.aln -- dudect-style Welch's t-test timing harness for exp.crypto
+;;; tests/crypto/ct_dudect_harness.aln -- dudect-style Welch's t-test timing harness for crypto
 ;;;
 ;;; Measures interleaved fixed-vs-random secret timings with 90th-percentile outlier cropping
 ;;; across ct-eq, x25519, ed25519-sign, ed-reduce64-ct, ed-scalar-muladd-ct, poly1305-mac, and
 ;;; chacha20-poly1305-open, plus an intentional non-CT control function to validate leak detection.
 
-(import exp.crypto :as c)
-(import exp.crypto_scalar25519 :as sc)
+(import crypto :as c)
+(import crypto_scalar25519 :as sc)
 (import result :as res)
 
 ;; Online Welford accumulator for one timing class.

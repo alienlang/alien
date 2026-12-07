@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
-;;; tests/crypto/crypto_safe_test.aln -- Full exp.crypto_safe test driver (positive suite + compile-time rejection)
+;;; tests/crypto/crypto_safe_test.aln -- Full crypto_safe test driver (positive suite + compile-time rejection)
 ;;;
 ;;; Run from the repository root: build/alien-run tests/crypto/crypto_safe_test.aln (no --lib-dir needed: this
-;;; driver imports only the unchanged exp.sh and passes --lib-dir lib of the current checkout to every child).
+;;; driver imports only the unchanged sh and passes --lib-dir lib of the current checkout to every child).
 ;;;
 ;;; 1. Positive suite tests/crypto/crypto_safe_suite.aln (RFC 8452 C.2 / C.3 AES-256-GCM-SIV vectors, AeadStream
 ;;;    round trips and rejection cases, typed keys) under --strict-types --caps none at -O1, -O2 and -O2 GC64K on
@@ -12,7 +12,7 @@
 ;;; Prints "PASS crypto_safe_test n=<checks>" and exits 0, or the failures and exits 1; missing build tools or a
 ;;; working directory that is not the repository root fail closed.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; True iff needle occurs in s.
 (def- has-sub ((s str) (needle str)) -> bool
@@ -78,8 +78,8 @@
     (cond
       ((not (and (exe-p alien) (exe-p runner) (exe-p "build/alien-ir-verify")))
        (progn (print "FAIL crypto_safe_test: build/alien, build/alien-run or build/alien-ir-verify not found") 1))
-      ((null (sys-stat "lib/exp/crypto_safe.aln"))
-       (progn (print "FAIL crypto_safe_test: run from the repository root (lib/exp/crypto_safe.aln not found)") 1))
+      ((null (sys-stat "lib/crypto_safe.aln"))
+       (progn (print "FAIL crypto_safe_test: run from the repository root (lib/crypto_safe.aln not found)") 1))
       (t
        (let* ((acc (make-acc nil 0))
               (acc (suite-run alien "-O1" (list "-O1") acc))

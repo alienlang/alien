@@ -1,0 +1,1152 @@
+;;; lib/wasm_comp.aln -- Macro-free function-body validator and bytecode compiler for wasm
+;;;
+;;; Internal sub-module imported by `wasm`. Validates every function body (type stack, control
+;;; frames, branches, locals/globals, memory, numeric/SIMD opcodes, exception handling) and compiles
+;;; the module into a slot-addressed `WComp` code vector with exception region/handler tables.
+
+(module wasm_comp
+  (import wasm_num)
+  (import wasm_bin)
+  (import wasm_opt)
+  (export compile-module-raw)
+
+  ;; Module-wide compile context.
+  (struct Mv (bytes str) (tparams (vec (list i64))) (tresults (vec (list i64))) (canon i64-vec) (ftypes i64-vec)
+    (nfimp i64) (tags i64-vec) (cstarts i64-vec) (cends i64-vec) (max-locals i64) (max-br-table i64) (mvp bool)
+    (ntypes i64) (nfuncs i64) (gvt i64-vec) (gmut i64-vec) (gslot i64-vec) (nmems i64) (ntables i64) (ntags i64)
+    (ndatas i64) (hasdc bool) (hid i64) (tagslots i64-vec))
+
+  ;; Per-function compile context: body bytes and end, the local runs (first local index, value type and first slot
+  ;; of each run of locals declared together, so a body never costs one entry per declared local), local and slot
+  ;; counts, and results.
+  (struct Fx (s str) (end i64) (mv Mv) (lrs i64-vec) (lvt i64-vec) (loff i64-vec) (nlocals i64) (nls i64)
+    (results (list i64)) (nres i64))
+
+  ;; Control frame (kind 0 block, 1 loop, 2 if, 3 else, 4 try, 5 catch, 6 catch_all, 7 function): block type, heights,
+  ;; reachability, label ids, loop or try start, exception region and enclosing try-body region (trb, -1 for none).
+  (struct Ctrl (kind i64) (ins (list i64)) (outs (list i64)) (height i64) (unreach bool) (live bool) (sh i64)
+    (lab i64) (elab i64) (lpc i64) (reg i64) (trb i64))
+
+  ;; Append-only word buffer: the pending words (reversed, the words from index base on) above the finished 1024-word
+  ;; chunks (newest first) that hold the first base words, so a long buffer keeps 8 bytes per word live rather than a
+  ;; 24-byte list cell; n counts every word.
+  (struct Wb (ws (list i64)) (n i64) (chunks (list i64-vec)) (base i64))
+
+  ;; Module-wide code accumulator: code words (the next pc is their count), fixup words (pos lab pairs), resolved-label
+  ;; words (lab pc pairs), next label id, region records, handler records and next region id. Pairs are pushed whole
+  ;; and chunks hold an even number of words, so no pair straddles two chunks.
+  (struct Acc (code Wb) (fix Wb) (labs Wb) (nlab i64) (regs (list i64)) (hnds (list i64)) (nreg i64))
+
+  ;; Compile state: byte offset, first error, type stack and height, slot height and maximum, frames (innermost first),
+  ;; the frame index (outermost first; entries at or above nctrl are stale) for O(log n) label lookup, and accumulator.
+  (struct Cs (p i64) (err str) (vals (list i64)) (nvals i64) (slots i64) (maxs i64) (ctrls (list Ctrl)) (cidx (pvec Ctrl))
+    (nctrl i64) (acc Acc))
+
+  ;; Records the first error, tagged with the current byte offset.
+  (def- cfail ((cs Cs) (msg str)) -> Cs
+    (if (fx> (len (cs-err cs)) 0) cs (cs-with-err cs (cat msg " (offset " (str (cs-p cs)) ")"))))
+
+  ;; True once an error is recorded.
+  (def- cerr-p ((cs Cs)) -> bool
+    (fx> (len (cs-err cs)) 0))
+
+  ;; Innermost control frame.
+  (def- top ((cs Cs)) -> Ctrl
+    (car (cs-ctrls cs)))
+
+  ;; True when code at the current position is reachable and emitted.
+  (def- live ((cs Cs)) -> bool
+    (let ((f (car (cs-ctrls cs))))
+      (and (ctrl-live f) (not (ctrl-unreach f)))))
+
+  ;; Emits code words ws only while the instruction is live (lv) and no error is recorded in cs.
+  (def- emit-live ((lv bool) (cs Cs) (ws (list i64))) -> Cs
+    (if (and lv (not (cerr-p cs))) (emit cs ws) cs))
+
+  ;; Emits a jump to label lab only while the instruction is live (lv) and no error is recorded in cs.
+  (def- emit-jmp-live ((lv bool) (cs Cs) (lab i64)) -> Cs
+    (if (and lv (not (cerr-p cs))) (emit-lab (emit cs (list 2)) lab) cs))
+
+  ;; Replaces the type stack and slot height (tracking the maximum slot height).
+  (def- cs-stack ((cs Cs) (vals (list i64)) (nvals i64) (slots i64)) -> Cs
+    (make-cs (cs-p cs) (cs-err cs) vals nvals slots (if (fx> slots (cs-maxs cs)) slots (cs-maxs cs)) (cs-ctrls cs)
+      (cs-cidx cs) (cs-nctrl cs) (cs-acc cs)))
+
+  ;; Pushes a value type.
+  (def- pushv ((cs Cs) (t i64)) -> Cs
+    (cs-stack cs (cons t (cs-vals cs)) (fx+ (cs-nvals cs) 1) (fx+ (cs-slots cs) (tslots t))))
+
+  ;; Pushes value types in order.
+  (def- pushvs ((cs Cs) (ts (list i64))) -> Cs
+    (if (null ts) cs (pushvs (pushv cs (car ts)) (cdr ts))))
+
+  ;; Type of the top operand (0 when the frame is unreachable and empty).
+  (def- peekv ((cs Cs)) -> i64
+    (if (fx= (cs-nvals cs) (ctrl-height (top cs))) 0 (car (cs-vals cs))))
+
+  ;; Pops an operand of type want (0 accepts any type); an underflow or mismatch records an error.
+  (def- popv ((cs Cs) (want i64)) -> Cs
+    (let ((f (top cs)))
+      (if (fx= (cs-nvals cs) (ctrl-height f))
+        (if (ctrl-unreach f) cs (cfail cs (cat "wasm: invalid: type mismatch: expected " (vt-name want) ", stack empty")))
+        (let ((got (car (cs-vals cs))))
+          (if (and (not (fx= got want)) (not (fx= want 0)) (not (fx= got 0)))
+            (cfail cs (cat "wasm: invalid: type mismatch: expected " (vt-name want) ", got " (vt-name got)))
+            (cs-stack cs (cdr (cs-vals cs)) (fx- (cs-nvals cs) 1) (fx- (cs-slots cs) (tslots got))))))))
+
+  ;; Pops value types given in reverse order (top first).
+  (def- popvs-rev ((cs Cs) (rts (list i64))) -> Cs
+    (if (null rts) cs (popvs-rev (popv cs (car rts)) (cdr rts))))
+
+  ;; Pops value types given in stack order (deepest first).
+  (def- popvs ((cs Cs) (ts (list i64))) -> Cs
+    (popvs-rev cs (reverse ts)))
+
+  ;; Marks the rest of the current frame unreachable, dropping its operands.
+  (def- set-unreach ((cs Cs)) -> Cs
+    (let ((f (top cs)))
+      (make-cs (cs-p cs) (cs-err cs) (list-drop (cs-vals cs) (fx- (cs-nvals cs) (ctrl-height f))) (ctrl-height f)
+        (ctrl-sh f) (cs-maxs cs) (cons (ctrl-with-unreach f t) (cdr (cs-ctrls cs))) (cs-cidx cs) (cs-nctrl cs) (cs-acc cs))))
+
+  ;; Drops the first n elements of a list.
+  (def- list-drop ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (list-drop (cdr xs) (fx- n 1))))
+
+  ;; Control frame at label depth d (from the index, so its unreachable flag may be stale), or nil when out of range.
+  (def- frame-at ((cs Cs) (d i64)) -> (? Ctrl)
+    (let ((n (cs-nctrl cs)))
+      (if (and (fx>= d 0) (fx< d n)) (pvec-ref (cs-cidx cs) (fx- (fx- n 1) d)) nil)))
+
+  ;; Pushes frame f on the frame list and the index (overwriting a stale index entry when there is one).
+  (def- cs-push-frame ((cs Cs) (f Ctrl)) -> Cs
+    (let ((n (cs-nctrl cs))
+          (ix (cs-cidx cs)))
+      (make-cs (cs-p cs) (cs-err cs) (cs-vals cs) (cs-nvals cs) (cs-slots cs) (cs-maxs cs) (cons f (cs-ctrls cs))
+        (if (fx< n (pvec-len ix)) (pvec-set ix n f) (pvec-push ix f)) (fx+ n 1) (cs-acc cs))))
+
+  ;; Innermost try-body region at or outside label depth d (-1 when none): the target region of a delegate.
+  (def- tr-at ((cs Cs) (d i64)) -> i64
+    (let ((g (frame-at cs d)))
+      (cond ((null g) -1) ((fx= (ctrl-kind g) 4) (ctrl-reg g)) (t (ctrl-trb g)))))
+
+  ;; Branch operand types of a frame (loop parameters or block results).
+  (def- label-types ((f Ctrl)) -> (list i64)
+    (if (fx= (ctrl-kind f) 1) (ctrl-ins f) (ctrl-outs f)))
+
+  ;; Appends word w to b; every 1024th word moves the pending words into an i64-vec chunk.
+  (def- wb-push ((b Wb) (w i64)) -> Wb
+    (let ((n1 (fx+ (wb-n b) 1)))
+      (if (fx< (fx- n1 (wb-base b)) 1024)
+        (make-wb (cons w (wb-ws b)) n1 (wb-chunks b) (wb-base b))
+        (make-wb nil n1 (cons (rev-fill (i64-vec-make 1024 0) 1023 (cons w (wb-ws b))) (wb-chunks b)) n1))))
+
+  ;; Writes a reversed word list into v from index i downwards.
+  (def- rev-fill ((v !i64-vec) (i i64) (ws (list i64))) -> !i64-vec
+    (if (null ws) v (rev-fill (put v i (car ws)) (fx- i 1) (cdr ws))))
+
+  ;; Copies the chunks chs (newest first, the newest ending before word end) into out.
+  (def- copy-chunks ((out !i64-vec) (chs (list i64-vec)) (end i64)) -> !i64-vec
+    (if (null chs)
+      out
+      (let ((base (fx- end (len (car chs)))))
+        (copy-chunks (copy-words out (car chs) base 0 (len (car chs))) (cdr chs) base))))
+
+  ;; Copies words i..n-1 of v into out at base + i.
+  (def- copy-words ((out !i64-vec) (v i64-vec) (base i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) out (copy-words (put out (fx+ base i) (at v i)) v base (fx+ i 1) n)))
+
+  ;; Every word of b in order, then extra zero words.
+  (def- wb-vec ((b Wb) (extra i64)) -> !i64-vec
+    (rev-fill (copy-chunks (i64-vec-make (fx+ (wb-n b) extra) 0) (wb-chunks b) (wb-base b)) (fx- (wb-n b) 1) (wb-ws b)))
+
+  ;; Current code position (the number of code words emitted so far).
+  (def- acc-pc ((ac Acc)) -> i64
+    (wb-n (acc-code ac)))
+
+  ;; Appends code words to the accumulator.
+  (def- acc-emit ((ac Acc) (ws (list i64))) -> Acc
+    (if (null ws) ac (acc-emit (acc-with-code ac (wb-push (acc-code ac) (car ws))) (cdr ws))))
+
+  ;; Emits code words.
+  (def- emit ((cs Cs) (ws (list i64))) -> Cs
+    (cs-with-acc cs (acc-emit (cs-acc cs) ws)))
+
+  ;; Emits a branch-target word for frame f: the loop start, or a placeholder fixed up at the label.
+  (def- emit-target ((cs Cs) (f Ctrl)) -> Cs
+    (if (fx= (ctrl-kind f) 1)
+      (emit cs (list (ctrl-lpc f)))
+      (emit-lab cs (ctrl-lab f))))
+
+  ;; Emits a placeholder word resolved later to label lab.
+  (def- emit-lab ((cs Cs) (lab i64)) -> Cs
+    (let ((ac (cs-acc cs)))
+      (cs-with-acc cs (acc-with-fix (acc-with-code ac (wb-push (acc-code ac) 0))
+                        (wb-push (wb-push (acc-fix ac) (acc-pc ac)) lab)))))
+
+  ;; Binds label lab to the current pc.
+  (def- resolve ((cs Cs) (lab i64)) -> Cs
+    (let ((ac (cs-acc cs)))
+      (cs-with-acc cs (acc-with-labs ac (wb-push (wb-push (acc-labs ac) lab) (acc-pc ac))))))
+
+  ;; Allocates a fresh label id (returned with the updated state).
+  (def- new-lab ((cs Cs)) -> (values i64 Cs)
+    (let ((ac (cs-acc cs)))
+      (values (acc-nlab ac) (cs-with-acc cs (acc-with-nlab ac (fx+ (acc-nlab ac) 1))))))
+
+  ;; Current code position.
+  (def- cpc ((cs Cs)) -> i64
+    (acc-pc (cs-acc cs)))
+
+  ;; Operand base offset of the function's frame (locals plus the two frame-record slots).
+  (def- ob ((fx Fx)) -> i64
+    (fx+ (fx-nls fx) 2))
+
+  ;; Reads a u32 immediate at the current offset (records an error on failure).
+  (def- imm-u32 ((fx Fx) (cs Cs) (what str)) -> (values i64 Cs)
+    (bind ((v i64) (q i64)) (rd-u32 (fx-s fx) (cs-p cs) (fx-end fx))
+      (if (fx< q 0) (values 0 (cfail cs (rd-err q what (cs-p cs)))) (values v (cs-with-p cs q)))))
+
+  ;; Reads a block type: (ins outs) of an empty, single-value or (multi-value) type-index block type.
+  (def- imm-blocktype ((fx Fx) (cs Cs)) -> (values (list i64) (list i64) Cs)
+    (let ((p (cs-p cs))
+          (mv (fx-mv fx)))
+      (bind ((v i64) (q i64)) (rd-s33 (fx-s fx) p (fx-end fx))
+        (cond
+          ((fx< q 0) (values nil nil (cfail cs (rd-err q "block type" p))))
+          ((and (fx< v 0) (not (fx= q (fx+ p 1)))) (values nil nil (cfail cs "wasm: malformed: malformed block type")))
+          ((fx= v -64) (values nil nil (cs-with-p cs q)))
+          ((and (fx< v 0) (fx>= v -4)) (values nil (list (fx+ 128 v)) (cs-with-p cs q)))
+          ((and (fx= v -5) (not (mv-mvp mv))) (values nil (list 123) (cs-with-p cs q)))
+          ((and (fx< v 0) (fx>= v -29)) (values nil nil (cfail cs "wasm: unsupported: reference or vector block type")))
+          ((fx< v 0) (values nil nil (cfail cs "wasm: malformed: malformed block type")))
+          ((mv-mvp mv) (values nil nil (cfail cs "wasm: malformed: malformed block type (type index needs multi-value)")))
+          ((fx>= v (mv-ntypes mv)) (values nil nil (cfail cs (cat "wasm: invalid: unknown type " (str v)))))
+          (t (values (at (mv-tparams mv) v) (at (mv-tresults mv) v) (cs-with-p cs q)))))))
+
+  ;; Pushes a new control frame (after popping its parameters) and pushes the parameters back.
+  (def- push-ctrl ((cs Cs) (kind i64) (ins (list i64)) (outs (list i64)) (lab i64) (elab i64) (lpc i64) (reg i64)) -> Cs
+    (let* ((lv (live cs))
+           (cs1 (popvs cs ins))
+           (up (top cs1))
+           (trb (if (fx= (ctrl-kind up) 4) (ctrl-reg up) (ctrl-trb up)))
+           (f (make-ctrl kind ins outs (cs-nvals cs1) nil lv (cs-slots cs1) lab elab lpc reg trb)))
+      (pushvs (cs-push-frame cs1 f) ins)))
+
+  ;; Pops the frame's results and requires the stack to be back at the frame height.
+  (def- pop-results ((cs Cs) (f Ctrl)) -> Cs
+    (let ((cs1 (popvs cs (ctrl-outs f))))
+      (if (or (cerr-p cs1) (fx= (cs-nvals cs1) (ctrl-height f)))
+        cs1
+        (cfail cs1 "wasm: invalid: type mismatch: values remaining on stack at end of block"))))
+
+  ;; Restarts frame f as a new section (else or catch): types ts on an empty frame stack at slot height sh + extra, with
+  ;; the maximum height raised to cover the hidden exception record even when the handler pushes nothing.
+  (def- restart-frame ((cs Cs) (f Ctrl) (kind i64) (ts (list i64)) (extra i64)) -> Cs
+    (let ((nf (make-ctrl kind (ctrl-ins f) (ctrl-outs f) (ctrl-height f) nil (ctrl-live f) (ctrl-sh f) (ctrl-lab f)
+                (ctrl-elab f) (ctrl-lpc f) (ctrl-reg f) (ctrl-trb f)))
+          (s (fx+ (ctrl-sh f) extra)))
+      (pushvs (make-cs (cs-p cs) (cs-err cs) (list-drop (cs-vals cs) (fx- (cs-nvals cs) (ctrl-height f))) (ctrl-height f) s
+                (if (fx> s (cs-maxs cs)) s (cs-maxs cs)) (cons nf (cdr (cs-ctrls cs)))
+                (pvec-set (cs-cidx cs) (fx- (cs-nctrl cs) 1) nf) (cs-nctrl cs) (cs-acc cs))
+              ts)))
+
+  ;; Emits a branch from the current slot height to frame f, whose label operands occupy keep slots.
+  (def- emit-branch ((fx Fx) (cs Cs) (f Ctrl) (keep i64) (base i64) (cond-op i64)) -> Cs
+    (cond
+      ((fx= (ctrl-kind f) 7)
+       (emit cs (if (fx= cond-op 0) (list 10 (fx-nres fx) (fx-nls fx)) (list 18 (fx-nres fx) (fx-nls fx)))))
+      ((fx= base (ctrl-sh f)) (emit-target (emit cs (list (if (fx= cond-op 0) 2 5))) f))
+      (t (emit (emit-target (emit cs (list (if (fx= cond-op 0) 3 4))) f) (list keep (fx+ (ob fx) (ctrl-sh f)))))))
+
+  ;; Unconditional branch to label depth d.
+  (def- c-br ((fx Fx) (cs Cs) (d i64)) -> Cs
+    (let ((f (frame-at cs d)))
+      (if (null f)
+        (cfail cs (cat "wasm: invalid: unknown label " (str d)))
+        (let* ((lv (live cs))
+               (ts (label-types f))
+               (keep (tl-slots ts 0))
+               (cs1 (popvs cs ts))
+               (cs2 (if (and lv (not (cerr-p cs1))) (emit-branch fx cs1 f keep (cs-slots cs1) 0) cs1)))
+          (set-unreach cs2)))))
+
+  ;; Conditional branch to label depth d.
+  (def- c-br-if ((fx Fx) (cs Cs) (d i64)) -> Cs
+    (let ((f (frame-at cs d)))
+      (if (null f)
+        (cfail cs (cat "wasm: invalid: unknown label " (str d)))
+        (let* ((lv (live cs))
+               (ts (label-types f))
+               (keep (tl-slots ts 0))
+               (cs0 (popv cs 127))
+               (cs1 (popvs cs0 ts))
+               (cs2 (if (and lv (not (cerr-p cs1))) (emit-branch fx cs1 f keep (cs-slots cs1) 1) cs1)))
+          (pushvs cs2 ts)))))
+
+  ;; Reads n br_table label depths.
+  (def- read-labels ((fx Fx) (cs Cs) (n i64) (acc (list i64))) -> (values (list i64) Cs)
+    (if (or (fx= n 0) (cerr-p cs))
+      (values (reverse acc) cs)
+      (bind ((d i64) (cs1 Cs)) (imm-u32 fx cs "br_table label")
+        (read-labels fx cs1 (fx- n 1) (cons d acc)))))
+
+  ;; Type-checks one br_table target against the operands (popping and re-pushing them); Wasm 1.0 requires exact
+  ;; label-type equality with the default target dflt-ts even in unreachable code.
+  (def- check-table-target ((cs Cs) (d i64) (arity i64) (dflt-ts (list i64)) (mvp bool)) -> Cs
+    (let ((f (frame-at cs d)))
+      (cond
+        ((null f) (cfail cs (cat "wasm: invalid: unknown label " (str d))))
+        ((not (fx= (tl-len (label-types f) 0) arity)) (cfail cs "wasm: invalid: type mismatch: br_table arity"))
+        ((and mvp (not (tl-equal (label-types f) dflt-ts))) (cfail cs "wasm: invalid: type mismatch: br_table target type"))
+        (t (let* ((ts (label-types f))
+                  (got (take-types cs (tl-len ts 0) nil))
+                  (cs1 (popvs cs ts)))
+             (if (cerr-p cs1) cs1 (pushvs cs1 got)))))))
+
+  ;; The top n operand types in stack order (0 for unknown entries below the frame).
+  (def- take-types ((cs Cs) (n i64) (acc (list i64))) -> (list i64)
+    (take-loop (cs-vals cs) (fx- (cs-nvals cs) (ctrl-height (top cs))) n nil))
+
+  ;; Collects up to n types from vals (at most avail real entries), padding with unknown.
+  (def- take-loop ((vals (list i64)) (avail i64) (n i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx= n 0) acc)
+      ((fx<= avail 0) (take-loop vals 0 (fx- n 1) (cons 0 acc)))
+      (t (take-loop (cdr vals) (fx- avail 1) (fx- n 1) (cons (car vals) acc)))))
+
+  ;; Emits one br_table entry (target, keep, dst; target -1 returns).
+  (def- emit-table-entry ((fx Fx) (cs Cs) (d i64) (keep i64)) -> Cs
+    (let ((f (frame-at cs d)))
+      (cond
+        ((null f) cs)
+        ((fx= (ctrl-kind f) 7) (emit cs (list -1 keep 0)))
+        (t (emit (emit-target cs f) (list keep (fx+ (ob fx) (ctrl-sh f))))))))
+
+  ;; Emits every br_table entry.
+  (def- emit-table-entries ((fx Fx) (cs Cs) (ds (list i64)) (keep i64)) -> Cs
+    (if (null ds) cs (emit-table-entries fx (emit-table-entry fx cs (car ds) keep) (cdr ds) keep)))
+
+  ;; Checks every distinct br_table target once (seen holds the depths already checked).
+  (def- check-table-targets ((cs Cs) (ds (list i64)) (arity i64) (dflt-ts (list i64)) (mvp bool) (seen (map i64 bool)))
+    -> Cs
+    (cond
+      ((or (null ds) (cerr-p cs)) cs)
+      ((has seen (car ds)) (check-table-targets cs (cdr ds) arity dflt-ts mvp seen))
+      (t (check-table-targets (check-table-target cs (car ds) arity dflt-ts mvp) (cdr ds) arity dflt-ts mvp
+           (put seen (car ds) t)))))
+
+  ;; br_table: label vector and default label.
+  (def- c-br-table ((fx Fx) (cs Cs)) -> Cs
+    (bind ((n i64) (cs1 Cs)) (imm-u32 fx cs "br_table size")
+      (if (fx> n (mv-max-br-table (fx-mv fx)))
+        (cfail cs1 "wasm: malformed: br_table too large")
+        (bind ((ds (list i64)) (cs2 Cs)) (read-labels fx cs1 n nil)
+          (bind ((dflt i64) (cs3 Cs)) (imm-u32 fx cs2 "br_table default")
+            (let ((fd (frame-at cs3 dflt)))
+              (if (or (cerr-p cs3) (null fd))
+                (cfail cs3 (cat "wasm: invalid: unknown label " (str dflt)))
+                (let* ((lv (live cs3))
+                       (ts (label-types fd))
+                       (arity (tl-len ts 0))
+                       (cs4 (check-table-targets (popv cs3 127) ds arity ts (mv-mvp (fx-mv fx)) (map)))
+                       (cs5 (popvs cs4 ts))
+                       (keep (tl-slots ts 0))
+                       (cs6 (if (and lv (not (cerr-p cs5)))
+                              (emit-table-entries fx (emit cs5 (list 7 n (fx-nres fx) (fx-nls fx)))
+                                (append ds (list dflt)) keep)
+                              cs5)))
+                  (set-unreach cs6)))))))))
+
+  ;; Opens a block, loop or if (if pops its i32 condition first and emits a conditional jump to the else part).
+  (def- c-block ((fx Fx) (cs Cs) (kind i64)) -> Cs
+    (bind ((ins (list i64)) (outs (list i64)) (cs1 Cs)) (imm-blocktype fx cs)
+      (if (cerr-p cs1)
+        cs1
+        (bind ((lab i64) (cs2 Cs)) (new-lab cs1)
+          (cond
+            ((fx= kind 1) (push-ctrl cs2 1 ins outs lab -1 (cpc cs2) -1))
+            ((fx= kind 2)
+             (bind ((elab i64) (cs3 Cs)) (new-lab cs2)
+               (let* ((lv (live cs3))
+                      (cs4 (popv cs3 127))
+                      (cs5 (if lv (emit-lab (emit cs4 (list 6)) elab) cs4)))
+                 (push-ctrl cs5 2 ins outs lab elab -1 -1))))
+            (t (push-ctrl cs2 kind ins outs lab -1 -1 -1)))))))
+
+  ;; else: ends the then part (jumping to the end when live) and starts the else part.
+  (def- c-else ((fx Fx) (cs Cs)) -> Cs
+    (let ((f (top cs)))
+      (if (not (fx= (ctrl-kind f) 2))
+        (cfail cs "wasm: invalid: else without matching if")
+        (let* ((lv (live cs))
+               (cs1 (pop-results cs f))
+               (cs2 (emit-jmp-live lv cs1 (ctrl-lab f)))
+               (cs3 (resolve cs2 (ctrl-elab f))))
+          (restart-frame cs3 f 3 (ctrl-ins f) 0)))))
+
+  ;; Records a closed exception region (index, start, end, kind, next region, handler slot base).
+  (def- add-region ((cs Cs) (reg i64) (start i64) (kind i64) (next i64) (height i64)) -> Cs
+    (let ((ac (cs-acc cs)))
+      (cs-with-acc cs (acc-with-regs ac (append (list height next kind (acc-pc ac) start reg) (acc-regs ac))))))
+
+  ;; Records a handler (region, tag or -1 for catch_all, handler pc).
+  (def- add-handler ((cs Cs) (reg i64) (tag i64)) -> Cs
+    (let ((ac (cs-acc cs)))
+      (cs-with-acc cs (acc-with-hnds ac (append (list (acc-pc ac) tag reg) (acc-hnds ac))))))
+
+  ;; end: closes the innermost frame (the function frame emits the final return).
+  (def- c-end ((fx Fx) (cs Cs)) -> Cs
+    (let* ((f (top cs))
+           (kind (ctrl-kind f))
+           (lv (live cs))
+           (cs1 (pop-results cs f)))
+      (cond
+        ((cerr-p cs1) cs1)
+        ((and (fx= kind 2) (not (tl-equal (ctrl-ins f) (ctrl-outs f))))
+         (cfail cs1 "wasm: invalid: type mismatch: if without else must not change the stack type"))
+        ((fx= kind 7)
+         (let ((cs2 (if lv (emit cs1 (list 10 (fx-nres fx) (fx-nls fx))) cs1)))
+           (cs-with-nctrl (cs-with-ctrls cs2 nil) 0)))
+        (t
+         (let* ((hid (mv-hid (fx-mv fx)))
+                (cs2 (if (and lv (or (fx= kind 5) (fx= kind 6)) (fx> hid 0))
+                       (emit cs1 (list 17 (tl-slots (ctrl-outs f) 0) (fx+ (ob fx) (ctrl-sh f))))
+                       cs1))
+                (cs3 (if (fx= kind 4)
+                       (add-region cs2 (ctrl-reg f) (ctrl-lpc f) 0 (ctrl-trb f)
+                         (fx+ (ob fx) (ctrl-sh f)))
+                       cs2))
+                (cs4 (if (fx= kind 2) (resolve cs3 (ctrl-elab f)) cs3))
+                (cs5 (if (fx= kind 1) cs4 (resolve cs4 (ctrl-lab f))))
+                (cs6 (make-cs (cs-p cs5) (cs-err cs5) (cs-vals cs5) (cs-nvals cs5) (ctrl-sh f) (cs-maxs cs5)
+                       (cdr (cs-ctrls cs5)) (cs-cidx cs5) (fx- (cs-nctrl cs5) 1) (cs-acc cs5))))
+           (pushvs cs6 (ctrl-outs f)))))))
+
+  ;; try: opens an exception region over the try body.
+  (def- c-try ((fx Fx) (cs Cs)) -> Cs
+    (bind ((ins (list i64)) (outs (list i64)) (cs1 Cs)) (imm-blocktype fx cs)
+      (if (cerr-p cs1)
+        cs1
+        (bind ((lab i64) (cs2 Cs)) (new-lab cs1)
+          (let* ((ac (cs-acc cs2))
+                 (reg (acc-nreg ac))
+                 (cs3 (cs-with-acc cs2 (acc-with-nreg ac (fx+ reg 1)))))
+            (push-ctrl cs3 4 ins outs lab -1 (cpc cs3) reg))))))
+
+  ;; catch tag / catch_all (tag -1): ends the previous section and starts a handler.
+  (def- c-catch ((fx Fx) (cs Cs) (tag i64)) -> Cs
+    (let* ((f (top cs))
+           (kind (ctrl-kind f))
+           (mv (fx-mv fx)))
+      (cond
+        ((not (or (fx= kind 4) (fx= kind 5))) (cfail cs "wasm: invalid: catch without matching try"))
+        ((and (fx>= tag 0) (fx>= tag (mv-ntags mv))) (cfail cs (cat "wasm: invalid: unknown tag " (str tag))))
+        (t
+         (let* ((lv (live cs))
+                (cs1 (pop-results cs f))
+                (hid (mv-hid mv))
+                (cs2 (if (and lv (fx= kind 5) (fx> hid 0))
+                       (emit cs1 (list 17 (tl-slots (ctrl-outs f) 0) (fx+ (ob fx) (ctrl-sh f))))
+                       cs1))
+                (cs3 (if (fx= kind 4)
+                       (add-region cs2 (ctrl-reg f) (ctrl-lpc f) 0 (ctrl-trb f)
+                         (fx+ (ob fx) (ctrl-sh f)))
+                       cs2))
+                (cs4 (emit-jmp-live lv cs3 (ctrl-lab f)))
+                (cs5 (add-handler cs4 (ctrl-reg f) tag))
+                (ps (if (fx>= tag 0) (at (mv-tparams mv) (at (mv-tags mv) tag)) nil)))
+           (restart-frame cs5 f (if (fx>= tag 0) 5 6) ps hid))))))
+
+  ;; delegate d: closes a try body whose exceptions are rethrown at the target label.
+  (def- c-delegate ((fx Fx) (cs Cs) (d i64)) -> Cs
+    (let ((f (top cs)))
+      (cond
+        ((not (fx= (ctrl-kind f) 4)) (cfail cs "wasm: invalid: delegate without matching try"))
+        ((null (frame-at cs (fx+ d 1))) (cfail cs (cat "wasm: invalid: unknown label " (str d))))
+        (t
+         (let* ((cs1 (pop-results cs f))
+                (cs2 (add-region cs1 (ctrl-reg f) (ctrl-lpc f) 1 (tr-at cs1 (fx+ d 1))
+                       (fx+ (ob fx) (ctrl-sh f))))
+                (cs3 (resolve cs2 (ctrl-lab f)))
+                (cs4 (make-cs (cs-p cs3) (cs-err cs3) (cs-vals cs3) (cs-nvals cs3) (ctrl-sh f) (cs-maxs cs3)
+                       (cdr (cs-ctrls cs3)) (cs-cidx cs3) (fx- (cs-nctrl cs3) 1) (cs-acc cs3))))
+           (if (cerr-p cs1) cs1 (pushvs cs4 (ctrl-outs f))))))))
+
+  ;; throw tag.
+  (def- c-throw ((fx Fx) (cs Cs) (tag i64)) -> Cs
+    (let ((mv (fx-mv fx)))
+      (if (fx>= tag (mv-ntags mv))
+        (cfail cs (cat "wasm: invalid: unknown tag " (str tag)))
+        (let* ((lv (live cs))
+               (cs1 (popvs cs (at (mv-tparams mv) (at (mv-tags mv) tag))))
+               (cs2 (emit-live lv cs1 (list 8 tag))))
+          (set-unreach cs2)))))
+
+  ;; rethrow d: d must name a catch or catch_all frame.
+  (def- c-rethrow ((fx Fx) (cs Cs) (d i64)) -> Cs
+    (let ((f (frame-at cs d)))
+      (cond
+        ((null f) (cfail cs (cat "wasm: invalid: unknown label " (str d))))
+        ((not (or (fx= (ctrl-kind f) 5) (fx= (ctrl-kind f) 6))) (cfail cs "wasm: invalid: invalid rethrow label"))
+        (t (let ((cs1 (if (live cs) (emit cs (list 9 (fx+ (ob fx) (ctrl-sh f)))) cs)))
+             (set-unreach cs1))))))
+
+  ;; call f / return_call f (tail calls require matching results).
+  (def- c-call ((fx Fx) (cs Cs) (f i64) (tail bool)) -> Cs
+    (let ((mv (fx-mv fx)))
+      (if (fx>= f (mv-nfuncs mv))
+        (cfail cs (cat "wasm: invalid: unknown function " (str f)))
+        (let* ((ti (at (mv-ftypes mv) f))
+               (ps (at (mv-tparams mv) ti))
+               (rs (at (mv-tresults mv) ti))
+               (lv (live cs)))
+          (cond
+            ((and tail (not (tl-equal rs (fx-results fx))))
+             (cfail cs "wasm: invalid: type mismatch: return_call results differ from the caller's"))
+            (tail (let* ((cs1 (popvs cs ps))
+                         (cs2 (emit-live lv cs1 (list 13 f (fx-nls fx)))))
+                    (set-unreach cs2)))
+            (t (let* ((cs1 (popvs cs ps))
+                      (cs2 (emit-live lv cs1 (list 11 f))))
+                 (pushvs cs2 rs))))))))
+
+  ;; call_indirect / return_call_indirect: type index, then the table (a zero byte in Wasm 1.0).
+  (def- c-call-indirect ((fx Fx) (cs Cs) (tail bool)) -> Cs
+    (let ((mv (fx-mv fx)))
+      (bind ((ti i64) (cs1 Cs)) (imm-u32 fx cs "call_indirect type")
+        (bind ((tab i64) (cs2 Cs)) (if (mv-mvp mv)
+                                     (if (and (fx< (cs-p cs1) (fx-end fx)) (fx= (byte (fx-s fx) (cs-p cs1)) 0))
+                                       (values 0 (cs-with-p cs1 (fx+ (cs-p cs1) 1)))
+                                       (values 0 (cfail cs1 "wasm: malformed: zero byte expected")))
+                                     (imm-u32 fx cs1 "call_indirect table"))
+          (cond
+            ((cerr-p cs2) cs2)
+            ((fx>= ti (mv-ntypes mv)) (cfail cs2 (cat "wasm: invalid: unknown type " (str ti))))
+            ((fx>= tab (mv-ntables mv)) (cfail cs2 (cat "wasm: invalid: unknown table " (str tab))))
+            (t
+             (let* ((ps (at (mv-tparams mv) ti))
+                    (rs (at (mv-tresults mv) ti))
+                    (canon (at (mv-canon mv) ti))
+                    (lv (live cs2))
+                    (cs3 (popv cs2 127)))
+               (cond
+                 ((and tail (not (tl-equal rs (fx-results fx))))
+                  (cfail cs3 "wasm: invalid: type mismatch: return_call_indirect results differ from the caller's"))
+                 (tail (let* ((cs4 (popvs cs3 ps))
+                              (cs5 (emit-live lv cs4 (list 14 canon tab (fx-nls fx)))))
+                         (set-unreach cs5)))
+                 (t (let* ((cs4 (popvs cs3 ps))
+                           (cs5 (emit-live lv cs4 (list 12 canon tab))))
+                      (pushvs cs5 rs)))))))))))
+
+  ;; drop.
+  (def- c-drop ((cs Cs)) -> Cs
+    (let* ((t (peekv cs))
+           (lv (live cs))
+           (cs1 (popv cs 0)))
+      (emit-live lv cs1 (list 15 (tslots t)))))
+
+  ;; select (untyped operands must be numeric and equal) and select t (explicit type).
+  (def- c-select ((fx Fx) (cs Cs) (typed bool)) -> Cs
+    (bind ((want i64) (cs0 Cs)) (if typed (imm-select-type fx cs) (values 0 cs))
+      (if (cerr-p cs0)
+        cs0
+        (let* ((lv (live cs0))
+               (cs1 (popv cs0 127))
+               (t1 (if typed want (peekv cs1)))
+               (cs2 (popv cs1 want))
+               (t2 (if typed want (peekv cs2)))
+               (cs3 (popv cs2 want))
+               (rt (if (fx= t1 0) t2 t1)))
+          (cond
+            ((cerr-p cs3) cs3)
+            ((and (not (fx= t1 0)) (not (fx= t2 0)) (not (fx= t1 t2)))
+             (cfail cs3 "wasm: invalid: type mismatch: select operands differ"))
+            (t (let ((cs4 (pushv cs3 rt)))
+                 (if lv (emit cs4 (list 16 (tslots rt))) cs4))))))))
+
+  ;; Value type of a typed select (exactly one numeric type).
+  (def- imm-select-type ((fx Fx) (cs Cs)) -> (values i64 Cs)
+    (bind ((ts (list i64)) (q i64)) (rd-valtypes (fx-s fx) (cs-p cs) (fx-end fx) 1000)
+      (cond
+        ((fx< q 0) (values 0 (cfail cs (rd-err q "select type" (cs-p cs)))))
+        ((or (null ts) (pairp (cdr ts))) (values 0 (cfail cs "wasm: invalid: invalid result arity for select")))
+        (t (values (car ts) (cs-with-p cs q))))))
+
+  ;; local.get / local.set / local.tee (op 32, 33, 34).
+  (def- c-local ((fx Fx) (cs Cs) (op i64)) -> Cs
+    (bind ((x i64) (cs1 Cs)) (imm-u32 fx cs "local index")
+      (cond
+        ((cerr-p cs1) cs1)
+        ((fx>= x (fx-nlocals fx)) (cfail cs1 (cat "wasm: invalid: unknown local " (str x))))
+        (t (let* ((r (run-of (fx-lrs fx) x 0 (fx- (len (fx-lrs fx)) 1)))
+                  (t (at (fx-lvt fx) r))
+                  (lv (live cs1))
+                  (w (case (tslots t) (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
+                  (cs2 (case op (32 (pushv cs1 t)) (33 (popv cs1 t)) (else (pushv (popv cs1 t) t)))))
+             (emit-live lv cs2 (list w (fx+ (at (fx-loff fx) r) (fx* (fx- x (at (fx-lrs fx) r)) (tslots t))))))))))
+
+  ;; Index of the local run holding local x: the last run whose first local index is at most x (runs are non-empty,
+  ;; sorted and run 0 starts at local 0, so the answer stays in [lo, hi]).
+  (def- run-of ((rs i64-vec) (x i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
+        (if (fx<= (at rs mid) x) (run-of rs x mid hi) (run-of rs x lo (fx- mid 1))))))
+
+  ;; global.get / global.set (op 35, 36; set requires a mutable global).
+  (def- c-global ((fx Fx) (cs Cs) (op i64)) -> Cs
+    (bind ((x i64) (cs1 Cs)) (imm-u32 fx cs "global index")
+      (let ((mv (fx-mv fx)))
+        (cond
+          ((cerr-p cs1) cs1)
+          ((fx>= x (len (mv-gvt mv))) (cfail cs1 (cat "wasm: invalid: unknown global " (str x))))
+          ((and (fx= op 36) (fx= (at (mv-gmut mv) x) 0)) (cfail cs1 (cat "wasm: invalid: global is immutable " (str x))))
+          (t (let* ((t (at (mv-gvt mv) x))
+                    (lv (live cs1))
+                    (w (if (fx= (tslots t) 2) (fx+ op 162) op))
+                    (cs2 (if (fx= op 35) (pushv cs1 t) (popv cs1 t))))
+               (emit-live lv cs2 (list w (at (mv-gslot mv) x)))))))))
+
+  ;; Natural alignment exponent of a load/store opcode.
+  (def- natural-align ((op i64)) -> i64
+    (case op
+      ((40 42 52 53 54 56 62) 2)
+      ((41 43 55 57) 3)
+      ((44 45 48 49 58 60) 0)
+      (else 1)))
+
+  ;; Value type a load produces or a store consumes.
+  (def- mem-vt ((op i64)) -> i64
+    (case op
+      ((40 44 45 46 47 54 58 59) 127)
+      ((42 56) 125)
+      ((43 57) 124)
+      (else 126)))
+
+  ;; Internal opcode of a load/store (float accesses reuse the integer bit-pattern forms).
+  (def- mem-op ((op i64)) -> i64
+    (case op (42 40) (43 41) (56 54) (57 55) (else op)))
+
+  ;; Memory index immediate (a zero byte in Wasm 1.0, a u32 otherwise) that must name the memory.
+  (def- imm-memidx ((fx Fx) (cs Cs)) -> Cs
+    (let ((mv (fx-mv fx)))
+      (if (mv-mvp mv)
+        (if (and (fx< (cs-p cs) (fx-end fx)) (fx= (byte (fx-s fx) (cs-p cs)) 0))
+          (if (fx= (mv-nmems mv) 0) (cfail cs "wasm: invalid: unknown memory 0") (cs-with-p cs (fx+ (cs-p cs) 1)))
+          (cfail cs "wasm: malformed: zero byte expected"))
+        (bind ((mi i64) (cs1 Cs)) (imm-u32 fx cs "memory index")
+          (if (and (not (cerr-p cs1)) (fx>= mi (mv-nmems mv))) (cfail cs1 (cat "wasm: invalid: unknown memory " (str mi))) cs1)))))
+
+  ;; Loads and stores: memarg (alignment, optional memory index, offset).
+  (def- c-mem ((fx Fx) (cs Cs) (op i64)) -> Cs
+    (bind ((al i64) (cs1 Cs)) (imm-u32 fx cs "alignment")
+      (let ((mv (fx-mv fx)))
+        (bind ((mi i64) (cs2 Cs)) (if (and (not (mv-mvp mv)) (fx= (fxand al 64) 64)) (imm-u32 fx cs1 "memory index") (values 0 cs1))
+          (bind ((off i64) (cs3 Cs)) (imm-u32 fx cs2 "offset")
+            (let ((a (if (mv-mvp mv) al (fxand al (fxxor 64 4294967295)))))
+              (cond
+                ((cerr-p cs3) cs3)
+                ((or (fx= (mv-nmems mv) 0) (fx>= mi (mv-nmems mv))) (cfail cs3 (cat "wasm: invalid: unknown memory " (str mi))))
+                ((fx> a (natural-align op)) (cfail cs3 "wasm: invalid: alignment must not be larger than natural"))
+                (t (let* ((lv (live cs3))
+                          (vt (mem-vt op))
+                          (cs4 (if (fx< op 54) (pushv (popv cs3 127) vt) (popv (popv cs3 vt) 127))))
+                     (emit-live lv cs4 (list (mem-op op) off)))))))))))
+
+  ;; Operand and result types of a numeric opcode 69..196 (b is 0 for unary operators).
+  (def- numsig ((op i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx= op 69) (values 127 0 127))
+      ((fx<= op 79) (values 127 127 127))
+      ((fx= op 80) (values 126 0 127))
+      ((fx<= op 90) (values 126 126 127))
+      ((fx<= op 96) (values 125 125 127))
+      ((fx<= op 102) (values 124 124 127))
+      ((fx<= op 105) (values 127 0 127))
+      ((fx<= op 120) (values 127 127 127))
+      ((fx<= op 123) (values 126 0 126))
+      ((fx<= op 138) (values 126 126 126))
+      ((fx<= op 145) (values 125 0 125))
+      ((fx<= op 152) (values 125 125 125))
+      ((fx<= op 159) (values 124 0 124))
+      ((fx<= op 166) (values 124 124 124))
+      (t (case op
+           (167 (values 126 0 127))
+           ((168 169) (values 125 0 127))
+           ((170 171) (values 124 0 127))
+           ((172 173) (values 127 0 126))
+           ((174 175) (values 125 0 126))
+           ((176 177) (values 124 0 126))
+           ((178 179) (values 127 0 125))
+           ((180 181) (values 126 0 125))
+           (182 (values 124 0 125))
+           ((183 184) (values 127 0 124))
+           ((185 186) (values 126 0 124))
+           (187 (values 125 0 124))
+           (188 (values 125 0 127))
+           (189 (values 124 0 126))
+           (190 (values 127 0 125))
+           (191 (values 126 0 124))
+           ((192 193) (values 127 0 127))
+           (else (values 126 0 126))))))
+
+  ;; Numeric operators (reinterpretations emit no code; the result shares the operand's bits).
+  (def- c-num ((cs Cs) (op i64)) -> Cs
+    (bind ((a i64) (b i64) (rt i64)) (numsig op)
+      (let* ((lv (live cs))
+             (cs1 (if (fx= b 0) (popv cs a) (popv (popv cs b) a)))
+             (cs2 (pushv cs1 rt)))
+        (if (and (fx>= op 188) (fx<= op 191)) cs2 (emit-live lv cs2 (list op))))))
+
+  ;; Constants (f32/f64 constants reuse the 32/64-bit bit-pattern forms).
+  (def- c-const ((fx Fx) (cs Cs) (op i64)) -> Cs
+    (let ((s (fx-s fx))
+          (p (cs-p cs))
+          (end (fx-end fx))
+          (lv (live cs)))
+      (case op
+        (65 (bind ((v i64) (q i64)) (rd-s32 s p end)
+              (if (fx< q 0) (cfail cs (rd-err q "i32.const" p)) (c-const-emit (cs-with-p cs q) 127 (list 65 v) lv))))
+        (66 (bind ((lo i64) (hi i64) (q i64)) (rd-s64 s p end)
+              (if (fx< q 0) (cfail cs (rd-err q "i64.const" p)) (c-const-emit (cs-with-p cs q) 126 (list 66 lo hi) lv))))
+        (67 (bind ((v i64) (q i64)) (rd-u32le s p end)
+              (if (fx< q 0) (cfail cs (rd-err q "f32.const" p)) (c-const-emit (cs-with-p cs q) 125 (list 65 v) lv))))
+        (else (bind ((lo i64) (q i64)) (rd-u32le s p end)
+                (bind ((hi i64) (q2 i64)) (rd-u32le s (if (fx< q 0) end q) end)
+                  (if (or (fx< q 0) (fx< q2 0))
+                    (cfail cs (rd-err -1 "f64.const" p))
+                    (c-const-emit (cs-with-p cs q2) 124 (list 66 lo hi) lv))))))))
+
+  ;; Pushes a constant's type and emits its words when live.
+  (def- c-const-emit ((cs Cs) (t i64) (ws (list i64)) (lv bool)) -> Cs
+    (let ((cs1 (pushv cs t)))
+      (if lv (emit cs1 ws) cs1)))
+
+  ;; memory.size / memory.grow.
+  (def- c-memsize ((fx Fx) (cs Cs) (op i64)) -> Cs
+    (let* ((lv (live cs))
+           (cs1 (imm-memidx fx cs))
+           (cs2 (if (fx= op 63) (pushv cs1 127) (pushv (popv cs1 127) 127))))
+      (emit-live lv cs2 (list op))))
+
+  ;; 0xFC prefix: saturating truncation and bulk memory.
+  (def- c-fc ((fx Fx) (cs Cs)) -> Cs
+    (bind ((sub i64) (cs1 Cs)) (imm-u32 fx cs "0xfc sub-opcode")
+      (let ((mv (fx-mv fx))
+            (lv (live cs1)))
+        (cond
+          ((cerr-p cs1) cs1)
+          ((fx<= sub 7)
+           (let* ((src (if (fx= (fxand sub 2) 0) 125 124))
+                  (dst (if (fx< sub 4) 127 126))
+                  (cs2 (pushv (popv cs1 src) dst)))
+             (emit-live lv cs2 (list (fx+ 208 sub)))))
+          ((or (fx= sub 8) (fx= sub 9))
+           (bind ((seg i64) (cs2 Cs)) (imm-u32 fx cs1 "data index")
+             (let ((cs3 (if (fx= sub 8) (popvs (imm-memidx fx cs2) (list 127 127 127)) cs2)))
+               (cond
+                 ((cerr-p cs3) cs3)
+                 ((not (mv-hasdc mv)) (cfail cs3 "wasm: malformed: data count section required"))
+                 ((fx>= seg (mv-ndatas mv)) (cfail cs3 (cat "wasm: invalid: unknown data segment " (str seg))))
+                 (lv (emit cs3 (list (if (fx= sub 8) 216 217) seg)))
+                 (t cs3)))))
+          ((fx= sub 10)
+           (let ((cs2 (popvs (imm-memidx fx (imm-memidx fx cs1)) (list 127 127 127))))
+             (emit-live lv cs2 (list 218))))
+          ((fx= sub 11)
+           (let ((cs2 (popvs (imm-memidx fx cs1) (list 127 127 127))))
+             (emit-live lv cs2 (list 219))))
+          ((fx<= sub 17) (cfail cs1 "wasm: unsupported: table instructions"))
+          (t (cfail cs1 (cat "wasm: malformed: illegal opcode 0xfc " (str sub))))))))
+
+  ;; Diagnostic for an illegal opcode.
+  (def- illegal ((cs Cs) (op i64)) -> Cs
+    (cfail cs (cat "wasm: malformed: illegal opcode 0x" (hexw op 2))))
+
+  ;; Compiles one instruction whose opcode byte op has been consumed.
+  (def- c-ins ((fx Fx) (cs Cs) (op i64)) -> Cs
+    (cond
+      ((and (mv-mvp (fx-mv fx)) (ext-op? op)) (illegal cs op))
+      ((and (fx>= op 69) (fx<= op 196)) (c-num cs op))
+      ((and (fx>= op 40) (fx<= op 62)) (c-mem fx cs op))
+      (t
+       (case op
+         (0 (set-unreach (if (live cs) (emit cs (list 0)) cs)))
+         (1 cs)
+         (2 (c-block fx cs 0))
+         (3 (c-block fx cs 1))
+         (4 (c-block fx cs 2))
+         (5 (c-else fx cs))
+         (6 (c-try fx cs))
+         ((7 8 9 12 13 16 18 24) (c-imm-op fx cs op))
+         (11 (c-end fx cs))
+         (14 (c-br-table fx cs))
+         (15 (let* ((lv (live cs))
+                    (cs1 (popvs cs (fx-results fx)))
+                    (cs2 (emit-live lv cs1 (list 10 (fx-nres fx) (fx-nls fx)))))
+               (set-unreach cs2)))
+         (17 (c-call-indirect fx cs nil))
+         (19 (c-call-indirect fx cs t))
+         (25 (c-catch fx cs -1))
+         (26 (c-drop cs))
+         (27 (c-select fx cs nil))
+         (28 (c-select fx cs t))
+         ((32 33 34) (c-local fx cs op))
+         ((35 36) (c-global fx cs op))
+         ((63 64) (c-memsize fx cs op))
+         ((65 66 67 68) (c-const fx cs op))
+         (252 (c-fc fx cs))
+         (253 (c-fd fx cs))
+         ((10 20 21 31 37 38 208 209 210 211 212 213 214 251 254)
+          (cfail cs (cat "wasm: unsupported: opcode 0x" (hexw op 2))))
+         (else (illegal cs op))))))
+
+  ;; True for the opcodes outside Wasm 1.0 (sign extension, exceptions, tail calls, typed select, the 0xfc/0xfd
+  ;; prefixes and the recognized but unsupported proposals), which the Wasm 1.0 config rejects as illegal.
+  (def- ext-op? ((op i64)) -> bool
+    (or (and (fx>= op 192) (fx<= op 196))
+        (case op ((6 7 8 9 10 18 19 20 21 24 25 28 31 37 38 208 209 210 211 212 213 214 251 252 253 254) t) (else nil))))
+
+  ;; Instructions with one u32 immediate (a tag, label or function index) that is read before dispatching.
+  (def- c-imm-op ((fx Fx) (cs Cs) (op i64)) -> Cs
+    (bind ((x i64) (cs1 Cs)) (imm-u32 fx cs (case op ((7 8) "tag index") ((16 18) "function index") (else "label")))
+      (if (cerr-p cs1)
+        cs1
+        (case op
+          (7 (c-catch fx cs1 x))
+          (8 (c-throw fx cs1 x))
+          (9 (c-rethrow fx cs1 x))
+          (12 (c-br fx cs1 x))
+          (13 (c-br-if fx cs1 x))
+          (16 (c-call fx cs1 x nil))
+          (18 (c-call fx cs1 x t))
+          (else (c-delegate fx cs1 x))))))
+
+  ;; Compiles instructions until the function frame closes.
+  (def- c-loop ((fx Fx) (cs Cs)) -> Cs
+    (cond
+      ((cerr-p cs) cs)
+      ((null (cs-ctrls cs)) cs)
+      ((fx>= (cs-p cs) (fx-end fx)) (cfail cs "wasm: malformed: unexpected end of function body"))
+      (t (let ((op (byte (fx-s fx) (cs-p cs))))
+           (c-loop fx (c-ins fx (cs-with-p cs (fx+ (cs-p cs) 1)) op))))))
+
+  ;; Reads local declarations as runs after the parameter runs: each non-empty (count, type) declaration conses its
+  ;; first local index, type and first slot onto the reversed run lists, at most limit locals in total, so the cost is
+  ;; linear in the declarations rather than in the declared locals; in Wasm 1.0 (mvp) a v128 declaration fails with
+  ;; -13 even when its count is zero. Returns the run lists, the local and slot totals and the next offset.
+  (def- read-locals ((s str) (p i64) (end i64) (k i64) (total i64) (slots i64) (limit i64) (mvp bool)
+                     (rs (list i64)) (ts (list i64)) (os (list i64)))
+    -> (values (list i64) (list i64) (list i64) i64 i64 i64)
+    (if (fx= k 0)
+      (values rs ts os total slots p)
+      (bind ((c i64) (q i64)) (rd-u32 s p end)
+        (cond
+          ((fx< q 0) (values nil nil nil 0 0 q))
+          ((fx> c (fx- limit total)) (values nil nil nil 0 0 -6))
+          (t (bind ((t i64) (q2 i64)) (rd-valtype s q end)
+               (cond
+                 ((fx< q2 0) (values nil nil nil 0 0 q2))
+                 ((and mvp (fx= t 123)) (values nil nil nil 0 0 -13))
+                 ((fx= c 0) (read-locals s q2 end (fx- k 1) total slots limit mvp rs ts os))
+                 (t (read-locals s q2 end (fx- k 1) (fx+ total c) (fx+ slots (fx* c (tslots t))) limit mvp
+                      (cons total rs) (cons t ts) (cons slots os))))))))))
+
+  ;; One-local runs of the parameters (reversed first-index, type and first-slot lists), with the parameter count and
+  ;; slot total.
+  (def- param-runs ((ps (list i64)) (i i64) (slots i64) (rs (list i64)) (ts (list i64)) (os (list i64)))
+    -> (values (list i64) (list i64) (list i64) i64 i64)
+    (if (null ps)
+      (values rs ts os i slots)
+      (param-runs (cdr ps) (fx+ i 1) (fx+ slots (tslots (car ps))) (cons i rs) (cons (car ps) ts) (cons slots os))))
+
+  ;; Per-function compile result: entry pc, parameter slots, local slots, frame need and result slots.
+  (struct FInfo (entry i64) (nps i64) (nls i64) (need i64) (nrs i64) (rfirst i64) (rcount i64))
+
+  ;; Validates and compiles one function body; returns the info and the accumulator, or an error.
+  (def- compile-func ((mv Mv) (f i64) (ac Acc)) -> (values FInfo Acc str)
+    (let* ((s (mv-bytes mv))
+           (ci (fx- f (mv-nfimp mv)))
+           (cstart (at (mv-cstarts mv) ci))
+           (end (at (mv-cends mv) ci))
+           (ti (at (mv-ftypes mv) f))
+           (params (at (mv-tparams mv) ti))
+           (results (at (mv-tresults mv) ti))
+           (none (make-finfo 0 0 0 0 0 0 0)))
+      (bind ((k i64) (q i64)) (rd-u32 s cstart end)
+        (let ((np (tl-len params 0))
+              (maxl (mv-max-locals mv)))
+          (cond
+            ((fx< q 0) (values none ac (rd-err q "local declaration count" cstart)))
+            ((fx> np maxl) (values none ac "wasm: malformed: too many locals"))
+            (t
+             (bind ((prs (list i64)) (pts (list i64)) (pos (list i64)) (np2 i64) (pslots i64))
+                   (param-runs params 0 0 nil nil nil)
+               (bind ((rs (list i64)) (ts (list i64)) (os (list i64)) (total i64) (nls i64) (q2 i64))
+                 (read-locals s q end k np2 pslots maxl (mv-mvp mv) prs pts pos)
+                 (cond
+                   ((fx= q2 -13) (values none ac "wasm: invalid: v128 requires the SIMD extension"))
+                   ((fx< q2 0)
+                    (values none ac (if (fx= q2 -6) "wasm: malformed: too many locals" (rd-err q2 "local declaration" q))))
+                   ((and (mv-mvp mv) (has-v128 params))
+                    (values none ac "wasm: invalid: v128 requires the SIMD extension"))
+                   (t
+                    (let* ((fx (make-fx s end mv (i64-vec-from-list (reverse rs)) (i64-vec-from-list (reverse ts))
+                                 (i64-vec-from-list (reverse os)) total nls results (tl-slots results 0)))
+                           (entry (acc-pc ac))
+                           (rfirst (acc-nreg ac))
+                           (fr (make-ctrl 7 nil results 0 nil t 0 -1 -1 -1 -1 -1))
+                           (cs (c-loop fx (make-cs q2 "" nil 0 0 0 (list fr) (pvec-push (pvec-empty) fr) 1 ac))))
+                      (cond
+                        ((cerr-p cs) (values none ac (cs-err cs)))
+                        ((not (fx= (cs-p cs) end))
+                         (values none ac (cat "wasm: malformed: section size mismatch (operators after function end, offset "
+                                           (str (cs-p cs)) ")")))
+                        (t (values (make-finfo entry (tl-slots params 0) nls (fx+ (fx+ nls 2) (cs-maxs cs))
+                                     (fx-nres fx) rfirst (fx- (acc-nreg (cs-acc cs)) rfirst))
+                                   (cs-acc cs) ""))))))))))))))
+
+  ;; Four little-endian u32 words at p (a v128 immediate).
+  (def- rd-v128 ((s str) (p i64) (end i64)) -> (values i64 i64 i64 i64 i64)
+    (if (fx> (fx+ p 16) end)
+      (values 0 0 0 0 -1)
+      (bind ((w0 i64) (q0 i64)) (rd-u32le s p end)
+        (bind ((w1 i64) (q1 i64)) (rd-u32le s q0 end)
+          (bind ((w2 i64) (q2 i64)) (rd-u32le s q1 end)
+            (bind ((w3 i64) (q3 i64)) (rd-u32le s q2 end)
+              (values w0 w1 w2 w3 q3)))))))
+
+  ;; v128.load / v128.store: memarg with natural alignment 4 (16 bytes).
+  (def- c-vmem ((fx Fx) (cs Cs) (sub i64)) -> Cs
+    (bind ((al i64) (cs1 Cs)) (imm-u32 fx cs "alignment")
+      (bind ((mi i64) (cs2 Cs)) (if (fx= (fxand al 64) 64) (imm-u32 fx cs1 "memory index") (values 0 cs1))
+        (bind ((off i64) (cs3 Cs)) (imm-u32 fx cs2 "offset")
+          (let ((mv (fx-mv fx))
+                (a (fxand al (fxxor 64 4294967295))))
+            (cond
+              ((cerr-p cs3) cs3)
+              ((or (fx= (mv-nmems mv) 0) (fx>= mi (mv-nmems mv))) (cfail cs3 (cat "wasm: invalid: unknown memory " (str mi))))
+              ((fx> a 4) (cfail cs3 "wasm: invalid: alignment must not be larger than natural"))
+              (t (let* ((lv (live cs3))
+                        (cs4 (if (fx= sub 0) (pushv (popv cs3 127) 123) (popv (popv cs3 123) 127))))
+                   (emit-live lv cs4 (list (if (fx= sub 0) 223 224) off))))))))))
+
+  ;; 0xFD prefix: the v128.load, v128.store and v128.const subset (other SIMD instructions are unsupported).
+  (def- c-fd ((fx Fx) (cs Cs)) -> Cs
+    (bind ((sub i64) (cs1 Cs)) (imm-u32 fx cs "0xfd sub-opcode")
+      (cond
+        ((cerr-p cs1) cs1)
+        ((or (fx= sub 0) (fx= sub 11)) (c-vmem fx cs1 sub))
+        ((fx= sub 12)
+         (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (q i64)) (rd-v128 (fx-s fx) (cs-p cs1) (fx-end fx))
+           (if (fx< q 0)
+             (cfail cs1 (rd-err q "v128.const" (cs-p cs1)))
+             (c-const-emit (cs-with-p cs1 q) 123 (list 225 w0 w1 w2 w3) (live cs1)))))
+        (t (cfail cs1 (cat "wasm: unsupported: SIMD instruction 0xfd " (str sub)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Module compilation driver
+  ;; ---------------------------------------------------------------------------
+
+  ;; Slot offsets of values of the given types.
+  (def- slot-offsets ((ts (list i64)) (off i64) (acc (list i64))) -> (list i64)
+    (if (null ts) (reverse acc) (slot-offsets (cdr ts) (fx+ off (tslots (car ts))) (cons off acc))))
+
+  ;; Payload slots of every tag.
+  (def- tag-slot-list ((tparams (vec (list i64))) (tags i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (len tags))
+      (reverse acc)
+      (tag-slot-list tparams tags (fx+ i 1) (cons (tl-slots (at tparams (at tags i)) 0) acc))))
+
+  ;; Largest element of a list of non-negative integers (0 when empty).
+  (def- list-max ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (list-max (cdr xs) (if (fx> (car xs) acc) (car xs) acc))))
+
+  ;; Compiles functions f..n-1, collecting their infos (newest first).
+  (def- compile-funcs ((mv Mv) (f i64) (n i64) (ac Acc) (infos (list FInfo))) -> (values (list FInfo) Acc str)
+    (if (fx>= f n)
+      (values infos ac "")
+      (bind ((fi FInfo) (ac2 Acc) (e str)) (compile-func mv f ac)
+        (if (fx> (len e) 0)
+          (values nil ac2 (cat e " in function " (str f)))
+          (compile-funcs mv (fx+ f 1) n ac2 (cons fi infos))))))
+
+  ;; Writes the resolved label pcs of b (lab pc pairs) into a table, newest pair first.
+  (def- fill-labs ((tab !i64-vec) (b Wb)) -> !i64-vec
+    (fill-lab-chunks (fill-lab-list tab (wb-ws b)) (wb-chunks b)))
+
+  ;; Writes the pending (reversed pc lab) pairs into the label table.
+  (def- fill-lab-list ((tab !i64-vec) (ws (list i64))) -> !i64-vec
+    (if (null ws) tab (fill-lab-list (put tab (car (cdr ws)) (car ws)) (cdr (cdr ws)))))
+
+  ;; Writes the lab pc pairs of each chunk (newest chunk first, each from its last pair down) into the label table.
+  (def- fill-lab-chunks ((tab !i64-vec) (chs (list i64-vec))) -> !i64-vec
+    (if (null chs) tab (fill-lab-chunks (fill-lab-vec tab (car chs) (fx- (len (car chs)) 2)) (cdr chs))))
+
+  ;; Writes the lab pc pairs of v from word i down to 0 into the label table.
+  (def- fill-lab-vec ((tab !i64-vec) (v i64-vec) (i i64)) -> !i64-vec
+    (if (fx< i 0) tab (fill-lab-vec (put tab (at v i) (at v (fx+ i 1))) v (fx- i 2))))
+
+  ;; Patches every fixup of b (pos lab pairs) with its label's pc.
+  (def- patch-code ((code !i64-vec) (labtab i64-vec) (b Wb)) -> !i64-vec
+    (patch-chunks (patch-list code labtab (wb-ws b)) labtab (wb-chunks b)))
+
+  ;; Patches the pending (reversed lab pos) fixup pairs.
+  (def- patch-list ((code !i64-vec) (labtab i64-vec) (ws (list i64))) -> !i64-vec
+    (if (null ws) code (patch-list (put code (car (cdr ws)) (at labtab (car ws))) labtab (cdr (cdr ws)))))
+
+  ;; Patches the pos lab fixup pairs of every chunk.
+  (def- patch-chunks ((code !i64-vec) (labtab i64-vec) (chs (list i64-vec))) -> !i64-vec
+    (if (null chs) code (patch-chunks (patch-vec code labtab (car chs) 0) labtab (cdr chs))))
+
+  ;; Patches the pos lab fixup pairs of v from word i on.
+  (def- patch-vec ((code !i64-vec) (labtab i64-vec) (v i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i (len v)) code (patch-vec (put code (at v i) (at labtab (at v (fx+ i 1)))) labtab v (fx+ i 2))))
+
+  ;; Field k of every region record (6 words each, in closing order) indexed by region id.
+  (def- region-field ((out !i64-vec) (rs (list i64)) (k i64)) -> !i64-vec
+    (if (null rs) out (region-field (put out (car rs) (nth k rs)) (list-drop rs 6) k)))
+
+  ;; Handler counts per region (records are reg tag pc triples).
+  (def- handler-counts ((out !i64-vec) (hs (list i64))) -> !i64-vec
+    (if (null hs) out (handler-counts (put out (car hs) (fx+ (at out (car hs)) 1)) (list-drop hs 3))))
+
+  ;; Exclusive prefix sums of counts.
+  (def- prefix-sums ((out !i64-vec) (cnt i64-vec) (i i64) (acc i64)) -> !i64-vec
+    (if (fx>= i (len cnt)) out (prefix-sums (put out i acc) cnt (fx+ i 1) (fx+ acc (at cnt i)))))
+
+  ;; Places field k of each handler record at its region's next slot, keeping textual order within a region.
+  (def- place-handlers ((out !i64-vec) (cur !i64-vec) (hs (list i64)) (k i64)) -> !i64-vec
+    (if (null hs)
+      out
+      (let ((r (car hs)))
+        (place-handlers (put out (at cur r) (nth k hs)) (put cur r (fx+ (at cur r) 1)) (list-drop hs 3) k))))
+
+  ;; Writes the import entry sentinel and parameter slots into each import record. The other slots stay zero.
+  (def- import-frames ((v !i64-vec) (mv Mv) (f i64)) -> !i64-vec
+    (if (fx>= f (mv-nfimp mv)) v
+      (let* ((p (fxshl f 2)) (ti (at (mv-ftypes mv) f)) (nps (tl-slots (at (mv-tparams mv) ti) 0)))
+        (import-frames (put (put v p -1) (fx+ p 1) nps) mv (fx+ f 1)))))
+
+  ;; Interleaves entry, parameters, locals and peak slots for spatial locality on both call paths.
+  (def- defined-frames ((v !i64-vec) (rs (list FInfo)) (f i64)) -> !i64-vec
+    (if (null rs) v
+      (let ((fi (car rs)) (p (fxshl f 2)))
+        (defined-frames (put (put (put (put v p (finfo-entry fi)) (fx+ p 1) (finfo-nps fi))
+                             (fx+ p 2) (finfo-nls fi)) (fx+ p 3) (finfo-need fi)) (cdr rs) (fx- f 1)))))
+
+  ;; Prepares one contiguous record per function, in function index order.
+  (def- func-frames ((mv Mv) (rs (list FInfo))) -> i64-vec
+    (let ((n (len (mv-ftypes mv))))
+      (defined-frames (import-frames (i64-vec-make (fxshl n 2) 0) mv 0) rs (fx- n 1))))
+
+  ;; Writes the host result counts. Imports have no exception regions.
+  (def- import-results ((v !i64-vec) (mv Mv) (f i64)) -> !i64-vec
+    (if (fx>= f (mv-nfimp mv)) v
+      (let ((ti (at (mv-ftypes mv) f)))
+        (import-results (put v f (tl-slots (at (mv-tresults mv) ti) 0)) mv (fx+ f 1)))))
+
+  ;; Writes one result-count or exception-metadata column for the defined functions, newest first.
+  (def- finfo-fill ((v !i64-vec) (rinfos (list FInfo)) (i i64) (k i64)) -> !i64-vec
+    (if (null rinfos) v
+      (let ((fi (car rinfos)))
+        (finfo-fill (put v i (case k (4 (finfo-nrs fi)) (5 (finfo-rfirst fi)) (else (finfo-rcount fi))))
+                    (cdr rinfos) (fx- i 1) k))))
+
+  ;; Fills the cold per-function column in place, adding import results only for the count column.
+  (def- func-vec ((mv Mv) (rinfos (list FInfo)) (k i64)) -> i64-vec
+    (let* ((nf (len (mv-ftypes mv)))
+           ((v !i64-vec) (i64-vec-make nf 0))
+           ((start !i64-vec) (if (fx= k 4) (import-results v mv 0) v)))
+      (finfo-fill start rinfos (fx- nf 1) k)))
+
+  ;; Canonical type id of every function.
+  (def- func-canon ((canon i64-vec) (ftypes i64-vec) (n i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (func-canon canon ftypes n (fx+ i 1) (cons (at canon (at ftypes i)) acc))))
+
+  ;; Boundary table of one function's exception regions r..hi-1 (opening order, so an enclosing region comes first):
+  ;; prepends (pc region) pairs to acc, newest first, where region is the innermost one covering pc up to the next
+  ;; boundary (-1 for none). Regions nest or are disjoint, so a stack of the open ones yields every boundary in pc order
+  ;; in linear time (an empty region covers nothing and adds none).
+  (def- region-bounds ((rstart i64-vec) (rend i64-vec) (r i64) (hi i64) (stack (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((and (pairp stack) (or (fx>= r hi) (fx<= (at rend (car stack)) (at rstart r))))
+       (region-bounds rstart rend r hi (cdr stack) (cons (if (pairp (cdr stack)) (car (cdr stack)) -1) (cons (at rend (car stack)) acc))))
+      ((fx>= r hi) acc)
+      ((fx>= (at rstart r) (at rend r)) (region-bounds rstart rend (fx+ r 1) hi stack acc))
+      (t (region-bounds rstart rend (fx+ r 1) hi (cons r stack) (cons r (cons (at rstart r) acc))))))
+
+  ;; Boundary tables of functions f..n-1: their first pair indexes and pair counts, with every pair (reversed) in acc.
+  (def- all-bounds ((rstart i64-vec) (rend i64-vec) (rfirst i64-vec) (rcount i64-vec) (f i64) (n i64) (nb i64)
+                    (firsts (list i64)) (counts (list i64)) (acc (list i64))) -> (values (list i64) (list i64) (list i64))
+    (if (fx>= f n)
+      (values (reverse firsts) (reverse counts) acc)
+      (let* ((lo (at rfirst f))
+             (bs (region-bounds rstart rend lo (fx+ lo (at rcount f)) nil nil))
+             (k (fxshr (length bs) 1)))
+        (all-bounds rstart rend rfirst rcount (fx+ f 1) n (fx+ nb k) (cons nb firsts) (cons k counts) (append bs acc)))))
+
+  ;; Adds the catch clauses i..end-1 of region r to the handler index (catch_all is left out; the first clause naming
+  ;; a tag wins, as in textual dispatch order).
+  (def- index-handlers ((htag i64-vec) (r i64) (i i64) (end i64) (hm (map i64 i64))) -> (map i64 i64)
+    (if (fx>= i end)
+      hm
+      (let* ((tg (at htag i))
+             (k (fx+ (fxshl r 32) tg)))
+        (index-handlers htag r (fx+ i 1) end (if (or (fx< tg 0) (has hm k)) hm (put hm k i))))))
+
+  ;; Handler index of regions r..nreg-1.
+  (def- handler-index ((htag i64-vec) (hfirst i64-vec) (hcount i64-vec) (r i64) (nreg i64) (hm (map i64 i64))) -> (map i64 i64)
+    (if (fx>= r nreg)
+      hm
+      (handler-index htag hfirst hcount (fx+ r 1) nreg
+        (index-handlers htag r (at hfirst r) (fx+ (at hfirst r) (at hcount r)) hm))))
+
+  ;; Validates and compiles all function bodies into 20 i64-vecs, ngslots, hid, hmap, and a floating-point arithmetic flag (first value is "" on success).
+  (def compile-module-raw ((bytes str) (mvp bool) (max-locals i64) (max-br-table i64)
+                           (tparams (vec (list i64))) (tresults (vec (list i64))) (canon i64-vec) (ftypes i64-vec)
+                           (nfimp i64) (gvts (list i64)) (gmuts (list i64)) (tags i64-vec)
+                           (nmems i64) (ntables i64) (ndatas i64) (datacount i64)
+                           (cstarts i64-vec) (cends i64-vec)) -> (values str (vec i64-vec) i64 i64 (map i64 i64) bool)
+    (let* ((nf (len ftypes))
+           (tagsl (tag-slot-list tparams tags 0 nil))
+           (hid (fx+ 1 (list-max tagsl 0)))
+           (mv (make-mv bytes tparams tresults canon ftypes nfimp tags cstarts cends max-locals max-br-table mvp
+                 (len tparams) nf (i64-vec-from-list gvts) (i64-vec-from-list gmuts)
+                 (i64-vec-from-list (slot-offsets gvts 0 nil)) nmems ntables (len tags) ndatas (fx>= datacount 0)
+                 hid (i64-vec-from-list tagsl))))
+      (bind ((infos (list FInfo)) (ac Acc) (e str))
+            (compile-funcs mv nfimp nf (make-acc (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) 0 nil nil 0) nil)
+        (if (fx> (len e) 0)
+          (values e (vec) 0 0 (map) nil)
+          (let* ((labtab (fill-labs (i64-vec-make (fx+ (acc-nlab ac) 1) -1) (acc-labs ac)))
+                 ((code0 !i64-vec) (wb-vec (acc-code ac) 1))
+                 ((code1 !i64-vec) (patch-code code0 labtab (acc-fix ac)))
+                 (nreg (acc-nreg ac))
+                 (regs (reverse (acc-regs ac)))
+                 (hs (reverse (acc-hnds ac)))
+                 (hcount (handler-counts (i64-vec-make (fx+ nreg 1) 0) hs))
+                 (hfirst (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0))
+                 (nh (fx+ 1 (fx/ (length hs) 3)))
+                 (rfirst (func-vec mv infos 5))
+                 (rcount (func-vec mv infos 6))
+                 (rstart (region-field (i64-vec-make (fx+ nreg 1) 0) regs 1))
+                 (rend (region-field (i64-vec-make (fx+ nreg 1) 0) regs 2))
+                 (htag (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 1)))
+            (bind ((code i64-vec) (needs-fp bool)) (fuse-code code1 0 (wb-n (acc-code ac)) nil)
+              (bind ((bfirst (list i64)) (bcount (list i64)) (bnd (list i64)))
+                  (all-bounds rstart rend rfirst rcount 0 nf 0 nil nil nil)
+              (values ""
+                (vec code (func-frames mv infos)
+                  (func-vec mv infos 4) (i64-vec-from-list (func-canon canon ftypes nf 0 nil)) rfirst rcount rstart rend
+                  (region-field (i64-vec-make (fx+ nreg 1) 0) regs 3) (region-field (i64-vec-make (fx+ nreg 1) -1) regs 4)
+                  (region-field (i64-vec-make (fx+ nreg 1) 0) regs 5) hfirst hcount htag
+                  (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 2)
+                  (mv-gslot mv) (mv-tagslots mv) (i64-vec-from-list bfirst) (i64-vec-from-list bcount)
+                  (i64-vec-from-list (reverse bnd)))
+                (tl-slots gvts 0) hid (handler-index htag hfirst hcount 0 nreg (map)) needs-fp))))))))
+
+)

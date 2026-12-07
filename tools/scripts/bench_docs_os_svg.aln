@@ -2,8 +2,8 @@
 
 (module bench_docs_os_svg
   (export build-os-responsive-svgs)
-  (import exp.str :as s)
-  (import exp.sh :as sh)
+  (import str :as s)
+  (import sh :as sh)
   (import bench_docs_common)
   (import bench_docs_resp_svg :as bresp)
 

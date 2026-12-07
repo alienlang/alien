@@ -2,19 +2,19 @@
 ;;;
 ;;; Run from the repository root: build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/ct_taint_test.aln --run main
 ;;; Positive cases extract the real constant-time functions verbatim from lib/ (bytes-ct-eq, the whole
-;;; exp.crypto_scalar25519 module, ct-diff-mask and ct-select-bytes) plus a mask-select ct-select, and require
+;;; crypto_scalar25519 module, ct-diff-mask and ct-select-bytes) plus a mask-select ct-select, and require
 ;;; PASS at both Level A (AIR-L) and Level B (post-RA MIR) at -O1 and -O2 on x86-64 and on AArch64. Negative cases
 ;;; require the same clean FAIL diagnostics on both targets for secret branches, secret table lookups, secret
 ;;; division, secret variable shifts, secret allocation lengths, store/reload aliasing and early-exit compares;
 ;;; synthetic post-RA x86-64 and AArch64 MIR and AIR-L dumps cover spill-reload-then-branch, indirect transfers,
 ;;; flag consumers, divisions, variable shifts, TCB stores, jump tables, unaudited runtime calls and unmodeled
 ;;; opcodes, GC-scanned thread-context value slots, path-tracked multi-value returns, inline heap allocation and
-;;; AArch64 NEON forms. Live audits bundle lib/exp/crypto_mlkem_ntt, crypto_mldsa_ntt, crypto_aes_ct, x509_crypto
+;;; AArch64 NEON forms. Live audits bundle lib/crypto_mlkem_ntt, crypto_mldsa_ntt, crypto_aes_ct, x509_crypto
 ;;; and the classical / post-quantum stacks (crypto, crypto_hpke, crypto_mldsa, with test-only probes injected into
 ;;; private scope) and require PASS for their full secret paths on both targets; mutated copies of audited library
 ;;; functions (one secret branch, secret index or secret allocation each) must still FAIL.
 ;;; Prints "CT_TAINT_TESTS_PASSED <n> checks" or "FAIL: <labels>" (then main raises, so the exit status is nonzero);
-;;; a missing tool prints [SKIP] and exits 0. Uses builtins only (no lib/exp imports) so it passes --strict-types.
+;;; a missing tool prints [SKIP] and exits 0. Uses builtins only (no lib imports) so it passes --strict-types.
 
 ;; True iff needle occurs in s.
 (def- str-has ((s str) (needle str)) -> bool
@@ -95,16 +95,16 @@
 ;; Source of the positive fixture: real library CT functions plus a driver that calls each of them.
 (def- real-fixture ((repo str)) -> str (!fs-ro)
   (let ((tls (read-file (cat repo "/lib/acr_tls_crypto.aln")))
-        (ct (read-file (cat repo "/lib/exp/ct.aln")))
-        (kem (read-file (cat repo "/lib/exp/crypto_mlkem.aln")))
-        (sc (read-file (cat repo "/lib/exp/crypto_scalar25519.aln"))))
+        (ct (read-file (cat repo "/lib/ct.aln")))
+        (kem (read-file (cat repo "/lib/crypto_mlkem.aln")))
+        (sc (read-file (cat repo "/lib/crypto_scalar25519.aln"))))
     (cat (extract-defs tls (list "bytes-ct-eq-loop" "bytes-ct-eq"))
          (extract-defs ct (list "ct-eq-loop" "ct-eq"))
          (extract-defs kem (list "diff-loop" "ct-diff-mask" "select-loop" "ct-select-bytes"))
          sc "\n"
          ";; Branch-free mask select (mask = -1 picks a, mask = 0 picks b).\n"
          "(def- ct-select ((m i64) (a i64) (b i64)) -> i64 (fxxor b (fxand m (fxxor a b))))\n"
-         "(import exp.crypto_scalar25519 :as sc)\n"
+         "(import crypto_scalar25519 :as sc)\n"
          "(def xa-cli-main () !io\n"
          "  (let ((h \"0123456789012345678901234567890123456789012345678901234567890123\")\n"
          "        (k \"01234567890123456789012345678901\"))\n"
@@ -380,10 +380,10 @@
 ;; Post-quantum and AES audit fixture: ML-KEM / ML-DSA NTT arithmetic, SHA-3 / SHAKE, the bitsliced AES circuit and probes that
 ;; build secret polynomials and round keys from secret bytes (public indices, fixnum-range secret contents).
 (def- pq-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_sha3.aln" "lib/exp/crypto_mlkem_ntt.aln"
-                          "lib/exp/crypto_mldsa_ntt.aln" "lib/exp/crypto_aes_ct.aln"))
-       "(import exp.crypto_sha3 :as s3)\n(import exp.crypto_mlkem_ntt :as kn)\n(import exp.crypto_mldsa_ntt :as dn)\n"
-       "(import exp.crypto_aes_ct :as aes)\n"
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln"
+                          "lib/crypto_mldsa_ntt.aln" "lib/crypto_aes_ct.aln"))
+       "(import crypto_sha3 :as s3)\n(import crypto_mlkem_ntt :as kn)\n(import crypto_mldsa_ntt :as dn)\n"
+       "(import crypto_aes_ct :as aes)\n"
        "(def- poly-from ((s str) (i i64) (v !i64-vec)) -> !i64-vec\n"
        "  (if (fx>= i 256) v (poly-from s (fx+ i 1) (put v i (byte s (fxand i 31))))))\n"
        "(def- ks-from ((s str) (i i64) (v !i64-vec)) -> !i64-vec\n"
@@ -416,21 +416,21 @@
        "           (print (aes/aes128-ct-block key key)) (print (x4-probe key)) (print (f4-probe key))\n"
        "           (print (x4-len-probe key)) (print (pqmul-probe key)) (print (pqmul-spec-probe key)) 0)))\n"))
 
-;; P-256 audit fixture: exp.x509_crypto with its import closure (including exp.crypto_p256) and a driver reaching
+;; P-256 audit fixture: x509_crypto with its import closure (including crypto_p256) and a driver reaching
 ;; the CT field/scalar code.
 (def- x509-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_hash.aln" "lib/exp/crypto_field25519.aln"
-                          "lib/exp/crypto_scalar25519.aln" "lib/exp/crypto.aln" "lib/exp/crypto_p256.aln"
-                          "lib/exp/x509_crypto.aln"))
-       "(import exp.x509_crypto :as xc)\n"
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
+                          "lib/crypto_scalar25519.aln" "lib/crypto.aln" "lib/crypto_p256.aln"
+                          "lib/x509_crypto.aln"))
+       "(import x509_crypto :as xc)\n"
        "(def xa-cli-main () !io (progn (print (xc/p256-public-key \"01234567890123456789012345678901\")) 0))\n"))
 
 ;; ML-KEM / ML-DSA / SHA-3 / AES hot functions that must PASS both levels on both targets.
 (def- pq-pass-specs () -> (list str)
-  (list "barrett-reduce:0x" "exp.crypto_mlkem_ntt/montgomery-reduce:0x" "fqmul:0x,1x" "compress-d:0x" "decompress-d:0x"
-        "kem-ntt-probe:0s" "kem-invntt-probe:0s" "exp.crypto_mldsa_ntt/montgomery-reduce:0x" "reduce32:0x" "caddq:0x"
+  (list "barrett-reduce:0x" "crypto_mlkem_ntt/montgomery-reduce:0x" "fqmul:0x,1x" "compress-d:0x" "decompress-d:0x"
+        "kem-ntt-probe:0s" "kem-invntt-probe:0s" "crypto_mldsa_ntt/montgomery-reduce:0x" "reduce32:0x" "caddq:0x"
         "freeze:0x" "high-bits:0x" "low-bits:0x" "make-hint:0x,1x" "use-hint:0x,1x" "dsa-ntt-probe:0s"
-        "exp.crypto_sha3/sha3-256:0s" "exp.crypto_sha3/sha3-512:0s" "exp.crypto_sha3/shake128:0s"
+        "crypto_sha3/sha3-256:0s" "crypto_sha3/sha3-512:0s" "crypto_sha3/shake128:0s"
         "aes-ct-sub-word:0x" "shift-rows:0" "rot-r1:0" "rot-r2:0" "mix-out:0x,1x,2x,3x" "gather:1,2,3,4" "spread:0"
         "word-of:1,2,3,4,5" "x4-probe:0s" "f4-probe:0s" "pqmul-probe:0s" "aes-block-probe:0s,1s" "aes-ct-key-schedule:0s"
         "aes128-ct-block:0s,1s" "aes256-ct-block:0s,1s" "decompose-ct:0x"
@@ -453,31 +453,31 @@
 ;; scalar Montgomery arithmetic, the constant-time inversions mod P and N (whose batch updates read limbs back from
 ;; their i64-vec state) and the whole fixed-base comb scalar multiplication.
 (def- x509-pass-specs () -> (list str)
-  (list "exp.crypto_p256/ct-sel:0x,1x,2x" "exp.crypto_p256/borrow52:0x" "exp.crypto_p256/ct-eq-mask:0x,1x"
-        "exp.crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-sel1:2x" "exp.crypto_p256/limb-at:1x,2x,3x,4x,5x"
-        "exp.crypto_p256/odd-digit:0x,1x,2x,3x,4x" "exp.crypto_p256/even-mask:0s"
-        "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
-        "exp.crypto_p256/fe-wide:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-sel5:2x" "exp.crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
-        "exp.crypto_p256/be32-limbs:0s" "exp.crypto_p256/sn-neg:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-odd:0s"
-        "exp.crypto_p256/fe-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "exp.crypto_p256/fe-sqr:0x,1x,2x,3x,4x"
-        "exp.crypto_p256/fe-add:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "exp.crypto_p256/fe-sub:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "exp.crypto_p256/fe-inv:0x,1x,2x,3x,4x" "exp.crypto_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "exp.crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-mul:0s"))
+  (list "crypto_p256/ct-sel:0x,1x,2x" "crypto_p256/borrow52:0x" "crypto_p256/ct-eq-mask:0x,1x"
+        "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/comb-sel1:2x" "crypto_p256/limb-at:1x,2x,3x,4x,5x"
+        "crypto_p256/odd-digit:0x,1x,2x,3x,4x" "crypto_p256/even-mask:0s"
+        "crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
+        "crypto_p256/fe-wide:0x,1x,2x,3x,4x" "crypto_p256/comb-sel5:2x" "crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
+        "crypto_p256/be32-limbs:0s" "crypto_p256/sn-neg:0x,1x,2x,3x,4x" "crypto_p256/comb-odd:0s"
+        "crypto_p256/fe-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sqr:0x,1x,2x,3x,4x"
+        "crypto_p256/fe-add:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sub:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "crypto_p256/fe-inv:0x,1x,2x,3x,4x" "crypto_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "crypto_p256/comb-mul:0s"))
 
-;; Classical and post-quantum audit fixture: the exp.crypto / crypto_hpke / crypto_mldsa stacks with test-only probes
+;; Classical and post-quantum audit fixture: the crypto / crypto_hpke / crypto_mldsa stacks with test-only probes
 ;; injected into module scope (so private kernels stay compiled and reachable on every target) and a driver.
 (def- cov-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_hash.aln" "lib/exp/crypto_field25519.aln"
-                          "lib/exp/crypto_scalar25519.aln"))
-       (inject (read-file (cat repo "/lib/exp/crypto.aln")) "chacha-qr-probe" (cov-crypto-probe)) "\n"
-       (bundle repo (list "lib/exp/crypto_sha3.aln" "lib/exp/crypto_mlkem_ntt.aln" "lib/exp/crypto_mlkem.aln"
-                          "lib/exp/crypto_aes_ct.aln"))
-       (inject (read-file (cat repo "/lib/exp/crypto_hpke.aln")) "ghash-mul-probe" (cov-hpke-probe)) "\n"
-       (bundle repo (list "lib/exp/crypto_mldsa_ntt.aln"))
-       (inject (read-file (cat repo "/lib/exp/crypto_mldsa.aln"))
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
+                          "lib/crypto_scalar25519.aln"))
+       (inject (read-file (cat repo "/lib/crypto.aln")) "chacha-qr-probe" (cov-crypto-probe)) "\n"
+       (bundle repo (list "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
+                          "lib/crypto_aes_ct.aln"))
+       (inject (read-file (cat repo "/lib/crypto_hpke.aln")) "ghash-mul-probe" (cov-hpke-probe)) "\n"
+       (bundle repo (list "lib/crypto_mldsa_ntt.aln"))
+       (inject (read-file (cat repo "/lib/crypto_mldsa.aln"))
                "dsa-reject-probe dsa-fused-probe dsa-w-high-probe dsa-compact-probe dsa-ball-probe" (cov-dsa-probe)) "\n"
-       "(import exp.crypto :as c)\n(import exp.crypto_field25519 :as f)\n(import exp.crypto_mlkem :as kem)\n"
-       "(import exp.crypto_mldsa :as dsa)\n(import exp.crypto_mldsa_ntt :as dn)\n(import exp.crypto_hpke :as hp)\n"
+       "(import crypto :as c)\n(import crypto_field25519 :as f)\n(import crypto_mlkem :as kem)\n"
+       "(import crypto_mldsa :as dsa)\n(import crypto_mldsa_ntt :as dn)\n(import crypto_hpke :as hp)\n"
        "(def- kem-fo-probe ((ct str) (ct2 str) (kbar str) (kprime str)) -> str\n"
        "  (kem/ct-select-bytes (kem/ct-diff-mask ct ct2) kbar kprime))\n"
        "(def xa-cli-main () !io\n"
@@ -537,42 +537,42 @@
 ;; limb update, full-block loop, freeze and finish, the GHASH GF(2^128) multiply, ML-KEM FO implicit rejection,
 ;; and the ML-DSA signing kernels.
 (def- cov-pass-specs () -> (list str)
-  (list "exp.crypto_field25519/ed-comb-entry:1x" "exp.crypto_field25519/scalar-bit:0s"
-        "exp.crypto_field25519/x25519-clamp-scalar:0s" "exp.crypto_field25519/x25519-raw:0s"
-        "exp.crypto_field25519/x25519-raw:0s,1s" "exp.crypto_field25519/x25519-base-raw:0s"
-        "exp.crypto_field25519/ed-base-encode5:0s"
-        "exp.crypto_field25519/fp5-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "exp.crypto_field25519/fp5-sqr:0x,1x,2x,3x,4x" "exp.crypto_field25519/fp5-inv:0x,1x,2x,3x,4x"
-        "exp.crypto/chacha20-qr-word:1x,2x,3x,4x" "chacha-qr-probe:0x,1x,2x,3x" "exp.crypto/chacha20-block-raw:0s"
-        "exp.crypto/poly1305-clamp-limb:0x" "exp.crypto/poly1305-mulred-limb:1x,2x,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x"
-        "exp.crypto/poly1305-freeze-limb:1x,2x,3x,4x,5x" "exp.crypto/poly1305-finish:0s,1x,2x,3x,4x,5x"
-        "exp.crypto/poly1305-fast:0s,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x,15x,16x"
-        "exp.crypto_hpke/ghash-mul-word:1x,2x,3x,4x,5x,6x,7x,8x" "ghash-mul-probe:0x,1x,2x,3x,4x,5x,6x,7x"
-        "kem-fo-probe:0s,1s,2s,3s" "exp.crypto_mldsa_ntt/make-hint:0x,1x" "dsa-reject-probe:0s" "dsa-fused-probe:0s"
+  (list "crypto_field25519/ed-comb-entry:1x" "crypto_field25519/scalar-bit:0s"
+        "crypto_field25519/x25519-clamp-scalar:0s" "crypto_field25519/x25519-raw:0s"
+        "crypto_field25519/x25519-raw:0s,1s" "crypto_field25519/x25519-base-raw:0s"
+        "crypto_field25519/ed-base-encode5:0s"
+        "crypto_field25519/fp5-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "crypto_field25519/fp5-sqr:0x,1x,2x,3x,4x" "crypto_field25519/fp5-inv:0x,1x,2x,3x,4x"
+        "crypto/chacha20-qr-word:1x,2x,3x,4x" "chacha-qr-probe:0x,1x,2x,3x" "crypto/chacha20-block-raw:0s"
+        "crypto/poly1305-clamp-limb:0x" "crypto/poly1305-mulred-limb:1x,2x,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x"
+        "crypto/poly1305-freeze-limb:1x,2x,3x,4x,5x" "crypto/poly1305-finish:0s,1x,2x,3x,4x,5x"
+        "crypto/poly1305-fast:0s,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x,15x,16x"
+        "crypto_hpke/ghash-mul-word:1x,2x,3x,4x,5x,6x,7x,8x" "ghash-mul-probe:0x,1x,2x,3x,4x,5x,6x,7x"
+        "kem-fo-probe:0s,1s,2s,3s" "crypto_mldsa_ntt/make-hint:0x,1x" "dsa-reject-probe:0s" "dsa-fused-probe:0s"
         "dsa-w-high-probe:0s" "dsa-compact-probe:0s" "dsa-ball-probe:0s"))
 
 ;; Mutation fixture: renamed copies of audited library modules, each with one deliberate leak introduced into an
 ;; audited function, plus a driver reaching them.
 (def- mut-fixture ((repo str)) -> str (!fs-ro)
-  (let ((p256 (read-file (cat repo "/lib/exp/crypto_p256.aln")))
-        (aes (read-file (cat repo "/lib/exp/crypto_aes_ct.aln")))
-        (dsa (read-file (cat repo "/lib/exp/crypto_mldsa_ntt.aln"))))
-    (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_hash.aln" "lib/exp/crypto_field25519.aln"
-                            "lib/exp/crypto_scalar25519.aln" "lib/exp/crypto.aln"))
-         (mutate (mutate p256 "(module exp.crypto_p256" "(module exp.mut1_p256")
+  (let ((p256 (read-file (cat repo "/lib/crypto_p256.aln")))
+        (aes (read-file (cat repo "/lib/crypto_aes_ct.aln")))
+        (dsa (read-file (cat repo "/lib/crypto_mldsa_ntt.aln"))))
+    (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
+                            "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
+         (mutate (mutate p256 "(module crypto_p256" "(module mut1_p256")
                  "(ct-sel (ct-eq-mask m a) l (at tbl (fx+ base (fx* m 10))))" "(if (fx= m a) (at tbl (fx+ base (fx* m 10))) l)")
          "\n"
-         (mutate (mutate p256 "(module exp.crypto_p256" "(module exp.mut2_p256")
+         (mutate (mutate p256 "(module crypto_p256" "(module mut2_p256")
                  "(at tbl (fx+ base (fx* m 10)))" "(at tbl (fx+ base (fx* a 10)))")
          "\n"
-         (mutate (mutate aes "(module exp.crypto_aes_ct" "(module exp.mut_aes_ct")
+         (mutate (mutate aes "(module crypto_aes_ct" "(module mut_aes_ct")
                  "(fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk))" "(if (fx= rk 0) xt (fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk)))")
          "\n"
-         (mutate (mutate dsa "(module exp.crypto_mldsa_ntt" "(module exp.mut_mldsa_ntt")
+         (mutate (mutate dsa "(module crypto_mldsa_ntt" "(module mut_mldsa_ntt")
                  "(w (eq-mask h (high-modulus gamma2))))"
                  "(w (fx+ (eq-mask h (high-modulus gamma2)) (at (i64-vec-make (fx+ 1 (fxand r 7)) 0) 0))))")
-         "\n(import exp.mut1_p256 :as m1)\n(import exp.mut2_p256 :as m2)\n(import exp.mut_aes_ct :as ma)\n"
-         "(import exp.mut_mldsa_ntt :as mn)\n"
+         "\n(import mut1_p256 :as m1)\n(import mut2_p256 :as m2)\n(import mut_aes_ct :as ma)\n"
+         "(import mut_mldsa_ntt :as mn)\n"
          "(def- mut-dec ((r i64)) -> i64 (bind ((h i64) (l i64)) (mn/decompose-ct r 261888) (fxxor h l)))\n"
          "(def xa-cli-main () !io\n"
          "  (let ((k \"01234567890123456789012345678901\"))\n"
@@ -589,9 +589,9 @@
 ;; Mutants that must FAIL: a secret branch and a secret index in the P-256 comb scan, a secret branch in the AES
 ;; MixColumns output plane and a secret-length allocation in ML-DSA decompose-ct.
 (def- mut-findings () -> (list (list str))
-  (list (list "exp.mut1_p256/comb-sel1:2x" "secret branch") (list "exp.mut2_p256/comb-sel1:2x" "secret index")
-        (list "exp.mut_aes_ct/mix-out:0x,1x,2x,3x" "secret branch")
-        (list "exp.mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")))
+  (list (list "mut1_p256/comb-sel1:2x" "secret branch") (list "mut2_p256/comb-sel1:2x" "secret index")
+        (list "mut_aes_ct/mix-out:0x,1x,2x,3x" "secret branch")
+        (list "mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")))
 
 ;; Live audit of one bundled fixture on one target: every pass spec PASSes and every finding FAILs with its needle,
 ;; at -O1 and -O2: (pair fails count).
@@ -806,7 +806,7 @@
          (ivf (cat repo "/build/alien-ir-verify"))
          (comp (cat repo "/build/alien-compiler")))
     (cond
-      ((not (reg-file-p (cat repo "/lib/exp/crypto_scalar25519.aln")))
+      ((not (reg-file-p (cat repo "/lib/crypto_scalar25519.aln")))
        (progn (print "FAIL: run from the repository root") 1))
       ((not (exe-p ivf)) (progn (print "[SKIP] ct_taint_test: build/alien-ir-verify not found") 0))
       ((not (exe-p comp)) (progn (print "[SKIP] ct_taint_test: build/alien-compiler not found") 0))

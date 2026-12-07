@@ -10,8 +10,8 @@
 ;;;   2. `alien-ir-verify --file` on each corpus file (AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR at -O1 and -O2).
 ;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [IRV=...] ./tests/compiler/t18c_fbip_join_airl_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

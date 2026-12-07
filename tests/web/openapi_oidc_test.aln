@@ -1,21 +1,21 @@
-;;; tests/web/openapi_oidc_test.aln -- Pure (--caps none --strict-types) unit + adversarial suite for exp.web.openapi
-;;; and exp.web.oidc (XSS / code injection in generated artifacts, OIDC mix-up, downgrade, alg=none, alg confusion,
+;;; tests/web/openapi_oidc_test.aln -- Pure (--caps none --strict-types) unit + adversarial suite for web.openapi
+;;; and web.oidc (XSS / code injection in generated artifacts, OIDC mix-up, downgrade, alg=none, alg confusion,
 ;;; duplicate JSON keys, audience/azp, nonce, state, temporal claims, PKCE, the custom signature verifier hook and
-;;; live ES256 / EdDSA JWKS verification with real exp.webauth signers).
+;;; live ES256 / EdDSA JWKS verification with real webauth signers).
 ;;; Run with:
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/openapi_oidc_test.aln --run main
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/openapi_oidc_test.aln --run main
 
 (import result :as res)
-(import exp.json :as json)
-(import exp.crypto :as crypto)
-(import exp.webauth :as webauth)
-(import exp.x509_crypto :as xc)
-(import exp.web.types :as wt)
-(import exp.web.html :as html)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.openapi :as oa)
-(import exp.web.oidc :as oidc)
+(import json :as json)
+(import crypto :as crypto)
+(import webauth :as webauth)
+(import x509_crypto :as xc)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.rpc_dsl :as rpc)
+(import web.openapi :as oa)
+(import web.oidc :as oidc)
 
 ;; ---------------------------------------------------------------------------
 ;; Shared helpers & fixtures
@@ -45,7 +45,7 @@
 (def- ok-str ((label str) (r (res/Result str str))) -> str
   (match r ((res/Ok s) s) ((res/Err e) (error (cat "FAIL: " label ": " e)))))
 
-;; True iff s parses with exp.json/parse-unique as an object.
+;; True iff s parses with json/parse-unique as an object.
 (def- strict-json-object-p ((s str)) -> bool
   (let ((p (json/parse-unique s)))
     (and (car p) (mapp (cdr p)))))
@@ -100,7 +100,7 @@
 (def- verify-hs ((tok str) (cfg oidc/OidcVerifyCfg)) -> (res/Result oidc/OidcIdTokenClaims str)
   (oidc/oidc-verify-id-token tok (oidc/OidcKeyHs256 (hkey)) cfg))
 
-;; Sign claims with HS256 through exp.webauth.
+;; Sign claims with HS256 through webauth.
 (def- sign-hs ((payload str)) -> str
   (ok-str "sign-hs256" (webauth/jwt-sign-hs256 (hkey) payload)))
 
@@ -530,7 +530,7 @@
 (def- evil () -> str
   "*/ alert(1) /* \n</script><img src=x onerror=alert(1)> `${x}` \"' \\ ) (def evil () 1) ;")
 
-;; A compiled (defservice ...)-style RPC service via exp.web.rpc_dsl.
+;; A compiled (defservice ...)-style RPC service via web.rpc_dsl.
 (def- rpc-service () -> (rpc/RpcService !pure)
   (match (rpc/rpc-service-build "acme.v1" "Accounts"
            (list (rpc/make-rpcmethod 1 "get-account" (rpc/RpcUnary) (rpc/AuthRead) 2000 t
@@ -726,7 +726,7 @@
       (chk "val-schema-name" (equal (oa/openapi-schema-name "Record") "Record_")))))
 
 ;; ---------------------------------------------------------------------------
-;; 8. Adversarial review regressions (H1, L6, L7: exp.web.oidc)
+;; 8. Adversarial review regressions (H1, L6, L7: web.oidc)
 ;; ---------------------------------------------------------------------------
 
 ;; H1: one webauth verification honoring the 16 KiB cap and 0..300 s leeway; L6: typ allowlist and x5c; L7: ';'
@@ -784,7 +784,7 @@
   (hs256-raw (hkey) h (good-claims)))
 
 ;; ---------------------------------------------------------------------------
-;; 9. Adversarial review regressions (H2, M3, M4, M5, L8, L9: exp.web.openapi)
+;; 9. Adversarial review regressions (H2, M3, M4, M5, L8, L9: web.openapi)
 ;; ---------------------------------------------------------------------------
 
 ;; Minimal spec with one server, one schema list and one route list.
@@ -981,7 +981,7 @@
 (def- es1 ((c str)) -> str
   (es-sign-hdr (es-priv-a) (jhdr "ES256" "ec-1") c))
 
-;; Positive paths: real exp.webauth signers against single-key and multi-key JWKS, parsed and JSON variants.
+;; Positive paths: real webauth signers against single-key and multi-key JWKS, parsed and JSON variants.
 (def- test-jwks-positive () -> bool
   (let* ((es-one (jwks-of (list (es-jwk (es-priv-a) nil))))
          (ed-one (jwks-of (list (ed-jwk (ed-seed-a) nil))))

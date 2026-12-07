@@ -4,7 +4,7 @@
 (module os_snapshot
   (export os-valid-snapshot-p)
 
-  (import exp.json :as json)
+  (import json :as json)
   (import os_kernel :as k)
 
   ;; Keep counters in the range understood by the pure demo kernel.

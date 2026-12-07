@@ -9,13 +9,13 @@
 ;;;   decode B=1,8,32 at S_kv=512 (tok/s, ms/tok)
 ;;;   prefill S=128,512 (tok/s, TTFT ms)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_flash_attn :as fa)
-(import exp.ml.math_pure :as mp)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_flash_attn :as fa)
+(import ml.math_pure :as mp)
 
 ;; Unwraps (ok . v) or aborts with contextual diagnostics.
 (def- must ((ctx str) (r (pair sym any))) -> any !io

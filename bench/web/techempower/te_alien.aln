@@ -1,17 +1,17 @@
-;;; TechEmpower-style HTTP/1.1 over volatile AlienDB storage. Both tables are seeded by one exp.db.store MVCC commit.
-;;; Fortunes are read from that immutable snapshot. World is copied into exp.db.dense tables: the native main thread
+;;; TechEmpower-style HTTP/1.1 over volatile AlienDB storage. Both tables are seeded by one db.store MVCC commit.
+;;; Fortunes are read from that immutable snapshot. World is copied into db.dense tables: the native main thread
 ;;; owns the authoritative copy and commits every update batch, and four replica actors serve reads. A committed batch
 ;;; is enqueued at every replica before its client is answered, so any read that starts after a response sees it.
 (import result :as res)
 (import acr_net :as net)
-(import exp.db.store :as db)
-(import exp.db.types :as dt)
-(import exp.json :as json)
-(import exp.db.dense :as dense)
-(import exp.web.html :as html)
-(import exp.web.router :as wr)
-(import exp.web.server :as srv)
-(import exp.web.types :as wt)
+(import db.store :as db)
+(import db.types :as dt)
+(import json :as json)
+(import db.dense :as dense)
+(import web.html :as html)
+(import web.router :as wr)
+(import web.server :as srv)
+(import web.types :as wt)
 
 ;; Connection actors have at most one outstanding World operation; replicas also receive committed batches.
 (data Reply (WorldRow (id i64) (value i64)) (WorldRows (packed str)) (WriteFailed))

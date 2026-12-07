@@ -1,0 +1,15 @@
+;;; Pins the library benchmark median across odd/even splits and f64 special values.
+
+(import bench :as bench)
+
+;; Verifies exact BigInt averaging and propagation of NaN and infinity.
+(def main () -> str
+  (let ((mid (f64 (bench/median-f64 (list 3.0 (f64/ 0.0 0.0) 2.0 1.0))))
+        (inf (f64/ 1.0 0.0)))
+    (if (and (equal (bench/median-i64 '(1152921504606846976 -1152921504606846976 7 9)) 8)
+             (f64= (bench/median-f64 '(9.0 2.0 6.0 11.0 8.0)) 8.0)
+             (f64= (bench/median-f64 '(9.0 2.0 6.0 11.0)) 7.5)
+             (not (f64= mid mid))
+             (f64= (bench/median-f64 (list inf 2.0 inf)) inf))
+      "ALL_TESTS_PASSED"
+      (error "median regression"))))

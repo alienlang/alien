@@ -1,6 +1,6 @@
 /*
  * ext/touch/core/am_reconcile.c -- Keyed reconciler and canonical AMBP v1
- * emitter for AlienTouch (EXP-TOUCH 3.1, 4.2, 4.3).
+ * emitter for AlienTouch (TOUCH 3.1, 4.2, 4.3).
  *
  * Matches the staged flat tree (tree_snapshot[1 - tree_active]) against the
  * committed one by (kind, key[, field_id | list_id]) under matched parents,

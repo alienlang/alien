@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Regression coverage for the formatter, renderer and runner hot paths.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Print a named regression result without losing subsequent checks on failure.
 (def- tp-check ((ok bool) (name str)) -> bool !io
@@ -162,7 +162,7 @@
          (rc-clean (sh/exec-cmd (list fmt "--check" big-clean) ""))
          (rc-dirty (sh/exec-cmd (list fmt big-dirty) ""))
          (rc-bad (sh/exec-cmd (list fmt big-bad) ""))
-         (rc-r29 (sh/exec-cmd (list render "--lang" "cpp" "--file" "lib/exp/ml/tensor.aln") ""))
+         (rc-r29 (sh/exec-cmd (list render "--lang" "cpp" "--file" "lib/ml/tensor.aln") ""))
          (rc-ev (sh/exec-cmd (list eval-bin "--eval-file" "tests/regress/neon_r12_tools_eval_shadow.aln" "--call" "main") ""))
          (air-mod
            (cat "(air-module r12\n"

@@ -4,8 +4,8 @@
 ;;; AES-128/256-GCM, ChaCha20-Poly1305, SHA-256, SHA-512, SHA3-256, X25519, Ed25519, ECDSA P-256, ML-KEM-768, ML-DSA-65.
 ;;; Usage: ./bench/crypto/run.aln <scratch-dir> <cpu-pin> [rounds]
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Resolve an optional external tool from an environment override or PATH.
 (def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)

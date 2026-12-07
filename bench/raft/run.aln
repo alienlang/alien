@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;; Cross-language throughput benchmark runner for exp.raft: in-memory 3-node Raft cluster
+;; Cross-language throughput benchmark runner for raft: in-memory 3-node Raft cluster
 ;; committing 100,000 log entries (AppendEntries + CRC-32 wire encode/decode + quorum ack +
 ;; commit + apply + deterministic commit-log SHA-256), comparing Alien -O2 against C -O3,
 ;; Rust -O, Go, Node, and Python. Every arm's full canonical commit-log SHA-256 must match the
@@ -7,10 +7,10 @@
 ;; measured with wait4 (wall, CPU, peak RSS) plus in-process best kernel time, recording uptime
 ;; before and after.
 ;; Usage: bench/raft/run.aln [--entries N] [--rounds R] [--reps K] [--cpu LIST] [--out FILE]
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as s)
+(import bench :as bench)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
 
 ;; Descriptor for one language comparator arm in the benchmark suite.
 (struct Arm (name str) (argv (list str)) (missing str) (version str) (reps-div i64))

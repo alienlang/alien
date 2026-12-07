@@ -1,6 +1,6 @@
 ;;; bench/ml/bench_cr9_bf16_fullmodel.aln -- CR9-W1 A100 benchmark: full-model BF16 vs FP32 RecSys graphs.
 ;;;
-;;; The three models of exp.ml.bf16_lower compile with ml-plan-compile! on one CUDA daemon (PLAN_RUN steps auto-
+;;; The three models of ml.bf16_lower compile with ml-plan-compile! on one CUDA daemon (PLAN_RUN steps auto-
 ;;; captured into CUDA Graphs, ALIEN_ML_PLAN_CGRAPH=1, for both precisions):
 ;;;   dlrm     DLRM, B 4096, 13 dense -> 512 -> 256 -> 128, 8 tables x 100k rows x 128 (one TBE_FWD, 4 ids per bag),
 ;;;            dot interaction, over arch 1024 -> 1024 -> 512 -> 256 -> 1 (BF16: bf16-resident table)
@@ -18,15 +18,15 @@
 ;;;      (steps per measurement, default 20), ALIEN_BENCH_PARTS (comma list of dlrm, mtml, session; default all),
 ;;;      ALIEN_BENCH_OUT (optional JSON results path).
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.recsys :as rec)
-(import exp.ml.exec_rt :as xr)
-(import exp.ml.bf16_lower :as bl)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.recsys :as rec)
+(import ml.exec_rt :as xr)
+(import ml.bf16_lower :as bl)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (pass bool)) -> bool

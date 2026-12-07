@@ -1929,6 +1929,139 @@ theorem aAllMapPairs_mono (P Q : AVal -> Bool) (h : ∀ x, P x = true → Q x = 
 theorem aAllMapVals_mono (P Q : AVal -> Bool) (h : ∀ x, P x = true → Q x = true) (m : AVal)
     (hm : aAllMapVals P m = true) : aAllMapVals Q m = true := by
   cases m with | map kvs => exact aAllMapPairs_mono P Q h kvs hm | _ => simp [aAllMapVals] at hm
+@[simp] def aVecAppend : AVal -> AVal -> AVal
+  | AVal.vec xs, AVal.vec ys => if xs.length + ys.length ≤ 33554432 then AVal.vec (xs ++ ys) else AVal.err "oob"
+  | AVal.i64vec xs, AVal.i64vec ys => if xs.length + ys.length ≤ 33554432 then AVal.i64vec (xs ++ ys) else AVal.err "oob"
+  | AVal.i32vec xs, AVal.i32vec ys => if xs.length + ys.length ≤ 134217724 then AVal.i32vec (xs ++ ys) else AVal.err "oob"
+  | AVal.u8vec xs, AVal.u8vec ys => if xs.length + ys.length ≤ 268435456 then AVal.u8vec (xs ++ ys) else AVal.err "oob"
+  | AVal.f32vec xs, AVal.f32vec ys => if xs.length + ys.length ≤ 134217724 then AVal.f32vec (xs ++ ys) else AVal.err "oob"
+  | AVal.f64vec xs, AVal.f64vec ys => if xs.length + ys.length ≤ 33554432 then AVal.f64vec (xs ++ ys) else AVal.err "oob"
+  | _, _ => AVal.err "type"
+@[simp] def aVecPush : AVal -> AVal -> AVal
+  | AVal.vec xs, x => if xs.length + 1 ≤ 33554432 then AVal.vec (xs ++ [x]) else AVal.err "oob"
+  | AVal.i64vec xs, AVal.int n =>
+    if -9223372036854775808 ≤ n ∧ n ≤ 9223372036854775807 then
+      if xs.length + 1 ≤ 33554432 then AVal.i64vec (xs ++ [n]) else AVal.err "oob"
+    else AVal.err "type"
+  | AVal.i32vec xs, AVal.int n =>
+    if -2147483648 ≤ n ∧ n ≤ 2147483647 then
+      if xs.length + 1 ≤ 134217724 then AVal.i32vec (xs ++ [n]) else AVal.err "oob"
+    else AVal.err "i32-range"
+  | AVal.u8vec xs, AVal.int n =>
+    if 0 ≤ n ∧ n ≤ 255 then
+      if xs.length + 1 ≤ 268435456 then AVal.u8vec (xs ++ [n]) else AVal.err "oob"
+    else AVal.err "u8-range"
+  | AVal.f32vec xs, x =>
+    if aIsNum x then
+      if xs.length + 1 ≤ 134217724 then AVal.f32vec (xs ++ [aValToF32Bits x]) else AVal.err "oob"
+    else AVal.err "type"
+  | AVal.f64vec xs, x =>
+    if aIsNum x then
+      if xs.length + 1 ≤ 33554432 then AVal.f64vec (xs ++ [aValToF64Bits x]) else AVal.err "oob"
+    else AVal.err "type"
+  | _, _ => AVal.err "type"
+@[simp] def aVecSub : AVal -> AVal -> AVal -> AVal
+  | AVal.vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.i64vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.i64vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.i32vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.i32vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.u8vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.u8vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.f32vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.f32vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.f64vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.f64vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | _, _, _ => AVal.err "type"
+@[simp] def aVecTake (v k : AVal) : AVal := aVecSub v (AVal.int 0) k
+@[simp] def aVecDrop (v k : AVal) : AVal := aVecSub v k (aLen v)
+@[simp] def aVecTail (v : AVal) : AVal := aVecSub v (AVal.int 1) (aLen v)
+theorem aVecAppend_vec_len (xs ys : List AVal) (h : xs.length + ys.length ≤ 33554432) :
+    aLen (aVecAppend (AVal.vec xs) (AVal.vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by
+  simp [aVecAppend, h, aLen]
+theorem aVecAppend_i64_len (xs ys : List Int) (h : xs.length + ys.length ≤ 33554432) :
+    aLen (aVecAppend (AVal.i64vec xs) (AVal.i64vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by
+  simp [aVecAppend, h, aLen]
+theorem aVecAppend_i32_len (xs ys : List Int) (h : xs.length + ys.length ≤ 134217724) :
+    aLen (aVecAppend (AVal.i32vec xs) (AVal.i32vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by
+  simp [aVecAppend, h, aLen]
+theorem aVecAppend_u8_len (xs ys : List Int) (h : xs.length + ys.length ≤ 268435456) :
+    aLen (aVecAppend (AVal.u8vec xs) (AVal.u8vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by
+  simp [aVecAppend, h, aLen]
+theorem aVecPush_vec_len (xs : List AVal) (x : AVal) (h : xs.length + 1 ≤ 33554432) :
+    aLen (aVecPush (AVal.vec xs) x) = AVal.int (Int.ofNat xs.length + 1) := by
+  simp [aVecPush, h, aLen]
+theorem aVecPush_i64_len (xs : List Int) (n : Int)
+    (hr : -9223372036854775808 ≤ n ∧ n ≤ 9223372036854775807) (h : xs.length + 1 ≤ 33554432) :
+    aLen (aVecPush (AVal.i64vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by
+  simp [aVecPush, hr, h, aLen]
+theorem aVecPush_i32_len (xs : List Int) (n : Int)
+    (hr : -2147483648 ≤ n ∧ n ≤ 2147483647) (h : xs.length + 1 ≤ 134217724) :
+    aLen (aVecPush (AVal.i32vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by
+  simp [aVecPush, hr, h, aLen]
+theorem aVecPush_u8_len (xs : List Int) (n : Int)
+    (hr : 0 ≤ n ∧ n ≤ 255) (h : xs.length + 1 ≤ 268435456) :
+    aLen (aVecPush (AVal.u8vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by
+  simp [aVecPush, hr, h, aLen]
+theorem aVecSub_vec_len (xs : List AVal) (lo hi : Int)
+    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :
+    aLen (aVecSub (AVal.vec xs) (AVal.int lo) (AVal.int hi)) = AVal.int (hi - lo) := by
+  simp only [Int.ofNat_eq_natCast] at h; simp [aVecSub, h, aLen]; omega
+theorem aVecSub_i64_len (xs : List Int) (lo hi : Int)
+    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :
+    aLen (aVecSub (AVal.i64vec xs) (AVal.int lo) (AVal.int hi)) = AVal.int (hi - lo) := by
+  simp only [Int.ofNat_eq_natCast] at h; simp [aVecSub, h, aLen]; omega
+def aVecAppendChecked {α : Type} (cap : Int) (xs ys : List α)
+    (_h_size : Int.ofNat xs.length + Int.ofNat ys.length ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs ++ ys
+@[simp] theorem aVecAppendChecked_length {α : Type} (cap : Int) (xs ys : List α)
+    (h : Int.ofNat xs.length + Int.ofNat ys.length ≤ cap) :
+    (aVecAppendChecked cap xs ys h).length = xs.length + ys.length := by
+  simp [aVecAppendChecked]
+def aVecPushChecked {α : Type} (cap : Int) (xs : List α) (x : α)
+    (_h_size : Int.ofNat xs.length + 1 ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs ++ [x]
+@[simp] theorem aVecPushChecked_length {α : Type} (cap : Int) (xs : List α) (x : α)
+    (h : Int.ofNat xs.length + 1 ≤ cap) :
+    (aVecPushChecked cap xs x h).length = xs.length + 1 := by
+  simp [aVecPushChecked]
+def aVecPushIntChecked (cap lo hi : Int) (xs : List Int) (x : Int)
+    (_h_size : Int.ofNat xs.length + 1 ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega))
+    (_h_elem : lo ≤ x ∧ x ≤ hi := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List Int :=
+  xs ++ [x]
+@[simp] theorem aVecPushIntChecked_length (cap lo hi : Int) (xs : List Int) (x : Int)
+    (hs : Int.ofNat xs.length + 1 ≤ cap) (he : lo ≤ x ∧ x ≤ hi) :
+    (aVecPushIntChecked cap lo hi xs x hs he).length = xs.length + 1 := by
+  simp [aVecPushIntChecked]
+def aVecSubChecked {α : Type} (xs : List α) (lo hi : Int)
+    (_h_bounds : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  (xs.drop lo.toNat).take (hi - lo).toNat
+@[simp] theorem aVecSubChecked_length {α : Type} (xs : List α) (lo hi : Int)
+    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :
+    (aVecSubChecked xs lo hi h).length = (hi - lo).toNat := by
+  simp only [aVecSubChecked, List.length_take, List.length_drop]; simp only [Int.ofNat_eq_natCast] at *; omega
+def aVecTakeChecked {α : Type} (xs : List α) (k : Int)
+    (_h_bounds : 0 ≤ k ∧ k ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs.take k.toNat
+@[simp] theorem aVecTakeChecked_length {α : Type} (xs : List α) (k : Int)
+    (h : 0 ≤ k ∧ k ≤ Int.ofNat xs.length) :
+    (aVecTakeChecked xs k h).length = k.toNat := by
+  simp only [aVecTakeChecked, List.length_take]; simp only [Int.ofNat_eq_natCast] at *; omega
+def aVecDropChecked {α : Type} (xs : List α) (k : Int)
+    (_h_bounds : 0 ≤ k ∧ k ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs.drop k.toNat
+@[simp] theorem aVecDropChecked_length {α : Type} (xs : List α) (k : Int)
+    (h : 0 ≤ k ∧ k ≤ Int.ofNat xs.length) :
+    (aVecDropChecked xs k h).length = xs.length - k.toNat := by
+  simp only [aVecDropChecked, List.length_drop]
+def aVecTailChecked {α : Type} (xs : List α)
+    (_h_nonempty : 1 ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs.drop 1
+@[simp] theorem aVecTailChecked_length {α : Type} (xs : List α)
+    (h : 1 ≤ Int.ofNat xs.length) :
+    (aVecTailChecked xs h).length = xs.length - 1 := by
+  simp only [aVecTailChecked, List.length_drop]
 /-- Alien type: (w : Int) -> (i : Int) -> Int -/
 def poly1305_clamp_limb (__xal_var_w : AVal) (__xal_var_i : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_i) (aRet61 (if aTruth (aFxEq __xal_var_i (AVal.int 0)) then (aFxAnd __xal_var_w (AVal.int 67108863)) else (if aTruth (aFxEq __xal_var_i (AVal.int 1)) then (aFxAnd (aFxShr __xal_var_w (AVal.int 2)) (AVal.int 67108611)) else (if aTruth (aFxEq __xal_var_i (AVal.int 2)) then (aFxAnd (aFxShr __xal_var_w (AVal.int 4)) (AVal.int 67092735)) else (if aTruth (aFxEq __xal_var_i (AVal.int 3)) then (aFxAnd (aFxShr __xal_var_w (AVal.int 6)) (AVal.int 66076671)) else (aFxAnd (aFxShr __xal_var_w (AVal.int 8)) (AVal.int 1048575)))))))))

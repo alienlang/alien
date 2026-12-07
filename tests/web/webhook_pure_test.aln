@@ -4,9 +4,9 @@
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/webhook_pure_test.aln --run main
 
 (import result :as res)
-(import exp.cidr :as cidr)
-(import exp.web.webhook_core :as wh)
-(import exp.web.types :as wt)
+(import cidr :as cidr)
+(import web.webhook_core :as wh)
+(import web.types :as wt)
 
 ;; Fail loudly with a named label when an expectation is false.
 (def- chk ((label str) (ok bool)) -> bool

@@ -1,9 +1,9 @@
 ;;; Native-only statistical check of the executable's linked crypto entry points.
 ;;; Enable runtime --gc-stats and pin to an idle CPU; see tests/crypto/README.md.
 ;;; Pass -- --timing only on a native CPU. The default is functional smoke.
-(import exp.crypto :as c)
-(import exp.crypto_mlkem :as k)
-(import exp.crypto_sha3 :as s3)
+(import crypto :as c)
+(import crypto_mlkem :as k)
+(import crypto_sha3 :as s3)
 (import acr_tls :as tls)
 (import acr_quic_crypto :as quic)
 (import result :as r)

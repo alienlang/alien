@@ -1,18 +1,18 @@
-;;; tests/ml/m3a_autograd_test.aln -- M3a hard-gate test suite for exp.ml.autograd
+;;; tests/ml/m3a_autograd_test.aln -- M3a hard-gate test suite for ml.autograd
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m3a_autograd_test.aln --run main
 
-(import exp.sjson :as sjson)
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.shape :as shx)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
+(import sjson :as sjson)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.shape :as shx)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and evaluation helpers

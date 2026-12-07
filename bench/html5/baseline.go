@@ -1,7 +1,7 @@
 // Go stdlib baseline for bench/html5: parse, 200 querySelectorAll queries, and allowlist sanitize + serialize.
 // Implements the benchmark document profile (well-formed HTML5 with explicit end tags, raw-text script/style/
 // iframe, RCDATA title/textarea, named and numeric character references) with an arena DOM, a right-to-left CSS
-// selector matcher and the same allowlist rules as exp.html5_sanitize (port of baseline.c).
+// selector matcher and the same allowlist rules as html5_sanitize (port of baseline.c).
 // Usage: baseline <dir> <parse|query|sanitize> <verify|time>
 package main
 

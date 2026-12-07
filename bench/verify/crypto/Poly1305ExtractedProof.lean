@@ -3,7 +3,7 @@ import Poly1305Proofs
 
 /-
   Poly1305ExtractedProof: proofs about the alien-lean extraction of the Poly1305 5 x 26-bit limb arithmetic of
-  lib/exp/crypto.aln (`Poly1305Extracted.lean`: `poly1305-clamp-limb`, `poly1305-mulred-limb`,
+  lib/crypto.aln (`Poly1305Extracted.lean`: `poly1305-clamp-limb`, `poly1305-mulred-limb`,
   `poly1305-freeze-limb`), stated directly over the extracted `_typed` definitions and their 61-bit fixnum
   operations. `poly1305-mulred-limb` is the `poly1305-mulred` macro body that the full-block loop
   (`poly1305-step16` in `poly1305-fast`) expands inline, so the theorems cover the hot loop's arithmetic.

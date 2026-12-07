@@ -1,5 +1,5 @@
 ;;; examples/alienpic/playground/ml_wasm.aln -- Browser wasm32-web Alien-ML Training & Inference Engine
-;;; Runs real pure Alien-ML (exp.ml.{tensor,ops,autograd,nn,optim,recsys,recsys_models,math_pure})
+;;; Runs real pure Alien-ML (ml.{tensor,ops,autograd,nn,optim,recsys,recsys_models,math_pure})
 ;;; and ALNM1 kind=1 binary checkpoints directly inside playground_ml_worker.mjs:
 ;;;   - Live model.aln parser & bounds validator (matching ALNM1 metadata bounds)
 ;;;   - Real reverse-mode AD mini-batch training steps (DCNv2 / MLP / Linear + AdamW / SGD)
@@ -8,16 +8,16 @@
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alienpic_ml.wasm
 
 (import result :as res)
-(import exp.crypto :as crypto)
-(import exp.json :as json)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
+(import crypto :as crypto)
+(import json :as json)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
 (import alnm_codec :as alnm)
 
 ;; Hard request envelope cap (16 MiB).
@@ -501,7 +501,7 @@
                       ",\"bytes\":" (str (len raw)) "}")
                  out-buf out-cap)))))))))
 
-;; Run 1 real exp.ml.autograd mini-batch step on both engagement & virality models, returning updated ALNM1 pack.
+;; Run 1 real ml.autograd mini-batch step on both engagement & virality models, returning updated ALNM1 pack.
 (def ml-train-step ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1

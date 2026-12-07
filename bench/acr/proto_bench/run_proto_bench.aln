@@ -19,9 +19,9 @@
 ;;; A partial run (ONLY, LANGS or a skipped arm) writes results.partial.json
 ;;; unless OUT_JSON is set. Optional tools are preflighted: a missing one prints "[SKIP] <check>: <tool> not
 ;;; found" and its arms are recorded as skipped, never as passing.
-(import exp.str :as s)
-(import exp.sjson :as j)
-(import exp.sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import sh :as sh)
 
 ;; Runner configuration resolved once from the environment and the host.
 (struct Cfg

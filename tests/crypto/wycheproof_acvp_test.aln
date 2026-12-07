@@ -1,10 +1,10 @@
 ;;; Curated Wycheproof-style edge classes, RFC known answers, and FIPS 203
 ;;; validation checks. These are self-contained fixtures, not an ACVP certificate
 ;;; or a claim to run the full upstream Wycheproof corpus.
-(import exp.crypto :as c)
-(import exp.asn1 :as der)
-(import exp.crypto_mlkem :as k)
-(import exp.crypto_sha3 :as s3)
+(import crypto :as c)
+(import asn1 :as der)
+(import crypto_mlkem :as k)
+(import crypto_sha3 :as s3)
 (import acr_tls :as tls)
 (import result :as r)
 

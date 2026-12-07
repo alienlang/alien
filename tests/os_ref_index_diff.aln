@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
-;;; tests/os_ref_index_diff.aln -- Reproducible differential runner for exp.os_ref vs indexed W6-B
+;;; tests/os_ref_index_diff.aln -- Reproducible differential runner for os_ref vs indexed W6-B
 ;;; Extracts the pre-index baseline from git history into a temporary staging tree (zero duplicated
 ;;; baseline in git), compiles a single native -O2 lockstep binary against the candidate lib tree,
 ;;; and verifies 0 diffs across targeted edge-case scenarios plus 100,000 randomized operations, checking the
 ;;; candidate's held-frame index against a rebuild after every transition.
 ;;; Default base 12edc5a6a is the pre-index kernel; candidate defaults to the current lib tree.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 (export xa-cli-main)
 
 ;; Run a bounded external command and return stdout, aborting on failure.
@@ -16,30 +16,38 @@
     (if (fx= (at res 0) 0) (at res 1)
       (error (cat "command failed (" (str (at res 0)) "): " (str argv) "\n" (at res 1) (at res 2))))))
 
-;; Read one baseline file from either `--base-lib` or `git show <base-rev>:lib/exp/<name>`.
-(def- load-base-src ((base-rev str) (base-lib str) (name str)) -> str (!fs-ro !exec)
-  (if (not (equal base-lib ""))
-    (read-file (cat base-lib "/exp/" name))
-    (run 30 (list "git" "show" (cat base-rev ":lib/exp/" name)))))
+;; Strip legacy `exp.` module/import prefixes from historical git revisions before the lib/ flatten.
+(def- strip-legacy-exp ((src str)) -> str
+  (s/replace-all (s/replace-all src "(module exp." "(module ") "(import exp." "(import "))
 
-;; Rewrite module and internal import names of the baseline triad into `exp.os_ref*_base`.
+;; Read one baseline file from `--base-lib` or `git show <base-rev>:lib/<name>` (falling back to historical `lib/exp/`).
+(def- load-base-src ((base-rev str) (base-lib str) (name str)) -> str (!fs-ro !exec)
+  (strip-legacy-exp
+    (if (not (equal base-lib ""))
+      (let ((p (cat base-lib "/" name)))
+        (read-file (if (sh/file-p p) p (cat base-lib "/exp/" name))))
+      (let ((r (sh/exec-timeout 30 nil (list "git" "show" (cat base-rev ":lib/" name)) nil)))
+        (if (fx= (at r 0) 0) (at r 1)
+          (run 30 (list "git" "show" (cat base-rev ":lib/exp/" name))))))))
+
+;; Rewrite module and internal import names of the baseline triad into `os_ref*_base`.
 (def- rename-base-src ((src str) (name str)) -> str
   (let* ((s0 (cond ((equal name "os_ref.aln")
-                    (s/replace-all (s/replace-all src "(module exp.os_ref\n" "(module exp.os_ref_base\n")
-                                   "(module exp.os_ref " "(module exp.os_ref_base "))
+                    (s/replace-all (s/replace-all src "(module os_ref\n" "(module os_ref_base\n")
+                                   "(module os_ref " "(module os_ref_base "))
                    ((equal name "os_ref_ipc.aln")
-                    (s/replace-all (s/replace-all src "(module exp.os_ref_ipc\n" "(module exp.os_ref_ipc_base\n")
-                                   "(module exp.os_ref_ipc " "(module exp.os_ref_ipc_base "))
+                    (s/replace-all (s/replace-all src "(module os_ref_ipc\n" "(module os_ref_ipc_base\n")
+                                   "(module os_ref_ipc " "(module os_ref_ipc_base "))
                    ((equal name "os_ref_life.aln")
-                    (s/replace-all (s/replace-all src "(module exp.os_ref_life\n" "(module exp.os_ref_life_base\n")
-                                   "(module exp.os_ref_life " "(module exp.os_ref_life_base "))
+                    (s/replace-all (s/replace-all src "(module os_ref_life\n" "(module os_ref_life_base\n")
+                                   "(module os_ref_life " "(module os_ref_life_base "))
                    (t src)))
-         (s1 (s/replace-all (s/replace-all s0 "(import exp.os_ref " "(import exp.os_ref_base ")
-                            "(import exp.os_ref)" "(import exp.os_ref_base)"))
-         (s2 (s/replace-all (s/replace-all s1 "(import exp.os_ref_ipc " "(import exp.os_ref_ipc_base ")
-                            "(import exp.os_ref_ipc)" "(import exp.os_ref_ipc_base)")))
-    (s/replace-all (s/replace-all s2 "(import exp.os_ref_life " "(import exp.os_ref_life_base ")
-                   "(import exp.os_ref_life)" "(import exp.os_ref_life_base)")))
+         (s1 (s/replace-all (s/replace-all s0 "(import os_ref " "(import os_ref_base ")
+                            "(import os_ref)" "(import os_ref_base)"))
+         (s2 (s/replace-all (s/replace-all s1 "(import os_ref_ipc " "(import os_ref_ipc_base ")
+                            "(import os_ref_ipc)" "(import os_ref_ipc_base)")))
+    (s/replace-all (s/replace-all s2 "(import os_ref_life " "(import os_ref_life_base ")
+                   "(import os_ref_life)" "(import os_ref_life_base)")))
 
 ;; Lowercase ASCII letters in `text` so even escaped uppercase module symbols are caught.
 (def- ascii-lower-loop ((text str) (i i64) (acc (list str))) -> str
@@ -54,12 +62,12 @@
 (def- ascii-lower ((text str)) -> str
   (ascii-lower-loop text 0 nil))
 
-;; True when `mod-name` is an unsuffixed `exp.os_ref` or `exp.os_ref_*` module reference.
+;; True when `mod-name` is an unsuffixed `os_ref` or `os_ref_*` module reference.
 (def- unsuffixed-os-ref-p ((mod-name str)) -> bool
-  (and (or (equal mod-name "exp.os_ref") (s/starts-with mod-name "exp.os_ref_"))
+  (and (or (equal mod-name "os_ref") (s/starts-with mod-name "os_ref_"))
        (not (s/ends-with mod-name "_base"))))
 
-;; Recursively reject any unsuffixed `(import exp.os_ref...)` form in a parsed AST.
+;; Recursively reject any unsuffixed `(import os_ref...)` form in a parsed AST.
 (def- check-base-imports ((forms (list any)) (file str)) -> nil
   (if (null forms) nil
     (let ((f (car forms)))
@@ -91,14 +99,14 @@
   (let ((parts (s/split-char path "/")))
     (if (null parts) path (car (reverse parts)))))
 
-;; Copy a list of support modules from `cand-lib/exp` into `dst-exp`.
+;; Copy a list of support modules from `cand-lib` into `dst-lib`.
 (def- copy-fixed ((cand-exp str) (dst-exp str) (names (list str))) -> nil (!fs-ro !fs)
   (if (null names) nil
     (progn
       (copy-file (cat cand-exp "/" (car names)) (cat dst-exp "/" (car names)))
       (copy-fixed cand-exp dst-exp (cdr names)))))
 
-;; Copy all candidate `os_ref*.aln` modules (including `os_ref_index.aln`) into `dst-exp`.
+;; Copy all candidate `os_ref*.aln` modules (including `os_ref_index.aln`) into `dst-lib`.
 (def- copy-cand-os-ref ((paths (list str)) (dst-exp str)) -> nil (!fs-ro !fs)
   (if (null paths) nil
     (let* ((p (s/trim (car paths))) (bn (base-name p)))
@@ -110,13 +118,13 @@
 ;; trap additionally requires its maintained held-frame index (whenever one is attached) to equal a rebuild
 ;; after every transition, and a post-suite probe fails closed if the candidate stops maintaining that index.
 (def- driver-source () -> str
-  (cat "(import exp.os_ref_base :as rb)\n"
-       "(import exp.os_ref_life_base :as lb)\n"
-       "(import exp.os_ref :as rc)\n"
-       "(import exp.os_ref_life :as lc)\n"
-       "(import exp.os_ref_index :as ci)\n"
-       "(import exp.os_sys :as y)\n"
-       "(import exp.str :as s)\n"
+  (cat "(import os_ref_base :as rb)\n"
+       "(import os_ref_life_base :as lb)\n"
+       "(import os_ref :as rc)\n"
+       "(import os_ref_life :as lc)\n"
+       "(import os_ref_index :as ci)\n"
+       "(import os_sys :as y)\n"
+       "(import str :as s)\n"
        "(import os_ref_index_diff_core :as core)\n"
        "(export xa-cli-main)\n\n"
        "(def- print-stats ((ks (list str)) (m (map str i64))) -> nil !io\n"
@@ -163,21 +171,20 @@
 (def- stage-and-run ((work str) (opts (map str any))) -> i64 (!fs-ro !fs !exec !io)
   (let* ((base-rev (get opts "base_rev")) (base-lib (get opts "base_lib"))
          (cand-lib (get opts "cand_lib")) (ops (get opts "ops")) (seed (get opts "seed"))
-         (lib-dir (cat work "/lib")) (exp-dir (cat lib-dir "/exp"))
-         (cand-exp (cat cand-lib "/exp")))
-    (if (not (sh/mkdir-p exp-dir)) (error (cat "failed to create " exp-dir)))
-    (copy-fixed cand-exp exp-dir '("str.aln" "json.aln" "json_scan.aln" "os_sys.aln" "os_vfs.aln"))
-    (let ((found (s/split-lines (run 15 (list "find" cand-exp "-maxdepth" "1" "-type" "f" "-name" "os_ref*.aln")))))
-      (copy-cand-os-ref found exp-dir))
-    (write-file (cat exp-dir "/os_ref_base.aln")
+         (lib-dir (cat work "/lib")))
+    (if (not (sh/mkdir-p lib-dir)) (error (cat "failed to create " lib-dir)))
+    (copy-fixed cand-lib lib-dir '("str.aln" "json.aln" "json_scan.aln" "os_sys.aln" "os_vfs.aln"))
+    (let ((found (s/split-lines (run 15 (list "find" cand-lib "-maxdepth" "1" "-type" "f" "-name" "os_ref*.aln")))))
+      (copy-cand-os-ref found lib-dir))
+    (write-file (cat lib-dir "/os_ref_base.aln")
                 (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref.aln") "os_ref.aln")
-                                 "os_ref.aln" "exp.os_ref_base"))
-    (write-file (cat exp-dir "/os_ref_ipc_base.aln")
+                                 "os_ref.aln" "os_ref_base"))
+    (write-file (cat lib-dir "/os_ref_ipc_base.aln")
                 (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref_ipc.aln") "os_ref_ipc.aln")
-                                 "os_ref_ipc.aln" "exp.os_ref_ipc_base"))
-    (write-file (cat exp-dir "/os_ref_life_base.aln")
+                                 "os_ref_ipc.aln" "os_ref_ipc_base"))
+    (write-file (cat lib-dir "/os_ref_life_base.aln")
                 (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref_life.aln") "os_ref_life.aln")
-                                 "os_ref_life.aln" "exp.os_ref_life_base"))
+                                 "os_ref_life.aln" "os_ref_life_base"))
     (copy-file "tests/os_ref_index_diff_core.aln" (cat lib-dir "/os_ref_index_diff_core.aln"))
     (let ((drv-src (cat work "/diff_driver.aln")) (drv-bin (cat work "/diff_driver")))
       (write-file drv-src (driver-source))
