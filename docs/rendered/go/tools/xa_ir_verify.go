@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 13 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 14 fns, 0 structs | 8 effectful]
 // effects: sys-exec=1
 package alien
 
@@ -9,6 +9,7 @@ type AlPair struct {
 }
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -189,6 +190,7 @@ func xavPrintHelp() any {
 	print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
 	print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux")
 	print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
+	print("  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy")
 	print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
 	print("  --ct-check <fn>:<i,j,...>")
@@ -272,21 +274,22 @@ func xavDefaultCfg() XaiCfgMap {
 	m := map[any]any{}
 	m_2 := alPut(m, "file", nil)
 	m_3 := alPut(m_2, "air-file", nil)
-	m_4 := alPut(m_3, "check-encoder", nil)
-	m_5 := alPut(m_4, "self-test", nil)
-	m_6 := alPut(m_5, "compiler", nil)
-	m_7 := alPut(m_6, "jobs", 8)
-	m_8 := alPut(m_7, "verbose", nil)
-	m_9 := alPut(m_8, "strict-unpriv", nil)
-	m_10 := alPut(m_9, "arch", "x86-64")
-	m_11 := alPut(m_10, "help", nil)
-	m_12 := alPut(m_11, "ct-specs", nil)
-	m_13 := alPut(m_12, "ct-declass", nil)
-	m_14 := alPut(m_13, "ct-level", "both")
-	m_15 := alPut(m_14, "ct-leaf", nil)
-	m_16 := alPut(m_15, "ct-leaf-hex", nil)
-	m_17 := alPut(m_16, "leaves", nil)
-	return m_17
+	m_4 := alPut(m_3, "elf-mir", nil)
+	m_5 := alPut(m_4, "check-encoder", nil)
+	m_6 := alPut(m_5, "self-test", nil)
+	m_7 := alPut(m_6, "compiler", nil)
+	m_8 := alPut(m_7, "jobs", 8)
+	m_9 := alPut(m_8, "verbose", nil)
+	m_10 := alPut(m_9, "strict-unpriv", nil)
+	m_11 := alPut(m_10, "arch", "x86-64")
+	m_12 := alPut(m_11, "help", nil)
+	m_13 := alPut(m_12, "ct-specs", nil)
+	m_14 := alPut(m_13, "ct-declass", nil)
+	m_15 := alPut(m_14, "ct-level", "both")
+	m_16 := alPut(m_15, "ct-leaf", nil)
+	m_17 := alPut(m_16, "ct-leaf-hex", nil)
+	m_18 := alPut(m_17, "leaves", nil)
+	return m_18
 }
 
 // Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -355,10 +358,16 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "file", alHead(rem)))
 			}
 		} else if alEqual(a, "--air-file") {
-			if (rem == nil) {
-				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --air-file"}
+			if ((rem == nil) || alTruthy(alGet(cfg, "air-file"))) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "expected one --air-file <dump>"}
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "air-file", alHead(rem)))
+			}
+		} else if alEqual(a, "--verify-elf-mir") {
+			if ((rem == nil) || alTruthy(alGet(cfg, "elf-mir"))) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "expected one --verify-elf-mir <elf>"}
+			} else {
+				return xavParseArgsLoop(alTail(rem), alPut(cfg, "elf-mir", alHead(rem)))
 			}
 		} else if alEqual(a, "--ct-check") {
 			if (rem == nil) {
@@ -508,7 +517,41 @@ func xavRunCtMode(cfg XaiCfgMap, t0 any) int64 {
 	}
 }
 
-// Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes.
+// Dispatch binary binding before the dump-only and CT modes so it cannot accidentally report their PASS.
+// local
+// !caps: (!io !fs !exec !try)
+func xavRunElfMirMode(cfg XaiCfgMap, t0 any) int64 {
+	elf := alGet(cfg, "elf-mir")
+	mir := alGet(cfg, "air-file")
+	comp := alGet(cfg, "compiler")
+	if ((mir == nil) ||
+		(!(alEqual(alGet(cfg, "arch"), "x86-64"))) ||
+		alTruthy(alGet(cfg, "file")) ||
+		alTruthy(alGet(cfg, "check-encoder")) ||
+		alTruthy(alGet(cfg, "self-test")) ||
+		alTruthy(alGet(cfg, "ct-leaf")) ||
+		alTruthy(alGet(cfg, "ct-leaf-hex")) ||
+		alTruthy(alGet(cfg, "ct-specs"))) {
+		return xavErr("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
+	} else if (!alTruthy(xavExecutableP(comp))) {
+		return xavErr(alCat("encoder compiler not executable: ", comp))
+	} else {
+		td := xavMktempDir()
+		if (!alTruthy(alHead(td))) {
+			return xavErr(alTail(td))
+		} else {
+			err := xavElfBindFiles(elf, mir, comp, alTail(td))
+			return xavFinish(
+				alTail(td),
+				t0,
+				alEqual(err, ""),
+				func() any { if alEqual(err, "") { return "packed ELF text and jump-table bytes match verified MIR" }; return err }(),
+			)
+		}
+	}
+}
+
+// Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 func xaCliMain() any {
 	t0 := sysTimeNs()
@@ -519,6 +562,8 @@ func xaCliMain() any {
 		cfg := xavFillDefaults(alTail(pres))
 		if alTruthy(alGet(cfg, "help")) {
 			return xavPrintHelp()
+		} else if alTruthy(alGet(cfg, "elf-mir")) {
+			return xavRunElfMirMode(cfg, t0)
 		} else if (!(alGet(cfg, "ct-leaf") == nil)) {
 			if (!(alTruthy(xavFileExistsP(alGet(cfg, "ct-leaf"))))) {
 				return xavErr(alCat("ELF file not found: ", alGet(cfg, "ct-leaf")))
@@ -571,7 +616,21 @@ func xaCliMain() any {
 					td := alTail(tdRes)
 					if alTruthy(alGet(cfg, "self-test")) {
 						ok, msg := xavRunSelfTest(comp, td, alGet(cfg, "verbose"), alGet(cfg, "jobs"))
-						return xavFinish(td, t0, ok, msg)
+						sipErr := func() any { if alTruthy(ok) { return xavSipSelftest(comp, td) }; return "" }()
+						return xavFinish(
+							td,
+							t0,
+							alAnd(ok, func() any { return alEqual(sipErr, "") }),
+							func() any {
+								if (!alTruthy(ok)) {
+									return msg
+								} else if alEqual(sipErr, "") {
+									return alCat(msg, " elf_mir_binding=OK")
+								} else {
+									return alCat("ELF/MIR binding self-test: ", sipErr)
+								}
+							}(),
+						)
 					} else if alTruthy(alGet(cfg, "check-encoder")) {
 						ok, msg := xavRunCheckEncoder(comp, td)
 						return xavFinish(td, t0, ok, msg)

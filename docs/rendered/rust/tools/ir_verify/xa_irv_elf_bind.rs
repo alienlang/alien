@@ -1,0 +1,307 @@
+// [Alien pure view (rust) | 15 fns, 0 structs | 3 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Read a small unsigned ELF field after its enclosing header has been bounds checked.
+// local
+fn xav_elf_le(s: String, off: i64, n: i64, i: i64, acc: i64) -> i64 {
+    if (i == n) {
+        acc
+    } else {
+        xav_elf_le(s, off, n, al_wrap((i + 1)), (acc | al_wrap((al_at(s, al_wrap((off + i))) << (al_wrap((8 * i)) & 63)))))
+    }
+}
+
+/// Read an ELF64 address or size restricted to 32 bits, without truncating hostile high words.
+// local
+fn xav_elf_small64(s: String, off: i64) -> i64 {
+    if (xav_elf_le(s, al_wrap((off + 4)), 4, 0, 0) == 0) {
+        xav_elf_le(s, off, 4, 0, 0)
+    } else {
+        -1
+    }
+}
+
+/// Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+// local
+fn xav_elf_load_p(s: String, ph: i64, flags: i64, off: i64, size: i64) -> bool {
+    let addr = al_wrap((4194304 + off));
+    (
+        (size >= 0) &&
+        (
+            (off <= s.len()) &&
+            (
+                (size <= al_wrap((s.len() - off))) &&
+                (
+                    (xav_elf_le(s, ph, 4, 0, 0) == 1) &&
+                    (
+                        (xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0) == flags) &&
+                        (
+                            (xav_elf_small64(s, al_wrap((ph + 8))) == off) &&
+                            (
+                                (xav_elf_small64(s, al_wrap((ph + 16))) == addr) &&
+                                (
+                                    (xav_elf_small64(s, al_wrap((ph + 24))) == addr) &&
+                                    (
+                                        (xav_elf_small64(s, al_wrap((ph + 32))) == size) &&
+                                        (
+                                            (xav_elf_small64(s, al_wrap((ph + 40))) == size) &&
+                                            (xav_elf_small64(s, al_wrap((ph + 48))) == 4096)
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout.
+// local
+fn xav_elf_packed_layout(s: String) -> (i64, i64) {
+    if ((s.len() >= 4096) &&
+        (s.len() <= 16777216) &&
+        (xav_elf_le(s, 0, 4, 0, 0) == 1179403647) &&
+        (xav_elf_le(s, 4, 4, 0, 0) == 65794) &&
+        (xav_elf_le(s, 16, 4, 0, 0) == 4063234) &&
+        (xav_elf_le(s, 20, 4, 0, 0) == 1) &&
+        (xav_elf_small64(s, 24) == 4194496) &&
+        (xav_elf_small64(s, 32) == 64) &&
+        (xav_elf_small64(s, 40) == 0) &&
+        (xav_elf_le(s, 48, 4, 0, 0) == 0) &&
+        (xav_elf_le(s, 52, 2, 0, 0) == 64) &&
+        (xav_elf_le(s, 54, 2, 0, 0) == 56) &&
+        (xav_elf_le(s, 56, 2, 0, 0) == 2) &&
+        (xav_elf_le(s, 58, 4, 0, 0) == 0) &&
+        (xav_elf_le(s, 62, 2, 0, 0) == 0)) {
+        let text_end = xav_elf_small64(s, 96);
+        let data_off = (al_wrap((text_end + 4095)) & -4096);
+        let data_size = al_wrap((s.len() - data_off));
+        if ((text_end > 192) &&
+            (data_size >= 0) &&
+            ((data_size & 7) == 0) &&
+            al_truthy(&(xav_elf_load_p(s, 64, 5, 0, text_end))) &&
+            al_truthy(&(xav_elf_load_p(s, 120, 6, data_off, data_size)))) {
+            cons(text_end, data_off)
+        } else {
+            cons(0, 0)
+        }
+    } else {
+        cons(0, 0)
+    }
+}
+
+/// Compare the exact mapped code and ordered table bytes, then reject changes in headers or padding too.
+pub fn xav_elf_bind_bytes(elf: String, expected: String) -> String {
+    let layout = xav_elf_packed_layout(elf);
+    let want = xav_elf_packed_layout(expected);
+    if (head(layout) == 0) {
+        "unsupported ELF layout (expected closed packed x86-64 ELF)"
+    } else if (!(layout == want)) {
+        "ELF load ranges do not match re-encoded MIR"
+    } else if (!((&elf[192..head(layout)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == (&expected[192..head(want)] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+        "ELF text differs from re-encoded MIR"
+    } else if (!((&elf[tail(layout)..elf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == (&expected[tail(want)..expected.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+        "ELF jump-table data differs from the MIR manifest"
+    } else if (!(elf == expected)) {
+        "ELF headers or padding differ from the canonical encoding"
+    } else {
+        ""
+    }
+}
+
+/// Restrict strings crossing the encoder subprocess boundary to printable ASCII (then escape quotes and backslashes).
+// local
+fn xav_elf_printable_p(s: String, i: i64) -> bool {
+    if (i == s.len()) {
+        true
+    } else {
+        let c = al_at(s, i);
+        if (c >= 32) {
+            (if (c <= 126) { xav_elf_printable_p(s, al_wrap((i + 1))) } else { None })
+        } else {
+            None
+        }
+    }
+}
+
+/// Check operands before serializing verified instructions back into the native reader.
+// local
+fn xav_elf_operands_p(xs: Vec<Val>) -> bool {
+    if xs.is_none() {
+        true
+    } else {
+        if al_truthy(&(al_or(
+                integerp(head(xs)),
+                || (if stringp(head(xs)) { xav_elf_printable_p(head(xs), 0) } else { None })
+            ))) {
+            xav_elf_operands_p(tail(xs))
+        } else {
+            None
+        }
+    }
+}
+
+/// Collect code in reverse order. The synthetic entry alias must never shadow a verified code label.
+// local
+fn xav_elf_text_rev(insts: Vec<Val>, acc: Vec<Val>) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        if (((op == 0) && (xav_i1(ins) == "_start")) ||
+            ((op >= 46) && (op <= 50)) ||
+            (!al_truthy(&(xav_elf_operands_p(tail(ins)))))) {
+            None
+        } else {
+            xav_elf_text_rev(tail(insts), cons(ins, acc))
+        }
+    }
+}
+
+/// Emit absolute 64-bit relocations in manifest order, including duplicated targets if present.
+// local
+fn xav_elf_slots_rev(slots: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if slots.is_none() {
+        acc
+    } else {
+        xav_elf_slots_rev(tail(slots), cons(vec![47, head(slots)], acc))
+    }
+}
+
+/// Emit only the validated table manifests, never take raw data instructions from the dump.
+// local
+fn xav_elf_tables_rev(tables: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if tables.is_none() {
+        acc
+    } else {
+        let jt = head(tables);
+        xav_elf_tables_rev(tail(tables), xav_elf_slots_rev(tail(jt), cons(vec![0, head(jt)], acc)))
+    }
+}
+
+/// Reject table names or targets that cannot round trip through the encoder's reader.
+// local
+fn xav_elf_table_names_p(tables: Vec<Val>) -> bool {
+    if tables.is_none() {
+        true
+    } else {
+        if al_truthy(&(xav_elf_operands_p(head(tables)))) {
+            xav_elf_table_names_p(tail(tables))
+        } else {
+            None
+        }
+    }
+}
+
+/// Commit to the complete function list and every table; legacy entries lack a binding manifest.
+// local
+fn xav_elf_plan(fns: Vec<Val>, code_rev: Vec<Val>, data_rev: Vec<Val>) -> (bool, Vec<Val>, Vec<Val>) {
+    if fns.is_none() {
+        (true, reverse(code_rev), reverse(data_rev))
+    } else {
+        let fe = head(fns);
+        let code = xav_elf_text_rev(nth(4, fe), code_rev);
+        if (code.is_none() ||
+            (!(xav_list_len(fe) == 6)) ||
+            (!(al_truthy(&(xav_elf_table_names_p(nth(5, fe))))))) {
+            (None, None, None)
+        } else {
+            xav_elf_plan(tail(fns), code, xav_elf_tables_rev(nth(5, fe), data_rev))
+        }
+    }
+}
+
+/// Invoke the same native encoder used by the exhaustive oracle check, without running the candidate ELF.
+// !caps: (!fs !exec)
+pub fn xav_elf_encode(comp: String, td: String, code: Vec<Val>, data: Vec<Val>, out: String) -> (bool, String) {
+    let cp = xav_path_join(td, "elf-bind-code.aln");
+    let dp = xav_path_join(td, "elf-bind-data.aln");
+    write_file(cp, xav_fmt_ir_loop(code, None));
+    write_file(dp, xav_fmt_ir_loop(data, None));
+    xav_run_cmd(
+        vec![
+            comp,
+            "--call",
+            "xa-emit-elf-packed",
+            "--aln-file-arg",
+            cp,
+            "--aln-file-arg",
+            dp,
+            "--args",
+            "(0)",
+            "--out-elf",
+            out
+        ],
+        "re-encode MIR"
+    )
+}
+
+/// Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
+// !caps: (!fs !exec)
+pub fn xav_elf_bind_form(elf: String, form: Val, comp: String, td: String) -> String {
+    if (head(xav_elf_packed_layout(elf)) == 0) {
+        "unsupported ELF layout (expected closed packed x86-64 ELF)"
+    } else if (!(pairp(form) &&
+        (xav_list_len(form) == 5) &&
+        (xav_air_id(head(form)) == "xa-air-mir-dump") &&
+        pairp(nth(4, form)))) {
+        "ELF binding requires a nonempty x86-64 MIR dump"
+    } else {
+        let (ok, msg, _af, _mf, _mi) = xav_verify_air_form_rt(form, xav_make_rt_tables_opts(true));
+        if (!al_truthy(&(ok))) {
+            msg
+        } else {
+            let (planned, code, data) = xav_elf_plan(nth(4, form), vec![vec![0, "_start"]], None);
+            if (!al_truthy(&(planned))) {
+                "MIR is not in the closed packed ELF profile"
+            } else {
+                let out = xav_path_join(td, "elf-bind-expected");
+                let (encoded, why) = xav_elf_encode(comp, td, code, data, out);
+                if al_truthy(&(encoded)) {
+                    xav_elf_bind_bytes(elf, read_file(out))
+                } else {
+                    why
+                }
+            }
+        }
+    }
+}
+
+/// Parse a single dump snapshot and bind it to a single candidate snapshot; I/O or reader errors reject.
+// !caps: (!fs !exec !try)
+pub fn xav_elf_bind_files(elf_path: String, mir_path: String, comp: String, td: String) -> String {
+    let r = xa_try(
+        (|| {
+            let forms = parse_lisp(read_file(mir_path));
+            if (pairp(forms) && tail(forms).is_none()) {
+                xav_elf_bind_form(read_file(elf_path), head(forms), comp, td)
+            } else {
+                "expected exactly one MIR dump form"
+            }
+        })
+    );
+    if al_eq(al_at(r, 0), sym("ok")) {
+        al_at(r, 1)
+    } else {
+        concat("ELF binding error: ", (al_at(r, 1)).to_string())
+    }
+}
+
