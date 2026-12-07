@@ -683,6 +683,282 @@
   (if (fx= n 0) (os/os-exit 0 "done")
     (os/os-let ((nf (os/os-write f (str n)))) (write-loop nf (fx- n 1)))))
 
+;; Try switching to two roles and report both error codes or OK.
+(def- switch-two-main ((r1 str) (r2 str)) -> (fn (os/AppCtx) os/OsProg)
+  (lambda ((ctx os/AppCtx)) -> os/OsProg
+    (os/os-try (a (os/os-switch-role r1))
+      (os/os-try (b (os/os-switch-role r2))
+        (os/os-exit 0 (cat (if (os/osres-ok a) "OK" (os/os-err-code (os/osres-err a))) ","
+                           (if (os/osres-ok b) "OK" (os/os-err-code (os/osres-err b)))))))))
+
+;; Role intersection in os-run and os-launch-for plus atomic os-launch rollback on bad rows/grants.
+(def- test-sdk-role-intersection-and-launch () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         (rows (list (map "role" "main" "principal" (r/ref-principal-of st "sandbox")
+                          "grants" (vec (map "name" "root" "kind" "dir" "slot" "c2" "mask" 1 "path" "/")))
+                     (map "role" "worker" "principal" (r/ref-principal-of st "shell")
+                          "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)))
+                     (map "role" "admin" "principal" (r/ref-principal-of st "init")
+                          "grants" (vec (map "name" "inspect" "kind" "inspect" "slot" "c9" "mask" 1)))))
+         (la-all (os/os-launch drv st rows))
+         (_ (check (at la-all 1) "os-launch all roles succeeds"))
+         ;; Non-host launcher passes extra roles to a single-role spec: os-run must reject both undeclared roles.
+         (sp1 (os/make-appspec "single" "" (list "main") (switch-two-main "worker" "admin")))
+         (r1 (os/os-run drv (at la-all 0) (at la-all 2) sp1 nil 50))
+         (_ (check (and (fx= (os/runout-code r1) 0) (equal (os/runout-msg r1) "ERR_ARG,ERR_ARG"))
+                   (cat "single-role intersection: " (os/runout-msg r1))))
+         ;; Two-role spec admits declared worker but still rejects undeclared admin.
+         (sp2 (os/make-appspec "pair" "" (list "main" "worker") (switch-two-main "worker" "admin")))
+         (r2 (os/os-run drv (at la-all 0) (at la-all 2) sp2 nil 50))
+         (_ (check (and (fx= (os/runout-code r2) 0) (equal (os/runout-msg r2) "OK,ERR_ARG"))
+                   (cat "pair-role intersection: " (os/runout-msg r2))))
+         ;; os-launch-for filters undeclared roles before minting any derived slots.
+         (nc0 (get st "next_cap"))
+         (lf (os/os-launch-for drv st rows sp1))
+         (_ (check (and (at lf 1) (fx= (get (at lf 0) "next_cap") nc0)
+                        (has (at lf 2) "main") (not (has (at lf 2) "worker")) (not (has (at lf 2) "admin")))
+                   "os-launch-for skips undeclared derived slots"))
+         ;; Invalid fuel, empty declared roles, and malformed launch rows fail closed without changing kst.
+         (r-neg (os/os-run drv st (at lf 2) sp1 nil -1))
+         (r-emp (os/os-run drv st (at lf 2) (os/make-appspec "empty" "" nil (switch-two-main "main" "main")) nil 10))
+         (r-bad (os/os-run drv st (put (at lf 2) "main" (vec "not-a-principal" (map))) sp1 nil 10))
+         (_ (check (and (fx= (os/runout-code r-neg) 1) (equal (os/os-err-code (os/runout-msg r-neg)) "ERR_ARG")
+                        (fx= (os/runout-code r-emp) 1) (equal (os/os-err-code (os/runout-msg r-emp)) "ERR_ARG")
+                        (fx= (os/runout-code r-bad) 1) (equal (os/os-err-code (os/runout-msg r-bad)) "ERR_ARG"))
+                   "os-run rejects negative fuel, empty roles and malformed launch rows"))
+         ;; Atomic rollback in os-launch: role 1 derives a slot, role 2 has invalid kind or duplicate grant -> original st kept.
+         (bad-kind (os/os-launch drv st
+                     (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)))
+                           (map "role" "bad" "principal" (r/ref-principal-of st "sandbox")
+                                "grants" (vec (map "name" "x" "kind" "bogus" "slot" "c2" "mask" 1))))))
+         (dup-grant (os/os-launch drv st
+                      (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                 "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
+                                               (map "name" "root" "kind" "clock" "mask" 1))))))
+         (dup-role (os/os-launch drv st
+                     (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)))
+                           (map "role" "main" "principal" (r/ref-principal-of st "sandbox") "grants" (vec)))))
+         (bad-drv1 (os/os-launch drv st
+                     (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
+                                              (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 8 "dst" "ramfs" "derive" 1))))))
+         (bad-drvs (os/os-launch drv st
+                     (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" "yes"))))))
+         (no-mask (os/os-launch drv st
+                    (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                               "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "path" "/"))))))
+         ;; Legacy hkey strings or empty/delimited slot IDs in borrowed list fail closed with ERR_ARG.
+         (ps (r/ref-principal-of st "shell")) (bag0 (at (get (at lf 2) "main") 1))
+         (r-bhk (os/os-run drv st (map "main" (vec ps bag0 (list "dir:c1|/|35"))) sp1 nil 10))
+         (r-bpipe (os/os-run drv st (map "main" (vec ps bag0 (list "c1|a"))) sp1 nil 10))
+         (r-bemp (os/os-run drv st (map "main" (vec ps bag0 (list ""))) sp1 nil 10)))
+    (check (and (not (at bad-kind 1)) (equal (y/os-err-code (at bad-kind 2)) "ERR_KIND") (equal (at bad-kind 0) st))
+           "os-launch rejects unknown grant kind and rolls back derived slots")
+    (check (and (not (at dup-grant 1)) (equal (y/os-err-code (at dup-grant 2)) "ERR_ARG") (equal (at dup-grant 0) st))
+           "os-launch rejects duplicate grant name and rolls back derived slots")
+    (check (and (not (at dup-role 1)) (equal (y/os-err-code (at dup-role 2)) "ERR_ARG") (equal (at dup-role 0) st))
+           "os-launch rejects duplicate role name and rolls back derived slots")
+    (check (and (not (at bad-drv1 1)) (equal (y/os-err-code (at bad-drv1 2)) "ERR_ARG") (equal (at bad-drv1 0) st))
+           "os-launch rejects non-boolean derive=1 and rolls back derived slots")
+    (check (and (not (at bad-drvs 1)) (equal (y/os-err-code (at bad-drvs 2)) "ERR_ARG") (equal (at bad-drvs 0) st))
+           "os-launch rejects non-boolean derive=\"yes\" cleanly")
+    (check (and (not (at no-mask 1)) (equal (y/os-err-code (at no-mask 2)) "ERR_ARG") (equal (at no-mask 0) st))
+           "os-launch rejects missing grant mask cleanly")
+    (check (and (fx= (os/runout-code r-bhk) 1) (equal (os/os-err-code (os/runout-msg r-bhk)) "ERR_ARG")
+                (fx= (os/runout-code r-bpipe) 1) (equal (os/os-err-code (os/runout-msg r-bpipe)) "ERR_ARG")
+                (fx= (os/runout-code r-bemp) 1) (equal (os/os-err-code (os/runout-msg r-bemp)) "ERR_ARG"))
+           "os-run rejects legacy hkey or empty/delimited borrowed slot strings")))
+
+;; Attempt to revoke a borrowed DirCap directly, through an opened/created/written FileCap, and via a same-principal peer role.
+(def- borrow-bypass-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((dir (os/os-bag-dir ctx "root")))
+    (os/os-let ((fc (os/os-open-at dir "etc/motd" 99))
+                (cf (os/os-create-at dir "data/bor.txt"))
+                (wf (os/os-write cf "ok"))
+                (child (os/os-derive dir 3))
+                (ins (os/os-inspect dir)))
+      (os/os-try (r1 (os/os-revoke-slot dir))
+        (os/os-try (r2 (os/os-revoke-obj dir))
+          (os/os-try (r3 (os/os-revoke-slot fc))
+            (os/os-try (r4 (os/os-revoke-obj fc))
+              (os/os-try (r5 (os/os-revoke-slot wf))
+                (os/os-try (r6 (os/os-revoke-slot child))
+                  (os/os-let ((peer (os/os-switch-role "peer")))
+                    (os/os-try (r7 (os/os-revoke-slot (os/os-bag-dir peer "peer-root")))
+                      (os/os-exit 0 (cat (if (get ins "valid") "INS" "BAD") ","
+                                         (os/os-err-code (os/osres-err r1)) "," (os/os-err-code (os/osres-err r2)) ","
+                                         (os/os-err-code (os/osres-err r3)) "," (os/os-err-code (os/osres-err r4)) ","
+                                         (os/os-err-code (os/osres-err r5)) "," (if (os/osres-ok r6) "CHILD_OK" "CHILD_NO") ","
+                                         (os/os-err-code (os/osres-err r7)))))))))))))))
+
+;; Borrowed authority is tracked by (principal, kernel slot), sealing FileCap and same-principal bypasses.
+(def- test-sdk-borrowed-slot-identity () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot)) (ps (r/ref-principal-of st "shell"))
+         (rows (list (map "role" "main" "principal" ps
+                          "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 99 "path" "/")))
+                     (map "role" "peer" "principal" ps
+                          "grants" (vec (map "name" "peer-root" "kind" "dir" "slot" "c1" "mask" 1 "path" "/")))))
+         (la (os/os-launch drv st rows))
+         ;; Strip peer's borrowed list (`len == 2`, no 3rd borrowed-list element): only main records borrowed c1,
+         ;; yet peer shares main's `(principal, c1)` identity and must still be blocked from revoking c1.
+         (lmap (put (at la 2) "peer" (vec ps (at (get (at la 2) "peer") 1))))
+         (_ (check (fx= (len (get lmap "peer")) 2) "peer launch entry omits its own borrowed list"))
+         (spec (os/make-appspec "bor" "" (list "main" "peer") borrow-bypass-main))
+         (out (os/os-run drv (at la 0) lmap spec nil 100)))
+    (check (and (fx= (os/runout-code out) 0)
+                (equal (os/runout-msg out) "INS,ERR_PERM,ERR_PERM,ERR_PERM,ERR_PERM,ERR_PERM,CHILD_OK,ERR_PERM"))
+           (cat "borrowed slot identity: " (os/runout-msg out)))
+    (check (at (tr (os/runout-kst out) "shell" "fs_read" (vec "c1" "/etc/motd")) 1)
+           "borrowed c1 and object o1 remain live after all bypass attempts")))
+
+;; Probe length-framed hkey against pipe-delimiter collisions in DirCap, FileCap and TxCap plus positive controls.
+(def- hkey-collision-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((dir (os/os-bag-dir ctx "c1")) (con (os/os-bag-console ctx "console")))
+    (os/os-let ((sd (os/os-subdir dir "data|a" 35))
+                (sf (os/os-create-at sd "inside.txt"))
+                (_ (os/os-write sf "ok"))
+                (ls-ok (os/os-list sd))
+                (cf (os/os-create-at dir "data/a|3"))
+                (_ (os/os-write cf "pipe-val"))
+                (rf (os/os-open-at dir "data/a|3" 3))
+                (rd-ok (os/os-read rf))
+                (fr (os/os-alloc-frame "hk" "payload"))
+                (_ (os/os-print con "p1:"))
+                (_ (os/os-println con "p2"))
+                (ct (os/os-console-text con)))
+      ;; Legitimate frame `fr` ensures `f3` isolates the forged TxCap key check rather than failing on an unissued frame.
+      (os/os-try (f1 (os/os-list (os/make-dircap (cat (os/dircap-slot sd) "|/data") "a" (os/dircap-rights sd))))
+        (os/os-try (f2 (os/os-read (os/make-filecap (cat (os/filecap-slot rf) "|/data/a") "3"
+                                                    (os/filecap-rights rf) (os/filecap-rev rf) (os/filecap-boot rf) nil)))
+          (os/os-try (f3 (os/os-send-move (os/make-txcap "c7|a" "b" 8) fr))
+            (os/os-exit 0 (cat (os/os-err-code (os/osres-err f1)) "," (os/os-err-code (os/osres-err f2)) ","
+                               (os/os-err-code (os/osres-err f3)) "," (if (equal ls-ok '("inside.txt")) "LS_OK" "LS_BAD") "," rd-ok
+                               "|" ct "|" (string-join (os/os-bag-names ctx) ",")))))))))
+
+;; Unambiguous handle keys reject delimiter-split forgeries and keep bag names isolated from internal slots.
+(def- test-sdk-hkey-and-bag-isolation () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         ;; Grant name "c1" intentionally matches internal slot "c1" while pointing to a derived slot; tx has pipe in dst.
+         (la (os/os-launch drv st
+               (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                          "grants" (vec (map "name" "c1" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
+                                        (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 8 "dst" "a|b")
+                                        (map "name" "console" "kind" "console" "mask" 2))))))
+         (out (os/os-run drv (at la 0) (at la 2) (os/make-appspec "hk" "" (list "main") hkey-collision-main) nil 100)))
+    (check (and (fx= (os/runout-code out) 0)
+                (equal (os/runout-msg out) "ERR_PERM,ERR_PERM,ERR_PERM,LS_OK,pipe-val|p1:p2\n|c1,console,tx")
+                (equal (os/runout-console out) "p1:p2\n"))
+           (cat "hkey/bag isolation: " (os/runout-msg out)))))
+
+;; Perform `n` consecutive CAS writes to test exact state/effect consistency at fuel and overflow boundaries.
+(def- writes-n-main ((n i64)) -> (fn (os/AppCtx) os/OsProg)
+  (lambda ((ctx os/AppCtx)) -> os/OsProg
+    (let ((root (os/os-bag-dir ctx "root")))
+      (os/os-let ((f (os/os-create-at root "data/w"))) (write-loop f n)))))
+
+;; Consistency when fuel runs out, when effect log overflows, when a driver fails dirty, and on 52-bit timer overflow.
+(def- test-sdk-consistency-and-limits () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         (la (os/os-launch drv st
+               (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                          "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
+                                        (map "name" "clock" "kind" "clock" "mask" 5))))))
+         ;; 1. Effect log overflow at write #1025 rolls back write #1025 so kst matches exact 1024 logged effects.
+         (ov (os/os-run drv (at la 0) (at la 2) (os/make-appspec "ov" "" (list "main") (writes-n-main 1100)) nil 5000))
+         (ov-fx (os/runout-effects ov))
+         (ov-st (os/runout-kst ov))
+         (ov-file (get (get (get ov-st "vfs") "files") "/data/w"))
+         (last-eff (at ov-fx 1023))
+         (_ (check (and (fx= (os/runout-code ov) 1) (has-p (os/runout-msg ov) "effect log overflow")
+                        (fx= (len ov-fx) 1024) (fx= (len (get ov-st "effects")) 0)
+                        (fx= (get ov-file "rev") (get last-eff "rev")) (equal (get ov-file "data") "77"))
+                   "effect overflow rolls back overflowing step so kst and 1024 effects match 1-to-1"))
+         ;; 2. Fuel limit reached after 1 create + 5 writes leaves exact 5 committed writes and 5 drained effects.
+         (fl (os/os-run drv (at la 0) (at la 2) (os/make-appspec "fl" "" (list "main") (writes-n-main 10)) nil 6))
+         (fl-fx (os/runout-effects fl))
+         (fl-st (os/runout-kst fl))
+         (fl-file (get (get (get fl-st "vfs") "files") "/data/w"))
+         (_ (check (and (fx= (os/runout-code fl) 1) (has-p (os/runout-msg fl) "step budget exhausted")
+                        (fx= (os/runout-steps fl) 6) (fx= (len fl-fx) 5) (fx= (len (get fl-st "effects")) 0)
+                        (fx= (get fl-file "rev") (get (at fl-fx 4) "rev")) (equal (get fl-file "data") "6"))
+                   "fuel exhaustion preserves exact 1-to-1 state and effect consistency"))
+         ;; 3. os-trap preserves input kst even when a buggy driver returns a modified state on failure.
+         (dirty-drv (y/make-osdriver "dirty" 1
+                      (lambda ((k any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+                        (vec (put k "tick" 999999) nil (y/os-err "ERR_PERM" "simulated dirty fail")))
+                      (lambda ((k any)) -> (vec any) (vec k (vec)))))
+         (dtr (y/os-trap dirty-drv st (r/ref-principal-of st "shell") "clock_ns" (vec)))
+         (_ (check (and (not (at dtr 1)) (equal (at dtr 0) st)) "os-trap enforces state immutability on failed traps"))
+         ;; 4. Timer 52-bit counter limit: clock_ns = tick * 1_000_000, so tick=4503599626 + 1 -> 4503599627000000 <= 2^52-1
+         ;; succeeds, while tick=4503599627 -> now=4503599627000000 leaves 370495 ns < 1_000_000 ns and fails ERR_LIMIT.
+         (tm-ok-spec (os/make-appspec "tmok" "" (list "main")
+                       (lambda ((ctx os/AppCtx)) -> os/OsProg
+                         (let ((ck (os/os-bag-clock ctx "clock")))
+                           (os/os-try (r-neg (os/os-timer ck -1))
+                             (os/os-try (r-ok (os/os-timer ck 1))
+                               (os/os-exit 0 (cat (os/os-err-code (os/osres-err r-neg)) ","
+                                                  (if (os/osres-ok r-ok) (str (os/timer-deadline (os/osres-val r-ok))) "BAD")))))))))
+         (tm-ok (os/os-run drv (put (at la 0) "tick" 4503599626) (at la 2) tm-ok-spec nil 10))
+         (tm-hi-spec (os/make-appspec "tm" "" (list "main")
+                       (lambda ((ctx os/AppCtx)) -> os/OsProg
+                         (os/os-try (r (os/os-timer (os/os-bag-clock ctx "clock") 1))
+                           (os/os-exit 0 (os/os-err-code (os/osres-err r)))))))
+         (tm-out (os/os-run drv (put (at la 0) "tick" 4503599627) (at la 2) tm-hi-spec nil 10))
+         ;; 5. Atomic advance rollback when yield succeeds (mutating tick + emitting effect) and clock_ns subsequently fails.
+         (adv-drv (y/make-osdriver "adv-fail" 1
+                    (lambda ((k any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+                      (cond ((equal op "yield") (vec (map "tick" (fx+ (get k "tick") (at args 0)) "fx" (vec (map "id" "y1"))) t (fx+ (get k "tick") (at args 0))))
+                            ((equal op "clock_ns") (vec k nil (y/os-err "ERR_STATE" "clock unavailable")))
+                            (t (vec k nil (y/os-err "ERR_NOSYS" op)))))
+                    (lambda ((k any)) -> (vec any) (vec (put k "fx" (vec)) (get-or k "fx" (vec))))))
+         (adv-st0 (map "tick" 10 "fx" (vec)))
+         (adv-la (os/os-launch adv-drv adv-st0
+                   (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                              "grants" (vec (map "name" "clock" "kind" "clock" "mask" 5))))))
+         (adv-spec (os/make-appspec "adv" "" (list "main")
+                     (lambda ((ctx os/AppCtx)) -> os/OsProg
+                       (os/os-try (r (os/os-advance (os/os-bag-clock ctx "clock") 5))
+                         (os/os-exit 0 (os/os-err-code (os/osres-err r)))))))
+         (adv-out (os/os-run adv-drv (at adv-la 0) (at adv-la 2) adv-spec nil 10))
+         ;; 6. Multi-effect trap overflowing at 1022+3 rolls back the whole step atomically (0 lost effects, kst unchanged).
+         (two-drv (y/make-osdriver "two-fx" 1
+                    (lambda ((k any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+                      (let ((c (fx+ (get-or k "n" 0) 1)))
+                        (vec (map "n" c "fx" (if (fx= c 512) (vec (map "id" "a") (map "id" "b") (map "id" "c"))
+                                               (vec (map "id" (cat "e" (str c) "a")) (map "id" (cat "e" (str c) "b")))))
+                             t c)))
+                    (lambda ((k any)) -> (vec any) (vec (put k "fx" (vec)) (get-or k "fx" (vec))))))
+         (two-la (os/os-launch two-drv (map "n" 0 "fx" (vec))
+                   (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                              "grants" (vec (map "name" "clock" "kind" "clock" "mask" 1))))))
+         (two-spec (os/make-appspec "two" "" (list "main") (clock-loop-main 513)))
+         (two-out (os/os-run two-drv (at two-la 0) (at two-la 2) two-spec nil 600))
+         (vp (y/os-vec-push (y/os-vec-push (vec) "a") "b")))
+    (check (and (fx= (os/runout-code tm-ok) 0) (equal (os/runout-msg tm-ok) "ERR_ARG,4503599627000000"))
+           (cat "timer negative delay + exact 52-bit boundary ok: " (os/runout-msg tm-ok)))
+    (check (and (fx= (os/runout-code tm-out) 0) (equal (os/runout-msg tm-out) "ERR_LIMIT"))
+           (cat "timer 52-bit limit: " (os/runout-msg tm-out)))
+    (check (and (fx= (os/runout-code adv-out) 0) (equal (os/runout-msg adv-out) "ERR_STATE")
+                (equal (os/runout-kst adv-out) adv-st0) (fx= (len (os/runout-effects adv-out)) 0))
+           "advance rolls back yield state and effects when clock_ns fails")
+    (check (and (fx= (os/runout-code two-out) 1) (has-p (os/runout-msg two-out) "effect log overflow")
+                (fx= (len (os/runout-effects two-out)) 1022) (fx= (get (os/runout-kst two-out) "n") 511)
+                (fx= (os/runout-steps two-out) 511))
+           "multi-effect overflow rolls back overflowing step atomically")
+    (check (equal vp (vec "a" "b")) "os-vec-push preserves order")))
+
+;; Run `n` `os-now` calls to drive custom multi-effect drivers.
+(def- clock-loop-main ((n i64)) -> (fn (os/AppCtx) os/OsProg)
+  (lambda ((ctx os/AppCtx)) -> os/OsProg
+    (clock-loop-step (os/os-bag-clock ctx "clock") n)))
+
+;; Tail-step helper calling `os-now` `n` times.
+(def- clock-loop-step ((c any) (n i64)) -> os/OsProg
+  (if (fx<= n 0) (os/os-exit 0 "done")
+    (os/os-let ((_ (os/os-now c))) (clock-loop-step c (fx- n 1)))))
 ;; Scheduler regressions on the reference driver.
 (def- test-scheduler-regress () -> any
   (let* ((drv (l/os-ref-driver)) (st (boot))
@@ -805,8 +1081,10 @@
     (copy-pure-example root work "os_kernel")
     (copy-pure-example root work "os_app_driver")
     (copy-pure-example root work "os_apps")
+    (copy-pure-example root work "os_shell")
     (check (caps-none-ok-p root work "os_app_driver" "(m/aod-driver)") "os_app_driver --caps none")
     (check (caps-none-ok-p root work "os_apps" "(m/os-app-names)") "os_apps --caps none")
+    (check (caps-none-ok-p root work "os_shell" "(m/os-exec-cmd (map) \"\")") "os_shell --caps none")
     (sh/rm-rf work)))
 
 ;; Copy an example module next to the stub so it resolves from the stub's directory.
@@ -1160,6 +1438,31 @@
     (check (and (not (null ev)) (mapp (ci/current (at ev 0))) (not (has (get (at ev 0) "caps") osc)))
            "live index evicts retired oneshot cleanly")))
 
+;; Compile `examples/alien_os/os_wasm.aln` and verify 0 imports, size probe `(0, 0) <= -2`, and null-buffer rejection `-1`.
+(def- test-wasm-null-buf-guard ((root str)) -> any (!io !fs-ro !fs !try !exec)
+  (let ((nd (sh/exec-cmd (list "/bin/sh" "-c" "command -v node 2>/dev/null || true") "")))
+    (if (or (not (fx= (at nd 0) 0)) (fx= (len (s/trim (at nd 1))) 0))
+      (print "[SKIP] os_wasm null-buffer guard: node not found")
+      (let* ((node (s/trim (at nd 1)))
+             (work (sh/mktemp-dir "alien-os-wasm-nullbuf"))
+             (wasm (cat work "/os_wasm.wasm"))
+             (b (sh/exec-cmd (list (cat root "/build/alien") "--target" "wasm32-web" "-O2" "--lib-dir" (cat root "/lib")
+                                   "--file" (cat root "/examples/alien_os/os_wasm.aln") "--out-obj" wasm) ""))
+             (_ (check (fx= (at b 0) 0) (cat "compile os_wasm.aln failed:\n" (at b 1) (at b 2))))
+             (js (cat "const fs=require('fs'),a=require('assert');"
+                      "(async()=>{const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));"
+                      "a.strictEqual(WebAssembly.Module.imports(m).length,0);"
+                      "const {exports:e}=await WebAssembly.instantiate(m,{});"
+                      "a.strictEqual(e.alien_lib_init(),0);"
+                      "a(Number(e.os_boot_json(0,0n))<=-2);"
+                      "a.strictEqual(Number(e.os_boot_json(0,64n)),-1);"
+                      "a.strictEqual(Number(e.os_boot_json(0,-1n)),-1);"
+                      "a.strictEqual(Number(e.os_step_json(0,0n,0,64n)),-1);"
+                      "})().catch(x=>{console.error(x);process.exit(1);});"))
+             (r (sh/exec-cmd (list node "-e" js wasm) "")))
+        (sh/rm-rf work)
+        (check (fx= (at r 0) 0) (cat "os_wasm null-buffer guard failed:\n" (at r 1) (at r 2)))))))
+
 ;; Run every suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
@@ -1170,10 +1473,12 @@
     (test-service) (test-broker) (test-host) (test-host-declared-roles)
     (test-evict-quota) (test-counters) (test-json-shapes) (test-broker-refresh) (test-broker-resume) (test-snapshot-bound)
     (test-snapshot-cursor-type) (test-service-snapshot-index-boundary) (test-host-mount-depth)
-    (test-scheduler-regress) (test-host-clobber) (test-host-loaded-alias) (test-host-count-quota) (test-host-directory-listing)
+    (test-scheduler-regress) (test-sdk-role-intersection-and-launch) (test-sdk-borrowed-slot-identity)
+    (test-sdk-hkey-and-bag-isolation) (test-sdk-consistency-and-limits)
+    (test-host-clobber) (test-host-loaded-alias) (test-host-count-quota) (test-host-directory-listing)
     (test-handles-args-and-limits) (test-canonical-handle-gen) (test-oneshot-kind-precedence)
     (test-exhausted-revoke-durable) (test-exhausted-revoke-oneshot) (test-retired-live-index)
     (test-spawn-kill-evict-churn)
-    (test-caps-none root) (test-demo-child root)
+    (test-caps-none root) (test-demo-child root) (test-wasm-null-buf-guard root)
     (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")
     0))
