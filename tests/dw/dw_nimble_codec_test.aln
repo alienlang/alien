@@ -471,6 +471,64 @@
     t
     (run-fuzz-500 corpus (fx+ i 1) (fuzz-one corpus i st))))
 
+;; Append ns identical RLE i64 directory entries pointing to a single shared 16-byte payload.
+(def- push-bomb-dirs-lp ((i i64) (ns i64) (ecnt i64) (pay-off i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i ns)
+    sb
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (nb/DTYPE-I64)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (nb/ENC-TAG-RLE)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (nb/COMP-TAG-NONE)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 0))
+           ((s5 !strbuf) (strbuf-push-u32! s4 i))
+           ((s6 !strbuf) (strbuf-push-u32! s5 ecnt))
+           ((s7 !strbuf) (strbuf-push-u32! s6 pay-off))
+           ((s8 !strbuf) (strbuf-push-u32! s7 16))
+           ((s9 !strbuf) (strbuf-push-u32! s8 16))
+           ((s10 !strbuf) (strbuf-push-u32! s9 0))
+           ((s11 !strbuf) (strbuf-push-u32! s10 0)))
+      (push-bomb-dirs-lp (fx+ i 1) ns ecnt pay-off s11))))
+
+;; Build a compact ns-stream ALNNMB1 RLE memory-bomb stripe (ecnt i64s/stream, 16-byte shared payload).
+(def- mk-rle-bomb-buf ((ns i64) (ecnt i64)) -> u8-vec
+  (let* ((dir-off 24)
+         (pay-off (fx+ dir-off (fx* ns 32)))
+         ((s0 !strbuf) (strbuf-new (fx+ pay-off 16)))
+         ((s1 !strbuf) (strbuf-push-str! s0 (nb/NIMBLE-MAGIC)))
+         ((s2 !strbuf) (strbuf-push-u32! s1 ns))
+         ((s3 !strbuf) (strbuf-push-u32! s2 ecnt))
+         ((s4 !strbuf) (strbuf-push-u32! s3 dir-off))
+         ((s5 !strbuf) (strbuf-push-u32! s4 0))
+         ((s6 !strbuf) (push-bomb-dirs-lp 0 ns ecnt pay-off s5))
+         ((s7 !strbuf) (strbuf-push-u32! s6 1))
+         ((s8 !strbuf) (strbuf-push-u32! s7 ecnt))
+         ((s9 !strbuf) (strbuf-push-u32! s8 42))
+         ((s10 !strbuf) (strbuf-push-u32! s9 0))
+         (bs (strbuf-to-str s10)))
+    (u8-vec-copy-str (u8-vec-make (len bs) 0) 0 bs)))
+
+;; Regression tests for H1: reject multi-stream RLE memory bombs before allocation while allowing 1-stream projection.
+(def- test-memory-bomb-r3 () -> bool
+  (let* ((ecnt 1048576)
+         (b128 (mk-rle-bomb-buf 128 ecnt))
+         (b4096 (mk-rle-bomb-buf 4096 ecnt))
+         (p5 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) 0) 1) 2) 3) 4))
+         (p5-dup (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) 0) 0) 0) 0) 0))
+         (p1 (pvec-push (pvec-empty) 0)))
+    (assert-err (nb/dw-nimble-decode-stripe b128) "r3: 128-stream RLE bomb (>1 GiB) rejected")
+    (assert-err (nb/dw-nimble-decode-stripe b4096) "r3: 4096-stream RLE bomb (>32 GiB) rejected")
+    (assert-err (nb/dw-nimble-decode-projected b128 p5) "r3: 5-stream projected bomb (40 MiB) rejected")
+    (assert-err (nb/dw-nimble-decode-projected b128 p5-dup) "r3: duplicate-index bomb (40 MiB) rejected")
+    (let ((st (unwrap-ok (nb/dw-nimble-decode-projected b128 p1) "r3: 1-stream projection (8 MiB) ok")))
+      (assert-true (fx= (pvec-len (nb/nimblestripe-streams st)) 1) "r3: projected 1 stream")
+      (match (nb/nimblestream-payload (pvec-ref (nb/nimblestripe-streams st) 0))
+        ((nb/NsI64 v _)
+         (assert-true (and (fx= (i64-vec-len v) ecnt)
+                           (fx= (i64-vec-ref v 0) 42)
+                           (fx= (i64-vec-ref v (fx- ecnt 1)) 42))
+                      "r3: projected stream values intact"))
+        (_ (error "r3: expected NsI64"))))
+    t))
+
 ;; Entry point returning pass marker when all round-trip, projection, jagged, and 500 fuzz tests pass.
 (def main () -> str
   (test-all-encodings)
@@ -478,6 +536,7 @@
   (test-nulls-and-empty)
   (test-jagged-and-projection)
   (test-regressions-r2)
+  (test-memory-bomb-r3)
   (let* ((b-rle (check-single-rt 60 (nb/NsI64 (mk-rle-i64 0 60 (i64-vec-make 60 0)) nil) (nb/EncRle) (nb/CompNone) "corp-rle"))
          (b-dict (check-single-rt 60 (nb/NsStr (mk-str-sample 0 60 (pvec-empty)) nil) (nb/EncDict) (nb/CompNone) "corp-dict"))
          (b-bp (check-single-rt 60 (nb/NsI64 (mk-bp-i64 0 60 255 (i64-vec-make 60 0)) nil) (nb/EncBitPack 8) (nb/CompNone) "corp-bp"))
