@@ -2313,7 +2313,7 @@
 ;; qemu-aarch64, and the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a-W8 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W8 TEST SUITE: 22 / 22 PASS"
+    (run-modes repo-dir alien "dw M1a-W8 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W8 TEST SUITE: 23 / 23 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
