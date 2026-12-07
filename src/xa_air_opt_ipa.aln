@@ -1198,6 +1198,498 @@
         (xa-air-opt-h-inline-insts-site-p insts (fx+ i 1) n cand-map self)))))
 
 ;;; ---------------------------------------------------------------------------
+;;; f64 box forwarding
+;;; ---------------------------------------------------------------------------
+;;; After SROA on `loop-opt` functions without catch or arena regions, an `h.f64.unbox` of an `h.f64.box` (through
+;;; `h.check` / `h.refine` aliases) reads the boxed raw value, bit exact for every pattern (signed zeros, NaN payloads);
+;;; an unbox of a re-box of an unbox reads the innermost boxed value in its own block; a value-only re-box
+;;; `(h.f64.box (h.f64.unbox v))` of a proven `f64` becomes `v` when no use, followed through aliases and block
+;;; parameters, can observe its identity (returned, called-with, stored, consed, `eq` / `equal`-compared or `unique` /
+;;; `young` values keep their box); dead boxes and dead unboxes of proven `f64` values are deleted. Only raw-available
+;;; values (a join or loop parameter, a constant, a box, an `f64` arithmetic or vector-read result) are named, so H-to-L
+;;; never trades a cached unboxed register for a reload of a boxed argument, field or call result.
+
+;; Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.
+(def xa-air-sroa-bx-rt-p (rtn)
+  (or (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub") (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div")
+      (equal rtn "rt_b_f64_lt") (equal rtn "rt_b_f64_gt") (equal rtn "rt_b_f64_eq") (equal rtn "rt_b_f64_sqrt")
+      (equal rtn "rt_b_f64_to_bits") (equal rtn "rt_b_f64_to_int") (equal rtn "rt_b_f64_to_str")))
+;; Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
+;; 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
+;; offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
+(def xa-air-sroa-bx-use-class (opstr args)
+  (cond
+    ((or (equal opstr "h.f64.unbox") (equal opstr "h.is") (equal opstr "h.null?")
+         (equal opstr "h.add") (equal opstr "h.sub") (equal opstr "h.mul") (equal opstr "h.div")
+         (equal opstr "h.lt") (equal opstr "h.le") (equal opstr "h.gt") (equal opstr "h.ge"))
+     'value)
+    ((and (equal opstr "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+          (xa-air-sroa-bx-rt-p (str (xa-air-v-op-arg1 (car args)))))
+     'value)
+    ((and (equal opstr "call.rt") (fx= (xa-list-len args) 4) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+          (xa-air-opt-fset-rt-p (str (xa-air-v-op-arg1 (car args)))))
+     'lane)
+    ((or (equal opstr "h.check") (equal opstr "h.refine")) 'alias)
+    ((and (equal opstr "l.load") (fx= (xa-list-len args) 3) (equal (xa-air-sroa-imm-type (nth 0 args)) "f64")
+          (equal (xa-air-sroa-imm-int (nth 2 args)) 3))
+     'load)
+    (t nil)))
+;; True when an instruction's single result is a proven `f64`: by its facts, by its defining operation, or as an
+;; `h.const` of a datum that the module data kinds `dk` (label -> kind, or nil) declare `f64`.
+(def xa-air-sroa-bx-def-f64-p (ins opstr args dk)
+  (or (xa-air-opt-h-facts-satisfy-p (xa-air-inst-facts ins) "f64")
+      (let ((pf (xa-air-opt-h-def-proven-fact opstr args)))
+        (and (not (null pf)) (xa-air-opt-h-fact-satisfy-p pf "f64")))
+      (and (equal opstr "h.const") (mapp dk) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-data)
+           (equal (get dk (str (xa-air-v-op-arg1 (car args)))) "f64"))))
+;; True for an op that opens or closes a catch or arena region (the pass leaves such functions alone: values live into a
+;; handler or across an arena exit keep the representation the region lowering expects).
+(def xa-air-sroa-bx-region-op-p (opstr)
+  (or (equal opstr "h.catch.enter") (equal opstr "h.catch.exit") (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")))
+;; Adds the parameters whose facts prove `f64` to the set `fs`.
+(def xa-air-sroa-bx-param-f64s (ps fs)
+  (cond
+    ((null ps) fs)
+    ((and (pairp (cdr (car ps))) (pairp (cdr (cdr (car ps)))) (xa-air-opt-h-facts-satisfy-p (nth 2 (car ps)) "f64"))
+     (xa-air-sroa-bx-param-f64s (cdr ps) (put fs (nth 0 (car ps)) t)))
+    (t (xa-air-sroa-bx-param-f64s (cdr ps) fs))))
+;; Adds every parameter of `ps` (a non-entry block's: H-to-L keeps an `f64` join or loop parameter unboxed, while a
+;; boxed function argument is reloaded) to the raw-available set `ra`.
+(def xa-air-sroa-bx-param-names (ps ra)
+  (if (null ps) ra (xa-air-sroa-bx-param-names (cdr ps) (put ra (nth 0 (car ps)) t))))
+;; True when an instruction's result is a value whose raw payload H-to-L keeps in a register wherever it is used: an
+;; `h.const`, an `h.f64.box`, or a proven `f64` result of an `f64` arithmetic or `f64` / `f32` vector read routine
+;; (the box producers H-to-L may elide).
+(def xa-air-sroa-bx-raw-def-p (opstr args f64-p)
+  (or (equal opstr "h.const") (equal opstr "h.f64.box")
+      (and f64-p (equal opstr "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+           (let ((rtn (str (xa-air-v-op-arg1 (car args)))))
+             (or (string-eq-at rtn 0 "rt_b_f64") (string-eq-at rtn 0 "rt_b_f32_vec"))))))
+;; Scan over one block's instructions: `h.f64.box` operands `bx` (box -> raw operand), `h.f64.unbox` operands `ub`, alias
+;; sources `al` (`h.check` / `h.refine` result -> operand), proven `f64` results `fs`, whether a region op occurs, and
+;; the raw-available results `ra`. Returns `(bx ub al fs region ra)`.
+(def xa-air-sroa-bx-scan-insts (insts i n dk st)
+  (if (fx>= i n)
+    st
+    (let* ((ins (vec-ref insts i))
+           (d0 (xa-air-sroa-dst1 ins))
+           (opstr (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (a0 (if (pairp args) (xa-air-sroa-vname (car args)) nil))
+           (a1 (if (and (pairp args) (pairp (cdr args))) (xa-air-sroa-vname (nth 1 args)) nil))
+           (one (and (not (null a0)) (null (cdr args))))
+           (rg (or (nth 4 st) (xa-air-sroa-bx-region-op-p opstr)))
+           (f64-p (and (not (null d0)) (xa-air-sroa-bx-def-f64-p ins opstr args dk))))
+      (xa-air-sroa-bx-scan-insts insts (fx+ i 1) n dk
+        (if (null d0)
+          (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) rg (nth 5 st))
+          (list (if (and one (equal opstr "h.f64.box")) (put (nth 0 st) d0 a0) (nth 0 st))
+                (if (and one (equal opstr "h.f64.unbox")) (put (nth 1 st) d0 a0) (nth 1 st))
+                (cond
+                  ((and (equal opstr "h.refine") (not (null a0))) (put (nth 2 st) d0 a0))
+                  ((and (equal opstr "h.check") (not (null a1))) (put (nth 2 st) d0 a1))
+                  (t (nth 2 st)))
+                (if f64-p (put (nth 3 st) d0 t) (nth 3 st))
+                rg
+                (if (xa-air-sroa-bx-raw-def-p opstr args f64-p) (put (nth 5 st) d0 t) (nth 5 st))))))))
+;; Scan over all blocks (a handler block counts as a region). Returns `(bx ub al fs region bps ra)`, `bps` mapping each
+;; block name to its parameter list.
+(def xa-air-sroa-bx-scan (blocks b nb dk st bps)
+  (if (fx>= b nb)
+    (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) bps (nth 5 st))
+    (let* ((blk (vec-ref blocks b))
+           (ps (xa-air-blk-params blk))
+           (insts (xa-air-blk-insts blk))
+           (st1 (list (nth 0 st) (nth 1 st) (nth 2 st) (xa-air-sroa-bx-param-f64s ps (nth 3 st))
+                      (or (nth 4 st) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+                      (if (fx= b 0) (nth 5 st) (xa-air-sroa-bx-param-names ps (nth 5 st))))))
+      (xa-air-sroa-bx-scan blocks (fx+ b 1) nb dk (xa-air-sroa-bx-scan-insts insts 0 (vec-len insts) dk st1)
+        (put bps (xa-air-blk-name blk) ps)))))
+;; Marks every variable of `ops` (block-reference arguments included) in the set `bad`.
+(def xa-air-sroa-bx-bad-ops (ops bad)
+  (if (null ops)
+    bad
+    (let* ((op (car ops))
+           (tag (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tag 'var) (xa-air-sroa-bx-bad-ops (cdr ops) (put bad (nth 1 op) t)))
+        ((eq tag 'blk-ref) (xa-air-sroa-bx-bad-ops (xa-append-fast (nth 2 op) (cdr ops)) bad))
+        ((eq tag 'sw-arm) (xa-air-sroa-bx-bad-ops (cons (nth 2 op) (cdr ops)) bad))
+        (t (xa-air-sroa-bx-bad-ops (cdr ops) bad))))))
+;; Adds `n` to the dependents of `m` in `deps` (`n` stays value-only only while `m` does).
+(def xa-air-sroa-bx-dep (deps m n)
+  (put deps m (cons n (get deps m))))
+;; True when `facts` pin the identity of their value (`unique` or `young`): the verifier requires every edge into such a
+;; parameter to pass a matching value, so neither the value nor what flows into it may be replaced.
+(def xa-air-sroa-bx-pinned-p (facts)
+  (or (xa-air-v-has-fact-p facts "unique") (xa-air-v-has-fact-p facts "young")))
+;; Marks the parameters of `ps` with pinned facts in the set `bad`.
+(def xa-air-sroa-bx-pinned-params (ps bad)
+  (cond
+    ((null ps) bad)
+    ((and (pairp (cdr (car ps))) (pairp (cdr (cdr (car ps)))) (xa-air-sroa-bx-pinned-p (nth 2 (car ps))))
+     (xa-air-sroa-bx-pinned-params (cdr ps) (put bad (nth 0 (car ps)) t)))
+    (t (xa-air-sroa-bx-pinned-params (cdr ps) bad))))
+;; Use scan over one block's instructions. `st` is `(bad . deps)`: `bad` holds the names some use may observe by
+;; identity (and results with pinned facts), `deps` maps a name to the names that depend on it (alias sources on their
+;; results).
+(def xa-air-sroa-bx-use-insts (insts i n st)
+  (if (fx>= i n)
+    st
+    (let* ((ins (vec-ref insts i))
+           (opstr (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (cls (xa-air-sroa-bx-use-class opstr args))
+           (d0 (xa-air-sroa-dst1 ins))
+           (w (cond
+                ((not (eq cls 'alias)) nil)
+                ((equal opstr "h.refine") (xa-air-sroa-vname (car args)))
+                (t (xa-air-sroa-vname (nth 1 args)))))
+           (st1 (cond
+                  ((or (eq cls 'value) (eq cls 'load)) st)
+                  ((eq cls 'lane) (cons (xa-air-sroa-bx-bad-ops (list (nth 1 args) (nth 2 args)) (car st)) (cdr st)))
+                  ((and (eq cls 'alias) (not (null d0)) (not (null w))) (cons (car st) (xa-air-sroa-bx-dep (cdr st) d0 w)))
+                  (t (cons (xa-air-sroa-bx-bad-ops args (car st)) (cdr st))))))
+      (xa-air-sroa-bx-use-insts insts (fx+ i 1) n
+        (if (and (not (null d0)) (xa-air-sroa-bx-pinned-p (xa-air-inst-facts ins))) (cons (put (car st1) d0 t) (cdr st1)) st1)))))
+;; One edge's arguments against its target's parameters `ps`: a variable argument depends on its parameter, and one
+;; without a parameter is marked in `bad`.
+(def xa-air-sroa-bx-use-edge (args ps st)
+  (if (null args)
+    st
+    (let ((an (xa-air-sroa-vname (car args)))
+          (rest (if (pairp ps) (cdr ps) nil)))
+      (cond
+        ((null an) (xa-air-sroa-bx-use-edge (cdr args) rest st))
+        ((not (pairp ps)) (xa-air-sroa-bx-use-edge (cdr args) nil (cons (put (car st) an t) (cdr st))))
+        (t (xa-air-sroa-bx-use-edge (cdr args) rest (cons (car st) (xa-air-sroa-bx-dep (cdr st) (nth 0 (car ps)) an))))))))
+;; Use scan over a terminator's operands: edge arguments depend on the target parameters (`bps`), every other variable
+;; operand (a `ret` or tail-call value, a branch condition) is marked in `bad`.
+(def xa-air-sroa-bx-use-term (ops bps st)
+  (if (null ops)
+    st
+    (let* ((op (car ops))
+           (tag (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tag 'var) (xa-air-sroa-bx-use-term (cdr ops) bps (cons (put (car st) (nth 1 op) t) (cdr st))))
+        ((eq tag 'blk-ref) (xa-air-sroa-bx-use-term (cdr ops) bps (xa-air-sroa-bx-use-edge (nth 2 op) (get bps (nth 1 op)) st)))
+        ((eq tag 'sw-arm) (xa-air-sroa-bx-use-term (cons (nth 2 op) (cdr ops)) bps st))
+        (t (xa-air-sroa-bx-use-term (cdr ops) bps st))))))
+;; Use scan over all blocks (parameters with pinned facts are bad). Returns `(bad . deps)`.
+(def xa-air-sroa-bx-uses (blocks b nb bps st)
+  (if (fx>= b nb)
+    st
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (st0 (cons (xa-air-sroa-bx-pinned-params (xa-air-blk-params blk) (car st)) (cdr st)))
+           (st1 (xa-air-sroa-bx-use-insts insts 0 (vec-len insts) st0))
+           (term (xa-air-blk-term blk)))
+      (xa-air-sroa-bx-uses blocks (fx+ b 1) nb bps (if (null term) st1 (xa-air-sroa-bx-use-term (xa-air-term-args term) bps st1))))))
+;; Closes `bad` under the dependencies: every dependent of a bad name is bad. `work` queues bad names whose dependents
+;; are still to visit and `ns` holds the dependents of the name being visited. Linear in the dependency edges.
+(def xa-air-sroa-bx-close (work ns bad deps)
+  (cond
+    ((pairp ns)
+     (if (has bad (car ns))
+       (xa-air-sroa-bx-close work (cdr ns) bad deps)
+       (xa-air-sroa-bx-close (cons (car ns) work) (cdr ns) (put bad (car ns) t) deps)))
+    ((null work) bad)
+    (t (xa-air-sroa-bx-close (cdr work) (get deps (car work)) bad deps))))
+;; The names among `ks` that `bad` holds (the seeds of the closure).
+(def xa-air-sroa-bx-seeds (ks bad acc)
+  (cond
+    ((null ks) acc)
+    ((has bad (car ks)) (xa-air-sroa-bx-seeds (cdr ks) bad (cons (car ks) acc)))
+    (t (xa-air-sroa-bx-seeds (cdr ks) bad acc))))
+;; Source of `w` through `h.check` / `h.refine` aliases (bounded walk).
+(def xa-air-sroa-bx-root (w al (fuel i64))
+  (let ((s (get al w)))
+    (if (or (null s) (fx<= fuel 0)) w (xa-air-sroa-bx-root s al (fx- fuel 1)))))
+;; True when `w` (or the source it aliases) is a proven `f64`.
+(def xa-air-sroa-bx-proven-p (w ctx)
+  (and (not (null w)) (or (has (nth 3 ctx) w) (has (nth 3 ctx) (xa-air-sroa-bx-root w (nth 2 ctx) 16)))))
+;; True when the source of `w` is raw-available (`ra`, ctx index 6): reading it in any block costs no reload.
+(def xa-air-sroa-bx-raw-p (w ctx)
+  (and (not (null w)) (has (nth 6 ctx) (xa-air-sroa-bx-root w (nth 2 ctx) 16))))
+;; Forwarding target of an unbox of `b`: `(raw . x)` when `b` resolves through aliases to a box of a raw value `x` that is
+;; not itself an unbox result, `(op . w)` when that chain of boxes of unboxes ends at a value `w` the unbox can read
+;; instead, or nil when `b` is no box. `hit` says a box was already passed.
+(def xa-air-sroa-bx-chase (b ctx hit (fuel i64))
+  (let ((x (get (nth 0 ctx) (xa-air-sroa-bx-root b (nth 2 ctx) 16))))
+    (cond
+      ((null x) (if hit (cons 'op b) nil))
+      ((or (fx<= fuel 0) (not (has (nth 1 ctx) x))) (cons 'raw x))
+      (t (xa-air-sroa-bx-chase (get (nth 1 ctx) x) ctx t (fx- fuel 1))))))
+;; Plans the unboxes `us`: one whose box chain ends at a raw value is replaced by that value (`subst`), one whose chain
+;; ends at a raw-available boxed value reads that value instead (`uop`, unbox -> new operand name). Returns
+;; `(subst . uop)`.
+(def xa-air-sroa-bx-plan-ub (us ctx subst uop)
+  (if (null us)
+    (cons subst uop)
+    (let ((f (xa-air-sroa-bx-chase (get (nth 1 ctx) (car us)) ctx nil 16)))
+      (xa-air-sroa-bx-plan-ub (cdr us) ctx
+        (if (and (pairp f) (eq (car f) 'raw)) (put subst (car us) (list 'var (cdr f))) subst)
+        (if (and (pairp f) (eq (car f) 'op) (xa-air-sroa-bx-raw-p (cdr f) ctx)) (put uop (car us) (cdr f)) uop)))))
+;; Replaces each value-only box of `bs` that re-boxes the unbox of a proven, raw-available `f64` value by that value.
+(def xa-air-sroa-bx-plan-bx (bs ctx bad subst)
+  (if (null bs)
+    subst
+    (let ((w (get (nth 1 ctx) (get (nth 0 ctx) (car bs)))))
+      (xa-air-sroa-bx-plan-bx (cdr bs) ctx bad
+        (if (and (not (null w)) (not (has bad (car bs))) (xa-air-sroa-bx-proven-p w ctx) (xa-air-sroa-bx-raw-p w ctx))
+          (put subst (car bs) (list 'var w))
+          subst)))))
+;; Maps every name of `path` to the operand `op` in `out`.
+(def xa-air-sroa-bx-flat-put (path op out)
+  (if (null path) out (xa-air-sroa-bx-flat-put (cdr path) op (put out (car path) op))))
+;; Follows the substitution chain from name `k` (`path` holds the names walked) to its first operand that is not
+;; substituted, or to a name `out` already resolved, and maps the whole path there (`fuel` bounds the walk).
+(def xa-air-sroa-bx-flat-one (k subst out path (fuel i64))
+  (let* ((op (get subst k))
+         (nm (xa-air-sroa-vname op)))
+    (cond
+      ((has out k) (xa-air-sroa-bx-flat-put path (get out k) out))
+      ((or (null nm) (not (has subst nm)) (fx<= fuel 0)) (xa-air-sroa-bx-flat-put (cons k path) op out))
+      (t (xa-air-sroa-bx-flat-one nm subst out (cons k path) (fx- fuel 1))))))
+;; `subst` with every chain resolved to its final operand (SSA keeps the chains acyclic), so each rewrite and use count
+;; reads one step however long a chain of re-boxes is. Linear in the substituted names.
+(def xa-air-sroa-bx-flatten (ks subst out)
+  (if (null ks)
+    out
+    (xa-air-sroa-bx-flatten (cdr ks) subst (xa-air-sroa-bx-flat-one (car ks) subst out nil (map-len subst)))))
+;; Collects base variable names of `f64` payload loads (`l.load (type f64) base (i 3)`) in `insts` from `i`.
+(def xa-air-sroa-bx-loads-insts (insts i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((ins (vec-ref insts i))
+           (args (xa-air-inst-args ins))
+           (bn (if (eq (xa-air-sroa-bx-use-class (str (xa-air-inst-op ins)) args) 'load)
+                 (xa-air-sroa-vname (nth 1 args))
+                 nil)))
+      (xa-air-sroa-bx-loads-insts insts (fx+ i 1) n (if (null bn) acc (cons bn acc))))))
+;; Collects base variable names of all `f64` payload loads across `blocks` from `b` to `nb`.
+(def xa-air-sroa-bx-loads (blocks b nb acc)
+  (if (fx>= b nb)
+    acc
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-sroa-bx-loads blocks (fx+ b 1) nb (xa-air-sroa-bx-loads-insts insts 0 (vec-len insts) acc)))))
+;; True when verifier kind/tag facts `(kf, tf)` permit an 8-byte `f64` payload load at tagged offset 3 on a `val` base,
+;; matching `xa-air-v-offset-window` and `xa-air-v-check-const-offset`.
+(def xa-air-sroa-bx-win-ok-p (kf tf)
+  (if (null kf)
+    t
+    (let ((ki (xa-air-kind-info (cdr kf))))
+      (if (null ki)
+        t
+        (let ((tg (if (null tf) nil (cdr tf))))
+          (and (or (not (numberp tg)) (= tg (nth 1 ki)))
+               (fx<= (nth 2 ki) 3)
+               (or (not (null (nth 4 ki))) (fx<= 11 (fx+ (nth 3 ki) 8)))))))))
+;; Walks `cur`'s `h.refine` chain under flattened substitution `subst` (up to 64 steps, cycle-guarded), matching
+;; `xa-air-v-chain-get-fact-loop` for both `"kind"` (`kf`) and `"tag"` (`tf`), and recording every substituted box name
+;; crossed in `crossed` (deepest first). Returns `(kf tf crossed)`.
+(def xa-air-sroa-bx-walk (cur vt blocks subst kf tf crossed vis steps)
+  (if (or (null cur) (fx>= steps 64) (xa-sb-has-p cur vis))
+    (list kf tf crossed)
+    (let* ((vf (xa-air-v-val-facts cur vt))
+           (kf1 (if (null kf) (xa-air-v-get-fact vf "kind") kf))
+           (tf1 (if (null tf) (xa-air-v-get-fact vf "tag") tf)))
+      (if (and (not (null kf1)) (not (null tf1)))
+        (list kf1 tf1 crossed)
+        (let ((ri (xa-air-v-refine-info cur vt blocks)))
+          (if (null ri)
+            (let ((ve (if (null kf1) (xa-air-v-val-entry cur vt) nil)))
+              (list (if (and (not (null ve)) (equal (str (nth 5 ve)) "h.f64.box")) (cons t "f64") kf1) tf1 crossed))
+            (let* ((rf (cdr ri))
+                   (rfs (if (null rf) nil (list rf)))
+                   (kf2 (if (and (null kf1) (not (null rfs))) (xa-air-v-get-fact rfs "kind") kf1))
+                   (tf2 (if (and (null tf1) (not (null rfs))) (xa-air-v-get-fact rfs "tag") tf1)))
+              (if (and (not (null kf2)) (not (null tf2)))
+                (list kf2 tf2 crossed)
+                (let* ((p (car ri))
+                       (hit (and (not (null p)) (has subst p)))
+                       (nxt (if hit (xa-air-sroa-vname (get subst p)) p))
+                       (cr1 (if hit (cons p crossed) crossed)))
+                  (xa-air-sroa-bx-walk nxt vt blocks subst kf2 tf2 cr1 (xa-sb-put cur t vis) (fx+ steps 1)))))))))))
+;; Checks every payload load base in `lds` under flattened `subst`; drops the deepest crossed box from `subst0` for each
+;; load whose rewritten offset window fails. Returns `(subst0 . changed-p)`.
+(def xa-air-sroa-bx-check-loads (lds vt blocks subst subst0 chg)
+  (if (null lds)
+    (cons subst0 chg)
+    (let* ((bn (car lds))
+           (hit (has subst bn))
+           (cur (if hit (xa-air-sroa-vname (get subst bn)) bn))
+           (cr0 (if hit (list bn) nil))
+           (res (xa-air-sroa-bx-walk cur vt blocks subst nil nil cr0 (map) 0))
+           (cr (nth 2 res)))
+      (if (and (pairp cr) (not (xa-air-sroa-bx-win-ok-p (nth 0 res) (nth 1 res))))
+        (xa-air-sroa-bx-check-loads (cdr lds) vt blocks subst (del subst0 (car cr)) t)
+        (xa-air-sroa-bx-check-loads (cdr lds) vt blocks subst subst0 chg)))))
+;; Iteratively flattens `subst0` and drops any box forwarding whose rewritten payload-load offset window breaks
+;; `xa-air-v-check-const-offset`, until every payload load verifies or no offending box substitution remains.
+(def xa-air-sroa-bx-prune-loop (lds vt blocks subst0)
+  (let* ((subst (xa-air-sroa-bx-flatten (map-keys subst0) subst0 (map)))
+         (chk (xa-air-sroa-bx-check-loads lds vt blocks subst subst0 nil)))
+    (if (cdr chk)
+      (xa-air-sroa-bx-prune-loop lds vt blocks (car chk))
+      subst)))
+;; Flattens `subst0` and prunes box forwardings that would violate a payload load's verifier offset window (including
+;; through `h.refine` chains). Functions without `f64` payload loads skip the walk and return the flattened plan directly.
+(def xa-air-sroa-bx-prune-loads (blocks nb vt subst0)
+  (if (or (fx= (map-len subst0) 0) (not (mapp vt)))
+    (xa-air-sroa-bx-flatten (map-keys subst0) subst0 (map))
+    (let ((lds (xa-air-sroa-bx-loads blocks 0 nb nil)))
+      (if (null lds)
+        (xa-air-sroa-bx-flatten (map-keys subst0) subst0 (map))
+        (xa-air-sroa-bx-prune-loop lds vt blocks subst0)))))
+;; Remaining use count of `nm` in `cnt` (0 when absent).
+(def xa-air-sroa-bx-nuse (nm cnt)
+  (let ((c (get cnt nm))) (if (null c) 0 c)))
+;; Adds one use to `cnt` for the substituted name of each variable of `ops` (block-reference arguments included).
+(def xa-air-sroa-bx-count-ops (ops subst cnt)
+  (if (null ops)
+    cnt
+    (let* ((op (car ops))
+           (tag (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tag 'var)
+         (let ((nm (xa-air-sroa-vname (xa-air-sroa-resolve op subst 64))))
+           (xa-air-sroa-bx-count-ops (cdr ops) subst (if (null nm) cnt (put cnt nm (fx+ (xa-air-sroa-bx-nuse nm cnt) 1))))))
+        ((eq tag 'blk-ref) (xa-air-sroa-bx-count-ops (xa-append-fast (nth 2 op) (cdr ops)) subst cnt))
+        ((eq tag 'sw-arm) (xa-air-sroa-bx-count-ops (cons (nth 2 op) (cdr ops)) subst cnt))
+        (t (xa-air-sroa-bx-count-ops (cdr ops) subst cnt))))))
+;; Operands an instruction reads after the rewrite (before substitution): a re-targeted unbox (`uop`, ctx index 5)
+;; reads its new operand.
+(def xa-air-sroa-bx-inst-args (ins d0 ctx)
+  (let ((w (if (null d0) nil (get (nth 5 ctx) d0))))
+    (if (null w) (xa-air-inst-args ins) (list (list 'var w)))))
+;; Use counts after substitution over one block's surviving instructions (`dd` holds the deleted results).
+(def xa-air-sroa-bx-count-insts (insts i n ctx subst dd cnt)
+  (if (fx>= i n)
+    cnt
+    (let* ((ins (vec-ref insts i))
+           (d0 (xa-air-sroa-dst1 ins)))
+      (xa-air-sroa-bx-count-insts insts (fx+ i 1) n ctx subst dd
+        (if (and (not (null d0)) (has dd d0)) cnt (xa-air-sroa-bx-count-ops (xa-air-sroa-bx-inst-args ins d0 ctx) subst cnt))))))
+;; Use counts after substitution over all blocks, terminators included.
+(def xa-air-sroa-bx-count (blocks b nb ctx subst dd cnt)
+  (if (fx>= b nb)
+    cnt
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (c1 (xa-air-sroa-bx-count-insts insts 0 (vec-len insts) ctx subst dd cnt))
+           (term (xa-air-blk-term blk)))
+      (xa-air-sroa-bx-count blocks (fx+ b 1) nb ctx subst dd
+        (if (null term) c1 (xa-air-sroa-bx-count-ops (xa-air-term-args term) subst c1))))))
+;; Substituted operand name of a box or unbox `nm` after the rewrite.
+(def xa-air-sroa-bx-src (nm ctx subst)
+  (let ((s (cond
+             ((has (nth 0 ctx) nm) (get (nth 0 ctx) nm))
+             ((has (nth 5 ctx) nm) (get (nth 5 ctx) nm))
+             (t (get (nth 1 ctx) nm)))))
+    (if (null s) nil (xa-air-sroa-vname (xa-air-sroa-resolve (list 'var s) subst 64)))))
+;; True when `nm` is a box, or an unbox of a proven `f64` value (it cannot trap), that is not yet deleted.
+(def xa-air-sroa-bx-deletable-p (nm ctx subst dd)
+  (and (not (null nm)) (not (has dd nm))
+       (or (has (nth 0 ctx) nm)
+           (and (has (nth 1 ctx) nm) (xa-air-sroa-bx-proven-p (xa-air-sroa-bx-src nm ctx subst) ctx)))))
+;; The names among `ks` that are deletable and have no uses left in `cnt`.
+(def xa-air-sroa-bx-dead-seeds (ks ctx subst dd cnt acc)
+  (cond
+    ((null ks) acc)
+    ((and (fx= (xa-air-sroa-bx-nuse (car ks) cnt) 0) (xa-air-sroa-bx-deletable-p (car ks) ctx subst dd))
+     (xa-air-sroa-bx-dead-seeds (cdr ks) ctx subst dd cnt (cons (car ks) acc)))
+    (t (xa-air-sroa-bx-dead-seeds (cdr ks) ctx subst dd cnt acc))))
+;; Deletes the dead boxes and unboxes queued in `work`, releasing one use of each operand and queueing an operand that
+;; is left deletable and unused. Returns the deleted set.
+(def xa-air-sroa-bx-dead (work ctx subst dd cnt)
+  (cond
+    ((null work) dd)
+    ((has dd (car work)) (xa-air-sroa-bx-dead (cdr work) ctx subst dd cnt))
+    (t
+     (let* ((nm (car work))
+            (dd1 (put dd nm t))
+            (s (xa-air-sroa-bx-src nm ctx subst))
+            (c1 (if (null s) 0 (fx- (xa-air-sroa-bx-nuse s cnt) 1))))
+       (xa-air-sroa-bx-dead
+         (if (and (fx= c1 0) (not (null s)) (xa-air-sroa-bx-deletable-p s ctx subst dd1)) (cons s (cdr work)) (cdr work))
+         ctx subst dd1 (if (null s) cnt (put cnt s (if (fx< c1 0) 0 c1))))))))
+;; The deleted set: every substituted name, then the boxes and unboxes left without uses.
+(def xa-air-sroa-bx-dels (blocks nb ctx subst)
+  (let* ((del0 (xa-air-sroa-bx-flat-put (map-keys subst) t (map)))
+         (cnt (xa-air-sroa-bx-count blocks 0 nb ctx subst del0 (map)))
+         (ks (xa-append-fast (map-keys (nth 0 ctx)) (map-keys (nth 1 ctx)))))
+    (xa-air-sroa-bx-dead (xa-air-sroa-bx-dead-seeds ks ctx subst del0 cnt nil) ctx subst del0 cnt)))
+;; Rewrites one block's instructions: deleted results are dropped, every operand is substituted under the plan `tb`
+;; (`xa-air-sroa-subst-ops`), and a re-targeted unbox reads its new operand without the `k0` attribute of the old one.
+(def xa-air-sroa-bx-rw-insts (insts i n ctx tb dd acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref insts i))
+           (d0 (xa-air-sroa-dst1 ins))
+           (re (and (not (null d0)) (has (nth 5 ctx) d0))))
+      (xa-air-sroa-bx-rw-insts insts (fx+ i 1) n ctx tb dd
+        (if (and (not (null d0)) (has dd d0))
+          acc
+          (cons (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                  (xa-air-sroa-subst-ops (xa-air-sroa-bx-inst-args ins d0 ctx) tb nil)
+                  (xa-air-inst-facts ins) (xa-air-inst-src ins)
+                  (if re (xa-air-opt-attrs-del (xa-air-inst-attrs ins) "k0") (xa-air-inst-attrs ins)))
+                acc))))))
+;; Rewrites every block under the plan `tb`.
+(def xa-air-sroa-bx-rw-blocks (blocks b nb ctx tb dd acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk))
+           (nterm (if (null term) term
+                    (xa-air-mk-term (xa-air-term-op term) (xa-air-sroa-subst-ops (xa-air-term-args term) tb nil)
+                      (xa-air-term-src term) (xa-air-term-attrs term)))))
+      (xa-air-sroa-bx-rw-blocks blocks (fx+ b 1) nb ctx tb dd
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                (xa-air-sroa-bx-rw-insts insts 0 (vec-len insts) ctx tb dd nil) nterm (xa-air-blk-attrs blk))
+              acc)))))
+;; Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
+;; `(bx ub al fs bps uop ra)`, `fs` also holding each reachable join or loop parameter every reachable edge feeds a
+;; proven `f64` (xa-air-opt-edge-fed-params). Prunes any box forwarding whose rewritten `f64` payload load (including
+;; through `h.refine` chains) would break `xa-air-v-check-const-offset`. Returns `fn` itself when nothing changes.
+(def xa-air-sroa-bx-apply (fn blocks nb sc)
+  (let* ((us (xa-air-sroa-bx-uses blocks 0 nb (nth 5 sc) (cons (map) (map))))
+         (bad (xa-air-sroa-bx-close (xa-air-sroa-bx-seeds (map-keys (cdr us)) (car us) nil) nil (car us) (cdr us)))
+         (fs (xa-air-opt-edge-fed-params blocks nb (nth 5 sc) (nth 3 sc)))
+         (ctx0 (list (nth 0 sc) (nth 1 sc) (nth 2 sc) fs (nth 5 sc) (map) (nth 6 sc)))
+         (pu (xa-air-sroa-bx-plan-ub (map-keys (nth 1 sc)) ctx0 (map) (map)))
+         (ctx (list (nth 0 sc) (nth 1 sc) (nth 2 sc) fs (nth 5 sc) (cdr pu) (nth 6 sc)))
+         (subst0 (xa-air-sroa-bx-plan-bx (map-keys (nth 0 sc)) ctx bad (car pu)))
+         (subst (xa-air-sroa-bx-prune-loads blocks nb (xa-air-fn-valtbl fn) subst0))
+         (dd (xa-air-sroa-bx-dels blocks nb ctx subst)))
+    (if (and (fx= (map-len dd) 0) (fx= (map-len (cdr pu)) 0))
+      fn
+      (xa-air-opt-rebuild-fn fn (xa-air-sroa-bx-rw-blocks blocks 0 nb ctx (list (map) subst (map) (map) (map) nil) dd nil)))))
+;; True when an instruction of `insts` from `i` is an `h.f64.box`.
+(def xa-air-sroa-bx-has-box-insts (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.f64.box") t)
+    (t (xa-air-sroa-bx-has-box-insts insts (fx+ i 1) n))))
+;; True when a block of `blocks` from `b` holds an `h.f64.box` (the allocation-free gate in front of the scan).
+(def xa-air-sroa-bx-has-box-p (blocks b nb)
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((insts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sroa-bx-has-box-insts insts 0 (vec-len insts))) t)
+    (t (xa-air-sroa-bx-has-box-p blocks (fx+ b 1) nb))))
+;; f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil). Returns `fn` itself when
+;; it has no box, has a catch or arena region or a handler block, or nothing changes.
+(def xa-air-sroa-bx-fn (fn dk)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (vec-len blocks)))
+    (if (not (xa-air-sroa-bx-has-box-p blocks 0 nb))
+      fn
+      (let ((sc (xa-air-sroa-bx-scan blocks 0 nb dk (list (map) (map) (map) (map) nil (map)) (map))))
+        (if (or (fx= (map-len (nth 0 sc)) 0) (nth 4 sc)) fn (xa-air-sroa-bx-apply fn blocks nb sc))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Self-test
 ;;; ---------------------------------------------------------------------------
 
