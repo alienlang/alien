@@ -385,7 +385,7 @@
     (cons "elf-invalid" "elf-invalid ok\n")
     (cons "elf-kv-bounds" "elf-kv-bounds ok\n")
     (cons "elf-start" "kv-svc: ready\nelf-start ok\n")
-    (cons "elf-arch" "elf-arch ok\n")
+    (cons "elf-arch" "elf fault rogue-fault vector=6\nelf-arch ok dirty_traps=3 flag_leaks=0\n")
     (cons "elf-pointer-check" "elf-pointer-check ok\n")
     (cons "kv-put alpha persisted across reboot" "kv-put ok\n")
     (cons "fs-put dead remove me" "fs-put ok\n")
@@ -403,6 +403,7 @@
     (cons "elf-rogue wx" "elf fault rogue-fault #PF error=7 addr=1073741824\n")
     (cons "elf-rogue nx" "elf fault rogue-fault #PF error=21 addr=1073868800\n")
     (cons "elf-rogue divide" "elf fault rogue-fault vector=0\n")
+    (cons "elf-rogue flags" "elf fault rogue-fault vector=6\n")
     (cons "elf-bench-sys" "elf-bench-sys ok\n")
     (cons "elf-bench-move" "elf-bench-move ok\n")
     (cons "elf-ps" "elf kv-svc waiting\n")
@@ -476,14 +477,15 @@
     (cons "blk-read 0" "error: no virtio-mmio block device\n")
     (cons "halt" "halt\n")))
 
-;; Regression VMs as #(label vmm-flags script want-stdout want-rc stderr-needle); rc 1 cases end in a panic HLT.
+;; Fault fixtures assert a panic transcript and rejection of the QEMU-only debug port by KVM.
 (def- quirk-cases () -> (list (vec any))
   (let ((boot "AlienOS x86-64 blk=ok\nos> ")
-        (hlt "unexpected guest HLT without ACPI 0x604 shutdown"))
+        (hlt "unexpected guest HLT without ACPI 0x604 shutdown")
+        (debug-exit "unmodeled port I/O 0xf4"))
     (list
       (vec "kfault pf (IST1)" nil "kfault pf\nhalt\n"
-           (cat boot "kernel panic: kernel trap vector=14 error=2 addr=1073750008\n") 1 hlt)
-      (vec "kfault df (IST2)" nil "kfault df\nhalt\n" (cat boot "kernel panic: double fault\n") 1 hlt)
+           (cat boot "kernel panic: kernel trap vector=14 error=2 addr=1073750008\n") 1 debug-exit)
+      (vec "kfault df (IST2)" nil "kfault df\nhalt\n" (cat boot "kernel panic: double fault\n") 1 debug-exit)
       (vec "PVH entry without start_info" (list "--no-start-info") "halt\n" "AlienOS: bad boot info\n" 1 hlt)
       (vec "virtio slot 3 + legacy used.len" (list "--blk-slot" "3" "--blk-legacy-used")
            (pairs-to-script (quirk-blk-steps) nil) (pairs-to-golden (quirk-blk-steps) nil) 0 "")
@@ -846,19 +848,13 @@
       ((sh/exec-p "build/alien-run") "build/alien-run")
       (t (sh/which "alien-run")))))
 
-;; Remove any stale MIR dumps before building so a reused WORKDIR can never satisfy the MIR gate.
-(def- clean-stale-mir ((paths (list str))) -> bool (!fs-ro !fs)
-  (if (null paths) t
-    (let ((p (car paths)))
-      (if (and (sh/exists-p p) (not (fx= (sys-unlink p) 0))) nil
-        (clean-stale-mir (cdr paths))))))
+;; Centralize the production build entrypoint used by positive and negative checks.
+(def- boot-build-script () -> str
+  "examples/alien_os/boot_x64/build_boot.aln")
 
 ;; Run build_boot.aln into work, returning "ok", "skip", or "fail".
-(def- run-boot-build ((work str)) -> str (!fs-ro !fs !io !exec)
-  (let ((script "examples/alien_os/boot_x64/build_boot.aln")
-        (arun (find-alien-run))
-        (mirs (list (cat work "/kernel-leaves-x64.mir") (cat work "/kernel-leaves-a64.mir")
-                    (cat work "/user-leaves-x64.mir") (cat work "/user-leaves-a64.mir"))))
+(def- run-boot-build ((work str)) -> str (!fs-ro !io !exec)
+  (let ((script (boot-build-script)) (arun (find-alien-run)))
     (cond
       ((not (sh/file-p script))
        (print-err (cat "FAIL: missing build script " script))
@@ -866,16 +862,14 @@
       ((null arun)
        (print-err "FAIL: alien-run not found in build/ or PATH")
        "fail")
-      ((not (clean-stale-mir mirs))
-       (print-err "FAIL: could not remove stale MIR dumps before build")
-       "fail")
       (t
        (let* ((res (sh/exec-timeout 600 nil (list arun "--lib-dir" "lib" script work) ""))
               (rc (at res 0))
               (out (at res 1))
               (err (at res 2)))
          (cond
-           ((fx= rc 0) "ok")
+           ((and (fx= rc 0) (s/contains out "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 export parity=ok"))
+            (print (s/rstrip-nl out)) "ok")
            ((fx= rc 77)
             (if (fx> (len (s/trim out)) 0)
               (print (s/rstrip-nl out))
@@ -900,68 +894,161 @@
                           (> (elf/elfphdr-memsz rw) 0) (<= (elf/elfphdr-memsz rw) 4096))
                      (= (elf/elfphdr-memsz rw) 0)))))))))
 
-;; Extract exported leaf symbol names from `.globl <sym>` lines in an emitted leaves wrapper `.S` file.
-(def- extract-asm-exports ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines) (reverse acc)
-    (let ((ln (s/trim (car lines))))
-      (if (s/starts-with ln ".globl ")
-        (let ((sym (s/trim (sub ln 7 (len ln)))))
-          (if (or (fx= (len sym) 0) (equal sym "__alien_leaves_vma"))
-            (extract-asm-exports (cdr lines) acc)
-            (extract-asm-exports (cdr lines) (cons sym acc))))
-        (extract-asm-exports (cdr lines) acc)))))
-
-;; Confirm every exported leaf symbol from the generated `.S` wrapper appears in the emitted MIR dump.
-(def- mir-contains-exports-p ((mir-txt str) (syms (list str)) (prefix str) (label str)) -> bool !io
-  (if (null syms) t
-    (let* ((sym (car syms))
-           (needle (cat "(\"" prefix sym "\" ")))
-      (if (s/contains mir-txt needle)
-        (mir-contains-exports-p mir-txt (cdr syms) prefix label)
+;; Drive the production gate on isolated artifacts so tampering never invalidates the real build.
+(def- copy-leaf-files ((src str) (dst str) (names (list str))) -> bool (!fs-ro !fs !io)
+  (if (null names) t
+    (let* ((sp (cat src "/" (car names))) (dp (cat dst "/" (car names)))
+           (data (if (sh/file-p sp) (read-file sp) nil)))
+      (if (null data)
+        (progn (print-err (cat "FAIL: missing leaf artifact " sp)) nil)
         (progn
-          (print-err (cat "FAIL: " label " MIR dump missing exported leaf " sym))
-          nil)))))
+          (write-file dp data)
+          (if (and (sh/file-p dp) (fx= (sh/file-size dp) (len data)))
+            (copy-leaf-files src dst (cdr names))
+            (progn (print-err (cat "FAIL: failed copying leaf artifact " dp)) nil)))))))
 
-;; Verify one emitted Alien-S MIR file under `alien-ir-verify --strict-unpriv`, function count, and export parity.
-(def- check-one-mir-file ((ver str) (path str) (asm-path str) (prefix str) (want-fns str) (label str))
-  -> bool (!fs-ro !io !exec)
-  (cond
-    ((not (sh/file-p path)) (print-err (cat "FAIL: missing MIR dump " path)) nil)
-    ((not (sh/file-p asm-path)) (print-err (cat "FAIL: missing leaves wrapper " asm-path)) nil)
-    (t
-     (let* ((syms (extract-asm-exports (s/split-lines (read-file asm-path)) nil))
-            (mir-txt (read-file path))
-            (r (sh/exec-timeout 30 nil (list ver "--air-file" path "--strict-unpriv") "")))
-       (cond
-         ((null syms) (print-err (cat "FAIL: " asm-path " exported zero leaf symbols")) nil)
-         ((not (mir-contains-exports-p mir-txt syms prefix label)) nil)
-         ((and (fx= (at r 0) 0) (s/contains (at r 1) "IR-VERIFY PASS")
-               (s/contains (at r 1) (cat "mir_fns=" want-fns)))
-          t)
-         (t
-          (print-err (cat "FAIL: " label " --strict-unpriv MIR verification failed: rc="
-                          (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
-          nil))))))
+;; Check exact exit status and the expected guard, not an incidental subprocess failure.
+(def- reject-command-p ((argv (list str)) (code i64) (diagnostic str)) -> bool (!fs-ro !exec !io)
+  (let ((res (sh/exec-timeout 60 nil argv "")))
+    (if (and (= (at res 0) code) (or (equal diagnostic "") (s/contains (at res 2) diagnostic))
+             (not (s/contains (at res 1) "MIR-GATE PASS"))) t
+      (progn (print-err (cat "FAIL: expected rc=" (str code) " and " diagnostic " for " (str argv) ": " (str res))) nil))))
 
-;; Verify all emitted boot_x64 kernel and user Alien-S leaves on both x86-64 and AArch64 under --strict-unpriv.
-;; Fails closed if native build/alien-ir-verify is missing.
-(def- check-boot-leaves-mir ((work str)) -> str (!fs-ro !io !exec)
-  (let ((ver (cond ((sh/exec-p "build/alien-ir-verify") "build/alien-ir-verify")
-                   (t (sh/which "alien-ir-verify")))))
+;; Verify the pristine untampered fixture passes --check-mir before running negative tamper cases.
+(def- pristine-mir-control-p ((argv (list str))) -> bool (!fs-ro !exec !io)
+  (let ((res (sh/exec-timeout 60 nil argv "")))
+    (if (and (fx= (at res 0) 0)
+             (s/contains (at res 1)
+               "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 export parity=ok"))
+      t
+      (progn (print-err (cat "FAIL: pristine MIR positive control failed: " (str res))) nil))))
+
+;; Preserve fixture isolation and require every tamper mutation to actually alter the target file.
+(def- reject-mir-edit-p ((argv (list str)) (path str) (new str) (diagnostic str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((old (read-file path)))
+    (if (equal new old)
+      (progn (print-err (cat "FAIL: tamper edit was a no-op for " path)) nil)
+      (progn
+        (write-file path new)
+        (let ((ok (reject-command-p argv 1 diagnostic)))
+          (write-file path old)
+          ok)))))
+
+;; Verify default verifier lookup fails closed when run from an empty cwd with no verifier on PATH.
+(def- default-missing-verifier-p ((fixture str) (arun str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((empty-cwd (sh/mktemp-dir "alien-os-empty-cwd")))
+    (if (null empty-cwd)
+      (progn (print-err "FAIL: cannot create temp dir for default verifier check") nil)
+      (let* ((cmd "cd \"$1\" && PATH=/usr/bin:/bin exec \"$2\" --lib-dir \"$3\" \"$4\" --check-mir \"$5\"")
+             (argv (list "sh" "-c" cmd "--" empty-cwd (to-abs-path arun) (to-abs-path "lib")
+                         (to-abs-path (boot-build-script)) fixture))
+             (ok (reject-command-p argv 1 "verifier not found")))
+        (sh/rm-rf empty-cwd)
+        ok))))
+
+;; Run an independent native alien-ir-verify --strict-unpriv check on one emitted MIR file.
+(def- verify-mir-direct-p ((verifier str) (path str) (want-fns i64)) -> bool (!fs-ro !exec !io)
+  (if (not (sh/file-p path))
+    (progn (print-err (cat "FAIL: missing emitted MIR file " path)) nil)
+    (let* ((res (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+           (out (at res 1))
+           (want (cat " mir_fns=" (str want-fns) " mir_insts=")))
+      (if (and (fx= (at res 0) 0) (s/contains out "IR-VERIFY PASS") (s/contains out want))
+        t
+        (progn (print-err (cat "FAIL: independent MIR verify failed for " path ": " out (at res 2))) nil)))))
+
+;; Independently verify all four emitted MIR dumps without trusting build_boot.aln's own banner.
+(def- check-mir-independent ((work str)) -> bool (!fs-ro !exec !io)
+  (let ((verifier "build/alien-ir-verify"))
+    (if (not (sh/exec-p verifier))
+      (progn (print-err (cat "FAIL: independent MIR check requires executable " verifier)) nil)
+      (let ((ok (and (verify-mir-direct-p verifier (cat work "/kernel-leaves-x64.mir") 33)
+                     (verify-mir-direct-p verifier (cat work "/kernel-leaves-a64.mir") 33)
+                     (verify-mir-direct-p verifier (cat work "/user-leaves-x64.mir") 3)
+                     (verify-mir-direct-p verifier (cat work "/user-leaves-a64.mir") 3))))
+        (if ok (print "[PASS] independent alien-ir-verify --strict-unpriv (kernel 33/33 + user 3/3 x64 & A64)"))
+        ok))))
+
+;; Reject a missing verifier, divergent architecture names, invalid instructions and alternate export directives.
+(def- mir-negative-cases-p ((work str) (fixture str) (arun str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((argv (list arun "--lib-dir" "lib" (boot-build-script) "--check-mir" fixture))
+        (ka64 (cat fixture "/kernel-leaves-a64.mir"))
+        (kx64 (cat fixture "/kernel-leaves-x64.mir"))
+        (kwrap (cat fixture "/kernel-leaves.S"))
+        (a64 (cat fixture "/user-leaves-a64.mir"))
+        (x64 (cat fixture "/user-leaves-x64.mir"))
+        (wrapper (cat fixture "/user-leaves.S")))
+    (and (copy-leaf-files work fixture
+           (list "kernel-leaves.elf" "kernel-leaves.S" "kernel-leaves-x64.mir" "kernel-leaves-a64.mir"
+                 "user-leaves.elf" "user-leaves.S" "user-leaves-x64.mir" "user-leaves-a64.mir"))
+         (pristine-mir-control-p argv)
+         (default-missing-verifier-p fixture arun)
+         (reject-command-p (append argv (list (cat fixture "/no-verifier"))) 1 "verifier not found")
+         (reject-mir-edit-p argv kx64 (s/replace-all (read-file kx64) "xfn_cap_check" "xfn_cap_check_bad")
+           "x64/AArch64 parity")
+         (reject-mir-edit-p argv kx64 (s/replace-all (read-file kx64) "(4 11 0)" "(999999 11 0)")
+           "MIR --strict-unpriv rejected")
+         (reject-mir-edit-p argv kwrap (s/replace-all (read-file kwrap) ".globl boot_ipc\n" "")
+           "wrapper export parity")
+         (reject-mir-edit-p argv kwrap (cat (read-file kwrap) ".globl unexpected_kernel_export\n")
+           "wrapper export parity")
+         (reject-mir-edit-p argv ka64 (s/replace-all (read-file ka64) "cap_check" "cap_check_bad")
+           "x64/AArch64 parity")
+         (reject-mir-edit-p argv a64 (s/replace-all (read-file a64) "user_word" "renamed_leaf") "x64/AArch64 parity")
+         (reject-mir-edit-p argv x64 (s/replace-all (read-file x64) "(10 2 511)" "(999999 2 511)")
+           "MIR --strict-unpriv rejected")
+         (reject-mir-edit-p argv wrapper (s/replace-all (read-file wrapper) ".globl user_word\n" "")
+           "wrapper export parity")
+         (reject-mir-edit-p argv wrapper (cat (read-file wrapper) ".global unexpected_export\n") "wrapper export parity"))))
+
+;; Seed stale regular files, or confirm the build removed each directory entry.
+(def- stale-fixture-files-p ((fixture str) (names (list str)) (seed bool)) -> bool (!fs-ro !fs)
+  (if (null names) t
+    (let ((path (cat fixture "/" (car names))))
+      (and (if seed (progn (write-file path "stale\n") t) (null (sys-lstat path)))
+           (stale-fixture-files-p fixture (cdr names) seed)))))
+
+;; Block both a middle and the final stale output and seed a dangling symlink to prove order-independent cleanup.
+(def- stale-output-negative-p ((fixture str) (arun str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((dir (cat fixture "/stale"))
+         (names (list "emitter.aln" "emitter" "kernel-leaves.elf.map" "kernel-leaves-x64.mir"
+                      "user-leaves-a64.mir" "guest.o" "kv-svc.elf" "alienos-x64.elf"))
+         (mid-blocker (cat dir "/kernel-leaves.S"))
+         (end-blocker (cat dir "/boot_probe"))
+         (dangling (cat dir "/kvm_boot")))
     (cond
-      ((null ver)
-       (print-err "FAIL: AlienOS boot_x64 --strict-unpriv MIR gate requires build/alien-ir-verify")
-       "fail")
-      ((and (check-one-mir-file ver (cat work "/kernel-leaves-x64.mir") (cat work "/kernel-leaves.S")
-                                "xfn_" "33" "boot_x64 kernel x86-64")
-            (check-one-mir-file ver (cat work "/user-leaves-x64.mir") (cat work "/user-leaves.S")
-                                "xfn_" "3" "boot_x64 user x86-64")
-            (check-one-mir-file ver (cat work "/kernel-leaves-a64.mir") (cat work "/kernel-leaves.S")
-                                "" "33" "boot_x64 kernel AArch64")
-            (check-one-mir-file ver (cat work "/user-leaves-a64.mir") (cat work "/user-leaves.S")
-                                "" "3" "boot_x64 user AArch64"))
-       "ok")
-      (t "fail"))))
+      ((not (and (sh/mkdir-p mid-blocker) (sh/mkdir-p end-blocker) (stale-fixture-files-p dir names t)))
+       (print-err "FAIL: cannot set up stale-output fixture") nil)
+      ((not (fx= (at (sh/exec-timeout 10 nil (list "ln" "-s" "/nonexistent-w161b-target" dangling) "") 0) 0))
+       (print-err "FAIL: cannot create dangling symlink in stale-output fixture") nil)
+      ((null (sys-lstat dangling))
+       (print-err "FAIL: dangling symlink missing from sys-lstat before build") nil)
+      ((not (reject-command-p (list arun "--lib-dir" "lib" (boot-build-script) dir) 1 "cannot remove stale build output"))
+       nil)
+      ((not (and (stale-fixture-files-p dir names nil) (null (sys-lstat dangling))))
+       (print-err "FAIL: rm-stale left stale regular files or dangling symlink behind") nil)
+      (t t))))
+
+;; Exercise fail-closed build paths in a private directory, before any KVM-dependent test.
+(def- check-build-guards ((work str)) -> bool (!fs-ro !fs !exec !io !try)
+  (let ((fixture (sh/mktemp-dir "alien-os-boot-guards")) (arun (find-alien-run)))
+    (cond
+      ((null fixture) (print-err "FAIL: cannot create temp dir for build guard fixture") nil)
+      ((null arun)
+       (sh/rm-rf fixture)
+       (print-err "FAIL: alien-run not found for build guard checks")
+       nil)
+      (t
+       (let* ((res (xa-try (lambda ()
+                             (and (mir-negative-cases-p work fixture arun)
+                                  (stale-output-negative-p fixture arun)))))
+              (ok (and (eq (at res 0) 'ok) (at res 1))))
+         (sh/rm-rf fixture)
+         (if ok
+           (print "[PASS] boot MIR positive/negative controls and stale-output rejection")
+           (if (not (eq (at res 0) 'ok))
+             (print-err (cat "FAIL: build guard exception: " (str (at res 1))))))
+         ok)))))
 
 ;; Verify emitted build artifacts exist and boot_probe emits "ready\n" cleanly.
 (def- check-build-artifacts ((work str)) -> bool (!fs-ro !io !exec)
@@ -1608,10 +1695,12 @@
 (def- patch-bytes ((buf str) (off i64) (rep str)) -> str
   (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
 
-;; Build a 512-byte sector with a valid CRC-32 over raw payload bytes (including optional nonzero padding).
+;; Build a 512-byte sector with a valid CRC-32 over raw 508-byte payload bytes (including optional nonzero padding).
 (def- fs-raw-sector ((payload str)) -> str
-  (let ((crc (ieee-crc-loop payload 0 4294967295)))
-    (cat payload (bytes-u32 crc))))
+  (if (not (fx= (len payload) 508))
+    (error (cat "fs-raw-sector requires 508-byte payload, got " (str (len payload))))
+    (let ((crc (ieee-crc-loop payload 0 4294967295)))
+      (cat payload (bytes-u32 crc)))))
 
 ;; Check that an invalid AlienFS image fails closed without modifying any disk bytes.
 (def- fs-reject-image ((vmm str) (elf-path str) (disk str) (script str) (label str) (img str))
@@ -1672,6 +1761,32 @@
          (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC delete of absent key" del-miss)
          (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC invalid key char" bad-key)
          (fs-reject-image vmm elf-path disk script "AlienFS rejects valid-CRC nonzero padding" bad-pad))))
+
+;; Check metadata independently of the CRC, and verify rejection does not rewrite the disk.
+(def- fs-reject-fields-p ((vmm str) (elf-path str) (disk str) (script str) (cases (list (pair str str))))
+  -> bool (!fs-ro !fs !io !exec)
+  (if (null cases) t
+    (and (fs-reject-image vmm elf-path disk script (car (car cases)) (cdr (car cases)))
+         (fs-reject-fields-p vmm elf-path disk script (cdr cases)))))
+
+;; Cover bad superblock fields, record lengths and noncanonical names with valid checksums.
+(def- run-fs-malformed-fields ((vmm str) (elf-path str) (disk str) (script str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((super (sub (fs-super) 0 508))
+         (rec (sub (fs-record 4 1 "safe" "x" nil) 0 508))
+         (prefix (zero-bytes (* 128 512)))
+         (empty (zero-bytes (* 127 512))))
+    (fs-reject-fields-p vmm elf-path disk script
+      (list (cons "AlienFS rejects valid-CRC wrong magic" (cat prefix (fs-raw-sector (patch-bytes super 0 "X")) empty))
+            (cons "AlienFS rejects valid-CRC wrong version" (cat prefix (fs-raw-sector (patch-bytes super 8 (bytes-u32 2))) empty))
+            (cons "AlienFS rejects valid-CRC region start" (cat prefix (fs-raw-sector (patch-bytes super 12 (bytes-u32 129))) empty))
+            (cons "AlienFS rejects valid-CRC region count" (cat prefix (fs-raw-sector (patch-bytes super 16 (bytes-u32 4294967295))) empty))
+            (cons "AlienFS rejects oversize key" (fs-disk (fs-raw-sector (patch-bytes rec 9 (bytes-byte 255)))))
+            (cons "AlienFS rejects boundary key len 33" (fs-disk (fs-raw-sector (patch-bytes rec 9 (bytes-byte 33)))))
+            (cons "AlienFS rejects oversize value" (fs-disk (fs-raw-sector (patch-bytes rec 10 (sub (bytes-u32 65535) 0 2)))))
+            (cons "AlienFS rejects boundary value len 257" (fs-disk (fs-raw-sector (patch-bytes rec 10 (sub (bytes-u32 257) 0 2)))))
+            (cons "AlienFS rejects traversal key" (fs-disk (fs-record 4 1 "../outside" "x" nil)))
+            (cons "AlienFS rejects dot key" (fs-disk (fs-record 4 1 "." "x" nil)))
+            (cons "AlienFS rejects dot-dot key" (fs-disk (fs-record 4 1 ".." "x" nil)))))))
 
 ;; Build n sequential valid records starting at seq=1 alternating put/overwrite on key k0..k3.
 (def- stress-records-loop ((seq i64) (limit i64) (acc (list str))) -> str
@@ -1752,6 +1867,28 @@
         ((fx= (u32-le buf off) 4) off)
         (t (find-note-phdr-off buf (fx+ off 56) (fx- left 1)))))
 
+;; Move a test segment without changing its data or note bytes.
+(def- elf-relocate-load ((raw str) (ph i64) (addr i64)) -> str
+  (let ((a (cat (bytes-u32 addr) (zero-bytes 4))))
+    (patch-bytes raw (+ ph 16) (cat a a))))
+
+;; Relocate a PT_LOAD to one isolated 4 KiB NOBITS page so reserved-range tests never overlap each other.
+(def- elf-relocate-page ((raw str) (ph i64) (addr i64)) -> str
+  (patch-bytes (elf-relocate-load raw ph addr) (+ ph 32)
+    (cat (zero-bytes 8) (bytes-u32 4096) (zero-bytes 4))))
+
+;; Sentinel values exercise file, guest and reserved span validation without executing the image.
+(def- extra-elf-cases ((raw str) (p0 i64) (p1 i64)) -> (list (vec any))
+  (list (vec "subpage alignment" (patch-bytes raw (+ p0 48) (cat (bytes-u32 2048) (zero-bytes 4))) "alignment below 4 KiB")
+        (vec "different p_paddr" (patch-bytes raw (+ p0 24) (zero-bytes 8)) "not identity-linked")
+        (vec "PVH page" (elf-relocate-page raw p1 24576) "overlaps the PVH start_info area")
+        (vec "low witness" (elf-relocate-page raw p1 28672) "overlaps a benchmark witness page")
+        (vec "high witness" (elf-relocate-page raw p1 8380416) "overlaps a benchmark witness page")
+        (vec "top host witness" (elf-relocate-page raw p1 8384512) "overlaps a benchmark witness page")
+        (vec "file range overflow" (patch-bytes raw (+ p0 8) (s/repeat (bytes-byte 255) 8)) "file range out of bounds")
+        (vec "RAM range overflow" (patch-bytes raw (+ p0 40) (s/repeat (bytes-byte 255) 8)) "outside usable 8 MiB RAM")
+        (vec "inconsistent entry" (patch-bytes raw 24 (zero-bytes 8)) "e_entry disagrees")))
+
 ;; Verify kvm_boot rejects malformed kernel ELF64 segment and note metadata before execution.
 (def- check-vmm-elf-guards ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((raw (read-file elf-path))
@@ -1788,6 +1925,9 @@
                         (fx+ p1 24) (cat (bytes-u32 1050624) (zero-bytes 4)))
                       (fx+ p1 32) (zero-bytes 8))
                     (fx+ p1 40) (cat (bytes-u32 1024) (zero-bytes 4))))
+             ;; Non-overlapping byte spans [0x100000, 0x100800) RX and [0x100800, 0x100900) file-backed RW sharing page 0x100000.
+             (sh2 (patch-bytes (patch-bytes sh1 (fx+ p1 32) (cat (bytes-u32 256) (zero-bytes 4)))
+                    (fx+ p1 40) (cat (bytes-u32 256) (zero-bytes 4))))
              (no-r (patch-bytes raw (fx+ p0 4) (bytes-u32 1)))
              (bad-fl (patch-bytes raw (fx+ p0 4) (bytes-u32 21)))
              ;; p_offset=0x1000 and p_vaddr=0x100000 are both 1 mod 3, isolating the power-of-two guard.
@@ -1800,12 +1940,13 @@
                           (vec "overlapping PT_LOAD" ovl "overlapping ELF64 PT_LOAD")
                           (vec "wide PVH entry" wide "no valid Xen PVH")
                           (vec "missing PT_NOTE padding" unpadded "no valid Xen PVH")
-                          (vec "same-page RX/RW W^X" sh1 "conflicting W/X share a 4 KiB page")
+                          (vec "same-page RX/RW W^X (NOBITS)" sh1 "conflicting W/X share a 4 KiB page")
+                          (vec "same-page RX/RW W^X (file-backed)" sh2 "conflicting W/X share a 4 KiB page")
                           (vec "missing PF_R" no-r "missing PF_R")
                           (vec "unsupported p_flags" bad-fl "unsupported flags")
                           (vec "non-power-of-two p_align" bad-al-pow2 "not a power of two")
                           (vec "misaligned p_offset/p_vaddr" bad-al-cong "alignment mismatch"))))
-        (check-vmm-elf-cases work vmm disk scr cases 0)))))
+        (check-vmm-elf-cases work vmm disk scr (append cases (extra-elf-cases raw p0 p1)) 0)))))
 
 ;; Run each malformed kernel ELF case through kvm_boot and verify exit 1 with the expected stderr reason.
 (def- check-vmm-elf-cases ((work str) (vmm str) (disk str) (scr str) (cases (list (vec any))) (i i64))
@@ -1822,6 +1963,34 @@
                           (str (at r 0)) " stderr=" (at r 2)))
           nil)))))
 
+;; All invalid decimal, repeated and missing options must fail with a usage diagnostic before VM or report work.
+(def- reject-cli-suffixes-p ((argv (list str)) (diagnostic str) (cases (list (list str)))) -> bool (!fs-ro !exec !io)
+  (if (null cases) t
+    (and (reject-command-p (append argv (car cases)) 2 diagnostic)
+         (reject-cli-suffixes-p argv diagnostic (cdr cases)))))
+
+;; Exercise parser bounds without ever opening a VM.
+(def- check-vmm-cli-p ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !exec !io)
+  (let ((base (list vmm "--kernel" elf-path "--disk" (cat work "/elf-guard.img"))))
+    (and (reject-cli-suffixes-p base "Usage:"
+           (list (list "--blk-slot") (list "--blk-slot" "") (list "--blk-slot" "8")
+                 (list "--blk-slot" "-1") (list "--blk-slot" "+1") (list "--blk-slot" " 1")
+                 (list "--blk-slot" "01") (list "--blk-slot" "1junk") (list "--blk-slot" "18446744073709551616")
+                 (list "--blk-slot" "0" "--blk-slot" "1") (list "--script" "--blk-stall")))
+         (reject-command-p (list vmm "--kernel" "" "--disk" (cat work "/elf-guard.img")) 2 "Usage:"))))
+
+;; Exercise shared I/O bounds and warm restore metadata with no KVM or payload execution.
+(def- check-vmm-policy-p ((work str)) -> bool (!fs-ro !exec !io)
+  (let ((cc (sh/which "cc")) (exe (cat work "/vmm-policy-test")))
+    (if (null cc)
+      (progn (print-err "FAIL: VMM policy check requires the boot build's cc") nil)
+      (let* ((build (sh/exec-timeout 30 nil
+                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                        "examples/alien_os/boot_x64/vmm_policy_test.c" "-o" exe) ""))
+             (res (if (= (at build 0) 0) (sh/exec-timeout 10 nil (list exe) "") build)))
+        (if (= (at res 0) 0) t
+          (progn (print-err (cat "FAIL: VMM I/O and warm restore policy: " (str res))) nil))))))
+
 ;; Check standalone loader parity, input protection and the packed COM1 checkpoint boundary.
 (def- standalone-guards-p ((work str) (elf-path str)) -> bool (!fs-ro !io !exec)
   (let ((cc (sh/which "cc")) (bench (cat work "/warm-kvm-guards")))
@@ -1833,6 +2002,7 @@
              (probe (cat work "/boot_probe"))
              (bad (cat work "/bad-kernel-0.elf"))
              (bad-sh (cat work "/bad-kernel-6.elf"))
+             (bad-sh-fb (cat work "/bad-kernel-7.elf"))
              (report (cat work "/warm-kvm-guards.json"))
              (args (list bench "--kernel" elf-path "--disk" disk "--baseline" probe "--json")))
         (if (not (fx= (at build 0) 0)) (progn (print-err (at build 2)) nil)
@@ -1842,14 +2012,25 @@
                             (list bench "--kernel" bad "--disk" disk "--baseline" probe "--json" report) ""))
                  (shared (sh/exec-timeout 10 nil
                            (list bench "--kernel" bad-sh "--disk" disk "--baseline" probe "--json" report) ""))
+                 (shared-fb (sh/exec-timeout 10 nil
+                              (list bench "--kernel" bad-sh-fb "--disk" disk "--baseline" probe "--json" report) ""))
                  (com1 (sh/exec-timeout 10 nil (list bench "--test-com1-checkpoint") "")))
             (if (and (fx= (at alias 0) 1) (s/contains (at alias 2) "report path aliases")
                      (fx= (at invalid 0) 1) (s/contains (at invalid 2) "writable and executable")
                      (fx= (at shared 0) 1) (s/contains (at shared 2) "conflicting W/X share a 4 KiB page")
+                     (fx= (at shared-fb 0) 1) (s/contains (at shared-fb 2) "conflicting W/X share a 4 KiB page")
                      (fx= (at com1 0) 0) (s/contains (at com1 2) "discard packed UART bytes")
+                     (reject-cli-suffixes-p (append args (list report)) "usage:"
+                       (list (list "--cpus") (list "--cpus" "16") (list "--cpus" "16,")
+                             (list "--cpus" "16,16") (list "--cpus" "01,2") (list "--cpus" "-16,17")
+                             (list "--cpus" "+16,17") (list "--cpus" "16, 17") (list "--cpus" "16,17junk")
+                             (list "--cpus" "16,17,18") (list "--cpus" "1024,17")
+                             (list "--cpus" "18446744073709551616,17")
+                             (list "--cpus" "16,17" "--cpus" "16,18") (list "--json" report)))
                      (equal before (read-file disk)) (not (sh/exists-p report)))
               t
-              (progn (print-err (cat "FAIL: standalone warm benchmark guards: " (str (vec alias invalid shared com1)))) nil))))))))
+              (progn (print-err (cat "FAIL: standalone warm benchmark guards: "
+                                     (str (vec alias invalid shared shared-fb com1)))) nil))))))))
 
 ;; Inject a post-replay stall, requiring the expected transcript and no disk mutation.
 (def- fs-post-replay-stall-p ((work str) (vmm str) (elf-path str) (label str) (steps (list (pair str str))))
@@ -1886,20 +2067,85 @@
                        (cons "fs-get alpha" "fs-get:\npersisted across reboot\n")
                        (cons "halt" "halt\n")))))))))
 
+;; True when /proc/cpuinfo advertises flag `want` (e.g., "umip").
+(def- cpu-has-flag-p ((want str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 10 nil (list "cat" "/proc/cpuinfo") "")))
+    (if (not (fx= (at r 0) 0))
+      nil
+      (let ((flags (status-field (s/split-lines (at r 1)) "flags")))
+        (if (null flags) nil (str-in-list-p want (s/split-ws flags)))))))
+
+;; Build a 7-byte 32-bit flat-mode port probe: mov $port, %dx; <op>; cli; hlt.
+(def- port-probe-code ((port i64) (op i64)) -> str
+  (bytes-concat (list (bytes-byte 102) (bytes-byte 186)
+                      (bytes-byte (fxand port 255)) (bytes-byte (fxand (fxshr port 8) 255))
+                      (bytes-byte op) (bytes-byte 250) (bytes-byte 244))))
+
+;; Exercise live unmodeled/disallowed KVM port rejections and COM1 interactive stdin mode.
+(def- check-live-port-and-modes ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((raw (read-file elf-path))
+         (phoff (u32-le raw 32))
+         (phnum (u16-le raw 56))
+         (entry (u32-le raw 24))
+         (p0 (find-load-phdr-off raw phoff 0 phnum 0 0))
+         (disk (cat work "/port-guard.img"))
+         (scr (cat work "/port-guard.script"))
+         (_ (write-file disk (zero-bytes 65536)))
+         (_ (write-file scr "halt\n")))
+    (if (fx< p0 0)
+      (progn (print-err "FAIL: cannot locate text PT_LOAD for live port probes") nil)
+      (let* ((off (fx+ (u32-le raw (fx+ p0 8)) (fx- entry (u32-le raw (fx+ p0 16)))))
+             (cases (list (vec "unmodeled OUT 0x80" (patch-bytes raw off (port-probe-code 128 238))
+                               "unmodeled port I/O 0x80")
+                          (vec "unmodeled IN 0x21" (patch-bytes raw off (port-probe-code 33 236))
+                               "unmodeled port I/O 0x21")
+                          (vec "read-only COM1 LSR OUT 0x3fd" (patch-bytes raw off (port-probe-code 1021 238))
+                               "unmodeled port I/O 0x3fd")
+                          (vec "unnegotiated packed TX 0x3f8" (patch-bytes raw off (port-probe-code 1016 239))
+                               "unmodeled port I/O 0x3f8")))
+             (ports-ok (check-vmm-elf-cases work vmm disk scr cases 0))
+             (inter (sh/exec-timeout 30 nil (list vmm "--kernel" elf-path "--disk" disk) "ps\nhalt\n"))
+             (inter-ok (and (fx= (at inter 0) 0)
+                            (equal (at inter 1) "AlienOS x86-64 blk=ok\nos> ps active=0\nos> halt\n"))))
+        (cond
+          ((not ports-ok) nil)
+          ((not inter-ok) (print-err (cat "FAIL: interactive COM1 mode: " (str inter))) nil)
+          (t (print "[PASS] live KVM fail-closed port probes (0x80/0x21/0x3fd/packed-0x3f8) and interactive COM1")
+             t))))))
+
+;; Verify live Ring-3 AC/DF witness (dirty_traps > 0, flag_leaks=0) and UMIP sgdt -> #GP when advertised.
+(def- check-live-arch-witness ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/arch-witness.img"))
+         (script (cat work "/arch-witness.script"))
+         (umip-adv (cpu-has-flag-p "umip"))
+         (umip-want (if umip-adv "elf fault rogue-fault vector=13\n" "umip=off\n"))
+         (_ (write-file disk (zero-bytes 65536)))
+         (res (exec-kvm vmm elf-path disk script nil "elf-arch\nelf-rogue umip\nhalt\n"))
+         (out (at res 1))
+         (want (cat "AlienOS x86-64 blk=ok\nos> elf fault rogue-fault vector=6\n"
+                    "elf-arch ok dirty_traps=3 flag_leaks=0\nos> " umip-want "os> halt\n")))
+    (if (and (fx= (at res 0) 0) (equal out want)
+             (s/contains out "dirty_traps=3") (s/contains out "flag_leaks=0"))
+      (progn
+        (print (cat "[PASS] live Ring-3 AC/DF flag-leak witness (dirty_traps=3 flag_leaks=0) and UMIP ("
+                    (if umip-adv "sgdt -> #GP vector=13" "not advertised") ")"))
+        t)
+      (progn (print-err (cat "FAIL: live Ring-3 AC/DF or UMIP witness: " (str res))) nil))))
+
 ;; Keep legacy 64 KiB raw-sector fixtures independent from the new dedicated superblock and log.
 (def- run-elf-fs-vms ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((disk (cat work "/alienfs-disk.img"))
          (script (cat work "/alienfs.script"))
          (expected (fs-disk ""))
          (_ (write-file disk (zero-bytes 131072))))
-    (and (check-vmm-elf-guards work elf-path vmm)
-         (standalone-guards-p work elf-path)
+    (and (check-live-arch-witness work elf-path vmm)
          (fs-boot vmm elf-path disk script "Ring-3 ELF and AlienFS" (fs-first-steps) expected)
          (fs-boot vmm elf-path disk script "AlienFS cold replay" (fs-read-steps nil) expected)
          (run-fs-recovery vmm elf-path disk script)
          (run-fs-format-recovery vmm elf-path (cat work "/alienfs-torn-super.img") script)
          (run-fs-corruption vmm elf-path (cat work "/alienfs-corrupt.img") script expected)
          (run-fs-torn-variants vmm elf-path (cat work "/alienfs-torn-var.img") script)
+         (run-fs-malformed-fields vmm elf-path (cat work "/alienfs-malformed.img") script)
          (run-fs-durability-stress work elf-path vmm)
          (run-fs-capacity work elf-path vmm)
          (fs-stalled-write-p work elf-path))))
@@ -1914,12 +2160,20 @@
       ((not (check-vm1-disk disk)) "fail")
       ((not (equal (run-kvm-script vmm elf-path disk (cat work "/vm2.script") "VM2" (vm2-steps) nil) "ok"))
        "fail")
+      ((not (check-live-port-and-modes work elf-path vmm)) "fail")
       ((not (run-quirk-cases vmm elf-path work (quirk-cases) 0)) "fail")
       ((not (run-elf-fs-vms work elf-path vmm)) "fail")
       (t "ok"))))
 
+;; Run host-only guards before opening a VM, even on systems where KVM can only skip.
+(def- check-host-guards ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec !try)
+  (let ((ok (and (check-mir-independent work) (check-build-guards work) (check-vmm-elf-guards work elf-path vmm)
+                 (check-vmm-cli-p work elf-path vmm) (check-vmm-policy-p work) (standalone-guards-p work elf-path))))
+    (if ok (print "[PASS] malformed ELF, strict launcher CLI, port I/O and warm restore policy"))
+    ok))
+
 ;; Execute all E2E stages inside prepared work directory and return process exit status.
-(def- run-e2e-in-work ((work str) (results-json (? str)) (no-bench bool)) -> i64 (!fs-ro !fs !io !exec)
+(def- run-e2e-in-work ((work str) (results-json (? str)) (no-bench bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let ((bstat (run-boot-build work)))
     (cond
       ((equal bstat "skip") 0)
@@ -1930,9 +2184,9 @@
               (vmm (cat work "/kvm_boot"))
               (probe (cat work "/boot_probe"))
               (estat (check-kernel-elf elf-path))
-              (mstat (if (equal estat "fail") "fail" (check-boot-leaves-mir work)))
-              (vstat (if (equal mstat "fail") "fail" (run-functional-vms work elf-path vmm)))
-              (opt-skip (or (equal estat "ok-skip") (equal mstat "ok-skip"))))
+              (vstat (if (or (equal estat "fail") (not (check-host-guards work elf-path vmm)))
+                       "fail" (run-functional-vms work elf-path vmm)))
+              (opt-skip (equal estat "ok-skip")))
          (cond
            ((equal vstat "skip-kvm")
             (if (not no-bench)

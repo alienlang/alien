@@ -102,12 +102,13 @@ static void elf64_image_copy_to_ram(const ElfImage *img, uint8_t *ram) {
     }
 }
 
-/* Validates ELF64 headers, PVH note, and PT_LOAD bounds/non-overlap; optionally copies segments
- * directly into ram or into an in-memory ElfImage for warm-VM reloads. */
-static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64_t ram_size,
-                           uint64_t *out_entry) {
-    if (img != NULL) memset(img, 0, sizeof *img);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+/* Validate every span before reading any payload into a private staging image. Guest RAM
+ * is populated only after this succeeds, from these exact bytes and the same opened file.
+ * Caller must pass a zero-initialized or previously loaded ElfImage; any prior segment
+ * buffers are freed before loading so repeated reloads cannot leak. */
+static int elf64_load_image(const char *path, uint64_t ram_size, ElfImage *img) {
+    elf64_image_destroy(img);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         fprintf(stderr, "kvm_boot: open kernel '%s': %s\n", path, strerror(errno));
         return -1;
@@ -153,6 +154,11 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
         close(fd);
         return -1;
     }
+    if (entry != eh.e_entry) {
+        fprintf(stderr, "kvm_boot: ELF64 e_entry disagrees with the Xen PVH entry in '%s'\n", path);
+        close(fd);
+        return -1;
+    }
     if (entry >= ram_size) {
         fprintf(stderr, "kvm_boot: PVH entry %#" PRIx64 " outside 8 MiB guest RAM\n", entry);
         close(fd);
@@ -165,17 +171,17 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
 
     for (uint16_t i = 0; i < eh.e_phnum; ++i) {
         const Elf64_Phdr *ph = &phdrs[i];
-        if (ph->p_type == PT_INTERP || ph->p_type == PT_DYNAMIC) {
-            fprintf(stderr, "kvm_boot: dynamic ELF64 kernel not supported ('%s')\n", path);
+        if (ph->p_offset > file_size || ph->p_filesz > file_size - ph->p_offset) {
+            fprintf(stderr, "kvm_boot: ELF64 program header file range out of bounds in '%s'\n", path);
+            goto fail;
+        }
+        if (ph->p_type == PT_INTERP || ph->p_type == PT_DYNAMIC || ph->p_type == PT_TLS) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_INTERP/PT_DYNAMIC/PT_TLS not supported ('%s')\n", path);
             goto fail;
         }
         if (ph->p_type != PT_LOAD) continue;
         if (ph->p_filesz > ph->p_memsz) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD filesz > memsz in '%s'\n", path);
-            goto fail;
-        }
-        if (ph->p_offset > file_size || ph->p_filesz > file_size - ph->p_offset) {
-            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD file range out of bounds in '%s'\n", path);
             goto fail;
         }
         if ((ph->p_flags & ~UINT32_C(7)) != 0u) {
@@ -187,24 +193,29 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD is both writable and executable in '%s'\n", path);
             goto fail;
         }
-        if (ph->p_memsz == 0) continue;
         if ((ph->p_flags & PF_R) == 0u) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD missing PF_R in '%s'\n", path);
             goto fail;
         }
 
-        uint64_t addr = (ph->p_paddr != 0u) ? ph->p_paddr : ph->p_vaddr;
-        if (ph->p_align > 1u) {
-            if ((ph->p_align & (ph->p_align - 1u)) != 0u) {
-                fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment is not a power of two in '%s'\n", path);
-                goto fail;
-            }
-            if (((ph->p_offset ^ addr) & (ph->p_align - 1u)) != 0u ||
-                ((ph->p_offset ^ ph->p_vaddr) & (ph->p_align - 1u)) != 0u) {
-                fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment mismatch in '%s'\n", path);
-                goto fail;
-            }
+        uint64_t addr = ph->p_paddr;
+        if (addr != ph->p_vaddr) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD is not identity-linked in '%s'\n", path);
+            goto fail;
         }
+        if (ph->p_align == 0u || (ph->p_align & (ph->p_align - 1u)) != 0u) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment is not a power of two in '%s'\n", path);
+            goto fail;
+        }
+        if (ph->p_align < GUEST_PAGE_SIZE) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment below 4 KiB in '%s'\n", path);
+            goto fail;
+        }
+        if (((ph->p_offset ^ addr) & (ph->p_align - 1u)) != 0u) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment mismatch in '%s'\n", path);
+            goto fail;
+        }
+        if (ph->p_memsz == 0u) continue;
         if (addr < GUEST_PAGE_SIZE || addr >= ram_size || ph->p_memsz > ram_size - addr) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD [%#" PRIx64 ", +%#" PRIx64 ") outside usable 8 MiB RAM\n",
                     addr, (uint64_t)ph->p_memsz);
@@ -213,13 +224,13 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
         uint64_t end = addr + ph->p_memsz;
         uint64_t pg_start = addr & ~(GUEST_PAGE_SIZE - 1u);
         uint64_t pg_end = align_up_u64(end, GUEST_PAGE_SIZE);
-        if (img && (vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_LOW_GPA, GUEST_PAGE_SIZE) ||
-                    vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_HIGH_GPA, 2u * GUEST_PAGE_SIZE))) {
-            fprintf(stderr, "kvm_boot: warm ELF PT_LOAD overlaps a benchmark witness page\n");
-            goto fail;
-        }
         if (addr < PVH_LOW_END && PVH_INFO_ADDR < end) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD overlaps the PVH start_info area in '%s'\n", path);
+            goto fail;
+        }
+        if (vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_LOW_GPA, GUEST_PAGE_SIZE) ||
+            vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_HIGH_GPA, 2u * GUEST_PAGE_SIZE)) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD overlaps a benchmark witness page in '%s'\n", path);
             goto fail;
         }
         for (size_t j = 0; j < nspans; ++j) {
@@ -241,43 +252,12 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
         spans[nspans].flags = ph->p_flags;
         ++nspans;
 
-        if (ram != NULL) {
-            if (ph->p_filesz > 0u && pread_exact(fd, ram + addr, (size_t)ph->p_filesz, ph->p_offset) != 0) {
-                fprintf(stderr, "kvm_boot: failed to read ELF64 PT_LOAD data '%s'\n", path);
-                goto fail;
-            }
-        } else if (img != NULL) {
-            if ((ph->p_flags & PF_W) != 0u) {
-                if ((ph->p_flags & (PF_R | PF_X)) != PF_R) {
-                    fprintf(stderr, "kvm_boot: warm ELF needs non-executable read/write data\n");
-                    goto fail;
-                }
-                /* File-backed RW PT_LOAD (.data + hot .bss) defines unlogged Slot 0;
-                 * pure NOBITS RW PT_LOAD (.bss.cold, p_filesz == 0) stays dirty-logged in Slot 2. */
-                if (ph->p_filesz > 0u) {
-                    ++img->rw_segments;
-                    img->rw_start = pg_start;
-                    img->rw_end = pg_end;
-                }
-            }
-            ElfSeg *seg = &img->segs[img->nsegs];
-            seg->addr = addr;
-            seg->filesz = ph->p_filesz;
-            seg->data = NULL;
-            if (ph->p_filesz > 0u) {
-                seg->data = (uint8_t *)malloc((size_t)ph->p_filesz);
-                if (seg->data == NULL) {
-                    fprintf(stderr, "kvm_boot: out of memory loading ELF64 segment '%s'\n", path);
-                    goto fail;
-                }
-                if (pread_exact(fd, seg->data, (size_t)ph->p_filesz, ph->p_offset) != 0) {
-                    fprintf(stderr, "kvm_boot: failed to read ELF64 PT_LOAD data '%s'\n", path);
-                    free(seg->data);
-                    seg->data = NULL;
-                    goto fail;
-                }
-            }
-            ++img->nsegs;
+        /* Only file-backed RW (.data + hot .bss) defines unlogged Slot 0.
+         * Pure NOBITS RW (.bss.cold) stays dirty-logged in Slot 2. */
+        if ((ph->p_flags & PF_W) != 0u && ph->p_filesz > 0u) {
+            ++img->rw_segments;
+            img->rw_start = pg_start;
+            img->rw_end = pg_end;
         }
         /* Require the PVH entry inside file-backed executable bytes (reject BSS-only entry). */
         if ((ph->p_flags & PF_X) != 0u && entry >= addr && entry < addr + ph->p_filesz) {
@@ -285,29 +265,31 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
         }
     }
 
-    close(fd);
-    if (nspans == 0 || !entry_covered) {
+    if (!entry_covered) {
         fprintf(stderr, "kvm_boot: ELF64 '%s' missing executable PT_LOAD covering PVH entry %#" PRIx64 "\n",
                 path, entry);
-        if (img != NULL) elf64_image_destroy(img);
-        return -1;
+        goto fail;
     }
-    if (img != NULL) img->entry = entry;
-    if (out_entry != NULL) *out_entry = entry;
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        const Elf64_Phdr *ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD || ph->p_filesz == 0u) continue;
+        ElfSeg *seg = &img->segs[img->nsegs++];
+        seg->addr = ph->p_paddr;
+        seg->filesz = ph->p_filesz;
+        seg->data = malloc((size_t)seg->filesz);
+        if (!seg->data || pread_exact(fd, seg->data, (size_t)seg->filesz, ph->p_offset) != 0) {
+            fprintf(stderr, "kvm_boot: cannot stage ELF64 PT_LOAD data '%s'\n", path);
+            goto fail;
+        }
+    }
+    close(fd);
+    img->entry = entry;
     return 0;
 
 fail:
     close(fd);
-    if (img != NULL) elf64_image_destroy(img);
+    elf64_image_destroy(img);
     return -1;
-}
-
-static inline int elf64_load_into_ram(const char *path, uint8_t *ram, uint64_t ram_size, uint64_t *out_entry) {
-    return elf64_load_impl(path, ram, NULL, ram_size, out_entry);
-}
-
-static int elf64_load_image(const char *path, uint64_t ram_size, ElfImage *img) {
-    return elf64_load_impl(path, NULL, img, ram_size, NULL);
 }
 
 #endif /* ALIEN_OS_KVM_BOOT_ELF_H */
