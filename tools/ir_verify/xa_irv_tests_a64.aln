@@ -1352,7 +1352,45 @@
       (xav-a64-dump "xfn_w6p12"
         '((lbl "xfn_w6p12") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 9 28 208) (cbz 9 "rt_unwind_return")
           (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 9 8) (str-x 16 28 224) (ldr-x 16 9 0) (str-x 16 28 208)
-          (ldp-off 29 16 9 1) (mov-rr 31 16) (ldr-x 16 9 24) (br 16))))))
+          (ldp-off 29 16 9 1) (mov-rr 31 16) (ldr-x 16 9 24) (br 16))))
+    ;; Vector subtract / bitwise ops (5-arg arranged + 4-arg 16B v-eor) and dmb-ishld
+    (list "a64-pos-vec-sub-bitwise-ishld" t
+      (xav-a64-dump "xfn_w7p1"
+        '((lbl "xfn_w7p1") (v-sub d2 0 1 2) (v-fsub d2 3 0 1) (v-fsub s4 4 2 3) (v-and b16 5 0 1)
+          (v-eor b16 6 5 2) (v-eor 7 6 3) (dmb-ishld) (ret))))
+    (list "a64-pos-vec-sub-d8-save-restore" t
+      (xav-a64-dump "xfn_w7p2"
+        '((lbl "xfn_w7p2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (str-q 8 31 0)
+          (v-fsub d2 8 0 1) (v-eor 8 8 2) (ldr-q 8 31 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+
+;; Negative AArch64 MIR fixtures for v-sub/v-fsub/v-and/v-eor operand validation, d8..d15 saves, and fsa-m taint.
+(def- xav-a64-neg-vec-cases () -> list
+  (list
+    (list "a64-neg-v-fsub-bad-arr" nil
+      (xav-a64-dump "xfn_w7n1" '((lbl "xfn_w7n1") (v-fsub b16 0 1 2) (ret))) "invalid NEON 3-reg")
+    (list "a64-neg-v-and-bad-arr" nil
+      (xav-a64-dump "xfn_w7n2" '((lbl "xfn_w7n2") (v-and s4 0 1 2) (ret))) "invalid NEON 3-reg")
+    (list "a64-neg-v-eor-bad-arr" nil
+      (xav-a64-dump "xfn_w7n3" '((lbl "xfn_w7n3") (v-eor d2 0 1 2) (ret))) "invalid NEON v-eor")
+    (list "a64-neg-v-eor-4arg-bad-reg" nil
+      (xav-a64-dump "xfn_w7n4" '((lbl "xfn_w7n4") (v-eor 32 0 1) (ret))) "invalid NEON v-eor")
+    (list "a64-neg-v-sub-bad-reg" nil
+      (xav-a64-dump "xfn_w7n5" '((lbl "xfn_w7n5") (v-sub d2 32 0 1) (ret))) "invalid NEON 3-reg")
+    (list "a64-neg-v-fsub-d8-clobber" nil
+      (xav-a64-dump "xfn_w7n6" '((lbl "xfn_w7n6") (v-fsub d2 8 0 1) (ret))) "callee-saved")
+    (list "a64-neg-v-sub-d9-clobber" nil
+      (xav-a64-dump "xfn_w7n7" '((lbl "xfn_w7n7") (v-sub s4 9 0 1) (ret))) "callee-saved")
+    (list "a64-neg-v-and-d10-clobber" nil
+      (xav-a64-dump "xfn_w7n8" '((lbl "xfn_w7n8") (v-and b16 10 0 1) (ret))) "callee-saved")
+    (list "a64-neg-v-eor-5arg-d11-clobber" nil
+      (xav-a64-dump "xfn_w7n9" '((lbl "xfn_w7n9") (v-eor b16 11 0 1) (ret))) "callee-saved")
+    (list "a64-neg-v-eor-4arg-d12-clobber" nil
+      (xav-a64-dump "xfn_w7n10" '((lbl "xfn_w7n10") (v-eor 12 0 1) (ret))) "callee-saved")
+    (list "a64-neg-v-eor-4arg-fsa-launder" nil
+      (xav-a64-dump "xfn_w7n11"
+        '((lbl "xfn_w7n11") (adr-lbl 0 "xglb_secret") (fmov-dx 0 0) (v-eor 1 0 2) (fmov-xd 3 1)
+          (str-x 4 3 0) (ret)))
+      "static code/data label")))
 
 ;; Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 (def- xav-a64-run-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))
@@ -1445,7 +1483,7 @@
                                            nil)))
                                (values t tot-f tot-i logs nil)))))))))))))))))
 
-;; Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
+;; Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
   (let ((rt-b (xav-make-rt-tables-opts t))
@@ -1460,7 +1498,8 @@
                               (append (xav-a64-neg-w6-a7-cases-b)
                                 (append (xav-a64-neg-w6-a6-cases)
                                   (append (xav-a64-neg-w6-b-cases)
-                                    (append (xav-a64-neg-w6-catch-cases) (xav-a64-neg-w6-review-cases))))))))))))))
+                                    (append (xav-a64-neg-w6-catch-cases)
+                                      (append (xav-a64-neg-w6-review-cases) (xav-a64-neg-vec-cases)))))))))))))))
         (poss (append (xav-a64-pos-cases) (append (xav-a64-b4-pos-cases) (xav-a64-w6-pos-cases)))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss rt-a rt-b 0)
       (if (null okp)
