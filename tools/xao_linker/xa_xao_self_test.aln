@@ -273,7 +273,8 @@
       (xal-st-sigs-effects)
       (xal-run-self-test-t14-tgen)
       (xal-run-self-test-t15)
-      (xal-st-ref-marks)))
+      (xal-st-ref-marks)
+      (xal-run-self-test-xu)))
 
 ;; Wave-T18D: slot 5 of `__xa_type_meta` carries a refined alias's predicate (`(refine (b pred ...) ...)`) or a refined
 ;; container alias's raw target (`(ctr T)`); the linker accepts exactly those shapes and the legacy `t` marker, and

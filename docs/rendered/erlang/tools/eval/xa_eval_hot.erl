@@ -908,7 +908,7 @@ xae_eval_def_form(Args, Lenv, Genv) ->
                 true -> al_cons(['__xa_tscope' | al_cons(Tpset, Effset)], Lenv);
                 false -> Lenv
             end,
-            Clo = xae_make_clo_tr(
+            Clo = xae_make_clo_trc(
                 Params,
                 Cbody,
                 Clenv,
@@ -922,7 +922,18 @@ xae_eval_def_form(Args, Lenv, Genv) ->
                     true -> xae_ret_marker(al_car(Rpair), Tpset, Smap);
                     false -> nil
                 end,
-                RestIdx
+                RestIdx,
+                xae_caps_of_def(
+                    After1,
+                    Effset,
+                    al_at(Hinfo, 3),
+                    case HasRet of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xae_caps_typed_params_p(al_car(al_cdr(Args)))
+                    end,
+                    al_car(al_cdr(Args))
+                )
             ),
             Ng0 = xae_env_define_global(Fname, Clo, Genv),
             Ng = xae_xat_register_def(
@@ -1317,14 +1328,15 @@ xae_eval_thread_d(Args, Lenv, Genv, D) ->
         end
     end.
 
-%% Run the evaluator catch boundary with synchronized depth and restore it on return.
+%% Run the evaluator catch boundary with synchronized depth and restore it on return, together with the capability
+%% context (a `return-val` may unwind out of a callee that narrowed it).
 % local
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_eval_catch_return_d(any(), any(), any(), integer()) -> any().
 xae_eval_catch_return_d(Args, Lenv, Genv, D) ->
     GSync = xae_sync_depth(Genv, D),
     {values, V, Ng1} = xae_eval_catch(Args, Lenv, GSync),
-    {values, V, xae_unsync_depth(Genv, GSync, Ng1)}.
+    {values, V, xae_genv_with_caps(xae_unsync_depth(Genv, GSync, Ng1), xae_genv_caps(Genv))}.
 
 %% Declare an extern-c binding whose body reports unsupported foreign execution.
 % local

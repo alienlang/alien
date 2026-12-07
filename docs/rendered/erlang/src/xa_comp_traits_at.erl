@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trat_skolem_pfx/0, xa_trat_proj_p/2, xa_trat_owner/2, xa_trat_add_names/3, xa_trat_bounds/5, xa_trat_collide/3, xa_trat_chk_name/6, xa_trat_parse_decls/7, xa_trat_bare_env/4, xa_trat_bind_of/2, xa_trat_bare_ty/2, xa_trat_bare_list/3, xa_trat_bare_ty1/2, xa_trat_expand_bare_ms/4, xa_trat_bare_ms_loop/3, xa_trat_bare_entry/2, xa_trat_bare_sig/3, xa_trat_find_decl/2, xa_trat_parse_bindings/7, xa_trat_chk_all_bound/4, xa_trat_refined_alias_p/2, xa_trat_chk_binding/4, xa_trat_undeclared/2, xa_trat_chk_bind_loop/5, xa_trat_bind_kids/5, xa_trat_bind_rec_kids/2, xa_trat_fn_tail/1, xa_trat_chk_bind_sym/5, xa_trat_note_alias/3, xa_trat_budget_err/2, xa_trat_normalize/3, xa_trat_has_proj_p/2, xa_trat_has_proj_loop/2, xa_trat_norm/5, xa_trat_norm_list/6, xa_trat_norm1/5, xa_trat_norm_proj/5, xa_trat_lookup/5, xa_trat_must_bind/5, xa_trat_lookup_pp/4, xa_trat_bound_in/3, xa_trat_bind_of_base/2, xa_trat_fix_ty/3, xa_trat_skolemize/3, xa_trat_skolem_list/4, xa_trat_skolemize1/3, xa_trat_eq_lookup/2, xa_trat_skolem_name/1, xa_trat_skolem_args/2, xa_trat_collect_projs/5, xa_trat_add_skolems/4, xa_trat_sym_names/2, xa_trat_assoc_bounds/2, xa_trat_subst_sub/2, xa_trat_rec_ref_kids/2, xa_trat_ty_has_ref_p/4, xa_trat_ref_collect/3, xa_trat_ref_step/4, xa_trat_ref_fp/3, xa_trat_refined_seed_into/2, xa_trat_refined_seed/1, xa_trat_refined_put/2, xa_trat_mac_assoc_loop/3, xa_trat_mac_assoc_map/2, xa_trat_mod_assoc_types/2, xa_trat_mod_assoc_loop/3, xa_trat_chk_def_collisions/2, xa_trat_iface_names/2, xa_trat_iface_decl_names/2, xa_trat_iface_meta_names/2, xa_trat_iface_proj_p/2, xa_trat_iface_strip/3, xa_trat_strip_def/2, xa_trat_strip_params/3, xa_trmp_strs_p/1, xa_trmp_valid_methods2_p/1, xa_trmp_valid_smaps_p/2, xa_trmp_idxs_p/2, xa_trmp_valid_assocs_p/1, xa_trmp_valid_trait2_p/1, xa_trmp_tgx_where_p/2, xa_trmp_tgx_cons_p/1, xa_trmp_tgx_tyx_p/1, xa_trmp_meta_name_p/1, xa_trmp_lows_of/2, xa_trmp_self_super_p/2, xa_trmp_ivars_used_p/2, xa_trmp_valid_pats_p/4, xa_trmp_fresh_p/2, xa_trmp_valid_impl2_p/1, xa_trmp_valid_ivars_p/1, xa_trmp_ivar_names/2, xa_trmp_valid_binds_p/1, xa_trmp_valid_meta_p/1, xa_trmp_impls_last/3, xa_trmp_iface_mp_impl_p/1, xa_trmp_iface_lower_impl/1, xa_trmp_iface_lower_ms/4, xa_trmp_iface_impl_trigs/2, xa_trmp_trig_heads/2, xa_trmp_fnv/4, xa_trmp_gen_ident/1, xa_trmp_fmt_gen_idents/5, xa_trmp_gid_of/4, xa_trmp_trait_meta_head_p/1, xa_trmp_fmt_cap_gid/4, xa_trmp_gid_sigs/1, xa_trmp_cexp_gid/3, xa_trmp_gen_ident_put/5, xa_trmp_fn_body_rec/1, xa_trmp_unprefix/4]).
+-export([xa_trat_skolem_pfx/0, xa_trat_proj_p/2, xa_trat_owner/2, xa_trat_add_names/3, xa_trat_bounds/5, xa_trat_collide/3, xa_trat_chk_name/6, xa_trat_parse_decls/7, xa_trat_bare_env/4, xa_trat_bind_of/2, xa_trat_bare_ty/2, xa_trat_bare_list/3, xa_trat_bare_ty1/2, xa_trat_expand_bare_ms/4, xa_trat_bare_ms_loop/3, xa_trat_bare_entry/2, xa_trat_bare_sig/3, xa_trat_find_decl/2, xa_trat_parse_bindings/7, xa_trat_chk_all_bound/4, xa_trat_refined_alias_p/2, xa_trat_chk_binding/4, xa_trat_undeclared/2, xa_trat_chk_bind_loop/5, xa_trat_bind_kids/5, xa_trat_bind_rec_kids/2, xa_trat_fn_tail/1, xa_trat_chk_bind_sym/5, xa_trat_note_alias/3, xa_trat_budget_err/2, xa_trat_normalize/3, xa_trat_has_proj_p/2, xa_trat_has_proj_loop/2, xa_trat_norm/5, xa_trat_norm_list/6, xa_trat_norm1/5, xa_trat_norm_proj/5, xa_trat_lookup/5, xa_trat_must_bind/5, xa_trat_lookup_pp/4, xa_trat_bound_in/3, xa_trat_bind_of_base/2, xa_trat_fix_ty/3, xa_trat_skolemize/3, xa_trat_skolem_list/4, xa_trat_skolemize1/3, xa_trat_eq_lookup/2, xa_trat_skolem_name/1, xa_trat_skolem_args/2, xa_trat_collect_projs/5, xa_trat_add_skolems/4, xa_trat_add_skolems_1/4, xa_trat_sym_names/2, xa_trat_assoc_bounds/2, xa_trat_subst_sub/2, xa_trat_rec_ref_kids/2, xa_trat_ty_has_ref_p/4, xa_trat_ref_collect/3, xa_trat_ref_step/4, xa_trat_ref_fp/3, xa_trat_refined_seed_into/2, xa_trat_refined_seed/1, xa_trat_refined_put/2, xa_trat_mac_assoc_loop/3, xa_trat_mac_assoc_map/2, xa_trat_mod_assoc_types/2, xa_trat_mod_assoc_loop/3, xa_trat_chk_def_collisions/2, xa_trat_iface_names/2, xa_trat_iface_decl_names/2, xa_trat_iface_meta_names/2, xa_trat_iface_proj_p/2, xa_trat_iface_strip/3, xa_trat_strip_def/2, xa_trat_strip_params/3, xa_trmp_strs_p/1, xa_trmp_valid_methods2_p/1, xa_trmp_valid_smaps_p/2, xa_trmp_idxs_p/2, xa_trmp_valid_assocs_p/1, xa_trmp_valid_trait2_p/1, xa_trmp_tgx_where_p/2, xa_trmp_tgx_cons_p/1, xa_trmp_tgx_tyx_p/1, xa_trmp_meta_name_p/1, xa_trmp_lows_of/2, xa_trmp_self_super_p/2, xa_trmp_ivars_used_p/2, xa_trmp_valid_pats_p/4, xa_trmp_fresh_p/2, xa_trmp_valid_impl2_p/1, xa_trmp_valid_ivars_p/1, xa_trmp_ivar_names/2, xa_trmp_valid_binds_p/1, xa_trmp_valid_meta_p/1, xa_trmp_impls_last/3, xa_trmp_iface_mp_impl_p/1, xa_trmp_iface_lower_impl/1, xa_trmp_iface_lower_ms/4, xa_trmp_iface_impl_trigs/2, xa_trmp_trig_heads/2, xa_trmp_fnv/4, xa_trmp_gen_ident/1, xa_trmp_fmt_gen_idents/5, xa_trmp_gid_of/4, xa_trmp_trait_meta_head_p/1, xa_trmp_fmt_cap_gid/4, xa_trmp_gid_sigs/1, xa_trmp_cexp_gid/3, xa_trmp_gen_ident_put/5, xa_trmp_fn_body_rec/1, xa_trmp_unprefix/4]).
 
 %% Prefix of every synthetic rigid parameter a projection over template variables becomes in a check copy.
 xa_trat_skolem_pfx() ->
@@ -779,20 +779,27 @@ xa_trat_collect_projs(Stk, Tps, Ctx, Seen, Acc) ->
     end.
 
 %% Adds each synthetic parameter of `projs` (not fixed by an equality constraint) to the abstract mode map with the
-%% bounds its associated type declares, returning `(mode-map . header-symbols)`.
+%% bounds its associated type declares, returning `(mode-map . header-symbols)`. A projection that normalized to a
+%% plain type (the binding of the parameterized impl a default method's check copy belongs to) needs none.
 xa_trat_add_skolems(Projs, Tps, Ctx, Hs) ->
     case (Projs =:= nil orelse Projs =:= []) of
         true -> al_cons(Tps, lists:reverse(Hs));
-        false ->
-            P = al_car(Projs),
-            Eh = xa_avl_get(" ?eqs", Tps),
-            Fixed = case al_truthy(Eh) of true -> xa_trat_eq_lookup(xa_tr_ty_key(P), al_cdr(Eh)); false -> nil end,
-            Nm = xa_trat_skolem_name(P),
-            Bs = xa_trat_assoc_bounds(string:lowercase(al_str(al_car(P))), Ctx),
-            case (al_truthy(Fixed) orelse al_truthy(xa_str_in_list_p(Nm, xa_trat_sym_names(Hs, nil)))) of
-                true -> xa_trat_add_skolems(al_cdr(Projs), Tps, Ctx, Hs);
-                false -> xa_trat_add_skolems(al_cdr(Projs), xa_avl_put(Nm, Bs, Tps), Ctx, al_cons(al_sym(Nm), Hs))
-            end
+        false -> case al_null(al_pairp(al_car(Projs))) of
+            true -> xa_trat_add_skolems(al_cdr(Projs), Tps, Ctx, Hs);
+            false -> xa_trat_add_skolems_1(Projs, Tps, Ctx, Hs)
+        end
+    end.
+
+%% One projection of `xa-trat-add-skolems`.
+xa_trat_add_skolems_1(Projs, Tps, Ctx, Hs) ->
+    P = al_car(Projs),
+    Eh = xa_avl_get(" ?eqs", Tps),
+    Fixed = case al_truthy(Eh) of true -> xa_trat_eq_lookup(xa_tr_ty_key(P), al_cdr(Eh)); false -> nil end,
+    Nm = xa_trat_skolem_name(P),
+    Bs = xa_trat_assoc_bounds(string:lowercase(al_str(al_car(P))), Ctx),
+    case (al_truthy(Fixed) orelse al_truthy(xa_str_in_list_p(Nm, xa_trat_sym_names(Hs, nil)))) of
+        true -> xa_trat_add_skolems(al_cdr(Projs), Tps, Ctx, Hs);
+        false -> xa_trat_add_skolems(al_cdr(Projs), xa_avl_put(Nm, Bs, Tps), Ctx, al_cons(al_sym(Nm), Hs))
     end.
 
 %% Lowercase names of a symbol list.
@@ -1676,8 +1683,9 @@ xa_trmp_gen_ident(Txt) ->
 
 %% `CAP_EXPORT __xat_gid:<fn> <identity>` object lines for every compiler-generated (`__xat_`) function of a unit:
 %% the generated-body identity the linker requires to agree before it folds two units' definitions of one
-%% generated symbol (carried in the CAP_EXPORT table under a name no function can take).
-xa_trmp_fmt_gen_idents(Names, Funs, Sigs, Objid, Acc) ->
+%% generated symbol (carried in the CAP_EXPORT table under a name no function can take). `gctx` is the identity
+%% context of `xa-trxu-gid-ctx`, which gives the members of a recursive generated group their group identity.
+xa_trmp_fmt_gen_idents(Names, Funs, Gctx, Objid, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
         false ->
@@ -1690,7 +1698,7 @@ xa_trmp_fmt_gen_idents(Names, Funs, Sigs, Objid, Acc) ->
             xa_trmp_fmt_gen_idents(
                 al_cdr(Names),
                 Funs,
-                Sigs,
+                Gctx,
                 Objid,
                 case (Hit =:= nil orelse Hit =:= []) of
                     true -> Acc;
@@ -1699,7 +1707,7 @@ xa_trmp_fmt_gen_idents(Names, Funs, Sigs, Objid, Acc) ->
                     "CAP_EXPORT ",
                     xa_xao_esc(("__xat_gid:" ++ Low)),
                     " ",
-                    al_str(xa_trmp_gid_of(Nm, Hit, Sigs, Objid)),
+                    al_str(xa_trxu_gid(Nm, Hit, Gctx, Objid)),
                     "\n"
                 ), Acc)
                 end
@@ -1735,7 +1743,7 @@ xa_trmp_fmt_cap_gid(Pubs, Mod, Objid, Acc) ->
     xa_trmp_fmt_gen_idents(
         xa_cmod_xcmfunord(Mod),
         xa_cmod_xcmfuns(Mod),
-        xa_trmp_gid_sigs(Mod),
+        xa_trxu_gid_ctx(xa_cmod_xcmfunord(Mod), xa_cmod_xcmfuns(Mod), xa_trmp_gid_sigs(Mod), Objid),
         Objid,
         xa_xao_fmt_cap_exports(Pubs, Mod, Acc)
     ).
@@ -1753,14 +1761,14 @@ xa_trmp_cexp_gid(Pubs, Mod, Objid) ->
     xa_trmp_gen_ident_put(
         xa_cmod_xcmfunord(Mod),
         xa_cmod_xcmfuns(Mod),
-        xa_trmp_gid_sigs(Mod),
+        xa_trxu_gid_ctx(xa_cmod_xcmfunord(Mod), xa_cmod_xcmfuns(Mod), xa_trmp_gid_sigs(Mod), Objid),
         Objid,
         xa_xao6_collect_cexp(Pubs, Mod, #{})
     ).
 
 %% Puts the generated-body identity of every compiler-generated (`__xat_`) function of a unit into an XAO7
 %% CAP_EXPORT map under `__xat_gid:<fn>` (the binary-object twin of `xa-trmp-fmt-gen-idents`).
-xa_trmp_gen_ident_put(Names, Funs, Sigs, Objid, Mp) ->
+xa_trmp_gen_ident_put(Names, Funs, Gctx, Objid, Mp) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Mp;
         false ->
@@ -1773,11 +1781,11 @@ xa_trmp_gen_ident_put(Names, Funs, Sigs, Objid, Mp) ->
             xa_trmp_gen_ident_put(
                 al_cdr(Names),
                 Funs,
-                Sigs,
+                Gctx,
                 Objid,
                 case (Hit =:= nil orelse Hit =:= []) of
                     true -> Mp;
-                    false -> al_put(Mp, ("__xat_gid:" ++ Low), xa_trmp_gid_of(Nm, Hit, Sigs, Objid))
+                    false -> al_put(Mp, ("__xat_gid:" ++ Low), xa_trxu_gid(Nm, Hit, Gctx, Objid))
                 end
             )
     end.

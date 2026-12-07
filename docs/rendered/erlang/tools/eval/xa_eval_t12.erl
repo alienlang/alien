@@ -1733,7 +1733,8 @@ xae_t12_chk_aliases(Forms, Smap, Rtab) ->
     end.
 
 %% Runs the Wave-T12 static audits over a whole expanded program, after type declarations are prescanned and
-%% every annotation has already been validated.
+%% every annotation has already been validated. The singleton-symbol and length-variable flow checks
+%% (`xae-t12s-program`, tools/eval/xa_eval_t12s.aln) run last.
 xae_t12_static_program(Forms, Smap) ->
     xae_t12_chk_aliases(Forms, Smap, xae_t12_collect_ref_aliases(Forms, Smap, #{})),
     xae_t12_walk_list(
@@ -1742,7 +1743,8 @@ xae_t12_static_program(Forms, Smap) ->
         xae_t12_collect_noms(Forms, #{}, Smap),
         Smap,
         xae_t12_collect_fsigs(Forms, #{})
-    ).
+    ),
+    xae_t12s_program(Forms, Smap).
 
 %% Alien semantics helpers
 

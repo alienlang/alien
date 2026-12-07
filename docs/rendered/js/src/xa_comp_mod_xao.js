@@ -1962,7 +1962,10 @@ function xaXaoChkIfitems(xs) {
                                       (al_equal(mh, "__xa_tgen_meta") ? xaTgxValidMetaP(m) : null),
                                       () => al_or(
                                         (al_equal(mh, "__xa_tgen_none") ? xaTgxValidNoneP(m) : null),
-                                        () => (al_equal(mh, "__xa_xif_feat") && al_equal(tail(m), ["t15"]))
+                                        () => al_or(
+                                          (al_truthy(xaTrxuMetaP(m)) ? xaTrxuValidMetaP(m) : null),
+                                          () => (al_equal(mh, "__xa_xif_feat") && al_equal(tail(m), ["t15"]))
+                                        )
                                       )
                                     )
                                   )

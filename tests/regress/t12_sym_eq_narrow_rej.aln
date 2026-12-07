@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; Wave-T12 Feature 4: the false branch of `(eq m 'get)` keeps only the other members, so calling the
 ;; `'get`-only helper there is still rejected.
 (def only-get ((m 'get)) -> i64 1)

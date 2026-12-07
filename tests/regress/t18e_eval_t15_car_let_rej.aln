@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: a typed record let binder rejects car of a list whose element record has another field type.
+(def f ((xs (list (record (:k str))))) -> i64
+  (let (((a (record (:k i64))) (car xs))) (get a (quote :k))))
+(def main () -> i64 (f (list (map (quote :k) "a"))))

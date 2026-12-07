@@ -1517,13 +1517,14 @@ function xaXaoIfaceCore(forms0, ifm, pins, partial, xmeP) {
   const gpubSet = tail(gpub);
   const gpubKeys = ((privmap === null) ? null : xaAvlKeysStk([gpubSet], null));
   const udefs0 = xaXifPick(mforms, ["def", "defun"], null);
-  const implDefs0 = xaXifPick(xaTrmpIfaceAddInherited(mforms, xaTrmLowerImpls(mforms, null)), ["def", "defun"], null);
+  const implDefs0 = xaXifPick(xaTrxuIfaceInh(mforms, ifm, xaTrmpIfaceAddInherited(mforms, xaTrmLowerImpls(mforms, null))), ["def", "defun"], null);
   const implDefs = ((privmap === null) ? implDefs0 : head(xaModFilterPubDefs(implDefs0, privmap, null, null)));
   const udefs = ((implDefs === null) ? udefs0 : xaAppendFast(udefs0, implDefs));
-  const tgen = xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial);
+  const tgen0 = xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial);
+  const tgen = xaTrxuPubRecs(tgen0, privmap, xaXifUdefsSigTypes(udefs, null), null);
   const sigTypes = ((privmap === null) ? null : xaXifCollectTypeSyms([tgen], xaXifUdefsSigTypes(udefs, null)));
   const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
-  const trmetas = xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, null);
+  const trmetas = xaXifPubTraitMetas(xaTrxuMetasInh(xaTrMetas(mforms), mforms, ifm, null), privmap, sigTypes, null);
   const metas0 = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(trmetas, tgen)));
   const feat = (
     (al_truthy(xaTrmpHasMeta2P(trmetas)) || al_truthy(xaRecFormsUseP([udefs, gdefs, metas0])))

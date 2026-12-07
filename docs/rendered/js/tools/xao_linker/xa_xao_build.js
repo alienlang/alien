@@ -2795,7 +2795,10 @@ function xalTgenFreesP(xs) {
   }
 }
 
-/** Parsed `__xa_tgen_meta` records among a list of pulled metadata texts. */
+/**
+ * Parsed `__xa_tgen_meta` records among a list of pulled metadata texts, plus the import shape of the Wave-T18E
+ * parameterized-impl and default-method records (`xal-xu-tgen-forms`), whose link and free lists work the same way.
+ */
 /** @param {XalStrlist} metas @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xalTgenForms(metas, acc) {
   if ((metas === null)) {
@@ -2811,7 +2814,7 @@ function xalTgenForms(metas, acc) {
             return acc;
           }
         })()
-        : acc
+        : xalXuTgenForms(head(metas), acc)
     ));
   }
 }

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; Audit b58437e6 Crit 2: a gradual downcast from `any` to `(Router !pure)` is refused. The struct guard checks the
 ;; tag, but the effect argument is erased, so `launder` would hand an `!io` router to effect-tracked code that is
 ;; charged nothing for calling its handler.

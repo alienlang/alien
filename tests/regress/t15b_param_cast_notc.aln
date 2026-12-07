@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: the same untyped value through a typed parameter is accepted statically and checked by the
 ;; parameter's record predicate at runtime (also under --no-typecheck): mapp, required keys, field types, exactness.
 (def forge (x) x)

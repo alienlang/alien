@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 18 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 19 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1161,9 +1161,20 @@ function xaeDispatchStrbuf(bname: string, args: readonly unknown[], genv: unknow
   }
 }
 
-/** Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped. */
+/**
+ * Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion
+ * unclamped. An effectful builtin first checks the running function's capability context (`xae-caps-check`).
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeDispatchBuiltin(bname: unknown, argVals: unknown, genv: unknown): unknown {
+  xaeCapsCheck(bname, argVals, genv);
+  return xaeDispatchBuiltinGo(bname, argVals, genv);
+}
+
+/** Builtin dispatch proper, after the capability check. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeDispatchBuiltinGo(bname: unknown, argVals: unknown, genv: unknown): unknown {
   switch (bname) {
     case sym("funcall"):
     {
@@ -1207,7 +1218,8 @@ export function xaeDispatchBuiltin(bname: unknown, argVals: unknown, genv: unkno
     }
     case sym("xa-try"):
     {
-      return xaeBXaTry(argVals, genv);
+      const [v, ng] = xaeBXaTry(argVals, genv);
+      return [v, xaeGenvWithCaps(ng, xaeGenvCaps(genv))];
     }
     case sym("pmap-vec"):
     {
@@ -1675,7 +1687,8 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     0n,
     0n,
     0n,
-    null
+    null,
+    xaeCapsAll()
   ];
 }
 

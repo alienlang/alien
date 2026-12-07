@@ -1796,10 +1796,12 @@ function xaeT12ChkAliases(forms, smap, rtab) {
 
 /**
  * Runs the Wave-T12 static audits over a whole expanded program, after type declarations are prescanned and
- * every annotation has already been validated.
+ * every annotation has already been validated. The singleton-symbol and length-variable flow checks
+ * (`xae-t12s-program`, tools/eval/xa_eval_t12s.aln) run last.
  */
 function xaeT12StaticProgram(forms, smap) {
   xaeT12ChkAliases(forms, smap, xaeT12CollectRefAliases(forms, smap, new Map()));
-  return xaeT12WalkList(forms, new Map(), xaeT12CollectNoms(forms, new Map(), smap), smap, xaeT12CollectFsigs(forms, new Map()));
+  xaeT12WalkList(forms, new Map(), xaeT12CollectNoms(forms, new Map(), smap), smap, xaeT12CollectFsigs(forms, new Map()));
+  return xaeT12sProgram(forms, smap);
 }
 

@@ -3759,6 +3759,8 @@ function xaeT15InferCallRawTy(h, args, env, ctx) {
       );
     })())) {
       return stringToSymbol(xaeXatDvarOwner(stringToSymbol(h), smap));
+    } else if (al_truthy(xaeT15rRawHookP(h, smap))) {
+      return xaeT15rRawHook(h, args, env, ctx);
     } else if (al_equal(h, "list")) {
       const u = xaeT15UniformRawTy(args, env, ctx, null);
       if ((u === null)) {

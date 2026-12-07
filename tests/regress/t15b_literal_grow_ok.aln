@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: a literal-inferred record is growable: `put` extends or replaces fields functionally, `del`
 ;; removes them, and an absent key of a closed literal reads as nil.
 (def main () -> (list any)

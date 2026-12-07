@@ -1768,15 +1768,17 @@ func xaeT12ChkAliases(forms any, smap any, rtab any) any {
 }
 
 // Runs the Wave-T12 static audits over a whole expanded program, after type declarations are prescanned and
-// every annotation has already been validated.
+// every annotation has already been validated. The singleton-symbol and length-variable flow checks
+// (`xae-t12s-program`, tools/eval/xa_eval_t12s.aln) run last.
 func xaeT12StaticProgram(forms any, smap any) any {
 	xaeT12ChkAliases(forms, smap, xaeT12CollectRefAliases(forms, smap, map[any]any{}))
-	return xaeT12WalkList(
+	xaeT12WalkList(
 		forms,
 		map[any]any{},
 		xaeT12CollectNoms(forms, map[any]any{}, smap),
 		smap,
 		xaeT12CollectFsigs(forms, map[any]any{}),
 	)
+	return xaeT12sProgram(forms, smap)
 }
 

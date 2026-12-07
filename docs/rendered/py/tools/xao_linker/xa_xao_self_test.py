@@ -445,7 +445,10 @@ def xal_run_self_test_sigs() -> str | None:
                                     xal_st_sigs_effects(),
                                     lambda: al_or(
                                         xal_run_self_test_t14_tgen(),
-                                        lambda: al_or(xal_run_self_test_t15(), lambda: xal_st_ref_marks())
+                                        lambda: al_or(
+                                            xal_run_self_test_t15(),
+                                            lambda: al_or(xal_st_ref_marks(), lambda: xal_run_self_test_xu())
+                                        )
                                     )
                                 )
                             )

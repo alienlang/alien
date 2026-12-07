@@ -1223,6 +1223,7 @@
                               (xal-xif-str-list-p (nth 5 f))))
                         ((xal-t15-member-p h (list "__xa_trait_meta2" "__xa_impl_meta2" "__xa_xif_feat"))
                          (xal-xif-valid-meta2-p h m f))
+                        ((xal-xu-head-p h) (xal-xu-valid-p h m f))
                         (t nil))))))))))
 
 ;; Check that xs is a proper list of non-nil symbols (generic/effect-polymorphic def header params).
@@ -2218,9 +2219,10 @@
 ;; Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
 ;; name, or a (trait, type) impl pair, which two units must never both provide.
 (def xal-xif-meta-dup-key ((m str))
-  (if (xal-t15-member-p (xal-t15-meta-head m) (list "__xa_impl_meta2" "__xa_xif_feat"))
-    nil
-    (xal-xif-meta-dup-key-1 m)))
+  (cond
+    ((xal-t15-member-p (xal-t15-meta-head m) (list "__xa_impl_meta2" "__xa_xif_feat")) nil)
+    ((xal-xu-head-p (xal-t15-meta-head m)) (xal-xu-dup-key m))
+    (t (xal-xif-meta-dup-key-1 m))))
 
 ;; Duplicate key of a Wave-T11 record (`xal-xif-meta-dup-key`; a meta2 impl is covered by the overlap pass).
 (def xal-xif-meta-dup-key-1 ((m str))
@@ -2248,6 +2250,8 @@
     ((equal kind "mod") "Link error: duplicate module ")
     ((equal kind "impl") "Link error: duplicate impl of trait ")
     ((equal kind "tgen") "Link error: duplicate constrained generic template ")
+    ((equal kind "pimpl") "Link error: duplicate parameterized impl template transport of trait ")
+    ((equal kind "tdef") "Link error: duplicate default method template of trait ")
     (t "Link error: duplicate struct/data type ")))
 
 ;; Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
@@ -2552,7 +2556,7 @@
 ;; Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 (def xal-xif-dup-check ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (seen xal-IntMap))
   (if (fx>= i n)
-    (xal-t15-overlap-check 0 n imap paths nil)
+    (xal-xu-coherence n imap paths)
     (let ((r (xal-xif-dup-metas (at (get imap i) 1) i paths seen)))
       (if (car r)
         (car r)
