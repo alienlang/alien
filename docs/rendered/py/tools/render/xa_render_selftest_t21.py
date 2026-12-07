@@ -1,8 +1,14 @@
-# [Alien pure view (python) | 12 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 13 fns, 0 structs | 6 effectful]
 # effects: sys-exec=4
 from __future__ import annotations
 from collections.abc import Mapping, Sequence
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -264,6 +270,91 @@ def xar_t21b_chk_cpp_nested(td) -> bool:
         print("  t21b-borrows cpp nested: a borrow `&` landed inside a template argument")
     return (xar_t21b_run_cpp(td, cpp, "10") if al_truthy(shape_ok) else None)
 
+# Verify singleton symbol types and JSDoc docblocks containing `*/`, `/*`, `opt/*/bin`, `/*/*/`, and `/**/*/`
+# are sanitized across Rust, Go, C++20, JS, and TS and pass live toolchains (`rustc`, `gofmt`, `g++`, `node`).
+# local
+# !caps: (!io !fs !exec)
+def xar_t21b_chk_sym_cmt(td) -> bool:
+    src = (";; path opt/*/bin and a/*/ globalThis.pwned = 1; //\n" + "(def sym-cmt ((a '|a*/b|) (b '|c/*d|) (c '|opt/*/bin|) (d '|/*/*/|) (e '|/**/*/|) (f '|/*/|) (g '|*/*|)) -> '|opt/*/bin| c)\n" + "(def run-bor () -> i64 (if (equal (sym-cmt '|a*/b| '|c/*d| '|opt/*/bin| '|/*/*/| '|/**/*/| '|/*/| '|*/*|) '|opt/*/bin|) 10 0))\n")
+    forms = tail(xar_parse_lisp(src))
+    rs = xar_st_m_rs(src, forms, "rust", None)
+    go_s = xar_st_m_rs(src, forms, "go", None)
+    cpp = xar_st_m_rs(src, forms, "cpp", None)
+    js = xar_st_m_rs(src, forms, "js", None)
+    ts = xar_st_m_rs(src, forms, "ts", None)
+    txt_ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            al_bool((not al_truthy(xar_str_contains_p(rs, "'a*/b")))) and
+                            (
+                                al_bool((not al_truthy(xar_str_contains_p(rs, "'c/*d")))) and
+                                (
+                                    al_bool((not al_truthy(xar_str_contains_p(rs, "opt/ */bin")))) and
+                                    (
+                                        al_bool((not al_truthy(xar_str_contains_p(js, "opt/ */bin")))) and
+                                        (
+                                            al_bool((not al_truthy(xar_str_contains_p(js, "a/ */")))) and
+                                            al_bool((not al_truthy(xar_str_contains_p(ts, "opt/ */bin"))))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        if al_truthy(xar_has_all(ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //"))
+                        else None
+                    )
+                    if al_truthy(xar_has_all(js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //"))
+                    else None
+                )
+                if al_truthy(xar_has_all(cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */"))
+                else None
+            )
+            if al_truthy(xar_has_all(go_s, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */"))
+            else None
+        )
+        if al_truthy(xar_has_all(
+            rs,
+            "Symbol /* 'a* /b */",
+            "Symbol /* 'c/ *d */",
+            "Symbol /* 'opt/ * /bin */",
+            "Symbol /* '/ * / * / */",
+            "Symbol /* '/ ** / * / */",
+            "Symbol /* '/ * / */",
+            "Symbol /* '* / * */"
+        ))
+        else None
+    )
+    f_js = xar_path_join(td, "t21b_symcmt.js")
+    _wj = write_file(f_js, js)
+    js_ok = (lambda ok, _e: ok)(*(xar_validate_js(f_js)))
+    _uj = xar_safe_unlink(f_js)
+    f_go = xar_path_join(td, "t21b_symcmt.go")
+    _wg = write_file(f_go, go_s)
+    gf_ok = (lambda ok, _e: ok)(*(xar_validate_go(f_go)))
+    _ug = xar_safe_unlink(f_go)
+    cpp_ok = xar_t21b_run_cpp(td, cpp, "10")
+    rs_pre = "type Symbol = &'static str;\nfn sym(s: &'static str) -> Symbol { s }\n"
+    rs_ok = xar_t18_st_run_rust(
+        td,
+        "t21b_symcmt",
+        rs_pre,
+        rs,
+        "fn main() { println!(\"{}\", run_bor()); }\n",
+        "10"
+    )
+    return (
+        (
+            ((rs_ok if al_truthy(cpp_ok) else None) if al_truthy(gf_ok) else None)
+            if al_truthy(js_ok)
+            else None
+        )
+        if al_truthy(txt_ok)
+        else None
+    )
+
 # Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 # local
 # !caps: (!io !fs !exec)
@@ -402,8 +493,13 @@ def xar_st_t18c_borrows(td) -> bool:
     fl = tail(xar_parse_lisp(sl))
     tc_ok = xar_t21b_check_toolchains(td, xar_st_m_rs(sl, fl, "py", None), xar_st_m_rs(sl, fl, "js", None), xar_st_m_rs(sl, fl, "ts", None), xar_st_m_rs(sl, fl, "rust", None), xar_st_m_rs(sl, fl, "cpp", None), xar_st_m_rs(sl, fl, "go", None), xar_st_m_rs(sl, fl, "erl", None), xar_st_m_rs(sl, fl, "swift", None), xar_st_m_rs(sl, fl, "kotlin", None))
     nest_ok = xar_t21b_chk_cpp_nested(td)
+    scmt_ok = xar_t21b_chk_sym_cmt(td)
     ok = (
-        ((nest_ok if al_truthy(tc_ok) else None) if al_truthy(s_ok) else None)
+        (
+            ((scmt_ok if al_truthy(nest_ok) else None) if al_truthy(tc_ok) else None)
+            if al_truthy(s_ok)
+            else None
+        )
         if al_truthy(p_ok)
         else None
     )
@@ -411,9 +507,9 @@ def xar_st_t18c_borrows(td) -> bool:
         "t21b-borrow-views (9 views + compact + live toolchains)",
         ok,
         (
-            "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK"
+            "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt sanitize, and live toolchains OK"
             if al_truthy(ok)
-            else ("primary=" + str(p_ok) + " secondary=" + str(s_ok) + " toolchains=" + str(tc_ok) + " cpp-nested=" + str(nest_ok))
+            else ("primary=" + str(p_ok) + " secondary=" + str(s_ok) + " toolchains=" + str(tc_ok) + " cpp-nested=" + str(nest_ok) + " sym-cmt=" + str(scmt_ok))
         )
     )
 

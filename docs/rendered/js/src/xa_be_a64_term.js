@@ -1856,7 +1856,7 @@ function xaBeA64TrapLabel(kind) {
 }
 
 /**
- * Lower all AIR block terminators (`jump`, `br` via `cbz`/`cbnz`, `switch`, `ret`, `tailcall/*`,
+ * Lower all AIR block terminators (`jump`, `br` via `cbz`/`cbnz`, `switch`, `ret`, `tailcall/ *`,
  * `h.catch-ret` with arena unwind, `trap`, and `unreachable`).
  */
 function xaBeA64LowerTerm(bid, term, nextBid, airFn, ctx, st) {
