@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 52 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 53 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -1839,7 +1840,43 @@ func xaireSimdLaneCmpgt(ety string, a any, b any) any {
 	}
 }
 
-// Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
+// Computes single-lane SIMD min (`min-p = t`: a < b ? a : b) or max (`min-p = nil`: a > b ? a : b), matching SSE min/max.
+func xaireSimdLaneMinmax(ety string, a any, b any, minP bool) any {
+	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
+		fa := xaireSimdLaneToF64(ety, a)
+		fb := xaireSimdLaneToF64(ety, b)
+		takeA := alAnd(
+			(fa == fa),
+			func() any {
+				return alAnd(
+					(fb == fb),
+					func() any {
+						return func() any { if alTruthy(minP) { return (fa < fb) }; return (fa > fb) }()
+					},
+				)
+			},
+		)
+		if alTruthy(takeA) {
+			return a
+		} else {
+			return b
+		}
+	} else if alTruthy(minP) {
+		if (a < b) {
+			return a
+		} else {
+			return b
+		}
+	} else {
+		if (a > b) {
+			return a
+		} else {
+			return b
+		}
+	}
+}
+
+// Applies a binary lane op (`v.add`, `v.mul`, `v.min`, `v.max`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
 func xaireSimdMap2(op string, ety string, xs XaaeAnyList, ys XaaeAnyList, acc XaaeAnyList) XaaeAnyList {
 	if ((xs == nil) || (ys == nil)) {
 		return reverse(acc)
@@ -1853,6 +1890,10 @@ func xaireSimdMap2(op string, ety string, xs XaaeAnyList, ys XaaeAnyList, acc Xa
 				return xaireSimdLaneSub(ety, a, b)
 			} else if alEqual(op, "v.mul") {
 				return xaireSimdLaneMul(ety, a, b)
+			} else if alEqual(op, "v.min") {
+				return xaireSimdLaneMinmax(ety, a, b, true)
+			} else if alEqual(op, "v.max") {
+				return xaireSimdLaneMinmax(ety, a, b, nil)
 			} else if alEqual(op, "v.cmpgt") {
 				return xaireSimdLaneCmpgt(ety, a, b)
 			} else {
@@ -2695,7 +2736,7 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 						xaireFinish1(st, dsts, xaireMkVec(ety, xaireSimdBcastLoop(lanes, sv, nil)), facts),
 					)
 				}
-			case "v.add", "v.sub", "v.mul", "v.cmpeq", "v.cmpgt", "v.or", "v.and", "v.xor":
+			case "v.add", "v.sub", "v.mul", "v.min", "v.max", "v.cmpeq", "v.cmpgt", "v.or", "v.and", "v.xor":
 				if (xaireListLen(args) < 2) {
 					return xaireTrap("arity", alCat(op, " expects 2 vectors"))
 				} else {

@@ -1192,6 +1192,11 @@ function xcbSimdFloatP(op) {
       170n,
       175n,
       176n,
+      198n,
+      200n,
+      201n,
+      202n,
+      203n,
       184n,
       185n
     ]
@@ -1263,7 +1268,11 @@ function xcbSimdOpP(op) {
           192n,
           193n,
           194n,
-          195n
+          195n,
+          199n,
+          204n,
+          205n,
+          206n
         ]
       )
     )

@@ -43,6 +43,7 @@ The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly 
 
 - `--link-exe <path>`: Emit a temp `.o` and link a native executable via host `cc` (automatically passes `-pthread` on Linux).
 - `--link-shared <path>`: Emit a temp `.o` in `--lib` mode and link a shared library (`.so` with `-shared -pthread` on Linux; `.dylib` with `-dynamiclib` on macOS).
+- `--soname <name>`: ELF `DT_SONAME` for `--link-shared` on Linux and Android. Android links default it to the output file name and always pass `-Wl,-z,noexecstack` and `-Wl,-z,text`, so the `.so` has a non-executable `PT_GNU_STACK` and fails to link rather than carry `DF_TEXTREL`.
 - `--link-staticlib <path>`: Emit a temp `.o` in `--lib` mode and archive a static library (`.a`) via `ar rcs`.
 - `--link-lib <name>` / `--link-dir <dir>`: Repeatable `-l<name>` and `-L<dir>` flags forwarded to `--link-exe` and `--link-shared`.
 

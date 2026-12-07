@@ -1448,7 +1448,7 @@ fn xal_t9c_check_ret_match(cls: Val, stags: Vec<String>, rkind: Val, tvenv: Hash
         cons(true, true)
     } else {
         let sp = xal_split_match_clause(head(cls));
-        if (al_at(sp, 0)).is_none() {
+        if ((al_at(sp, 0)).is_none() || al_eq(al_at(sp, 1), sym("__xt18a_end"))) {
             xal_t9c_check_ret_match(tail(cls), stags, rkind, tvenv, cenv, locs, amaps, tvmap, ctx, gname)
         } else {
             let ntv = xal_t9c_raw_tag_pat(al_at(sp, 1), stags, tvenv);

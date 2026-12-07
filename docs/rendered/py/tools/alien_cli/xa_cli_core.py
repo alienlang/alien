@@ -1511,6 +1511,7 @@ def xac_print_help() -> int:
     print("                            with kernel32.lib ws2_32.lib bcrypt.lib; wasm32 has no link step (.wasm is final)")
     print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a/.lib) via host ar")
     print("                            Apple: llvm-ar rcsD --format=darwin ($LLVM_AR or PATH; host ar only on macOS)")
+    print("  --soname <name>           ELF DT_SONAME for --link-shared (Android: default output name, -z noexecstack -z text)")
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
     print("  --check-contracts         Enable runtime requires/ensures contract checks")
@@ -2209,6 +2210,8 @@ def xac_str_flag_key(a: str) -> Any:
         return "link-shared"
     elif al_equal(a, "--link-staticlib"):
         return "link-staticlib"
+    elif al_equal(a, "--soname"):
+        return "soname"
     elif (al_equal(a, "--native-compiler") or al_equal(a, "--compiler")):
         return "compiler"
     elif al_equal(a, "--xao-cache"):

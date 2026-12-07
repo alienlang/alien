@@ -1366,9 +1366,10 @@ xan_t9c_check_ret_match(Cls, Stags, Rkind, Tvenv, Cenv, Locs, Gtvs, Gt, Ctx) ->
         true -> [true];
         false ->
             C = al_car(Cls),
-            case (not ((is_list(C) andalso C =/= []) andalso
-                al_truthy(xan_proper_list_p(C)) andalso
-                al_pairp(al_cdr(C)))) of
+            case ((not ((is_list(C) andalso C =/= []) andalso
+                    al_truthy(xan_proper_list_p(C)) andalso
+                    al_pairp(al_cdr(C)))) orelse
+                (al_car(C) =:= '__xt18a_end')) of
                 true -> xan_t9c_check_ret_match(al_cdr(Cls), Stags, Rkind, Tvenv, Cenv, Locs, Gtvs, Gt, Ctx);
                 false ->
                     R = xan_t9c_check_ret_tv(
