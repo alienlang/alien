@@ -831,7 +831,7 @@
          (if (not (fx= (cdr r) 0)) (fail c 10 "invalid RETIRE_CONNECTION_ID") (qconn-with-cids c (car r)))))
       ((FPathChallenge d) (on-path-challenge c d))
       ((FPathResponse d)
-       (if (and (fx> (len (qcc/qpath-challenge (qconn-path c))) 0) (equal d (qcc/qpath-challenge (qconn-path c))))
+       (if (and (fx> (len (qcc/qpath-challenge (qconn-path c))) 0) (ct-eq d (qcc/qpath-challenge (qconn-path c))))
          (qconn-with-path c (qcc/path-clear (qconn-path c)))
          c))
       ((FNewToken _) (if (qconn-client c) c (fail c 10 "NEW_TOKEN from client")))
@@ -957,7 +957,7 @@
   ;; Find a PATH_RESPONSE matching want in fs.
   (def- has-path-resp ((fs (list QFrame)) (want str)) -> bool
     (if (null fs) nil
-      (match (car fs) ((FPathResponse d) (if (equal d want) t (has-path-resp (cdr fs) want))) (_ (has-path-resp (cdr fs) want)))))
+      (match (car fs) ((FPathResponse d) (if (ct-eq d want) t (has-path-resp (cdr fs) want))) (_ (has-path-resp (cdr fs) want)))))
 
   ;; Extract the first PATH_CHALLENGE token in fs, or "".
   (def- first-path-chal ((fs (list QFrame))) -> str
