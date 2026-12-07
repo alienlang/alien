@@ -1,7 +1,13 @@
-;;; examples/alien_browser/browser_cli.aln -- Headless CLI showcase for AlienBrowser on AlienOS
-;;; Demonstrates: (1) pure .aml parse + 4-gate security audit + .amlb binary slab compression +
-;;; PNG rendering, and (2) Safe Reader Mode upgrading hostile legacy HTML to Tier 0 PURE_STATIC.
-;;; Run: build/alien --lib-dir lib -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli && /tmp/ab_cli --call main
+;;; examples/alien_browser/browser_cli.aln -- Headless CLI renderer & security auditor for AlienBrowser
+;;; Supports:
+;;;   Default (no flags): built-in AML + Safe Reader showcase
+;;;   --file <path>         Load local .aml, .amlb, .html, or .pdf document
+;;;   --mode aml|amlb|legacy|pdf  Force parser mode (auto-inferred from extension if omitted)
+;;;   --theme dark|light    Apply prefers-color-scheme dark or light theme background
+;;;   --dump-png <out.png>  Write rendered 640x360 PNG framebuffer to disk
+;;;   --dump-metrics        Print parse+audit, layout, paint, and tile timing breakdown (us)
+;;;   --cache               Verify origin-partitioned HTTP Cache hit vs cross-origin miss
+;;; Build & run: build/alien --lib-dir lib -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli && /tmp/ab_cli --call main
 
 (import result :as res)
 (import exp.browser.verify_sec :as vs)
@@ -12,6 +18,9 @@
 (import exp.browser.sec_validate :as sv)
 (import exp.browser.browser :as br)
 (import exp.browser.legacy_html :as lh)
+(import exp.browser.glyph_atlas :as ga)
+(import exp.browser.pdf_view :as pdfv)
+(import exp.browser.net_cache :as nc)
 
 (def sample-aml () -> str
   "(aml 1
@@ -36,26 +45,115 @@
            (box :style card (h2 \"Tier-1 AML\") (p (bind-text (cat \"Clicks: \" (int->str clicks)))))
            (box :style card (h2 \"Capability Security\") (btn :on-tap (Click) :bg #238636 :fg #ffffff \"Verify\"))))))")
 
-(def main () -> i64 !io
-  (let* ((orig (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.dev" 443 nil))
-         (src (sample-aml)))
-    (match (br/browser-load-aml src orig (sv/audit-default-policy) 640 360 236000767 nil)
-      ((res/Err e) (progn (print (cat "[ERR] " e "\n")) 1))
-      ((res/Ok rr)
-       (let ((rep (br/renderresult-report rr)))
-         (print (cat "=== AlienBrowser Headless Showcase ===\n"
-                     "  AML source bytes : " (str (len src)) " B\n"
-                     "  AMLB binary slab : " (str (len (br/renderresult-amlb rr))) " B\n"
-                     "  Security Tier    : Tier " (str (sv/secreport-risk-tier rep))
-                     " (no_auto_fetch=" (if (sv/secreport-no-auto-fetch rep) "true" "false") ")\n"
-                     "  256x256 Tiles    : " (str (len (br/renderresult-tile-hashes rr))) "\n"
-                     "  Rendered PNG     : " (str (len (br/renderresult-png rr))) " B\n"))
-         (match (lh/legacy-safe-reader "<html><body><h1>Legacy News</h1><script>eval('bad')</script><p>Safe text.</p></body></html>"
-                                       (u/url-default-policy) (lim/browser-default-limits))
-           ((res/Err e) (progn (print (cat "[ERR] reader: " e "\n")) 1))
-           ((res/Ok rdoc)
-            (let ((rrep (sv/aml-sec-audit rdoc orig (sv/audit-default-policy))))
-              (print (cat "  Safe Reader Mode : Tier " (str (sv/secreport-risk-tier rrep))
-                          " (ok=" (if (sv/secreport-ok rrep) "true" "false")
-                          ", no_auto_fetch=" (if (sv/secreport-no-auto-fetch rrep) "true" "false") ")\n"))
-              0))))))))
+(def- arg-flag? ((xs (list str)) (flag str)) -> bool
+  (cond ((null xs) nil) ((equal (car xs) flag) t) (t (arg-flag? (cdr xs) flag))))
+
+(def- arg-val ((xs (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((null xs) dflt)
+    ((and (equal (car xs) flag) (not (null (cdr xs)))) (car (cdr xs)))
+    (t (arg-val (cdr xs) flag dflt))))
+
+(def- ends-with? ((s str) (sfx str)) -> bool
+  (let ((n (len s)) (m (len sfx)))
+    (and (>= n m) (equal (sub s (- n m) n) sfx))))
+
+(def- infer-mode ((path str) (explicit str)) -> str
+  (cond
+    ((> (len explicit) 0) explicit)
+    ((ends-with? path ".amlb") "amlb")
+    ((ends-with? path ".pdf") "pdf")
+    ((or (ends-with? path ".html") (ends-with? path ".htm")) "legacy")
+    (t "aml")))
+
+(def- run-cache-demo ((src str) (orig u/Origin)) -> i64 !io
+  (let* ((c0 (nc/http-cache-new 32 1048576))
+         (url "https://alien.dev/demo")
+         (acc "application/vnd.alien.aml")
+         (c1 (nc/http-cache-put c0 orig url acc 200 acc "\"v4\"" "max-age=60" src 1000))
+         (hit (nc/http-cache-lookup c1 orig url acc 2000))
+         (other (u/make-origin (vs/SCHEME-HTTPS) "https" "other.invalid" 443 nil))
+         (miss (nc/http-cache-lookup c1 other url acc 2000)))
+    (print (cat "  Partitioned Cache: same-site=" (if (null hit) "MISS" "HIT")
+                " | cross-site=" (if (null miss) "MISS (isolated)" "LEAK!") "\n"))
+    (if (and (not (null hit)) (null miss)) 0 1)))
+
+(def main () -> i64 (!io !fs-ro !fs-rw)
+  (let* ((args (sys-argv))
+         (in-file (arg-val args "--file" ""))
+         (mode (infer-mode in-file (arg-val args "--mode" "")))
+         (theme-s (arg-val args "--theme" "dark"))
+         (out-png (arg-val args "--dump-png" ""))
+         (metrics? (arg-flag? args "--dump-metrics"))
+         (cache? (arg-flag? args "--cache"))
+         (pal (if (equal theme-s "light") (ga/theme-light) (ga/theme-dark)))
+         (bg (ga/themepalette-bg pal))
+         (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.dev" 443 nil))
+         (src (if (> (len in-file) 0) (read-file in-file) (sample-aml)))
+         (t0 (sys-time-ns)))
+    (cond
+      ((equal mode "pdf")
+       (match (pdfv/pdf-render-png src 640 360 (not (equal theme-s "light")) (u/url-default-policy) (lim/browser-default-limits))
+         ((res/Err e) (progn (print (cat "[ERR] pdf: " e "\n")) 1))
+         ((res/Ok png)
+          (let ((t1 (sys-time-ns))
+                (_ (if (> (len out-png) 0) (write-file out-png png) nil)))
+            (print (cat "=== AlienBrowser Zero-Cap PDF Viewer ===\n"
+                        "  PDF bytes        : " (str (len src)) " B\n"
+                        "  Rendered PNG     : " (str (len png)) " B\n"
+                        (if metrics? (cat "  Render time      : " (str (/ (- t1 t0) 1000)) " us\n") "")))
+            0))))
+      ((equal mode "legacy")
+       (match (lh/legacy-parse-html src (lim/browser-default-limits))
+         ((res/Err e) (progn (print (cat "[ERR] legacy parse: " e "\n")) 1))
+         ((res/Ok ld)
+          (match (lh/legacy-lower-to-aml-doc ld 640 nil (lim/browser-default-limits))
+            ((res/Err e) (progn (print (cat "[ERR] legacy lower: " e "\n")) 1))
+            ((res/Ok doc)
+             (match (ab/aml-encode-bin doc 0)
+               ((res/Err e) (progn (print (cat "[ERR] legacy amlb: " e "\n")) 1))
+               ((res/Ok bin)
+                (match (br/browser-load-amlb bin orig (sv/audit-default-policy) 640 360 bg nil)
+                  ((res/Err e) (progn (print (cat "[ERR] legacy render: " e "\n")) 1))
+                  ((res/Ok rr)
+                   (let* ((t1 (sys-time-ns))
+                          (png (br/renderresult-png rr))
+                          (_ (if (> (len out-png) 0) (write-file out-png png) nil)))
+                     (print (cat "=== AlienBrowser Legacy HTML5+CSS4 Renderer ===\n"
+                                 "  HTML bytes       : " (str (len src)) " B\n"
+                                 "  Rendered PNG     : " (str (len png)) " B\n"
+                                 (if metrics? (cat "  Total pipeline   : " (str (/ (- t1 t0) 1000)) " us\n") "")))
+                     0))))))))))
+      (t
+       (let ((res-rr (if (equal mode "amlb")
+                       (br/browser-load-amlb src orig (sv/audit-default-policy) 640 360 bg nil)
+                       (br/browser-load-aml src orig (sv/audit-default-policy) 640 360 bg nil))))
+         (match res-rr
+           ((res/Err e) (progn (print (cat "[ERR] " e "\n")) 1))
+           ((res/Ok rr)
+            (let* ((t1 (sys-time-ns))
+                   (rep (br/renderresult-report rr))
+                   (png (br/renderresult-png rr))
+                   (_ (if (> (len out-png) 0) (write-file out-png png) nil)))
+              (print (cat "=== AlienBrowser Headless Showcase ===\n"
+                          "  Mode / Theme     : " mode " / " theme-s "\n"
+                          "  AML source bytes : " (str (len src)) " B\n"
+                          "  AMLB binary slab : " (str (len (br/renderresult-amlb rr))) " B\n"
+                          "  Security Tier    : Tier " (str (sv/secreport-risk-tier rep))
+                          " (no_auto_fetch=" (if (sv/secreport-no-auto-fetch rep) "true" "false") ")\n"
+                          "  256x256 Tiles    : " (str (len (br/renderresult-tile-hashes rr))) "\n"
+                          "  Rendered PNG     : " (str (len png)) " B\n"
+                          (if metrics? (cat "  Total pipeline   : " (str (/ (- t1 t0) 1000)) " us\n") "")))
+              (let ((c-rc (if cache? (run-cache-demo src orig) 0)))
+                (if (not (= c-rc 0))
+                  c-rc
+                  (match (lh/legacy-safe-reader
+                           "<html><body><h1>Legacy News</h1><script>eval('bad')</script><p>Safe text.</p></body></html>"
+                           (u/url-default-policy) (lim/browser-default-limits))
+                    ((res/Err e) (progn (print (cat "[ERR] reader: " e "\n")) 1))
+                    ((res/Ok rdoc)
+                     (let ((rrep (sv/aml-sec-audit rdoc orig (sv/audit-default-policy))))
+                       (print (cat "  Safe Reader Mode : Tier " (str (sv/secreport-risk-tier rrep))
+                                   " (ok=" (if (sv/secreport-ok rrep) "true" "false")
+                                   ", no_auto_fetch=" (if (sv/secreport-no-auto-fetch rrep) "true" "false") ")\n"))
+                       0)))))))))))))
