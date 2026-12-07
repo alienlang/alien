@@ -645,9 +645,79 @@
            (xa-acr-scan-a64-asm-refs (cdr insts) (if (stringp t3) (cons t3 acc) acc))))
         (t (xa-acr-scan-a64-asm-refs (cdr insts) acc))))))
 
-;; Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
-;; Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
-;; bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+;; Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+(def- xa-acr-feature-target (target node-p reactor-p)
+  (if (and node-p reactor-p)
+    target
+    (let* ((td (if (stringp target) (xa-tgt-lookup target) target))
+           (chain (xa-air-rt-target-chain target))
+           (r (if reactor-p chain (cons "acr-no-reactor" chain))))
+      (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
+        (if node-p r (cons "acr-no-node" r))))))
+
+;; Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
+(def- xa-acr-reached-reactor-p (sigs visited)
+  (and (pairp sigs)
+       (or (xa-sb-has-p (car (car sigs)) visited)
+           (xa-acr-reached-reactor-p (cdr sigs) visited))))
+
+;; Stock node builtin labels may also be roots (e.g. address-taken aliases).
+(def- xa-acr-stock-node-ref-p (refs)
+  (and (pairp refs)
+       (or (equal (car refs) "rt_b_node_listen") (equal (car refs) "rt_b_node_connect")
+           (equal (car refs) "rt_clo_node_listen") (equal (car refs) "rt_clo_node_connect")
+           (xa-acr-stock-node-ref-p (cdr refs)))))
+
+;; Recognize any node routine or remote registration endpoint, even without a node builtin root.
+(def- xa-acr-reached-node-p (names)
+  (and (pairp names)
+       (or (xa-acr-p-starts-with-p (car names) "rt_acr_node_")
+           (equal (car names) "rt_acr_rmon_add")
+           (equal (car names) "rt_acr_rwatch_attach")
+           (xa-acr-reached-node-p (cdr names)))))
+
+;; Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
+;; independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
+(def- xa-acr-feature-reach (roots aliases bodies target node-p reactor-p)
+  (let* ((td (xa-acr-feature-target target node-p reactor-p))
+         (seen (xa-air-rt-raw-worklist roots (map) aliases bodies td (map)))
+         (node1 (or node-p (xa-acr-reached-node-p (map-keys seen))))
+         (reactor1 (or reactor-p node1 (xa-acr-reached-reactor-p (xa-acr-reactor-expected-sigs) seen))))
+    (if (and (equal node1 node-p) (equal reactor1 reactor-p))
+      (cons seen td)
+      (xa-acr-feature-reach roots aliases bodies target node1 reactor1))))
+
+;; Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
+(def- xa-acr-reactor-asm-leaves (roots m)
+  (if (null roots)
+    m
+    (let ((nm (car (car roots))))
+      (xa-acr-reactor-asm-leaves (cdr roots) (xa-sb-put nm nm m)))))
+
+;; Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+(def- xa-acr-optional-asm-leaves (m)
+  (xa-acr-reactor-asm-leaves (xa-acr-reactor-asm-roots t)
+    (xa-sb-put "rt_acr_sys_epoll_wait" "rt_acr_sys_epoll_wait" m)))
+
+;; Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
+(def- xa-acr-prune-asm-leaves (ir lbl-op leaves visited keep acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir))
+           (label (if (equal (car ins) lbl-op) (nth 1 ins) nil))
+           (keep1 (cond
+                    ((or (null label) (equal label "rt_acr_signal_return_failed")) keep)
+                    ((xa-sb-has-p label leaves) (xa-sb-has-p label visited))
+                    (t t))))
+      (xa-acr-prune-asm-leaves (cdr ir) lbl-op leaves visited keep1
+        (if keep1 (cons ins acc) acc)))))
+
+;; Closed ELF images retain only reachable optional syscall stubs.
+(def xa-acr-shake-asm (ir lbl-op shaken)
+  (xa-acr-prune-asm-leaves ir lbl-op (xa-acr-optional-asm-leaves (map)) (nth 2 shaken) t nil))
+
+;; Pre-shake optional ACR routines and builtin closure records from lowered AIR, ASM and relocations.
+;; Return (kept-rforms kept-data-norm visited optional-target); stock lowering keeps its original target.
 (def xa-acr-shake-opt-bundle (opt-rforms data-norm asm-refs user-refs fn-lbl-map target)
   (let* ((ds (xa-acr-scan-data-bclos data-norm (map) nil))
          (bclo-m (car ds))
@@ -656,12 +726,17 @@
          (body-m (nth 0 maps))
          (alias-m0 (nth 1 maps))
          (alias-m1 (xa-acr-add-bclo-aliases (map-keys bclo-m) bclo-m alias-m0 alias-m0))
-         (alias-m (xa-acr-add-fnlbl-aliases (map-keys fn-lbl-map) fn-lbl-map alias-m0 alias-m1))
+         (alias-m (xa-acr-optional-asm-leaves
+                    (xa-acr-add-fnlbl-aliases (map-keys fn-lbl-map) fn-lbl-map alias-m0 alias-m1)))
          (wl0 (xa-rev-prepend asm-refs (xa-rev-prepend extra-relocs user-refs)))
-         (visited (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target (map)))
+         ;; Object/linker clients (descriptor targets) are open-world, including --lib lifecycle and FFI.
+         ;; Only closed executables (legacy ISA targets) specialize the runtime's passive feature hooks.
+         (node-p (or (pairp target) (xa-acr-stock-node-ref-p wl0)))
+         (reach (xa-acr-feature-reach wl0 alias-m body-m target node-p node-p))
+         (visited (car reach))
          (kept-rforms (xa-air-rt-raw-filter-forms opt-rforms visited nil))
          (kept-data (xa-acr-shake-data-norm data-norm visited alias-m0 nil)))
-    (list kept-rforms kept-data visited)))
+    (list kept-rforms kept-data visited (cdr reach))))
 
 ;; Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,
 ;; live-lowered optional routines (zero x64 template lookup), Stage 3 user emission, and extended .data ELF finish.

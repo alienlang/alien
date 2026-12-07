@@ -291,13 +291,25 @@
       (if (> dl 0)
         (let ((now i64 (call "rt_acr_now_ns")))
           (if (or (< now 0) (>= now dl)) (ret 1))))
-      (if (>= epfd 0)
-        (if (> (call "rt_w1s_ppoll_fd" epfd 1 0) 0) (ret 1)))
+      (impl (acr-no-reactor (progn)) (portable
+        (if (>= epfd 0)
+          (if (> (call "rt_w1s_ppoll_fd" epfd 1 0) 0) (ret 1)))))
       (ret 0))))
+
+;; Set the idle reclaimer's optional epoll fd; no shard state exists in the actor-only variant.
+(def- xa-acr-rt-core-idle-epfd ()
+  '(impl (acr-no-reactor (progn)) (portable
+    (let* ((shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+           (wid i64 (load i64 (i64->ptr w) 72))
+           (sh i64 (if (and (!= shs 0) (>= wid 0)
+                            (< wid (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+                     (+ shs (shl wid 7)) 0)))
+      (if (and (!= sh 0) (> (load-acq i64 (i64->ptr sh) 32) 0))
+        (set! epfd (load i64 (i64->ptr sh) 8)))))))
 
 ;; Emit the idle slab reclamation path.
 (def- xa-acr-rt-core-slab-idle ()
-  '(
+  `(
     ;; At idle, release excess slab pages outside the slab lock. Low caps also trim this worker's
     ;; magazine. Keep the global burst reserve warm unless the user explicitly requested a low cap. A slot is only
     ;; 4 KiB aligned (stack + nursery + 12 KiB), so only the whole pages inside it are dropped (rt_acr_madvise_inward).
@@ -322,12 +334,8 @@
              (gb i64 (sym-addr "acr_slab_batches"))
              (fp i64 (sym-addr "acr_slab_free"))
              (sp_buf i64 (ptr->i64 (alloca 256)))
-             (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
-             (wid i64 (load i64 (i64->ptr w) 72))
-             (sh i64 (if (and (!= shs 0) (>= wid 0)
-                              (< wid (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
-                       (+ shs (shl wid 7)) 0))
-             (epfd i64 (if (and (!= sh 0) (> (load-acq i64 (i64->ptr sh) 32) 0)) (load i64 (i64->ptr sh) 8) -1)))
+             (epfd i64 -1))
+        ,(xa-acr-rt-core-idle-epfd)
         ;; 1. Under small ALIEN_ACR_POOL_CAP (<= 16, including 0), trim this worker's hot slab magazine to pcap.
         (if (<= pcap 16)
           (let ((mslot i64 (+ (load i64 (i64->ptr w) 48) 124064)))
@@ -2140,12 +2148,13 @@
               (progn
                 (xadd i64 wp 32 1)
                 (ret 1)))))
-        (if (== sf 2)
-          (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0)
-            (if claimed2
-              (progn
-                (xadd i64 wp 32 1)
-                (ret 2))))))
+        (impl (acr-no-reactor (progn)) (portable
+          (if (== sf 2)
+            (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0)
+              (if claimed2
+                (progn
+                  (xadd i64 wp 32 1)
+                  (ret 2))))))))
       (ret 0))
 
     ;; Compatibility wrapper: claims any sleep mode (1 or 2) and returns 1 if claimed else 0.
@@ -2188,8 +2197,9 @@
       (attrs noguard)
       (if (== kind 1)
         (sys-void futex (+ w 32) 129 1 0 0 0)
-        (if (== kind 2)
-          (call-void "rt_acr_reactor_kick_worker" w))))
+        (impl (acr-no-reactor (progn)) (portable
+          (if (== kind 2)
+            (call-void "rt_acr_reactor_kick_worker" w))))))
 
     ;; Complete an already parked local waiter under the scheduler lock. As with the park commit,
     ;; w.lock protects state and runqueue membership; no cross-worker mailbox handoff is needed.
@@ -2411,7 +2421,7 @@
 
 ;; Emit pooled 4 KiB (16 KiB AArch64) closure-capture block allocation and bounded release.
 (def- xa-acr-rt-core-cap-pool ()
-  '(
+  `(
     ;; Return the standalone capture-block size (4 KiB x86-64, 16 KiB AArch64), matching rt_w2p_copy_capture.
     (routine "rt_acr_cap_pgz" () -> (i64)
       (attrs noguard)
@@ -2488,13 +2498,9 @@
       (let* ((pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
              (keep i64 (if (<= pcap 16) 0 4))
              (pgz i64 (call "rt_acr_cap_pgz"))
-             (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
-             (wid i64 (load i64 (i64->ptr w) 72))
-             (sh i64 (if (and (!= shs 0) (>= wid 0)
-                              (< wid (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
-                       (+ shs (shl wid 7)) 0))
-             (epfd i64 (if (and (!= sh 0) (> (load-acq i64 (i64->ptr sh) 32) 0)) (load i64 (i64->ptr sh) 8) -1))
+             (epfd i64 -1)
              (mslot i64 (+ (load i64 (i64->ptr w) 48) 127520)))
+        ,(xa-acr-rt-core-idle-epfd)
         (while (and (> (load i64 (i64->ptr mslot) 8) keep)
                     (!= (load i64 (i64->ptr mslot) 0) 0)
                     (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))

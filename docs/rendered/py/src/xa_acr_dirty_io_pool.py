@@ -4249,6 +4249,7 @@ def xa_acr_dio_dispatch_stat_and_poll():
             [sym("=="), sym("op"), 9],
             [
                 sym("impl"),
+                [sym("acr-no-reactor"), [sym("progn")]],
                 [
                     sym("apple"),
                     [

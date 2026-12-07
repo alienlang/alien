@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3116,11 +3116,22 @@ func xaAcrRtAbiSend() any {
 									[]any{alSym("!="), alSym("dst_node"), 0},
 								},
 								[]any{
-									alSym("tailcall"),
-									"rt_acr_node_send_remote",
-									alSym("raw_pid"),
-									alSym("dst_node"),
-									alSym("msg"),
+									alSym("impl"),
+									[]any{
+										alSym("acr-no-node"),
+										[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_no_peer"}},
+										[]any{alSym("ret"), []any{nil}},
+									},
+									[]any{
+										alSym("portable"),
+										[]any{
+											alSym("tailcall"),
+											"rt_acr_node_send_remote",
+											alSym("raw_pid"),
+											alSym("dst_node"),
+											alSym("msg"),
+										},
+									},
 								},
 							},
 							[]any{
@@ -5900,17 +5911,8 @@ func xaAcrRtAbiMonitor() any {
 						},
 					},
 					[]any{
-						alSym("let*"),
+						alSym("let"),
 						[]any{
-							[]any{
-								alSym("my_lid"),
-								alSym("i64"),
-								[]any{
-									alSym("and"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("self_act")}, 0},
-									4294967295,
-								},
-							},
 							[]any{
 								alSym("ref"),
 								alSym("i64"),
@@ -5922,25 +5924,11 @@ func xaAcrRtAbiMonitor() any {
 									1,
 								},
 							},
-							[]any{
-								alSym("peer"),
-								alSym("i64"),
-								[]any{alSym("call"), "rt_w2p_peer_lookup", alSym("dst_node")},
-							},
 						},
 						[]any{
-							alSym("if"),
+							alSym("impl"),
 							[]any{
-								alSym("or"),
-								[]any{alSym("=="), alSym("peer"), 0},
-								[]any{
-									alSym("<"),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8},
-									0,
-								},
-							},
-							[]any{
-								alSym("progn"),
+								alSym("acr-no-node"),
 								[]any{
 									alSym("call-void"),
 									"rt_acr_deliver_rmon_down",
@@ -5949,43 +5937,88 @@ func xaAcrRtAbiMonitor() any {
 									alSym("raw_pid"),
 									3,
 								},
-								[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("ref"), 3}}},
 							},
-						},
-						[]any{alSym("call-void"), "rt_acr_reactor_ensure"},
-						[]any{
-							alSym("let"),
 							[]any{
+								alSym("portable"),
 								[]any{
-									alSym("rc"),
-									alSym("i64"),
+									alSym("let*"),
 									[]any{
-										alSym("call"),
-										"rt_acr_node_send_mon_req",
-										alSym("raw_pid"),
-										alSym("dst_node"),
-										alSym("peer"),
-										alSym("my_node"),
-										alSym("my_lid"),
-										alSym("ref"),
+										[]any{
+											alSym("my_lid"),
+											alSym("i64"),
+											[]any{
+												alSym("and"),
+												[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("self_act")}, 0},
+												4294967295,
+											},
+										},
+										[]any{
+											alSym("peer"),
+											alSym("i64"),
+											[]any{alSym("call"), "rt_w2p_peer_lookup", alSym("dst_node")},
+										},
 									},
-								},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym("<"), alSym("rc"), 0},
-								[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret"), []any{nil}}},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym("=="), alSym("rc"), 0},
-								[]any{
-									alSym("call-void"),
-									"rt_acr_deliver_rmon_down",
-									alSym("self_act"),
-									alSym("ref"),
-									alSym("raw_pid"),
-									3,
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("or"),
+											[]any{alSym("=="), alSym("peer"), 0},
+											[]any{
+												alSym("<"),
+												[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8},
+												0,
+											},
+										},
+										[]any{
+											alSym("progn"),
+											[]any{
+												alSym("call-void"),
+												"rt_acr_deliver_rmon_down",
+												alSym("self_act"),
+												alSym("ref"),
+												alSym("raw_pid"),
+												3,
+											},
+											[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("ref"), 3}}},
+										},
+									},
+									[]any{alSym("call-void"), "rt_acr_reactor_ensure"},
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("rc"),
+												alSym("i64"),
+												[]any{
+													alSym("call"),
+													"rt_acr_node_send_mon_req",
+													alSym("raw_pid"),
+													alSym("dst_node"),
+													alSym("peer"),
+													alSym("my_node"),
+													alSym("my_lid"),
+													alSym("ref"),
+												},
+											},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("<"), alSym("rc"), 0},
+											[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret"), []any{nil}}},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("=="), alSym("rc"), 0},
+											[]any{
+												alSym("call-void"),
+												"rt_acr_deliver_rmon_down",
+												alSym("self_act"),
+												alSym("ref"),
+												alSym("raw_pid"),
+												3,
+											},
+										},
+									},
 								},
 							},
 						},
@@ -6003,6 +6036,98 @@ func xaAcrRtAbiRoutines() any {
 	return alQuasiquote(alList(alUnquoteSplice(xaAcrRtAbiParkGcMove()), alUnquoteSplice(xaAcrRtAbiParkEvac()), alUnquoteSplice(xaAcrRtAbiParkRestore()), alUnquoteSplice(xaAcrRtAbiParkTimers()), alUnquoteSplice(xaAcrRtAbiMailboxRecv()), alUnquoteSplice(xaAcrRtAbiSelf()), alUnquoteSplice(xaAcrRtAbiMakeRef()), alUnquoteSplice(xaAcrRtAbiSpawn()), alUnquoteSplice(xaAcrRtAbiSend()), alUnquoteSplice(xaAcrRtAbiMoveDetach()), alUnquoteSplice(xaAcrRtAbiMoveOldSpace()), alUnquoteSplice(xaAcrRtAbiMoveAdopt()), alUnquoteSplice(xaAcrRtAbiRecv()), alUnquoteSplice(xaAcrRtAbiRecvTimeout()), alUnquoteSplice(xaAcrRtAbiMonitor())))
 }
 
+// Wrap the exit-signal cancellation site, which can only have work once the reactor is reachable.
+// Each pending cell is a singleton visit task or nil to join two rebuilt children.
+// local
+func xaAcrRtGateCancel(pending any, done any, hits any) any {
+	if (pending == nil) {
+		if (hits == 1) {
+			return alHead(done)
+		} else {
+			panic("ACR force-exit reactor hook changed")
+		}
+	} else {
+		task := alHead(pending)
+		rest := alTail(pending)
+		x := alHead(task)
+		if (task == nil) {
+			return xaAcrRtGateCancel(
+				rest,
+				alCons(alCons(alHead(alTail(done)), alHead(done)), alTail(alTail(done))),
+				hits,
+			)
+		} else if alEqual(x, []any{
+			alSym("if"),
+			[]any{alSym("!="), alSym("marked"), 0},
+			[]any{alSym("call-void"), "rt_acr_reactor_cancel_actor", alSym("target")},
+		}) {
+			return xaAcrRtGateCancel(
+				rest,
+				alCons([]any{
+					alSym("impl"),
+					[]any{alSym("acr-no-reactor"), []any{alSym("progn")}},
+					[]any{alSym("portable"), x},
+				}, done),
+				alWrap((hits + 1)),
+			)
+		} else if pairp(x) {
+			return xaAcrRtGateCancel(
+				alCons([]any{alHead(x)}, alCons([]any{alTail(x)}, alCons(nil, rest))),
+				done,
+				hits,
+			)
+		} else {
+			return xaAcrRtGateCancel(rest, alCons(x, done), hits)
+		}
+	}
+}
+
+// Preserve the demonitor header and capability check; without a transport no remote registration can exist.
+// local
+func xaAcrRtGateDemonitor(xs any, n any, head any) any {
+	if (n == 0) {
+		return xaRevPrepend(
+			head,
+			[]any{
+				[]any{
+					alSym("impl"),
+					[]any{alSym("acr-no-node"), []any{alSym("ret"), []any{alSym("true")}}},
+					alCons(alSym("portable"), xs),
+				},
+			},
+		)
+	} else {
+		return xaAcrRtGateDemonitor(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), head))
+	}
+}
+
+// Attach compile-time gates to the two passive observers supplied by the supervision runtime.
+// local
+func xaAcrRtGateLinks(fs any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fs)
+		nm := xaAirRtRoutineName(f)
+		return xaAcrRtGateLinks(
+			alTail(fs),
+			alCons(func() any {
+				if alEqual(nm, "rt_acr_otp_force_exit") {
+					return xaAcrRtGateCancel([]any{[]any{f}}, nil, 0)
+				} else if alEqual(nm, "rt_acr_demonitor") {
+					if alEqual(nth(5, f), []any{alSym("call-void"), "rt_w1s_chk_cap", 32}) {
+						return xaAcrRtGateDemonitor(f, 6, nil)
+					} else {
+						panic("ACR demonitor capability guard changed")
+					}
+				} else {
+					return f
+				}
+			}(), acc),
+		)
+	}
+}
+
 // Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 func xaAcrRtForms() any {
 	return xaAcrRtConcat(
@@ -6012,7 +6137,7 @@ func xaAcrRtForms() any {
 			xaAcrRtCoreRoutines(),
 			xaAcrRtSchedRoutines(),
 			xaAcrRtAbiRoutines(),
-			xaAcrLinksRoutines(),
+			xaAcrRtGateLinks(xaAcrLinksRoutines(), nil),
 			[]any{xaAirRtW1sRtGcRunFormFor(true)},
 		},
 	)

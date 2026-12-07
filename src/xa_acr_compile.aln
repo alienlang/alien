@@ -467,7 +467,7 @@
               ;; Live-lower only reachable optional Alien-S v2 runtime routines (never touching x64 templates).
               (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
               (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
-              (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
+              (opt-fns0 (xa-air-rt-lower-routines opt-rforms (nth 3 shaken) merged-sigs))
               (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
               (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
               (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
@@ -487,7 +487,8 @@
                   (opr (xa-acr-c-compile-opt-fns opt-fns opt-data merged-lbls opt-dm cmod0d sst2))
                   (cmod-opt (xa-cmod-upd (car opr) :code nil))
                   (sst-opt0 (cdr opr))
-                  (sst-opt (if (null asm-norm) sst-opt0 (xa-stream-add-ir asm-norm 4194304 sst-opt0)))
+                  (asm-live (xa-acr-shake-asm asm-norm 0 shaken))
+                  (sst-opt (if (null asm-live) sst-opt0 (xa-stream-add-ir asm-live 4194304 sst-opt0)))
                   ;; Stage 3: compile user functions (split top-init, parallel workers), verify post-RA CFG, emit init & ELF.
                   (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
                   (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))

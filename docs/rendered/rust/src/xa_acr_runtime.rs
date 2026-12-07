@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2535,7 +2535,18 @@ fn xa_acr_rt_abi_send() -> Val {
                                     vec![sym("!="), sym("dst_node"), sym("my_node")],
                                     vec![sym("!="), sym("dst_node"), 0]
                                 ],
-                                vec![sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
+                                vec![
+                                    sym("impl"),
+                                    vec![
+                                        sym("acr-no-node"),
+                                        vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_node_msg_no_peer"]],
+                                        vec![sym("ret"), vec![None]]
+                                    ],
+                                    vec![
+                                        sym("portable"),
+                                        vec![sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
+                                    ]
+                                ]
                             ],
                             vec![
                                 sym("let"),
@@ -4707,17 +4718,8 @@ fn xa_acr_rt_abi_monitor() -> Val {
                         ]
                     ],
                     vec![
-                        sym("let*"),
+                        sym("let"),
                         vec![
-                            vec![
-                                sym("my_lid"),
-                                sym("i64"),
-                                vec![
-                                    sym("and"),
-                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("self_act")], 0],
-                                    4294967295
-                                ]
-                            ],
                             vec![
                                 sym("ref"),
                                 sym("i64"),
@@ -4728,50 +4730,74 @@ fn xa_acr_rt_abi_monitor() -> Val {
                                     0,
                                     1
                                 ]
-                            ],
-                            vec![sym("peer"), sym("i64"), vec![sym("call"), "rt_w2p_peer_lookup", sym("dst_node")]]
-                        ],
-                        vec![
-                            sym("if"),
-                            vec![
-                                sym("or"),
-                                vec![sym("=="), sym("peer"), 0],
-                                vec![sym("<"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("peer")], 8], 0]
-                            ],
-                            vec![
-                                sym("progn"),
-                                vec![sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3],
-                                vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("ref"), 3]]]
                             ]
                         ],
-                        vec![sym("call-void"), "rt_acr_reactor_ensure"],
                         vec![
-                            sym("let"),
+                            sym("impl"),
                             vec![
+                                sym("acr-no-node"),
+                                vec![sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3]
+                            ],
+                            vec![
+                                sym("portable"),
                                 vec![
-                                    sym("rc"),
-                                    sym("i64"),
+                                    sym("let*"),
                                     vec![
-                                        sym("call"),
-                                        "rt_acr_node_send_mon_req",
-                                        sym("raw_pid"),
-                                        sym("dst_node"),
-                                        sym("peer"),
-                                        sym("my_node"),
-                                        sym("my_lid"),
-                                        sym("ref")
+                                        vec![
+                                            sym("my_lid"),
+                                            sym("i64"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("self_act")], 0],
+                                                4294967295
+                                            ]
+                                        ],
+                                        vec![sym("peer"), sym("i64"), vec![sym("call"), "rt_w2p_peer_lookup", sym("dst_node")]]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("or"),
+                                            vec![sym("=="), sym("peer"), 0],
+                                            vec![sym("<"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("peer")], 8], 0]
+                                        ],
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3],
+                                            vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("ref"), 3]]]
+                                        ]
+                                    ],
+                                    vec![sym("call-void"), "rt_acr_reactor_ensure"],
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![
+                                                sym("rc"),
+                                                sym("i64"),
+                                                vec![
+                                                    sym("call"),
+                                                    "rt_acr_node_send_mon_req",
+                                                    sym("raw_pid"),
+                                                    sym("dst_node"),
+                                                    sym("peer"),
+                                                    sym("my_node"),
+                                                    sym("my_lid"),
+                                                    sym("ref")
+                                                ]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("<"), sym("rc"), 0],
+                                            vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), vec![None]]]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("=="), sym("rc"), 0],
+                                            vec![sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3]
+                                        ]
                                     ]
                                 ]
-                            ],
-                            vec![
-                                sym("if"),
-                                vec![sym("<"), sym("rc"), 0],
-                                vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), vec![None]]]
-                            ],
-                            vec![
-                                sym("if"),
-                                vec![sym("=="), sym("rc"), 0],
-                                vec![sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3]
                             ]
                         ],
                         vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("ref"), 3]]]
@@ -4788,6 +4814,77 @@ fn xa_acr_rt_abi_routines() -> Val {
     vec![unquote_splicing(xa_acr_rt_abi_park_gc_move()), unquote_splicing(xa_acr_rt_abi_park_evac()), unquote_splicing(xa_acr_rt_abi_park_restore()), unquote_splicing(xa_acr_rt_abi_park_timers()), unquote_splicing(xa_acr_rt_abi_mailbox_recv()), unquote_splicing(xa_acr_rt_abi_self()), unquote_splicing(xa_acr_rt_abi_make_ref()), unquote_splicing(xa_acr_rt_abi_spawn()), unquote_splicing(xa_acr_rt_abi_send()), unquote_splicing(xa_acr_rt_abi_move_detach()), unquote_splicing(xa_acr_rt_abi_move_old_space()), unquote_splicing(xa_acr_rt_abi_move_adopt()), unquote_splicing(xa_acr_rt_abi_recv()), unquote_splicing(xa_acr_rt_abi_recv_timeout()), unquote_splicing(xa_acr_rt_abi_monitor())]
 }
 
+/// Wrap the exit-signal cancellation site, which can only have work once the reactor is reachable.
+/// Each pending cell is a singleton visit task or nil to join two rebuilt children.
+// local
+fn xa_acr_rt_gate_cancel(pending: Val, done: Val, hits: Val) -> Val {
+    if pending.is_none() {
+        if (hits == 1) {
+            head(done)
+        } else {
+            panic!("{}", "ACR force-exit reactor hook changed");
+        }
+    } else {
+        let task = head(pending);
+        let rest = tail(pending);
+        let x = head(task);
+        if task.is_none() {
+            xa_acr_rt_gate_cancel(rest, cons(cons(head(tail(done)), head(done)), tail(tail(done))), hits)
+        } else if (x == vec![
+            sym("if"),
+            vec![sym("!="), sym("marked"), 0],
+            vec![sym("call-void"), "rt_acr_reactor_cancel_actor", sym("target")]
+        ]) {
+            xa_acr_rt_gate_cancel(rest, cons(
+                vec![sym("impl"), vec![sym("acr-no-reactor"), vec![sym("progn")]], vec![sym("portable"), x]],
+                done
+            ), al_wrap((hits + 1)))
+        } else if pairp(x) {
+            xa_acr_rt_gate_cancel(cons(vec![head(x)], cons(vec![tail(x)], cons(None, rest))), done, hits)
+        } else {
+            xa_acr_rt_gate_cancel(rest, cons(x, done), hits)
+        }
+    }
+}
+
+/// Preserve the demonitor header and capability check; without a transport no remote registration can exist.
+// local
+fn xa_acr_rt_gate_demonitor(xs: Val, n: Val, head_2: Val) -> Val {
+    if (n == 0) {
+        xa_rev_prepend(
+            head_2,
+            vec![
+                vec![
+                    sym("impl"),
+                    vec![sym("acr-no-node"), vec![sym("ret"), vec![sym("true")]]],
+                    cons(sym("portable"), xs)
+                ]
+            ]
+        )
+    } else {
+        xa_acr_rt_gate_demonitor(tail(xs), al_wrap((n - 1)), cons(head(xs), head_2))
+    }
+}
+
+/// Attach compile-time gates to the two passive observers supplied by the supervision runtime.
+// local
+fn xa_acr_rt_gate_links(fs: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(fs);
+        let nm = xa_air_rt_routine_name(f);
+        xa_acr_rt_gate_links(tail(fs), cons(
+            (if (nm == "rt_acr_otp_force_exit") { xa_acr_rt_gate_cancel(vec![vec![f]], None, 0) } else { (if (nm == "rt_acr_demonitor") { if (nth(5, f) == vec![sym("call-void"), "rt_w1s_chk_cap", 32]) {
+                xa_acr_rt_gate_demonitor(f, 6, None)
+            } else {
+                panic!("{}", "ACR demonitor capability guard changed")
+            } } else { f }) }),
+            acc
+        ))
+    }
+}
+
 /// Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 pub fn xa_acr_rt_forms() -> Val {
     xa_acr_rt_concat(vec![
@@ -4796,7 +4893,7 @@ pub fn xa_acr_rt_forms() -> Val {
         xa_acr_rt_core_routines(),
         xa_acr_rt_sched_routines(),
         xa_acr_rt_abi_routines(),
-        xa_acr_links_routines(),
+        xa_acr_rt_gate_links(xa_acr_links_routines(), None),
         vec![xa_air_rt_w1s_rt_gc_run_form_for(true)]
     ])
 }
