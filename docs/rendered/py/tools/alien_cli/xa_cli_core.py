@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 50 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 52 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1501,6 +1501,7 @@ def xac_print_help() -> int:
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
     print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+    xac_print_help_wasm()
     print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
     print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
     print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)")
@@ -1562,6 +1563,24 @@ def xac_print_help() -> int:
     print("  --workers <N>             Parallel compile workers for --xao-cache")
     print("  --compiler, --native-compiler <path>")
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
+    xac_print_help_run()
+    print("  --help, -h                Show this help message")
+    return 0
+
+# Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
+# !caps: !io
+def xac_print_help_wasm() -> int:
+    print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)")
+    print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)")
+    print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery")
+    print("  --wasm-strip              wasm32: omit the custom name section")
+    print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)")
+    print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-compact --wasm-strip --wasm-min-pages 1")
+    return 0
+
+# Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
+# !caps: !io
+def xac_print_help_run() -> int:
     print("")
     print("Execution (--run / --call / --jit-aln):")
     print("  --run, --call <fn>        Exported function to invoke on compiled binary or JIT")
@@ -1573,7 +1592,6 @@ def xac_print_help() -> int:
     print("  --bench <N>               Run benchmark loop N iterations")
     print("  --gc-stats                Print GC statistics")
     print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
-    print("  --help, -h                Show this help message")
     return 0
 
 # Construct the initial (empty) CLI options map.
@@ -1802,6 +1820,22 @@ def xac_wasm_target_p(opts: XacOpts) -> bool:
     return (
         al_equal(opts.get("target"), "wasm32-unknown-unknown") or
         al_equal(opts.get("target"), "wasm32-wasi")
+    )
+
+# Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-compact/-strip/-embedded/-min-pages) is set.
+def xac_wasm_flags_p(opts: XacOpts) -> bool:
+    return al_or(
+        opts.get("wasm-no-eh"),
+        lambda: al_or(
+            opts.get("wasm-no-simd"),
+            lambda: al_or(
+                opts.get("wasm-compact"),
+                lambda: al_or(
+                    opts.get("wasm-strip"),
+                    lambda: al_or(opts.get("wasm-embedded"), lambda: al_bool((not (opts.get("wasm-min-pages") is None))))
+                )
+            )
+        )
     )
 
 # Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -2143,6 +2177,16 @@ def xac_bool_flag_key(a: str) -> Any:
         return "no-actor-fastpath"
     elif al_equal(a, "--lib"):
         return "lib"
+    elif al_equal(a, "--wasm-no-eh"):
+        return "wasm-no-eh"
+    elif al_equal(a, "--wasm-no-simd"):
+        return "wasm-no-simd"
+    elif al_equal(a, "--wasm-compact"):
+        return "wasm-compact"
+    elif al_equal(a, "--wasm-strip"):
+        return "wasm-strip"
+    elif al_equal(a, "--wasm-embedded"):
+        return "wasm-embedded"
     elif al_equal(a, "--auto-xao"):
         return "auto-xao"
     elif al_equal(a, "--raw"):
@@ -2259,6 +2303,8 @@ def xac_uint_flag_key(a: str) -> Any:
         return "workers"
     elif al_equal(a, "--bench"):
         return "bench"
+    elif al_equal(a, "--wasm-min-pages"):
+        return "wasm-min-pages"
     else:
         return None
 
