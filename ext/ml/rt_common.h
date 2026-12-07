@@ -1182,6 +1182,15 @@ typedef struct {
     CUstream colred_ev_stream;
     CUstream dlpack_saved_stream;
     bool dlpack_stream_active;
+    CUevent dlpack_pool_ev;
+    CUstream dlpack_pool_stream;
+    bool dlpack_pool_ev_pending;
+    CUstream dlpack_eager_stream;
+    bool dlpack_eager_active;
+    CUdeviceptr dlpack_out_target_ptr;
+    size_t dlpack_out_target_bytes;
+    RtDtype dlpack_out_target_dtype;
+    bool dlpack_out_target_armed;
     RtExtDefer *ext_defers;
     int n_ext_defers;
     int cap_ext_defers;
@@ -1306,8 +1315,29 @@ static inline bool rt_cgraph_uses_live(const RtState *st, RtGraphUses u) {
 RT_MAYBE_UNUSED static const RtSlot *g_rt_l3_sem_slot;
 RT_MAYBE_UNUSED static bool g_rt_l3_sem_dirty = true;
 
+static inline bool rt_dlpack_pool_sync(RtState *st) {
+    if (!st->is_cuda || !st->cu.loaded) return true;
+    if (st->dlpack_eager_active && st->cu.cuStreamSynchronize) {
+        if (st->cu.cuStreamSynchronize(st->dlpack_eager_stream) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return false;
+        }
+        st->cuda_syncs++;
+    }
+    if (st->dlpack_pool_ev_pending && st->dlpack_pool_ev && st->cu.cuEventSynchronize) {
+        if (st->cu.cuEventSynchronize(st->dlpack_pool_ev) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return false;
+        }
+        st->cuda_syncs++;
+        st->dlpack_pool_ev_pending = false;
+    }
+    return true;
+}
+
 static inline CUresult rt_cuda_retry_oom(RtState *st, CUdeviceptr *p, size_t alloc, CUresult r) {
     if (r != RT_CUDA_ERROR_OUT_OF_MEMORY || st->cu.is_capturing || st->cu_pool_len == 0) return r;
+    if (!rt_dlpack_pool_sync(st)) return r;
     for (int i = 0; i < st->cu_pool_len; ++i) {
         if (st->cu_pool[i].dev_ptr) (void)st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
     }
