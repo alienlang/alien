@@ -30,3 +30,13 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
    ```sh
    adb shell am start -n com.alien.touch.sdk/.AlienCounterActivity
    ```
+
+## View recycling regression on Android
+
+The desktop JNI suites exercise the headless backend. To check actual Android View and RenderNode state, add `ext/touch/android/sdk/tests/java` to `sourceSets.androidTest.java.srcDirs` and set `defaultConfig.testInstrumentationRunner` to `com.alien.touch.sdk.BackendReuseTest`. Install the debug app and its test APK on an API 29+ device, then run (adjust the test package if the application ID differs):
+
+```sh
+adb shell am instrument -w com.alien.touch.sdk.test/com.alien.touch.sdk.BackendReuseTest
+```
+
+Success prints `BackendReuseTest PASS`; a failure reports a stack trace. The suite checks style, image, clipping, gesture and animation teardown on reuse, as well as text-measurement cache keys and configuration invalidation.
