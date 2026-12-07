@@ -899,19 +899,34 @@ export function xaContractResultNames(n: unknown, idx: unknown, acc: unknown): u
 /**
  * Emits a persistent vector update through the builtin closure, never the FBIP updater.
  * The predicate and nonempty guard make the same-element update total on valid input.
+ * A `strbuf` has no `-ref`/`-set` pair and stays appendable when empty, so it is always cloned into a fresh builder
+ * from a `strbuf-to-str` snapshot taken through the builtin closure (never the consuming FBIP `strbuf-to-str`).
  */
 export function xaCcCopyVec(v: unknown, base: unknown): unknown {
-  const pred = stringToSymbol(("__xa_b_" + (base + "p")));
-  const lenop = stringToSymbol(("__xa_b_" + (base + "-len")));
-  const refop = stringToSymbol(("__xa_b_" + (base + "-ref")));
-  const setop = stringToSymbol(("__xa_b_" + (base + "-set")));
-  const idx = (al_equal(base, "vec") ? [sym("if"), [sym("__xa_b_fx>"), [lenop, v], 1n], 1n, 0n] : 0n);
-  return [
-    sym("if"),
-    [sym("and"), [pred, v], [sym("__xa_b_fx>"), [lenop, v], 0n]],
-    [sym("__xa_b_funcall"), setop, v, idx, [refop, v, idx]],
-    v
-  ];
+  if (al_equal(base, "strbuf")) {
+    return [
+      sym("if"),
+      [sym("__xa_b_strbufp"), v],
+      [
+        sym("__xa_b_strbuf-push-str!"),
+        [sym("__xa_b_strbuf-new"), 0n],
+        [sym("__xa_b_funcall"), sym("__xa_b_strbuf-to-str"), v]
+      ],
+      v
+    ];
+  } else {
+    const pred = stringToSymbol(("__xa_b_" + (base + "p")));
+    const lenop = stringToSymbol(("__xa_b_" + (base + "-len")));
+    const refop = stringToSymbol(("__xa_b_" + (base + "-ref")));
+    const setop = stringToSymbol(("__xa_b_" + (base + "-set")));
+    const idx = (al_equal(base, "vec") ? [sym("if"), [sym("__xa_b_fx>"), [lenop, v], 1n], 1n, 0n] : 0n);
+    return [
+      sym("if"),
+      [sym("and"), [pred, v], [sym("__xa_b_fx>"), [lenop, v], 0n]],
+      [sym("__xa_b_funcall"), setop, v, idx, [refop, v, idx]],
+      v
+    ];
+  }
 }
 
 /**

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1259,8 +1259,270 @@ pub fn xaf_checked_out(sb_pfx: String, out: String) -> Val {
     }
 }
 
-/// Public formatting pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
+/// Leading horizontal whitespace bytes (space, tab, CR) that indentation replaces.
+// local
+fn xaf_ind_hws_p(c: i64) -> bool {
+    ((c == 32) || ((c == 9) || (c == 13)))
+}
+
+/// True when only horizontal whitespace separates offset `pos` from the start of its line.
+// local
+fn xaf_ind_lead_p(src: String, pos: i64) -> bool {
+    if (pos <= 0) {
+        true
+    } else if (al_at(src, al_wrap((pos - 1))) == 10) {
+        true
+    } else if al_truthy(&(xaf_ind_hws_p(al_at(src, al_wrap((pos - 1)))))) {
+        xaf_ind_lead_p(src, al_wrap((pos - 1)))
+    } else {
+        None
+    }
+}
+
+/// First offset in [i, end) that is not horizontal whitespace, or `end`.
+// local
+fn xaf_ind_skip_hws(src: String, i: i64, end: i64) -> i64 {
+    if ((i < end) && al_truthy(&(xaf_ind_hws_p(al_at(src, i))))) {
+        xaf_ind_skip_hws(src, al_wrap((i + 1)), end)
+    } else {
+        i
+    }
+}
+
+/// Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
+/// shift `pd` of the enclosing span already puts it there.
+// local
+fn xaf_ind_gap_edits(src: String, i: i64, end: i64, target: i64, pd: i64, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    let p = xaf_ind_skip_hws(src, i, end);
+    if (p >= end) {
+        reverse(acc)
+    } else if (!(al_at(src, p) == 59)) {
+        xaf_ind_gap_edits(src, al_wrap((p + 1)), end, target, pd, acc)
+    } else {
+        let nl = bytes_find_byte(src, p, 10);
+        let eol = (if ((nl < 0) || (nl > end)) { end } else { nl });
+        let delta = al_wrap((target - al_wrap((p - al_wrap((xaf_find_last_nl(src, al_wrap((p - 1))) + 1))))));
+        let rec = (if (!(delta == pd)) { xaf_ind_lead_p(src, p) } else { None });
+        xaf_ind_gap_edits(src, eol, end, target, pd, (if al_truthy(&(rec)) { cons(vec![p, eol, delta], acc) } else { acc }))
+    }
+}
+
+/// Shift spans for the body items of a module (`mod-p`) or definition and the comments around them, in source order:
+/// each line-leading item goes to `target` unless the enclosing shift `pd` already puts it there, and a module's
+/// definitions recurse with their own shift. `prev` ends the preceding item; `close` is the closing paren.
+// local
+fn xaf_ind_items_loop(src: String, items: Val, prev: i64, close: i64, target: i64, pd: i64, mod_p: bool, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if items.is_none() {
+        xaf_rev_append(acc, xaf_ind_gap_edits(src, prev, close, target, pd, None))
+    } else {
+        let nd = xaf_item_node(head(items));
+        let st = xaf_node_start(nd);
+        let cm = xaf_ind_gap_edits(src, prev, st, target, pd, None);
+        let lead = xaf_ind_lead_p(src, st);
+        let delta = al_wrap((target - xaf_node_col(nd)));
+        let own = if (al_truthy(&(lead)) && (!(delta == pd))) {
+            vec![vec![st, xaf_node_end(nd), delta]]
+        } else {
+            None
+        };
+        let inner = if (al_truthy(&(lead)) && al_truthy(&(mod_p))) {
+            xaf_ind_body_edits(src, nd, target, delta, None)
+        } else {
+            None
+        };
+        xaf_ind_items_loop(src, tail(items), xaf_node_end(nd), close, target, pd, mod_p, xaf_rev_append(xaf_append(own, inner), xaf_rev_append(cm, acc)))
+    }
+}
+
+/// Shift spans for the body of a definition, or of a `(module ...)` when `top-p`, whose head now starts at column
+/// `ncol` after its own lines moved by `pd`; any other form yields none.
+// local
+fn xaf_ind_body_edits(src: String, nd: Vec<Val>, ncol: i64, pd: i64, top_p: bool) -> Vec<Vec<Val>> {
+    let hn = xaf_list_head_low(nd);
+    let items = (if hn.is_none() { None } else { al_at(nd, 1) });
+    let close = al_wrap((xaf_node_end(nd) - 1));
+    if (items.is_none() || tail(items).is_none() || tail(tail(items)).is_none()) {
+        None
+    } else if (hn == "module") {
+        if al_truthy(&(top_p)) {
+            xaf_ind_items_loop(src, tail(tail(items)), xaf_node_end(xaf_item_node(head(tail(items)))), close, al_wrap((ncol + 2)), pd, true, None)
+        } else {
+            None
+        }
+    } else if (al_truthy(&(xaf_defun_head_p(hn))) || (hn == "defmacro")) {
+        let params = head(tail(tail(items)));
+        let rest = tail(tail(tail(items)));
+        let (hdr, body) = (if (hn == "defmacro") { (None, rest) } else { xaf_skip_defun_header(rest) });
+        let last_hdr = (if hdr.is_none() { params } else { head(reverse(hdr)) });
+        xaf_ind_items_loop(src, body, xaf_node_end(xaf_item_node(last_hdr)), close, al_wrap((ncol + 2)), pd, None, None)
+    } else {
+        None
+    }
+}
+
+/// Shift spans for one top-level item that starts its line: the item moves to column 0, then its body is checked. An
+/// atom on the first line that starts with `#!` stays put, since at byte 0 it would become a shebang.
+// local
+fn xaf_ind_top_edits(src: String, nd: Vec<Val>) -> Vec<Vec<Val>> {
+    let st = xaf_node_start(nd);
+    let col = xaf_node_col(nd);
+    if ((!(al_truthy(&(xaf_ind_lead_p(src, st))))) ||
+        ((st == col) &&
+            (al_wrap((st + 1)) < src.len()) &&
+            (al_at(src, st) == 35) &&
+            (al_at(src, al_wrap((st + 1))) == 33))) {
+        None
+    } else {
+        xaf_append(
+            (if (col == 0) { None } else { vec![vec![st, xaf_node_end(nd), al_wrap((0 - col))]] }),
+            xaf_ind_body_edits(src, nd, 0, al_wrap((0 - col)), true)
+        )
+    }
+}
+
+/// Record `delta` for every line that starts in [ls, end).
+// local
+fn xaf_ind_mark_lines(src: String, ls: i64, end: i64, delta: i64, m: HashMap<i64, i64>) -> HashMap<i64, i64> {
+    if (ls >= end) {
+        m
+    } else {
+        let nl = bytes_find_byte(src, ls, 10);
+        if (nl < 0) {
+            map_put(m, ls, delta)
+        } else {
+            xaf_ind_mark_lines(src, al_wrap((nl + 1)), end, delta, map_put(m, ls, delta))
+        }
+    }
+}
+
+/// Fold shift spans (outer before inner, so a nested span wins) into a map from line start offset to delta.
+// local
+fn xaf_ind_line_map(src: String, spans: Vec<Vec<Val>>, m: HashMap<i64, i64>) -> HashMap<i64, i64> {
+    if spans.is_none() {
+        m
+    } else {
+        let sp = head(spans);
+        xaf_ind_line_map(src, tail(spans), xaf_ind_mark_lines(src, al_wrap((xaf_find_last_nl(src, al_wrap((al_at(sp, 0) - 1))) + 1)), al_at(sp, 1), al_at(sp, 2), m))
+    }
+}
+
+/// Collect the line deltas of every top-level form and comment, parsing one form at a time inside its own arena so
+/// large files never hold a whole CST; the symbol err on a reader error.
+// local
+fn xaf_ind_scan_loop(src: String, pos: i64, n: i64, ls: i64, m: HashMap<i64, i64>) -> Val {
+    let step = {
+        let (st, it, next_pos, next_ls) = xaf_parse_one_loop(src, pos, n, ls, None, None, None);
+        if al_eq(st, sym("eof")) {
+            vec![sym("eof"), xaf_ind_gap_edits(src, pos, n, 0, 0, None), 0, 0]
+        } else if al_eq(st, sym("err")) {
+            vec![sym("err"), None, 0, 0]
+        } else {
+            let nd = xaf_item_node(it);
+            vec![
+                sym("ok"),
+                xaf_append(xaf_ind_gap_edits(src, pos, xaf_node_start(nd), 0, 0, None), xaf_ind_top_edits(src, nd)),
+                next_pos,
+                next_ls
+            ]
+        }
+    };
+    if al_eq(al_at(step, 0), sym("err")) {
+        sym("err")
+    } else if al_eq(al_at(step, 0), sym("eof")) {
+        xaf_ind_line_map(src, al_at(step, 1), m)
+    } else {
+        xaf_ind_scan_loop(src, al_at(step, 2), n, al_at(step, 3), xaf_ind_line_map(src, al_at(step, 1), m))
+    }
+}
+
+/// Rewrite the leading whitespace of each line in `m` by its delta (clamped at column 0). Lines that start inside a
+/// multi-line string or |symbol| literal and whitespace-only lines stay byte-identical.
+// local
+fn xaf_ind_apply_loop(src: String, i: i64, n: i64, m: HashMap<i64, i64>, instr: Val, acc: XafStrlist) -> String {
+    if (i >= n) {
+        bytes_concat(reverse(acc))
+    } else {
+        let nl = bytes_find_byte(src, i, 10);
+        let lend = (if (nl < 0) { n } else { nl });
+        let nxt = (if (nl < 0) { n } else { al_wrap((nl + 1)) });
+        let instr2 = xaf_scan_mode(src, i, lend, instr, None);
+        let d = (if al_truthy(&(xaf_lit_p(instr))) { 0 } else { al_map_get_or(m, i, 0) });
+        let p = (if (d == 0) { lend } else { xaf_ind_skip_hws(src, i, lend) });
+        if (p >= lend) {
+            xaf_ind_apply_loop(src, nxt, n, m, instr2, cons((&src[i..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+        } else {
+            let w = al_wrap((al_wrap((p - i)) + d));
+            xaf_ind_apply_loop(src, nxt, n, m, instr2, cons(
+                concat(xaf_spaces((if (w < 0) { 0 } else { w })), (&src[p..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                acc
+            ))
+        }
+    }
+}
+
+/// One-Reader backstop for Section 5c: true when the re-indented text reads to exactly the forms of the source under the
+/// builtin reader (both parse, same AST), so a scanner/reader disagreement can never silently change a literal.
+pub fn xaf_ind_same_forms_p(a: String, b: String) -> bool {
+    {
+        // with-arena
+        let ra = try_parse_lisp(a);
+        let rb = try_parse_lisp(b);
+        (
+            al_eq(al_at(ra, 0), sym("ok")) &&
+            (al_eq(al_at(rb, 0), sym("ok")) && (al_at(ra, 1) == al_at(rb, 1)))
+        )
+    }
+}
+
+/// Canonicalize structural indentation: nil when `src` already conforms (no byte would change), the symbol err when it
+/// does not parse, the symbol drift when re-indenting would change what the reader sees (fail closed), else the
+/// re-indented text (identical tokens, comments and literals; only line-leading whitespace changes).
+pub fn xaf_indent_normalize(src: String) -> Val {
+    let n = src.len();
+    let sb_end = xaf_shebang_end(src);
+    let start = if ((sb_end > 0) && (al_at(src, al_wrap((sb_end - 1))) == 10)) {
+        al_wrap((sb_end - 1))
+    } else {
+        sb_end
+    };
+    let m = xaf_ind_scan_loop(src, start, n, sb_end, HashMap::new());
+    if al_eq(m, sym("err")) {
+        sym("err")
+    } else if (m.len() == 0) {
+        None
+    } else {
+        let out = xaf_ind_apply_loop(src, sb_end, n, m, None, vec![(&src[0..sb_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)]);
+        if (out == src) {
+            None
+        } else if al_truthy(&(xaf_ind_same_forms_p(src, out))) {
+            out
+        } else {
+            sym("drift")
+        }
+    }
+}
+
+/// Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
+/// stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
 pub fn xaf_format_source(src: String, flags: Vec<Val>) -> Val {
+    let norm = xaf_indent_normalize(src);
+    if al_eq(norm, sym("drift")) {
+        (None, "internal error: indentation normalization would change the program (scanner/reader disagreement)", None)
+    } else if (norm.is_none() || al_eq(norm, sym("err"))) {
+        xaf_format_flatten(src, flags)
+    } else {
+        let (ok, chg, out) = xaf_format_flatten(norm, flags);
+        if ok.is_none() {
+            (ok, chg, out)
+        } else {
+            (true, (!(src == out)), out)
+        }
+    }
+}
+
+/// Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
+// local
+fn xaf_format_flatten(src: String, flags: Vec<Val>) -> Val {
     let n = src.len();
     if (al_truthy(&(al_vec_get_or(flags, 4, None))) || (n <= 4096)) {
         xaf_format_full(src, flags)

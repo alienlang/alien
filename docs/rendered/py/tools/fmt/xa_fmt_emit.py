@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 60 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,9 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
     if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
     if type(i) is not int: raise TypeError("index must be an integer")
@@ -1137,8 +1140,226 @@ def xaf_checked_out(sb_pfx: str, out: str):
     else:
         return (True, True, out)
 
-# Public formatting pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
+# Leading horizontal whitespace bytes (space, tab, CR) that indentation replaces.
+# local
+def xaf_ind_hws_p(c: int) -> bool:
+    return (al_bool(al_num_eq(c, 32)) or (al_bool(al_num_eq(c, 9)) or al_bool(al_num_eq(c, 13))))
+
+# True when only horizontal whitespace separates offset `pos` from the start of its line.
+# local
+def xaf_ind_lead_p(src: str, pos: int) -> bool:
+    if (pos <= 0):
+        return True
+    elif al_num_eq(al_at(src, al_wrap((pos - 1))), 10):
+        return True
+    elif al_truthy(xaf_ind_hws_p(al_at(src, al_wrap((pos - 1))))):
+        return xaf_ind_lead_p(src, al_wrap((pos - 1)))
+    else:
+        return None
+
+# First offset in [i, end) that is not horizontal whitespace, or `end`.
+# local
+def xaf_ind_skip_hws(src: str, i: int, end: int) -> int:
+    if ((i < end) and al_truthy(xaf_ind_hws_p(al_at(src, i)))):
+        return xaf_ind_skip_hws(src, al_wrap((i + 1)), end)
+    else:
+        return i
+
+# Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
+# shift `pd` of the enclosing span already puts it there.
+# local
+def xaf_ind_gap_edits(src: str, i: int, end: int, target: int, pd: int, acc: list[list[Any]]) -> list[list[Any]]:
+    p = xaf_ind_skip_hws(src, i, end)
+    if (p >= end):
+        return reverse(acc)
+    elif (not al_num_eq(al_at(src, p), 59)):
+        return xaf_ind_gap_edits(src, al_wrap((p + 1)), end, target, pd, acc)
+    else:
+        nl = bytes_find_byte(src, p, 10)
+        eol = (end if ((nl < 0) or (nl > end)) else nl)
+        delta = al_wrap((target - al_wrap((p - al_wrap((xaf_find_last_nl(src, al_wrap((p - 1))) + 1))))))
+        rec = (xaf_ind_lead_p(src, p) if (not al_num_eq(delta, pd)) else None)
+        return xaf_ind_gap_edits(src, eol, end, target, pd, (cons([p, eol, delta], acc) if al_truthy(rec) else acc))
+
+# Shift spans for the body items of a module (`mod-p`) or definition and the comments around them, in source order:
+# each line-leading item goes to `target` unless the enclosing shift `pd` already puts it there, and a module's
+# definitions recurse with their own shift. `prev` ends the preceding item; `close` is the closing paren.
+# local
+def xaf_ind_items_loop(src: str, items, prev: int, close: int, target: int, pd: int, mod_p: bool, acc: list[list[Any]]) -> list[list[Any]]:
+    if (items is None):
+        return xaf_rev_append(acc, xaf_ind_gap_edits(src, prev, close, target, pd, None))
+    else:
+        nd = xaf_item_node(head(items))
+        st = xaf_node_start(nd)
+        cm = xaf_ind_gap_edits(src, prev, st, target, pd, None)
+        lead = xaf_ind_lead_p(src, st)
+        delta = al_wrap((target - xaf_node_col(nd)))
+        own = ([[st, xaf_node_end(nd), delta]] if (al_truthy(lead) and (not al_num_eq(delta, pd))) else None)
+        inner = (
+            xaf_ind_body_edits(src, nd, target, delta, None)
+            if (al_truthy(lead) and al_truthy(mod_p))
+            else None
+        )
+        return xaf_ind_items_loop(src, tail(items), xaf_node_end(nd), close, target, pd, mod_p, xaf_rev_append(xaf_append(own, inner), xaf_rev_append(cm, acc)))
+
+# Shift spans for the body of a definition, or of a `(module ...)` when `top-p`, whose head now starts at column
+# `ncol` after its own lines moved by `pd`; any other form yields none.
+# local
+def xaf_ind_body_edits(src: str, nd: list[Any], ncol: int, pd: int, top_p: bool) -> list[list[Any]]:
+    hn = xaf_list_head_low(nd)
+    items = (None if (hn is None) else al_at(nd, 1))
+    close = al_wrap((xaf_node_end(nd) - 1))
+    if ((items is None) or (tail(items) is None) or (tail(tail(items)) is None)):
+        return None
+    elif al_equal(hn, "module"):
+        if al_truthy(top_p):
+            return xaf_ind_items_loop(src, tail(tail(items)), xaf_node_end(xaf_item_node(head(tail(items)))), close, al_wrap((ncol + 2)), pd, True, None)
+        else:
+            return None
+    elif (al_truthy(xaf_defun_head_p(hn)) or al_equal(hn, "defmacro")):
+        params = head(tail(tail(items)))
+        rest = tail(tail(tail(items)))
+        hdr, body = ((None, rest) if al_equal(hn, "defmacro") else xaf_skip_defun_header(rest))
+        last_hdr = (params if (hdr is None) else head(reverse(hdr)))
+        return xaf_ind_items_loop(src, body, xaf_node_end(xaf_item_node(last_hdr)), close, al_wrap((ncol + 2)), pd, None, None)
+    else:
+        return None
+
+# Shift spans for one top-level item that starts its line: the item moves to column 0, then its body is checked. An
+# atom on the first line that starts with `#!` stays put, since at byte 0 it would become a shebang.
+# local
+def xaf_ind_top_edits(src: str, nd: list[Any]) -> list[list[Any]]:
+    st = xaf_node_start(nd)
+    col = xaf_node_col(nd)
+    if ((not al_truthy(xaf_ind_lead_p(src, st))) or
+        (al_num_eq(st, col) and
+            (al_wrap((st + 1)) < al_len(src)) and
+            al_num_eq(al_at(src, st), 35) and
+            al_num_eq(al_at(src, al_wrap((st + 1))), 33))):
+        return None
+    else:
+        return xaf_append(
+            (None if al_num_eq(col, 0) else [[st, xaf_node_end(nd), al_wrap((0 - col))]]),
+            xaf_ind_body_edits(src, nd, 0, al_wrap((0 - col)), True)
+        )
+
+# Record `delta` for every line that starts in [ls, end).
+# local
+def xaf_ind_mark_lines(src: str, ls: int, end: int, delta: int, m: dict[int, int]) -> dict[int, int]:
+    if (ls >= end):
+        return m
+    else:
+        nl = bytes_find_byte(src, ls, 10)
+        if (nl < 0):
+            return map_put(m, ls, delta)
+        else:
+            return xaf_ind_mark_lines(src, al_wrap((nl + 1)), end, delta, map_put(m, ls, delta))
+
+# Fold shift spans (outer before inner, so a nested span wins) into a map from line start offset to delta.
+# local
+def xaf_ind_line_map(src: str, spans: list[list[Any]], m: dict[int, int]) -> dict[int, int]:
+    if (spans is None):
+        return m
+    else:
+        sp = head(spans)
+        return xaf_ind_line_map(src, tail(spans), xaf_ind_mark_lines(src, al_wrap((xaf_find_last_nl(src, al_wrap((al_at(sp, 0) - 1))) + 1)), al_at(sp, 1), al_at(sp, 2), m))
+
+# Collect the line deltas of every top-level form and comment, parsing one form at a time inside its own arena so
+# large files never hold a whole CST; the symbol err on a reader error.
+# local
+def xaf_ind_scan_loop(src: str, pos: int, n: int, ls: int, m: dict[int, int]) -> Any:
+    step = (
+        lambda st, it, next_pos, next_ls:
+            ([sym("eof"), xaf_ind_gap_edits(src, pos, n, 0, 0, None), 0, 0] if al_eq(st, sym("eof")) else ([sym("err"), None, 0, 0] if al_eq(st, sym("err")) else (
+                lambda nd:
+                    [
+                        sym("ok"),
+                        xaf_append(xaf_ind_gap_edits(src, pos, xaf_node_start(nd), 0, 0, None), xaf_ind_top_edits(src, nd)),
+                        next_pos,
+                        next_ls
+                    ]
+            )(xaf_item_node(it))))
+    )(*(xaf_parse_one_loop(src, pos, n, ls, None, None, None)))
+    if al_eq(al_at(step, 0), sym("err")):
+        return sym("err")
+    elif al_eq(al_at(step, 0), sym("eof")):
+        return xaf_ind_line_map(src, al_at(step, 1), m)
+    else:
+        return xaf_ind_scan_loop(src, al_at(step, 2), n, al_at(step, 3), xaf_ind_line_map(src, al_at(step, 1), m))
+
+# Rewrite the leading whitespace of each line in `m` by its delta (clamped at column 0). Lines that start inside a
+# multi-line string or |symbol| literal and whitespace-only lines stay byte-identical.
+# local
+def xaf_ind_apply_loop(src: str, i: int, n: int, m: dict[int, int], instr, acc: XafStrlist) -> str:
+    if (i >= n):
+        return bytes_concat(reverse(acc))
+    else:
+        nl = bytes_find_byte(src, i, 10)
+        lend = (n if (nl < 0) else nl)
+        nxt = (n if (nl < 0) else al_wrap((nl + 1)))
+        instr2 = xaf_scan_mode(src, i, lend, instr, None)
+        d = (0 if al_truthy(xaf_lit_p(instr)) else al_map_get_or(m, i, 0))
+        p = (lend if al_num_eq(d, 0) else xaf_ind_skip_hws(src, i, lend))
+        if (p >= lend):
+            return xaf_ind_apply_loop(src, nxt, n, m, instr2, cons(al_sub(src, i, nxt), acc))
+        else:
+            w = al_wrap((al_wrap((p - i)) + d))
+            return xaf_ind_apply_loop(src, nxt, n, m, instr2, cons((xaf_spaces((0 if (w < 0) else w)) + al_sub(src, p, nxt)), acc))
+
+# One-Reader backstop for Section 5c: true when the re-indented text reads to exactly the forms of the source under the
+# builtin reader (both parse, same AST), so a scanner/reader disagreement can never silently change a literal.
+def xaf_ind_same_forms_p(a: str, b: str) -> bool:
+    # with-arena
+    ra = try_parse_lisp(a)
+    rb = try_parse_lisp(b)
+    return (
+        al_eq(al_at(ra, 0), sym("ok")) and
+        (al_eq(al_at(rb, 0), sym("ok")) and al_equal(al_at(ra, 1), al_at(rb, 1)))
+    )
+
+# Canonicalize structural indentation: nil when `src` already conforms (no byte would change), the symbol err when it
+# does not parse, the symbol drift when re-indenting would change what the reader sees (fail closed), else the
+# re-indented text (identical tokens, comments and literals; only line-leading whitespace changes).
+def xaf_indent_normalize(src: str) -> Any:
+    n = al_len(src)
+    sb_end = xaf_shebang_end(src)
+    start = (
+        al_wrap((sb_end - 1))
+        if ((sb_end > 0) and al_num_eq(al_at(src, al_wrap((sb_end - 1))), 10))
+        else sb_end
+    )
+    m = xaf_ind_scan_loop(src, start, n, sb_end, {})
+    if al_eq(m, sym("err")):
+        return sym("err")
+    elif al_num_eq(al_len(m), 0):
+        return None
+    else:
+        out = xaf_ind_apply_loop(src, sb_end, n, m, None, [al_sub(src, 0, sb_end)])
+        if al_equal(out, src):
+            return None
+        elif al_truthy(xaf_ind_same_forms_p(src, out)):
+            return out
+        else:
+            return sym("drift")
+
+# Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
+# stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
 def xaf_format_source(src: str, flags: list[Any]):
+    norm = xaf_indent_normalize(src)
+    if al_eq(norm, sym("drift")):
+        return (None, "internal error: indentation normalization would change the program (scanner/reader disagreement)", None)
+    elif ((norm is None) or al_eq(norm, sym("err"))):
+        return xaf_format_flatten(src, flags)
+    else:
+        ok, chg, out = xaf_format_flatten(norm, flags)
+        if (ok is None):
+            return (ok, chg, out)
+        else:
+            return (True, al_bool((not al_equal(src, out))), out)
+
+# Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
+# local
+def xaf_format_flatten(src: str, flags: list[Any]):
     n = al_len(src)
     if (al_truthy(al_vec_get_or(flags, 4, None)) or (n <= 4096)):
         return xaf_format_full(src, flags)

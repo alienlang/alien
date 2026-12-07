@@ -721,18 +721,32 @@ def xa_contract_result_names(n, idx, acc):
 
 # Emits a persistent vector update through the builtin closure, never the FBIP updater.
 # The predicate and nonempty guard make the same-element update total on valid input.
+# A `strbuf` has no `-ref`/`-set` pair and stays appendable when empty, so it is always cloned into a fresh builder
+# from a `strbuf-to-str` snapshot taken through the builtin closure (never the consuming FBIP `strbuf-to-str`).
 def xa_cc_copy_vec(v, base):
-    pred = string_to_symbol(("__xa_b_" + (base + "p")))
-    lenop = string_to_symbol(("__xa_b_" + (base + "-len")))
-    refop = string_to_symbol(("__xa_b_" + (base + "-ref")))
-    setop = string_to_symbol(("__xa_b_" + (base + "-set")))
-    idx = ([sym("if"), [sym("__xa_b_fx>"), [lenop, v], 1], 1, 0] if al_equal(base, "vec") else 0)
-    return [
-        sym("if"),
-        [sym("and"), [pred, v], [sym("__xa_b_fx>"), [lenop, v], 0]],
-        [sym("__xa_b_funcall"), setop, v, idx, [refop, v, idx]],
-        v
-    ]
+    if al_equal(base, "strbuf"):
+        return [
+            sym("if"),
+            [sym("__xa_b_strbufp"), v],
+            [
+                sym("__xa_b_strbuf-push-str!"),
+                [sym("__xa_b_strbuf-new"), 0],
+                [sym("__xa_b_funcall"), sym("__xa_b_strbuf-to-str"), v]
+            ],
+            v
+        ]
+    else:
+        pred = string_to_symbol(("__xa_b_" + (base + "p")))
+        lenop = string_to_symbol(("__xa_b_" + (base + "-len")))
+        refop = string_to_symbol(("__xa_b_" + (base + "-ref")))
+        setop = string_to_symbol(("__xa_b_" + (base + "-set")))
+        idx = ([sym("if"), [sym("__xa_b_fx>"), [lenop, v], 1], 1, 0] if al_equal(base, "vec") else 0)
+        return [
+            sym("if"),
+            [sym("and"), [pred, v], [sym("__xa_b_fx>"), [lenop, v], 0]],
+            [sym("__xa_b_funcall"), setop, v, idx, [refop, v, idx]],
+            v
+        ]
 
 # Copy the body input, leaving the original handle in scope for `ensures`. Persistent insertion and
 # deletion of a fresh identity key give the body a new HAMT header; its older shared nodes are not FBIP-owned.
