@@ -72,7 +72,7 @@
              (let ((pr (k/os-as-i64 (get-or p "rights" nil) -1)))
                (and (fx>= pr 0) (fx= (fxand pr 32) 32) (fx= (fxand pr rights) rights)))))))
 
-  ;; Check complete slot IDs, references, rights, and the acyclic delegation forest.
+  ;; Check complete slot IDs, references, rights, and the acyclic delegation forest of depth at most 8.
   (def- caps-p ((ids (list str)) (caps (map str any)) (objs (map str any)) (doms (map str any)) (limit i64)) -> bool
     (if (null ids) t
       (let* ((id (car ids)) (num (id-number id 99)) (c (get caps id)))
@@ -87,7 +87,9 @@
                (and (mapp o) (fx>= ep 1) (fx<= ep (get o "epoch"))
                     (fx>= rights 0) (fx<= rights 255) (json/json-bool-p active)
                     (if (json/json-true-p active) (fx= slot-epoch 1) (fx> slot-epoch 1))
-                    (parent-p caps c num rights)))
+                    (parent-p caps c num rights)
+                    ;; The walk stops one hop past the limit, so a hostile chain costs O(8) per slot here too.
+                    (fx<= (k/os-cap-depth caps c) (k/os-max-derive-depth))))
              (caps-p (cdr ids) caps objs doms limit)))))
 
   ;; Find a domain among the earlier entries of a bounded tombstone vector.
@@ -126,7 +128,7 @@
         (and (fx>= num 0) (fx< num limit) (mapp f) (fx= (map-len f) 8)
              (equal (get-or f "id" nil) id) (reference-p doms (get-or f "owner" nil))
              (let ((label (get-or f "label" nil)) (data (get-or f "data" nil)))
-               (and (stringp label) (fx>= (len label) 1) (fx<= (len label) 64)
+               (and (stringp label) (fx>= (len label) 1) (fx<= (len label) 64) (k/os-text-safe-p label nil)
                     (stringp data) (fx<= (len data) 4096)))
              (frame-history-p f doms)
              (let ((mv (get f "moves")))
@@ -158,11 +160,11 @@
                       (and (ipc-history-p (get frames id) src dst retained (get-or next-srcs id ""))
                            (ipc-p xs (fx- i 1) (fx- seq 1) doms frames (put counts id retained) (put next-srcs id src))))))))))
 
-  ;; Enforce the same per-entry audit byte limit as the kernel producer.
+  ;; Enforce the same per-entry audit byte limit and display-safe text rule as the kernel producer.
   (def- audit-p ((xs (vec any)) (i i64)) -> bool
     (or (fx= i (len xs))
         (let ((line (at xs i)))
-          (and (stringp line) (fx<= (len line) 256) (audit-p xs (fx+ i 1))))))
+          (and (stringp line) (fx<= (len line) 256) (k/os-text-safe-p line nil) (audit-p xs (fx+ i 1))))))
 
   ;; Check the fixed envelope, then the referenced tables in dependency order.
   (def os-valid-snapshot-p ((st any)) -> bool

@@ -1,9 +1,25 @@
 // examples/alien_os/web/os_demo.mjs
 // Zero-server browser frontend for the AlienOS WebAssembly microkernel demo.
 // Runs `alien_os.wasm` (compiled via `alien --target wasm32-web -O2`) directly in-browser.
+//
+// Security model (the page ships a strict CSP with `require-trusted-types-for 'script'`):
+// - Kernel, RamFS and shell strings only ever become DOM text nodes (controls shown as `[U+XXXX]`); there is no
+//   HTML-parsing sink in this file.
+// - Every pointer returned by the Wasm allocator is checked as an unsigned, non-null range inside linear memory.
+// - The browser owns the snapshot. A failed, malformed or trapped step never replaces it, and a trap is recovered
+//   with `alien_wasm_reset` (or, if that fails, a fresh instance of the already validated module).
 
 const TE = new TextEncoder();
 const TD = new TextDecoder("utf-8", { fatal: true });
+
+export const limits = Object.freeze({
+  maxRequestBytes: 2 * 1024 * 1024,
+  maxResponseBytes: 4 * 1024 * 1024,
+  maxRememberedCapacity: 2 * 1024 * 1024,
+  maxCommandBytes: 65536,
+  maxTermEntries: 500,
+  maxHistory: 200,
+});
 
 function decodeBase64(b64) {
   const bin = atob(b64);
@@ -20,7 +36,7 @@ const shellCommands = [
 ];
 
 // Complete a partial command line to the longest unambiguous prefix of the known commands.
-function completeCommand(partial) {
+export function completeCommand(partial) {
   const hits = shellCommands.filter((c) => c.startsWith(partial));
   if (hits.length === 0) return partial;
   let prefix = hits[0];
@@ -30,18 +46,80 @@ function completeCommand(partial) {
   return hits.length === 1 ? `${prefix} ` : prefix;
 }
 
-let outputCapacity = 65536;
-const maxRememberedCapacity = 2 * 1024 * 1024;
-const maxRequestBytes = 2 * 1024 * 1024;
-const maxResponseBytes = 4 * 1024 * 1024;
+// A Wasm engine trap (or stack exhaustion inside Wasm); `recovered` is true once `alien_wasm_reset` succeeded.
+export class WasmTrapError extends Error {
+  constructor(cause, recovered) {
+    super(`${cause?.name ?? "Error"}: ${cause?.message ?? String(cause)}`);
+    this.name = "WasmTrapError";
+    this.cause = cause;
+    this.recovered = recovered;
+  }
+}
 
+// Instances whose allocator or runtime can no longer be trusted; the session replaces them before the next call.
+const poisoned = new WeakSet();
+
+export function isPoisoned(exp) {
+  return poisoned.has(exp);
+}
+
+// Engine traps plus stack exhaustion (V8/JSC RangeError, SpiderMonkey InternalError) surfacing from inside Wasm.
+function isWasmTrap(err) {
+  return err instanceof WebAssembly.RuntimeError ||
+    (err instanceof RangeError && /call stack|stack size/i.test(err.message)) ||
+    (err?.name === "InternalError" && /recursion/i.test(err?.message ?? ""));
+}
+
+// Validate a Wasm pointer as an unsigned, non-null start of `len` bytes inside the current linear memory.
+// Returns the unsigned base; i32 pointers at or above 2 GiB arrive in JS as negative numbers.
+export function checkRegion(memory, ptr, len) {
+  if (!Number.isSafeInteger(len) || len < 0) throw new RangeError(`invalid wasm length ${len}`);
+  if (typeof ptr !== "number" || !Number.isInteger(ptr) || ptr < -0x80000000 || ptr > 0xffffffff) {
+    throw new TypeError(`invalid wasm pointer ${String(ptr)}`);
+  }
+  const base = ptr >>> 0;
+  const size = memory.buffer.byteLength;
+  if (base === 0 || base > size || len > size - base) {
+    throw new RangeError(`wasm region [${base}, +${len}) outside ${size}-byte linear memory`);
+  }
+  return base;
+}
+
+// Re-check and view a region; always re-read `memory.buffer`, which a call that grows memory detaches.
+function viewRegion(memory, base, len) {
+  return new Uint8Array(memory.buffer, checkRegion(memory, base, len), len);
+}
+
+let outputCapacity = 65536;
+
+// Call one resize-idempotent export with bounds-checked input/output buffers. Throws `WasmTrapError` on a trap
+// after attempting `alien_wasm_reset`; an untrustworthy allocator marks the instance poisoned instead of freeing.
 export function callWasm(exp, fn, payloadBytes = null) {
   const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;
+  if (!(memory instanceof WebAssembly.Memory) || typeof alloc !== "function" || typeof free !== "function" ||
+      typeof fn !== "function") {
+    throw new TypeError("AlienOS Wasm exports are incomplete");
+  }
   const inLen = payloadBytes?.length ?? 0;
-  if (inLen > maxRequestBytes) throw new Error("request exceeds 2 MiB");
+  if (inLen > limits.maxRequestBytes) throw new Error("request exceeds 2 MiB");
+  const inCap = Math.max(1, inLen);
   let inPtr = 0;
   let outPtr = 0;
   let cap = outputCapacity;
+  let freeOk = true;
+  const take = (n, what) => {
+    const p = alloc(n);
+    if (!p) throw new Error(`wasm alloc OOM (${what})`);
+    try {
+      const base = checkRegion(memory, p, n);
+      if (inPtr && base < inPtr + inCap && inPtr < base + n) throw new RangeError("wasm allocator returned overlapping buffers");
+      return base;
+    } catch (err) {
+      freeOk = false;
+      poisoned.add(exp);
+      throw err;
+    }
+  };
   const invoke = () => {
     const rawRc = payloadBytes === null
       ? fn(outPtr, BigInt(cap))
@@ -53,65 +131,282 @@ export function callWasm(exp, fn, payloadBytes = null) {
   };
   try {
     if (payloadBytes !== null) {
-      inPtr = alloc(Math.max(1, inLen));
-      if (!inPtr) throw new Error("wasm alloc OOM (in)");
-      new Uint8Array(memory.buffer, inPtr, inLen).set(payloadBytes);
+      inPtr = take(inCap, "in");
+      viewRegion(memory, inPtr, inLen).set(payloadBytes);
     }
-    outPtr = alloc(cap);
-    if (!outPtr) throw new Error("wasm alloc OOM (out)");
+    outPtr = take(cap, "out");
     let rc = invoke();
     if (rc <= -2) {
       const need = -rc - 1;
-      if (!Number.isSafeInteger(need) || need <= cap || need > maxResponseBytes) {
+      if (!Number.isSafeInteger(need) || need <= cap || need > limits.maxResponseBytes) {
         throw new Error(`invalid wasm resize length ${need}`);
       }
-      free(outPtr, cap);
+      const old = outPtr;
       outPtr = 0;
+      free(old, cap);
       cap = need;
-      outPtr = alloc(cap);
-      if (!outPtr) throw new Error("wasm alloc OOM (resize)");
+      outPtr = take(cap, "resize");
       rc = invoke();
       if (rc !== need) throw new Error(`inconsistent wasm resize result ${rc}`);
     }
-    if (!Number.isSafeInteger(rc) || rc < 0 || rc > cap) throw new Error(`wasm error rc=${rc}`);
-    outputCapacity = Math.min(maxRememberedCapacity, cap);
-    return TD.decode(new Uint8Array(memory.buffer, outPtr, rc));
+    // Both demo exports always write a non-empty JSON object; 0 means the export swallowed an internal error.
+    if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) throw new Error(`wasm error rc=${rc}`);
+    outputCapacity = Math.min(limits.maxRememberedCapacity, cap);
+    return TD.decode(viewRegion(memory, outPtr, rc));
+  } catch (err) {
+    if (!isWasmTrap(err)) throw err;
+    let recovered = false;
+    try {
+      if (typeof exp.alien_wasm_reset === "function") {
+        exp.alien_wasm_reset();
+        recovered = true;
+      }
+    } catch {
+      recovered = false;
+    }
+    if (!recovered) {
+      freeOk = false;
+      poisoned.add(exp);
+    }
+    throw new WasmTrapError(err, recovered);
   } finally {
-    if (outPtr) free(outPtr, cap);
-    if (inPtr) free(inPtr, Math.max(1, inLen));
+    // Free each live buffer independently; a failing free poisons the instance but never skips the other buffer.
+    if (freeOk) {
+      for (const [p, n] of [[outPtr, cap], [inPtr, inCap]]) {
+        if (!p) continue;
+        try {
+          free(p, n);
+        } catch {
+          poisoned.add(exp);
+        }
+      }
+    }
   }
+}
+
+// Every export the demo calls, checked once per instance before first use.
+export function requireExports(exp) {
+  if (!(exp.memory instanceof WebAssembly.Memory)) throw new TypeError("AlienOS Wasm must export memory");
+  for (const name of ["alien_wasm_alloc", "alien_wasm_free", "alien_wasm_reset", "os_boot_json", "os_step_json"]) {
+    if (typeof exp[name] !== "function") throw new TypeError(`AlienOS Wasm must export ${name}`);
+  }
+  return exp;
+}
+
+async function instantiateChecked(module) {
+  const instance = await WebAssembly.instantiate(module, {});
+  const exp = requireExports(instance.exports);
+  if (typeof exp.alien_lib_init === "function") {
+    const irc = exp.alien_lib_init();
+    if (irc !== 0) throw new Error(`alien_lib_init failed: ${irc}`);
+  }
+  return exp;
 }
 
 export async function loadAlienOsWasm() {
   let bytes;
-  if (typeof window !== "undefined" && window.__ALIEN_OS_WASM_B64__) {
-    bytes = decodeBase64(window.__ALIEN_OS_WASM_B64__);
+  // Only a string counts: a named DOM element would otherwise shadow the global (DOM clobbering).
+  const inline = typeof window !== "undefined" ? window.__ALIEN_OS_WASM_B64__ : undefined;
+  if (typeof inline === "string") {
+    bytes = decodeBase64(inline);
   } else {
     const res = await fetch("./alien_os.wasm");
     if (!res.ok) throw new Error(`Failed to fetch alien_os.wasm (${res.status})`);
     bytes = new Uint8Array(await res.arrayBuffer());
   }
-  const mod = await WebAssembly.compile(bytes);
-  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("AlienOS Wasm must not require imports");
-  const instance = await WebAssembly.instantiate(mod);
-  const exp = instance.exports;
-  if (typeof exp.alien_lib_init === "function") {
-    const irc = exp.alien_lib_init();
-    if (irc !== 0) throw new Error(`alien_lib_init failed: ${irc}`);
-  }
-  return { exp, wasmBytes: bytes.length };
+  const module = await WebAssembly.compile(bytes);
+  if (WebAssembly.Module.imports(module).length !== 0) throw new Error("AlienOS Wasm must not require imports");
+  const exp = await instantiateChecked(module);
+  return { exp, module, wasmBytes: bytes.length };
 }
 
-function esc(s) {
-  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+// Wrap a loaded module so a poisoned instance is replaced, losslessly, because the browser owns the snapshot.
+export function createOsSession(loaded) {
+  return { exp: loaded.exp, module: loaded.module, wasmBytes: loaded.wasmBytes, traps: 0, resets: 0, reinstantiations: 0 };
 }
+
+function parseResponse(raw) {
+  const resp = JSON.parse(raw);
+  if (resp === null || typeof resp !== "object" || Array.isArray(resp) ||
+      typeof resp.ok !== "boolean" || typeof resp.output !== "string") {
+    throw new Error("malformed wasm response");
+  }
+  if (resp.ok && (resp.state === null || typeof resp.state !== "object" || Array.isArray(resp.state))) {
+    throw new Error("wasm response lacks a state");
+  }
+  return resp;
+}
+
+async function runStep(session, payload, state, pick) {
+  try {
+    if (!session.exp || poisoned.has(session.exp)) {
+      session.exp = await instantiateChecked(session.module);
+      session.reinstantiations++;
+    }
+    const resp = parseResponse(callWasm(session.exp, pick(session.exp), payload));
+    return resp.ok ? { state: resp.state, output: resp.output, ok: true } : { state, output: resp.output, ok: false };
+  } catch (err) {
+    if (err instanceof WasmTrapError) {
+      session.traps++;
+      if (err.recovered) session.resets++;
+      const how = err.recovered ? "recovered via alien_wasm_reset" : "instance discarded";
+      return { state, output: `WASM TRAP (${how}; snapshot unchanged): ${err.message}`, ok: false };
+    }
+    return { state, output: `WASM ERROR: ${err.message}`, ok: false };
+  }
+}
+
+// Boot a fresh snapshot; on failure `state` is null.
+export function bootOsState(session) {
+  return runStep(session, null, null, (exp) => exp.os_boot_json);
+}
+
+// Run one shell command against a browser-owned snapshot. Never mutates `state`; any failure returns it unchanged.
+export function stepOsState(session, state, cmd) {
+  if (typeof cmd !== "string") return Promise.resolve({ state, output: "ERR_ARG: command must be a string", ok: false });
+  if (TE.encode(cmd).length > limits.maxCommandBytes) {
+    return Promise.resolve({ state, output: "ERR_SIZE: command exceeds 65536 bytes", ok: false });
+  }
+  const req = cmd === "reset" || state === null ? { cmd } : { state, cmd };
+  return runStep(session, TE.encode(JSON.stringify(req)), state, (exp) => exp.os_step_json);
+}
+
+// FIFO for async tasks: each starts after the previous one settles, and a failing task never stalls later ones.
+export function serialQueue(onError) {
+  let tail = Promise.resolve();
+  return (task) => {
+    tail = tail.then(task).catch(onError);
+    return tail;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Safe DOM construction: strings and numbers become text nodes; only builders below create elements.
+// ---------------------------------------------------------------------------
+
+const txt = (v) => (v === undefined || v === null ? "" : String(v));
+
+// RamFS contents and frame payloads are raw data and may hold any valid UTF-8, so every displayed string shows C0/C1
+// controls, U+061C, bidi marks/overrides/isolates and U+2028/9 as visible `[U+XXXX]` (tab, LF and CR stay as is).
+const unsafeText = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
+
+export function visibleText(v) {
+  return txt(v).replace(unsafeText, (c) => `[U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}]`);
+}
+
+export function el(doc, tag, cls, ...kids) {
+  const node = doc.createElement(tag);
+  if (cls) node.className = cls;
+  for (const k of kids) {
+    if (k === null || k === undefined || k === false) continue;
+    node.append(typeof k === "string" || typeof k === "number" ? doc.createTextNode(visibleText(k)) : k);
+  }
+  return node;
+}
+
+function table(doc, headers, rows) {
+  return el(doc, "table", "",
+    el(doc, "thead", "", el(doc, "tr", "", ...headers.map((h) => el(doc, "th", "", h)))),
+    el(doc, "tbody", "", ...rows.map((cells) => el(doc, "tr", "", ...cells.map((c) => el(doc, "td", "", c))))));
+}
+
+const strong = (doc, v) => el(doc, "strong", "", txt(v));
+const pill = (doc, cls, v) => el(doc, "span", `pill ${cls}`, txt(v));
+const title = (doc, s) => el(doc, "div", "section-title", s);
+const values = (o) => (o !== null && typeof o === "object" ? Object.values(o) : []);
+const idNum = (x) => Number(txt(x?.id).slice(1));
 
 function fmtRights(m) {
   const bits = [
     [1, "R"], [2, "W"], [4, "X"], [8, "S"],
     [16, "V"], [32, "G"], [64, "K"], [128, "I"],
   ];
-  return bits.map(([b, ch]) => (m & b ? ch : "-")).join("") + ` (${m})`;
+  return bits.map(([b, ch]) => (m & b ? ch : "-")).join("") + ` (${txt(m)})`;
+}
+
+export function statsNodes(doc, st, wasmSize) {
+  const stat = (k, v) => el(doc, "span", "", `${k}=`, strong(doc, v));
+  return [
+    stat("tick", st.tick), stat("domains", values(st.domains).length), stat("caps", values(st.caps).length),
+    stat("frames", values(st.frames).length), stat("ipc_moves", Array.isArray(st.ipc) ? st.ipc.length : 0),
+    stat("wasm", `${Math.round(wasmSize / 1024)} KiB`),
+  ];
+}
+
+function domainNodes(doc, st) {
+  const doms = values(st.domains).sort((a, b) => Number(a?.id) - Number(b?.id));
+  const files = st.fs !== null && typeof st.fs === "object" ? Object.entries(st.fs).sort() : [];
+  return [
+    title(doc, "Hardware-Isolated Domains (MMU + IOMMU)"),
+    table(doc, ["Domain", "Role", "Supervisor", "Status", "Restarts", "Heap"], doms.map((d) => [
+      strong(doc, d?.name), txt(d?.role), txt(d?.supervisor), pill(doc, "pill-ok", d?.status),
+      d?.restarts > 0 ? pill(doc, "pill-warn", d.restarts) : "0", `${txt(d?.heap_kb)} KiB`,
+    ])),
+    title(doc, "RamFS Files (Capability-Gated Object o1)"),
+    table(doc, ["Path", "Content"], files.map(([p, v]) => [strong(doc, p), txt(v)])),
+  ];
+}
+
+function capNodes(doc, st) {
+  const objs = st.objects !== null && typeof st.objects === "object" ? st.objects : {};
+  const caps = values(st.caps).sort((a, b) => idNum(a) - idNum(b));
+  // Slots are ordered by creation, so every parent's flag is already known.
+  const liveSlots = new Map();
+  for (const c of caps) liveSlots.set(c?.id, c?.active === true && (!c?.parent || liveSlots.get(c.parent) === true));
+  return [
+    title(doc, "Authoritative ObjectTable (64-bit Monotonic Epochs)"),
+    table(doc, ["Obj", "Kind", "Name", "Owner", "Epoch"],
+      values(objs).sort((a, b) => txt(a?.id).localeCompare(txt(b?.id))).map((o) => [
+        strong(doc, o?.id), txt(o?.kind), txt(o?.name), txt(o?.owner), pill(doc, "pill-info", `ep=${txt(o?.epoch)}`),
+      ])),
+    title(doc, "CapTable Slots (Monotonic Attenuation & Epoch Validation)"),
+    table(doc, ["Cap", "Owner", "Obj", "Cap Ep", "Rights", "State"], caps.map((c) => {
+      const obj = Object.hasOwn(objs, txt(c?.obj_id)) ? objs[c.obj_id] : null;
+      const valid = obj?.active === true && c?.obj_epoch === obj.epoch;
+      const badge = !liveSlots.get(c?.id) ? pill(doc, "pill-bad", "SLOT REVOKED")
+        : !valid ? pill(doc, "pill-bad", "STALE EPOCH") : pill(doc, "pill-ok", "VALID");
+      return [strong(doc, c?.id), txt(c?.owner), txt(c?.obj_id), txt(c?.obj_epoch), fmtRights(c?.rights), badge];
+    })),
+  ];
+}
+
+function frameNodes(doc, st) {
+  const frames = values(st.frames).sort((a, b) => txt(a?.id).localeCompare(txt(b?.id)));
+  const ipcs = Array.isArray(st.ipc) ? st.ipc : [];
+  const cls = (s) => (s === "moved" ? "pill-info" : s === "reclaimed" ? "pill-warn" : "pill-ok");
+  return [
+    title(doc, "Physical 4 KiB Frames (Linear Ownership & Tombstones)"),
+    table(doc, ["Frame", "Owner", "State", "Moves", "Tombstone", "Label"], frames.map((f) => [
+      strong(doc, f?.id), txt(f?.owner), pill(doc, cls(f?.state), f?.state), txt(f?.moves),
+      f?.prev_owner ? pill(doc, "pill-bad", `${txt(f.prev_owner)} (ERR_MOVED)`) : "-", txt(f?.label),
+    ])),
+    title(doc, "Zero-Copy Linear IPC Ring Log"),
+    ipcs.length === 0
+      ? el(doc, "div", "empty-note", "No cross-domain frame transfers yet. Try clicking \"Linear IPC + UAM Trap\".")
+      : table(doc, ["Seq", "Route", "Frame", "Size"], ipcs.slice().reverse().map((m) => [
+        `#${txt(m?.seq)}`, `${txt(m?.src)} -> ${txt(m?.dst)}`, strong(doc, m?.frame), `${txt(m?.bytes)} B`,
+      ])),
+  ];
+}
+
+function auditNodes(doc, st) {
+  const logs = (Array.isArray(st.audit) ? st.audit : []).slice().reverse().map(txt);
+  return [
+    title(doc, "Kernel Audit Trail (Newest First)"),
+    ...logs.map((line) => {
+      const cls = /FAULT|ERR_|TRAP|DENY|REVOKE/.test(line) ? "fault" : /IPC/.test(line) ? "ipc" : "ok";
+      return el(doc, "div", `audit-item ${cls}`, line);
+    }),
+  ];
+}
+
+// Build the inspector pane for `tab` from untrusted snapshot fields without any HTML parsing.
+export function inspectorNodes(doc, st, tab) {
+  if (st === null || typeof st !== "object") return [];
+  if (tab === "domains") return domainNodes(doc, st);
+  if (tab === "caps") return capNodes(doc, st);
+  if (tab === "frames") return frameNodes(doc, st);
+  return auditNodes(doc, st);
 }
 
 async function main() {
@@ -121,142 +416,38 @@ async function main() {
   const inspBody = document.getElementById("inspector-body");
   let activeTab = "domains";
   let osState = null;
-  let wasmExp = null;
-  let wasmSize = 0;
+  let session = null;
   const history = [];
   let histIdx = 0;
 
   function appendEntry(cmd, out) {
-    const div = document.createElement("div");
-    div.className = "entry";
-    if (cmd) {
-      const c = document.createElement("div");
-      c.className = "entry-cmd";
-      c.textContent = `alien-os> ${cmd}`;
-      div.appendChild(c);
-    }
-    const o = document.createElement("div");
     // SDK app runs report "[exit 0]" even when their output proves expected denials.
     const appOk = /\[exit 0\]/.test(out);
     const isErr = !appOk && /ERR_|TRAP|DENIED|REJECT|REFUSED|\[exit [1-9]/.test(out);
     const isOk = appOk || /OK|PASS|booted|rebooted/.test(out);
-    o.className = isErr ? "entry-err" : isOk ? "entry-ok" : "entry-out";
-    o.textContent = out;
-    div.appendChild(o);
-    termOut.appendChild(div);
+    termOut.append(el(document, "div", "entry",
+      cmd ? el(document, "div", "entry-cmd", `alien-os> ${cmd}`) : null,
+      el(document, "div", isErr ? "entry-err" : isOk ? "entry-ok" : "entry-out", out)));
+    while (termOut.childElementCount > limits.maxTermEntries) termOut.firstElementChild.remove();
     termOut.scrollTop = termOut.scrollHeight;
   }
 
-  function renderStats() {
-    if (!osState) return;
-    const nd = Object.keys(osState.domains || {}).length;
-    const nc = Object.keys(osState.caps || {}).length;
-    const nf = Object.keys(osState.frames || {}).length;
-    const ni = (osState.ipc || []).length;
-    statsBar.innerHTML =
-      `<span>tick=<strong>${esc(osState.tick)}</strong></span>` +
-      `<span>domains=<strong>${nd}</strong></span>` +
-      `<span>caps=<strong>${nc}</strong></span>` +
-      `<span>frames=<strong>${nf}</strong></span>` +
-      `<span>ipc_moves=<strong>${ni}</strong></span>` +
-      `<span>wasm=<strong>${Math.round(wasmSize / 1024)} KiB</strong></span>`;
+  function render() {
+    if (!osState || !session) return;
+    statsBar.replaceChildren(...statsNodes(document, osState, session.wasmBytes));
+    inspBody.replaceChildren(...inspectorNodes(document, osState, activeTab));
   }
 
-  function renderInspector() {
-    if (!osState) return;
-    if (activeTab === "domains") {
-      const doms = Object.values(osState.domains || {}).sort((a, b) => a.id - b.id);
-      inspBody.innerHTML =
-        `<div class="section-title">Hardware-Isolated Domains (MMU + IOMMU)</div>` +
-        `<table><thead><tr><th>Domain</th><th>Role</th><th>Supervisor</th><th>Status</th><th>Restarts</th><th>Heap</th></tr></thead><tbody>` +
-        doms.map((d) =>
-          `<tr><td><strong>${esc(d.name)}</strong></td><td>${esc(d.role)}</td><td>${esc(d.supervisor)}</td>` +
-          `<td><span class="pill pill-ok">${esc(d.status)}</span></td>` +
-          `<td>${d.restarts > 0 ? `<span class="pill pill-warn">${esc(d.restarts)}</span>` : "0"}</td>` +
-          `<td>${esc(d.heap_kb)} KiB</td></tr>`
-        ).join("") +
-        `</tbody></table>` +
-        `<div class="section-title">RamFS Files (Capability-Gated Object o1)</div>` +
-        `<table><thead><tr><th>Path</th><th>Content</th></tr></thead><tbody>` +
-        Object.entries(osState.fs || {}).sort().map(([p, v]) =>
-          `<tr><td><strong>${esc(p)}</strong></td><td>${esc(v)}</td></tr>`
-        ).join("") +
-        `</tbody></table>`;
-    } else if (activeTab === "caps") {
-      const objs = osState.objects || {};
-      const caps = Object.values(osState.caps || {}).sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
-      // Slots are ordered by creation, so every parent's flag is already known.
-      const liveSlots = new Map();
-      for (const c of caps) liveSlots.set(c.id, c.active && (!c.parent || liveSlots.get(c.parent)));
-      inspBody.innerHTML =
-        `<div class="section-title">Authoritative ObjectTable (64-bit Monotonic Epochs)</div>` +
-        `<table><thead><tr><th>Obj</th><th>Kind</th><th>Name</th><th>Owner</th><th>Epoch</th></tr></thead><tbody>` +
-        Object.values(objs).sort((a, b) => a.id.localeCompare(b.id)).map((o) =>
-          `<tr><td><strong>${esc(o.id)}</strong></td><td>${esc(o.kind)}</td><td>${esc(o.name)}</td>` +
-          `<td>${esc(o.owner)}</td><td><span class="pill pill-info">ep=${esc(o.epoch)}</span></td></tr>`
-        ).join("") +
-        `</tbody></table>` +
-        `<div class="section-title">CapTable Slots (Monotonic Attenuation & Epoch Validation)</div>` +
-        `<table><thead><tr><th>Cap</th><th>Owner</th><th>Obj</th><th>Cap Ep</th><th>Rights</th><th>State</th></tr></thead><tbody>` +
-        caps.map((c) => {
-          const obj = objs[c.obj_id];
-          const slotLive = liveSlots.get(c.id);
-          const valid = obj?.active && c.obj_epoch === obj.epoch;
-          const badge = !slotLive
-            ? `<span class="pill pill-bad">SLOT REVOKED</span>`
-            : !valid
-              ? `<span class="pill pill-bad">STALE EPOCH</span>`
-              : `<span class="pill pill-ok">VALID</span>`;
-          return `<tr><td><strong>${esc(c.id)}</strong></td><td>${esc(c.owner)}</td><td>${esc(c.obj_id)}</td>` +
-            `<td>${esc(c.obj_epoch)}</td><td>${esc(fmtRights(c.rights))}</td><td>${badge}</td></tr>`;
-        }).join("") +
-        `</tbody></table>`;
-    } else if (activeTab === "frames") {
-      const frames = Object.values(osState.frames || {}).sort((a, b) => a.id.localeCompare(b.id));
-      const ipcs = osState.ipc || [];
-      inspBody.innerHTML =
-        `<div class="section-title">Physical 4 KiB Frames (Linear Ownership & Tombstones)</div>` +
-        `<table><thead><tr><th>Frame</th><th>Owner</th><th>State</th><th>Moves</th><th>Tombstone</th><th>Label</th></tr></thead><tbody>` +
-        frames.map((f) => {
-          const cls = f.state === "moved" ? "pill-info" : f.state === "reclaimed" ? "pill-warn" : "pill-ok";
-          return `<tr><td><strong>${esc(f.id)}</strong></td><td>${esc(f.owner)}</td>` +
-            `<td><span class="pill ${cls}">${esc(f.state)}</span></td><td>${esc(f.moves)}</td>` +
-            `<td>${f.prev_owner ? `<span class="pill pill-bad">${esc(f.prev_owner)} (ERR_MOVED)</span>` : "-"}</td>` +
-            `<td>${esc(f.label)}</td></tr>`;
-        }).join("") +
-        `</tbody></table>` +
-        `<div class="section-title">Zero-Copy Linear IPC Ring Log</div>` +
-        (ipcs.length === 0
-          ? `<div style="color:var(--muted)">No cross-domain frame transfers yet. Try clicking "Linear IPC + UAM Trap".</div>`
-          : `<table><thead><tr><th>Seq</th><th>Route</th><th>Frame</th><th>Size</th></tr></thead><tbody>` +
-            ipcs.slice().reverse().map((m) =>
-              `<tr><td>#${esc(m.seq)}</td><td>${esc(m.src)} -&gt; ${esc(m.dst)}</td><td><strong>${esc(m.frame)}</strong></td><td>${esc(m.bytes)} B</td></tr>`
-            ).join("") +
-            `</tbody></table>`);
-    } else {
-      const logs = (osState.audit || []).slice().reverse();
-      inspBody.innerHTML =
-        `<div class="section-title">Kernel Audit Trail (Newest First)</div>` +
-        logs.map((line) => {
-          const cls = /FAULT|ERR_|TRAP|DENY|REVOKE/.test(line) ? "fault" : /IPC/.test(line) ? "ipc" : "ok";
-          return `<div class="audit-item ${cls}">${esc(line)}</div>`;
-        }).join("");
-    }
-  }
-
+  // Serialize commands so scenario buttons and typed input never interleave snapshot updates.
+  const enqueue = serialQueue((err) => appendEntry("", `UI ERROR: ${err.message}`));
   function runCmd(cmd) {
-    if (!wasmExp || !osState) return;
-    try {
-      const req = TE.encode(JSON.stringify(cmd === "reset" ? { cmd } : { state: osState, cmd }));
-      const raw = callWasm(wasmExp, wasmExp.os_step_json, req);
-      const resp = JSON.parse(raw);
-      if (resp.ok === true && resp.state) osState = resp.state;
-      appendEntry(cmd, resp.output || "");
-      renderStats();
-      renderInspector();
-    } catch (err) {
-      appendEntry(cmd, `WASM ERROR: ${err.message}`);
-    }
+    return enqueue(async () => {
+      if (!session) return;
+      const r = await stepOsState(session, osState, cmd);
+      osState = r.state;
+      appendEntry(cmd, r.output);
+      render();
+    });
   }
 
   document.querySelectorAll(".tabs button").forEach((btn) => {
@@ -264,19 +455,17 @@ async function main() {
       document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       activeTab = btn.dataset.tab;
-      renderInspector();
+      render();
     });
   });
 
   document.querySelectorAll(".scenarios button").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const cmds = (btn.dataset.cmds || "").split(";;").map((s) => s.trim()).filter(Boolean);
-      const tab = btn.dataset.tab;
-      for (const c of cmds) runCmd(c);
-      if (tab) {
-        const tb = document.querySelector(`.tabs button[data-tab="${tab}"]`);
-        if (tb) tb.click();
-      }
+      // Enqueue the whole scenario synchronously so other clicks or typed commands cannot land in the middle.
+      await Promise.all(cmds.map((c) => runCmd(c)));
+      const tb = btn.dataset.tab ? document.querySelector(`.tabs button[data-tab="${btn.dataset.tab}"]`) : null;
+      if (tb) tb.click();
     });
   });
 
@@ -286,6 +475,7 @@ async function main() {
       cmdInput.value = "";
       if (!v) return;
       history.push(v);
+      if (history.length > limits.maxHistory) history.shift();
       histIdx = history.length;
       runCmd(v);
     } else if (ev.key === "Tab") {
@@ -302,16 +492,12 @@ async function main() {
   });
 
   try {
-    const loaded = await loadAlienOsWasm();
-    wasmExp = loaded.exp;
-    wasmSize = loaded.wasmBytes;
-    const bootRaw = callWasm(wasmExp, wasmExp.os_boot_json, null);
-    const boot = JSON.parse(bootRaw);
-    if (boot.ok !== true || !boot.state) throw new Error("missing boot snapshot");
+    session = createOsSession(await loadAlienOsWasm());
+    const boot = await bootOsState(session);
+    if (!boot.ok) throw new Error(boot.output);
     osState = boot.state;
     appendEntry("", boot.output);
-    renderStats();
-    renderInspector();
+    render();
     cmdInput.focus();
   } catch (err) {
     appendEntry("", `BOOT ERROR: ${err.message}`);

@@ -219,3 +219,4 @@ th {
 .audit-item.fault { border-left-color: var(--red); color: #fca5a5; }
 .audit-item.ipc { border-left-color: var(--purple); }
 .audit-item.ok { border-left-color: var(--green); }
+.empty-note { color: var(--muted); }
