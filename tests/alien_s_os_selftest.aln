@@ -261,29 +261,29 @@
       (if (and (!= need_exec 0) (< pte 0)) (return 0))
       (return 1))
 
-    ;; Physical frame bitmap allocator: finds first zero bit across 8-byte words, marks it 1, returns frame idx or -1.
+    ;; Marks the first free bit in a whole bitmap word, or returns -1 if none is available.
+    ;; A signed word count excludes partial words and malformed negative lengths without subtracting from the length.
     (def phys_alloc_frame ((bm (slice u8 mut))) -> i64
-      (let* ((off i64 0)
-             (n i64 (len bm)))
-        (if (< n 8) (return -1))
-        (while (and (>= off 0) (<= off (- n 8)))
-          (let ((w i64 (load-u64 bm off)))
+      (let ((idx i64 0) (words i64 (sar (len bm) 3)))
+        (while (< idx words)
+          (let* ((off i64 (* idx 8))
+                 (w i64 (load-u64 bm off)))
             (if (!= w -1)
               (let* ((bit i64 (ctz (bit-not w)))
                      (nw i64 (bit-or w (shl 1 bit))))
                 (put-u64! bm off nw)
-                (return (+ (* off 8) bit)))))
-          (set! off (+ off 8)))
+                (return (+ (* idx 64) bit)))))
+          (set! idx (+ idx 1)))
         (return -1)))
 
-    ;; Frees frame `fid` in bitmap `bm`; returns 0 on success or -1 if out of range.
+    ;; Clears a frame bit only in a whole bitmap word, returning -1 for invalid indices or lengths.
     (def phys_free_frame ((bm (slice u8 mut)) (fid i64)) -> i64
       (if (< fid 0) (return -1))
-      (let* ((widx i64 (shr fid 6))
-             (off i64 (* widx 8))
-             (bit i64 (bit-and fid 63)))
-        (if (or (< (len bm) 8) (> off (- (len bm) 8))) (return -1))
-        (let ((w i64 (load-u64 bm off)))
+      (let ((widx i64 (shr fid 6)))
+        (if (>= widx (sar (len bm) 3)) (return -1))
+        (let* ((off i64 (* widx 8))
+               (bit i64 (bit-and fid 63))
+               (w i64 (load-u64 bm off)))
           (put-u64! bm off (bit-and w (bit-not (shl 1 bit))))
           (return 0))))
 
@@ -328,10 +328,11 @@
     ;; The low-32-bit slot cannot overflow when scaled by the 32-byte entry size.
     (def cap_mint ((caps (slice u8 mut)) (objs (slice u8)) (slot_obj i64) (rights i64)) -> i64
       (let* ((slot i64 (bit-and slot_obj 4294967295))
-             (obj_id i64 (shr slot_obj 32))
-             (ep i64 (call-leaf obj_get_epoch objs obj_id)))
-        (if (or (<= ep 0) (< slot 0) (>= slot (sar (len caps) 5))) (return -1))
-        (let ((off i64 (* slot (sizeof CapSlot))))
+             (obj_id i64 (shr slot_obj 32)))
+        (if (>= slot (sar (len caps) 5)) (return -1))
+        (let* ((off i64 (* slot (sizeof CapSlot)))
+               (ep i64 (call-leaf obj_get_epoch objs obj_id)))
+          (if (<= ep 0) (return -1))
           (field-put! CapSlot obj-id caps off obj_id)
           (field-put! CapSlot obj-epoch caps off ep)
           (field-put! CapSlot rights caps off rights)
@@ -340,21 +341,19 @@
           (field-put! CapSlot flags caps off 1)
           (return 0))))
 
-    ;; Validates a capability slot against authoritative ObjectTable epoch and required rights bitmask.
-    ;; Reject out-of-range indices before scaling by the 32-byte slot size, and reject non-positive epochs
-    ;; branchlessly (`(cep | (cep - 1)) < 0` iff `cep <= 0` for all 64-bit two's-complement values).
+    ;; Rejects invalid slots, missing rights, and non-positive epochs before the lookup.
+    ;; Map a rights failure to a zero epoch so one check rejects either case.
     (def cap_check ((caps (slice u8)) (objs (slice u8)) (slot i64) (req_rights i64)) -> i64
       (if (or (< slot 0) (>= slot (sar (len caps) 5))) (return 0))
       (let ((off i64 (* slot (sizeof CapSlot))))
         (if (= (field-get CapSlot flags caps off) 0) (return 0))
-        (let* ((oid i64 (field-get CapSlot obj-id caps off))
-               (cep i64 (field-get CapSlot obj-epoch caps off))
-               (cur i64 (call-leaf obj_get_epoch objs oid))
-               (nonpos i64 (sar (bit-or cep (- cep 1)) 63))
-               (r i64 (field-get CapSlot rights caps off)))
-          (if (!= (bit-or (bit-xor cep cur) nonpos) 0) (return 0))
-          (if (!= (bit-and r req_rights) req_rights) (return 0))
-          (return 1))))
+        (let* ((cep i64 (field-get CapSlot obj-epoch caps off))
+               (r i64 (field-get CapSlot rights caps off))
+               (checked i64 (if (= (bit-and r req_rights) req_rights) cep 0)))
+          (if (<= checked 0) (return 0))
+          (let* ((oid i64 (field-get CapSlot obj-id caps off))
+                 (cur i64 (call-leaf obj_get_epoch objs oid)))
+            (return (if (= checked cur) 1 0))))))
 
     ;; Derives a child capability (`slots` packs src in low 32b, dst in high 32b) with monotonically attenuated rights.
     ;; Both packed indices fit in 32 bits, so scaling either one cannot overflow.
@@ -568,12 +567,32 @@
                       (movz 8 93 0) (svc 0))))
     (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
 
-;; Emits a hardening probe ELF testing monotonic obj_init / non-resurrection, positive cap control,
-;; forged -1/INT64_MIN epochs in cap_check & cap_derive, 32-bit IPC wraparound + full + corrupted rings,
-;; and short/negative phys_alloc_frame lengths (returns 42 on full pass).
+;; Emits a hardening probe for non-resurrecting object epochs, invalid capabilities, modular ring cursors,
+;; and malformed or partial bitmap slices. The probe exits with 42 only after all checks pass.
 (def xa-os-s-emit-hardening-probe (target out) !fs-rw
   (let* ((probe
-           '((def os_hardening_e2e ((buf (slice u8 mut)) (objs (slice u8 mut)) (caps (slice u8 mut))) -> i64
+           '(;; Neither frame leaf may access a slice with no whole words.
+             (def os_frame_reject_check ((bm (slice u8 mut))) -> i64
+               (if (!= (call-leaf phys_alloc_frame bm) -1) (return 36))
+               (if (!= (call-leaf phys_free_frame bm 0) -1) (return 37))
+               (return 0))
+             ;; A 15-byte slice exposes the first word but not the trailing seven bytes.
+             (def os_frame_partial_check ((bm (slice u8 mut))) -> i64
+               (put-u64! bm 0 -1)
+               (if (!= (call-leaf phys_alloc_frame bm) -1) (return 38))
+               (if (!= (call-leaf phys_free_frame bm 64) -1) (return 39))
+               (if (!= (call-leaf phys_free_frame bm 63) 0) (return 40))
+               (if (!= (call-leaf phys_alloc_frame bm) 63) (return 41))
+               (return 0))
+             ;; Exercises capability and ring policy independently of the raw slice probes.
+             (def os_hardening_e2e ((buf (slice u8 mut)) (objs (slice u8 mut)) (caps (slice u8 mut))) -> i64
+               ;; A full first word must not hide the first free bit of a complete second word.
+               (put-u64! buf 0 -1)
+               (put-u64! buf 8 0)
+               (if (!= (call-leaf phys_alloc_frame buf) 64) (return 44))
+               (if (!= (load-u64 buf 8) 1) (return 45))
+               (if (!= (call-leaf phys_free_frame buf 64) 0) (return 46))
+               (if (!= (load-u64 buf 8) 0) (return 47))
                ;; Positive control: fresh obj_init -> epoch=1, cap_mint + cap_check succeed; re-init bumps epoch
                ;; to 2 and auto-invalidates old epoch-1 capability.
                (if (!= (call-leaf obj_init objs 0 10 2) 0) (return 1))
@@ -604,6 +623,12 @@
                (field-put! CapSlot flags caps 128 1)
                (if (!= (call-leaf cap_check caps objs 4 1) 0) (return 15))
                (if (!= (call-leaf cap_derive caps objs (bit-or (shl 5 32) 4) 3) -1) (return 16))
+               ;; A matching zero epoch on an uninitialized object is not authority.
+               (field-put! CapSlot obj-id caps 32 6)
+               (field-put! CapSlot obj-epoch caps 32 0)
+               (field-put! CapSlot rights caps 32 3)
+               (field-put! CapSlot flags caps 32 1)
+               (if (!= (call-leaf cap_check caps objs 1 3) 0) (return 43))
                ;; Saturated epoch (INT64_MAX) retires permanently via both obj_revoke_all and obj_init.
                (field-put! ObjEntry obj-epoch objs 48 9223372036854775807)
                (field-put! ObjEntry state objs 48 1)
@@ -650,14 +675,13 @@
          (entry-x64 (reverse (xa-asm nil
                                (label "_start")
                                (lea-rip 7 "hp_buf") (mov-ri 6 0)
-                               (call "phys_alloc_frame")
-                               (cmp-ri 0 -1) (jcc "ne" "hp_exit")
+                               (call "os_frame_reject_check") (test-rr 0 0) (jcc "ne" "hp_exit")
                                (lea-rip 7 "hp_buf") (mov-ri 6 7)
-                               (call "phys_alloc_frame")
-                               (cmp-ri 0 -1) (jcc "ne" "hp_exit")
+                               (call "os_frame_reject_check") (test-rr 0 0) (jcc "ne" "hp_exit")
                                (lea-rip 7 "hp_buf") (mov-ri 6 -9223372036854775808)
-                               (call "phys_alloc_frame")
-                               (cmp-ri 0 -1) (jcc "ne" "hp_exit")
+                               (call "os_frame_reject_check") (test-rr 0 0) (jcc "ne" "hp_exit")
+                               (lea-rip 7 "hp_buf") (mov-ri 6 15)
+                               (call "os_frame_partial_check") (test-rr 0 0) (jcc "ne" "hp_exit")
                                (lea-rip 7 "hp_buf") (mov-ri 6 128)
                                (lea-rip 2 "hp_objs") (mov-ri 1 128)
                                (lea-rip 8 "hp_caps") (mov-ri 9 256)
@@ -666,13 +690,14 @@
                                (mov-rr 7 0) (mov-ri 0 60) (syscall))))
          (entry-a64 (xa-append-fast '((lbl "_start") (movz 28 0 0)
                                       (adr-lbl 0 "hp_buf") (movz 1 0 0)
-                                      (bl "phys_alloc_frame") (add-i 0 0 1) (cbnz 0 "hp_exit")
+                                      (bl "os_frame_reject_check") (cbnz 0 "hp_exit")
                                       (adr-lbl 0 "hp_buf") (movz 1 7 0)
-                                      (bl "phys_alloc_frame") (add-i 0 0 1) (cbnz 0 "hp_exit")
+                                      (bl "os_frame_reject_check") (cbnz 0 "hp_exit")
                                       (adr-lbl 0 "hp_buf"))
                       (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 -9223372036854775808 nil))
-                        '((bl "phys_alloc_frame")
-                          (add-i 0 0 1) (cbnz 0 "hp_exit")
+                        '((bl "os_frame_reject_check") (cbnz 0 "hp_exit")
+                          (adr-lbl 0 "hp_buf") (movz 1 15 0)
+                          (bl "os_frame_partial_check") (cbnz 0 "hp_exit")
                           (adr-lbl 0 "hp_buf") (movz 1 128 0)
                           (adr-lbl 2 "hp_objs") (movz 3 128 0)
                           (adr-lbl 4 "hp_caps") (movz 5 256 0)
@@ -902,7 +927,7 @@
       ;; cap_mint guards only the variable `rights` value; the literal kind/flags/slot-epoch stores need none.
       ((not (fx= (xa-os-s-count-traps (xa-air-fn-blocks mint) 0 (xa-air-v-nblks (xa-air-fn-blocks mint)) 0) 1))
        (error "Alien-S S1: cap_mint should keep exactly one value guard"))
-      ;; sar-scaled bounds checks eliminate all residual bounds traps in obj_get_epoch, cap_check, cap_revoke_slot.
+      ;; Indexed whole-word and whole-slot guards eliminate redundant per-access bounds traps.
       ((not (xa-os-s-check-sar-bce m fns))
        (error "Alien-S S1: sar-scaled BCE regression check failed"))
       (t t))))
@@ -914,6 +939,8 @@
          (rev (xa-os-s-find-fn fns "cap_revoke_slot"))
          (opt-fns (xa-air-mod-funcs (cdr (xa-air-opt-l-mod m))))
          (rev-opt (xa-os-s-find-fn opt-fns "cap_revoke_slot"))
+         (alloc (xa-os-s-find-fn opt-fns "phys_alloc_frame"))
+         (free (xa-os-s-find-fn opt-fns "phys_free_frame"))
          (neg-src '((def sar_missing_nonneg ((s (slice u8)) (i i64)) -> i64
                       (if (>= i (sar (len s) 4)) (return -1))
                       (return (load-u64 s (* i 16))))
@@ -950,6 +977,8 @@
          (fx= (xa-os-s-count-traps (xa-air-fn-blocks chk) 0 (xa-air-v-nblks (xa-air-fn-blocks chk)) 0) 0)
          (fx= (xa-os-s-count-traps (xa-air-fn-blocks rev) 0 (xa-air-v-nblks (xa-air-fn-blocks rev)) 0) 1)
          (fx= (xa-os-s-count-traps (xa-air-fn-blocks rev-opt) 0 (xa-air-v-nblks (xa-air-fn-blocks rev-opt)) 0) 0)
+         (fx= (xa-os-s-count-traps (xa-air-fn-blocks alloc) 0 (xa-air-v-nblks (xa-air-fn-blocks alloc)) 0) 0)
+         (fx= (xa-os-s-count-traps (xa-air-fn-blocks free) 0 (xa-air-v-nblks (xa-air-fn-blocks free)) 0) 0)
          (xa-os-s-all-have-traps nfns '("sar_missing_nonneg" "sar_wrong_stride" "sar_past_stride"
                                         "sar_mutated_idx" "sar_big_shift" "sar_extreme_min" "sar_extreme_max")))))
 
