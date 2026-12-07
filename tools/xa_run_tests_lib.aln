@@ -150,6 +150,7 @@
       "tests/flight_dyn_test.aln" "tests/flight_dyn_edge_test.aln"
       "tests/flight_dyn_review_test.aln"
       "tests/mat_constit_test.aln" "tests/mat_constit_edge_test.aln"
+      "tests/rheo_poly_test.aln" "tests/rheo_poly_edge_test.aln"
       "tests/vib_rotor_test.aln" "tests/vib_rotor_edge_test.aln"
       "tests/vib_rotor_review_test.aln"
     "tests/optics_ray_test.aln"
@@ -468,6 +469,7 @@
       (pkg-job "lib-mvg-test" (list "mvg"))
       (pkg-job "lib-mplan-test" (list "mplan"))
       (pkg-job "lib-mat-constit-test" (list "mat_constit"))
+      (pkg-job "lib-rheo-poly-test" (list "rheo_poly"))
       (pkg-job "lib-manifold-test" (list "manifold"))
       (pkg-job "lib-bvp-colloc-test" (list "bvp_colloc"))
       (pkg-job "lib-specfn-test" (list "specfn"))
