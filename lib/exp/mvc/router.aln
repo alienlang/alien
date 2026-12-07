@@ -1,6 +1,6 @@
 ;;; Pure compiled router, path-first auth policy, and declarative route expansion.
 (module exp.mvc.router
-  (export defroutes BearerScopeTable bearer-scope-lookup MvcRoutes mvcroutes-router mvcroutes-scopes
+  (export defroutes BearerScopeTable bearer-scope-lookup MvcRoutes mvcroutes-router mvcroutes-scopes mvcroutes-docs
     MvcRouteOutcome MvcRouteHit MvcRouteMiss MvcRouteMethod MvcRouteBad mvc-route-match
     mvc__bearer-scopes mvc__build-routes mvc__slug mvc__id mvc__join-path mvc__no-route)
   (import result :as res)
@@ -12,7 +12,8 @@
   (import exp.json_scan :as scan)
 
   (struct BearerScopeTable (prefixes (list str)))
-  (struct MvcRoutes (router web/Router) (scopes BearerScopeTable) (policies (vec mvc/RoutePolicy)))
+  (struct MvcRoutes (router web/Router) (scopes BearerScopeTable) (policies (vec mvc/RoutePolicy))
+    (docs (vec core/RouteDoc)))
   (data MvcRouteOutcome
     (MvcRouteHit (policy mvc/RoutePolicy) (captures (map str str)))
     (MvcRouteMiss)
@@ -34,18 +35,20 @@
     (make-bearerscopetable prefixes))
 
   (def- compile-docs ((ds (list core/RouteDoc)) (i i64) (specs (list web/RouteSpec))
-      (policies (list mvc/RoutePolicy)) (scopes BearerScopeTable)) -> (res/Result MvcRoutes wt/WebErr)
+      (policies (list mvc/RoutePolicy)) (docs (list core/RouteDoc)) (scopes BearerScopeTable))
+      -> (res/Result MvcRoutes wt/WebErr)
     (if (null ds)
       (match (web/router-build (reverse specs))
         ((res/Err e) (res/Err e))
-        ((res/Ok r) (res/Ok (make-mvcroutes r scopes (apply vec (reverse policies))))))
+        ((res/Ok r) (res/Ok (make-mvcroutes r scopes (apply vec (reverse policies)) (apply vec (reverse docs))))))
       (let ((d (car ds)))
         (compile-docs (cdr ds) (fx+ i 1)
           (cons (web/make-routespec (core/routedoc-method d) (core/routedoc-pattern d) i) specs)
-          (cons (mvc/make-routepolicy i (core/routedoc-auth-mode d) (core/routedoc-format d)) policies) scopes))))
+          (cons (mvc/make-routepolicy i (core/routedoc-auth-mode d) (core/routedoc-format d)) policies)
+          (cons d docs) scopes))))
 
   (def mvc__build-routes ((docs (list core/RouteDoc)) (scopes BearerScopeTable)) -> (res/Result MvcRoutes wt/WebErr)
-    (compile-docs docs 0 nil nil scopes))
+    (compile-docs docs 0 nil nil nil scopes))
 
   (def- slug-p ((s str)) -> bool
     (and (fx> (len s) 0) (not (equal s ".")) (not (equal s ".."))
