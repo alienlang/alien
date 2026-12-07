@@ -472,27 +472,74 @@
         (find-top-field-loop raw (+ p 1) n key)
         -1)))
 
-  ;; Extract a JSON string value starting after its opening quote, strictly validating escapes & ctrl chars.
-  (def- unescape-json-str ((s str) (i i64) (n i64) (acc (list str))) -> (res/Option str)
+  ;; Value of the four hex digits at s[i..i+4), or -1 when one is missing or not a hex digit.
+  (def- json-hex4 ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((= k 4) acc)
+      ((>= (+ i k) n) -1)
+      (t
+       (let* ((b (byte s (+ i k)))
+              (d (cond ((and (>= b 48) (<= b 57)) (- b 48))
+                       ((and (>= b 97) (<= b 102)) (- b 87))
+                       ((and (>= b 65) (<= b 70)) (- b 55))
+                       (t -1))))
+         (if (< d 0) -1 (json-hex4 s i n (+ k 1) (+ (* acc 16) d)))))))
+
+  ;; UTF-8 bytes of one Unicode scalar value (callers exclude surrogates and values past U+10FFFF).
+  (def- json-utf8 ((cp i64)) -> str
+    (let ((t6 (bytes-byte (+ 128 (fxand cp 63)))))
+      (cond
+        ((< cp 128) (bytes-byte cp))
+        ((< cp 2048) (cat (bytes-byte (+ 192 (fxshr cp 6))) t6))
+        ((< cp 65536) (cat (bytes-byte (+ 224 (fxshr cp 12))) (bytes-byte (+ 128 (fxand (fxshr cp 6) 63))) t6))
+        (t (cat (bytes-byte (+ 240 (fxshr cp 18))) (bytes-byte (+ 128 (fxand (fxshr cp 12) 63)))
+                (bytes-byte (+ 128 (fxand (fxshr cp 6) 63))) t6)))))
+
+  ;; Decodes the \uXXXX escape whose backslash is s[i] into (bytes . next index), joining a surrogate pair; U+0000,
+  ;; malformed hex and lone surrogates fail closed, as in exp.mvc.sync.
+  (def- json-u-escape ((s str) (i i64) (n i64)) -> (res/Option (pair str i64))
+    (let ((cp (json-hex4 s (+ i 2) n 0 0)))
+      (cond
+        ((or (< cp 1) (and (>= cp 56320) (<= cp 57343))) (res/None))
+        ((and (>= cp 55296) (<= cp 56319))
+         (let ((lo (if (and (< (+ i 7) n) (= (byte s (+ i 6)) 92) (= (byte s (+ i 7)) 117))
+                     (json-hex4 s (+ i 8) n 0 0) -1)))
+           (if (and (>= lo 56320) (<= lo 57343))
+             (res/Some (cons (json-utf8 (+ 65536 (+ (* (- cp 55296) 1024) (- lo 56320)))) (+ i 12)))
+             (res/None))))
+        (t (res/Some (cons (json-utf8 cp) (+ i 6)))))))
+
+  ;; Decodes the escape whose backslash is s[i] into (bytes . next index); escapes RFC 8259 lacks fail closed.
+  (def- json-escape ((s str) (i i64) (n i64)) -> (res/Option (pair str i64))
+    (if (>= (+ i 1) n)
+      (res/None)
+      (let ((nx (byte s (+ i 1))))
+        (cond
+          ((= nx 34) (res/Some (cons "\"" (+ i 2))))
+          ((= nx 92) (res/Some (cons "\\" (+ i 2))))
+          ((= nx 47) (res/Some (cons "/" (+ i 2))))
+          ((= nx 110) (res/Some (cons "\n" (+ i 2))))
+          ((= nx 114) (res/Some (cons "\r" (+ i 2))))
+          ((= nx 116) (res/Some (cons "\t" (+ i 2))))
+          ((= nx 98) (res/Some (cons (bytes-byte 8) (+ i 2))))
+          ((= nx 102) (res/Some (cons (bytes-byte 12) (+ i 2))))
+          ((= nx 117) (json-u-escape s i n))
+          (t (res/None))))))
+
+  ;; Extract a JSON string value after its opening quote, copying unescaped runs whole: raw control bytes fail and every
+  ;; RFC 8259 escape json/quote-str emits (\b, \f, \uXXXX included) decodes, so decode inverts encode-alienpic-delta.
+  (def- unescape-json-str ((s str) (start i64) (i i64) (n i64) (acc (list str))) -> (res/Option str)
     (if (>= i n)
       (res/None)
       (let ((b (byte s i)))
         (cond
-          ((= b 34) (res/Some (bytes-concat (reverse acc))))
+          ((= b 34) (res/Some (bytes-concat (reverse (cons (sub s start i) acc)))))
           ((< b 32) (res/None))
           ((= b 92)
-           (if (>= (+ i 1) n)
-             (res/None)
-             (let ((nx (byte s (+ i 1))))
-               (cond
-                 ((= nx 34) (unescape-json-str s (+ i 2) n (cons "\"" acc)))
-                 ((= nx 92) (unescape-json-str s (+ i 2) n (cons "\\" acc)))
-                 ((= nx 47) (unescape-json-str s (+ i 2) n (cons "/" acc)))
-                 ((= nx 110) (unescape-json-str s (+ i 2) n (cons "\n" acc)))
-                 ((= nx 114) (unescape-json-str s (+ i 2) n (cons "\r" acc)))
-                 ((= nx 116) (unescape-json-str s (+ i 2) n (cons "\t" acc)))
-                 (t (res/None))))))
-          (t (unescape-json-str s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))))
+           (match (json-escape s i n)
+             ((res/None) (res/None))
+             ((res/Some e) (unescape-json-str s (cdr e) (cdr e) n (cons (car e) (cons (sub s start i) acc))))))
+          (t (unescape-json-str s start (+ i 1) n acc))))))
 
   ;; Read bounded signed base-10 integer (<= 15 digits, strict JSON terminator, no leading-zero abuse).
   (def- json-int-term? ((b i64)) -> bool
@@ -524,7 +571,7 @@
   (def- jfield-str ((raw str) (key str)) -> (res/Option str)
     (let ((vpos (find-top-field raw key)))
       (if (and (>= vpos 0) (< vpos (len raw)) (= (byte raw vpos) 34))
-        (unescape-json-str raw (+ vpos 1) (len raw) nil)
+        (unescape-json-str raw (+ vpos 1) (+ vpos 1) (len raw) nil)
         (res/None))))
 
   ;; Extract top-level i64 field "k" from canonical JSON object emitted by exp.mvc.stream.
@@ -532,11 +579,15 @@
     (let ((vpos (find-top-field raw key)))
       (if (< vpos 0) (res/None) (parse-json-i64-at raw vpos))))
 
+  ;; Largest legacy frame exp.mvc.stream emits: a SafeHtmlFragment of at most 262,144 bytes that json/quote-str expands
+  ;; at most sixfold, plus the bounded channel, target, id and envelope.
+  (def- sse-frame-cap () -> i64 1576960)
+
   ;; Parse one SSE frame produced by exp.mvc.stream (mvc-op, mvc-resync, mvc-revoked, keepalive).
-  ;; Hardened against oversized frames (> 65536 B), embedded NULs, invalid escapes, and negative seq/gen.
+  ;; Hardened against oversized frames (> sse-frame-cap), embedded NULs, invalid escapes, and negative seq/gen.
   (def parse-mvc-sse-frame ((raw str)) -> TouchSyncEvent
     (cond
-      ((> (len raw) 65536) (SyncInvalid "sse frame too large"))
+      ((> (len raw) (sse-frame-cap)) (SyncInvalid "sse frame too large"))
       ((has-nul-loop raw 0 (len raw)) (SyncInvalid "embedded nul byte"))
       (t
        (let* ((ls (split-lines raw 0 (len raw) 0 nil))
