@@ -430,12 +430,24 @@
              (r (f64+ (f64 (fx+ i 1)) (f64* 0.5 (f64 (fx- (fx- end i) 1))))))
         (midranks xs ord end size (fill-rank ord i end r v)))))
 
+  ;; Midranks of one sample: a stable index merge sort, then one tie-run scan.
+  (def- ranks-of ((xs f64-vec) (size i64)) -> f64-vec
+    (midranks xs (sort-idx-pass xs (init-idx (i32-vec-make size 0) 0 size) (i32-vec-make size 0) size 1 0)
+      0 size (n/fresh-f64 size)))
+
+  ;; Smallest sample size whose two rankings run as parallel par-let branches (the measured break-even is near 128).
+  (def- par-rank-min () -> i64 512)
+
+  ;; Ranks both samples; from par-rank-min lanes the two rankings run as pure par-let branches that share the
+  ;; immutable input vectors in place. The samples are deliberately not &f64-vec borrows: a borrowed par-let anywhere
+  ;; in a module makes every --acr program importing it fail to compile until --acr supports borrowed reads.
+  (def- rank-both ((xs f64-vec) (ys f64-vec) (size i64)) -> (res/Result f64 str)
+    (if (fx< size (par-rank-min)) (pearson (ranks-of xs size) (ranks-of ys size))
+      (par-let ((rx (ranks-of xs size)) (ry (ranks-of ys size))) (pearson rx ry))))
+
   ;; Returns Pearson's r on the two sets of midranks, the tie-aware Spearman coefficient.
   (def spearman ((xs f64-vec) (ys f64-vec)) -> (res/Result f64 str)
     (let ((size (f64-vec-len xs)))
       (if (and (fx>= size 2) (fx= size (f64-vec-len ys)) (n/finite-vector? xs) (n/finite-vector? ys))
-        (let* ((ox (sort-idx-pass xs (init-idx (i32-vec-make size 0) 0 size) (i32-vec-make size 0) size 1 0))
-               (oy (sort-idx-pass ys (init-idx (i32-vec-make size 0) 0 size) (i32-vec-make size 0) size 1 0)))
-          (pearson (midranks xs ox 0 size (n/fresh-f64 size))
-                   (midranks ys oy 0 size (n/fresh-f64 size))))
+        (rank-both xs ys size)
         (res/Err "spearman: need equally sized finite samples of length at least two")))))

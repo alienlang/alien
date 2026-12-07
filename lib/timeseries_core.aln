@@ -33,9 +33,9 @@
     (if (fx= count 0) dst
       (copy-into (f64-vec-set dst di (f64-vec-ref from si)) from (fx+ di 1) (fx+ si 1) (fx- count 1))))
 
-  ;; Collects an already validated window in a new packed vector.
+  ;; Collects an already validated window in a new packed vector with one bounds-checked bulk copy.
   (def window ((xs f64-vec) (start i64) (length i64)) -> f64-vec
-    (copy-into (f64-vec-make length 0.0) xs 0 start length))
+    (vec-sub xs start (fx+ start length)))
 
   ;; Moves m * s into [2^-400, 2^480] in exact 2^32 steps (zero and the range itself keep s).
   (def- pow2-step ((m f64) (s f64)) -> f64
@@ -404,11 +404,12 @@
       (let ((v (diff-loop xs lag 0 (f64-vec-make (fx- (f64-vec-len xs) lag) 0.0))))
         (if (num/finite-vector? v) (res/Ok v) (res/Err "diff: numerical overflow")))))
 
-  ;; Reconstructs each lane using the seed or the already integrated output at its lag.
-  (def- undiff-loop ((xs f64-vec) (lag i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (f64-vec-len xs)) out
-      (let ((y (f64+ (f64-vec-ref out i) (f64-vec-ref xs i))))
-        (undiff-loop xs lag (fx+ i 1) (f64-vec-set out (fx+ i lag) y)))))
+  ;; Integrates in place over seed ++ differences: lane i + lag still holds difference i when the already integrated
+  ;; lane i is added to it.
+  (def- undiff-loop ((n i64) (lag i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((y (f64+ (f64-vec-ref out i) (f64-vec-ref out (fx+ i lag)))))
+        (undiff-loop n lag (fx+ i 1) (f64-vec-set out (fx+ i lag) y)))))
 
   ;; Prepends the original lag-length seed and integrates the supplied differences.
   (def ts-undiff ((xs f64-vec) (seed-values f64-vec) (lim TsLimits)) -> (res/Result f64-vec str)
@@ -416,5 +417,5 @@
       (if (not (and (fx> lag 0) (limits? lim) (fx<= n (tslimits-max-elems lim)) (fx<= n (tslimits-max-work lim))
                  (num/finite-vector? xs) (num/finite-vector? seed-values)))
         (res/Err "undiff: invalid seed, sample, or output size")
-        (let ((v (undiff-loop xs lag 0 (copy-into (f64-vec-make n 0.0) seed-values 0 0 lag))))
+        (let ((v (undiff-loop (f64-vec-len xs) lag 0 (vec-append seed-values xs))))
           (if (num/finite-vector? v) (res/Ok v) (res/Err "undiff: numerical overflow")))))))

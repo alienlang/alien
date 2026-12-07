@@ -223,7 +223,7 @@
 ;;;   sig_stats DPSS, Welch, Hilbert, Burg/Yule-Walker and FastICA oracles; SHA-256 parity and bounded validation.
 ;;;   survival  Strict Kaplan-Meier, logrank, competing-risks, Cox and AFT oracles, parity and edge trials.
 ;;;   econ     Pure econometric oracles, native/GC64K/AArch64 transcript parity, and 56,000 wide-input trials per heap mode.
-;;;   stats    stats / optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
+;;;   stats    stats / optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), the Wave-T22 ported-library suite, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
 ;;;   milp   Strict primal/dual and GMI certificates, HiGHS objective/status oracle, SHA-256 target parity, and 51,200 validation trials.
 ;;;   combopt  flow, assign, and milp strict zero-caps compiles, certificate and exhaustive oracles,
 ;;;            60,000 rejection cases in every mode including AArch64, and optional live SciPy assignment parity.
@@ -4182,6 +4182,10 @@
     (run-modes repo-dir alien "stats R85 beta-ppf half and t-test scale regressions" "tests/stats_r85_regress_test.aln"
       (list "--strict-types" "--caps" "none") "STATS_R85_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "stats_r85" "tests/stats_r85_regress_test.aln")
+    (run-modes repo-dir alien "Wave-T22 ported libraries (spearman par-let, newtype limits, vec-* builtins)"
+      "tests/t22_lib_porting_test.aln" (list "--strict-types" "--caps" "none") "T22_LIB_PORTING_OK ALL_TESTS_PASSED"
+      (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "t22_lib_porting" "tests/t22_lib_porting_test.aln")
     (run-stats-oracle repo-dir alien tmp-dir)))
 
 ;; Runs the independent SciPy/HiGHS oracle in every target mode when that optional tool is available.
