@@ -1,6 +1,7 @@
 /* Apple SDK regressions. Exercise the same native projection callbacks used
  * by Pass 2, without manufacturing wire patches or relying on swipe timing. */
 #include "../AMUIKitHost.h"
+#include "../am_ios_index.h"
 #import <UIKit/UIKit.h>
 
 #define CHECK(condition) do { \
@@ -54,6 +55,38 @@ static BOOL checkList(AMUIKitViewController *vc, AMUIKitOps ops) {
   w.logical_base_y_q4 -= 640;
   CHECK(ops.list_window(ctx, 1, &w) == AM_OK && scroll.contentOffset.y == 520);
   return YES;
+}
+
+static BOOL checkNodeRegistry(AMUIKitViewController *vc, AMUIKitOps ops) {
+  void *ctx = (__bridge void *)vc;
+  // Collide at the last bucket of the initial table to force wraparound.
+  uint32_t ids[9];
+  for (uint32_t key = UINT32_MAX, n = 0; n < 9; --key) {
+    if ((ios_index_hash(key) & 15U) == 15U)
+      ids[n++] = key;
+  }
+  CHECK(ops.create_view(ctx, 0, AM_VIEW_BOX) == AM_ERR_INVALID);
+  for (uint32_t i = 0; i < 8; ++i)
+    CHECK(ops.create_view(ctx, ids[i], AM_VIEW_BOX) == AM_OK);
+  CHECK(ops.create_view(ctx, ids[3], AM_VIEW_BOX) == AM_ERR_INVALID);
+  CHECK(ops.destroy_view(ctx, ids[3]) == AM_OK);
+  CHECK(ops.set_frame(ctx, ids[3], 0, 0, 16, 16) == AM_ERR_INVALID);
+  for (uint32_t i = 0; i < 8; ++i)
+    if (i != 3)
+      CHECK(ops.set_frame(ctx, ids[i], 0, 0, 16, 16) == AM_OK);
+  CHECK(ops.create_view(ctx, ids[3], AM_VIEW_BOX) == AM_OK);
+  CHECK(ops.create_view(ctx, ids[8], AM_VIEW_SCROLL_VIEW) == AM_OK);
+  for (uint32_t i = 0; i < 9; ++i)
+    CHECK(ops.set_frame(ctx, ids[i], 0, 0, 16, 16) == AM_OK);
+  __weak UIScrollView *scroll;
+  @autoreleasepool {
+    scroll = [vc primaryScrollView];
+    CHECK(scroll != nil && ops.reset_all(ctx) == AM_OK);
+  }
+  CHECK(scroll == nil && [vc primaryScrollView] == nil);
+  CHECK(ops.set_frame(ctx, ids[0], 0, 0, 16, 16) == AM_ERR_INVALID);
+  CHECK(ops.create_view(ctx, ids[0], AM_VIEW_BOX) == AM_OK);
+  return ops.reset_all(ctx) == AM_OK;
 }
 
 static BOOL checkOrder(AMUIKitViewController *vc, AMUIKitOps ops) {
@@ -127,7 +160,8 @@ BOOL am_uikit_projection_checks(void) {
   vc.view.frame = CGRectMake(0, 0, 390, 800);
   AMUIKitOps ops = am_uikit_host_ops();
   void *ctx = (__bridge void *)vc;
-  return checkVisibility() && checkList(vc, ops) && ops.reset_all(ctx) == AM_OK &&
+  return checkVisibility() && checkNodeRegistry(vc, ops) &&
+         checkList(vc, ops) && ops.reset_all(ctx) == AM_OK &&
          checkOrder(vc, ops) && ops.reset_all(ctx) == AM_OK &&
          checkBody(vc, ops, AM_PRES_SHEET) && ops.reset_all(ctx) == AM_OK &&
          checkBody(vc, ops, AM_PRES_ALERT);

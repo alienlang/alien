@@ -494,6 +494,90 @@ static void test_indexed_delta(AmMockUIKit *m) {
   puts("[PASS] sparse IDs, COW rollback, identity reuse, committed callback reads");
 }
 
+/* Journaled frames must publish only on success, and a later structural
+ * edit must see earlier frames even when it creates the first lazy list. */
+static void test_frame_replay(AmMockUIKit *m) {
+  uint8_t p[2048];
+  AmPw w;
+  bool reset = false;
+  const uint8_t bad_utf8[] = {0xff};
+  am_mock_uikit_init(m);
+  AMUIKitOps o = am_mock_uikit_ops();
+  AmIosHost *h = am_ios_host_create(0, &o, m);
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_create(&w, 1, AM_VIEW_BOX);
+  am_pw_set_root(&w, 1);
+  for (uint32_t id = 2; id <= 3; ++id) {
+    am_pw_create(&w, id, AM_VIEW_TEXT);
+    am_pw_insert_child(&w, 1, id, id - 2);
+  }
+  am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1, 1);
+  need(h && apply(h, p, w.len, 1, &reset) == AM_OK, "frame replay setup");
+
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_frame(&w, 2, 0, 1, 4000, 640);
+  am_pw_frame(&w, 2, 0, 0, 4000, 640);
+  am_pw_finish(&w, 0, 1, 2);
+  need(apply(h, p, w.len, 1, &reset) == AM_OK && !reset, "commit frame run");
+  uint32_t before = m->mutation_calls;
+
+  /* Force replay-buffer growth, then fail after a long valid prefix. */
+  am_pw_begin(&w, p, sizeof(p), false);
+  for (uint32_t i = 0; i < 48; ++i)
+    am_pw_frame(&w, 2, 0, 99, 4000, 640);
+  am_pw_set_str(&w, 2, AM_PROP_TEXT, bad_utf8, sizeof(bad_utf8));
+  am_pw_finish(&w, 0, 1, 3);
+  need(apply(h, p, w.len, 1, &reset) == AM_ERR_UTF8 && !reset &&
+           m->mutation_calls == before && am_ios_host_frame_seq(h) == 2,
+       "malformed UTF-8 does not replay the already-decoded prefix");
+
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_frame(&w, 3, 0, 640, 4000, 640);
+  am_pw_create(&w, 4, AM_VIEW_LAZY_LIST);
+  am_pw_remove_child(&w, 1, 2);
+  am_pw_remove_child(&w, 1, 3);
+  am_pw_insert_child(&w, 1, 4, 0);
+  am_pw_insert_child(&w, 4, 2, 0);
+  am_pw_insert_child(&w, 4, 3, 1);
+  am_pw_frame(&w, 4, 0, 0, 4000, 1280);
+  am_pw_list_window(&w, 4, 42, 2, 0, 2, 640, 1280, 0, 0, 0, 0);
+  am_pw_finish(&w, 0, 1, 3);
+  need(apply(h, p, w.len, 1, &reset) == AM_OK && !reset,
+       "lazy-list validation sees both committed and flushed row geometry");
+  am_ios_host_destroy(h);
+  puts("[PASS] single decode, frame journal publication and rollback");
+}
+
+/* Text operations belonging to a destroyed field still replay in wire order;
+ * only the surviving field's final pair is deferred. */
+static void test_text_replay_incarnations(AmMockUIKit *m) {
+  uint8_t p[256];
+  AmPw w;
+  bool reset = false;
+  am_mock_uikit_init(m);
+  AMUIKitOps o = am_mock_uikit_ops();
+  AmIosHost *h = am_ios_host_create(0, &o, m);
+  am_pw_begin(&w, p, sizeof(p), false);
+  am_pw_create(&w, 1, AM_VIEW_TEXT_FIELD);
+  am_pw_set_str(&w, 1, AM_PROP_TEXT, (const uint8_t *)"old", 3);
+  am_pw_set_i32(&w, 1, AM_PROP_TEXT_REV, 1);
+  am_pw_destroy(&w, 1);
+  am_pw_create(&w, 1, AM_VIEW_TEXT_FIELD);
+  am_pw_set_root(&w, 1);
+  am_pw_set_i32(&w, 1, AM_PROP_FIELD_ID, 42);
+  am_pw_set_str(&w, 1, AM_PROP_TEXT, (const uint8_t *)"new", 3);
+  am_pw_set_i32(&w, 1, AM_PROP_TEXT_REV, 3);
+  am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1, 1);
+  need(h && apply(h, p, w.len, 1, &reset) == AM_OK && m->mutation_calls == 9,
+       "recycled stage slot does not suppress the old incarnation's callbacks");
+  const AmMockView *field = am_mock_uikit_find(m, 1);
+  need(field && field->text_len == 3 && !memcmp(field->text, "new", 3) &&
+           field->props[AM_PROP_TEXT_REV] == 3,
+       "new incarnation receives its own deferred text pair");
+  am_ios_host_destroy(h);
+  puts("[PASS] text replay preserves same-patch node incarnations");
+}
+
 static void test_compact_slab_tiers(AmMockUIKit *m, const char *counter_path,
                                     const char *pulse_path) {
   AMUIKitOps o = am_mock_uikit_ops();
@@ -555,6 +639,8 @@ int main(int argc, char **argv) {
   test_environment_and_thread_guards(m);
   test_faults(m);
   test_indexed_delta(m);
+  test_frame_replay(m);
+  test_text_replay_incarnations(m);
   test_compact_slab_tiers(m, argv[1], argv[2]);
   free(m);
   puts("[PASS] full iOS host-adapter smoke suite");

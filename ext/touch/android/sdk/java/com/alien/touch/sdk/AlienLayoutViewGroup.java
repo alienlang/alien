@@ -38,16 +38,14 @@ public final class AlienLayoutViewGroup extends ViewGroup {
     public void setSurfaceBounds(int widthPx, int heightPx, long logicalBaseYQ4, long windowOriginYQ4) {
         int clampedW = Math.max(0, widthPx);
         int clampedH = Math.max(0, heightPx);
-        if (this.surfaceWidthPx == clampedW
-                && this.surfaceHeightPx == clampedH
-                && this.logicalBaseYQ4 == logicalBaseYQ4
-                && this.windowOriginYQ4 == windowOriginYQ4) {
+        boolean sizeChanged = (this.surfaceWidthPx != clampedW) || (this.surfaceHeightPx != clampedH);
+        this.logicalBaseYQ4 = logicalBaseYQ4;
+        this.windowOriginYQ4 = windowOriginYQ4;
+        if (!sizeChanged) {
             return;
         }
         this.surfaceWidthPx = clampedW;
         this.surfaceHeightPx = clampedH;
-        this.logicalBaseYQ4 = logicalBaseYQ4;
-        this.windowOriginYQ4 = windowOriginYQ4;
         requestLayout();
     }
 
@@ -81,6 +79,25 @@ public final class AlienLayoutViewGroup extends ViewGroup {
         if (existing instanceof AlienLayoutParams) {
             AlienLayoutParams lp = (AlienLayoutParams) existing;
             if (lp.xPx == xPx && lp.yPx == yPx && lp.width == clampedW && lp.height == clampedH) {
+                return;
+            }
+            if (lp.width == clampedW
+                    && lp.height == clampedH
+                    && !child.isLayoutRequested()
+                    && child.getMeasuredWidth() == clampedW
+                    && child.getMeasuredHeight() == clampedH
+                    && (child.getRight() - child.getLeft()) == clampedW
+                    && (child.getBottom() - child.getTop()) == clampedH) {
+                lp.xPx = xPx;
+                lp.yPx = yPx;
+                int dx = xPx - child.getLeft();
+                int dy = yPx - child.getTop();
+                if (dx != 0) {
+                    child.offsetLeftAndRight(dx);
+                }
+                if (dy != 0) {
+                    child.offsetTopAndBottom(dy);
+                }
                 return;
             }
             lp.xPx = xPx;
@@ -119,6 +136,11 @@ public final class AlienLayoutViewGroup extends ViewGroup {
             } else {
                 cw = 0;
                 ch = 0;
+            }
+            if (!child.isLayoutRequested()
+                    && child.getMeasuredWidth() == cw
+                    && child.getMeasuredHeight() == ch) {
+                continue;
             }
             child.measure(
                 MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
