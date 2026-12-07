@@ -116,9 +116,10 @@
   ;; Check shape and budget before scanning the point lanes.
   (def points-fit? ((p f64-vec) (lim Geom3dLimits)) -> bool
     (and (limits? lim) (fx= (fxmod (len p) 3) 0) (fx<= (len p) (fx* 3 (vcap lim))) (mesh/f64-vec-all-finite? p)))
-  ;; Check working coordinate range directly on flat lanes without Point3 boxing.
+  ;; Check working coordinate range directly on flat lanes without Point3 boxing (#505 BCE).
   (def- coords-flat? ((p f64-vec) (i i64) (n i64)) -> bool
-    (or (fx= i n) (and (fle-raw (fabs (f64-vec-ref p i)) 1.0e50) (coords-flat? p (fx+ i 1) n))))
+    (if (fx>= i n) t
+      (and (fle-raw (fabs (f64-vec-ref p i)) 1.0e50) (coords-flat? p (fx+ i 1) n))))
   ;; Geometry processors require nonempty in-range packed positions and face counts.
   (def mesh-layout? ((m mesh/Mesh) (l Geom3dLimits)) -> bool
     (let ((p (mesh/mesh-positions m)) (f (mesh/mesh-tris m)))
@@ -160,9 +161,9 @@
            (nz (f64- (f64* ux vy) (f64* uy vx)))
            (m (fmax (fabs nx) (fmax (fabs ny) (fabs nz)))))
       (and (f64> m 0.0) (f64= (f64- m m) 0.0))))
-  ;; Validate triangle indices and nonzero binary64 face normals without Point3 allocations.
+  ;; Validate triangle indices and nonzero binary64 face normals without Point3 allocations (#505 BCE).
   (def- faces-normal? ((p f64-vec) (f i32-vec) (j i64) (nf3 i64) (n i64)) -> bool
-    (if (fx= j nf3) t
+    (if (fx>= j nf3) t
       (let ((a (i32-vec-ref f j)) (b (i32-vec-ref f (fx+ j 1))) (c (i32-vec-ref f (fx+ j 2))))
         (and (fx>= a 0) (fx>= b 0) (fx>= c 0) (fx< a n) (fx< b n) (fx< c n)
              (not (or (fx= a b) (fx= b c) (fx= a c)))
@@ -188,56 +189,93 @@
       (let ((a (i32-vec-ref first v)) (k (i32-vec-ref deg v)))
         (and (fx>= k 3) (fan? tw a a k) (fans? tw first deg (fx+ v 1) nv)))))
 
-  ;; Probe ht-k for half-edge h with explicit triangle corner step (no mod-3), continuing Pass 1.
-  (def- topo-ht-put ((f i32-vec) (h i64) (step i64) (nf3 i64) (mask i64) (ht-k !i64-vec) (ht-v !i32-vec)
-                     (k i64) (slot i64)) -> (values (? i64-vec) (? i32-vec))
+  ;; 6-GPR register-resident probe for compact 1-array undirected edge HT (nv <= 65535, nf3 <= 524287).
+  ;; Stores outcome in ht[cap]: -2=duplicate/non-manifold error, -1=inserted unmatched, >=0=matched twin half-edge id.
+  (def- uht1-probe ((ht !i64-vec) (k i64) (code i64) (slot i64) (mask i64) (cap i64)) -> !i64-vec
+    (let ((cur (i64-vec-ref ht slot)))
+      (cond
+        ((fx= cur -1)
+         (i64-vec-set (i64-vec-set ht slot (fxor (fxshl k 21) code)) cap -1))
+        ((fx= (fxshr cur 21) k)
+         (let ((c (fxand cur 2097151)))
+           (if (or (fx= c 0) (fx= (fxand (fx- c 1) 1) (fxand (fx- code 1) 1)))
+             (i64-vec-set ht cap -2)
+             (i64-vec-set (i64-vec-set ht slot (fxshl k 21)) cap (fxshr (fx- c 1) 1)))))
+        (t (uht1-probe ht k code (fxand (fx+ slot 1) mask) mask cap)))))
+
+  ;; Single-pass triangle-stepped topology builder using compact 1-array undirected HT (inlined edge hash, 6-GPR probe).
+  (def- topo-uht1-all ((f i32-vec) (h i64) (nf3 i64) (nv i64) (mask i64) (cap i64) (unm i64)
+                       (ht !i64-vec) (tw !i32-vec) (first !i32-vec) (deg !i32-vec)) -> (r/Result Topology str)
+    (if (fx= h nf3)
+      (if (not (fx= unm 0)) (r/Err "geom3d: open or inconsistently oriented edge")
+        (let ((top (make-topology tw first deg)))
+          (if (fans? (topology-twins top) (topology-first top) (topology-degrees top) 0 nv)
+            (r/Ok top) (r/Err "geom3d: disconnected vertex link or unused vertex"))))
+      (let* ((h1 (fx+ h 1)) (h2 (fx+ h 2))
+             (a (i32-vec-ref f h)) (b (i32-vec-ref f h1)) (c (i32-vec-ref f h2))
+             (lo0 (if (fx< a b) a b)) (hi0 (if (fx< a b) b a))
+             ((ht1 !i64-vec) (uht1-probe ht (fxor (fxshl lo0 16) hi0) (fx+ (fxor (fxshl h 1) (if (fx< a b) 1 0)) 1)
+                               (fxand (fxxor (fx* lo0 2654435761) (fx* hi0 2246822519)) mask) mask cap))
+             (r0 (i64-vec-ref ht1 cap)))
+        (if (fx= r0 -2) (r/Err "geom3d: repeated directed edge")
+          (let* (((tw1 !i32-vec) (if (fx>= r0 0) (i32-vec-set (i32-vec-set tw h r0) r0 h) tw))
+                 (u1 (if (fx>= r0 0) (fx- unm 1) (fx+ unm 1)))
+                 (lo1 (if (fx< b c) b c)) (hi1 (if (fx< b c) c b))
+                 ((ht2 !i64-vec) (uht1-probe ht1 (fxor (fxshl lo1 16) hi1) (fx+ (fxor (fxshl h1 1) (if (fx< b c) 1 0)) 1)
+                                   (fxand (fxxor (fx* lo1 2654435761) (fx* hi1 2246822519)) mask) mask cap))
+                 (r1 (i64-vec-ref ht2 cap)))
+            (if (fx= r1 -2) (r/Err "geom3d: repeated directed edge")
+              (let* (((tw2 !i32-vec) (if (fx>= r1 0) (i32-vec-set (i32-vec-set tw1 h1 r1) r1 h1) tw1))
+                     (u2 (if (fx>= r1 0) (fx- u1 1) (fx+ u1 1)))
+                     (lo2 (if (fx< c a) c a)) (hi2 (if (fx< c a) a c))
+                     ((ht3 !i64-vec) (uht1-probe ht2 (fxor (fxshl lo2 16) hi2) (fx+ (fxor (fxshl h2 1) (if (fx< c a) 1 0)) 1)
+                                       (fxand (fxxor (fx* lo2 2654435761) (fx* hi2 2246822519)) mask) mask cap))
+                     (r2 (i64-vec-ref ht3 cap)))
+                (if (fx= r2 -2) (r/Err "geom3d: repeated directed edge")
+                  (let* (((tw3 !i32-vec) (if (fx>= r2 0) (i32-vec-set (i32-vec-set tw2 h2 r2) r2 h2) tw2))
+                         (u3 (if (fx>= r2 0) (fx- u2 1) (fx+ u2 1)))
+                         ((f1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set first a h) b h1) c h2))
+                         (da (fx+ 1 (i32-vec-ref deg a))) (db (fx+ 1 (i32-vec-ref deg b))) (dc (fx+ 1 (i32-vec-ref deg c))))
+                    (topo-uht1-all f (fx+ h 3) nf3 nv mask cap u3 ht3 tw3 f1
+                      (i32-vec-set (i32-vec-set (i32-vec-set deg a da) b db) c dc)))))))))))
+
+  ;; Single-pass undirected edge probe for large meshes (nv > 65535 or nf3 > 524287).
+  (def- topo-uht-step ((f i32-vec) (h i64) (step i64) (nf3 i64) (nv i64) (mask i64) (unm i64)
+                       (ht-k !i64-vec) (ht-v !i32-vec) (tw !i32-vec) (first !i32-vec) (deg !i32-vec)
+                       (k i64) (dir i64) (slot i64)) -> (r/Result Topology str)
     (let ((cur (i64-vec-ref ht-k slot)))
       (cond
         ((fx= cur -1)
          (let ((nstep (if (fx= step 2) 0 (fx+ step 1))))
-           (topo-ht-insert-all f (fx+ h 1) nstep nf3 mask (i64-vec-set ht-k slot k) (i32-vec-set ht-v slot h))))
-        ((fx= cur k) (values nil nil))
-        (t (topo-ht-put f h step nf3 mask ht-k ht-v k (fxand (fx+ slot 1) mask))))))
+           (topo-uht-all f (fx+ h 1) nstep nf3 nv mask (fx+ unm 1)
+             (i64-vec-set ht-k slot k) (i32-vec-set ht-v slot (fxor (fxshl h 1) dir)) tw first deg)))
+        ((fx= cur k)
+         (let ((val (i32-vec-ref ht-v slot)))
+           (if (or (fx< val 0) (fx= (fxand val 1) dir))
+             (r/Err "geom3d: repeated directed edge")
+             (let ((o (fxshr val 1)) (nstep (if (fx= step 2) 0 (fx+ step 1))))
+               (topo-uht-all f (fx+ h 1) nstep nf3 nv mask (fx- unm 1)
+                 ht-k (i32-vec-set ht-v slot -2) (i32-vec-set (i32-vec-set tw h o) o h) first deg)))))
+        (t (topo-uht-step f h step nf3 nv mask unm ht-k ht-v tw first deg k dir (fxand (fx+ slot 1) mask))))))
 
-  ;; Pass 1: build the flat open-addressing directed-edge table without division per half-edge.
-  (def- topo-ht-insert-all ((f i32-vec) (h i64) (step i64) (nf3 i64) (mask i64) (ht-k !i64-vec) (ht-v !i32-vec))
-      -> (values (? i64-vec) (? i32-vec))
-    (if (fx= h nf3) (values ht-k ht-v)
+  ;; Single-pass closed-manifold topology builder: resolves twins, first edges, and vertex degrees in one table scan.
+  (def- topo-uht-all ((f i32-vec) (h i64) (step i64) (nf3 i64) (nv i64) (mask i64) (unm i64)
+                      (ht-k !i64-vec) (ht-v !i32-vec) (tw !i32-vec) (first !i32-vec) (deg !i32-vec))
+      -> (r/Result Topology str)
+    (if (fx= h nf3)
+      (if (not (fx= unm 0)) (r/Err "geom3d: open or inconsistently oriented edge")
+        (let ((top (make-topology tw first deg)))
+          (if (fans? (topology-twins top) (topology-first top) (topology-degrees top) 0 nv)
+            (r/Ok top) (r/Err "geom3d: disconnected vertex link or unused vertex"))))
       (let* ((u (i32-vec-ref f h))
              (v (i32-vec-ref f (if (fx= step 2) (fx- h 2) (fx+ h 1))))
-             (k (fx+ (fxshl u 24) v)))
-        (topo-ht-put f h step nf3 mask ht-k ht-v k (ht-slot k mask)))))
+             (du (fx+ 1 (i32-vec-ref deg u)))
+             (lo (if (fx< u v) u v)) (hi (if (fx< u v) v u)) (dir (if (fx< u v) 1 0))
+             (k (fx+ (fxshl lo 24) hi)))
+        (topo-uht-step f h step nf3 nv mask unm ht-k ht-v tw
+          (i32-vec-set first u h) (i32-vec-set deg u du) k dir (ht-slot k mask)))))
 
-  ;; Pure 5-GPR leaf lookup of reverse edge key rk in the immutable edge hash table.
-  (def- topo-ht-find ((ht-k i64-vec) (ht-v i32-vec) (rk i64) (slot i64) (mask i64)) -> i64
-    (let ((cur (i64-vec-ref ht-k slot)))
-      (cond ((fx= cur -1) -1)
-            ((fx= cur rk) (i32-vec-ref ht-v slot))
-            (t (topo-ht-find ht-k ht-v rk (fxand (fx+ slot 1) mask) mask)))))
-
-  ;; Immutable edge-table bundle passed to Pass 2 to keep live register count low.
-  (struct EdgeHT (keys i64-vec) (vals i32-vec) (mask i64) (nf3 i64) (nv i64))
-
-  ;; Pass 2: resolve twins, first outgoing half-edge and vertex degrees triangle-by-triangle (zero mod-3).
-  (def- topo-ht-fill ((f i32-vec) (et EdgeHT) (h i64) (tw !i32-vec) (first !i32-vec) (deg !i32-vec))
-      -> (r/Result Topology str)
-    (if (fx= h (edgeht-nf3 et))
-      (let ((top (make-topology tw first deg)))
-        (if (fans? (topology-twins top) (topology-first top) (topology-degrees top) 0 (edgeht-nv et))
-          (r/Ok top) (r/Err "geom3d: disconnected vertex link or unused vertex")))
-      (let* ((h1 (fx+ h 1)) (h2 (fx+ h 2))
-             (a (i32-vec-ref f h)) (b (i32-vec-ref f h1)) (c (i32-vec-ref f h2))
-             (hk (edgeht-keys et)) (hv (edgeht-vals et)) (mask (edgeht-mask et))
-             (rk0 (fx+ (fxshl b 24) a)) (o0 (topo-ht-find hk hv rk0 (ht-slot rk0 mask) mask))
-             (rk1 (fx+ (fxshl c 24) b)) (o1 (topo-ht-find hk hv rk1 (ht-slot rk1 mask) mask))
-             (rk2 (fx+ (fxshl a 24) c)) (o2 (topo-ht-find hk hv rk2 (ht-slot rk2 mask) mask)))
-        (if (or (fx< o0 0) (fx< o1 0) (fx< o2 0)) (r/Err "geom3d: open or inconsistently oriented edge")
-          (let* (((tw1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set tw h o0) h1 o1) h2 o2))
-                 ((f1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set first a h) b h1) c h2))
-                 (da (fx+ 1 (i32-vec-ref deg a))) (db (fx+ 1 (i32-vec-ref deg b))) (dc (fx+ 1 (i32-vec-ref deg c))))
-            (topo-ht-fill f et (fx+ h 3) tw1 f1 (i32-vec-set (i32-vec-set (i32-vec-set deg a da) b db) c dc)))))))
-
-  ;; HAMT fallback for meshes whose double-sized hash table would exceed the packed vector cap.
+  ;; HAMT fallback for meshes whose undirected hash table would exceed the packed vector cap.
   (def- build-index-map ((f i32-vec) (h i64) (idx (map i64 i64))) -> (? (map i64 i64))
     (if (fx= h (len f)) idx
       (let ((k (edge-key (i32-vec-ref f h) (i32-vec-ref f (next-e h)))))
@@ -253,18 +291,21 @@
           (fill-topo-map f idx (fx+ h 1) (i32-vec-set tw h other) (i32-vec-set first u h)
                          (i32-vec-set deg u (fx+ 1 (i32-vec-ref deg u))) nv)))))
 
-  ;; Dispatch to flat open-addressing when within packed vector limits, else HAMT fallback.
+  ;; Dispatch to compact 1-array UHT when nv<=65535 & nf3<=524287, 2-array UHT when <=16M, else HAMT fallback.
   (def- build-topology ((f i32-vec) (n i64)) -> (r/Result Topology str)
     (let ((nf3 (len f)))
-      (if (fx<= nf3 16777216)
-        (let* ((cap (pow2-ge (fx* 2 nf3) 16)) (mask (fx- cap 1)))
-          (bind (hk hv) (topo-ht-insert-all f 0 0 nf3 mask (i64-vec-make cap -1) (i32-vec-make cap 0))
-            (if (or (null hk) (null hv)) (r/Err "geom3d: repeated directed edge")
-              (topo-ht-fill f (make-edgeht hk hv mask nf3 n) 0
-                (i32-vec-make nf3 -1) (i32-vec-make n -1) (i32-vec-make n 0)))))
-        (let ((idx (build-index-map f 0 (map))))
-          (if (null idx) (r/Err "geom3d: repeated directed edge")
-            (fill-topo-map f idx 0 (i32-vec-make nf3 -1) (i32-vec-make n -1) (i32-vec-make n 0) n))))))
+      (cond
+        ((and (fx<= n 65535) (fx<= nf3 524287))
+         (let* ((cap (pow2-ge nf3 16)) (mask (fx- cap 1)))
+           (topo-uht1-all f 0 nf3 n mask cap 0 (i64-vec-make (fx+ cap 1) -1)
+             (i32-vec-make nf3 -1) (i32-vec-make n -1) (i32-vec-make n 0))))
+        ((fx<= nf3 16777216)
+         (let* ((cap (pow2-ge nf3 16)) (mask (fx- cap 1)))
+           (topo-uht-all f 0 0 nf3 n mask 0 (i64-vec-make cap -1) (i32-vec-make cap 0)
+             (i32-vec-make nf3 -1) (i32-vec-make n -1) (i32-vec-make n 0))))
+        (t (let ((idx (build-index-map f 0 (map))))
+             (if (null idx) (r/Err "geom3d: repeated directed edge")
+               (fill-topo-map f idx 0 (i32-vec-make nf3 -1) (i32-vec-make n -1) (i32-vec-make n 0) n)))))))
 
   ;; Validate an oriented closed combinatorial 2-manifold (not a self-intersection test).
   (def topology-with ((m mesh/Mesh) (lim Geom3dLimits) (good (fn (Point3 Point3 Point3) bool))) -> (r/Result Topology str)

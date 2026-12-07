@@ -200,59 +200,112 @@
   ;; Bundle Comp2 and Grid so the hot X-row sampler stays strictly within 6 GPRs + 8 XMMs.
   (struct BSRun (c2 Comp2) (g0 mcube/Grid))
 
-  ;; Specialized 6-GPR + 8-XMM row-hoisted sampler for binary CSG of Box and Sphere (zero struct reads/spills).
-  (def- sample-bs-x ((run BSRun) (out !f64-vec) (ix i64) (i i64) (yz i64) (meta i64)
-                     (ox f64) (dx f64) (ba f64) (byz2 f64) (bmyz f64) (syz2 f64) (sr f64) (ck f64))
-      -> (r/Result f64-vec str)
-    (let* ((g0 (bsrun-g0 run)) (nx (mcube/grid-nx g0)))
-      (if (fx= ix nx)
-        (sample-bs-grid run out (fx+ (fxshr yz 24) 1) (fxand yz 16777215) i)
-        (let* ((px (f64+ ox (f64* dx (f64 ix))))
-               (ox0 (f64- (fabs-m px) ba))
-               (oxp (fmax-m 0.0 ox0))
-               (bs (f64+ (f64* oxp oxp) byz2))
-               (ss (f64+ (f64* px px) syz2)))
-          (if (or (and (not (f64= bs 0.0)) (or (not (f64> bs 1.0e-200)) (not (f64< bs 1.0e200))))
-                  (and (not (f64= ss 0.0)) (or (not (f64> ss 1.0e-200)) (not (f64< ss 1.0e200)))))
-            (let* ((iy (fxshr yz 24)) (iz (fxand yz 16777215))
-                   (py (f64+ (mcube/grid-oy g0) (f64* (mcube/grid-dy g0) (f64 iy))))
-                   (pz (f64+ (mcube/grid-oz g0) (f64* (mcube/grid-dz g0) (f64 iz)))))
-              (sample-comp2-x (bsrun-c2 run) g0 ix iy iz nx (fx- nx 1) i ox dx py pz
-                              (f64* py py) (f64* pz pz) (fabs-m py) (fabs-m pz) (fx= (fxand meta 1) 1) out))
-            (let* ((lx (f64+ (f64sqrt bs) (fmin-m 0.0 (fmax-m ox0 bmyz))))
-                   (ly (f64- (f64sqrt ss) sr))
-                   (ct (fxshr meta 1))
-                   (v (case ct
-                        ((0) (fmin-m lx ly))
-                        ((1) (fmax-m lx ly))
-                        ((2) (fmax-m lx (f64- 0.0 ly)))
-                        (else (let* ((gap (fabs-m (f64- lx ly))) (h (if (f64< gap ck) (f64/ (f64- ck gap) ck) 0.0)))
-                                (f64- (fmin-m lx ly) (f64* (f64* (f64* 0.25 ck) h) h)))))))
-              (cond
-                ((not (fin-m v)) (r/Err "geom3d: non-finite SDF sample"))
-                ((and (f64< v 0.0) (or (fx= (fxand meta 1) 1) (fx= ix 0) (fx= ix (fx- nx 1))))
-                 (r/Err "geom3d: SDF crosses the grid boundary"))
-                (t (sample-bs-x run (f64-vec-set out i v) (fx+ ix 1) (fx+ i 1) yz meta
-                                ox dx ba byz2 bmyz syz2 sr ck)))))))))
+  ;; Specialized branchless #505 BCE inner X-row leaf sampler for SdfSubtract(Box, Sphere) (bit-exact with row-hoisted byz2/syz2).
+  (def- sample-bs-sub-leaf ((out !f64-vec) (row i64) (ix i64) (nx i64)
+                            (ox f64) (dx f64) (ba f64) (byz2 f64) (bmyz f64) (syz2 f64) (sr f64)) -> !f64-vec
+    (if (fx>= ix nx) out
+      (let* ((px (f64+ ox (f64* dx (f64 ix))))
+             (ox0 (f64- (fabs-m px) ba)) (oxp (fmax-m 0.0 ox0))
+             (lx (f64+ (f64sqrt (f64+ (f64* oxp oxp) byz2)) (fmin-m 0.0 (fmax-m ox0 bmyz))))
+             (ly (f64- 0.0 (f64- (f64sqrt (f64+ (f64* px px) syz2)) sr))))
+        (sample-bs-sub-leaf (f64-vec-set out (fx+ row ix) (fmax-m lx ly)) row (fx+ ix 1) nx ox dx ba byz2 bmyz syz2 sr))))
 
-  ;; Grid driver for binary CSG of Box and Sphere, hoisting row-invariant y/z norm terms once per row.
+  ;; Branchless #505 BCE inner X-row leaf sampler for Box-Sphere union/intersect CSG (bit-exact with row-hoisted byz2/syz2).
+  (def- sample-bs-leaf ((out !f64-vec) (row i64) (ix i64) (nx i64) (ct i64)
+                        (ox f64) (dx f64) (ba f64) (byz2 f64) (bmyz f64) (syz2 f64) (sr f64)) -> !f64-vec
+    (if (fx>= ix nx) out
+      (let* ((px (f64+ ox (f64* dx (f64 ix))))
+             (ox0 (f64- (fabs-m px) ba)) (oxp (fmax-m 0.0 ox0))
+             (lx (f64+ (f64sqrt (f64+ (f64* oxp oxp) byz2)) (fmin-m 0.0 (fmax-m ox0 bmyz))))
+             (ly (f64- (f64sqrt (f64+ (f64* px px) syz2)) sr))
+             (v (if (fx= ct 0) (fmin-m lx ly) (fmax-m lx ly))))
+        (sample-bs-leaf (f64-vec-set out (fx+ row ix) v) row (fx+ ix 1) nx ct ox dx ba byz2 bmyz syz2 sr))))
+
+  ;; Branchless #505 BCE inner X-row leaf sampler for SdfSmoothUnion(Box, Sphere) (bit-exact with row-hoisted byz2/syz2).
+  (def- sample-bs-smooth-leaf ((out !f64-vec) (row i64) (ix i64) (nx i64) (ox f64) (dx f64) (ba f64)
+                               (byz2 f64) (bmyz f64) (syz2 f64) (sr f64) (ck f64)) -> !f64-vec
+    (if (fx>= ix nx) out
+      (let* ((px (f64+ ox (f64* dx (f64 ix))))
+             (ox0 (f64- (fabs-m px) ba)) (oxp (fmax-m 0.0 ox0))
+             (lx (f64+ (f64sqrt (f64+ (f64* oxp oxp) byz2)) (fmin-m 0.0 (fmax-m ox0 bmyz))))
+             (ly (f64- (f64sqrt (f64+ (f64* px px) syz2)) sr))
+             (gap (fabs-m (f64- lx ly)))
+             (h (if (f64< gap ck) (f64/ (f64- ck gap) ck) 0.0))
+             (v (f64- (fmin-m lx ly) (f64* (f64* (f64* 0.25 ck) h) h))))
+        (sample-bs-smooth-leaf (f64-vec-set out (fx+ row ix) v) row (fx+ ix 1) nx ox dx ba byz2 bmyz syz2 sr ck))))
+
+  ;; Verify non-negativity across a boundary row [k..end) while threading unique out back to sample-bs-grid (#505 BCE).
+  (def- check-bs-bdry ((run BSRun) (out !f64-vec) (iy i64) (iz i64) (k i64) (end i64)) -> (r/Result f64-vec str)
+    (if (fx>= k end) (sample-bs-grid run out (fx+ iy 1) iz end)
+      (let ((v (f64-vec-ref out k)))
+        (if (and (fin-m v) (not (f64< v 0.0)))
+          (check-bs-bdry run out iy iz (fx+ k 1) end)
+          (r/Err "geom3d: SDF crosses the grid boundary")))))
+
+  ;; Single-row fallback for Box-Sphere rows outside the fast scale guard; returns to sample-bs-grid on the next row!
+  (def- sample-bs-fallback-x ((run BSRun) (ix i64) (iy i64) (iz i64) (nx i64) (nx1 i64) (i i64)
+                              (ox f64) (dx f64) (py f64) (pz f64) (py2 f64) (pz2 f64) (aby f64) (abz f64)
+                              (on-zy bool) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= ix nx)
+      (sample-bs-grid run out (fx+ iy 1) iz i)
+      (let* ((c2 (bsrun-c2 run)) (px (f64+ ox (f64* dx (f64 ix))))
+             (lx (eval-prim-row-m 1 (comp2-la c2) (comp2-lb c2) (comp2-lc c2) px py pz py2 pz2 aby abz))
+             (ly (eval-prim-row-m 0 (comp2-ra c2) (comp2-rb c2) (comp2-rc c2) px py pz py2 pz2 aby abz)))
+        (if (not (and (fin-m lx) (fin-m ly))) (r/Err "geom3d: non-finite SDF sample")
+          (let* ((ct (comp2-ctag c2))
+                 (v (case ct
+                      ((0) (fmin-m lx ly))
+                      ((1) (fmax-m lx ly))
+                      ((2) (fmax-m lx (f64- 0.0 ly)))
+                      (else (let* ((k (comp2-ck c2)) (gap (fabs-m (f64- lx ly)))
+                                   (h (if (f64< gap k) (f64/ (f64- k gap) k) 0.0)))
+                              (f64- (fmin-m lx ly) (f64* (f64* (f64* 0.25 k) h) h)))))))
+            (cond
+              ((not (fin-m v)) (r/Err "geom3d: non-finite SDF sample"))
+              ((and (f64< v 0.0) (or on-zy (fx= ix 0) (fx= ix nx1)))
+               (r/Err "geom3d: SDF crosses the grid boundary"))
+              (t (sample-bs-fallback-x run (fx+ ix 1) iy iz nx nx1 (fx+ i 1) ox dx py pz py2 pz2 aby abz on-zy
+                                       (f64-vec-set out i v)))))))))
+
+  ;; Grid driver for binary CSG of Box and Sphere, using branchless #505 BCE leaf rows (incl. exact 0.0 & SmoothUnion).
   (def- sample-bs-grid ((run BSRun) (out !f64-vec) (iy i64) (iz i64) (i i64)) -> (r/Result f64-vec str)
-    (let* ((g0 (bsrun-g0 run)) (c2 (bsrun-c2 run)) (ny (mcube/grid-ny g0)) (nz (mcube/grid-nz g0)))
+    (let* ((g0 (bsrun-g0 run)) (c2 (bsrun-c2 run))
+           (nx (mcube/grid-nx g0)) (ny (mcube/grid-ny g0)) (nz (mcube/grid-nz g0)))
       (cond
         ((fx= iz nz) (r/Ok out))
         ((fx= iy ny) (sample-bs-grid run out 0 (fx+ iz 1) i))
         (t
-         (let* ((py (f64+ (mcube/grid-oy g0) (f64* (mcube/grid-dy g0) (f64 iy))))
+         (let* ((ox (mcube/grid-ox g0)) (dx (mcube/grid-dx g0)) (ba (comp2-la c2)) (sr (comp2-ra c2))
+                (py (f64+ (mcube/grid-oy g0) (f64* (mcube/grid-dy g0) (f64 iy))))
                 (pz (f64+ (mcube/grid-oz g0) (f64* (mcube/grid-dz g0) (f64 iz))))
-                (oy (f64- (fabs-m py) (comp2-lb c2))) (oz (f64- (fabs-m pz) (comp2-lc c2)))
+                (aby (fabs-m py)) (abz (fabs-m pz))
+                (oy (f64- aby (comp2-lb c2))) (oz (f64- abz (comp2-lc c2)))
                 (oyp (fmax-m 0.0 oy)) (ozp (fmax-m 0.0 oz))
-                (byz2 (f64+ (f64* oyp oyp) (f64* ozp ozp)))
+                (oyp2 (f64* oyp oyp)) (ozp2 (f64* ozp ozp)) (byz2 (f64+ oyp2 ozp2))
                 (bmyz (fmax-m oy oz))
-                (syz2 (f64+ (f64* py py) (f64* pz pz)))
-                (on-zy (if (or (fx= iz 0) (fx= iz (fx- nz 1)) (fx= iy 0) (fx= iy (fx- ny 1))) 1 0))
-                (meta (fxor (fxshl (comp2-ctag c2) 1) on-zy)))
-           (sample-bs-x run out 0 i (fxor (fxshl iy 24) iz) meta
-                        (mcube/grid-ox g0) (mcube/grid-dx g0) (comp2-la c2) byz2 bmyz syz2 (comp2-ra c2) (comp2-ck c2)))))))
+                (py2 (f64* py py)) (pz2 (f64* pz pz)) (syz2 (f64+ py2 pz2))
+                (ct (comp2-ctag c2))
+                (on-zy (or (fx= iz 0) (fx= iz (fx- nz 1)) (fx= iy 0) (fx= iy (fx- ny 1))))
+                (xend (f64+ ox (f64* dx (f64 (fx- nx 1)))))
+                (safe-row (and (or (f64= syz2 0.0) (f64> syz2 1.0e-180)) (f64< syz2 1.0e150)
+                               (or (f64= byz2 0.0) (f64> byz2 1.0e-180)) (f64< byz2 1.0e150)
+                               (or (f64= ox 0.0) (f64> (fabs-m ox) 1.0e-80)) (f64< (fabs-m ox) 1.0e40)
+                               (f64< (fabs-m xend) 1.0e40)
+                               (or (f64= ba 0.0) (f64> ba 1.0e-80)) (f64< ba 1.0e40)
+                               (f64< sr 1.0e40) (f64> dx 1.0e-70)
+                               (or (fx< ct 3) (and (f64> (comp2-ck c2) 1.0e-150) (f64< (comp2-ck c2) 1.0e150))))))
+           (if (not safe-row)
+             (sample-bs-fallback-x run 0 iy iz nx (fx- nx 1) i ox dx py pz py2 pz2 aby abz on-zy out)
+             (let (((o1 !f64-vec)
+                    (cond
+                      ((fx= ct 2) (sample-bs-sub-leaf out i 0 nx ox dx ba byz2 bmyz syz2 sr))
+                      ((fx= ct 3) (sample-bs-smooth-leaf out i 0 nx ox dx ba byz2 bmyz syz2 sr (comp2-ck c2)))
+                      (t (sample-bs-leaf out i 0 nx ct ox dx ba byz2 bmyz syz2 sr)))))
+               (if on-zy (check-bs-bdry run o1 iy iz i (fx+ i nx))
+                 (let ((v0 (f64-vec-ref o1 i)) (v1 (f64-vec-ref o1 (fx+ i (fx- nx 1)))))
+                   (if (and (fin-m v0) (fin-m v1) (not (f64< v0 0.0)) (not (f64< v1 0.0)))
+                     (sample-bs-grid run o1 (fx+ iy 1) iz (fx+ i nx))
+                     (r/Err "geom3d: SDF crosses the grid boundary")))))))))))
 
   ;; Non-recursive leaf X-row sampler for general binary CSG of two primitives with hoisted y/z terms.
   (def- sample-comp2-x ((c2 Comp2) (g0 mcube/Grid) (ix i64) (iy i64) (iz i64) (nx i64) (nx1 i64) (i i64)
