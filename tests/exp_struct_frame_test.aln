@@ -346,8 +346,89 @@
 (def review-subnormal () -> bool
   (and (subnormal-basis 1.0 0.0) (subnormal-basis -1.0 0.2) (subnormal-basis (bits->f64 1) 0.3)))
 
+;; Node 0 hangs from two pin-ended bars (the first of modulus e) to fixed points c: it can move normal to their plane.
+(def- hanger ((c (list f64)) (load (list f64)) (e f64) (third bool)) -> f/StructModel
+  (let* ((q (f64-vec-make 4 0.0)) (bar (lambda ((j i64) (k f64)) -> f/StructMember (ok (f/struct-truss 0 j k 1.0 1.0 q))))
+         (xyz (f64-vec-from-list (append (list 0.0 0.0 0.0) (append c (list 0.0 0.0 1.0)))))
+         (fix (i64-vec-from-list (list 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)))
+         (p (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 24 0.0) 0 (nth 0 load)) 1 (nth 1 load)) 2 (nth 2 load))))
+    (ok (f/struct-model xyz fix p (if third (vec (bar 1 e) (bar 2 1.0) (bar 3 1.0)) (vec (bar 1 e) (bar 2 1.0))) (lim)))))
+
+;; Every solver rejects the two-bar mechanism, whose roundoff pivot is 1.1e-14 to 1.6e-8 of its DOF diagonal.
+(def- hanger-rejected ((c (list f64)) (load (list f64)) (e f64)) -> bool
+  (let ((x (hanger c load e nil)) (tag (str c)))
+    (check (r/err-p (f/struct-static-solve x (lim))) (cat "static accepted the two-bar mechanism " tag))
+    (check (r/err-p (m/struct-modal-solve x (lim) 'consistent (f64-vec-make 3 1.0))) (cat "modal accepted " tag))
+    (check (r/err-p (b/struct-buckling-solve x (lim))) (cat "buckling accepted " tag))
+    (check (r/err-p (b/struct-pdelta-solve x (lim) 1.0e-10 10)) (cat "P-Delta accepted " tag))
+    (check (r/ok-p (f/struct-static-solve (hanger c load e t) (lim))) (cat "third bar left a mechanism " tag))))
+
+;; Integer-coordinate mechanisms that passed the 1e-14 pivot test (|u| reached 8.4e16 for unit loads).
+(def review-hidden-pivot () -> bool
+  (and (hanger-rejected (list -2.0 3.0 -2.0 -1.0 2.0 2.0) (list -2.0 -2.0 -1.0) 1.0)
+       (hanger-rejected (list -2.0 -3.0 2.0 -1.0 -2.0 -2.0) (list -2.0 0.0 2.0) 1.0)
+       (hanger-rejected (list -2.0 1.0 1.0 -3.0 2.0 -2.0) (list 2.0 -2.0 -2.0) 1.0)
+       (hanger-rejected (list 2.0 3.0 3.0 -1.0 -2.0 3.0) (list 1.0 1.0 -1.0) 1.0)
+       (hanger-rejected (list -3.0 -2.0 3.0 -1.0 -1.0 -1.0) (list 0.0 0.0 0.0) 1.0)
+       (hanger-rejected (list 4.0 -1.0 0.0 -4.0 4.0 -2.0) (list 0.0 2.0 2.0) 100000000.0)))
+
+;; Pinned nodes 0, 1 and 4 hold translating nodes 2 and 3 by bars 0-2 (E = 1e8), 0-3, 1-2, 1-3 and 2-3, which leave
+;; a rigid hinge about the 0-1 axis; the optional bar 3-4 braces it. Nodes 2 and 3 carry (load, load, load).
+(def- hinge ((load f64) (braced bool)) -> f/StructModel
+  (let* ((q (f64-vec-make 4 0.0))
+         (bar (lambda ((i i64) (j i64) (k f64)) -> f/StructMember (ok (f/struct-truss i j k 1.0 1.0 q))))
+         (xyz (f64-vec-from-list (list 4.0 1.0 -2.0 1.0 -1.0 -1.0 -2.0 -2.0 0.0 -3.0 -2.0 -3.0 0.0 3.0 1.0)))
+         (fix (i64-vec-from-list (list 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 1 1 1 0 0 0 1 1 1 1 1 1 1 1 1)))
+         (p (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 30 0.0)
+              12 load) 13 load) 14 load) 18 load) 19 load) 20 load))
+         (bars (list (bar 0 2 100000000.0) (bar 0 3 1.0) (bar 1 2 1.0) (bar 1 3 1.0) (bar 2 3 1.0))))
+    (ok (f/struct-model xyz fix p (member-vector (if braced (append bars (list (bar 3 4 1.0))) bars)) (lim)))))
+
+;; Every solver rejects the hinge, although each relative pivot is at least 1.35e-5 and the greedy forward pass
+;; cancels against the null vector (|w|^2 = 3.8e10 for lambda_min(S) = 3.7e-16).
+(def- hinge-rejected ((load f64)) -> bool
+  (let ((x (hinge load nil)) (tag (str load)))
+    (check (r/err-p (f/struct-static-solve x (lim))) (cat "static accepted the hinge under load " tag))
+    (check (r/err-p (m/struct-modal-solve x (lim) 'consistent (f64-vec-make 6 1.0)))
+      (cat "modal accepted the hinge " tag))
+    (check (r/err-p (b/struct-buckling-solve x (lim))) (cat "buckling accepted the hinge " tag))
+    (check (r/err-p (b/struct-pdelta-solve x (lim) 1.0e-10 10)) (cat "P-Delta accepted the hinge " tag))))
+
+;; The 4-node 5-bar mechanism fails closed under unit and zero loads, and the braced hinge still solves.
+(def review-hinge () -> bool
+  (and (hinge-rejected 1.0) (hinge-rejected 0.0)
+       (check (r/ok-p (f/struct-static-solve (hinge 1.0 t) (lim))) "the brace left the hinge a mechanism")))
+
+;; Adds c times one planar Euler-Bernoulli element block at DOF offset base, dropping the clamped DOFs below 0.
+(def- slender-block ((k !f64-vec) (ke f64-vec) (c f64) (base i64) (n i64) (t0 i64)) -> !f64-vec
+  (if (fx>= t0 16) k
+    (let ((a (fx+ base (fxshr t0 2))) (b0 (fx+ base (fxand t0 3))))
+      (if (or (fx< a 0) (fx< b0 0)) (slender-block k ke c base n (fx+ t0 1))
+        (let ((p (fx+ (fx* a n) b0)))
+          (slender-block (f64-vec-set k p (f64+ (f64-vec-ref k p) (f64* c (f64-vec-ref ke t0)))) ke c base n
+            (fx+ t0 1)))))))
+
+;; Assembles EI = 1 elements e..m-1 of length h over (deflection, slope) pairs, node 0 clamped.
+(def- slender-k ((k !f64-vec) (ke f64-vec) (e i64) (m i64) (h f64) (n i64)) -> !f64-vec
+  (if (fx>= e m) k
+    (slender-k (slender-block k ke (f64/ 1.0 (f64* h (f64* h h))) (fx- (fx* 2 e) 2) n 0) ke (fx+ e 1) m h n)))
+
+;; A 500-element cantilever (n = 1000 <= 1024 DOFs, lambda_min(S) = 8.2e-12) is well posed: the unnormalized
+;; |w|^2 = 3.7e13 >= 2^45 used to reject it. The unit end load gives the 1/3 tip deflection to 1.2e-6.
+(def review-slender () -> f64
+  (let* ((m 500) (n (fx* 2 m)) (h (f64/ 1.0 (f64 m))) (h2 (f64* h h)) (a (f64* 6.0 h)) (b0 (f64* -6.0 h))
+         (ke (f64-vec-from-list (list 12.0 a -12.0 a a (f64* 4.0 h2) b0 (f64* 2.0 h2)
+                                      -12.0 b0 12.0 b0 a (f64* 2.0 h2) b0 (f64* 4.0 h2))))
+         (k (slender-k (f64-vec-make (fx* n n) 0.0) ke 0 m h n))
+         (l (ok (f/struct-cholesky k n (lim))))
+         (u (ok (f/struct-factor-solve l (f64-vec-set (f64-vec-make n 0.0) (fx- n 2) 1.0) (lim)))))
+    (near (f64-vec-ref u (fx- n 2)) 0.3333333333333333 1.0e-5 "500-element cantilever tip")))
+
 ;; Hashes actual IEEE outputs rather than only pass booleans or hardcoded oracle values.
 (def main () -> str
   (review-mechanism)
   (review-subnormal)
+  (review-hidden-pivot)
+  (review-hinge)
+  (review-slender)
   (cat "STRUCT_FRAME_OK SHA256=" (digest (measurements)) " ALL_TESTS_PASSED"))
