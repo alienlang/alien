@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 130 fns, 12 structs | 43 effectful]
-// effects: spawn=6
+// [Alien pure view (rust) | 136 fns, 12 structs | 48 effectful]
+// effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,7 +19,11 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h3 {
-    // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+    // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+
+    use acr_net as net;
+
+    use acr_supervisor as sup;
 
     use acr_quic as q;
 
@@ -343,6 +347,7 @@ pub mod acr_h3 {
     #[derive(Debug, Clone, PartialEq)]
     pub enum H3Ctl {
         H3Stop(Pid<H3Ack>, i64),
+        H3StopDeadline(Pid<H3Ack>, i64, i64),
         H3GoawaySeen(i64),
         H3PeerSettings(i64, i64),
         H3QpackEncBytes(String),
@@ -2226,6 +2231,17 @@ pub mod acr_h3 {
                     conn_drain(c, active, al_wrap((sys_time_ns() + 5000000000)), bud);
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, goaway));
                     sym("stopped")
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3StopDeadline(..)) {
+                    let reply = __xar_m.reply;
+                    let rtag = __xar_m.tag;
+                    let dl_ns = __xar_m.dl_ns;
+                    let goaway = (if (max_bidi < 0) { 0 } else { al_wrap((max_bidi + 4)) });
+                    let rem = al_wrap((dl_ns - net::acr_monotonic_ns()));
+                    let span = (if (rem <= 0) { 0 } else { (if (rem < 5000000000) { rem } else { 5000000000 }) });
+                    q::quic_stream_send(c, ctl_sid, h3_encode_frame(acr_h3::H3Frame::H3Goaway(goaway)), None);
+                    conn_drain(c, active, al_wrap((sys_time_ns() + span)), bud);
+                    send(reply, acr_h3::H3Ack::H3Ok(rtag, goaway));
+                    sym("stopped")
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3GoawaySeen(..)) {
                     server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, qctx)
                 } else {
@@ -2264,6 +2280,52 @@ pub mod acr_h3 {
         }
     }
 
+    /// Ask every connection actor to shut down within dl-ns, all at once.
+    // local
+    // !caps: !actors
+    fn send_stops_dl(ps: Vec<Pid<H3Ctl>>, tag: i64, dl_ns: i64) -> bool {
+        if ps.is_none() {
+            true
+        } else {
+            send(head(ps), acr_h3::H3Ctl::H3StopDeadline(self_(), tag, dl_ns));
+            send_stops_dl(tail(ps), tag, dl_ns)
+        }
+    }
+
+    /// Run live acr_quic's 60 s quic-listener-close inside a spawned bounded-wait helper clipped to dl-ns.
+    /// Kills the wait helper on timeout and returns nil so callers report ShutdownDeadlineExpired.
+    // local
+    // !caps: (!io !actors)
+    fn close_quic_listener_bounded(l: q::Quiclistener, dl_ns: i64) -> bool {
+        let tag = net::acr_monotonic_ns();
+        let me: Pid<H3Ack> = self_();
+        let helper = spawn(
+            (|| -> bool {
+                let ok = q::quic_listener_close(l);
+                send(me, acr_h3::H3Ack::H3Ok(tag, (if al_truthy(&(ok)) { 1 } else { 0 })));
+                ok
+            }),
+            None
+        );
+        let rem_ms = al_wrap(al_div(al_wrap((dl_ns - net::acr_monotonic_ns())), 1000000));
+        let wait_ms = (if (rem_ms > 0) { rem_ms } else { 0 });
+        let __xar_msg = recv_timeout(wait_ms); // recv-match
+        match __xar_msg {
+            None => {
+                sup::exit_actor(helper, sym("kill"));
+                None
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_h3::H3Ack::H3Ok(tg, v) if (tg == tag) => {
+                        (v == 1)
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
     /// Wait (bounded by deadline) until every connection actor acknowledged or exited.
     // local
     // !caps: (!io !actors)
@@ -2284,6 +2346,48 @@ pub mod acr_h3 {
                     } else if (matches!(__xar_m, acr_h3::H3Ack::H3Ok(..)) && (|tg| (tg == tag))(__xar_m.tag)) {
                         let tg = __xar_m.tag;
                         await_stops(ps, tag, deadline)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Force-kill surviving H3 connection actors after deadline expiry so none are orphaned.
+    // local
+    // !caps: !actors
+    fn kill_h3_conns(ps: Vec<Pid<H3Ctl>>) -> bool {
+        if ps.is_none() {
+            None
+        } else {
+            sup::exit_actor(head(ps), sym("kill"));
+            kill_h3_conns(tail(ps))
+        }
+    }
+
+    /// Wait (bounded by deadline) until every connection actor exits; kills survivors on expiry.
+    // local
+    // !caps: (!io !actors)
+    fn await_stops_kill(ps: Vec<Pid<H3Ctl>>, tag: i64, deadline: i64) -> bool {
+        let left = al_wrap(al_div(al_wrap((deadline - sys_time_ns())), 1000000));
+        if ps.is_none() {
+            true
+        } else if (left <= 0) {
+            kill_h3_conns(ps)
+        } else {
+            let __xar_msg = recv_timeout(left); // recv-match
+            match __xar_msg {
+                None => {
+                    kill_h3_conns(ps)
+                }
+                Some(__xar_m) => {
+                    if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+                        let p = head(tail(__xar_m));
+                        await_stops_kill(remove_pid(ps, p, None), tag, deadline)
+                    } else if (matches!(__xar_m, acr_h3::H3Ack::H3Ok(..)) && (|tg| (tg == tag))(__xar_m.tag)) {
+                        let tg = __xar_m.tag;
+                        await_stops_kill(ps, tag, deadline)
                     } else {
                         None
                     }
@@ -2343,6 +2447,21 @@ pub mod acr_h3 {
                     }
                     q::quic_listener_close(l);
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, conns.len()));
+                    sym("stopped")
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3StopDeadline(..)) {
+                    let reply = __xar_m.reply;
+                    let rtag = __xar_m.tag;
+                    let dl_ns = __xar_m.dl_ns;
+                    let tag2 = sys_time_ns();
+                    let rem = al_wrap((dl_ns - net::acr_monotonic_ns()));
+                    let cdl = al_wrap((sys_time_ns() + (if (rem > 0) { rem } else { 0 })));
+                    send_stops_dl(conns, tag2, dl_ns);
+                    let conns_ok = await_stops_kill(conns, tag2, cdl);
+                    let q_ok = close_quic_listener_bounded(l, dl_ns);
+                    send(
+                        reply,
+                        acr_h3::H3Ack::H3Ok(rtag, (if (al_truthy(&(conns_ok)) && al_truthy(&(q_ok))) { 1 } else { 0 }))
+                    );
                     sym("stopped")
                 } else {
                     None
@@ -2405,6 +2524,36 @@ pub mod acr_h3 {
                 match __xar_m {
                     acr_h3::H3Ack::H3Ok(tg, _) if (tg == tag) => {
                         true
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
+    /// Bounded deadline stop: bounds connection drain and quic-listener-close to monotonic dl-ns
+    /// with a 250 ms inner margin so the acceptor completes force-kill cleanup before the caller times out.
+    // !caps: (!io !actors)
+    pub fn acr_h3_stop_deadline(s: H3Server, dl_ns: i64) -> bool {
+        let now = net::acr_monotonic_ns();
+        let inner0 = al_wrap((dl_ns - 250000000));
+        let inner_dl = (if (inner0 > now) { inner0 } else { now });
+        let tag = now;
+        let ap = h3server_pid(s);
+        let me: Pid<H3Ack> = self_();
+        let rem_ms = al_wrap(al_div(al_wrap((dl_ns - now)), 1000000));
+        let wait_ms = (if (rem_ms > 0) { rem_ms } else { 0 });
+        send(ap, acr_h3::H3Ctl::H3StopDeadline(me, tag, inner_dl));
+        let __xar_msg = recv_timeout(wait_ms); // recv-match
+        match __xar_msg {
+            None => {
+                sup::exit_actor(ap, sym("kill"));
+                None
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_h3::H3Ack::H3Ok(tg, v) if (tg == tag) => {
+                        (v == 1)
                     }
                     _ => None
                 }
@@ -2610,6 +2759,11 @@ pub mod acr_h3 {
     // !caps: (!io !actors !fs-ro)
     pub fn acr_h3_connect(host: String, port: i64, cfg: q::Quicconfig, tmo: i64) -> Option<H3Client> {
         acr_h3_connect_qpack(host, port, cfg, tmo, 0, 0)
+    }
+
+    /// Return a copy of cl sending explicit RFC 9114 :authority (e.g. "host:port") on requests.
+    pub fn acr_h3_client_with_authority(cl: H3Client, authority: String) -> H3Client {
+        h3client_with_host(cl, authority)
     }
 
     /// Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.

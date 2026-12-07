@@ -4184,7 +4184,6 @@ func xaAirOptLDpPureSt(st any, nogcNotcP any) any {
 }
 
 // True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
-// local
 func xaAirOptLDpI64OpP(opnd any, valtbl any) any {
 	tg := xaAirVOpTag(opnd)
 	if alEq(tg, alSym("imm-i")) {

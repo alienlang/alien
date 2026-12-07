@@ -5686,6 +5686,7 @@ func xaAcrRtSchedActorStart() any {
 						},
 					},
 					[]any{alSym("sv"), alSym("ptr"), []any{alSym("alloca"), 48}},
+					[]any{alSym("ab"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
 					[]any{
 						alSym("sw0"),
 						alSym("i64"),
@@ -5871,12 +5872,14 @@ func xaAcrRtSchedActorStart() any {
 										},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("=="), alSym("argc"), 1},
-										[]any{alSym("set!"), alSym("args"), []any{alSym("call"), "rt_b_cons", alSym("v0"), []any{nil}}},
+										alSym("let"),
 										[]any{
-											alSym("let"),
-											[]any{[]any{alSym("v1"), alSym("val"), []any{nil}}},
+											[]any{alSym("v1"), alSym("val"), []any{nil}},
+											[]any{alSym("n"), alSym("i64"), []any{alSym("if"), []any{alSym("=="), alSym("argc"), 1}, 1, 2}},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("=="), alSym("n"), 2},
 											[]any{
 												alSym("if"),
 												[]any{alSym("!="), []any{alSym("and"), alSym("amsg"), 8}, 0},
@@ -5906,6 +5909,44 @@ func xaAcrRtSchedActorStart() any {
 													},
 												},
 											},
+										},
+										[]any{
+											alSym("if"),
+											[]any{
+												alSym("and"),
+												[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("fn")}, 7}, 4},
+												[]any{
+													alSym("=="),
+													[]any{
+														alSym("load"),
+														alSym("i64"),
+														[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("fn")}, 4}},
+														16,
+													},
+													alSym("n"),
+												},
+											},
+											[]any{
+												alSym("progn"),
+												[]any{alSym("store"), alSym("val"), []any{alSym("i64->ptr"), alSym("ab")}, 0, alSym("v0")},
+												[]any{alSym("store"), alSym("val"), []any{alSym("i64->ptr"), alSym("ab")}, 8, alSym("v1")},
+												[]any{
+													alSym("let"),
+													[]any{
+														[]any{
+															alSym("_r"),
+															alSym("val"),
+															[]any{alSym("call-rt"), "rt_call_clo", alSym("fn"), alSym("n"), alSym("ab")},
+														},
+													},
+													[]any{alSym("ret"), []any{nil}},
+												},
+											},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("=="), alSym("n"), 1},
+											[]any{alSym("set!"), alSym("args"), []any{alSym("call"), "rt_b_cons", alSym("v0"), []any{nil}}},
 											[]any{
 												alSym("let"),
 												[]any{[]any{alSym("tail1"), alSym("val"), []any{alSym("call"), "rt_b_cons", alSym("v1"), []any{nil}}}},

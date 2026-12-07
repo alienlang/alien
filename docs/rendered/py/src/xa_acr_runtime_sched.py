@@ -3734,6 +3734,7 @@ def xa_acr_rt_sched_actor_start():
                         [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc0"), 122888]], 0]
                     ],
                     [sym("sv"), sym("ptr"), [sym("alloca"), 48]],
+                    [sym("ab"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]],
                     [sym("sw0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 224]],
                     [sym("sw1"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 232]]
                 ],
@@ -3858,12 +3859,14 @@ def xa_acr_rt_sched_actor_start():
                                         ]
                                     ],
                                     [
-                                        sym("if"),
-                                        [sym("=="), sym("argc"), 1],
-                                        [sym("set!"), sym("args"), [sym("call"), "rt_b_cons", sym("v0"), [None]]],
+                                        sym("let"),
                                         [
-                                            sym("let"),
-                                            [[sym("v1"), sym("val"), [None]]],
+                                            [sym("v1"), sym("val"), [None]],
+                                            [sym("n"), sym("i64"), [sym("if"), [sym("=="), sym("argc"), 1], 1, 2]]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("n"), 2],
                                             [
                                                 sym("if"),
                                                 [sym("!="), [sym("and"), sym("amsg"), 8], 0],
@@ -3887,7 +3890,34 @@ def xa_acr_rt_sched_actor_start():
                                                     sym("v1"),
                                                     [sym("if"), [sym("=="), sym("w1"), 6], [sym("true")], [sym("i64->val"), sym("w1")]]
                                                 ]
+                                            ]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("and"),
+                                                [sym("=="), [sym("and"), [sym("val->i64"), sym("fn")], 7], 4],
+                                                [
+                                                    sym("=="),
+                                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("fn")], 4]], 16],
+                                                    sym("n")
+                                                ]
                                             ],
+                                            [
+                                                sym("progn"),
+                                                [sym("store"), sym("val"), [sym("i64->ptr"), sym("ab")], 0, sym("v0")],
+                                                [sym("store"), sym("val"), [sym("i64->ptr"), sym("ab")], 8, sym("v1")],
+                                                [
+                                                    sym("let"),
+                                                    [[sym("_r"), sym("val"), [sym("call-rt"), "rt_call_clo", sym("fn"), sym("n"), sym("ab")]]],
+                                                    [sym("ret"), [None]]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("n"), 1],
+                                            [sym("set!"), sym("args"), [sym("call"), "rt_b_cons", sym("v0"), [None]]],
                                             [
                                                 sym("let"),
                                                 [[sym("tail1"), sym("val"), [sym("call"), "rt_b_cons", sym("v1"), [None]]]],

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 99 fns, 2 structs | 22 effectful]
+# [Alien pure view (python) | 111 fns, 2 structs | 22 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -53,7 +53,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_parse
 
-# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 import acr_net as net
 
@@ -130,18 +130,26 @@ def acr_http_parse__ows_byte_p(b: int) -> bool:
 def acr_http_parse__ascii_lower(s: str) -> str:
     return bytes_ascii_downcase(s)
 
-# Advances index i past leading HTTP optional whitespace.
+# Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops).
 # local
 def acr_http_parse__trim_left_idx(s: str, i: int, n: int) -> int:
-    if ((i >= n) or (not al_truthy(acr_http_parse__ows_byte_p(al_at(s, i))))):
+    if ((i >= n) or
+        al_truthy((
+            lambda b:
+                (al_bool((b > 32)) or al_bool((not al_truthy(acr_http_parse__ows_byte_p(b)))))
+        )(al_at(s, i)))):
         return i
     else:
         return acr_http_parse__trim_left_idx(s, al_wrap((i + 1)), n)
 
-# Retreats index hi past trailing HTTP optional whitespace.
+# Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx).
 # local
 def acr_http_parse__trim_right_idx(s: str, lo: int, hi: int) -> int:
-    if ((hi <= lo) or (not al_truthy(acr_http_parse__ows_byte_p(al_at(s, al_wrap((hi - 1))))))):
+    if ((hi <= lo) or
+        al_truthy((
+            lambda b:
+                (al_bool((b > 32)) or al_bool((not al_truthy(acr_http_parse__ows_byte_p(b)))))
+        )(al_at(s, al_wrap((hi - 1)))))):
         return hi
     else:
         return acr_http_parse__trim_right_idx(s, lo, al_wrap((hi - 1)))
@@ -201,28 +209,43 @@ def acr_http_parse__hex_digit_val(b: int) -> int:
 def acr_http_parse__ctl_byte_p(b: int) -> bool:
     return ((al_bool((b < 32)) and al_bool((not al_num_eq(b, 9)))) or al_bool(al_num_eq(b, 127)))
 
-# Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
-# With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
-# adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+# Fast-path seven visible ASCII bytes at once (a bytes-u56-at word); anything else goes through the exact CTL
+# check. With all input high bits clear, neither subtracting 0x20 after setting the high bits nor adding 1 can
+# carry between byte lanes. The two tests require each lane to be in [32, 126].
 # local
 def acr_http_parse__visible_ascii_word_p(w: int) -> bool:
-    high = 2155905152
+    high = 36170086419038336
     return (
         al_bool(al_num_eq((w & high), 0)) and
         (
-            al_bool(al_num_eq((al_wrap(((w | high) - 538976288)) & high), high)) and
-            al_bool(al_num_eq((al_wrap((w + 16843009)) & high), 0))
+            al_bool(al_num_eq((al_wrap(((w | high) - 9042521604759584)) & high), high)) and
+            al_bool(al_num_eq((al_wrap((w + 282578800148737)) & high), 0))
         )
     )
 
-# Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
+# Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid). Fewer than seven bytes
+# left are first tested with the visible word ending at n: it may overlap bytes before i, but when it passes,
+# every byte left is visible, and when it fails the exact byte test decides.
 # local
 def acr_http_parse__no_ctl_loop(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
-    elif ((al_wrap((i + 4)) <= n) and
-        al_truthy(acr_http_parse__visible_ascii_word_p(bytes_u32_at(s, i)))):
-        return acr_http_parse__no_ctl_loop(s, al_wrap((i + 4)), n)
+    elif (al_wrap((i + 7)) <= n):
+        w = bytes_u56_at(s, i)
+        high = 36170086419038336
+        if (al_num_eq((w & high), 0) and
+            al_num_eq((al_wrap(((w | high) - 9042521604759584)) & high), high) and
+            al_num_eq((al_wrap((w + 282578800148737)) & high), 0)):
+            return acr_http_parse__no_ctl_loop(s, al_wrap((i + 7)), n)
+        else:
+            return (
+                acr_http_parse__no_ctl_loop(s, al_wrap((i + 1)), n)
+                if (not al_truthy(acr_http_parse__ctl_byte_p(al_at(s, i))))
+                else None
+            )
+    elif ((n >= 7) and
+        al_truthy(acr_http_parse__visible_ascii_word_p(bytes_u56_at(s, al_wrap((n - 7)))))):
+        return True
     elif al_truthy(acr_http_parse__ctl_byte_p(al_at(s, i))):
         return None
     else:
@@ -394,18 +417,34 @@ def acr_http_parse__format_status_line(code: int) -> str:
     else:
         return ("HTTP/1.1 " + str(code) + " " + acr_http_parse__status_reason(code) + "\r\n")
 
-# Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+# Folds A-Z onto a-z in every lane of w, a 7-byte word of ASCII bytes (high bits clear): adding 0x3F sets a
+# lane's high bit exactly when it is at least 0x41 and adding 0x25 exactly when it is above 0x5A, and no lane
+# carries into the next, so the lanes that differ there are the uppercase letters, which gain 0x20.
+# local
+def acr_http_parse__ascii_lower_word(w: int) -> int:
+    return (w | (((al_wrap((w + 17802464409370431)) ^ al_wrap((w + 10455415605503269))) & 36170086419038336) >> 2))
+
+# Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target, 7 bytes at a time while
+# the raw bytes are ASCII (only A-Z fold, as in the byte step).
 # local
 def acr_http_parse__eq_ci_slice_loop(raw: str, lo: int, target: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
+    elif ((al_wrap((i + 7)) <= n) and
+        al_num_eq((bytes_u56_at(raw, al_wrap((lo + i))) & 36170086419038336), 0)):
+        return (
+            acr_http_parse__eq_ci_slice_loop(raw, lo, target, al_wrap((i + 7)), n)
+            if al_num_eq(acr_http_parse__ascii_lower_word(bytes_u56_at(raw, al_wrap((lo + i)))), bytes_u56_at(target, i))
+            else None
+        )
     else:
         b0 = al_at(raw, al_wrap((lo + i)))
         b = (al_wrap((b0 + 32)) if ((b0 >= 65) and (b0 <= 90)) else b0)
-        if al_num_eq(b, al_at(target, i)):
-            return acr_http_parse__eq_ci_slice_loop(raw, lo, target, al_wrap((i + 1)), n)
-        else:
-            return None
+        return (
+            acr_http_parse__eq_ci_slice_loop(raw, lo, target, al_wrap((i + 1)), n)
+            if al_num_eq(b, al_at(target, i))
+            else None
+        )
 
 # Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
 # local
@@ -1580,13 +1619,16 @@ def acr_http_parse__http_read_exact_body(fd: int, buf: str, want: int, timeout_m
 def acr_http_parse__http_read_chunked(fd: int, buf: str, max_body: int, timeout_ms: int) -> AcrHttpParse__RdRes:
     return acr_http_parse__read_chunked_loop(fd, buf, max_body, timeout_ms, 0, None)
 
-# Request result carries a cursor into the unread buffer and whether the complete head can be reused.
-type AcrHttpParse__TcpReq = tuple[str, str, AcrHttpParse__HttpParseReq | None, str, int, bool]
+# Request result #(tag detail req buf cursor reusable memo): a cursor into the unread buffer and whether the
+# complete head can be reused. A head delta result (delta-tcp-request) names in detail the field it changed and
+# keeps in memo the bytes of buf around that field's value: everything through its colon, and everything from the
+# CR ending its line (nil otherwise).
+type AcrHttpParse__TcpReq = tuple[str, str, AcrHttpParse__HttpParseReq | None, str, int, bool, tuple[str, str] | None]
 
 # Reports a framing failure without retaining the rejected input.
 # local
 def acr_http_parse__tcp_req_error(tag: str, detail: str) -> AcrHttpParse__TcpReq:
-    return [tag, detail, None, "", 0, None]
+    return [tag, detail, None, "", 0, None, None]
 
 # Resolves framing before reading a request body. An empty field still counts as present.
 # local
@@ -1708,12 +1750,193 @@ def acr_http_parse__parse_tcp_request(fd: int, raw: str, base: int, end: int, rd
                     )
                     if (not al_truthy(framed))
                     else None
-                )
+                ),
+                None
             ]
+
+# Length of the common prefix of a and b, scanning from i up to n (at most both lengths), 7 bytes at a time.
+# local
+def acr_http_parse__common_prefix_len(a: str, b: str, i: int, n: int) -> int:
+    if ((al_wrap((i + 7)) <= n) and al_num_eq(bytes_u56_at(a, i), bytes_u56_at(b, i))):
+        return acr_http_parse__common_prefix_len(a, b, al_wrap((i + 7)), n)
+    elif ((i < n) and al_num_eq(al_at(a, i), al_at(b, i))):
+        return acr_http_parse__common_prefix_len(a, b, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# Length of the common suffix of a[..ae) and b[..be), counting from j matched bytes up to m, 7 bytes at a time.
+# local
+def acr_http_parse__common_suffix_len(a: str, ae: int, b: str, be: int, j: int, m: int) -> int:
+    if ((al_wrap((j + 7)) <= m) and
+        al_num_eq(bytes_u56_at(a, al_wrap((ae - al_wrap((j + 7))))), bytes_u56_at(b, al_wrap((be - al_wrap((j + 7))))))):
+        return acr_http_parse__common_suffix_len(a, ae, b, be, al_wrap((j + 7)), m)
+    elif ((j < m) and
+        al_num_eq(al_at(a, al_wrap((ae - al_wrap((j + 1))))), al_at(b, al_wrap((be - al_wrap((j + 1))))))):
+        return acr_http_parse__common_suffix_len(a, ae, b, be, al_wrap((j + 1)), m)
+    else:
+        return j
+
+# Start of the CRLF-terminated line of w that holds offset p, walking lines from pos.
+# local
+def acr_http_parse__field_line_start(w: str, pos: int, p: int) -> int:
+    cr = bytes_find_byte(w, pos, 13)
+    if ((cr < 0) or (cr >= p)):
+        return pos
+    else:
+        return acr_http_parse__field_line_start(w, al_wrap((cr + 2)), p)
+
+# Field names whose values drive Host validation, body framing or connection reuse: a head that changes one
+# of them always takes the full parse.
+# local
+def acr_http_parse__framing_field_p(k: str) -> bool:
+    __xar_case_k = al_len(k)
+    if al_equal(__xar_case_k, 4):
+        return al_equal(k, "host")
+    elif al_equal(__xar_case_k, 10):
+        return al_equal(k, "connection")
+    elif al_equal(__xar_case_k, 14):
+        return al_equal(k, "content-length")
+    elif al_equal(__xar_case_k, 17):
+        return al_equal(k, "transfer-encoding")
+    else:
+        return None
+
+# The lowercase name of field raw[lo..hi): memo, the name the previous delta changed, when it matches (the match
+# folds only A-Z onto memo's lowercase token bytes, so it proves token syntax), else the parsed name.
+# local
+def acr_http_parse__delta_field_name(raw: str, lo: int, hi: int, memo: str) -> str | None:
+    if ((al_len(memo) > 0) and al_truthy(acr_http_parse__eq_ci_slice_p(raw, lo, hi, memo))):
+        return memo
+    else:
+        return acr_http_parse__parse_header_name(raw, lo, hi)
+
+# The previous field value of k when head w holds it on exactly one line, whose trimmed value is w[lo..hi): a
+# repeated field has a merged value longer than any one line's, and a Set-Cookie list is not a string.
+# local
+def acr_http_parse__single_field_value(hdrs: AcrHttpParse__HttpHeaders, k: str, w: str, lo: int, hi: int) -> str | None:
+    pv = hdrs.get(k)
+    if (stringp(pv) and
+        al_num_eq(al_len(pv), al_wrap((hi - lo))) and
+        al_truthy(string_eq_at(w, lo, pv))):
+        return pv
+    else:
+        return None
+
+# The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
+# the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
+# TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
+# a request the parser itself built.
+# local
+def acr_http_parse__delta_result(chunk: str, rr: AcrHttpParse__TcpReq, hdrs: AcrHttpParse__HttpHeaders, k: str, vlo0: int, nel: int, memo: tuple[str, str]) -> AcrHttpParse__TcpReq | None:
+    req = al_at(rr, 2)
+    vlo = acr_http_parse__trim_left_idx(chunk, vlo0, nel)
+    vhi = acr_http_parse__trim_right_idx(chunk, vlo, nel)
+    if (req is None):
+        return None
+    else:
+        return [
+            sym("ok"),
+            k,
+            map_put(req, sym(":headers"), map_put(hdrs, k, (al_sub(chunk, vlo, vhi) if (vlo < vhi) else ""))),
+            chunk,
+            al_len(chunk),
+            True,
+            memo
+        ]
+
+# The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
+# the request of rr, or nil when k is a framing field or does not occur exactly once in w.
+# local
+def acr_http_parse__delta_field_result(chunk: str, w: str, rr: AcrHttpParse__TcpReq, k: str, colon: int, eol: int, nel: int) -> AcrHttpParse__TcpReq | None:
+    req = al_at(rr, 2)
+    hdrs = (
+        None
+        if ((req is None) or al_truthy(acr_http_parse__framing_field_p(k)))
+        else req.get(sym(":headers"))
+    )
+    ovlo = acr_http_parse__trim_left_idx(w, al_wrap((colon + 1)), eol)
+    if ((req is None) or
+        (hdrs is None) or
+        (acr_http_parse__single_field_value(hdrs, k, w, ovlo, acr_http_parse__trim_right_idx(w, ovlo, eol)) is None)):
+        return None
+    else:
+        return acr_http_parse__delta_result(chunk, rr, hdrs, k, al_wrap((colon + 1)), nel, cons(al_sub(chunk, 0, al_wrap((colon + 1))), al_sub(chunk, nel, al_len(chunk))))
+
+# The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
+# changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
+# when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
+# local
+def acr_http_parse__memo_delta_request(chunk: str, w: str, rr: AcrHttpParse__TcpReq, memo: tuple[str, str]) -> AcrHttpParse__TcpReq | None:
+    cn = al_len(chunk)
+    pre = memo[0]
+    vlo = al_len(pre)
+    nel = al_wrap((cn - al_len(memo[1])))
+    req = al_at(rr, 2)
+    if (not ((not (req is None)) and
+        (cn <= 256) and
+        (vlo <= nel) and
+        al_truthy(string_eq_at(chunk, nel, memo[1])) and
+        al_truthy(string_eq_at(chunk, 0, pre)))):
+        return None
+    elif (al_num_eq(cn, al_len(w)) and
+        al_num_eq(acr_http_parse__common_prefix_len(chunk, w, vlo, nel), nel)):
+        return rr
+    elif al_truthy(acr_http_parse__no_ctl_loop(chunk, vlo, nel)):
+        return acr_http_parse__delta_result(chunk, rr, req.get(sym(":headers")), al_at(rr, 1), vlo, nel, memo)
+    else:
+        return None
+
+# The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
+# the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
+# field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
+# request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
+# local
+def acr_http_parse__delta_tcp_request(chunk: str, w: str, rr: AcrHttpParse__TcpReq, p: int) -> AcrHttpParse__TcpReq | None:
+    cn = al_len(chunk)
+    wn = al_len(w)
+    s = acr_http_parse__common_suffix_len(w, wn, chunk, cn, 0, al_wrap(((cn if (cn < wn) else wn) - p)))
+    rl_end = string_find(w, "\r\n", 0)
+    pos = acr_http_parse__field_line_start(w, al_wrap((rl_end + 2)), p)
+    eol = bytes_find_byte(w, pos, 13)
+    colon = (bytes_find_byte_in(w, pos, eol, 58) if (eol > pos) else -1)
+    nel = al_wrap((eol + al_wrap((cn - wn))))
+    if (not ((cn <= 256) and
+        (rl_end >= 0) and
+        (colon > pos) and
+        (colon < p) and
+        (al_wrap((wn - s)) <= eol) and
+        al_truthy(acr_http_parse__no_ctl_loop(chunk, al_wrap((colon + 1)), nel)))):
+        return None
+    else:
+        k = acr_http_parse__delta_field_name(chunk, pos, colon, al_at(rr, 1))
+        if (k is None):
+            return None
+        else:
+            return acr_http_parse__delta_field_result(chunk, w, rr, k, colon, eol, nel)
+
+# The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
+# parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
+# changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
+# max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
+# false) is nil, so a caller that skips that check still falls back to the full parse.
+def acr_http_parse__repeat_http_request(chunk: str, w: str, rr: AcrHttpParse__TcpReq) -> AcrHttpParse__TcpReq | None:
+    if (not al_truthy(al_at(rr, 5))):
+        return None
+    else:
+        memo = al_at(rr, 6)
+        mr = (None if (memo is None) else acr_http_parse__memo_delta_request(chunk, w, rr, memo))
+        if (not (mr is None)):
+            return mr
+        elif al_equal(chunk, w):
+            return rr
+        else:
+            cn = al_len(chunk)
+            wn = al_len(w)
+            return acr_http_parse__delta_tcp_request(chunk, w, rr, acr_http_parse__common_prefix_len(chunk, w, 0, (cn if (cn < wn) else wn)))
 
 # A placeholder previous result for a connection's first request: no template request.
 def acr_http_parse__no_prev_req() -> AcrHttpParse__TcpReq:
-    return [sym("none"), "", None, "", 0, None]
+    return [sym("none"), "", None, "", 0, None, None]
 
 # read-http-request with the connection limits passed directly (no record to check per request) and prev, the
 # previous result this function returned on the same connection (no-prev-req for the first): the new record

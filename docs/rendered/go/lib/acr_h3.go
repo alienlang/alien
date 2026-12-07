@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 130 fns, 12 structs | 43 effectful]
-// effects: spawn=6
+// [Alien pure view (go) | 136 fns, 12 structs | 48 effectful]
+// effects: spawn=7
 package acr_h3
 
 // Alien semantics helpers used below
@@ -212,7 +212,11 @@ func alSliceHeadOpt[T any](xs []T) *T {
 
 // module acr_h3
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+
+// import acr_net as net
+
+// import acr_supervisor as sup
 
 // import acr_quic as q
 
@@ -600,6 +604,14 @@ type H3Stop struct {
 }
 
 func (H3Stop) isH3Ctl() {}
+
+type H3StopDeadline struct {
+	Reply AlPid[H3Ack]
+	Tag int64
+	DlNs int64
+}
+
+func (H3StopDeadline) isH3Ctl() {}
 
 type H3GoawaySeen struct {
 	Id int64
@@ -2642,6 +2654,29 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			send(reply, H3Ok{Tag: rtag, V: goaway})
 			return alSym("stopped")
 		}
+		if __xar_v, ok := __xar_m.(H3StopDeadline); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			dlNs := __xar_v.DlNs
+			_ = dlNs
+			goaway := func() any { if (maxBidi < 0) { return 0 }; return alWrap((maxBidi + 4)) }()
+			rem := alWrap((dlNs - net.acrMonotonicNs()))
+			span := func() any {
+				if (rem <= 0) {
+					return 0
+				} else if (rem < 5000000000) {
+					return rem
+				} else {
+					return 5000000000
+				}
+			}()
+			q.quicStreamSend(c, ctlSid, h3EncodeFrame(H3Goaway{Id: goaway}), nil)
+			connDrain(c, active, alWrap((sysTimeNs() + span)), bud)
+			send(reply, H3Ok{Tag: rtag, V: goaway})
+			return alSym("stopped")
+		}
 		if _, ok := __xar_m.(H3GoawaySeen); ok {
 			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx)
 		}
@@ -2688,6 +2723,54 @@ func sendStops(ps []AlPid[H3Ctl], tag int64) bool {
 	}
 }
 
+// Ask every connection actor to shut down within dl-ns, all at once.
+// local
+// !caps: !actors
+func sendStopsDl(ps []AlPid[H3Ctl], tag int64, dlNs int64) bool {
+	if (ps == nil) {
+		return true
+	} else {
+		send(alHead(ps), H3StopDeadline{Reply: self(), Tag: tag, DlNs: dlNs})
+		return sendStopsDl(alTail(ps), tag, dlNs)
+	}
+}
+
+// Run live acr_quic's 60 s quic-listener-close inside a spawned bounded-wait helper clipped to dl-ns.
+// Kills the wait helper on timeout and returns nil so callers report ShutdownDeadlineExpired.
+// local
+// !caps: (!io !actors)
+func closeQuicListenerBounded(l q.Quiclistener, dlNs int64) bool {
+	tag := net.acrMonotonicNs()
+	var me AlPid[H3Ack] = self()
+	helper := spawn(
+		func() bool {
+			ok := q.quicListenerClose(l)
+			send(me, H3Ok{Tag: tag, V: func() any { if alTruthy(ok) { return 1 }; return 0 }()})
+			return ok
+		},
+		nil,
+	)
+	remMs := alWrap(alDiv(alWrap((dlNs - net.acrMonotonicNs())), 1000000))
+	waitMs := func() any { if (remMs > 0) { return remMs }; return 0 }()
+	__xar_msg := alRecvTimeout(waitMs) // recv-match
+	if __xar_msg == nil {
+		sup.exitActor(helper, alSym("kill"))
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(H3Ok); ok {
+			tg := __xar_v.Tag
+			_ = tg
+			v := __xar_v.V
+			_ = v
+			if (tg == tag) {
+				return (v == 1)
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
 // Wait (bounded by deadline) until every connection actor acknowledged or exited.
 // local
 // !caps: (!io !actors)
@@ -2714,6 +2797,53 @@ func awaitStops(ps []AlPid[H3Ctl], tag int64, deadline int64) bool {
 				_ = tg
 				if (tg == tag) {
 					return awaitStops(ps, tag, deadline)
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Force-kill surviving H3 connection actors after deadline expiry so none are orphaned.
+// local
+// !caps: !actors
+func killH3Conns(ps []AlPid[H3Ctl]) bool {
+	if (ps == nil) {
+		return nil
+	} else {
+		sup.exitActor(alHead(ps), alSym("kill"))
+		return killH3Conns(alTail(ps))
+	}
+}
+
+// Wait (bounded by deadline) until every connection actor exits; kills survivors on expiry.
+// local
+// !caps: (!io !actors)
+func awaitStopsKill(ps []AlPid[H3Ctl], tag int64, deadline int64) bool {
+	left := alWrap(alDiv(alWrap((deadline - sysTimeNs())), 1000000))
+	if (ps == nil) {
+		return true
+	} else if (left <= 0) {
+		return killH3Conns(ps)
+	} else {
+		__xar_msg := alRecvTimeout(left) // recv-match
+		if __xar_msg == nil {
+			return killH3Conns(ps)
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				return awaitStopsKill(removePid(ps, p, nil), tag, deadline)
+			}
+			if __xar_v, ok := __xar_m.(H3Ok); ok {
+				tg := __xar_v.Tag
+				_ = tg
+				if (tg == tag) {
+					return awaitStopsKill(ps, tag, deadline)
 				}
 			}
 			panic("non-exhaustive")
@@ -2781,6 +2911,25 @@ func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, c
 			}
 			q.quicListenerClose(l)
 			send(reply, H3Ok{Tag: rtag, V: alLen(conns)})
+			return alSym("stopped")
+		}
+		if __xar_v, ok := __xar_m.(H3StopDeadline); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			dlNs := __xar_v.DlNs
+			_ = dlNs
+			tag2 := sysTimeNs()
+			rem := alWrap((dlNs - net.acrMonotonicNs()))
+			cdl := alWrap((sysTimeNs() + func() any { if (rem > 0) { return rem }; return 0 }()))
+			sendStopsDl(conns, tag2, dlNs)
+			connsOk := awaitStopsKill(conns, tag2, cdl)
+			qOk := closeQuicListenerBounded(l, dlNs)
+			send(
+				reply,
+				H3Ok{Tag: rtag, V: func() any { if (alTruthy(connsOk) && alTruthy(qOk)) { return 1 }; return 0 }()},
+			)
 			return alSym("stopped")
 		}
 		panic("non-exhaustive")
@@ -2858,6 +3007,38 @@ func acrH3Stop(s H3Server) bool {
 			_ = tg
 			if (tg == tag) {
 				return true
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Bounded deadline stop: bounds connection drain and quic-listener-close to monotonic dl-ns
+// with a 250 ms inner margin so the acceptor completes force-kill cleanup before the caller times out.
+// !caps: (!io !actors)
+func acrH3StopDeadline(s H3Server, dlNs int64) bool {
+	now := net.acrMonotonicNs()
+	inner0 := alWrap((dlNs - 250000000))
+	innerDl := func() any { if (inner0 > now) { return inner0 }; return now }()
+	tag := now
+	ap := h3serverPid(s)
+	var me AlPid[H3Ack] = self()
+	remMs := alWrap(alDiv(alWrap((dlNs - now)), 1000000))
+	waitMs := func() any { if (remMs > 0) { return remMs }; return 0 }()
+	send(ap, H3StopDeadline{Reply: me, Tag: tag, DlNs: innerDl})
+	__xar_msg := alRecvTimeout(waitMs) // recv-match
+	if __xar_msg == nil {
+		sup.exitActor(ap, alSym("kill"))
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(H3Ok); ok {
+			tg := __xar_v.Tag
+			_ = tg
+			v := __xar_v.V
+			_ = v
+			if (tg == tag) {
+				return (v == 1)
 			}
 		}
 		panic("non-exhaustive")
@@ -3151,6 +3332,11 @@ func acrH3ConnectQpack(host string, port int64, cfg q.Quicconfig, tmo int64, qpa
 // !caps: (!io !actors !fs-ro)
 func acrH3Connect(host string, port int64, cfg q.Quicconfig, tmo int64) *H3Client {
 	return acrH3ConnectQpack(host, port, cfg, tmo, 0, 0)
+}
+
+// Return a copy of cl sending explicit RFC 9114 :authority (e.g. "host:port") on requests.
+func acrH3ClientWithAuthority(cl H3Client, authority string) H3Client {
+	return h3clientWithHost(cl, authority)
 }
 
 // Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.

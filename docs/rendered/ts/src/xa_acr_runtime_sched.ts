@@ -3790,6 +3790,7 @@ function xaAcrRtSchedActorStart(): unknown {
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc0"), 122888n]], 0n]
           ],
           [sym("sv"), sym("ptr"), [sym("alloca"), 48n]],
+          [sym("ab"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16n]]],
           [sym("sw0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 224n]],
           [sym("sw1"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 232n]]
         ],
@@ -3914,12 +3915,14 @@ function xaAcrRtSchedActorStart(): unknown {
                     ]
                   ],
                   [
-                    sym("if"),
-                    [sym("=="), sym("argc"), 1n],
-                    [sym("set!"), sym("args"), [sym("call"), "rt_b_cons", sym("v0"), [null]]],
+                    sym("let"),
                     [
-                      sym("let"),
-                      [[sym("v1"), sym("val"), [null]]],
+                      [sym("v1"), sym("val"), [null]],
+                      [sym("n"), sym("i64"), [sym("if"), [sym("=="), sym("argc"), 1n], 1n, 2n]]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("=="), sym("n"), 2n],
                       [
                         sym("if"),
                         [sym("!="), [sym("and"), sym("amsg"), 8n], 0n],
@@ -3943,7 +3946,34 @@ function xaAcrRtSchedActorStart(): unknown {
                           sym("v1"),
                           [sym("if"), [sym("=="), sym("w1"), 6n], [sym("true")], [sym("i64->val"), sym("w1")]]
                         ]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [
+                        sym("and"),
+                        [sym("=="), [sym("and"), [sym("val->i64"), sym("fn")], 7n], 4n],
+                        [
+                          sym("=="),
+                          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("fn")], 4n]], 16n],
+                          sym("n")
+                        ]
                       ],
+                      [
+                        sym("progn"),
+                        [sym("store"), sym("val"), [sym("i64->ptr"), sym("ab")], 0n, sym("v0")],
+                        [sym("store"), sym("val"), [sym("i64->ptr"), sym("ab")], 8n, sym("v1")],
+                        [
+                          sym("let"),
+                          [[sym("_r"), sym("val"), [sym("call-rt"), "rt_call_clo", sym("fn"), sym("n"), sym("ab")]]],
+                          [sym("ret"), [null]]
+                        ]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("=="), sym("n"), 1n],
+                      [sym("set!"), sym("args"), [sym("call"), "rt_b_cons", sym("v0"), [null]]],
                       [
                         sym("let"),
                         [[sym("tail1"), sym("val"), [sym("call"), "rt_b_cons", sym("v1"), [null]]]],

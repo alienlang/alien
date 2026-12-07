@@ -747,13 +747,15 @@
           (funcall (Route-handler r) req)
           (route-dispatch-loop routes (cdr dynamic) req method path exact)))))
 
-  ;; Builds a typed handler with constant-time exact lookup and declaration-order fallback.
+  ;; Builds a typed handler with constant-time exact lookup and declaration-order fallback. The closures declare no
+  ;; result type: each branch returns a route handler's HttpHandlerOut or a 404 HttpResp, so the result needs no
+  ;; second runtime check on every request.
   (def (acr-http-router-typed !e) ((routes (list (Route !e)))) -> (fn (HttpReq) HttpHandlerOut !e) (!io !actors !e)
     (if (and (not (null routes)) (null (cdr routes)) (not (Route-prefix (car routes))))
       ;; A one-entry exact table needs no hashing or route index indirection; its wildcard test is decided once.
       (let* ((r (car routes)) (method (Route-method r)) (path (Route-path r)) (action (Route-handler r))
              (any-method (equal method "*")))
-        (lambda ((req HttpReq)) -> HttpHandlerOut
+        (lambda ((req HttpReq))
           (match req
             ((record (:method m) (:path p) &open)
              (if (and (or any-method (equal method m)) (equal path p))
@@ -763,7 +765,7 @@
              (exact (car table))
              (dynamic (cdr table))
              ((entries (vec (Route !e))) (apply vec routes)))
-        (lambda ((req HttpReq)) -> HttpHandlerOut
+        (lambda ((req HttpReq))
           (match req
             ((record (:method method) (:path path) &open)
               (let ((hit
@@ -849,7 +851,21 @@
   ;; Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
   ;; takes the same tables statically.
   (def (acr-http-router r) ((routes (list r))) -> (fn (HttpReq) HttpHandlerOut) (!io !actors !dyn)
-    (acr-http-router-typed (legacy-routes routes nil)))
+    (let ((table (legacy-routes routes nil)))
+      (if (and (not (null table)) (null (cdr table)) (not (Route-prefix (car table))))
+        (legacy-exact-router (car table))
+        (acr-http-router-typed table))))
+
+  ;; Dispatches the one exact route of a legacy table. Like wrap-legacy-handler, whose closure it calls, this
+  ;; dynamic adapter takes the request unchecked: the connection loops pass the record the parser built, so a
+  ;; legacy route pays no request record check on every request.
+  (def- legacy-exact-router ((r LegacyRoute)) -> (fn (HttpReq) HttpHandlerOut) !dyn
+    (let* ((method (Route-method r)) (path (Route-path r)) (action (Route-handler r))
+           (any-method (equal method "*")))
+      (lambda (req)
+        (if (and (or any-method (equal method (get req ':method))) (equal path (get req ':path)))
+          (funcall action req)
+          (acr-http-text 404 "Not Found")))))
 
   ;; ---------------------------------------------------------------------------
   ;; Server Connection Actor, Reaper & Supervised Listener
@@ -940,10 +956,10 @@
                 ((serve-response fd resp t head-p wr-tmo) cache)
                 (t nil))))))))
 
-  ;; Only byte-identical, standalone GET/HEAD heads reuse a parse: rr is that parse's result, whose request the
-  ;; parser built and which rides in the result tuple, so repeating it checks no record again. A miss passes the
-  ;; complete read to the strict parser, including partial heads and pipeline suffixes. The response cache is
-  ;; independent.
+  ;; Only standalone GET/HEAD heads reuse a parse: rr is that parse's result, whose request the parser built and
+  ;; which rides in the result tuple, so repeating it checks no record again. A byte-identical head reuses rr and a
+  ;; head changing one field value derives its result from rr (repeat-http-request); any other read, including
+  ;; partial heads and pipeline suffixes, goes to the strict parser. The response cache is independent.
   (def- (conn-serve-repeated v !e) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
                                     (rem-reqs i64) (wire str) (rr TcpReq) (head-p bool)
                                     (want i64) (rd-tmo i64) (wr-tmo i64) (cache WireCache)) -> sym (!io !actors !e)
@@ -952,11 +968,15 @@
       (cond
         ((null chunk) 'timeout)
         ((fx= (len chunk) 0) 'eof)
-        ((and (fx> rem-reqs 1) (not (null req)) (equal chunk wire))
-         (if-some (next (serve-keep-alive fd handler req head-p wr-tmo cache))
-           (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) wire rr head-p want rd-tmo wr-tmo next)
-           'done))
-        (t (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache rr)))))
+        ((or (fx<= rem-reqs 1) (null req)) (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache rr))
+        (t
+         (let* ((nrr (repeat-http-request chunk wire rr))
+                (nreq (if (null nrr) nil (at nrr 2))))
+           (if (or (null nrr) (null nreq)) (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache rr)
+             (if-some (next (serve-keep-alive fd handler nreq head-p wr-tmo cache))
+               (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) (if (eq nrr rr) wire chunk) nrr head-p want
+                 rd-tmo wr-tmo next)
+               'done)))))))
 
   ;; Serves sequential requests, retaining an unread pipeline suffix via its cursor. prev is the previous parse
   ;; on the connection, the template of the next request record (no-prev-req before the first).

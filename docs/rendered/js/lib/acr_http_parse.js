@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 99 fns, 2 structs | 22 effectful]
+// [Alien pure view (js) | 111 fns, 2 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
@@ -66,7 +66,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 // import acr_net as net
 
@@ -131,22 +131,30 @@ function acr_http_parse__asciiLower(s) {
   return bytesAsciiDowncase(s);
 }
 
-/** Advances index i past leading HTTP optional whitespace. */
+/** Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops). */
 // local
 /** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function acr_http_parse__trimLeftIdx(s, i, n) {
-  if (((i >= n) || (!(al_truthy(acr_http_parse__owsByteP(al_at(s, i))))))) {
+  if (((i >= n) ||
+    al_truthy((() => {
+      const b = al_at(s, i);
+      return (al_bool((b > 32n)) || al_bool((!al_truthy(acr_http_parse__owsByteP(b)))));
+    })()))) {
     return i;
   } else {
     return acr_http_parse__trimLeftIdx(s, al_wrap((i + 1n)), n);
   }
 }
 
-/** Retreats index hi past trailing HTTP optional whitespace. */
+/** Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx). */
 // local
 /** @param {string} s @param {bigint} lo @param {bigint} hi @returns {bigint} */
 function acr_http_parse__trimRightIdx(s, lo, hi) {
-  if (((hi <= lo) || (!(al_truthy(acr_http_parse__owsByteP(al_at(s, al_wrap((hi - 1n))))))))) {
+  if (((hi <= lo) ||
+    al_truthy((() => {
+      const b = al_at(s, al_wrap((hi - 1n)));
+      return (al_bool((b > 32n)) || al_bool((!al_truthy(acr_http_parse__owsByteP(b)))));
+    })()))) {
     return hi;
   } else {
     return acr_http_parse__trimRightIdx(s, lo, al_wrap((hi - 1n)));
@@ -227,31 +235,49 @@ function acr_http_parse__ctlByteP(b) {
 }
 
 /**
- * Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
- * With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
- * adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+ * Fast-path seven visible ASCII bytes at once (a bytes-u56-at word); anything else goes through the exact CTL
+ * check. With all input high bits clear, neither subtracting 0x20 after setting the high bits nor adding 1 can
+ * carry between byte lanes. The two tests require each lane to be in [32, 126].
  */
 // local
 /** @param {bigint} w @returns {boolean} */
 function acr_http_parse__visibleAsciiWordP(w) {
-  const high = 2155905152n;
+  const high = 36170086419038336n;
   return (
     al_bool(((w & high) === 0n)) &&
     (
-      al_bool(((al_wrap(((w | high) - 538976288n)) & high) === high)) &&
-      al_bool(((al_wrap((w + 16843009n)) & high) === 0n))
+      al_bool(((al_wrap(((w | high) - 9042521604759584n)) & high) === high)) &&
+      al_bool(((al_wrap((w + 282578800148737n)) & high) === 0n))
     )
   );
 }
 
-/** Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid). */
+/**
+ * Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid). Fewer than seven bytes
+ * left are first tested with the visible word ending at n: it may overlap bytes before i, but when it passes,
+ * every byte left is visible, and when it fails the exact byte test decides.
+ */
 // local
 /** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
 function acr_http_parse__noCtlLoop(s, i, n) {
   if ((i >= n)) {
     return true;
-  } else if (((al_wrap((i + 4n)) <= n) && al_truthy(acr_http_parse__visibleAsciiWordP(bytesU32At(s, i))))) {
-    return acr_http_parse__noCtlLoop(s, al_wrap((i + 4n)), n);
+  } else if ((al_wrap((i + 7n)) <= n)) {
+    const w = bytesU56At(s, i);
+    const high = 36170086419038336n;
+    if ((((w & high) === 0n) &&
+      ((al_wrap(((w | high) - 9042521604759584n)) & high) === high) &&
+      ((al_wrap((w + 282578800148737n)) & high) === 0n))) {
+      return acr_http_parse__noCtlLoop(s, al_wrap((i + 7n)), n);
+    } else {
+      return (
+        (!(al_truthy(acr_http_parse__ctlByteP(al_at(s, i)))))
+          ? acr_http_parse__noCtlLoop(s, al_wrap((i + 1n)), n)
+          : null
+      );
+    }
+  } else if (((n >= 7n) && al_truthy(acr_http_parse__visibleAsciiWordP(bytesU56At(s, al_wrap((n - 7n))))))) {
+    return true;
   } else if (al_truthy(acr_http_parse__ctlByteP(al_at(s, i)))) {
     return null;
   } else {
@@ -544,20 +570,40 @@ function acr_http_parse__formatStatusLine(code) {
   }
 }
 
-/** Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target. */
+/**
+ * Folds A-Z onto a-z in every lane of w, a 7-byte word of ASCII bytes (high bits clear): adding 0x3F sets a
+ * lane's high bit exactly when it is at least 0x41 and adding 0x25 exactly when it is above 0x5A, and no lane
+ * carries into the next, so the lanes that differ there are the uppercase letters, which gain 0x20.
+ */
+// local
+/** @param {bigint} w @returns {bigint} */
+function acr_http_parse__asciiLowerWord(w) {
+  return (w | (((al_wrap((w + 17802464409370431n)) ^ al_wrap((w + 10455415605503269n))) & 36170086419038336n) >> 2n));
+}
+
+/**
+ * Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target, 7 bytes at a time while
+ * the raw bytes are ASCII (only A-Z fold, as in the byte step).
+ */
 // local
 /** @param {string} raw @param {bigint} lo @param {string} target @param {bigint} i @param {bigint} n @returns {boolean} */
 function acr_http_parse__eqCiSliceLoop(raw, lo, target, i, n) {
   if ((i >= n)) {
     return true;
+  } else if (((al_wrap((i + 7n)) <= n) && ((bytesU56At(raw, al_wrap((lo + i))) & 36170086419038336n) === 0n))) {
+    return (
+      (acr_http_parse__asciiLowerWord(bytesU56At(raw, al_wrap((lo + i)))) === bytesU56At(target, i))
+        ? acr_http_parse__eqCiSliceLoop(raw, lo, target, al_wrap((i + 7n)), n)
+        : null
+    );
   } else {
     const b0 = al_at(raw, al_wrap((lo + i)));
     const b = (((b0 >= 65n) && (b0 <= 90n)) ? al_wrap((b0 + 32n)) : b0);
-    if ((b === al_at(target, i))) {
-      return acr_http_parse__eqCiSliceLoop(raw, lo, target, al_wrap((i + 1n)), n);
-    } else {
-      return null;
-    }
+    return (
+      (b === al_at(target, i))
+        ? acr_http_parse__eqCiSliceLoop(raw, lo, target, al_wrap((i + 1n)), n)
+        : null
+    );
   }
 }
 
@@ -2039,14 +2085,19 @@ function acr_http_parse__httpReadChunked(fd, buf, maxBody, timeoutMs) {
   return acr_http_parse__readChunkedLoop(fd, buf, maxBody, timeoutMs, 0n, null);
 }
 
-/** Request result carries a cursor into the unread buffer and whether the complete head can be reused. */
-/** @typedef {[string, string, (AcrHttpParse__HttpParseReq | null), string, bigint, boolean]} AcrHttpParse__TcpReq */
+/**
+ * Request result #(tag detail req buf cursor reusable memo): a cursor into the unread buffer and whether the
+ * complete head can be reused. A head delta result (delta-tcp-request) names in detail the field it changed and
+ * keeps in memo the bytes of buf around that field's value: everything through its colon, and everything from the
+ * CR ending its line (nil otherwise).
+ */
+/** @typedef {[string, string, (AcrHttpParse__HttpParseReq | null), string, bigint, boolean, ([string, string] | null)]} AcrHttpParse__TcpReq */
 
 /** Reports a framing failure without retaining the rejected input. */
 // local
 /** @param {string} tag @param {string} detail @returns {AcrHttpParse__TcpReq} */
 function acr_http_parse__tcpReqError(tag, detail) {
-  return [tag, detail, null, "", 0n, null];
+  return [tag, detail, null, "", 0n, null, null];
 }
 
 /** Resolves framing before reading a request body. An empty field still counts as present. */
@@ -2181,8 +2232,247 @@ function acr_http_parse__parseTcpRequest(fd, raw, base, end, rdTmo, maxBody, wrT
                 : null
             )
             : null
-        )
+        ),
+        null
       ];
+    }
+  }
+}
+
+/** Length of the common prefix of a and b, scanning from i up to n (at most both lengths), 7 bytes at a time. */
+// local
+/** @param {string} a @param {string} b @param {bigint} i @param {bigint} n @returns {bigint} */
+function acr_http_parse__commonPrefixLen(a, b, i, n) {
+  if (((al_wrap((i + 7n)) <= n) && (bytesU56At(a, i) === bytesU56At(b, i)))) {
+    return acr_http_parse__commonPrefixLen(a, b, al_wrap((i + 7n)), n);
+  } else if (((i < n) && (al_at(a, i) === al_at(b, i)))) {
+    return acr_http_parse__commonPrefixLen(a, b, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Length of the common suffix of a[..ae) and b[..be), counting from j matched bytes up to m, 7 bytes at a time. */
+// local
+/** @param {string} a @param {bigint} ae @param {string} b @param {bigint} be @param {bigint} j @param {bigint} m @returns {bigint} */
+function acr_http_parse__commonSuffixLen(a, ae, b, be, j, m) {
+  if (((al_wrap((j + 7n)) <= m) &&
+    (bytesU56At(a, al_wrap((ae - al_wrap((j + 7n))))) === bytesU56At(b, al_wrap((be - al_wrap((j + 7n)))))))) {
+    return acr_http_parse__commonSuffixLen(a, ae, b, be, al_wrap((j + 7n)), m);
+  } else if (((j < m) &&
+    (al_at(a, al_wrap((ae - al_wrap((j + 1n))))) === al_at(b, al_wrap((be - al_wrap((j + 1n)))))))) {
+    return acr_http_parse__commonSuffixLen(a, ae, b, be, al_wrap((j + 1n)), m);
+  } else {
+    return j;
+  }
+}
+
+/** Start of the CRLF-terminated line of w that holds offset p, walking lines from pos. */
+// local
+/** @param {string} w @param {bigint} pos @param {bigint} p @returns {bigint} */
+function acr_http_parse__fieldLineStart(w, pos, p) {
+  const cr = bytesFindByte(w, pos, 13n);
+  if (((cr < 0n) || (cr >= p))) {
+    return pos;
+  } else {
+    return acr_http_parse__fieldLineStart(w, al_wrap((cr + 2n)), p);
+  }
+}
+
+/**
+ * Field names whose values drive Host validation, body framing or connection reuse: a head that changes one
+ * of them always takes the full parse.
+ */
+// local
+/** @param {string} k @returns {boolean} */
+function acr_http_parse__framingFieldP(k) {
+  switch (al_len(k)) {
+    case 4n:
+    {
+      return al_equal(k, "host");
+    }
+    case 10n:
+    {
+      return al_equal(k, "connection");
+    }
+    case 14n:
+    {
+      return al_equal(k, "content-length");
+    }
+    case 17n:
+    {
+      return al_equal(k, "transfer-encoding");
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * The lowercase name of field raw[lo..hi): memo, the name the previous delta changed, when it matches (the match
+ * folds only A-Z onto memo's lowercase token bytes, so it proves token syntax), else the parsed name.
+ */
+// local
+/** @param {string} raw @param {bigint} lo @param {bigint} hi @param {string} memo @returns {(string | null)} */
+function acr_http_parse__deltaFieldName(raw, lo, hi, memo) {
+  if (((al_len(memo) > 0n) && al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, memo)))) {
+    return memo;
+  } else {
+    return acr_http_parse__parseHeaderName(raw, lo, hi);
+  }
+}
+
+/**
+ * The previous field value of k when head w holds it on exactly one line, whose trimmed value is w[lo..hi): a
+ * repeated field has a merged value longer than any one line's, and a Set-Cookie list is not a string.
+ */
+// local
+/** @param {AcrHttpParse__HttpHeaders} hdrs @param {string} k @param {string} w @param {bigint} lo @param {bigint} hi @returns {(string | null)} */
+function acr_http_parse__singleFieldValue(hdrs, k, w, lo, hi) {
+  const pv = (hdrs.get(k) ?? null);
+  if ((stringp(pv) && (al_len(pv) === al_wrap((hi - lo))) && al_truthy(stringEqAt(w, lo, pv)))) {
+    return pv;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
+ * the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
+ * TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
+ * a request the parser itself built.
+ */
+// local
+/** @param {string} chunk @param {AcrHttpParse__TcpReq} rr @param {AcrHttpParse__HttpHeaders} hdrs @param {string} k @param {bigint} vlo0 @param {bigint} nel @param {[string, string]} memo @returns {(AcrHttpParse__TcpReq | null)} */
+function acr_http_parse__deltaResult(chunk, rr, hdrs, k, vlo0, nel, memo) {
+  const req = al_at(rr, 2n);
+  const vlo = acr_http_parse__trimLeftIdx(chunk, vlo0, nel);
+  const vhi = acr_http_parse__trimRightIdx(chunk, vlo, nel);
+  if ((req === null)) {
+    return null;
+  } else {
+    return [
+      sym("ok"),
+      k,
+      mapPut(req, sym(":headers"), mapPut(hdrs, k, ((vlo < vhi) ? al_sub(chunk, vlo, vhi) : ""))),
+      chunk,
+      al_len(chunk),
+      true,
+      memo
+    ];
+  }
+}
+
+/**
+ * The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
+ * the request of rr, or nil when k is a framing field or does not occur exactly once in w.
+ */
+// local
+/** @param {string} chunk @param {string} w @param {AcrHttpParse__TcpReq} rr @param {string} k @param {bigint} colon @param {bigint} eol @param {bigint} nel @returns {(AcrHttpParse__TcpReq | null)} */
+function acr_http_parse__deltaFieldResult(chunk, w, rr, k, colon, eol, nel) {
+  const req = al_at(rr, 2n);
+  const hdrs = (
+    ((req === null) || al_truthy(acr_http_parse__framingFieldP(k)))
+      ? null
+      : (req.get(sym(":headers")) ?? null)
+  );
+  const ovlo = acr_http_parse__trimLeftIdx(w, al_wrap((colon + 1n)), eol);
+  if (((req === null) ||
+    (hdrs === null) ||
+    (acr_http_parse__singleFieldValue(hdrs, k, w, ovlo, acr_http_parse__trimRightIdx(w, ovlo, eol)) === null))) {
+    return null;
+  } else {
+    return acr_http_parse__deltaResult(chunk, rr, hdrs, k, al_wrap((colon + 1n)), nel, cons(al_sub(chunk, 0n, al_wrap((colon + 1n))), al_sub(chunk, nel, al_len(chunk))));
+  }
+}
+
+/**
+ * The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
+ * changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
+ * when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
+ */
+// local
+/** @param {string} chunk @param {string} w @param {AcrHttpParse__TcpReq} rr @param {[string, string]} memo @returns {(AcrHttpParse__TcpReq | null)} */
+function acr_http_parse__memoDeltaRequest(chunk, w, rr, memo) {
+  const cn = al_len(chunk);
+  const pre = memo[0];
+  const vlo = al_len(pre);
+  const nel = al_wrap((cn - al_len(memo[1])));
+  const req = al_at(rr, 2n);
+  if ((!((!(req === null)) &&
+    (cn <= 256n) &&
+    (vlo <= nel) &&
+    al_truthy(stringEqAt(chunk, nel, memo[1])) &&
+    al_truthy(stringEqAt(chunk, 0n, pre))))) {
+    return null;
+  } else if (((cn === al_len(w)) && (acr_http_parse__commonPrefixLen(chunk, w, vlo, nel) === nel))) {
+    return rr;
+  } else if (al_truthy(acr_http_parse__noCtlLoop(chunk, vlo, nel))) {
+    return acr_http_parse__deltaResult(chunk, rr, (req.get(sym(":headers")) ?? null), al_at(rr, 1n), vlo, nel, memo);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
+ * the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
+ * field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
+ * request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
+ */
+// local
+/** @param {string} chunk @param {string} w @param {AcrHttpParse__TcpReq} rr @param {bigint} p @returns {(AcrHttpParse__TcpReq | null)} */
+function acr_http_parse__deltaTcpRequest(chunk, w, rr, p) {
+  const cn = al_len(chunk);
+  const wn = al_len(w);
+  const s = acr_http_parse__commonSuffixLen(w, wn, chunk, cn, 0n, al_wrap((((cn < wn) ? cn : wn) - p)));
+  const rlEnd = stringFind(w, "\r\n", 0n);
+  const pos = acr_http_parse__fieldLineStart(w, al_wrap((rlEnd + 2n)), p);
+  const eol = bytesFindByte(w, pos, 13n);
+  const colon = ((eol > pos) ? bytesFindByteIn(w, pos, eol, 58n) : -1n);
+  const nel = al_wrap((eol + al_wrap((cn - wn))));
+  if ((!((cn <= 256n) &&
+    (rlEnd >= 0n) &&
+    (colon > pos) &&
+    (colon < p) &&
+    (al_wrap((wn - s)) <= eol) &&
+    al_truthy(acr_http_parse__noCtlLoop(chunk, al_wrap((colon + 1n)), nel))))) {
+    return null;
+  } else {
+    const k = acr_http_parse__deltaFieldName(chunk, pos, colon, al_at(rr, 1n));
+    if ((k === null)) {
+      return null;
+    } else {
+      return acr_http_parse__deltaFieldResult(chunk, w, rr, k, colon, eol, nel);
+    }
+  }
+}
+
+/**
+ * The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
+ * parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
+ * changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
+ * max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
+ * false) is nil, so a caller that skips that check still falls back to the full parse.
+ */
+/** @param {string} chunk @param {string} w @param {AcrHttpParse__TcpReq} rr @returns {(AcrHttpParse__TcpReq | null)} */
+function acr_http_parse__repeatHttpRequest(chunk, w, rr) {
+  if ((!(al_truthy(al_at(rr, 5n))))) {
+    return null;
+  } else {
+    const memo = al_at(rr, 6n);
+    const mr = ((memo === null) ? null : acr_http_parse__memoDeltaRequest(chunk, w, rr, memo));
+    if ((!(mr === null))) {
+      return mr;
+    } else if (al_equal(chunk, w)) {
+      return rr;
+    } else {
+      const cn = al_len(chunk);
+      const wn = al_len(w);
+      return acr_http_parse__deltaTcpRequest(chunk, w, rr, acr_http_parse__commonPrefixLen(chunk, w, 0n, ((cn < wn) ? cn : wn)));
     }
   }
 }
@@ -2190,7 +2480,7 @@ function acr_http_parse__parseTcpRequest(fd, raw, base, end, rdTmo, maxBody, wrT
 /** A placeholder previous result for a connection's first request: no template request. */
 /** @returns {AcrHttpParse__TcpReq} */
 function acr_http_parse__noPrevReq() {
-  return [sym("none"), "", null, "", 0n, null];
+  return [sym("none"), "", null, "", 0n, null, null];
 }
 
 /**

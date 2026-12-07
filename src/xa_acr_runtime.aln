@@ -282,6 +282,8 @@
     (label "acr_old_pool_bytes") (quad-data 0)
     (label "acr_old_pool_hits") (quad-data 0)
     (label "acr_old_pool_misses") (quad-data 0)
+    ;; Whether MADV_DONTNEED zeroes pages (rt_acr_old_dn_zero): 0 unprobed, 1 yes, 2 no.
+    (label "acr_old_pool_dnz") (quad-data 0)
     ;; Wake-restore diagnostics (ALIEN_ACR_WAKE_STATS=1): probe state (0 unread, 1 off, 2 on), then the direct_ok,
     ;; direct_pair, direct_root and fallback_gc counts kept by rt_acr_park_heap_direct.
     (label "acr_wake_stats") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
@@ -332,7 +334,8 @@
     "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
     "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
     "acr_old_pool_lock" "acr_old_pool_free" "acr_old_pool_cnt"
-    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_wake_stats"
+    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_old_pool_dnz"
+    "acr_wake_stats"
     "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
@@ -1979,6 +1982,8 @@
     (list "rt_acr_old_pool_reserve" (list "i64" "i64") (list "i64"))
     (list "rt_acr_old_pool_cap" nil (list "i64"))
     (list "rt_acr_old_alloc" (list "i64") (list "i64"))
+    (list "rt_acr_old_dn_zero" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_old_zero" (list "i64" "i64" "i64") nil)
     (list "rt_acr_old_free" (list "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_drain" nil nil)
@@ -2025,9 +2030,9 @@
       (list "rt_acr_slab_reclaim_idle" (list "i64" "i64" "i64") nil)
       (list "rt_acr_tc_get" nil (list "i64"))
       (list "rt_acr_tc_alloc" nil (list "i64"))
-      (list "rt_acr_madvise_pages" (list "i64" "i64" "i64") nil)
+      (list "rt_acr_madvise_pages" (list "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_pagesz" nil (list "i64"))
-      (list "rt_acr_madvise_inward" (list "i64" "i64") nil)
+      (list "rt_acr_madvise_inward" (list "i64" "i64") (list "i64"))
       (list "rt_acr_tc_drop_cold_pages" (list "i64") nil)
       (list "rt_acr_tc_put" (list "i64") nil)
       (list "rt_acr_tc_fresh" nil (list "i64"))

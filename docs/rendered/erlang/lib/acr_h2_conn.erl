@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 71 fns, 15 structs | 24 effectful]
+% [Alien pure view (erlang) | 72 fns, 15 structs | 25 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1]).
 
 %% Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
 -record(h2pendingdata, {sid, data, off, end_stream}).
@@ -33,7 +33,7 @@
 %% -type h2writercmd() :: {h2wsendraw, string()} | {h2wsendctl, string()} | {h2wopenstream, integer()} | {h2wsendreq, integer(), string(), string(), string(), string(), #{string() => string()}, string()} | {h2wsendresp, integer(), integer(), #{string() => string()}, string()} | {h2wwindowupdate, integer(), integer()} | {h2wpeersettings, integer(), integer(), integer()} | {h2wcancelstream, integer()} | {h2wcancelandreset, integer(), integer()} | {h2wresetifopen, integer(), integer()} | {h2wgoaway, integer(), integer(), string()} | {h2wgoawayandclose, integer(), integer(), string(), pid() | nil} | {h2wstop, pid() | nil}.
 
 %% Synchronous completion acknowledgement from the writer actor on shutdown.
-%% -type h2writerack() :: {h2wdone, pid()}.
+%% -type h2writerack() :: {h2wdone, pid()} | {h2wcloseresult, pid(), boolean()}.
 
 %% Messages to a pooled per-connection handler worker: run one complete request of stream sid, the
 %% coordinator's verdict on a finished job (pooled for reuse), or exit.
@@ -570,6 +570,16 @@ stream_wins_overflow_p(Swins, Ks) ->
 writer_ack(ReplyTo) ->
     case (not (ReplyTo =:= nil orelse ReplyTo =:= [])) of
         true -> (ReplyTo ! {h2wdone, self()});
+        false -> nil
+    end,
+    true.
+
+%% Reply with confirmed GOAWAY flush and transport close status to an optional waiter.
+% !caps: !actors
+% -spec writer_ack_close(pid() | nil, boolean()) -> boolean().
+writer_ack_close(ReplyTo, Ok) ->
+    case (not (ReplyTo =:= nil orelse ReplyTo =:= [])) of
+        true -> (ReplyTo ! {h2wcloseresult, self(), Ok});
         false -> nil
     end,
     true.
