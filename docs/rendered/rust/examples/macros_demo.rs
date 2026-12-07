@@ -310,8 +310,18 @@ pub fn demo() -> Vec<DemoRow> {
     let l = cond_to_(10, (2 > 1), 5, (2 < 1), 99, true, dbl);
     let m = and_let_star_((x(lookup_pos(scores, "alpha")))(y(safe_half(x))), (x + y));
     let nt = score_val(make_score(42));
-    let lr = let_result(x(check_pos_res(7))(y(check_pos_res((x + 3)))), result::ok((y * 2)));
-    let ls = let_some((x(lookup_pos_opt(scores, "alpha")))(y(result::some(5))), result::some((x + y)));
+    let lr = {
+        // let-result: short-circuits on Err
+        let x = check_pos_res(7)?;
+        let y = check_pos_res((x + 3))?;
+        result::ok((y * 2))
+    };
+    let ls = {
+        // let-some: short-circuits on None
+        let x = lookup_pos_opt(scores, "alpha")?;
+        let y = result::some(5)?;
+        result::some((x + y))
+    };
     let dw = do_with(
         result::option_and_then,
         (x(lookup_pos_opt(scores, "alpha")))(_wild(result::some(0)), y(result::some(2))),

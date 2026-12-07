@@ -379,8 +379,14 @@ def demo() -> list[DemoRow]:
     l = cond_to_(10, al_bool((2 > 1)), 5, al_bool((2 < 1)), 99, True, dbl)
     m = and_let_star_((x(lookup_pos(scores, "alpha")))(y(safe_half(x))), (x + y))
     nt = score_val(make_score(42))
-    lr = let_result(x(check_pos_res(7))(y(check_pos_res((x + 3)))), result.ok((y * 2)))
-    ls = let_some((x(lookup_pos_opt(scores, "alpha")))(y(result.some(5))), result.some((x + y)))
+    lr = (
+        lambda x:
+            (lambda y: result.ok((y * 2)))(unwrap_ok(check_pos_res((x + 3))))
+    )(unwrap_ok(check_pos_res(7)))
+    ls = (
+        lambda x:
+            (lambda y: result.some((x + y)))(unwrap_some(result.some(5)))
+    )(unwrap_some(lookup_pos_opt(scores, "alpha")))
     dw = do_with(
         result.option_and_then,
         (x(lookup_pos_opt(scores, "alpha")))(_(result.some(0)), y(result.some(2))),
