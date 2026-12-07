@@ -35,21 +35,19 @@
     (gp/orient2d-exact (f64-vec-ref c (fx* 2 a)) (f64-vec-ref c (fx+ (fx* 2 a) 1)) (f64-vec-ref c (fx* 2 b))
                        (f64-vec-ref c (fx+ (fx* 2 b) 1)) (f64-vec-ref c (fx* 2 d)) (f64-vec-ref c (fx+ (fx* 2 d) 1))))
 
-  ;; Filtered orientation sign of raw coordinates: 1, -1, or 2 when the filter cannot decide. The 1e-300 slack
-  ;; covers gradual underflow; overflow makes the bound infinite, which is undecided.
-  (def- orient-fast ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> i64
-    (let* ((l (f64* (f64- ax cx) (f64- by cy)))
-           (r (f64* (f64- ay cy) (f64- bx cx)))
-           (det (f64- l r))
-           (b (f64+ (f64* 3.3306690738754716e-16 (f64+ (f64* l (f64 (if (f64< l 0.0) -1 1))) (f64* r (f64 (if (f64< r 0.0) -1 1)))))
-                    1.0e-300)))
-      (cond ((f64> det b) 1) ((f64< det (f64- 0.0 b)) -1) (t 2))))
+  ;; |x| without a data-dependent branch (maxsd): bit for bit the value of x * sign(x), -0.0, infinities and NaN
+  ;; included, so every filter bound, hash key and tangent is unchanged.
+  (defmacro absf (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> n# v#) n# v#)))
 
-  ;; Exact orientation sign of points a, b, d (positive when counter-clockwise).
+  ;; Exact orientation sign of points a, b, d (positive when counter-clockwise). The filter runs inline: the 1e-300
+  ;; slack covers gradual underflow and overflow makes the bound infinite; anything undecided is settled exactly.
   (def- orient ((c f64-vec) (a i64) (b i64) (d i64)) -> i64
-    (let ((s (orient-fast (f64-vec-ref c (fx* 2 a)) (f64-vec-ref c (fx+ (fx* 2 a) 1)) (f64-vec-ref c (fx* 2 b))
-                          (f64-vec-ref c (fx+ (fx* 2 b) 1)) (f64-vec-ref c (fx* 2 d)) (f64-vec-ref c (fx+ (fx* 2 d) 1)))))
-      (if (fx= s 2) (orient-exact c a b d) s)))
+    (let* ((ia (fx* 2 a)) (ib (fx* 2 b)) (id (fx* 2 d)) (cx (f64-vec-ref c id)) (cy (f64-vec-ref c (fx+ id 1)))
+           (l (f64* (f64- (f64-vec-ref c ia) cx) (f64- (f64-vec-ref c (fx+ ib 1)) cy)))
+           (r (f64* (f64- (f64-vec-ref c (fx+ ia 1)) cy) (f64- (f64-vec-ref c ib) cx)))
+           (det (f64- l r))
+           (bd (f64+ (f64* 3.3306690738754716e-16 (f64+ (absf l) (absf r))) 1.0e-300)))
+      (cond ((f64> det bd) 1) ((f64< det (f64- 0.0 bd)) -1) (t (orient-exact c a b d)))))
 
   ;; Exact incircle of points a, b, c, d (cold path).
   (def- incircle-exact ((c f64-vec) (a i64) (b i64) (cc i64) (d i64)) -> i64
@@ -57,34 +55,42 @@
                          (f64-vec-ref c (fx+ (fx* 2 b) 1)) (f64-vec-ref c (fx* 2 cc)) (f64-vec-ref c (fx+ (fx* 2 cc) 1))
                          (f64-vec-ref c (fx* 2 d)) (f64-vec-ref c (fx+ (fx* 2 d) 1))))
 
+  ;; Smaller of two values without a data-dependent branch (minsd); used only in the band test, where a NaN fails.
+  (defmacro minf (x y) `(let* ((p# ,x) (q# ,y)) (if (f64< p# q#) p# q#)))
+
   ;; Lower half of the filter's safe band for difference x with square sq: x is zero or x^2 > 1e-140 (|x| > 1e-70).
   (defmacro safe-lo? (x sq)
     `(or (f64= ,x 0.0) (f64> ,sq 1.0e-140)))
 
-  ;; Incircle sign of point d against counter-clockwise a, b, cc: 1 strictly inside, 0 on, -1 outside. The filter
-  ;; runs only when every difference is zero or has 1e-70 < |x| < 1e70 (each square above 1e-140, the six squares
-  ;; summing below 1e140; NaN and infinities fail), inside Shewchuk's 1e-72 .. 1e72 band where no filter product
-  ;; can overflow or underflow; anything else is decided exactly, so every answer is the exact sign.
-  (def- incircle ((c f64-vec) (a i64) (b i64) (cc i64) (d i64)) -> i64
-    (let* ((ia (fx* 2 a)) (ib (fx* 2 b)) (ic (fx* 2 cc)) (id (fx* 2 d))
-           (dx (f64-vec-ref c id)) (dy (f64-vec-ref c (fx+ id 1)))
-           (adx (f64- (f64-vec-ref c ia) dx)) (ady (f64- (f64-vec-ref c (fx+ ia 1)) dy))
-           (bdx (f64- (f64-vec-ref c ib) dx)) (bdy (f64- (f64-vec-ref c (fx+ ib 1)) dy))
-           (cdx (f64- (f64-vec-ref c ic) dx)) (cdy (f64- (f64-vec-ref c (fx+ ic 1)) dy))
-           (adx2 (f64* adx adx)) (ady2 (f64* ady ady)) (bdx2 (f64* bdx bdx)) (bdy2 (f64* bdy bdy))
-           (cdx2 (f64* cdx cdx)) (cdy2 (f64* cdy cdy))
-           (al (f64+ adx2 ady2)) (bl (f64+ bdx2 bdy2)) (cl (f64+ cdx2 cdy2)))
-      (if (not (and (f64< (f64+ (f64+ al bl) cl) 1.0e140) (safe-lo? adx adx2) (safe-lo? ady ady2) (safe-lo? bdx bdx2)
-                    (safe-lo? bdy bdy2) (safe-lo? cdx cdx2) (safe-lo? cdy cdy2)))
-        (incircle-exact c a b cc d)
-        (let* ((bc1 (f64* bdx cdy)) (bc2 (f64* cdx bdy))
-               (ca1 (f64* cdx ady)) (ca2 (f64* adx cdy))
-               (ab1 (f64* adx bdy)) (ab2 (f64* bdx ady))
-               (det (f64+ (f64+ (f64* al (f64- bc1 bc2)) (f64* bl (f64- ca1 ca2))) (f64* cl (f64- ab1 ab2))))
-               (perm (f64+ (f64+ (f64* (f64+ (f64* bc1 (f64 (if (f64< bc1 0.0) -1 1))) (f64* bc2 (f64 (if (f64< bc2 0.0) -1 1)))) al) (f64* (f64+ (f64* ca1 (f64 (if (f64< ca1 0.0) -1 1))) (f64* ca2 (f64 (if (f64< ca2 0.0) -1 1)))) bl))
-                           (f64* (f64+ (f64* ab1 (f64 (if (f64< ab1 0.0) -1 1))) (f64* ab2 (f64 (if (f64< ab2 0.0) -1 1)))) cl)))
-               (bound (f64* 1.1102230246251577e-15 perm)))
-          (cond ((f64> det bound) 1) ((f64< det (f64- 0.0 bound)) -1) (t (incircle-exact c a b cc d)))))))
+  ;; Incircle sign of point d against counter-clockwise a, b, cc (1 strictly inside, 0 on, -1 outside), expanded
+  ;; inline into the flip loop, the hottest predicate of the sweep. The filter runs only when every difference is
+  ;; zero or has 1e-70 < |x| < 1e70 (the smallest magnitude above 1e-70 or each square above 1e-140, the six squares
+  ;; summing below 1e140; NaN and infinities fail), inside Shewchuk's 1e-72 .. 1e72 band where no filter product can
+  ;; overflow or underflow; anything else is decided exactly, so every answer is the exact sign.
+  (defmacro incircle-m (c a b cc d)
+    `(let* ((pc# ,c) (pa# ,a) (pb# ,b) (pcc# ,cc) (pd# ,d)
+           (ia# (fx* 2 pa#)) (ib# (fx* 2 pb#)) (ic# (fx* 2 pcc#)) (id# (fx* 2 pd#))
+           (dx# (f64-vec-ref pc# id#)) (dy# (f64-vec-ref pc# (fx+ id# 1)))
+           (adx# (f64- (f64-vec-ref pc# ia#) dx#)) (ady# (f64- (f64-vec-ref pc# (fx+ ia# 1)) dy#))
+           (bdx# (f64- (f64-vec-ref pc# ib#) dx#)) (bdy# (f64- (f64-vec-ref pc# (fx+ ib# 1)) dy#))
+           (cdx# (f64- (f64-vec-ref pc# ic#) dx#)) (cdy# (f64- (f64-vec-ref pc# (fx+ ic# 1)) dy#))
+           (adx2# (f64* adx# adx#)) (ady2# (f64* ady# ady#)) (bdx2# (f64* bdx# bdx#)) (bdy2# (f64* bdy# bdy#))
+           (cdx2# (f64* cdx# cdx#)) (cdy2# (f64* cdy# cdy#))
+           (al# (f64+ adx2# ady2#)) (bl# (f64+ bdx2# bdy2#)) (cl# (f64+ cdx2# cdy2#))
+           (m# (minf (minf (minf (absf adx#) (absf ady#)) (minf (absf bdx#) (absf bdy#))) (minf (absf cdx#) (absf cdy#)))))
+      (if (not (and (f64< (f64+ (f64+ al# bl#) cl#) 1.0e140)
+                    (or (f64> m# 1.0e-70)
+                        (and (safe-lo? adx# adx2#) (safe-lo? ady# ady2#) (safe-lo? bdx# bdx2#) (safe-lo? bdy# bdy2#)
+                             (safe-lo? cdx# cdx2#) (safe-lo? cdy# cdy2#)))))
+        (incircle-exact pc# pa# pb# pcc# pd#)
+        (let* ((bc1# (f64* bdx# cdy#)) (bc2# (f64* cdx# bdy#))
+               (ca1# (f64* cdx# ady#)) (ca2# (f64* adx# cdy#))
+               (ab1# (f64* adx# bdy#)) (ab2# (f64* bdx# ady#))
+               (det# (f64+ (f64+ (f64* al# (f64- bc1# bc2#)) (f64* bl# (f64- ca1# ca2#))) (f64* cl# (f64- ab1# ab2#))))
+               (perm# (f64+ (f64+ (f64* (f64+ (absf bc1#) (absf bc2#)) al#) (f64* (f64+ (absf ca1#) (absf ca2#)) bl#))
+                           (f64* (f64+ (absf ab1#) (absf ab2#)) cl#)))
+               (bound# (f64* 1.1102230246251577e-15 perm#)))
+          (cond ((f64> det# bound#) 1) ((f64< det# (f64- 0.0 bound#)) -1) (t (incircle-exact pc# pa# pb# pcc# pd#)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; State buffer: one !i32-vec holding every integer array of the sweep
@@ -131,16 +137,17 @@
   ;; Hull hash (pseudo-angle around the seed circumcenter)
   ;; ---------------------------------------------------------------------------
 
-  ;; Bucket of a pseudo-angle v in [0, 4): floor(v / 4 * hs) mod hs; NaN maps to 0.
+  ;; Bucket of a pseudo-angle v in [0, 4): floor(v / 4 * hs) mod hs; NaN maps to 0. Scaling by 0.25 is exactly the
+  ;; division by 4, and the modulo only runs when rounding reaches hs.
   (def- angle-key ((v f64) (hs i64)) -> i64
-    (let ((k (f64* (f64/ v 4.0) (f64 hs))))
-      (if (and (f64> k 0.0) (f64< k 1.0e15)) (fxmod (f64->int k) hs) 0)))
+    (let ((k (f64* (f64* v 0.25) (f64 hs))))
+      (if (and (f64> k 0.0) (f64< k 1.0e15)) (let ((x (f64->int k))) (if (fx< x hs) x (fxmod x hs))) 0)))
 
   ;; Hash key of point id i: the pseudo-angle of (x - cx, y - cy) (cx, cy in meta lanes 0 and 1).
   (def- hash-key ((c f64-vec) (meta f64-vec) (i i64) (hs i64)) -> i64
     (let* ((dx (f64- (f64-vec-ref c (fx* 2 i)) (f64-vec-ref meta 0)))
            (dy (f64- (f64-vec-ref c (fx+ (fx* 2 i) 1)) (f64-vec-ref meta 1)))
-           (p (f64/ dx (f64+ (f64* dx (f64 (if (f64< dx 0.0) -1 1))) (f64* dy (f64 (if (f64< dy 0.0) -1 1)))))))
+           (p (f64/ dx (f64+ (absf dx) (absf dy)))))
       (if (f64> dy 0.0) (angle-key (f64- 3.0 p) hs) (angle-key (f64+ 1.0 p) hs))))
 
   ;; Records point i in its hash bucket.
@@ -152,7 +159,7 @@
   (def- hash-probe ((st !i32-vec) (key i64) (j i64) (hs i64) (last i64)) -> !i32-vec
     (if (fx>= j hs)
       (put st 6 last)
-      (let ((s (at st (l-hash st (fxmod (fx+ key j) hs)))))
+      (let ((s (at st (l-hash st (let ((q (fx+ key j))) (if (fx< q hs) q (fxmod q hs)))))))
         (if (and (fx>= s 0) (not (fx= s (hnext st s)))) (put st 6 s) (hash-probe st key (fx+ j 1) hs s)))))
 
   ;; ---------------------------------------------------------------------------
@@ -193,7 +200,7 @@
                (pl (tri st al))
                (p1 (tri st bl)))
           (cond
-            ((fx> (incircle c p0 pr pl p1) 0)
+            ((fx> (incircle-m c p0 pr pl p1) 0)
              (legalize (flip st a b ar bl) c a (cons (fx+ b0 (fxmod (fx+ b 1) 3)) stack)))
             ((null stack) (put st 6 ar))
             (t (legalize st c (car stack) (cdr stack))))))))
@@ -405,10 +412,16 @@
            (den (f64/ 0.5 (f64- (f64* dx ey) (f64* dy ex)))))
       (f64-vec-from-list (list (f64* (f64- (f64* ey bl) (f64* dy cl)) den) (f64* (f64- (f64* dx cl) (f64* ex bl)) den)))))
 
-  ;; Squared circumradius of triangle (a, b, d); +inf or NaN for (numerically) collinear points.
+  ;; Squared circumradius of triangle (a, b, d); +inf or NaN for (numerically) collinear points. Same arithmetic as
+  ;; circum-offset, without allocating the offset (the third-seed scan evaluates it for every point).
   (def- circumradius ((c f64-vec) (a i64) (b i64) (d i64)) -> f64
-    (let ((o (circum-offset c a b d)))
-      (f64+ (f64* (f64-vec-ref o 0) (f64-vec-ref o 0)) (f64* (f64-vec-ref o 1) (f64-vec-ref o 1)))))
+    (let* ((ax (f64-vec-ref c (fx* 2 a))) (ay (f64-vec-ref c (fx+ (fx* 2 a) 1)))
+           (dx (f64- (f64-vec-ref c (fx* 2 b)) ax)) (dy (f64- (f64-vec-ref c (fx+ (fx* 2 b) 1)) ay))
+           (ex (f64- (f64-vec-ref c (fx* 2 d)) ax)) (ey (f64- (f64-vec-ref c (fx+ (fx* 2 d) 1)) ay))
+           (bl (f64+ (f64* dx dx) (f64* dy dy))) (cl (f64+ (f64* ex ex) (f64* ey ey)))
+           (den (f64/ 0.5 (f64- (f64* dx ey) (f64* dy ex))))
+           (ox (f64* (f64- (f64* ey bl) (f64* dy cl)) den)) (oy (f64* (f64- (f64* dx cl) (f64* ex bl)) den)))
+      (f64+ (f64* ox ox) (f64* oy oy))))
 
   ;; Third seed: the non-collinear point minimizing the circumradius with seeds i0 and i1; when no circumradius is
   ;; finite, the first non-collinear point (-1 when all points are collinear).
@@ -522,7 +535,7 @@
   (def- max-mag ((c f64-vec) (i i64) (m f64)) -> f64
     (if (fx>= i (len c))
       m
-      (let ((a (f64* (f64-vec-ref c i) (f64 (if (f64< (f64-vec-ref c i) 0.0) -1 1))))) (max-mag c (fx+ i 1) (if (f64> a m) a m)))))
+      (let ((a (absf (f64-vec-ref c i)))) (max-mag c (fx+ i 1) (if (f64> a m) a m)))))
 
   ;; Power of two s with m * s in [0.5, 1) (s capped at 2^1000 for subnormal m).
   (def- pow2-inv ((m f64) (s f64)) -> f64
@@ -864,7 +877,7 @@
              (mx (f64-vec-ref c (fx* 2 vm0))) (px (f64-vec-ref c (fx* 2 vp))) (py (f64-vec-ref c (fx+ (fx* 2 vp) 1)))
              (bx (f64-vec-ref c (fx* 2 (rv ring m)))))
         (if (and (not (f64< hx px)) (not (f64< px mx)) (not (f64= hx px)) (tri-hit? c h vm0 (f64-vec-ref best 0) vp))
-          (let* ((dy (f64- hy py)) (tn (f64/ (f64* dy (f64 (if (f64< dy 0.0) -1 1))) (f64- hx px)))
+          (let* ((dy (f64- hy py)) (tn (f64/ (absf dy) (f64- hx px)))
                  (tmin (f64-vec-ref best 3))
                  (vis (loc-in? c (rv ring (fx- k 1)) vp (rv ring (fx+ k 1)) h)))
             (if (and vis (or (f64< tn tmin)
