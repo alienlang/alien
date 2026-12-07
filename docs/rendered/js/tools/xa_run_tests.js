@@ -2717,8 +2717,12 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/pcloud/alien_arm.aln",
+    "bench/pcloud/run.aln",
     "bench/pgm/alien_arm.aln",
     "bench/pgm/run.aln",
+    "bench/interp_rbf/alien_arm.aln",
+    "bench/interp_rbf/run.aln",
     "bench/ssm/alien_arm.aln",
     "bench/ssm/run.aln",
     "bench/ecc/alien_arm.aln",
@@ -2867,7 +2871,11 @@ function xrtFmtCheckBenchFiles() {
     "bench/stoch/alien_arm.aln",
     "bench/stoch/run.aln",
     "bench/quantum/alien_arm.aln",
-    "bench/quantum/run.aln"
+    "bench/quantum/run.aln",
+    "bench/netflow/alien_arm.aln",
+    "bench/netflow/run.aln",
+    "bench/textidx/alien_arm.aln",
+    "bench/textidx/run.aln"
   ];
 }
 
@@ -2875,8 +2883,14 @@ function xrtFmtCheckBenchFiles() {
 // local
 function xrtFmtCheckTestFiles() {
   return [
+    "tests/exp_pcloud_icp_test.aln",
+    "tests/exp_pcloud_icp_edge_test.aln",
+    "tests/exp_pcloud_scaling_test.aln",
     "tests/exp_pgm_hmm_crf_test.aln",
     "tests/exp_pgm_hmm_crf_edge_test.aln",
+    "tests/exp_interp_rbf_test.aln",
+    "tests/exp_interp_rbf_edge_test.aln",
+    "tests/exp_interp_rbf_scale_test.aln",
     "tests/exp_ssm_kalman_test.aln",
     "tests/exp_ssm_kalman_edge_test.aln",
     "tests/exp_ssm_kalman_review_test.aln",
@@ -3108,8 +3122,9 @@ function xrtFmtCheckTestFiles() {
     "tests/exp_geom3d_edge_test.aln",
     "tests/exp_geom3d_review_test.aln",
     "tests/exp_delaunay_test.aln",
-    "tests/exp_delaunay_edge_test.aln",
     "tests/exp_delaunay_review_test.aln",
+    "tests/exp_delaunay_voronoi_test.aln",
+    "tests/exp_delaunay_voronoi_edge_test.aln",
     "tests/exp_spatial_test.aln",
     "tests/exp_spatial_edge_test.aln",
     "tests/exp_spatial_review_test.aln",
@@ -3220,7 +3235,11 @@ function xrtFmtCheckTestFiles() {
     "tests/exp_ecc_coding_edge_test.aln",
     "tests/exp_nurbs_test.aln",
     "tests/exp_nurbs_edge_test.aln",
-    "tests/exp_nurbs_review_test.aln"
+    "tests/exp_nurbs_review_test.aln",
+    "tests/exp_netflow_test.aln",
+    "tests/exp_netflow_edge_test.aln",
+    "tests/exp_textidx_test.aln",
+    "tests/exp_textidx_edge_test.aln"
   ];
 }
 
@@ -3383,6 +3402,7 @@ function xrtWave1ExpJobsA(repo, envS, wd) {
 // local
 function xrtWave1ExpJobsB(repo, envS, wd) {
   return [
+    xrtCmdJob("exp-interp-rbf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]), envS, wd, null),
     xrtCmdJob("exp-ssm-kalman-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ssm"]), envS, wd, null),
     xrtCmdJob("exp-ecc-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ecc"]), envS, wd, null),
     xrtCmdJob("exp-geodesy-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geodesy"]), envS, wd, null),
@@ -3408,6 +3428,7 @@ function xrtWave1ExpJobsB(repo, envS, wd) {
     xrtCmdJob("exp-autodiff-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["autodiff"]), envS, wd, null),
     xrtCmdJob("exp-geom3d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), envS, wd, null),
     xrtCmdJob("exp-delaunay-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["delaunay"]), envS, wd, null),
+    xrtCmdJob("exp-pcloud-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pcloud"]), envS, wd, null),
     xrtCmdJob("exp-orbital-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["orbital"]), envS, wd, null),
     xrtCmdJob("exp-pgm-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pgm"]), envS, wd, null),
     xrtCmdJob("exp-spatial-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["spatial"]), envS, wd, null),
@@ -3461,7 +3482,9 @@ function xrtWave1ExpJobsB(repo, envS, wd) {
     xrtCmdJob("exp-control-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["control"]), envS, wd, null),
     xrtCmdJob("exp-wavelet-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["wavelet"]), envS, wd, null),
     xrtCmdJob("exp-stoch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stoch"]), envS, wd, null),
-    xrtCmdJob("exp-quantum-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quantum"]), envS, wd, null)
+    xrtCmdJob("exp-quantum-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quantum"]), envS, wd, null),
+    xrtCmdJob("exp-netflow-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["netflow"]), envS, wd, null),
+    xrtCmdJob("exp-textidx-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["textidx"]), envS, wd, null)
   ];
 }
 

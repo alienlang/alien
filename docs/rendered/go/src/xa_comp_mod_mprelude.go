@@ -2460,6 +2460,9 @@ func xaAirDroppedUserFns(names any, kept any, locals any, st any, acc any) any {
 
 // Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
 // `--no-shake` and `--jit-aln`; an explicit `(export ...)` list drops unexported defs in every mode, so it is skipped.
+// The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
+// results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
+// its error slot `any`, which no effect-annotated function type admits.
 func xaAirCheckDroppedUserFns(mod1u any, mod1s any) any {
 	names := xaCmodXcmfunord(mod1u)
 	kept := xaCmodXcmfunord(mod1s)
@@ -2472,9 +2475,12 @@ func xaAirCheckDroppedUserFns(mod1u any, mod1s any) any {
 		if (dead == nil) {
 			return true
 		} else {
-			_pre := xaO2PreCheckDefunsWith(dead, xaCmodXcmfuns(mod1u), xaCmodXcmglobs(mod1u), nil, map[any]any{})
+			funs := xaCmodXcmfuns(mod1u)
+			_pre := xaO2PreCheckDefunsWith(dead, funs, xaCmodXcmglobs(mod1u), nil, map[any]any{})
+			seed := xaShakeSeedNames(dead, funs, nil, nil)
+			reach := xaShakeFilterOrd(names, xaShakeBfsLoop(alTail(seed), funs, alHead(seed)), nil)
 			v := alTail(alTail(alTail(mod1u)))
-			_ty := xaInferTypesModOpts(xaCmodWithV(mod1u, alPut(alPut(v, 1, dead), 4, nil)), true, nil)
+			_ty := xaInferTypesModOpts(xaCmodWithV(mod1u, alPut(alPut(v, 1, reach), 4, nil)), true, nil)
 			return true
 		}
 	}

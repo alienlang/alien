@@ -619,7 +619,7 @@ def xa_tr_call_ty(hn0, tys, args, tps, ctx):
     elif (al_truthy(xa_str_in(hn, "get-or", "map-get-or")) and al_equal(xa_list_len(args), 3)):
         return xa_tr_rec_read_ty(True, tys, args, tps, ctx)
     else:
-        return xa_tr_builtin_ty(hn, tys)
+        return xa_trxu_xf_ty(hn0, hn, tys, ctx)
 
 # Instantiates a generic function's declared return type from one call site's argument types; nil when the
 # result still mentions an unbound type parameter, exactly as an unannotated return does.
@@ -1128,7 +1128,7 @@ def xa_tr_rw_method_1(hn, args, tys, tps, ctx, st):
     elif (not (impl is None)):
         return [cons(string_to_symbol(tail(impl)), args), rty, st]
     else:
-        return xa_tr_rw_bmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, dty, rty)
+        return xa_tr_rw_bmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, xa_trdyn_disp_ty(dty, tlow, tps, ctx), rty)
 
 # Resolves a trait-method call whose receiver is a structured type through the parameterized impl of its
 # constructor: the impl's type parameters are bound from the receiver, every element constraint is enforced,
@@ -1258,7 +1258,7 @@ def xa_tr_rw_call(hn, e, env, tps, ctx, st):
     if al_truthy(xa_tr_env_has_p(hn, env)):
         return [cons(head(e), nth(0, r)), None, nth(2, r)]
     elif al_truthy(xa_sb_has_p(("f:" + hn), ctx)):
-        return [cons(head(e), nth(0, r)), xa_tr_call_ty(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)]
+        return xa_trdyn_null_wrap(hn, r, e, env, tps, ctx)
     elif al_truthy(xa_sb_has_p(("m:" + hn), ctx)):
         return xa_tr_rw_method(hn, nth(0, r), nth(1, r), tps, ctx, nth(2, r))
     elif al_truthy(xa_sb_has_p(("g:" + hn), ctx)):
@@ -1266,7 +1266,7 @@ def xa_tr_rw_call(hn, e, env, tps, ctx, st):
     elif (string_find(hn, "__xat__chk", 0) >= 0):
         raise RuntimeError(("Trait error: forbidden internal compiler name " + (hn + ": a template check copy is never callable")))
     else:
-        return [cons(head(e), nth(0, r)), xa_tr_call_ty(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)]
+        return xa_trdyn_null_wrap(hn, r, e, env, tps, ctx)
 
 # Rewrites a `lambda`, binding its parameters before walking the body. Inside a specialization the parameter and
 # return annotations are instantiated at the concrete types.
@@ -1852,8 +1852,19 @@ def xa_tr_make_spec(it, ctx, st):
     g = tail(xa_avl_get(("g:" + fnlow), ctx))
     cps = nth(8, g)
     benv = xa_nth_safe(4, it)
-    tyenv = xa_trmp_spec_env((xa_tr_bind_cps(cps, nth(2, it), None) if (benv is None) else benv), ctx)
-    rest = (xa_tr_free_tps(nth(10, g), cps, None) if (benv is None) else None)
+    tyenv = xa_trmp_spec_env(
+        (
+            xa_tr_bind_cps(cps, nth(2, it), None)
+            if (benv is None)
+            else xa_trdyn_unmark_env(nth(10, g), benv)
+        ),
+        ctx
+    )
+    rest = (
+        xa_tr_free_tps(nth(10, g), cps, None)
+        if (benv is None)
+        else xa_trdyn_marked_vars(nth(10, g), benv, None)
+    )
     effenv = xa_tref_spec_effenv(xa_nth_safe(14, g), xa_tref_bang_names(nth(11, g), None), tyenv, fnlow, ctx)
     gp = xa_tref_spec_parts(g, effenv)
     hps = xa_append_fast(
@@ -2257,12 +2268,13 @@ def xa_mac_seed_metas(ms, stbl, alltp):
 # Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 # incremental `.xao` builds.
 def xa_expand_macros_seeded(forms0, ifm):
-    return head(xa_expand_macros_seeded_x(forms0, ifm, None, None, None))
+    return head(xa_expand_macros_seeded_x(forms0, ifm, None, None, None, None))
 
 # Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
 # (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
-# the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
-def xa_expand_macros_seeded_x(forms0, ifm, tgen, privmap, plan_p):
+# the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`), and the
+# `xif-sig` items of `sigs` give Pass B the result types of sibling functions (`xa-trxu-seed-sigs`).
+def xa_expand_macros_seeded_x(forms0, ifm, tgen, privmap, plan_p, sigs):
     if ((ifm is None) and (tgen is None)):
         return xa_tgx_expand_plain(forms0, privmap, plan_p)
     elif ((xa_mac_top_needs_p(forms0) is None) and
@@ -2279,7 +2291,11 @@ def xa_expand_macros_seeded_x(forms0, ifm, tgen, privmap, plan_p):
         imp = (None if (pa is None) else xa_tgx_inject(res0, ifm, tgen))
         return cons(
             xa_mod_enforce_privs_opts(
-                (res0 if (pa is None) else xa_tr_pass_b_x(res0, imp, xa_trxu_seed_b(tgen, tail(pa)))),
+                (
+                    res0
+                    if (pa is None)
+                    else xa_tr_pass_b_x(res0, imp, xa_trxu_seed_sigs(sigs, ifm, xa_trxu_seed_b(tgen, tail(pa))))
+                ),
                 None
             ),
             lk

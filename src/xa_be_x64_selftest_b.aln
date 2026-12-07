@@ -68,12 +68,25 @@
 
 ;; Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
 ;; branching per argument; all C argument registers remain intact until the single guard branch completes.
-(def xa-be-x64-tramp-leaf-chk-args (params gi lslow acc)
+(def- xa-be-x64-tramp-leaf-cnt-i64 (params n)
+  (if (null params)
+    n
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (xa-be-x64-tramp-leaf-cnt-i64 (cdr params)
+        (if (or (equal fty "i64") (equal fty "int")) (fx+ n 1) n)))))
+
+(def- xa-be-x64-tramp-leaf-chk-loop (params gi use-bias lslow acc)
   (if (null params)
     acc
     (let* ((fty (xa-be-x64-param-fty (car params)))
            (reg (nth gi '(7 6 2 1 8 9))))
       (cond
+        ((and use-bias (or (equal fty "i64") (equal fty "int")))
+         (->> acc
+           (cons (list 148 0 reg 10 0 0))
+           (cons (list 35 0 61))
+           (cons (list 25 11 0))
+           (xa-be-x64-tramp-leaf-chk-loop (cdr params) (fx+ gi 1) use-bias lslow)))
         ((or (equal fty "i64") (equal fty "int"))
          (->> acc
            (cons (list 1 0 reg))
@@ -81,14 +94,19 @@
            (cons (list 36 0 3))
            (cons (list 27 0 reg))
            (cons (list 25 11 0))
-           (xa-be-x64-tramp-leaf-chk-args (cdr params) (fx+ gi 1) lslow)))
+           (xa-be-x64-tramp-leaf-chk-loop (cdr params) (fx+ gi 1) use-bias lslow)))
         ((or (equal fty "u64") (equal fty "c-ptr"))
          (->> acc
            (cons (list 1 0 reg))
            (cons (list 35 0 60))
            (cons (list 25 11 0))
-           (xa-be-x64-tramp-leaf-chk-args (cdr params) (fx+ gi 1) lslow)))
-        (t (xa-be-x64-tramp-leaf-chk-args (cdr params) (fx+ gi 1) lslow acc))))))
+           (xa-be-x64-tramp-leaf-chk-loop (cdr params) (fx+ gi 1) use-bias lslow)))
+        (t (xa-be-x64-tramp-leaf-chk-loop (cdr params) (fx+ gi 1) use-bias lslow acc))))))
+
+(def xa-be-x64-tramp-leaf-chk-args (params gi lslow acc)
+  (let* ((use-bias (and (fx= gi 0) (fx>= (xa-be-x64-tramp-leaf-cnt-i64 params 0) 2)))
+         (acc0 (if use-bias (cons (list 4 10 1152921504606846976) acc) acc)))
+    (xa-be-x64-tramp-leaf-chk-loop params gi use-bias lslow acc0)))
 
 ;; Tag range-checked leaf-entry C scalar arguments in place in the SysV GPRs (rdi..r9) exactly as the general
 ;; trampoline marshals them: integers become x << 3 fixnums (i32 sign- and u32 zero-extended from the low 32 bits),

@@ -100,12 +100,12 @@
 ;; Extreme scales take the exact Lawson path; 134 units cannot cover both setup and 18 edge visits.
 (def case-exact-fuel () -> str
   (let* ((p (f64-vec-from-list (list 0.0 0.0 1.0e-100 0.0 1.0e-100 1.0e-100 0.0 1.0e-100 3.0e-101 4.0e-101 7.0e-101 5.0e-101)))
-         (l (d/make-delaunaylimits 12 24 12 134)))
+         (l (r/ok-val (d/delaunay-limits 12 24 12 134))))
     (match (d/delaunay-triangulate p l) ((r/Ok _) "FAIL budget ignored") ((r/Err e) e))))
 ;; The second Lloyd diagram must pay for a new exact triangulation from the same allowance.
 (def case-lloyd-fuel () -> str
   (let* ((p (f64-vec-from-list (list 1.0e-80 1.0e-80 6.0e-80 1.2e-80 5.0e-80 5.0e-80 1.0e-80 6.0e-80 4.0e-80 3.0e-80)))
-         (b (v/make-box 0.0 0.0 7.0e-80 7.0e-80)) (l (d/make-delaunaylimits 12 24 12 350)))
+         (b (v/make-box 0.0 0.0 7.0e-80 7.0e-80)) (l (r/ok-val (d/delaunay-limits 12 24 12 350))))
     (if (not (r/ok-p (v/voronoi-clipped p b l))) "FAIL initial diagram exceeded budget"
       (match (v/voronoi-lloyd p b 1 l) ((r/Ok _) "FAIL budget ignored") ((r/Err e) e)))))
 ;; Require every former failure to return the intended semantic result, not merely terminate.

@@ -390,11 +390,41 @@
           (error-from xs ys (fx+ i 1) (f64+ sum (f64+ (f64* x x) (f64* y y))))
           (f64/ 0.0 0.0)))))
 
+  ;; Scalar magnitude for scaled trajectory RMSE.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Finds the largest coordinate error while verifying finite headings and translations.
+  (def- max-pos-diff ((xs (vec Se2Pose)) (ys (vec Se2Pose)) (i i64) (best f64)) -> f64
+    (if (fx= i (len xs)) best
+      (let* ((a (at xs i)) (b (at ys i))
+             (dx (absf (f64- (se2pose-x a) (se2pose-x b))))
+             (dy (absf (f64- (se2pose-y a) (se2pose-y b)))))
+        (if (and (f/finite? dx) (f/finite? dy) (f/finite? (se2pose-theta a)) (f/finite? (se2pose-theta b)))
+          (let ((m (if (f64> dx dy) dx dy)))
+            (max-pos-diff xs ys (fx+ i 1) (if (f64> m best) m best)))
+          (f64/ 0.0 0.0)))))
+
+  ;; Accumulates squared scaled translation errors in [1, 2n] without overflow or underflow.
+  (def- scaled-error-from ((xs (vec Se2Pose)) (ys (vec Se2Pose)) (scale f64) (i i64) (sum f64)) -> f64
+    (if (fx= i (len xs)) sum
+      (let* ((a (at xs i)) (b (at ys i))
+             (x (f64/ (f64- (se2pose-x a) (se2pose-x b)) scale))
+             (y (f64/ (f64- (se2pose-y a) (se2pose-y b)) scale)))
+        (scaled-error-from xs ys scale (fx+ i 1) (f64+ sum (f64+ (f64* x x) (f64* y y)))))))
+
   ;; Reports position RMSE for already aligned trajectories with the same length.
   (def slam-position-rmse ((l SlamLimits) (xs (vec Se2Pose)) (ys (vec Se2Pose))) -> (r/Result f64 str)
     (let ((n (len xs)))
       (if (not (and (f/limits? l) (fx= n (len ys)) (fx> n 0) (fx<= n (narrow (slamlimits-max-poses l)))))
         (r/Err "slam: invalid RMSE trajectory size")
-        (let ((v (f64sqrt (f64/ (error-from xs ys 0 0.0) (f64 n)))))
-          (if (f/finite? v) (r/Ok v) (r/Err "slam: non-finite RMSE"))))))
+        (let ((s (error-from xs ys 0 0.0)))
+          (if (and (f/finite? s) (f64> s 1.0e-280))
+            (let ((v (f64sqrt (f64/ s (f64 n)))))
+              (if (f/finite? v) (r/Ok v) (r/Err "slam: non-finite RMSE")))
+            (let ((mx (max-pos-diff xs ys 0 0.0)))
+              (cond
+                ((not (f/finite? mx)) (r/Err "slam: non-finite RMSE"))
+                ((f64= mx 0.0) (r/Ok 0.0))
+                (t (let ((v (f64* mx (f64sqrt (f64/ (scaled-error-from xs ys mx 0 0.0) (f64 n))))))
+                     (if (f/finite? v) (r/Ok v) (r/Err "slam: non-finite RMSE")))))))))))
 )
