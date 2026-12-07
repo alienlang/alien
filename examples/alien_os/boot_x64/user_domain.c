@@ -71,6 +71,7 @@ static struct process proc[NPROC], *running;
 static int pcid, sep, amd_syscall;
 static uintptr_t cr4_protection;
 static uint64_t dirty_traps, dirty_flag_bits, flag_leaks;
+static uint64_t umip_vec; /* vector of the last live Ring-3 sgdt witness (13 = #GP), 0 when UMIP is off */
 
 void os_note_entry_flag_leak(void) { ++flag_leaks; }
 
@@ -794,6 +795,7 @@ static int verify_arch(void) {
         os_print("elf-arch: AC/DF flag-leak witness failed\n");
         return 0;
     }
+    umip_vec = 0;
     if ((cr4_protection & CR4_UMIP) != 0u) {
         if (!load(rf, &rogue, 0, ROGUE_UMIP)) {
             os_print("elf-arch: UMIP witness load failed\n");
@@ -805,6 +807,7 @@ static int verify_arch(void) {
             os_print("elf-arch: UMIP did not trap sgdt\n");
             return 0;
         }
+        umip_vec = (uint64_t)rf->status;
     }
     uint16_t ds, es, ss, fs, gs;
     uintptr_t cr0, cr4;
@@ -900,7 +903,11 @@ int os_user_command(const char *cmd, char *args) {
     else if (equal(cmd, "elf-arch")) {
         if (verify_arch()) {
             os_print("elf-arch ok dirty_traps="); os_number(dirty_traps);
-            os_print(" flag_leaks="); os_number(flag_leaks); os_print("\n");
+            os_print(" flag_leaks="); os_number(flag_leaks);
+            os_print(" smep="); os_number((cr4_protection & CR4_SMEP) != 0u);
+            os_print(" smap="); os_number((cr4_protection & CR4_SMAP) != 0u);
+            os_print(" umip="); os_number((cr4_protection & CR4_UMIP) != 0u);
+            os_print(" umip_vec="); os_number(umip_vec); os_print("\n");
         } else {
             os_print("error: invalid ELF arch state\n");
         }
