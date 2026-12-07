@@ -5,9 +5,20 @@
 ;;; configuration) it measures point PUT/GET throughput, cross-shard 2PC transfer throughput and scatter-gather
 ;;; RRF hybrid search throughput from 16 concurrent client actors (8 for search), reporting the median of 5 runs.
 ;;; Every run is verified: point values, exact SUM/COUNT checksums, zero in-doubt intents, conserved balances and
-;;; hybrid results identical to the single-node oracle. Results go to bench/db/results_dist_alnr_w11.json.
+;;; hybrid results identical to the single-node oracle. Results go to bench/db/results_dist_alnr_w11.json (with the
+;;; W11-4 medians kept as the baseline of every row). The "mtls" mode benchmarks the opt-in keep-alive mTLS ALNR
+;;; client pool (exp.db.acr_alnr_client) against one-shot exp.db.acr_mtls handshakes and plaintext TCP on a separate
+;;; server process (1, 4 and 8 clients, fdatasync and async tiers, median of 3 verified trials) and writes
+;;; bench/db/results_mtls_pool_w12.json. Arguments: dist | mtls | all (default all).
 (import result :as res)
 (import acr_net :as net)
+(import acr_tls :as tls)
+(import exp.crypto :as crypto)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.storage :as disk)
+(import exp.db.acr_alnr_srv :as rpc)
+(import exp.db.acr_alnr_client :as cli)
 (import exp.db.acr_dist_alnr :as da)
 (import exp.db.acr_dist_alnr_node :as dn)
 
@@ -41,8 +52,8 @@
 ;; Park-Miller minimal standard generator step.
 (def- rng ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
 
-;; Sleep the calling actor.
-(def- nap ((ms i64)) -> bool !actors (let ((_ (recv-timeout ms))) t))
+;; Sleep the calling actor without consuming queued client reports.
+(def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
 
 ;; Account i key (spread evenly over [0, 2^20)).
 (def- acct ((i i64)) -> i64 (fx+ (fx* i 4096) 5))
@@ -215,8 +226,13 @@
       (measure seeds kind n want (car c) k2 (fx+ run 1)
         (make-meas (append (meas-rates m) (list rate)) (fx+ (meas-bad m) (at r 3)) (and (meas-ok m) (cdr c)) (meas-check m))))))
 
-;; One configuration's results.
-(struct Row (mode i64) (nodes i64) (rf i64) (point Meas) (txn Meas) (search Meas) (sum i64) (count i64))
+;; One configuration's results, with the committed transactions and WAL commit groups of the 2PC workload.
+(struct Row (mode i64) (nodes i64) (rf i64) (point Meas) (txn Meas) (search Meas) (sum i64) (count i64) (txns i64) (groups i64))
+
+;; Sum of (committed transactions . commit groups) over the STATS of every node.
+(def- group-sum ((ports (list i64)) (n i64) (g i64)) -> (pair i64 i64) !io
+  (if (null ports) (cons n g)
+    (let ((x (da/dist-alnr-stats (car ports)))) (if (null x) (group-sum (cdr ports) n g) (group-sum (cdr ports) (fx+ n (nth 0 x)) (fx+ g (nth 2 x)))))))
 
 ;; Launch, seed, index, measure all three workloads and shut down one configuration.
 (def- config ((exe str) (base str) (mode i64) (n i64) (rf i64)) -> Row (!io !actors !try !exec)
@@ -224,26 +240,45 @@
          (seeds (da/dancluster-seeds cl)) (s (seed (da/dist-alnr-session seeds nil 4000) 0 (ACCTS)))
          (d (put-docs s 0 (DOCS) nil)) (want (oracle (cdr d) 0 16 nil)) (m0 (make-meas nil 0 t ""))
          (pm (measure seeds 0 (CLIENTS) want (car d) (map) 0 m0))
-         (tm (measure seeds 1 (CLIENTS) want (at pm 1) (at pm 2) 0 m0))
+         (g0 (group-sum seeds 0 0)) (tm (measure seeds 1 (CLIENTS) want (at pm 1) (at pm 2) 0 m0)) (g1 (group-sum seeds 0 0))
          (sm (measure seeds 2 (SCLIENTS) want (at tm 1) (at tm 2) 0 m0))
          (agg (da/dist-alnr-agg-sum (at sm 1))) (fin (cdr agg))
          (_c (da/dist-alnr-close (car agg))) (down (da/dist-alnr-shutdown cl)))
     (if (not (fx= down (fx* n rf))) (error "unclean shutdown")
-      (make-row mode n rf (at pm 0) (at tm 0) (at sm 0) (if (null fin) -1 (car fin)) (if (null fin) -1 (cdr fin))))))
+      (make-row mode n rf (at pm 0) (at tm 0) (at sm 0) (if (null fin) -1 (car fin)) (if (null fin) -1 (cdr fin)) (fx- (car g1) (car g0)) (fx- (cdr g1) (cdr g0))))))
 
 ;; Durability tier name.
 (def- mode-name ((m i64)) -> str (if (fx= m 0) "fsync" "async"))
 
-;; JSON object for one workload measurement.
-(def- jmeas ((name str) (m Meas)) -> str
+;; W11-4 median (tenths of ops/s) of workload kind (0 point, 1 2PC, 2 hybrid) for a configuration (0 when none).
+(def- w11 ((mode i64) (n i64) (rf i64) (kind i64)) -> i64
+  (let ((row (get-or (w11-table) (fx+ (fx* 100 mode) (fx+ (fx* 10 n) rf)) nil)))
+    (if (null row) 0 (nth kind row))))
+
+;; W11-4 medians by 100 mode + 10 nodes + rf: (point 2PC hybrid) in tenths of ops/s.
+(def- w11-table () -> (map i64 (list i64))
+  (map 11 (list 56377 13134 18840) 21 (list 85040 13389 33715) 41 (list 115785 14612 40465) 81 (list 142472 16666 35501)
+       111 (list 887922 153995 22749) 121 (list 1294128 196852 34711) 141 (list 1827120 265145 43847) 181 (list 2081193 360987 34780)
+       23 (list 34590 5647 32751)))
+
+;; JSON object for one workload measurement with its W11-4 baseline median and speedup.
+(def- jmeas ((name str) (m Meas) (base i64)) -> str
   (cat "\"" name "\": {\"median_ops_per_s\": " (fmt1 (median (meas-rates m))) ", \"runs_ops_per_s\": " (jarr (meas-rates m))
+    ", \"w11_baseline_median_ops_per_s\": " (fmt1 base) ", \"speedup_vs_w11\": " (fmt2 (median (meas-rates m)) base)
     ", \"unsuccessful_ops\": " (str (meas-bad m)) ", \"checksum_verified\": " (if (meas-ok m) "true" "false") "}"))
+
+;; Ratio a / b with two decimals ("0" when b is 0).
+(def- fmt2 ((a i64) (b i64)) -> str
+  (if (fx<= b 0) "0" (let ((x (fx/ (fx* a 100) b))) (cat (str (fx/ x 100)) "." (if (fx< (fxmod x 100) 10) "0" "") (str (fxmod x 100))))))
 
 ;; JSON object for one configuration.
 (def- jrow ((r Row)) -> str
   (cat "    {\"durability\": \"" (mode-name (row-mode r)) "\", \"shard_nodes\": " (str (row-nodes r)) ", \"replicas_per_shard\": " (str (row-rf r))
-    ", \"processes\": " (str (fx* (row-nodes r) (row-rf r))) ", " (jmeas "point_put_get" (row-point r)) ", " (jmeas "cross_shard_2pc_transfer" (row-txn r))
-    ", " (jmeas "scatter_gather_hybrid_search" (row-search r)) ", \"final_kv_sum\": " (str (row-sum r)) ", \"final_kv_count\": " (str (row-count r)) "}"))
+    ", \"processes\": " (str (fx* (row-nodes r) (row-rf r))) ", " (jmeas "point_put_get" (row-point r) (w11 (row-mode r) (row-nodes r) (row-rf r) 0))
+    ", " (jmeas "cross_shard_2pc_transfer" (row-txn r) (w11 (row-mode r) (row-nodes r) (row-rf r) 1))
+    ", " (jmeas "scatter_gather_hybrid_search" (row-search r) (w11 (row-mode r) (row-nodes r) (row-rf r) 2))
+    ", \"two_pc_committed_wal_txns\": " (str (row-txns r)) ", \"two_pc_wal_commit_groups\": " (str (row-groups r))
+    ", \"final_kv_sum\": " (str (row-sum r)) ", \"final_kv_count\": " (str (row-count r)) "}"))
 
 ;; Comma-separated JSON rows.
 (def- jrows ((rs (list Row)) (acc str)) -> str
@@ -251,11 +286,15 @@
 
 ;; Full results document.
 (def- json ((rs (list Row)) (cpus str)) -> str
-  (cat "{\n  \"track\": \"W11-4\",\n  \"benchmark\": \"Distributed ALNR v1 loopback-TCP cluster scaling (independent shard processes)\",\n"
+  (cat "{\n  \"track\": \"W12-3\",\n  \"benchmark\": \"Distributed ALNR v1 loopback-TCP cluster scaling (independent shard processes)\",\n"
     "  \"method\": \"median of " (str (RUNS)) " runs; " (str (CLIENTS)) " point clients x " (str (POPS)) " ops (50% PUT, 50% GET), "
     (str (CLIENTS)) " transfer clients x " (str (TXNS)) " 2PC transfers over " (str (ACCTS)) " accounts (committed per second), "
     (str (SCLIENTS)) " search clients x " (str (QUERIES)) " RRF hybrid top-10 queries over " (str (DOCS))
     " documents; every run verified (exact SUM/COUNT, zero in-doubt intents, hybrid == single-node oracle)\",\n"
+    "  \"changes_vs_w11\": \"pipelined shard-side WAL group commit (one WAL append per group, fdatasync on a syncer actor, replies only "
+    "after the covering fdatasync, reads served from the last durable snapshot), last-agent 2PC (durable secondary PREPARE then one "
+    "COMMIT_LA that certifies, applies and records the decision at the primary participant) with commutative delta writes (no read "
+    "round), pipelined secondary COMMIT, fused hybrid vector + BM25-statistics round\",\n"
     "  \"host_cpus\": " cpus ",\n  \"results\": [\n" (jrows rs "") "\n  ]\n}\n"))
 
 ;; One printed table line.
@@ -282,7 +321,7 @@
   (list (vec 0 1 1) (vec 0 2 1) (vec 0 4 1) (vec 0 8 1) (vec 1 1 1) (vec 1 2 1) (vec 1 4 1) (vec 1 8 1) (vec 0 2 3)))
 
 ;; Own a scratch root, run, write results, and always remove processes and directories.
-(def- run-bench () -> i64 (!fs !fs-ro !io !actors !try !exec)
+(def- run-dist () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "dalnr-w11-bench.XXXXXXXX") "")) ((out str) (at mk 1)))
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2)) (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
@@ -299,7 +338,236 @@
              (if (and clean (all-ok rows)) (let ((_ (print "[PASS] bench_dist_alnr_scale: all runs verified, results written"))) 0)
                (error "verification or cleanup failed")))))))))
 
-;; Shard node children and the benchmark share one binary.
+;; ---------------------------------------------------------------------------
+;; Keep-Alive mTLS ALNR Client Pool Benchmark
+;; ---------------------------------------------------------------------------
+
+;; Unwrap a storage result.
+(def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Integer column.
+(def- icol ((name str)) -> dbt/ColDef (dbt/make-coldef name 'i64 nil ""))
+
+;; TRANSFER schema (same tables as the W10 ALNR benchmark): 1..3 (id, balance), 4 history (id, aid, bid, tid, delta).
+(def- tschema ((id i64) (name str)) -> dbt/TableSchema
+  (dbt/make-tableschema id name 1 "id"
+    (if (fx= id 4) (list (icol "id") (icol "aid") (icol "bid") (icol "tid") (icol "delta")) (list (icol "id") (icol "balance"))) nil 'full))
+
+;; Rows i..n of table tid with balance 0.
+(def- zero-rows ((snap st/DbSnap) (tid i64) (i i64) (n i64)) -> st/DbSnap
+  (if (fx> i n) snap (zero-rows (db-ok (st/db-snap-put-direct snap tid (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt 0))) 0)) tid (fx+ i 1) n)))
+
+;; Seed 100000 accounts, 10 branches and 100 tellers as one untimed durable checkpoint.
+(def- seed-alnr ((dir str)) -> bool (!fs !fs-ro !try)
+  (let* ((d (db-ok (disk/disk-db-create dir "w12-mtls-bench01" (disk/DurableTier2Sync) 0 0)))
+         (s1 (db-ok (st/db-create-table (disk/diskdb-snap d) (tschema 1 "accounts"))))
+         (s2 (db-ok (st/db-create-table s1 (tschema 2 "branches")))) (s3 (db-ok (st/db-create-table s2 (tschema 3 "tellers"))))
+         (s4 (db-ok (st/db-create-table s3 (tschema 4 "history"))))
+         (eng (st/make-dbengine (zero-rows (zero-rows (zero-rows s4 1 1 100000) 2 1 10) 3 1 100) nil 0 (map) 1 nil 0))
+         (staged (disk/make-diskdb dir (disk/diskdb-mode d) (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d) 0 eng (disk/diskdb-crc-tbl d)
+                   (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) 0))
+         (saved (db-ok (disk/disk-db-checkpoint staged))) (_ (disk/disk-db-close saved)))
+    t))
+
+;; Server child: seed, start the ALNR server and its mTLS adapter, print "READY port tls-port pin key" (hex), then
+;; serve until stdin closes.
+(def- mtls-server ((dir str)) -> i64 (!fs !fs-ro !io !actors !try)
+  (let* ((_s (seed-alnr dir)) (cert (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car cert))) (key (sys-random-bytes 32)))
+    (match (rpc/alnr-srv-start dir nil 0 0)
+      ((res/Err e) (error e))
+      ((res/Ok a)
+       (match (cli/alnr-mtls-srv-start a (car cert) (cdr cert) (put (map) "bench" key) 0)
+         ((res/Err e) (error e))
+         ((res/Ok m)
+          (let* ((_p (print (cat "READY " (str (rpc/alnrserver-port a)) " " (str (cli/alnrmtlsserver-port m)) " "
+                              (crypto/hex-encode (if (null pin) "" pin)) " " (crypto/hex-encode key))))
+                 (_w (read-line)) (x (cli/alnr-mtls-srv-stop m)) (y (rpc/alnr-srv-stop a)))
+            (if (and x y) 0 1))))))))
+
+;; Endpoint of the server child.
+(struct Ep (port i64) (tport i64) (pin str) (key str) (handle i64))
+
+;; Decode hex or fail.
+(def- unhex ((h str)) -> str (match (crypto/hex-decode h) ((res/Ok b) b) ((res/Err e) (error e))))
+
+;; Spawn the server child under a hard timeout and parse its READY line.
+(def- spawn-server ((exe str) (dir str)) -> Ep (!exec !io !try)
+  (let* ((h (proc-spawn (list "timeout" "-s" "KILL" "1800" exe "--call" "main" "--" "--mtls-srv" dir))) (line (proc-read-line h))
+         (ws (if (null line) nil (words line))))
+    (if (and (fx= (len ws) 5) (equal (car ws) "READY")) (make-ep (int (nth 1 ws)) (int (nth 2 ws)) (unhex (nth 3 ws)) (unhex (nth 4 ws)) h)
+      (error "mTLS bench server failed to start"))))
+
+;; Space-separated words of a line.
+(def- words ((line str)) -> (list str) (words-from line 0 nil))
+
+;; Words of line from byte i.
+(def- words-from ((line str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len line)) (reverse acc)
+    (let ((j (string-find line " " i)))
+      (cond ((fx< j 0) (reverse (cons (sub line i (len line)) acc))) ((fx= j i) (words-from line (fx+ i 1) acc))
+            (t (words-from line (fx+ j 1) (cons (sub line i j) acc)))))))
+
+;; Pool configuration of an arm kind: 0 plaintext TCP, 1 keep-alive mTLS, 2 fresh-handshake mTLS (exp.db.acr_mtls).
+(def- arm-cfg ((ep Ep) (kind i64)) -> cli/AlnrPoolCfg
+  (cond ((fx= kind 0) (cli/alnr-pool-plain-cfg "127.0.0.1" (ep-port ep)))
+        ((fx= kind 1) (cli/alnr-pool-mtls-cfg "127.0.0.1" (ep-tport ep) (ep-pin ep) "bench" (ep-key ep)))
+        (t (cli/alnr-pool-fresh-cfg "127.0.0.1" (ep-tport ep) (ep-pin ep) "bench" (ep-key ep)))))
+
+;; TRANSFER body with unique history key h (pgbench-style account, branch, teller and +1 / -1 delta).
+(def- tbody ((h i64)) -> str
+  (let ((x (fx* h 7919))) (rpc/alnr-transfer-body (fx+ 1 (fxmod x 100000)) (fx+ 1 (fxmod x 10)) (fx+ 1 (fxmod x 100)) (if (fx= (fxmod h 2) 0) -1 1) h)))
+
+;; n TRANSFER pipeline entries from history key h.
+(def- pipe-es ((h i64) (n i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx= n 0) (reverse acc) (pipe-es (fx+ h 1) (fx- n 1) (cons (cons 7 (tbody h)) acc))))
+
+;; True when n PIPELINE sub-replies from off are status-0 TRANSFERs.
+(def- subs-ok ((b str) (off i64) (n i64)) -> bool
+  (or (fx= n 0) (and (fx= (byte b off) 7) (fx= (bytes-u32-at b (fx+ off 1)) 1) (fx= (byte b (fx+ off 5)) 0) (subs-ok b (fx+ off 6) (fx- n 1)))))
+
+;; Run left transfers (depth per exchange, 1 = plain opcode 7) from history key h; returns (pool . acknowledged).
+(def- drive ((p cli/AlnrPool) (h i64) (left i64) (depth i64) (ok i64)) -> (pair cli/AlnrPool i64) (!io !fs-ro)
+  (cond
+    ((fx<= left 0) (cons p ok))
+    ((fx= depth 1)
+     (let ((r (cli/alnr-pool-call p 0 7 (fxmod h 1000000) (tbody h)))) (drive (car r) (fx+ h 1) (fx- left 1) depth (if (equal (cdr r) (bytes-byte 0)) (fx+ ok 1) ok))))
+    (t
+     (let* ((n (if (fx< left depth) left depth)) (r (cli/alnr-pool-pipeline p 0 (fxmod h 1000000) (pipe-es h n nil))) (b (cdr r))
+            (good (and (not (null b)) (fx= (len b) (fx+ 5 (fx* 6 n))) (fx= (byte b 0) 0) (subs-ok b 5 n))))
+       (drive (car r) (fx+ h n) (fx- left n) depth (if good (fx+ ok n) ok))))))
+
+;; Mailbox protocol of pool benchmark clients.
+(data PMsg (PReady (who (pid PMsg))) (PGo) (PDone (ok i64) (hs i64)) (PFail (why str)))
+
+;; Pool client: open (and authenticate) its slot before the start signal, run, report acknowledged transfers.
+(def- pclient ((cfg cli/AlnrPoolCfg) (h i64) (n i64) (depth i64) (par (pid PMsg))) -> i64 (!io !fs-ro !actors !try)
+  (let* ((p (cli/alnr-pool-open cfg 1)) (_r (send par (PReady (self)))) (_g (recv-match ((PGo) t) ((:after 120000) nil)))
+         (r (res/from-try (xa-try (lambda () -> (pair cli/AlnrPool i64) (drive p h n depth 0))))))
+    (match r
+      ((res/Ok v) (let* ((_c (cli/alnr-pool-close (car v))) (_ (send par (PDone (cdr v) (nth 0 (cli/alnr-pool-stats (car v))))))) 0))
+      ((res/Err e) (let ((_ (send par (PFail e)))) 1)))))
+
+;; Collect n ready clients.
+(def- preadies ((n i64) (acc (list (pid PMsg)))) -> (list (pid PMsg)) (!actors !io)
+  (if (fx= n 0) acc (recv-match ((PReady w) (preadies (fx- n 1) (cons w acc))) ((PFail e) (error e)) ((:after 120000) (error "pool client start timed out")))))
+
+;; Signal every client.
+(def- start-all ((ps (list (pid PMsg)))) -> bool !actors (if (null ps) t (let ((_ (send (car ps) (PGo)))) (start-all (cdr ps)))))
+
+;; Sum n reports into (acknowledged . handshakes).
+(def- pdones ((n i64) (ok i64) (hs i64)) -> (pair i64 i64) (!actors !io)
+  (if (fx= n 0) (cons ok hs)
+    (recv-match ((PDone k h) (pdones (fx- n 1) (fx+ ok k) (fx+ hs h))) ((PFail e) (error (cat "pool client failed: " e))) ((:after 600000) (error "pool run timed out")))))
+
+;; One trial: c clients x n transfers from history key h0; returns (tenths of TPS, acknowledged, handshakes).
+(def- ptrial ((cfg cli/AlnrPoolCfg) (c i64) (n i64) (depth i64) (h0 i64)) -> (tuple i64 i64 i64) (!io !fs-ro !actors !try)
+  (let* ((_s (pspawn cfg c n depth h0 0)) (ps (preadies c nil)) (t0 (net/acr-monotonic-ns)) (_g (start-all ps)) (d (pdones c 0 0))
+         (dt (fx- (net/acr-monotonic-ns) t0)))
+    (vec (rate10 (car d) dt) (car d) (cdr d))))
+
+;; Spawn clients i..c-1 with disjoint history keys.
+(def- pspawn ((cfg cli/AlnrPoolCfg) (c i64) (n i64) (depth i64) (h0 i64) (i i64)) -> bool (!io !fs-ro !actors !try)
+  (if (fx= i c) t
+    (let ((_ (spawn (lambda ((cf cli/AlnrPoolCfg) (h i64) (nn i64) (dp i64) (par (pid PMsg))) -> i64 (pclient cf h nn dp par))
+               (list cfg (fx+ h0 (fx* i 1000000)) n depth (self)))))
+      (pspawn cfg c n depth h0 (fx+ i 1)))))
+
+;; One benchmark arm result: mode, arm name, clients, transfers per exchange, trial TPS (tenths), handshakes, verified.
+(struct Arm (mode i64) (name str) (clients i64) (depth i64) (rates (list i64)) (hs i64) (ok bool))
+
+;; Run 3 trials of an arm; history keys advance by 100 000 000 per trial. Returns the arm and the next key base.
+(def- run-arm ((ep Ep) (mode i64) (name str) (kind i64) (c i64) (n i64) (depth i64) (h0 i64)) -> (pair Arm i64) (!io !fs-ro !actors !try)
+  (let* ((cfg (arm-cfg ep kind)) (a (ptrial cfg c n depth h0)) (b (ptrial cfg c n depth (fx+ h0 100000000)))
+         (d (ptrial cfg c n depth (fx+ h0 200000000))) (want (fx* c n)))
+    (cons (make-arm mode name c depth (list (at a 0) (at b 0) (at d 0)) (fx+ (at a 2) (fx+ (at b 2) (at d 2)))
+            (and (fx= (at a 1) want) (fx= (at b 1) want) (fx= (at d 1) want)))
+      (fx+ h0 300000000))))
+
+;; (arm name, kind, clients, transfers per client, depth) of one durability tier.
+(def- arms () -> (list (tuple str i64 i64 i64 i64))
+  (list (vec "plaintext_tcp" 0 1 2000 1) (vec "plaintext_tcp" 0 4 1000 1) (vec "plaintext_tcp" 0 8 1000 1)
+        (vec "keepalive_mtls" 1 1 2000 1) (vec "keepalive_mtls" 1 4 1000 1) (vec "keepalive_mtls" 1 8 1000 1)
+        (vec "keepalive_mtls_pipeline16" 1 8 4000 16) (vec "plaintext_tcp_pipeline16" 0 8 4000 16)
+        (vec "fresh_handshake_mtls" 2 1 300 1) (vec "fresh_handshake_mtls" 2 4 200 1) (vec "fresh_handshake_mtls" 2 8 200 1)))
+
+;; Run arms of one tier in order, printing each.
+(def- run-arms ((ep Ep) (mode i64) (as (list (tuple str i64 i64 i64 i64))) (h i64) (acc (list Arm))) -> (pair (list Arm) i64) (!io !fs-ro !actors !try)
+  (if (null as) (cons (reverse acc) h)
+    (let* ((x (car as)) (r (run-arm ep mode (at x 0) (at x 1) (at x 2) (at x 3) (at x 4) h)) (_ (print (arm-line (car r)))))
+      (run-arms ep mode (cdr as) (cdr r) (cons (car r) acc)))))
+
+;; Printed line of an arm.
+(def- arm-line ((a Arm)) -> str
+  (cat (if (fx= (arm-mode a) 0) "fsync " "async ") (arm-name a) " " (str (arm-clients a)) "c x" (str (arm-depth a)) "  median="
+    (fmt1 (median (arm-rates a))) " TPS  handshakes=" (str (arm-hs a)) "  verified=" (if (arm-ok a) "yes" "NO")))
+
+;; History rows counted by the server (AGG COUNT over table 4), or -1.
+(def- history-count ((ep Ep)) -> i64 (!io !fs-ro)
+  (let* ((p (cli/alnr-pool-open (arm-cfg ep 0) 1)) (r (cli/alnr-pool-call p 0 6 1 (cat (bytes-u32 4) (bytes-u32 4) (rpc/alnr-i61 (dbt/DB-I61-MIN)))))
+         (b (cdr r)) (_ (cli/alnr-pool-close (car r))))
+    (if (and (not (null b)) (fx= (len b) 17) (fx= (byte b 0) 0)) (dn/dan-rd-i61 b 9) -1)))
+
+;; Switch the server's durability tier (SET_SYNC 0 fdatasync, 2 async with periodic fdatasync).
+(def- set-sync ((ep Ep) (mode i64)) -> bool (!io !fs-ro)
+  (let* ((p (cli/alnr-pool-open (arm-cfg ep 0) 1)) (r (cli/alnr-pool-call p 0 10 1 (bytes-byte mode))) (_ (cli/alnr-pool-close (car r))))
+    (equal (cdr r) (bytes-byte 0))))
+
+;; Transfers every arm acknowledged: clients x per-client transfers x 3 trials.
+(def- arm-want ((as (list (tuple str i64 i64 i64 i64))) (acc i64)) -> i64
+  (if (null as) acc (arm-want (cdr as) (fx+ acc (fx* 3 (fx* (at (car as) 2) (at (car as) 3)))))))
+
+;; JSON object of an arm.
+(def- jarm ((a Arm)) -> str
+  (cat "    {\"durability\": \"" (if (fx= (arm-mode a) 0) "fsync" "async") "\", \"arm\": \"" (arm-name a) "\", \"clients\": " (str (arm-clients a))
+    ", \"transactions_per_exchange\": " (str (arm-depth a)) ", \"median_tps\": " (fmt1 (median (arm-rates a))) ", \"trials_tps\": " (jarr (arm-rates a))
+    ", \"tls_handshakes\": " (str (arm-hs a)) ", \"verified\": " (if (arm-ok a) "true" "false") "}"))
+
+;; Comma-separated arm objects.
+(def- jarms ((as (list Arm)) (acc str)) -> str (if (null as) acc (jarms (cdr as) (if (equal acc "") (jarm (car as)) (cat acc ",\n" (jarm (car as)))))))
+
+;; Results document of the pool benchmark.
+(def- mjson ((as (list Arm)) (hist i64) (cpus str)) -> str
+  (cat "{\n  \"track\": \"W12-3\",\n  \"benchmark\": \"Opt-in keep-alive mTLS ALNR client pool (exp.db.acr_alnr_client) vs fresh-handshake mTLS vs plaintext TCP\",\n"
+    "  \"method\": \"separate ALNR v1 server process (100000 accounts, TRANSFER opcode 7 or OP_PIPELINE of 16 TRANSFERs), median of 3 trials per arm; "
+    "keep-alive pools open and authenticate (TLS 1.3 + pinned Ed25519 server key + per-peer PSK proof) once per client before the timed run; "
+    "fresh_handshake_mtls runs exp.db.acr_mtls/mtls-call (new TCP + TLS 1.3 handshake + PSK proof) per transfer; every trial verified "
+    "(every transfer acknowledged with status 0, server history row count equals all acknowledged transfers)\",\n"
+    "  \"baseline_w10_fresh_handshake_mtls_tps\": {\"fsync_1c\": 466.9, \"async_1c\": 666.4},\n"
+    "  \"server_history_rows\": " (str hist) ",\n  \"host_cpus\": " cpus ",\n  \"results\": [\n" (jarms as "") "\n  ]\n}\n"))
+
+;; Run the pool benchmark against a fresh server child; writes bench/db/results_mtls_pool_w12.json.
+(def- run-mtls () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "alnr-mtls-w12.XXXXXXXX") "")) ((out str) (at mk 1)) (base (sub out 0 (fx- (len out) 1)))
+         (r (res/from-try (xa-try (lambda () -> (pair (list Arm) i64) (mtls-arms (sys-readlink "/proc/self/exe") base)))))
+         (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) "")))) (_n (nap 200))
+         (left (da/dist-alnr-lingering base)) (_rm (sys-exec (list "rm" "-rf" "--" base) "")) (np (sys-exec (list "nproc") "")) ((cpus str) (at np 1)))
+    (match r
+      ((res/Err e) (error e))
+      ((res/Ok v)
+       (let* ((_w (write-file "bench/db/results_mtls_pool_w12.json" (mjson (car v) (cdr v) (sub cpus 0 (fx- (len cpus) 1)))))
+              (ok (and (fx= left 0) (null (sys-lstat base)) (all-arms-ok (car v)) (fx= (cdr v) (fx* 2 (arm-want (arms) 0))))))
+         (if ok (let ((_ (print "[PASS] mTLS pool benchmark: every trial verified, results written"))) 0) (error "mTLS pool verification or cleanup failed")))))))
+
+;; True when every arm verified.
+(def- all-arms-ok ((as (list Arm))) -> bool (or (null as) (and (arm-ok (car as)) (all-arms-ok (cdr as)))))
+
+;; Start the server child, run the arms in the fsync then async tier, and stop it; returns (arms . history rows).
+(def- mtls-arms ((exe str) (base str)) -> (pair (list Arm) i64) (!fs !fs-ro !io !actors !try !exec)
+  (let* ((dir (cat base "/srv")) (_m (sys-exec (list "mkdir" "-p" dir) "")) (ep (spawn-server exe dir))
+         (_s0 (if (set-sync ep 0) t (error "SET_SYNC 0 failed"))) (_p (print "== keep-alive mTLS ALNR pool (median of 3 trials) =="))
+         (f (run-arms ep 0 (arms) 1 nil)) (_s2 (if (set-sync ep 2) t (error "SET_SYNC 2 failed"))) (a (run-arms ep 2 (arms) (cdr f) nil))
+         (hist (history-count ep)) (rc (proc-wait (ep-handle ep))))
+    (if (fx= rc 0) (cons (append (car f) (car a)) hist) (error "mTLS bench server exited uncleanly"))))
+
+;; Benchmark selection: dist | mtls | all (default all).
+(def- run-bench ((what str)) -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (cond ((equal what "dist") (run-dist)) ((equal what "mtls") (run-mtls))
+        (t (let ((a (run-dist))) (if (fx= a 0) (run-mtls) a)))))
+
+;; Shard node children, the mTLS server child and the benchmark share one binary.
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let ((args (cli-args)))
-    (if (da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)) (run-bench))))
+    (cond ((da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)))
+          ((and (not (null args)) (equal (car args) "--mtls-srv")) (mtls-server (nth 1 args)))
+          (t (run-bench (if (null args) "all" (car args)))))))
+
