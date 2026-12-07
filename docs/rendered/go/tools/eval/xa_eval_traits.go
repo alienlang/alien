@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -857,7 +857,8 @@ func xaeTraitChkContracts(cs any, mlow string, tname string) bool {
 
 // Parses one `(m ((x a) ...) -> T [!eff] [contracts ...])` trait method signature into
 // #(name params ret eff self-idx arity contracts), rejecting duplicates, names another trait already owns, and
-// signatures with no dispatchable parameter.
+// signatures with no dispatchable parameter. Refined parameters and returns are kept at their base types with their
+// predicates moved into the contracts every impl inherits (`xae-t12-trait-sig`).
 func xaeParseTraitMethod(msig any, tname string, tp string, seen any, smap any) any {
 	n := xaeProperListLenLoop(msig, 0)
 	if ((!pairp(msig)) || (!symbolp(alHead(msig))) || (alHead(msig) == nil)) {
@@ -902,7 +903,8 @@ func xaeParseTraitMethod(msig any, tname string, tp string, seen any, smap any) 
 			if (self < 0) {
 				return xaeRaise(alCat("Trait error: method ", mlow, " of trait ", tname, " must take a parameter of type ", tp))
 			} else {
-				return []any{mlow, params, ret, eff, self, xaeProperListLenLoop(params, 0), ctrs}
+				ds := xaeT12TraitSig(params, ret, ctrs, smap, tpset)
+				return []any{mlow, alAt(ds, 0), alAt(ds, 1), eff, self, xaeProperListLenLoop(params, 0), alAt(ds, 2)}
 			}
 		}
 	}
@@ -1842,12 +1844,18 @@ func xaeTypeUnstructList(xs any, acc any) any {
 	}
 }
 
-// Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
-// xa-tr-exp-ty gives it, with record fields in canonical key order (records are field-order insensitive). A
-// malformed annotation comes back unexpanded (the expander leaves it to validation). The variables of `tpset` (a
-// parameterized impl's own) shadow aliases of the same name, as in the compiler.
+// Alias-expanded, struct-unwrapped and refinement-stripped form of one side of an impl signature check, the type the
+// compiler's xa-tr-exp-ty gives it after desugaring refinements into contracts, with record fields in canonical key
+// order (records are field-order insensitive). A malformed annotation comes back unexpanded (the expander leaves it
+// to validation). The variables of `tpset` (a parameterized impl's own) shadow aliases of the same name, as in the
+// compiler.
 func xaeImplSigType(texpr any, smap any, tpset any) any {
-	return xaeT15CanonTy(xaeTypeUnstruct(xaeExpandType(texpr, smap, tpset, map[any]any{}, map[any]any{})))
+	return xaeT15CanonTy(
+		xaeT12Unrefine(
+			xaeTypeUnstruct(xaeExpandType(texpr, smap, tpset, map[any]any{}, map[any]any{})),
+			smap,
+		),
+	)
 }
 
 // Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
@@ -2003,6 +2011,82 @@ func xaeTraitCtrPreds(cs any, kind string, binds any, acc any) any {
 	}
 }
 
+// Rejects an impl whose return does not carry exactly the signature predicate of the trait method's return, as the
+// compiler's signature check does: a plain two-element `-> (T pred)` predicate is part of a method signature, never
+// carried onto an impl, so an impl declared `-> T` was accepted with the trait's predicate silently dropped, and an impl
+// declared `-> (i64 (> result 0))` against a trait's `-> i64` or `-> Even` was accepted though every compiled build
+// refuses it. A refinement (`-> Even`, `-> (i64 r (> r 0))`) is an `ensures`, never part of the signature. The trait's
+// return is read in the trait's own type scope, where its parameter `a` never names a refined alias `A`.
+func xaeImplChkRetPred(rawret any, tret any, mlow string, tname string, ty string, tp string, tysym any, smap any, btp any) any {
+	if alEqual(xaeT12SigPred(rawret, smap, btp), xaeT12SigPred(tret, smap, alPut(btp, tp, true))) {
+		return true
+	} else {
+		return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " must return ", xaeFormatSexp(xaeSubstTparam(tret, tp, tysym)), ", got ", xaeFormatSexp(rawret)))
+	}
+}
+
+// The predicate a `->` return keeps in a method signature: that of the plain two-element Wave-T11 `(T pred)` shape,
+// nil for a refinement the compiler carries as an `ensures` instead (`xae-t12-trait-ret`) and for any other return.
+func xaeT12SigPred(rawret any, smap any, tpset any) any {
+	if (xaeT12TraitRet(rawret, smap, tpset) == nil) {
+		return alTail(xaeSplitRetRefinementTp(rawret, smap, tpset))
+	} else {
+		return nil
+	}
+}
+
+// Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, or
+// like any other free name they read, with the compiler's diagnostic (`xa-tr-chk-ctr-capture`): the clauses run inside
+// the impl, where that parameter shadows the name, so a trait method refined with `Even` (or written `(requires (even-p
+// y))` or `(requires (funcall even-p y))`) reached an impl parameter `even-p` instead. A trait parameter's name is
+// exempt: the carried clause rebinds it to the impl argument in its slot.
+func xaeTraitChkCtrCapture(cs any, tps any, ips any, mlow string, tname string, ty string, smap any) any {
+	tset := xaeT12FvAddNames(tps, map[any]any{})
+	iset := xaeT12FvAddNames(ips, map[any]any{})
+	hit := xaeTraitCaptureHit(cs, tset, iset, smap, nil)
+	vhit := func() any { if (hit == nil) { return xaeTraitCaptureHit(cs, tset, iset, smap, true) }; return nil }()
+	if ((hit == nil) && (vhit == nil)) {
+		return true
+	} else {
+		return xaeRaise(alCat("Impl error: a contract of method ", mlow, " of trait ", tname, " carried onto its impl for ", ty, func() any { if (hit == nil) { return " references " }; return " calls " }(), func() any { if (hit == nil) { return vhit }; return hit }(), ", which an impl parameter of the same name shadows there; rename that parameter"))
+	}
+}
+
+// First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
+// that `iset` binds and `tset` does not, or nil.
+func xaeTraitCaptureHit(cs any, tset any, iset any, smap any, refs bool) any {
+	if (!pairp(cs)) {
+		return nil
+	} else if (pairp(alHead(cs)) &&
+		symbolp(alHead(alHead(cs))) &&
+		(!(alHead(alHead(cs)) == nil)) &&
+		alTruthy(func() any {
+			h := stringDowncase(alStr(alHead(alHead(cs))))
+			return (alEqual(h, "requires") || alEqual(h, "ensures"))
+		}())) {
+		ns := func() any { if alTruthy(refs) { return xaeT12FreeRefs(alTail(alHead(cs)), smap, map[any]any{}) }; return xaeT12HyHeads(alTail(alHead(cs)), smap, map[any]any{}) }()
+		hit := xaeTraitCaptureKey(mapKeys(ns), tset, iset)
+		if (hit == nil) {
+			return xaeTraitCaptureHit(alTail(cs), tset, iset, smap, refs)
+		} else {
+			return hit
+		}
+	} else {
+		return xaeTraitCaptureHit(alTail(cs), tset, iset, smap, refs)
+	}
+}
+
+// First key of `ks` that `iset` binds and `tset` does not, or nil.
+func xaeTraitCaptureKey(ks any, tset any, iset any) any {
+	if (!pairp(ks)) {
+		return nil
+	} else if (alHas(iset, alHead(ks)) && (!(alHas(tset, alHead(ks))))) {
+		return alHead(ks)
+	} else {
+		return xaeTraitCaptureKey(alTail(ks), tset, iset)
+	}
+}
+
 // Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
 // signature, giving it the same runtime parameter and return guards an ordinary typed def gets. `btp` is the type
 // scope of a parameterized impl's type parameters (and a default body's trait parameter). Its declared effects must
@@ -2041,6 +2125,7 @@ func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, 
 			body := alAt(cinfo, 3)
 			binds := xaeTraitCtrBinds(alAt(rec, 1), params, nil)
 			tctrs := func() any { if (alLen(rec) >= 7) { return alAt(rec, 6) }; return nil }()
+			_cc := xaeTraitChkCtrCapture(tctrs, alAt(rec, 1), params, mlow, tname, ty, smap)
 			treqs := xaeTraitCtrPreds(tctrs, "requires", binds, nil)
 			tens := xaeTraitCtrPreds(tctrs, "ensures", binds, nil)
 			_ar := xaeImplChkArity(params, rec, mlow, tname, ty)
@@ -2058,6 +2143,7 @@ func xaeImplBuildMethod(dform any, rec any, tname string, ty string, tysym any, 
 				true,
 				btp,
 			)
+			_r2 := xaeImplChkRetPred(rawret, alAt(rec, 2), mlow, tname, ty, tp, tysym, smap, btp)
 			_ec := func() any { if alTruthy(xaeEffSameP(xaeDefunCapSpec(alTail(alTail(after))), alAt(rec, 3))) { return true }; return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " declares effects that differ from the trait")) }()
 			pinfo := xaeParseParamsWithReqs(params, "impl method", smap, btp, map[any]any{})
 			_rv := func() any { if (alAt(pinfo, 2) >= 0) { return xaeRaise(alCat("Impl error: method ", mlow, " of trait ", tname, " cannot take &rest parameters")) }; return true }()

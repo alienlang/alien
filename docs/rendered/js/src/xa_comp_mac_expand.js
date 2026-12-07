@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 126 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -462,6 +462,52 @@ function xaMacRwParamPreds(ps, stbl, gid, acc) {
   }
 }
 
+/**
+ * Macro-expands the parameter and return refinement predicates of the helpers a `struct` / `data` expansion just
+ * emitted, the forms of `nacc` ahead of `prev`, as the definition arm does for a written `def`. A field invariant
+ * holding a typed `let`, `bind`, `match` or other sugar reached the generated constructor, accessor and updater
+ * contracts raw, and `-O2` rejected them ("Malformed let form"). Returns `(forms . gid)`.
+ */
+function xaMacRwGenPreds(nacc, prev, stbl, gid, racc) {
+  if ((al_eq(nacc, prev) || (pairp(nacc) === null))) {
+    return cons(xaRevPrepend(racc, nacc), gid);
+  } else {
+    const r = xaMacRwGenDefun(head(nacc), stbl, gid);
+    return xaMacRwGenPreds(tail(nacc), prev, stbl, tail(r), cons(head(r), racc));
+  }
+}
+
+/**
+ * One generated helper `(defun hdr params -> ret body)` with its parameter and return predicates macro-expanded under
+ * the helper's own type parameters, or the form itself when none needs it. Returns `(form . gid)`.
+ */
+function xaMacRwGenDefun(f, stbl, gid) {
+  if (((
+    pairp(f) &&
+    (
+      symbolp(head(f)) &&
+      (al_equal(al_str(head(f)), "defun") && (pairp(tail(f)) && pairp(tail(tail(f)))))
+    )
+  ) === null)) {
+    return cons(f, gid);
+  } else {
+    const sig = xaSplitDefunSig(tail(tail(tail(f))));
+    const hasret = nth(0n, sig);
+    if (((xaMacParamsNeedP(nth(2n, f)) === null) && (xaMacRetNeedsP(hasret, nth(1n, sig)) === null))) {
+      return cons(f, gid);
+    } else {
+      const hdr = nth(1n, f);
+      const tps = (pairp(hdr) ? nth(2n, xaParseFnHdr(hdr, "Function error")) : null);
+      const fnstbl = (pairp(hdr) ? xaAvlPut("__fn_tparams", xaStrListToAvl(tps, null), stbl) : stbl);
+      const rwp = xaMacRwParamPreds(nth(2n, f), fnstbl, gid, null);
+      const rwr = xaMacRwRetPred(hasret, nth(1n, sig), fnstbl, tail(rwp));
+      const withcap = (al_truthy(nth(2n, sig)) ? cons(nth(3n, sig), nth(4n, sig)) : nth(4n, sig));
+      const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(head(rwr), withcap)) : withcap);
+      return cons(cons(head(f), cons(hdr, cons(head(rwp), nrest))), tail(rwr));
+    }
+  }
+}
+
 /** Macro-expands an optional return-type refinement predicate while leaving plain/generic return types untouched. */
 function xaMacRwRetPred(hasret, rawret, stbl, gid) {
   if ((hasret === null)) {
@@ -670,9 +716,11 @@ function xaMacExpandTopCounted(forms, stbl, gid, acc, lim, cnt) {
     if ((pairp(f) && symbolp(head(f)))) {
       const hn = al_str(head(f));
       if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
-        return xaMacTopNext(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc), acc, lim, cnt);
+        const r = xaMacRwGenPreds(xaMacExpandDefstruct(f, stbl, acc), acc, stbl, gid, null);
+        return xaMacTopNext(rem, stbl, tail(r), head(r), acc, lim, cnt);
       } else if (al_equal(hn, "data")) {
-        return xaMacTopNext(rem, stbl, gid, xaMacExpandData(f, stbl, acc), acc, lim, cnt);
+        const r = xaMacRwGenPreds(xaMacExpandData(f, stbl, acc), acc, stbl, gid, null);
+        return xaMacTopNext(rem, stbl, tail(r), head(r), acc, lim, cnt);
       } else if ((al_equal(hn, "export") ||
         al_equal(hn, "extern-c") ||
         al_equal(hn, "export-c") ||

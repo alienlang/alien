@@ -3100,6 +3100,8 @@ func xaJitAlnPrepFast(uforms any, embed any, pm any) any {
 				return xaExpandMacrosBody(modded, 0)
 			} else if alTruthy(xaTrNeedsP(modded)) {
 				return xaExpandMacrosBody(modded, 0)
+			} else if alTruthy(xaRefNeedsP(modded)) {
+				return xaExpandMacrosBody(modded, 0)
 			} else {
 				return modded
 			}

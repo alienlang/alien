@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_qq_const_p/1, xa_qq_const_val/1, xa_qq_mk_cons/2, xa_qq_one_arg_p/1, xa_qq_vec_to_list/3, xa_qq_vec_eval/3, xa_qq_eval/3, xa_qq_cont/2, xa_qq_splice_chk/1, xa_qq_expand_args/1, xa_mac_rw_qq/4, xa_mac_rw_eval/4, xa_mac_rw_cont/4, xa_mac_rw_param_preds/4, xa_mac_rw_ret_pred/4, xa_mac_param_names_avl/2, xa_mac_bnd_names_avl/2, xa_mac_pat_syms_avl/2, xa_mac_cls_pat_syms_avl/2, xa_mac_body_binders/2, xa_mac_typed_params/3, xa_mac_def_scope_stbl/3, xa_mac_top_count_new/4, xa_mac_mod_top_stbl/2, xa_mac_top_next/7, xa_mac_expand_top_counted/6, xa_mac_expand_top_loop/4, xa_internal_op_name_p/1, xa_chk_licm_pfx_p/1, xa_chk_bad_bind_p/2, xa_chk_bad_val_sym_p/1, xa_mtp_shielded_bi_p/1, xa_chk_bad_op_head_opts/2, xa_chk_push_list/2, xa_chk_push_exprs/3, xa_chk_push_proper_list/2, xa_chk_push_proper_exprs/3, xa_chk_decl_loop/1, xa_chk_let_bnds/2, xa_chk_cond_cls/2, xa_chk_case_cls/2, xa_chk_pat_loop/1, xa_chk_match_cls/2, xa_chk_recv_cls/2, xa_chk_syms_or_exprs/3, xa_chk_param_list_p/1, xa_rest_marker_p/1, xa_rest_marker_idx/2, xa_rest_list_type_p/1, xa_chk_rest_type/1, xa_chk_rest_tail_type/1, xa_chk_rest_tail/1, xa_chk_typed_params/1, xa_chk_binder_name/1, xa_chk_dup_binders/4, xa_chk_dup_let_bnds/3, xa_chk_case_key_tag/1, xa_chk_case_keys/2, xa_chk_case_dups/2, xa_chk_dup_form/2, xa_chk_plen/2, xa_chk_shape_special_p/1, xa_chk_shape_let_bnds/2, xa_chk_shape_params/1, xa_chk_shape_lam_bind_params/1, xa_chk_shape_case_cls/2, xa_chk_shape_cond_cls/1, xa_chk_shape_match_cls/1, xa_chk_shape_form_b/3, xa_lam_ret_has_uniq_list_p/1, xa_lam_ret_has_uniq_p/1, xa_chk_shape_form_a/3, xa_chk_shape_form/2, xa_chk_internal_form/6, xa_chk_push_qq_list/3, xa_chk_push_qq_unq/2, xa_chk_push_qq_unq_raw/2, xa_chk_defmacro_params_bad/1, xa_chk_internal_form_b/6, xa_check_internal_loop/2, xa_check_no_internal_ops_opts/2, xa_check_no_internal_ops/1, xa_chk_int_syms_loop/2, xa_check_no_internal_syms_only_opts/2, xa_check_no_internal_syms_only/1, xa_sb_std_or_int_name_p/1, xa_sb_check_no_std_redef/1, xa_sb_check_proper_list/2, xa_sb_check_quoted_loop/2, xa_sb_check_quoted/3, xa_sb_check_qq_vec/7, xa_sb_check_qq_loop/4, xa_sb_push_list_checked/4, xa_sb_check_decl_loop/2, xa_sb_check_let_bnds/4, xa_sb_check_cond_cls/4, xa_sb_check_case_cls/4, xa_sb_push_pat_args/6, xa_sb_check_pat_loop/3, xa_sb_check_match_cls/5, xa_sb_check_recv_cls/5, xa_sb_check_lam_params/3, xa_sb_check_typed_params/3, xa_sb_check_data_vars/1, xa_sb_ast_form/7, xa_sb_ast_loop/3, xa_sb_validate_ast/1, xa_pure_push_items/4, xa_pure_param_names/2, xa_pure_push_param_preds/3, xa_pure_push_let/5, xa_pure_push_letstar/4, xa_pure_push_cond/3, xa_pure_push_case/3, xa_pure_push_match/4, xa_pure_top_skip_p/1, xa_pure_syntax_loop/1, xa_pure_typed_binder_p/1, xa_pure_id_chk_loop/1, xa_pure_id_chk/1, xa_chk_binder_uniq_loop/1, xa_chk_binder_not_values_loop/1, xa_chk_lam_hdr_types/1, xa_check_pure_syntax/1]).
+-export([xa_qq_const_p/1, xa_qq_const_val/1, xa_qq_mk_cons/2, xa_qq_one_arg_p/1, xa_qq_vec_to_list/3, xa_qq_vec_eval/3, xa_qq_eval/3, xa_qq_cont/2, xa_qq_splice_chk/1, xa_qq_expand_args/1, xa_mac_rw_qq/4, xa_mac_rw_eval/4, xa_mac_rw_cont/4, xa_mac_rw_param_preds/4, xa_mac_rw_gen_preds/5, xa_mac_rw_gen_defun/3, xa_mac_rw_ret_pred/4, xa_mac_param_names_avl/2, xa_mac_bnd_names_avl/2, xa_mac_pat_syms_avl/2, xa_mac_cls_pat_syms_avl/2, xa_mac_body_binders/2, xa_mac_typed_params/3, xa_mac_def_scope_stbl/3, xa_mac_top_count_new/4, xa_mac_mod_top_stbl/2, xa_mac_top_next/7, xa_mac_expand_top_counted/6, xa_mac_expand_top_loop/4, xa_internal_op_name_p/1, xa_chk_licm_pfx_p/1, xa_chk_bad_bind_p/2, xa_chk_bad_val_sym_p/1, xa_mtp_shielded_bi_p/1, xa_chk_bad_op_head_opts/2, xa_chk_push_list/2, xa_chk_push_exprs/3, xa_chk_push_proper_list/2, xa_chk_push_proper_exprs/3, xa_chk_decl_loop/1, xa_chk_let_bnds/2, xa_chk_cond_cls/2, xa_chk_case_cls/2, xa_chk_pat_loop/1, xa_chk_match_cls/2, xa_chk_recv_cls/2, xa_chk_syms_or_exprs/3, xa_chk_param_list_p/1, xa_rest_marker_p/1, xa_rest_marker_idx/2, xa_rest_list_type_p/1, xa_chk_rest_type/1, xa_chk_rest_tail_type/1, xa_chk_rest_tail/1, xa_chk_typed_params/1, xa_chk_binder_name/1, xa_chk_dup_binders/4, xa_chk_dup_let_bnds/3, xa_chk_case_key_tag/1, xa_chk_case_keys/2, xa_chk_case_dups/2, xa_chk_dup_form/2, xa_chk_plen/2, xa_chk_shape_special_p/1, xa_chk_shape_let_bnds/2, xa_chk_shape_params/1, xa_chk_shape_lam_bind_params/1, xa_chk_shape_case_cls/2, xa_chk_shape_cond_cls/1, xa_chk_shape_match_cls/1, xa_chk_shape_form_b/3, xa_lam_ret_has_uniq_list_p/1, xa_lam_ret_has_uniq_p/1, xa_chk_shape_form_a/3, xa_chk_shape_form/2, xa_chk_internal_form/6, xa_chk_push_qq_list/3, xa_chk_push_qq_unq/2, xa_chk_push_qq_unq_raw/2, xa_chk_defmacro_params_bad/1, xa_chk_internal_form_b/6, xa_check_internal_loop/2, xa_check_no_internal_ops_opts/2, xa_check_no_internal_ops/1, xa_chk_int_syms_loop/2, xa_check_no_internal_syms_only_opts/2, xa_check_no_internal_syms_only/1, xa_sb_std_or_int_name_p/1, xa_sb_check_no_std_redef/1, xa_sb_check_proper_list/2, xa_sb_check_quoted_loop/2, xa_sb_check_quoted/3, xa_sb_check_qq_vec/7, xa_sb_check_qq_loop/4, xa_sb_push_list_checked/4, xa_sb_check_decl_loop/2, xa_sb_check_let_bnds/4, xa_sb_check_cond_cls/4, xa_sb_check_case_cls/4, xa_sb_push_pat_args/6, xa_sb_check_pat_loop/3, xa_sb_check_match_cls/5, xa_sb_check_recv_cls/5, xa_sb_check_lam_params/3, xa_sb_check_typed_params/3, xa_sb_check_data_vars/1, xa_sb_ast_form/7, xa_sb_ast_loop/3, xa_sb_validate_ast/1, xa_pure_push_items/4, xa_pure_param_names/2, xa_pure_push_param_preds/3, xa_pure_push_let/5, xa_pure_push_letstar/4, xa_pure_push_cond/3, xa_pure_push_case/3, xa_pure_push_match/4, xa_pure_top_skip_p/1, xa_pure_syntax_loop/1, xa_pure_typed_binder_p/1, xa_pure_id_chk_loop/1, xa_pure_id_chk/1, xa_chk_binder_uniq_loop/1, xa_chk_binder_not_values_loop/1, xa_chk_lam_hdr_types/1, xa_check_pure_syntax/1]).
 
 %% Tests whether a quasiquote-lowered expression is a compile-time constant eligible for `quote` folding.
 xa_qq_const_p(E) ->
@@ -439,6 +439,57 @@ xa_mac_rw_param_preds(Ps, Stbl, Gid, Acc) ->
             end
     end.
 
+%% Macro-expands the parameter and return refinement predicates of the helpers a `struct` / `data` expansion just
+%% emitted, the forms of `nacc` ahead of `prev`, as the definition arm does for a written `def`. A field invariant
+%% holding a typed `let`, `bind`, `match` or other sugar reached the generated constructor, accessor and updater
+%% contracts raw, and `-O2` rejected them ("Malformed let form"). Returns `(forms . gid)`.
+xa_mac_rw_gen_preds(Nacc, Prev, Stbl, Gid, Racc) ->
+    case ((Nacc =:= Prev) orelse al_null((is_list(Nacc) andalso Nacc =/= []))) of
+        true -> al_cons(xa_rev_prepend(Racc, Nacc), Gid);
+        false ->
+            R = xa_mac_rw_gen_defun(al_car(Nacc), Stbl, Gid),
+            xa_mac_rw_gen_preds(al_cdr(Nacc), Prev, Stbl, al_cdr(R), al_cons(al_car(R), Racc))
+    end.
+
+%% One generated helper `(defun hdr params -> ret body)` with its parameter and return predicates macro-expanded under
+%% the helper's own type parameters, or the form itself when none needs it. Returns `(form . gid)`.
+xa_mac_rw_gen_defun(F, Stbl, Gid) ->
+    case al_null(((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (al_str(al_car(F)) =:= "defun") andalso
+        al_pairp(al_cdr(F)) andalso
+        al_pairp(al_cdr(al_cdr(F))))) of
+        true -> al_cons(F, Gid);
+        false ->
+            Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+            Hasret = al_nth(0, Sig),
+            case (al_null(xa_mac_params_need_p(al_nth(2, F))) andalso
+                al_null(xa_mac_ret_needs_p(Hasret, al_nth(1, Sig)))) of
+                true -> al_cons(F, Gid);
+                false ->
+                    Hdr = al_nth(1, F),
+                    Tps = case (is_list(Hdr) andalso Hdr =/= []) of
+                        true -> al_nth(2, xa_parse_fn_hdr(Hdr, "Function error"));
+                        false -> nil
+                    end,
+                    Fnstbl = case (is_list(Hdr) andalso Hdr =/= []) of
+                        true -> xa_avl_put("__fn_tparams", xa_str_list_to_avl(Tps, nil), Stbl);
+                        false -> Stbl
+                    end,
+                    Rwp = xa_mac_rw_param_preds(al_nth(2, F), Fnstbl, Gid, nil),
+                    Rwr = xa_mac_rw_ret_pred(Hasret, al_nth(1, Sig), Fnstbl, al_cdr(Rwp)),
+                    Withcap = case al_truthy(al_nth(2, Sig)) of
+                        true -> al_cons(al_nth(3, Sig), al_nth(4, Sig));
+                        false -> al_nth(4, Sig)
+                    end,
+                    Nrest = case al_truthy(Hasret) of
+                        true -> ['->' | al_cons(al_car(Rwr), Withcap)];
+                        false -> Withcap
+                    end,
+                    al_cons([al_car(F) | [Hdr | al_cons(al_car(Rwp), Nrest)]], al_cdr(Rwr))
+            end
+    end.
+
 %% Macro-expands an optional return-type refinement predicate while leaving plain/generic return types untouched.
 xa_mac_rw_ret_pred(Hasret, Rawret, Stbl, Gid) ->
     case (Hasret =:= nil orelse Hasret =:= []) of
@@ -684,9 +735,11 @@ xa_mac_expand_top_counted(Forms, Stbl, Gid, Acc, Lim, Cnt) ->
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
                 true -> Hn = al_str(al_car(F)),
                 case ((Hn =:= "defstruct") orelse (Hn =:= "struct")) of
-                    true -> xa_mac_top_next(Rem, Stbl, Gid, xa_mac_expand_defstruct(F, Stbl, Acc), Acc, Lim, Cnt);
+                    true -> R = xa_mac_rw_gen_preds(xa_mac_expand_defstruct(F, Stbl, Acc), Acc, Stbl, Gid, nil),
+                    xa_mac_top_next(Rem, Stbl, al_cdr(R), al_car(R), Acc, Lim, Cnt);
                     false -> case (Hn =:= "data") of
-                        true -> xa_mac_top_next(Rem, Stbl, Gid, xa_mac_expand_data(F, Stbl, Acc), Acc, Lim, Cnt);
+                        true -> R_1 = xa_mac_rw_gen_preds(xa_mac_expand_data(F, Stbl, Acc), Acc, Stbl, Gid, nil),
+                        xa_mac_top_next(Rem, Stbl, al_cdr(R_1), al_car(R_1), Acc, Lim, Cnt);
                         false -> case ((Hn =:= "export") orelse
                             (Hn =:= "extern-c") orelse
                             (Hn =:= "export-c") orelse

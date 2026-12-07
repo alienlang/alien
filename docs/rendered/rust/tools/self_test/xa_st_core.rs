@@ -1137,6 +1137,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_comp_sym",
         "xa_comp_vecn",
         "xa_comp_refine",
+        "xa_comp_refine_ctr",
         "xa_comp_rec",
         "xa_comp_rec_ty",
         "xa_comp_mty",

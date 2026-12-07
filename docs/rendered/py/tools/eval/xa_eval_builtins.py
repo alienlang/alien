@@ -2373,7 +2373,8 @@ def xae_mod_env_with_tpset(env: list[Any], tpset: XaeStrSet) -> list[Any]:
         al_at(env, 8),
         al_at(env, 9),
         al_at(env, 10),
-        tpset
+        tpset,
+        al_vec_get_or(env, 12, {})
     ]
 
 # Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types, effects, and generics intact.
@@ -2392,10 +2393,10 @@ def xae_mod_rw_type(texpr, tpset, env):
     elif al_truthy(xae_t18b_dyn_form_p(texpr)):
         return xae_t18b_mod_rw_dyn_type(texpr, tpset, env)
     elif al_truthy(xae_t15_record_form_p(texpr)):
-        return xae_t15_mod_rw_record(texpr, tpset, env)
+        return xae_t15_mod_rw_record(texpr, tpset, env, {})
     elif (al_truthy(xae_t12_refine_shape_p(texpr)) and
         al_truthy(xae_t12_mod_refine_base_p(head(texpr), tpset, env))):
-        return cons(xae_mod_rw_type(head(texpr), tpset, env), tail(texpr))
+        return xae_t12_mod_rw_rtype(texpr, tpset, env, {})
     elif (pairp(texpr) and (xae_proper_list_len_loop(texpr, 0) >= 0)):
         hd = head(texpr)
         args = tail(texpr)
@@ -2498,14 +2499,21 @@ def xae_mod_add_syms_lex(xs: list[Any], lex: XaeStrSet) -> XaeStrSet:
         return xae_mod_add_syms_lex(tail(xs), nlex)
 
 # Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable; a malformed typed
-# binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it.
+# binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it. The
+# binder's own name is in scope for its spec, as in its check (`xae-eval-let-bnds-d`): left out, `(let (((lim (i64 p
+# (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`. Mirrors the compiler's `xa-mod-rw-bnd-pair`.
 def xae_mod_rw_bnd_pair(b, lex, env):
     if pairp(b):
         lhs = head(b)
         if (pairp(lhs) and pairp(tail(lhs))):
+            slex = (
+                map_put(lex, string_downcase(str(head(lhs))), True)
+                if (symbolp(head(lhs)) and (not (head(lhs) is None)))
+                else lex
+            )
             return cons(
                 head(lhs),
-                cons(xae_mod_rw_type(head(tail(lhs)), xae_mod_env_tpset(env), env), tail(tail(lhs)))
+                cons(xae_mod_rw_type_lex(head(tail(lhs)), xae_mod_env_tpset(env), env, slex), tail(tail(lhs)))
             )
         else:
             return lhs
@@ -2606,7 +2614,7 @@ def xae_mod_rw_params_loop(ps, lex, env, acc):
 # `(x . T)`, extra elements, a dotted tail), like the compiler's xa-mod-rw-param-spec, so validation still rejects it.
 def xae_mod_rw_param_spec(p, lex, env):
     if (pairp(p) and pairp(tail(p))):
-        nt = xae_mod_rw_type(head(tail(p)), xae_mod_env_tpset(env), env)
+        nt = xae_mod_rw_type_lex(head(tail(p)), xae_mod_env_tpset(env), env, lex)
         tl = tail(tail(p))
         if pairp(tl):
             return cons(head(p), cons(nt, cons(xae_mod_rw_expr(head(tl), lex, env), tail(tl))))

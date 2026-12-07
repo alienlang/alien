@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|ecc|pcloud|sdp|quad_nd|bvp_colloc] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d] ...
 ;;;   specfn Pure real special functions, independent numerical oracles, AIR-L and SHA-256 parity, 57,600 edge trials per heap mode.
 ;;;   bvp_colloc Pure 4th-order Lobatto IIIA BVP collocation, O(M*n^3) pivoted ABD, eigenvalue/continuation oracles, SHA-256 parity across all targets, and 51,200 hostile/wide-int/forged-struct trials per heap mode.
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
@@ -188,6 +188,7 @@
 ;;;   linalg   exp.linalg and exp.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
 ;;;   autodiff Strict forward, hyper-dual and reverse derivative oracles, LM convergence and SHA-256 parity, plus 54,000 edge cases at -O2/GC64K.
 ;;;   ddg  Pure surface curvature, heat distances, harmonic UV, and implicit flow oracles; exact transcript parity and 60,000 edge trials.
+;;;   hull3d  Exact 3D predicates and geometric certificates, cross-target parity, and hostile inputs.
 ;;;   geom3d  Exact hull and distance oracles, welded cube cases, and closed mesh processing. SHA-256 target parity and 51,200 malformed inputs at -O2/GC64K.
 ;;;   delaunay  Exact planar geometry oracles, cross-target SHA-256 parity and 51,200 bounded rejections at -O2/GC64K.
 ;;;   ann      exp.ann, exp.ann_hnsw, exp.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/exp_ann_dos_time.aln, -O1/-O2).
@@ -2735,6 +2736,41 @@
     (run-modes repo-dir alien "exp_autodiff review regressions" "tests/exp_autodiff_review_test.aln"
       (list "--strict-types" "--caps" "none") "AUTODIFF_REVIEW_OK" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_autodiff_review" "tests/exp_autodiff_review_test.aln" "AUTODIFF_REVIEW_OK")))
+
+;; Compile each module through the AIR-L verifier, independently of the package smoke build.
+(def- hull3d-air ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+  (if (null mods) tally
+    (let ((m (car mods)))
+      (hull3d-air repo-dir alien tmp-dir (cdr mods)
+        (run-marker-check repo-dir (cat m " strict AIR-L")
+          (list alien "--strict-types" "--caps" "none" "-O2" "--emit-air-l" "--lib-dir" "lib"
+            "--file" (cat "lib/exp/" m ".aln") "--out" (sh/path-join tmp-dir (cat m ".air"))) nil nil tally)))))
+
+;; GNU time checks RSS externally so the fuzz program itself remains capability-free.
+(def- hull3d-edge-rss ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "hull3d-edge")) (timer (sh/find-gnu-time))
+         (marker "HULL3D_EDGE_OK TRIALS=51200 ZERO_RAISES")
+         (limits (mem-limits 16777216 536870912 (if (null timer) 0 65536)))
+         (cmd (if (null timer) (list bin)
+                (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin))))
+    (if (null timer) (print "[SKIP] hull3d fuzz peak RSS: GNU time not found") nil)
+    (if (transcript-build repo-dir alien (list "-O2") "tests/exp_hull3d_tet_edge_test.aln" bin)
+      (->> tally
+        (run-peak-live-case cmd "hull3d 51,200 malformed and wide inputs -O2" "main" marker limits)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536"))
+          "hull3d 51,200 malformed and wide inputs -O2 GC64K" "main" marker limits))
+      (progn (print "[FAIL] hull3d fuzz build") (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Exact oracle fixtures and complete outputs must agree across targets and nursery sizes.
+(def- run-hull3d ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((mods (list "hull3d_pred" "hull3d_quickhull" "hull3d_tet")))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (run-pdf-compiles repo-dir alien tmp-dir mods)
+      (hull3d-air repo-dir alien tmp-dir mods)
+      (transcript-parity repo-dir alien tmp-dir "exp_hull3d_tet" "tests/exp_hull3d_tet_test.aln")
+      (hull3d-edge-rss repo-dir alien tmp-dir))))
 
 ;; Check every geometry module, each target transcript, and both malformed-input heap modes.
 (def- run-geom3d ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -5601,7 +5637,8 @@
          (t57a (if (or all-p (equal section "autodiff")) (run-autodiff repo-dir alien tmp-dir t57td) t57td))
          (t57b (if (or all-p (equal section "geom3d")) (run-geom3d repo-dir alien tmp-dir t57a) t57a))
          (t57del (if (or all-p (equal section "delaunay")) (run-delaunay repo-dir alien tmp-dir t57b) t57b))
-         (t57sp (if (or all-p (equal section "spatial")) (run-spatial repo-dir alien tmp-dir t57del) t57del))
+         (t57h (if (or all-p (equal section "hull3d")) (run-hull3d repo-dir alien tmp-dir t57del) t57del))
+         (t57sp (if (or all-p (equal section "spatial")) (run-spatial repo-dir alien tmp-dir t57h) t57h))
          (t57orb (if (or all-p (equal section "orbital")) (run-orbital repo-dir alien tmp-dir t57sp) t57sp))
          (t57pgm (if (or all-p (equal section "pgm")) (run-pgm repo-dir alien tmp-dir t57orb) t57orb))
          (t57pc (if (or all-p (equal section "pcloud")) (run-pcloud repo-dir alien tmp-dir t57pgm) t57pgm))
@@ -5985,12 +6022,12 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "physics3d" "timeseries"
 
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
         "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
 
@@ -6064,7 +6101,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sdp|quad_nd|bvp_colloc] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sdp|quad_nd|bvp_colloc|hull3d] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

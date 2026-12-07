@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 247 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 253 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1271,6 +1271,7 @@ def xa_tr_lower_method(d, trec, tlow, tdisp, tycomp, tydisp, tysym, hps, seen, c
     )
     tvs = xa_tr_hps_names(hps, None)
     _p = xa_tr_chk_params(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx, tvs)
+    _cc = xa_tr_chk_ctr_capture(xa_nth_safe(6, mrec), nth(2, mrec), ips, mdisp, tdisp, tydisp, xa_tr_ref_tn(ctx))
     want = xa_tr_subst_tp(nth(3, mrec), tp, tysym)
     _rt = (
         True
@@ -1318,6 +1319,77 @@ def xa_tr_rev_onto(acc, tail_2):
         return tail_2
     else:
         return xa_tr_rev_onto(tail(acc), cons(head(acc), tail_2))
+
+# Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, or
+# like any other free name they read. The clauses run inside the impl method, where that parameter shadows the name: a
+# trait method refined with `Even`, or written `(requires (even-p y))` or `(requires (funcall even-p y))`, reached an
+# impl parameter `even-p` instead, waiving the contract or trapping "Not callable" on valid data. A trait parameter's
+# name is exempt, since the carried clause rebinds it to the impl argument in its slot (`xa-tr-ctr-binds`). `tn` holds
+# the unit's ADT variants (`xa-tr-ref-tn`), so a nullary variant `F1` in a carried `match` arm is a constructor, not a
+# pattern variable that hid the arm's `(F1)` call from the check.
+def xa_tr_chk_ctr_capture(cs, tps, ips, mdisp, tdisp, tydisp, tn):
+    tset = xa_tr_pname_set(tps, None)
+    iset = xa_ref_fv_add_names(ips, None)
+    hit = xa_tr_ctr_capture_hit(cs, tset, iset, None, tn)
+    vhit = (xa_tr_ctr_capture_hit(cs, tset, iset, True, tn) if (hit is None) else None)
+    if ((hit is None) and (vhit is None)):
+        return True
+    else:
+        raise RuntimeError(("Impl error: a contract of method " + (mdisp + (" of trait " + (tdisp + (" carried onto its impl for " + (tydisp + ((" references " if (hit is None) else " calls ") + ((vhit if (hit is None) else hit) + ", which an impl parameter of the same name shadows there; rename that parameter")))))))))
+
+# Lowercase names of a trait method's parsed `(name . type)` parameters as a lookup set.
+def xa_tr_pname_set(tps, acc):
+    if (pairp(tps) is None):
+        return acc
+    else:
+        return xa_tr_pname_set(tail(tps), xa_avl_put(head(head(tps)), True, acc))
+
+# First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
+# that an impl parameter of `iset` binds and no trait parameter of `tset` does, or nil.
+def xa_tr_ctr_capture_hit(cs, tset, iset, refs, tn):
+    if (pairp(cs) is None):
+        return None
+    elif (pairp(head(cs)) and
+        symbolp(head(head(cs))) and
+        al_truthy(xa_str_in(string_downcase(str(head(head(cs)))), "requires", "ensures"))):
+        hit = xa_tr_capture_preds(tail(head(cs)), tset, iset, refs, tn)
+        if (hit is None):
+            return xa_tr_ctr_capture_hit(tail(cs), tset, iset, refs, tn)
+        else:
+            return hit
+    else:
+        return xa_tr_ctr_capture_hit(tail(cs), tset, iset, refs, tn)
+
+# `xa-tr-ctr-capture-hit` over the predicates of one clause, each read for its free call heads (`xa-ref-hy-heads`) or,
+# with `refs`, for every free name, a function passed by value included (`xa-ref-free-refs`).
+def xa_tr_capture_preds(ps, tset, iset, refs, tn):
+    if (pairp(ps) is None):
+        return None
+    else:
+        ns = (xa_ref_free_refs(head(ps), tn) if al_truthy(refs) else xa_ref_hy_heads(head(ps), tn))
+        hit = xa_tr_capture_key(xa_avl_keys_stk([ns], None), tset, iset)
+        if (hit is None):
+            return xa_tr_capture_preds(tail(ps), tset, iset, refs, tn)
+        else:
+            return hit
+
+# The unit's ADT variant names under `__data_var:`, the key the refinement scans read (`xa-ref-collect-vars`), as Pass
+# A records them under `" ?rtn"`, or nil.
+def xa_tr_ref_tn(ctx):
+    h = xa_avl_get(" ?rtn", ctx)
+    if (h is None):
+        return None
+    else:
+        return tail(h)
+
+# First key of `ks` that `iset` binds and `tset` does not, or nil.
+def xa_tr_capture_key(ks, tset, iset):
+    if (ks is None):
+        return None
+    elif ((not (xa_sb_has_p(head(ks), iset) is None)) and (xa_sb_has_p(head(ks), tset) is None)):
+        return head(ks)
+    else:
+        return xa_tr_capture_key(tail(ks), tset, iset)
 
 # Wraps every predicate of one contract clause in the `let` of `binds`.
 def xa_tr_wrap_preds(ps, binds, acc):
@@ -2083,10 +2155,12 @@ def xa_tr_chk_supers(notes, ctx):
         _c = xa_tr_chk_super_list(xa_tr_all_supers(nth(0, head(notes)), ctx), head(notes), ctx)
         return xa_tr_chk_supers(tail(notes), ctx)
 
-# Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed.
+# Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed. The unit's ADT
+# variants ride in the context for the carried-contract capture check (`xa-tr-ref-tn`).
 def xa_tr_pass_a(forms, seedctx):
     _rsv = xa_tr_chk_reserved(forms)
-    ctx0 = xa_tr_alias_env(forms, seedctx)
+    ctx00 = xa_tr_alias_env(forms, seedctx)
+    ctx0 = xa_avl_put(" ?rtn", xa_ref_collect_vars(forms, None), ctx00)
     r = xa_trdyn_pass_a(
         forms,
         xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None)

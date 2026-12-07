@@ -4542,7 +4542,9 @@ xa_nvl_apply_tagged(Tagged, Acc) ->
 %% Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
 %% and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
 %% runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
-%% Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too.
+%% Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too, and when
+%% `xa-ref-needs-p` sees refinement syntax: a `defun`-only unit, or one whose modules a user-macro expansion already
+%% flattened into `defun`s, skipped `xa-ref-desugar` and failed "Type i64 expects 0 type arguments" on valid specs.
 xa_prep_forms_opts(Forms0, Embed, AllowStash) ->
     ProperTop = case (is_list(Forms0) andalso Forms0 =/= []) of
         true ->
@@ -4591,7 +4593,10 @@ xa_prep_forms_opts(Forms0, Embed, AllowStash) ->
             true -> xa_expand_macros_body(Modded, 0);
             false -> case al_truthy(xa_tr_needs_p(Modded)) of
                 true -> xa_expand_macros_body(Modded, 0);
-                false -> Modded
+                false -> case al_truthy(xa_ref_needs_p(Modded)) of
+                    true -> xa_expand_macros_body(Modded, 0);
+                    false -> Modded
+                end
             end
         end
     end,

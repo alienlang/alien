@@ -791,14 +791,17 @@ function xaeT15ModAddAssocsLoop(items, ar, typmap) {
   }
 }
 
-/** Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening. */
-function xaeT15ModRwRecord(texpr, tpset, env) {
-  return cons(head(texpr), xaeT15ModRwRecArgs(tail(texpr), tpset, env, null));
+/**
+ * Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening, each through
+ * `xae-mod-rw-type-lex` under the lexical scope `lex` the record's own check sees (a parameter `lim` stays the local).
+ */
+function xaeT15ModRwRecord(texpr, tpset, env, lex) {
+  return cons(head(texpr), xaeT15ModRwRecArgs(tail(texpr), tpset, env, lex, null));
 }
 
 /** Rewrites each record field entry while leaving keyword names, `:opt`, `&open`, and row variables unqualified. */
 // local
-function xaeT15ModRwRecArgs(args, tpset, env, acc) {
+function xaeT15ModRwRecArgs(args, tpset, env, lex, acc) {
   if ((!pairp(args))) {
     return reverse(acc);
   } else {
@@ -806,16 +809,16 @@ function xaeT15ModRwRecArgs(args, tpset, env, acc) {
     if ((pairp(a) && al_truthy(xaeProperListP(a)))) {
       const n = xaeProperListLenLoop(a, 0n);
       if ((n === 2n)) {
-        return xaeT15ModRwRecArgs(tail(args), tpset, env, cons([head(a), xaeModRwType(head(tail(a)), tpset, env)], acc));
+        return xaeT15ModRwRecArgs(tail(args), tpset, env, lex, cons([head(a), xaeModRwTypeLex(head(tail(a)), tpset, env, lex)], acc));
       } else if (((n === 3n) &&
         symbolp(head(tail(a))) &&
         al_equal(stringDowncase(al_str(head(tail(a)))), ":opt"))) {
-        return xaeT15ModRwRecArgs(tail(args), tpset, env, cons([head(a), head(tail(a)), xaeModRwType(nth(2n, a), tpset, env)], acc));
+        return xaeT15ModRwRecArgs(tail(args), tpset, env, lex, cons([head(a), head(tail(a)), xaeModRwTypeLex(nth(2n, a), tpset, env, lex)], acc));
       } else {
-        return xaeT15ModRwRecArgs(tail(args), tpset, env, cons(a, acc));
+        return xaeT15ModRwRecArgs(tail(args), tpset, env, lex, cons(a, acc));
       }
     } else {
-      return xaeT15ModRwRecArgs(tail(args), tpset, env, cons(a, acc));
+      return xaeT15ModRwRecArgs(tail(args), tpset, env, lex, cons(a, acc));
     }
   }
 }

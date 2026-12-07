@@ -3997,7 +3997,9 @@ pub fn xa_nvl_apply_tagged(tagged: Val, acc: Val) -> Val {
 /// Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
 /// and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
 /// runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
-/// Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too.
+/// Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too, and when
+/// `xa-ref-needs-p` sees refinement syntax: a `defun`-only unit, or one whose modules a user-macro expansion already
+/// flattened into `defun`s, skipped `xa-ref-desugar` and failed "Type i64 expects 0 type arguments" on valid specs.
 pub fn xa_prep_forms_opts(forms0: Val, embed: Val, allow_stash: Val) -> Val {
     let proper_top = if pairp(forms0) {
         if pairp(tail(forms0)) {
@@ -4017,7 +4019,7 @@ pub fn xa_prep_forms_opts(forms0: Val, embed: Val, allow_stash: Val) -> Val {
     let forms = (if ((flags & 1) == 0) { forms0 } else { (if al_truthy(&(proper_top)) { xa_nvl_apply_tagged(tail(sr), None) } else { xa_nvl_forms(forms0) }) });
     let hasmod = (!((flags & 2) == 0));
     let modded = (if al_truthy(&(hasmod)) { xa_expand_modules(forms) } else { forms });
-    let expanded = (if al_truthy(&(hasmod)) { xa_expand_macros(modded) } else { (if (!((flags & 4) == 0)) { xa_expand_macros_body(modded, 0) } else { (if al_truthy(&(xa_tr_needs_p(modded))) { xa_expand_macros_body(modded, 0) } else { modded }) }) });
+    let expanded = (if al_truthy(&(hasmod)) { xa_expand_macros(modded) } else { (if (!((flags & 4) == 0)) { xa_expand_macros_body(modded, 0) } else { (if al_truthy(&(xa_tr_needs_p(modded))) { xa_expand_macros_body(modded, 0) } else { (if al_truthy(&(xa_ref_needs_p(modded))) { xa_expand_macros_body(modded, 0) } else { modded }) }) }) });
     if al_truthy(&(embed)) {
         xa_prep_embed_std(expanded)
     } else {

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 154 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 173 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_add_trait_defs/2, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_dyn_spec/3, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_pat_eval/5, xa_mod_pat_rich/4, xa_mod_pat_rich_slots/5, xa_mod_rw_bform/5, xa_list_head_n/2, xa_list_head_n_acc/3, xa_mod_rw_some_spec/3, xa_mod_rw_some_ents/4, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4]).
+-export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_add_trait_defs/2, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_dyn_spec/3, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_rw_type_lex/4, xa_mod_ctr_type_p/2, xa_mod_ctr_spec_p/3, xa_mod_spec_leaf_p/4, xa_mod_rw_rec_items/5, xa_mod_rspec_shape_p/1, xa_mod_rw_rtype/4, xa_mod_rspec_kind/3, xa_mod_merge_arities/3, xa_mod_field_lex/1, xa_mod_rw_field_tail/2, xa_mtp_rtype/5, xa_mtp_hole_items/6, xa_mtp_rec_items/6, xa_mod_wrap_type_p/1, xa_mod_rw_wrap_types/5, xa_mtp_wrap_types/6, xa_mtp_no_hole_tail_p/1, xa_mod_pat_eval/5, xa_mod_pat_rich/4, xa_mod_pat_rich_slots/5, xa_mod_rw_bform/5, xa_list_head_n/2, xa_list_head_n_acc/3, xa_mod_rw_some_spec/3, xa_mod_rw_some_ents/4, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_type_call_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4]).
 
 %% Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
 xa_mod_alpha_p(C) ->
@@ -1287,9 +1287,346 @@ xa_mod_rw_type_cont(Val, Tpset, Env, Kstk) ->
             end
     end.
 
-%% Entry point qualifying module-scoped type references in a surface type annotation.
+%% Entry point qualifying module-scoped type references in a surface type annotation written outside any lexical
+%% scope (a top-level `type`, an `impl` header); a refinement spec's predicates see only its binder.
 xa_mod_rw_type(Texpr, Tpset, Env) ->
-    xa_mod_rw_type_eval(Texpr, Tpset, Env, nil).
+    xa_mod_rw_type_lex(Texpr, Tpset, Env, nil).
+
+%% `xa-mod-rw-type` for an annotation written inside lexical scope `lex`: a refinement spec's predicates are qualified
+%% as expressions with `lex` and the spec binder in scope, so a predicate naming a parameter or enclosing local that
+%% shares a module helper's name keeps reading that local instead of becoming the helper. A spec is read through the
+%% nullable `(? T)` and multi-value `(values T ...)` wrappers, the field types of a `(record ...)` and the key and element
+%% types of a container the desugaring reads it through (`xa-mod-rw-wrap-types`, `xa-mod-rw-rec-items`,
+%% `xa-mod-ctr-type-p`): qualified there as a plain type, `(? (i64 p (pos-p p)))`, `(record (:port (i64 p (pos-p p))))`
+%% or `(vec (i64 p (pos-p p)))` left the module helper `pos-p` bare, unbound, or silently the top-level `pos-p` of the
+%% same name.
+xa_mod_rw_type_lex(Texpr, Tpset, Env, Lex) ->
+    case al_truthy(xa_mod_wrap_type_p(Texpr)) of
+        true -> al_cons(al_car(Texpr), xa_mod_rw_wrap_types(al_cdr(Texpr), Tpset, Env, Lex, nil));
+        false -> case al_truthy(xa_rec_type_p(Texpr)) of
+            true -> al_cons(al_car(Texpr), xa_mod_rw_rec_items(al_cdr(Texpr), Tpset, Env, Lex, nil));
+            false -> case al_truthy(xa_mod_ctr_type_p(Texpr, Env)) of
+                true -> al_cons(xa_mod_rw_type_eval(al_car(Texpr), Tpset, Env, nil), xa_mod_rw_wrap_types(al_cdr(Texpr), Tpset, Env, Lex, nil));
+                false -> case al_truthy(xa_mod_rspec_shape_p(Texpr)) of
+                    true -> xa_mod_rw_rtype(Texpr, Tpset, Env, Lex);
+                    false -> xa_mod_rw_type_eval(Texpr, Tpset, Env, nil)
+                end
+            end
+        end
+    end.
+
+%% True for a container annotation whose key and element types may carry refinement specs (`xa-ref-ctr-parts`): a
+%% `list`, `vec`, `pvec` or `map` form, unique or length-indexed, whose head names no type the module sees.
+xa_mod_ctr_type_p(Texpr, Env) ->
+    ((not al_null(xa_ref_ctr_parts(Texpr, nil))) andalso
+        al_null(xa_mod_type_arity(al_car(Texpr), Env))).
+
+%% True for a container annotation (`xa-mod-ctr-type-p`) whose key or element types reach an inline refinement spec
+%% (`xa-mod-rspec-kind` 2) through `(? T)` wrappers, inline record fields and nested containers, the leaves the element
+%% checks read (`xa-ref-spec-leaves`): `-> (vec (i64 p (> p (len result))))` is that container type, its spec reading
+%% `result`, while `-> (vec (non-empty result))` stays a `(T pred)` return.
+xa_mod_ctr_spec_p(Texpr, Tpset, Env) ->
+    case al_truthy(xa_mod_ctr_type_p(Texpr, Env)) of
+        true ->
+            xa_mod_spec_leaf_p(al_cdr(Texpr), Tpset, Env, 0);
+        false -> nil
+    end.
+
+%% Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
+xa_mod_spec_leaf_p(Stk, Tpset, Env, N) ->
+    case (al_null((is_list(Stk) andalso Stk =/= [])) orelse (N > 4096)) of
+        true -> nil;
+        false ->
+            U = al_car(xa_ref_unwrap_opt(al_car(Stk), 0)),
+            case (al_truthy(xa_mod_rspec_shape_p(U)) andalso (xa_mod_rspec_kind(U, Tpset, Env) =:= 2)) of
+                true -> true;
+                false -> case al_truthy(xa_rec_type_p(U)) of
+                    true -> xa_mod_spec_leaf_p(xa_ref_rec_leaves([U], al_cdr(Stk)), Tpset, Env, (N + 1));
+                    false -> case al_truthy(xa_mod_ctr_type_p(U, Env)) of
+                        true -> xa_mod_spec_leaf_p(xa_append_fast(al_cdr(U), al_cdr(Stk)), Tpset, Env, (N + 1));
+                        false -> xa_mod_spec_leaf_p(al_cdr(Stk), Tpset, Env, (N + 1))
+                    end
+                end
+            end
+    end.
+
+%% Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
+%% `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
+%% plain type, as before; an improper tail stays verbatim for the record validator.
+xa_mod_rw_rec_items(Items, Tpset, Env, Lex, Acc) ->
+    case al_null((is_list(Items) andalso Items =/= [])) of
+        true -> xa_rev_prepend(Acc, Items);
+        false ->
+            A = al_car(Items),
+            N = case ((is_list(A) andalso A =/= []) andalso al_truthy(xa_proper_list_p(A))) of
+                true -> xa_list_len(A);
+                false -> 0
+            end,
+            xa_mod_rw_rec_items(
+                al_cdr(Items),
+                Tpset,
+                Env,
+                Lex,
+                al_cons(case (N =:= 2) of
+                    true -> [xa_mod_rw_type_eval(al_car(A), Tpset, Env, nil), xa_mod_rw_type_lex(al_nth(1, A), Tpset, Env, Lex)];
+                    false -> case (N =:= 3) of
+                        true -> [
+                            xa_mod_rw_type_eval(al_car(A), Tpset, Env, nil),
+                            xa_mod_rw_type_eval(al_nth(1, A), Tpset, Env, nil),
+                            xa_mod_rw_type_lex(al_nth(2, A), Tpset, Env, Lex)
+                        ];
+                        false -> xa_mod_rw_type_eval(A, Tpset, Env, nil)
+                    end
+                end, Acc)
+            )
+    end.
+
+%% Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
+%% call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+xa_mod_rspec_shape_p(Texpr) ->
+    case (is_list(Texpr) andalso Texpr =/= []) of
+        true ->
+            case is_atom(al_car(Texpr)) of
+                true ->
+                    case al_pairp(al_cdr(Texpr)) of
+                        true ->
+                            case is_atom(al_nth(1, Texpr)) of
+                                true ->
+                                    case al_pairp(al_cdr(al_cdr(Texpr))) of
+                                        true ->
+                                            case al_truthy(xa_proper_list_p(Texpr)) of
+                                                true ->
+                                                    xa_ref_preds_shape_p(al_cdr(al_cdr(Texpr)));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Qualifies a refinement spec annotation written inside lexical scope `lex`: the base as a type, and every predicate
+%% as an EXPRESSION with `lex` and the binder in scope, so a predicate that calls a module function names that
+%% function's qualified symbol while a parameter or local of the same name stays the local (an empty scope rewrote
+%% `(def f ((lim i64) (y (i64 p (< p lim))))) ...)` to read the helper `m/lim`). A spec-shaped annotation that is not
+%% a refinement (a type application) is qualified as a plain type, exactly as before.
+xa_mod_rw_rtype(Texpr, Tpset, Env, Lex) ->
+    case (xa_mod_rspec_kind(Texpr, Tpset, Env) =:= 2) of
+        true -> [xa_mod_rw_type_eval(al_car(Texpr), Tpset, Env, nil) | al_cons(al_nth(1, Texpr), xa_mod_rw_exprs(al_cdr(al_cdr(Texpr)), xa_avl_put(xa_ref_low(al_nth(1, Texpr)), true, Lex), Env))];
+        false -> xa_mod_rw_type_eval(Texpr, Tpset, Env, nil)
+    end.
+
+%% `xa-ref-spec-kind` of a spec-shaped module annotation, classified against every type the module sees: its own
+%% and unqualified imported types, the top-level types and an alias-qualified head, so `(Box2 Elem (vec Elem))` over
+%% a top-level or `:as`-imported two-parameter `Box2` stays a type application rather than a refinement of `Box2`.
+%% A qualified or `:as`-imported head of resolved arity 0 (`a/Even`, `ga/Even`) is put in the map as such: absent, it
+%% read as a non-atomic base, so a binder sharing any type's name (`p` beside `(struct P ...)`, `str`) turned the spec
+%% into a type application that qualified the binder or left the module helper unbound.
+xa_mod_rspec_kind(Texpr, Tpset, Env) ->
+    Ar = xa_mod_type_arity(al_car(Texpr), Env),
+    Top = xa_nth_safe(12, Env),
+    case (is_number(Ar) andalso (Ar > 0)) of
+        true -> 0;
+        false ->
+            M = xa_mod_merge_arities(xa_avl_keys_stk([Top], nil), Top, xa_mod_all_types_env(Env)),
+            xa_ref_spec_kind(
+                Texpr,
+                case (Ar =:= 0) of
+                    true -> xa_avl_put(xa_ref_low(al_car(Texpr)), 0, M);
+                    false -> M
+                end,
+                Tpset
+            )
+    end.
+
+%% Adds each type arity of `src` that the module map `acc` does not already carry.
+xa_mod_merge_arities(Ks, Src, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> case (not al_null(xa_avl_get(al_car(Ks), Acc))) of
+            true -> xa_mod_merge_arities(al_cdr(Ks), Src, Acc);
+            false -> xa_mod_merge_arities(
+                al_cdr(Ks),
+                Src,
+                xa_avl_put(al_car(Ks), al_cdr(xa_avl_get(al_car(Ks), Src)), Acc)
+            )
+        end
+    end.
+
+%% Lexical scope a field type's refinement predicates see: the field's own name, which the generated constructor,
+%% accessor and updater contracts all bind.
+xa_mod_field_lex(Sp) ->
+    case (is_atom(al_car(Sp)) andalso (not al_null(al_car(Sp)))) of
+        true -> xa_avl_put(xa_ref_low(al_car(Sp)), true, nil);
+        false -> nil
+    end.
+
+%% Qualifies the inline invariant of a `(field T pred)` spec as an expression with the field name in scope, the
+%% binder the generated constructor, updater and accessor contracts read; every other spec tail stays verbatim.
+xa_mod_rw_field_tail(Sp, Env) ->
+    Tl = al_cdr(al_cdr(Sp)),
+    case ((is_list(Tl) andalso Tl =/= []) andalso
+        al_null(al_cdr(Tl)) andalso
+        al_pairp(al_car(Tl)) andalso
+        is_atom(al_car(Sp)) andalso
+        (not al_null(al_car(Sp)))) of
+        true -> [xa_mod_rw_expr(al_car(Tl), xa_mod_field_lex(Sp), Env)];
+        false -> Tl
+    end.
+
+%% `xa-mtp-type` for a macro-template annotation inside template scope `sc`: a refinement spec keeps its binder and
+%% has every predicate rewritten as template code with `sc` and the binder in scope, so a predicate calling a module
+%% helper is qualified like any other template call instead of staying a bare, unbound name. A spec is read through the
+%% `(? T)` and `(values T ...)` wrappers, the field types of a `(record ...)` (`xa-mtp-rec-items`) and a container's
+%% key and element types (`xa-mod-ctr-type-p`) too, unless a hole stands for part of the element list, and through each
+%% item after a hole head `(,ty T ...)`, which the hole may make any of those wrappers (`xa-mtp-hole-items`): read as
+%% plain types, `(,ty (i64 p (pos-p p)) i64)` with `,ty` = `values`, a parameter, typed `let` or record field
+%% `(,ty (i64 p (pos-p p)))` called a top-level `pos-p` at the use site.
+xa_mtp_rtype(Texpr, Tpset, Mlex, Env, Sc) ->
+    case ((is_list(Texpr) andalso Texpr =/= []) andalso
+        al_truthy(xa_proper_list_p(Texpr)) andalso
+        al_truthy(xa_mtp_hole_p(al_car(Texpr))) andalso
+        al_truthy(xa_mtp_no_hole_tail_p(al_cdr(Texpr)))) of
+        true -> al_cons(xa_mtp_hole(al_car(Texpr), Mlex, Env), xa_mtp_hole_items(al_cdr(Texpr), Tpset, Mlex, Env, Sc, nil));
+        false -> case (al_truthy(xa_mod_wrap_type_p(Texpr)) andalso al_truthy(xa_mtp_no_hole_tail_p(al_cdr(Texpr)))) of
+            true -> al_cons(al_car(Texpr), xa_mtp_wrap_types(al_cdr(Texpr), Tpset, Mlex, Env, Sc, nil));
+            false -> case (al_truthy(xa_rec_type_p(Texpr)) andalso
+                al_truthy(xa_proper_list_p(Texpr)) andalso
+                al_truthy(xa_mtp_no_hole_tail_p(al_cdr(Texpr)))) of
+                true -> al_cons(al_car(Texpr), xa_mtp_rec_items(al_cdr(Texpr), Tpset, Mlex, Env, Sc, nil));
+                false -> case (al_truthy(xa_mod_ctr_type_p(Texpr, Env)) andalso
+                    al_truthy(xa_mtp_no_hole_tail_p(al_cdr(Texpr)))) of
+                    true -> al_cons(xa_mtp_type(al_car(Texpr), Tpset, Mlex, Env), xa_mtp_wrap_types(al_cdr(Texpr), Tpset, Mlex, Env, Sc, nil));
+                    false -> case (al_truthy(xa_mod_rspec_shape_p(Texpr)) andalso (xa_mod_rspec_kind(Texpr, Tpset, Env) =:= 2)) of
+                        true -> [xa_mtp_type(al_car(Texpr), Tpset, Mlex, Env) | al_cons(al_nth(1, Texpr), xa_mtp_list(al_cdr(al_cdr(Texpr)), xa_mtp_bind(al_nth(1, Texpr), Sc), Mlex, Env, Tpset))];
+                        false -> xa_mtp_type(Texpr, Tpset, Mlex, Env)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rewrites the items after a hole head `(,ty X ...)`: a keyword-headed `(:k T)` / `(:k :opt T)` record field item as
+%% `xa-mtp-rec-items` rewrites one (`,ty` may be `record`), any other item through `xa-mtp-rtype` under template scope
+%% `sc`.
+xa_mtp_hole_items(Items, Tpset, Mlex, Env, Sc, Acc) ->
+    case al_null((is_list(Items) andalso Items =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Items),
+            xa_mtp_hole_items(
+                al_cdr(Items),
+                Tpset,
+                Mlex,
+                Env,
+                Sc,
+                al_cons(case ((is_list(A) andalso A =/= []) andalso
+                    al_truthy(xa_proper_list_p(A)) andalso
+                    (not al_null(xa_rec_kw_name(al_car(A))))) of
+                    true -> al_car(xa_mtp_rec_items([A], Tpset, Mlex, Env, Sc, nil));
+                    false -> xa_mtp_rtype(A, Tpset, Mlex, Env, Sc)
+                end, Acc)
+            )
+    end.
+
+%% Rewrites the items of a template record type: a `(:k T)` / `(:k :opt T)` field's type through `xa-mtp-rtype` under
+%% template scope `sc`, every other part (a key, the `:opt` marker, a hole item, `&open` and its row) as a plain
+%% template type, as before.
+xa_mtp_rec_items(Items, Tpset, Mlex, Env, Sc, Acc) ->
+    case al_null((is_list(Items) andalso Items =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Items),
+            N = case ((is_list(A) andalso A =/= []) andalso
+                al_null(xa_mtp_hole_p(A)) andalso
+                al_truthy(xa_proper_list_p(A))) of
+                true -> xa_list_len(A);
+                false -> 0
+            end,
+            xa_mtp_rec_items(
+                al_cdr(Items),
+                Tpset,
+                Mlex,
+                Env,
+                Sc,
+                al_cons(case (N =:= 2) of
+                    true -> [xa_mtp_type(al_car(A), Tpset, Mlex, Env), xa_mtp_rtype(al_nth(1, A), Tpset, Mlex, Env, Sc)];
+                    false -> case (N =:= 3) of
+                        true -> [
+                            xa_mtp_type(al_car(A), Tpset, Mlex, Env),
+                            xa_mtp_type(al_nth(1, A), Tpset, Mlex, Env),
+                            xa_mtp_rtype(al_nth(2, A), Tpset, Mlex, Env, Sc)
+                        ];
+                        false -> xa_mtp_type(A, Tpset, Mlex, Env)
+                    end
+                end, Acc)
+            )
+    end.
+
+%% True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
+%% refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
+xa_mod_wrap_type_p(Texpr) ->
+    case (is_list(Texpr) andalso Texpr =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(Texpr)) of
+                true ->
+                    case al_pairp(al_cdr(Texpr)) of
+                        true ->
+                            begin
+                                Hs = xa_ref_low2(al_car(Texpr)),
+                                (((Hs =:= "?") andalso al_null(al_cdr(al_cdr(Texpr)))) orelse (Hs =:= "values"))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
+xa_mod_rw_wrap_types(Ts, Tpset, Env, Lex, Acc) ->
+    case al_null((is_list(Ts) andalso Ts =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_mod_rw_wrap_types(
+                al_cdr(Ts),
+                Tpset,
+                Env,
+                Lex,
+                al_cons(xa_mod_rw_type_lex(al_car(Ts), Tpset, Env, Lex), Acc)
+            )
+    end.
+
+%% `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
+xa_mtp_wrap_types(Ts, Tpset, Mlex, Env, Sc, Acc) ->
+    case al_null((is_list(Ts) andalso Ts =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_mtp_wrap_types(
+                al_cdr(Ts),
+                Tpset,
+                Mlex,
+                Env,
+                Sc,
+                al_cons(xa_mtp_rtype(al_car(Ts), Tpset, Mlex, Env, Sc), Acc)
+            )
+    end.
+
+%% True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
+%% `xa-mtp-type` rewrites as one hole.
+xa_mtp_no_hole_tail_p(Xs) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> true;
+        false -> case al_truthy(xa_mtp_hole_p(Xs)) of
+            true -> nil;
+            false -> xa_mtp_no_hole_tail_p(al_cdr(Xs))
+        end
+    end.
 
 %% Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 %% pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
@@ -1513,6 +1850,8 @@ xa_mod_pat_cont(Val, Pvars, Env, Kstk) ->
 
 %% Qualifies the type annotation on a typed `let` binder `((x T) init)` while leaving the bound variable name bare; a
 %% malformed binder (no type, extra elements, or a dotted tail) keeps its shape so `xa-mac-rw-bnd-type-in` rejects it.
+%% The binder's own name is in scope for its spec, as in the check `xa-ref-rw-let-bnds` / `xa-ref-fold-letstar` emit:
+%% left out, `(let (((lim (i64 p (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`.
 xa_mod_rw_bnd_pair(B, Lex, Tpset, Env) ->
     case (is_list(B) andalso B =/= []) of
         true ->
@@ -1523,7 +1862,11 @@ xa_mod_rw_bnd_pair(B, Lex, Tpset, Env) ->
                         true -> xa_nth_safe(11, Env);
                         false -> Tpset
                     end,
-                    [al_car(Lhs) | al_cons(xa_mod_rw_type(al_nth(1, Lhs), Tps, Env), al_cdr(al_cdr(Lhs)))];
+                    Slex = case (is_atom(al_car(Lhs)) andalso (not al_null(al_car(Lhs)))) of
+                        true -> xa_avl_put(string:lowercase(al_str(al_car(Lhs))), true, Lex);
+                        false -> Lex
+                    end,
+                    [al_car(Lhs) | al_cons(xa_mod_rw_type_lex(al_nth(1, Lhs), Tps, Env, Slex), al_cdr(al_cdr(Lhs)))];
                 false -> Lhs
             end;
         false -> B
@@ -2327,8 +2670,13 @@ xa_mtp_params_loop(Ps, Sc, Mlex, Env, Tpset, Acc) ->
                                 false -> al_car(P)
                             end,
                             case al_pairp(al_cdr(al_cdr(P))) of
-                                true -> [Pn, xa_mtp_type(al_nth(1, P), Tpset, Mlex, Env), xa_mtp_sub(al_nth(2, P), Sc, Mlex, Env, Tpset)];
-                                false -> [Pn, xa_mtp_type(al_nth(1, P), Tpset, Mlex, Env)]
+                                true ->
+                                    [
+                                        Pn,
+                                        xa_mtp_rtype(al_nth(1, P), Tpset, Mlex, Env, Sc),
+                                        xa_mtp_sub(al_nth(2, P), Sc, Mlex, Env, Tpset)
+                                    ];
+                                false -> [Pn, xa_mtp_rtype(al_nth(1, P), Tpset, Mlex, Env, Sc)]
                             end;
                             false -> P
                         end
@@ -2351,7 +2699,7 @@ xa_mtp_lambda(F, Sc, Mlex, Env, Tpset) ->
             Pr = xa_mtp_params(al_nth(1, F), Sc, Mlex, Env, Tpset),
             Rest = al_cdr(al_cdr(F)),
             case al_truthy(xa_defun_has_ret_p(Rest)) of
-                true -> [al_car(F) | [al_car(Pr) | ['->' | al_cons(xa_mtp_type(al_nth(1, Rest), Tpset, Mlex, Env), xa_mtp_list(al_cdr(al_cdr(Rest)), al_cdr(Pr), Mlex, Env, Tpset))]]];
+                true -> [al_car(F) | [al_car(Pr) | ['->' | al_cons(xa_mtp_ret(al_nth(1, Rest), al_cdr(Pr), Mlex, Env, Tpset), xa_mtp_list(al_cdr(al_cdr(Rest)), al_cdr(Pr), Mlex, Env, Tpset))]]];
                 false -> [al_car(F) | al_cons(al_car(Pr), xa_mtp_list(Rest, al_cdr(Pr), Mlex, Env, Tpset))]
             end;
         false -> xa_mtp_opaque(F, Mlex, Env)
@@ -2414,7 +2762,16 @@ xa_mtp_mentions_result_p(Stk) ->
     end.
 
 %% Mirrors `xa-mod-rw-ret-sig`: decides whether a 2-element `(T P)` template return spec is a refinement
-%% `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly.
+%% `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly. A compound
+%% non-hole `T` (an inline spec, `(? spec)`) heads no type application, so a predicate-shaped `P` (a call form, a hole
+%% or `result` unless a 0-arity type of that name hides it, `xa-ref-ret-pred-form-p`) makes it a refinement; tested
+%% after the hole arm, an unquoted `P` left the module helper in `-> ((i64 p (pos-p p)) ,pred)` bare. Behind a hole `T`,
+%% a call-form `P` is a refinement unless it reads as a type argument (`xa-mtp-type-call-p`), as alien-eval reads it:
+%% `-> (,ty (pos-p x))` qualifies `m/pos-p`, while `(Box Result)`, `(i64 result ...)` or a record field item stay types
+%% even though they mention `result`. A one-field `(record (:k T))` is no `(T pred)`: its field rewritten as a predicate,
+%% `(:a Foo)` lost the module type. A bare `result` there is the predicate unless a type of that name can stand for it
+%% (`xa-mod-ret-result-p`). Nor is a container whose element types reach a spec (`xa-mod-ctr-spec-p`), even when the spec
+%% reads `result`: as a predicate, `-> (vec (i64 p (> p (len result))))` had its binder `p` qualified like a helper.
 xa_mtp_ret_refined_p(Rawret, Env, Tpset) ->
     T0 = al_car(Rawret),
     P0 = al_nth(1, Rawret),
@@ -2424,57 +2781,109 @@ xa_mtp_ret_refined_p(Rawret, Env, Tpset) ->
             xa_mtp_mentions_result_p([P0]);
         false -> nil
     end,
-    case (al_null((is_list(P0) andalso P0 =/= [])) orelse al_truthy(xa_mtp_hole_p(P0))) of
-        true -> nil;
-        false -> case al_truthy(xa_mtp_hole_p(T0)) of
-            true -> case MentRes of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xa_ret_pred_head_ctx_p(P0, [env, Env])
-            end;
-            false -> case is_atom(T0) of
-                true -> Ts = string:lowercase(al_str(T0)),
-                case ((Ts =:= "values") orelse
-                    (Ts =:= "fn") orelse
-                    (Ts =:= "struct") orelse
-                    (Ts =:= "?") orelse
-                    (Ts =:= "tuple")) of
+    case ((is_list(T0) andalso T0 =/= []) andalso al_null(xa_mtp_hole_p(T0))) of
+        true -> xa_ref_ret_pred_form_p(P0, xa_mod_result_tn(Env), Tpset);
+        false -> case al_truthy(xa_mod_ret_result_p(T0, P0, Env, Tpset)) of
+            true -> true;
+            false -> case al_truthy(xa_mtp_hole_p(P0)) of
+                true -> nil;
+                false -> case al_null((is_list(P0) andalso P0 =/= [])) of
                     true -> nil;
-                    false -> case ((xa_mod_type_arity(T0, Env) =:= 1) andalso (MentRes =:= nil orelse MentRes =:= [])) of
-                        true -> nil;
-                        false -> case (((Ts =:= "list") orelse
-                                (Ts =:= "vec") orelse
-                                (Ts =:= "pvec") orelse
-                                (Ts =:= "!vec") orelse
-                                (Ts =:= "future") orelse
-                                (Ts =:= "pid")) andalso
-                            (MentRes =:= nil orelse MentRes =:= []) andalso
-                            al_null(xa_ret_pred_head_ctx_p(P0, [env, Env]))) of
-                            true -> nil;
+                    false -> case al_truthy(xa_mtp_hole_p(T0)) of
+                        true -> case xa_ret_pred_head_ctx_p(P0, [env, Env]) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                al_null(xa_mtp_type_call_p(P0, Env, Tpset))
+                        end;
+                        false -> case is_atom(T0) of
+                            true -> Ts = string:lowercase(al_str(T0)),
+                            case al_truthy(xa_str_in(Ts, "values", "fn", "struct", "?", "tuple", "record", "!record")) of
+                                true -> nil;
+                                false -> case ((xa_mod_type_arity(T0, Env) =:= 1) andalso (MentRes =:= nil orelse MentRes =:= [])) of
+                                    true -> nil;
+                                    false -> case (((Ts =:= "list") orelse
+                                            (Ts =:= "vec") orelse
+                                            (Ts =:= "pvec") orelse
+                                            (Ts =:= "!vec") orelse
+                                            (Ts =:= "future") orelse
+                                            (Ts =:= "pid")) andalso
+                                        (MentRes =:= nil orelse MentRes =:= []) andalso
+                                        al_null(xa_ret_pred_head_ctx_p(P0, [env, Env]))) of
+                                        true -> nil;
+                                        false -> case al_truthy(xa_mod_ctr_spec_p(Rawret, Tpset, Env)) of
+                                            true -> nil;
+                                            false -> true
+                                        end
+                                    end
+                                end
+                            end;
                             false -> true
                         end
                     end
-                end;
-                false -> true
+                end
             end
         end
     end.
 
+%% True when the call form `p0` behind a hole return head `(,ty p0)` reads as a type argument, so `(,ty p0)` is the
+%% type application it spells: its head is no symbol (a hole included), an `(or ...)` the predicate test declined (a
+%% union of types), a builtin or `!` unique type name, `record`, a keyword (a `(:k T)` field item of `,ty` = `record`),
+%% a quoted singleton, a type parameter, or a type the module sees.
+xa_mtp_type_call_p(P0, Env, Tpset) ->
+    H = al_car(P0),
+    case al_null(is_atom(H)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (H =:= nil orelse H =:= []) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xa_ret_pred_head_sym_p(H) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case xa_sym_bang_p(H) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case xa_prim_type_name_p(string:lowercase(al_str(H))) of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case xa_str_in(string:lowercase(al_str(H)), "quote", "opt", "record") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    ((not al_null(xa_rec_kw_name(H))) orelse
+                                                        (not al_null(xa_sb_has_p(string:lowercase(al_str(H)), Tpset))) orelse
+                                                        (not al_null(xa_mod_type_arity(H, Env))))
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
+
 %% Rewrites a template def's `->` return spec: a hole in the macro's lexical environment, a refinement as a
-%% rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type.
+%% rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type. The type
+%% heading a refinement goes through `xa-mtp-rtype` with that scope as well: rewritten as a plain type, the module
+%% helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site. So
+%% does every type after a hole head, `(,ty T ...)` (`xa-mtp-rtype`), which `,ty` may make the `(? T)`, `(values T ...)`
+%% or `(record ...)` wrapper a spec is read through: `-> (,ty (i64 p (pos-p p)))` left `pos-p` bare for `,ty` = `?`.
 xa_mtp_ret(Rawret, Sc, Mlex, Env, Tpset) ->
+    Two = case (is_list(Rawret) andalso Rawret =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(Rawret)) of
+                true ->
+                    (al_pairp(al_cdr(Rawret)) andalso al_null(al_cdr(al_cdr(Rawret))));
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Rsc = xa_avl_put("result", true, Sc),
     case al_truthy(xa_mtp_hole_p(Rawret)) of
         true -> xa_mtp_hole(Rawret, Mlex, Env);
-        false -> case ((is_list(Rawret) andalso Rawret =/= []) andalso
-            al_truthy(xa_proper_list_p(Rawret)) andalso
-            al_pairp(al_cdr(Rawret)) andalso
-            al_null(al_cdr(al_cdr(Rawret))) andalso
-            al_truthy(xa_mtp_ret_refined_p(Rawret, Env, Tpset))) of
+        false -> case (al_truthy(Two) andalso al_truthy(xa_mtp_ret_refined_p(Rawret, Env, Tpset))) of
             true -> [
-                xa_mtp_type(al_car(Rawret), Tpset, Mlex, Env),
-                xa_mtp_expr_tp(al_nth(1, Rawret), xa_avl_put("result", true, Sc), Mlex, Env, Tpset)
+                xa_mtp_rtype(al_car(Rawret), Tpset, Mlex, Env, Rsc),
+                xa_mtp_expr_tp(al_nth(1, Rawret), Rsc, Mlex, Env, Tpset)
             ];
-            false -> xa_mtp_type(Rawret, Tpset, Mlex, Env)
+            false -> xa_mtp_rtype(Rawret, Tpset, Mlex, Env, Rsc)
         end
     end.
 
@@ -2623,7 +3032,8 @@ xa_mtp_bnds_ok(Bnds) ->
         end
     end.
 
-%% rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
+%% rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
+%% sees the binder itself as well (`xa-mod-rw-bnd-pair`).
 xa_mtp_bnds_loop(Bnds, Sc, Isstar, Nsc, Mlex, Env, Tpset, Acc) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> al_cons(lists:reverse(Acc), Nsc);
@@ -2659,7 +3069,19 @@ xa_mtp_bnds_loop(Bnds, Sc, Isstar, Nsc, Mlex, Env, Tpset, Acc) ->
                                 true -> xa_mtp_hole(al_car(Lhs), Mlex, Env);
                                 false -> al_car(Lhs)
                             end,
-                            xa_mtp_type(al_nth(1, Lhs), Tpset, Mlex, Env)
+                            xa_mtp_rtype(
+                                al_nth(1, Lhs),
+                                Tpset,
+                                Mlex,
+                                Env,
+                                xa_mtp_bind(
+                                    Lhs,
+                                    case al_truthy(Isstar) of
+                                        true -> Nsc;
+                                        false -> Sc
+                                    end
+                                )
+                            )
                         ];
                         false -> Lhs
                     end
@@ -3138,7 +3560,7 @@ xa_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                                                     true -> Lh = xa_parse_lambda_hdr(Args),
                                                     Pr_1 = xa_mod_rw_params(al_nth(0, Lh), Lex, Env),
                                                     Pfx = case al_truthy(al_nth(2, Lh)) of
-                                                        true -> [Hd, al_nth(0, Pr_1), '->', xa_mod_rw_type(al_nth(3, Lh), xa_nth_safe(11, Env), Env)];
+                                                        true -> [Hd, al_nth(0, Pr_1), '->', xa_mod_rw_ret_sig(al_nth(3, Lh), al_nth(1, Pr_1), Env)];
                                                         false -> [Hd, al_nth(0, Pr_1)]
                                                     end,
                                                     xa_mod_rw_expr_list(al_nth(4, Lh), al_nth(1, Pr_1), Env, al_cons([1, Pfx], Kstk));
@@ -3464,7 +3886,7 @@ xa_mod_rw_params_loop(Ps, Lex, Env, Acc) ->
 xa_mod_rw_param_spec(P, Lex, Env) ->
     case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
         true ->
-            Nt = xa_mod_rw_type(al_nth(1, P), xa_nth_safe(11, Env), Env),
+            Nt = xa_mod_rw_type_lex(al_nth(1, P), xa_nth_safe(11, Env), Env, Lex),
             Tl = al_cdr(al_cdr(P)),
             case (is_list(Tl) andalso Tl =/= []) of
                 true -> [al_car(P) | [Nt | al_cons(xa_mod_rw_expr(al_car(Tl), Lex, Env), al_cdr(Tl))]];

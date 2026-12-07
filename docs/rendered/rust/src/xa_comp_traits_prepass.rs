@@ -1463,10 +1463,15 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     let cspec = (if cres.is_none() { None } else { nth(0, cres) });
     let fneffdecl = (if cres.is_none() { None } else { nth(1, cres) });
     let cr = xa_split_defun_contracts(nth(4, sig), None, None, None);
-    let reqs = xa_append_fast(preqs, head(cr));
-    let enss = (if retpred.is_none() { nth(1, cr) } else { cons(retpred, nth(1, cr)) });
-    let decs = nth(2, cr);
-    let real_body = xa_ref_lower_asserts(nth(3, cr), xa_cmod_contracts_p(mod_));
+    let ccp = xa_cmod_contracts_p(mod_);
+    let reqs = xa_ref_lower_assert_list(xa_append_fast(preqs, head(cr)), ccp, None);
+    let enss = xa_ref_lower_assert_list(
+        (if retpred.is_none() { nth(1, cr) } else { cons(retpred, nth(1, cr)) }),
+        ccp,
+        None
+    );
+    let decs = xa_ref_lower_assert_list(nth(2, cr), ccp, None);
+    let real_body = xa_ref_lower_asserts(nth(3, cr), ccp);
     let hascon = ((!reqs.is_none()) || ((!enss.is_none()) || (!decs.is_none())));
     let decl_rc = (if al_truthy(&(head(sig))) { xa_air_l_ret_count_from_type(rawret) } else { None });
     let puniq = (if al_truthy(&(tail(pu))) { head(pu) } else { None });

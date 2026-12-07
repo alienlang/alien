@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -218,6 +218,14 @@ func xaModTypeArity(t0 any, env any) any {
 }
 
 // Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
+// A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped
+// `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
+// (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
+// `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`. A one-field `(record (:a Foo))` is no
+// `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`. A type
+// application keeps that scope as well, so a container's element spec still reads a parameter `lim` in `-> (vec (i64 p
+// (funcall lim p)))`, and a container whose element types reach a spec (`xa-mod-ctr-spec-p`) is that type even when the
+// spec reads `result`: as a predicate, `(i64 p (> p (len result)))` had its binder `p` qualified like a module helper.
 func xaModRwRetSig(rawret any, lex any, env any) any {
 	typmap := xaModAllTypesEnv(env)
 	fntps := xaNthSafe(11, env)
@@ -227,39 +235,83 @@ func xaModRwRetSig(rawret any, lex any, env any) any {
 		(alTail(alTail(rawret)) == nil)) {
 		t0 := alHead(rawret)
 		p0 := nth(1, rawret)
+		rlex := xaAvlPut("result", true, lex)
 		resIsTp := ((!(fntps == nil)) && (!(xaSbHasP("result", fntps) == nil)))
 		mentRes := alAnd((resIsTp == nil), func() any { return xaRetMentionsResultP(p0) })
-		if (pairp(p0) == nil) {
+		if (pairp(t0) && alTruthy(xaRefRetPredFormP(p0, xaModResultTn(env), fntps))) {
+			return []any{xaModRwTypeLex(t0, fntps, env, rlex), xaModRwExpr(p0, rlex, env)}
+		} else if alTruthy(xaModRetResultP(t0, p0, env, fntps)) {
+			return []any{xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env)}
+		} else if (pairp(p0) == nil) {
 			return xaModRwType(rawret, fntps, env)
 		} else if symbolp(t0) {
 			ts := stringDowncase(alStr(t0))
-			if (alEqual(ts, "values") ||
-				alEqual(ts, "fn") ||
-				alEqual(ts, "struct") ||
-				alEqual(ts, "?") ||
-				alEqual(ts, "tuple")) {
-				return xaModRwType(rawret, fntps, env)
+			if alTruthy(xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record")) {
+				return xaModRwTypeLex(
+					rawret,
+					fntps,
+					env,
+					func() any { if alTruthy(xaStrIn(ts, "values", "?", "record", "!record")) { return rlex }; return nil }(),
+				)
 			} else {
 				ar := xaModTypeArity(t0, env)
 				if (((!(ar == nil)) && alEqual(ar, 1) && (mentRes == nil)) ||
-					((alEqual(ts, "list") ||
-							alEqual(ts, "vec") ||
-							alEqual(ts, "pvec") ||
-							alEqual(ts, "!vec") ||
-							alEqual(ts, "future") ||
-							alEqual(ts, "pid")) &&
+					(alTruthy(xaStrIn(ts, "list", "vec", "pvec", "!vec", "future", "pid")) &&
 						(mentRes == nil) &&
-						(xaRetPredHeadCtxP(p0, []any{alSym("env"), env}) == nil))) {
-					return xaModRwType(rawret, fntps, env)
+						(xaRetPredHeadCtxP(p0, []any{alSym("env"), env}) == nil)) ||
+					alTruthy(xaModCtrSpecP(rawret, fntps, env))) {
+					return xaModRwTypeLex(rawret, fntps, env, rlex)
 				} else {
-					return []any{xaModRwType(t0, fntps, env), xaModRwExpr(p0, xaAvlPut("result", true, lex), env)}
+					return []any{xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env)}
 				}
 			}
 		} else {
-			return []any{xaModRwType(t0, fntps, env), xaModRwExpr(p0, xaAvlPut("result", true, lex), env)}
+			return []any{xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env)}
 		}
 	} else {
-		return xaModRwType(rawret, fntps, env)
+		return xaModRwTypeLex(rawret, fntps, env, xaAvlPut("result", true, lex))
+	}
+}
+
+// True when the `result` of a two-element `(T result)` return is its predicate rather than a type argument, as
+// alien-eval's `xae-mod-rw-ret-sig` reads it: `T` is a template hole or a symbol heading no wrapper or compound type,
+// and neither a type parameter nor a 0-arity type the module sees is named `result`, the one type a bare `result` can
+// stand for. Qualified as a type, `-> (Port result)` beside an imported `(Result a e)` became `(Port r/result)`.
+func xaModRetResultP(t0 any, p0 any, env any, tpset any) any {
+	return alAnd(
+		symbolp(p0),
+		func() any {
+			return alAnd(
+				alEqual(xaRefLow2(p0), "result"),
+				func() any {
+					return alAnd(
+						alOr(
+							xaMtpHoleP(t0),
+							func() any {
+								return (symbolp(t0) &&
+									(!(t0 == nil)) &&
+									(xaStrIn(xaRefLow(t0), "values", "fn", "function", "struct", "?", "tuple", "record", "!record") == nil))
+							},
+						),
+						func() any {
+							return ((xaSbHasP("result", tpset) == nil) && (!(alEqual(xaModTypeArity(p0, env), 0))))
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// The type arities `xa-ref-ret-pred-form-p` reads for a module or template return: `result` at arity 0 when a 0-arity
+// type of that name is in scope (`xa-mod-type-arity`), else none. Read with none, a compound-head `((? Port) result)` or
+// `((record ...) result)` beside a 0-arity `Result` compiled as a refinement inside a module, while the same return at
+// top level is the invalid type it spells.
+func xaModResultTn(env any) any {
+	if alEqual(xaModTypeArity(alSym("result"), env), 0) {
+		return xaAvlPut("result", 0, nil)
+	} else {
+		return nil
 	}
 }
 
@@ -277,7 +329,7 @@ func xaModRwStructFields(fields any, tpset any, env any, acc any) any {
 				alTail(fields),
 				tpset,
 				env,
-				alCons(alCons(alHead(sp), alCons(xaModRwType(nth(1, sp), tpset, env), alTail(alTail(sp)))), acc),
+				alCons(alCons(alHead(sp), alCons(xaModRwTypeLex(nth(1, sp), tpset, env, xaModFieldLex(sp)), xaModRwFieldTail(sp, env))), acc),
 			)
 		} else {
 			return xaModRwStructFields(alTail(fields), tpset, env, alCons(sp, acc))
@@ -635,7 +687,9 @@ func xaModRwTraitCtrs(cs any, lex any, env any, acc any) any {
 }
 
 // Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
-// the trait validator to report.
+// the trait validator to report. The return goes through `xa-mod-rw-ret-sig`, as an impl method's does: read as a
+// plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became `m/pos-p`, and every
+// impl was rejected for returning a different type.
 func xaModRwTraitMsig(rest any, lex any, env any) any {
 	if ((pairp(rest) &&
 		symbolp(alHead(rest)) &&
@@ -643,7 +697,7 @@ func xaModRwTraitMsig(rest any, lex any, env any) any {
 		pairp(alTail(rest))) == nil) {
 		return rest
 	} else {
-		nret := xaModRwType(nth(1, rest), xaNthSafe(11, env), env)
+		nret := xaModRwRetSig(nth(1, rest), lex, env)
 		tail := alTail(alTail(rest))
 		has := alAnd(pairp(tail), func() any { return xaTrCapSpecP(alHead(tail)) })
 		ctrs := xaModRwTraitCtrs(
@@ -4427,12 +4481,15 @@ func xaTaRwParams(ps any, submap any, sdmap any, tamap any, tlim any, acc any) a
 }
 
 // Expands type aliases in a `->` return annotation, separating `(Type (pred result ...))` refinements from parameterized types.
+// A quoted datum is a singleton type, never a predicate (`xa-split-ret-refinement-tp`), so `(Port 'foo)` stays the type
+// application the alias arity check rejects instead of expanding to `(i64 'foo)`.
 func xaTaRwRet(rawret any, submap any, sdmap any, tamap any, tlim any) any {
 	if (pairp(rawret) &&
 		alTruthy(xaProperListP(rawret)) &&
 		pairp(alTail(rawret)) &&
 		(alTail(alTail(rawret)) == nil) &&
-		pairp(nth(1, rawret))) {
+		pairp(nth(1, rawret)) &&
+		(xaSymTypeQuoteP(nth(1, rawret)) == nil)) {
 		t0 := alHead(rawret)
 		p0 := nth(1, rawret)
 		resIsTp := ((!(submap == nil)) && (!(xaSbHasP("result", submap) == nil)))
@@ -4496,8 +4553,10 @@ func xaTaRwRet(rawret any, submap any, sdmap any, tamap any, tlim any) any {
 	}
 }
 
-// Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations, keeping extra spec elements and
-// an improper tail verbatim so `xa-mac-validate-fields` still rejects them after this pass.
+// Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations and, as `xa-ta-rw-params` does
+// for a parameter, inside a `(field T pred)` invariant, whose nested `(lambda ((a Pos)) ...)` otherwise reached the
+// generated constructor and accessor contracts with `Pos` unexpanded ("got struct:pos" under `--check-contracts`).
+// Extra spec elements and an improper tail stay verbatim so `xa-mac-validate-fields` still rejects them after this pass.
 func xaTaRwStructFields(fields any, submap any, sdmap any, tamap any, tlim any, acc any) any {
 	if (fields == nil) {
 		return reverse(acc)
@@ -4506,13 +4565,15 @@ func xaTaRwStructFields(fields any, submap any, sdmap any, tamap any, tlim any, 
 	} else {
 		sp := alHead(fields)
 		if (pairp(sp) && pairp(alTail(sp))) {
+			nt := xaTaRwType(nth(1, sp), submap, sdmap, tamap, tlim)
+			tl := alTail(alTail(sp))
 			return xaTaRwStructFields(
 				alTail(fields),
 				submap,
 				sdmap,
 				tamap,
 				tlim,
-				alCons(alCons(alHead(sp), alCons(xaTaRwType(nth(1, sp), submap, sdmap, tamap, tlim), alTail(alTail(sp)))), acc),
+				alCons(func() any { if pairp(tl) { return alCons(alHead(sp), alCons(nt, alCons(xaTaRwExprEval(alHead(tl), submap, sdmap, tamap, tlim, nil), alTail(tl)))) }; return alCons(alHead(sp), alCons(nt, tl)) }(), acc),
 			)
 		} else {
 			return xaTaRwStructFields(alTail(fields), submap, sdmap, tamap, tlim, alCons(sp, acc))

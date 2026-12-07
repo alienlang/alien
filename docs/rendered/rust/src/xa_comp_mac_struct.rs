@@ -561,6 +561,8 @@ pub fn xa_ret_pred_head_p(p0: Val) -> Val {
 }
 
 /// Splits a return refinement `(T (pred result ...))` under optional local `tpset` while leaving generic return types intact.
+/// A quoted datum is a singleton type, never a predicate: split, `(Port 'foo)` dropped `Port`'s refinement for an
+/// always-true `'foo`, and `(i64 'foo)` compiled while every `lambda` return of that shape was rejected.
 pub fn xa_split_ret_refinement_tp(rawret: Val, stbl: Val, isstypes: Val, tpset: Val) -> Val {
     if (pairp(rawret) &&
         al_truthy(&(xa_proper_list_p(rawret))) &&
@@ -570,7 +572,7 @@ pub fn xa_split_ret_refinement_tp(rawret: Val, stbl: Val, isstypes: Val, tpset: 
         let p0 = nth(1, rawret);
         let res_is_tp = ((!tpset.is_none()) && (!(xa_sb_has_p("result", tpset)).is_none()));
         let ment_res = (if res_is_tp.is_none() { xa_ret_mentions_result_p(p0) } else { None });
-        if pairp(p0).is_none() {
+        if (pairp(p0).is_none() || al_truthy(&(xa_sym_type_quote_p(p0)))) {
             cons(rawret, None)
         } else if symbolp(t0) {
             let ts = string_downcase(t0.to_string());
@@ -1402,7 +1404,9 @@ pub fn xa_mac_ret_needs_p(hasret: Val, rawret: Val) -> Val {
     }
 }
 
-/// Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped.
+/// Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped. A `defun` /
+/// `defun-local` carrying refinement syntax (`xa-ref-needs-p`) needs it too: the pass runs `xa-ref-desugar`, and a
+/// module a user-macro expansion had already flattened into `defun`s skipped it, so every inline spec failed.
 pub fn xa_mac_top_needs_p(forms: Val) -> Val {
     if forms.is_none() {
         None
