@@ -112,8 +112,8 @@
   (def- parse-buckets-loop ((toks (list str)) (prev i64) (acc (list i64))) -> (? (list i64))
     (if (null toks)
       (if (null acc) nil (reverse acc))
-      (let ((v (strx/parse-int-strict (strx/trim (car toks)))))
-        (if (or (null v) (fx<= v prev) (fx> v 65536)) nil (parse-buckets-loop (cdr toks) v (cons v acc))))))
+      (when-some (v (strx/parse-int-strict (strx/trim (car toks))))
+        (if (or (fx<= v prev) (fx> v 65536)) nil (parse-buckets-loop (cdr toks) v (cons v acc))))))
 
   ;; Fused-CSR id capacity of a bucket: rows * tables * ids-per-bag (HSTU: one token id per row).
   (def csr-cap ((bucket i64) (n-tables i64) (ids-per-bag i64)) -> i64
@@ -426,7 +426,7 @@
 
   ;; Parses the register number of an "r:N" ref.
   (def- str-reg ((ref str)) -> i64
-    (let ((v (strx/parse-int-strict (sub ref 2 (len ref))))) (if (null v) -1 v)))
+    (if-some (v (strx/parse-int-strict (sub ref 2 (len ref)))) v -1))
 
   ;; Rewrites lines one by one, recording old-register -> new-register refs; returns (refmap . reversed-lines).
   (def- lg-loop ((lines (list str)) (old i64) (refmap (map str str)) (quant (? (list any)))
@@ -665,7 +665,10 @@
     (cond
       ((null toks) -1)
       ((strx/starts-with (car toks) prefix)
-       (let ((v (strx/parse-int-strict (sub (car toks) (len prefix) (len (car toks)))))) (if (null v) -1 v)))
+       (if-some
+         (v (strx/parse-int-strict (sub (car toks) (len prefix) (len (car toks)))))
+         v
+         -1))
       (t (kv-int (cdr toks) prefix))))
 
   ;; ---------------------------------------------------------------------------
@@ -736,7 +739,10 @@
 
   ;; Daemon pid recorded by the launcher before it exec'ed the daemon (0 when absent).
   (def- launcher-pid ((launcher str)) -> i64 (!fs-ro !try)
-    (let ((v (strx/parse-int-strict (strx/trim (sh/read-file-or (cat launcher ".pid") ""))))) (if (null v) 0 v)))
+    (if-some
+      (v (strx/parse-int-strict (strx/trim (sh/read-file-or (cat launcher ".pid") ""))))
+      v
+      0))
 
   ;; True while pid runs (not a zombie). Our unreaped child's pid cannot be recycled, so the check is safe.
   (def- pid-running-p ((pid i64)) -> bool (!fs-ro !try)
@@ -793,8 +799,11 @@
   ;; RPC returning one integer.
   (def- rpc-int! ((s SgSess) (cmd str)) -> (pair sym any) (!io !net !try)
     (let ((r (sg-rpc! s cmd)))
-      (if (eq (car r) 'err) r
-        (let ((v (strx/parse-int-strict (strx/trim (cdr r))))) (if (null v) (cons 'err (cat cmd ": bad reply")) (cons 'ok v))))))
+      (if (eq (car r) 'err)
+        r
+        (if-some (v (strx/parse-int-strict (strx/trim (cdr r))))
+          (cons 'ok v)
+          (cons 'err (cat cmd ": bad reply"))))))
 
   ;; Binary SHM dtype code of a V1 dtype name.
   (def- dt-code ((dt str)) -> i64
@@ -805,10 +814,13 @@
     (if (and (fx> (sgsess-shm s) 0) (fx<= (fx+ 12 (len raw)) (fx- (sgsess-cap s) 64)))
       (let ((r (sess-call! s (cat (bytes-byte 1) (bytes-byte (dt-code dtype)) (bytes-byte 0) (bytes-byte 0)
                                   (bytes-u64 numel) raw) 60000)))
-        (if (eq (car r) 'err) r
+        (if (eq (car r) 'err)
+          r
           (let ((resp (strx/rstrip-nl (cdr r))))
             (if (strx/starts-with resp "OK ")
-              (let ((v (strx/parse-int-strict (sub resp 3 (len resp))))) (if (null v) (cons 'err resp) (cons 'ok v)))
+              (if-some (v (strx/parse-int-strict (sub resp 3 (len resp))))
+                (cons 'ok v)
+                (cons 'err resp))
               (cons 'err resp)))))
       (let ((ra (sg-rpc! s (cat "BLOB_ALLOC " (str (len raw))))))
         (if (eq (car ra) 'err)
@@ -859,8 +871,11 @@
   (def- plan-run! ((s SgSess) (pid i64) (ins (list i64)) (don (list i64))) -> (pair sym any) (!io !net !try)
     (let ((r (sg-rpc! s (cat "PLAN_RUN " (str pid) " " (str (len ins)) " " (join-i64 ins " ") " " (str (len don))
                              (if (null don) "" (cat " " (join-i64 don " ")))))))
-      (if (eq (car r) 'err) r
-        (let ((v (strx/parse-int-strict (car (strx/split-ws (cdr r)))))) (if (null v) (cons 'err "PLAN_RUN: bad reply") (cons 'ok v))))))
+      (if (eq (car r) 'err)
+        r
+        (if-some (v (strx/parse-int-strict (car (strx/split-ws (cdr r)))))
+          (cons 'ok v)
+          (cons 'err "PLAN_RUN: bad reply")))))
 
   ;; Stops the daemon: bounded SHUTDOWN, ring and socket close, then a bounded reap (3 s grace, SIGTERM, SIGKILL,
   ;; deadline-bounded proc-wait); true when the daemon was confirmed gone and reaped.
@@ -1046,7 +1061,7 @@
   (def- map-ints ((toks (list str))) -> (list i64)
     (if (null toks)
       nil
-      (let ((v (strx/parse-int-strict (car toks)))) (cons (if (null v) -1 v) (map-ints (cdr toks))))))
+      (cons (if-some (v (strx/parse-int-strict (car toks))) v -1) (map-ints (cdr toks)))))
 
   ;; Uploads dense tensors in key order; returns (ok . (refmap' . owned')) mapping p:(base + i) -> h:handle, or frees
   ;; owned (everything uploaded so far) and returns the error.
@@ -1477,8 +1492,12 @@
                 (_o (if (fx> (gpuengine-last-out eng) 0) (sg-free! sess (gpuengine-last-out eng)) nil))
                 (_u (sg-unload! sess (gpuengine-model eng)))
                 (info (sg-info! sess))
-                (live (strx/parse-int-strict (map-get-or info "active_handles" "-1"))))
-           (send (nth 1 msg) (list 'stopped (nth 2 msg) (if (null live) -1 live)))
+                (live
+                  (if-some
+                    (v (strx/parse-int-strict (map-get-or info "active_handles" "-1")))
+                    v
+                    -1)))
+           (send (nth 1 msg) (list 'stopped (nth 2 msg) live))
            'stopped))
         (t (engine-loop eng window-ms dead)))))
 
@@ -1655,11 +1674,12 @@
 
   ;; Integer flag value (dflt when absent or malformed).
   (def- flag-int ((argv (list str)) (key str) (dflt i64)) -> i64
-    (let ((v (strx/parse-int-strict (flag argv key (str dflt))))) (if (null v) dflt v)))
+    (if-some (v (strx/parse-int-strict (flag argv key (str dflt)))) v dflt))
 
   ;; Integer flag in [lo, hi] (dflt when absent), or nil when malformed or out of range.
   (def- flag-range ((argv (list str)) (key str) (dflt i64) (lo i64) (hi i64)) -> (? i64)
-    (let ((v (strx/parse-int-strict (flag argv key (str dflt))))) (if (or (null v) (fx< v lo) (fx> v hi)) nil v)))
+    (when-some (v (strx/parse-int-strict (flag argv key (str dflt))))
+      (if (or (fx< v lo) (fx> v hi)) nil v)))
 
   ;; Entry point: `serve ...` runs the HTTP server, `load ...` runs the HTTP load generator. Returns the exit code.
   (def sg-cli-main ((argv (list str))) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
@@ -1761,12 +1781,15 @@
                                                        (lambda ((req map)) -> HttpResp (route-req req ep info token main))
                                                        opts))))
            (srv (if (eq (at sv 0) 'ok) (at sv 1) nil))
-           (pub (if (null srv) (vec 'err "listen failed") (xa-try (lambda () (publish-port! (get op "port-file") (http/acr-http-port srv))))))
+           (pub
+             (if-some (s srv)
+               (xa-try (lambda () (publish-port! (get op "port-file") (http/acr-http-port s))))
+               (vec 'err "listen failed")))
            (ok (eq (at pub 0) 'ok)))
       (if ok
         (progn (print (cat "SG_LISTEN " (str (at pub 1)))) (recv-match ((list 'shutdown) t)))
         (print (cat "SG_ERROR " (str (at pub 1)))))
-      (if (null srv) nil (xa-try (lambda () (http/acr-http-stop srv))))
+      (when-some (s srv) (xa-try (lambda () (http/acr-http-stop s))))
       (let ((live (stop-engine! ep main)))
         (sg-stop! (gpuengine-sess eng))
         (sh/rm-rf tmp)
@@ -1781,12 +1804,23 @@
 
   ;; acr_http handler: the token-gated /v1/shutdown (a 200 signals main to stop), else sg-http-handle.
   (def- route-req ((req HttpReq) (ep pid) (info (vec any)) (token str) (main pid)) -> HttpResp (!io !actors)
-    (let* ((path (get req ':path))
-           (shut (equal path "/v1/shutdown"))
-           (r (if shut
-                (shutdown-route token (get req ':method) (req-header req "x-alien-shutdown-token"))
-                (sg-http-handle ep info (get req ':method) path (req-header req "content-type") (get req ':body)))))
-      (if (and shut (fx= (at r 0) 200)) (send main (list 'shutdown)) nil)
+    (let ((r
+            (match req
+              ((record
+                 (:path "/v1/shutdown")
+                 (:method method)
+                 (:headers :opt hdrs nil)
+                 &open)
+                (let ((res (shutdown-route token method (hdr-str hdrs "x-alien-shutdown-token"))))
+                  (if (fx= (at res 0) 200) (send main (list 'shutdown)) nil)
+                  res))
+              ((record
+                 (:path path)
+                 (:method method)
+                 (:body body)
+                 (:headers :opt hdrs nil)
+                 &open)
+                (sg-http-handle ep info method path (hdr-str hdrs "content-type") body)))))
       (map ':status (at r 0) ':headers (map "content-type" (at r 1)) ':body (at r 2))))
 
   ;; Asks the engine actor to free its model; returns the daemon's live handles afterwards (-1 after a 30 s timeout).
@@ -1795,10 +1829,11 @@
       (send ep (list 'stop main ref))
       (recv-match ((list 'stopped r n) :when (fx= r ref) n) ((:after 30000) -1))))
 
-  ;; Header value of an acr_http request ("" when absent or non-string).
-  (def- req-header ((req HttpReq) (name str)) -> str
-    (let ((h (get req ':headers)))
-      (if (and (mapp h) (has h name) (stringp (get h name))) (get h name) "")))
+  ;; Header value from an optional acr_http headers map ("" when absent or non-string).
+  (def- hdr-str ((h (? (map str any))) (name str)) -> str
+    (if-some (m h)
+      (if (and (mapp m) (has m name) (stringp (get m name))) (get m name) "")
+      ""))
 
   ;; Load generator: --port P --path /v1/predict --ctype T --body-file F --n N --conc C [--shutdown-token-file F]
   ;; (sends the token as x-alien-shutdown-token). Each of C actors sends
@@ -1857,11 +1892,13 @@
       (list lats oks st last)
       (let* ((t0 (sys-time-ns))
              (resp (client-pool-req pool port method path hdrs body))
-             (lat (fx/ (fx- (sys-time-ns) t0) 1000))
-             (status (if (null resp) 0 (get resp ':status)))
-             (rb (if (null resp) "" (get resp ':body))))
-        (client-loop pool port method path hdrs body (fx- k 1) (cons lat lats) (if (fx= status 200) (fx+ oks 1) oks)
-                     status rb))))
+             (lat (fx/ (fx- (sys-time-ns) t0) 1000)))
+        (match resp
+          ((record (:status status) (:body rb) &open)
+           (client-loop pool port method path hdrs body (fx- k 1) (cons lat lats)
+             (if (fx= status 200) (fx+ oks 1) oks) status rb))
+          (nil
+           (client-loop pool port method path hdrs body (fx- k 1) (cons lat lats) oks 0 ""))))))
 
   ;; Receives k client results.
   (def- gather-clients ((k i64) (acc (list any))) -> (list any) (!io !actors)

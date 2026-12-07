@@ -13,6 +13,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -436,10 +438,11 @@ def acr_h2__acr_h2_decode_frame(buf: str, max_frame_size: int) -> AcrH2__H2Frame
             payload = al_sub(buf, 9, al_wrap((9 + plen)))
             rest = ("" if al_num_eq(blen, al_wrap((9 + plen))) else al_sub(buf, al_wrap((9 + plen)), blen))
             frame = acr_h2__make_h2frame(ftype, flags, sid, payload)
-            verr = hp.validate_h2_frame(frame)
-            if (verr is None):
+            __xar_t18_tmp851 = hp.validate_h2_frame(frame)
+            if (__xar_t18_tmp851 is None):
                 return AcrH2__H2FrameOk(frame, rest)
             else:
+                verr = __xar_t18_tmp851
                 return AcrH2__H2FrameErr(head(verr), tail(verr))
 
 # Build a SETTINGS frame from a list of (setting-id . value) pairs.
@@ -647,24 +650,27 @@ def acr_h2__transport_write_all(tr: AcrH2__H2Transport, data: str, timeout_ms: i
     if al_num_eq(n, 0):
         return True
     else:
-        wrote = acr_h2__transport_write(tr, data, timeout_ms)
-        if (wrote is None):
+        __xar_t18_tmp851 = acr_h2__transport_write(tr, data, timeout_ms)
+        if (__xar_t18_tmp851 is None):
             return None
-        elif (wrote <= 0):
-            return None
-        elif (wrote >= n):
-            return True
         else:
-            return acr_h2__transport_write_all(tr, al_sub(data, wrote, n), timeout_ms)
+            wrote = __xar_t18_tmp851
+            if (wrote <= 0):
+                return None
+            elif (wrote >= n):
+                return True
+            else:
+                return acr_h2__transport_write_all(tr, al_sub(data, wrote, n), timeout_ms)
 
 # Gather short transport reads without recopying the accumulated prefix on every read.
 # local
 # !caps: (!io !actors)
 def acr_h2__transport_read_more(tr: AcrH2__H2Transport, rem: int, timeout_ms: int, chunks: list[str]) -> H2exactres:
-    chunk = acr_h2__transport_read(tr, hp.fx_max(4096, rem), timeout_ms)
-    if (chunk is None):
+    __xar_t18_tmp851 = acr_h2__transport_read(tr, hp.fx_max(4096, rem), timeout_ms)
+    if (__xar_t18_tmp851 is None):
         return h2exacteof()
     else:
+        chunk = __xar_t18_tmp851
         n = al_len(chunk)
         if al_num_eq(n, 0):
             return h2exacteof()
@@ -697,43 +703,163 @@ def acr_h2__acr_h2_response(status: int, headers: dict[str, str], body: str) -> 
 
 # Return the :method string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_method(req: AcrH2__H2ReqMap) -> str:
-    return req.get(sym(":method"))
+    __xar_t18_tmp851 = req
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":method")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":method") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        m = __xar_t18_tmp853
+        return m
+    else:
+        return raise_err("Match failure")
 
 # Return the :path string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_path(req: AcrH2__H2ReqMap) -> str:
-    return req.get(sym(":path"))
+    __xar_t18_tmp851 = req
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":path")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":path") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        p = __xar_t18_tmp853
+        return p
+    else:
+        return raise_err("Match failure")
 
 # Return the :scheme string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_scheme(req: AcrH2__H2ReqMap) -> str:
-    return req.get(sym(":scheme"))
+    __xar_t18_tmp851 = req
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":scheme")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":scheme") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        s = __xar_t18_tmp853
+        return s
+    else:
+        return raise_err("Match failure")
 
 # Return the :authority string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_authority(req: AcrH2__H2ReqMap) -> str:
-    return req.get(sym(":authority"))
+    __xar_t18_tmp851 = req
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":authority")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":authority") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        a = __xar_t18_tmp853
+        return a
+    else:
+        return raise_err("Match failure")
 
 # Return the :headers map from an HTTP/2 request record.
 def acr_h2__acr_h2_req_headers(req: AcrH2__H2ReqMap) -> dict[str, str]:
-    return req.get(sym(":headers"))
+    __xar_t18_tmp851 = req
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":headers")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":headers") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        h = __xar_t18_tmp853
+        return h
+    else:
+        return raise_err("Match failure")
 
 # Return the :body string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_body(req: AcrH2__H2ReqMap) -> str:
-    return req.get(sym(":body"))
+    __xar_t18_tmp851 = req
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":body")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":body") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        b = __xar_t18_tmp853
+        return b
+    else:
+        return raise_err("Match failure")
 
 # Return the :status code from an HTTP/2 response record.
 def acr_h2__acr_h2_resp_status(resp: AcrH2__H2RespMap) -> int:
-    return resp.get(sym(":status"))
+    __xar_t18_tmp851 = resp
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":status")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":status") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        s = __xar_t18_tmp853
+        return s
+    else:
+        return raise_err("Match failure")
 
 # Return the :headers map from an HTTP/2 response record.
 def acr_h2__acr_h2_resp_headers(resp: AcrH2__H2RespMap) -> dict[str, str]:
-    return resp.get(sym(":headers"))
+    __xar_t18_tmp851 = resp
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":headers")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":headers") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        h = __xar_t18_tmp853
+        return h
+    else:
+        return raise_err("Match failure")
 
 # Return the :body string from an HTTP/2 response record.
 def acr_h2__acr_h2_resp_body(resp: AcrH2__H2RespMap) -> str:
-    return resp.get(sym(":body"))
+    __xar_t18_tmp851 = resp
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":body")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":body") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        b = __xar_t18_tmp853
+        return b
+    else:
+        return raise_err("Match failure")
 
 # Return the request trailer fields (kept apart from :headers so trailers never override them).
 def acr_h2__acr_h2_req_trailers(req: AcrH2__H2ReqMap) -> dict[str, str]:
-    return req.get(sym(":trailers"))
+    __xar_t18_tmp851 = req
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":trailers")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":trailers") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp852) and al_truthy(__xar_t18_tmp854)):
+        tr = __xar_t18_tmp853
+        return tr
+    else:
+        return raise_err("Match failure")
 
 # Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body.
 # local
@@ -815,15 +941,31 @@ def acr_h2__writer_emit_evs(ws: AcrH2__H2WState, evs: list[int]) -> bool:
         co = acr_h2__h2wstate_cli_owner(ws)
         ev = head(evs)
         if (ev < 0):
-            if (not (so is None)):
-                send(so, h2srvctlack())
-            if (not (co is None)):
-                send(co, AcrH2__H2CliCtlAck())
+            __xar_t18_tmp851 = so
+            if (__xar_t18_tmp851 is None):
+                None
+            else:
+                s = __xar_t18_tmp851
+                send(s, h2srvctlack())
+            __xar_t18_tmp851 = co
+            if (__xar_t18_tmp851 is None):
+                None
+            else:
+                c = __xar_t18_tmp851
+                send(c, AcrH2__H2CliCtlAck())
         else:
-            if (not (so is None)):
-                send(so, h2srvwriterev(al_wrap((ev // 2)), (ev & 1)))
-            if (not (co is None)):
-                send(co, AcrH2__H2CliWriterEv(al_wrap((ev // 2)), (ev & 1)))
+            __xar_t18_tmp851 = so
+            if (__xar_t18_tmp851 is None):
+                None
+            else:
+                s = __xar_t18_tmp851
+                send(s, h2srvwriterev(al_wrap((ev // 2)), (ev & 1)))
+            __xar_t18_tmp851 = co
+            if (__xar_t18_tmp851 is None):
+                None
+            else:
+                c = __xar_t18_tmp851
+                send(c, AcrH2__H2CliWriterEv(al_wrap((ev // 2)), (ev & 1)))
         return acr_h2__writer_emit_evs(ws, tail(evs))
 
 # Close the transport exactly once (waking the reader) and drop all send state and unsent bytes;
@@ -1134,10 +1276,11 @@ def acr_h2__read_frame_from_transport(tr: AcrH2__H2Transport, buf: str, max_fram
                 return make_readframeres(sym("eof"), None, 0, "", "")
             elif False:
                 frame = acr_h2__make_h2frame(ftype, flags, sid, payload)
-                verr = hp.validate_h2_frame(frame)
-                if (verr is None):
+                __xar_t18_tmp851 = hp.validate_h2_frame(frame)
+                if (__xar_t18_tmp851 is None):
                     return make_readframeres(sym("ok"), frame, 0, "", buf2)
                 else:
+                    verr = __xar_t18_tmp851
                     return make_readframeres(sym("err"), None, head(verr), tail(verr), "")
             else:
                 return None
@@ -1193,11 +1336,37 @@ def acr_h2__h2_srv_reader_loop(tr: AcrH2__H2Transport, buf: str, max_frame: int,
 # local
 # !caps: (!io !actors !e)
 def acr_h2__srv_worker_run(handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespMap], writer: Pid[H2writercmd], coord: Pid[H2srvcoordmsg], sid: int, req: AcrH2__H2ReqMap) -> bool:
-    resp = handler(req)
-    body = resp.get(sym(":body"))
-    send(writer, h2wsendresp(sid, resp.get(sym(":status")), resp.get(sym(":headers")), body))
-    send(coord, h2srvworkerdone(sid, self(), srv_small_job_p(req.get(sym(":body")), body)))
-    return True
+    __xar_t18_tmp851 = handler(req)
+    __xar_t18_tmp852 = (isinstance(__xar_t18_tmp851, dict))
+    __xar_t18_tmp853 = ((__xar_t18_tmp851).get(sym(":status")) if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp854 = (
+        ((sym(":status") in __xar_t18_tmp851) if (__xar_t18_tmp853 is None) else True)
+        if al_truthy(__xar_t18_tmp852)
+        else None
+    )
+    __xar_t18_tmp855 = (__xar_t18_tmp854 if al_truthy(__xar_t18_tmp852) else None)
+    __xar_t18_tmp856 = ((__xar_t18_tmp851).get(sym(":headers")) if al_truthy(__xar_t18_tmp855) else None)
+    __xar_t18_tmp857 = (
+        ((sym(":headers") in __xar_t18_tmp851) if (__xar_t18_tmp856 is None) else True)
+        if al_truthy(__xar_t18_tmp855)
+        else None
+    )
+    __xar_t18_tmp858 = (__xar_t18_tmp857 if al_truthy(__xar_t18_tmp855) else None)
+    __xar_t18_tmp859 = ((__xar_t18_tmp851).get(sym(":body")) if al_truthy(__xar_t18_tmp858) else None)
+    __xar_t18_tmp860 = (
+        ((sym(":body") in __xar_t18_tmp851) if (__xar_t18_tmp859 is None) else True)
+        if al_truthy(__xar_t18_tmp858)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp858) and al_truthy(__xar_t18_tmp860)):
+        status = __xar_t18_tmp853
+        hdrs = __xar_t18_tmp856
+        body = __xar_t18_tmp859
+        send(writer, h2wsendresp(sid, status, hdrs, body))
+        send(coord, h2srvworkerdone(sid, self(), srv_small_job_p(acr_h2__acr_h2_req_body(req), body)))
+        return True
+    else:
+        return raise_err("Match failure")
 
 # Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
 # only clean completions of unreset streams are reused. It exits on a stop, a missing verdict, coordinator exit,
@@ -1247,8 +1416,14 @@ def acr_h2__spawn_srv_worker(handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespM
 # local
 # !caps: (!io !actors !e)
 def acr_h2__srv_dispatch(ss: H2srvstate, sid: int, method: str, path: str, scheme: str, authority: str, headers: dict[str, str], trailers: dict[str, str], body: str, handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespMap]) -> H2srvstate:
-    pooled = srv_worker_take(ss)
-    w = (acr_h2__spawn_srv_worker(handler, h2srvstate_writer(ss)) if (pooled is None) else pooled)
+    w = (
+        lambda __xar_t18_tmp851:
+            (
+                acr_h2__spawn_srv_worker(handler, h2srvstate_writer(ss))
+                if (__xar_t18_tmp851 is None)
+                else (lambda pooled: pooled)(__xar_t18_tmp851)
+            )
+    )(srv_worker_take(ss))
     send(w, h2wkrun(sid, method, path, scheme, authority, headers, trailers, body))
     return h2srvstate_with_active(
         srv_drop_stream(srv_worker_assign(ss, w, sid), sid),
@@ -1527,11 +1702,12 @@ def acr_h2__h2_srv_coord_loop(ss: H2srvstate, handler: Callable[[AcrH2__H2ReqMap
     elif False:
         return acr_h2__h2_srv_coord_loop(srv_worker_idle_exit(ss, w), handler)
     elif False:
-        r = acr_h2__srv_on_frame(ss, frame, handler)
-        if (r is None):
+        __xar_t18_tmp851 = acr_h2__srv_on_frame(ss, frame, handler)
+        if (__xar_t18_tmp851 is None):
             srv_stop_workers(ss)
             return sym("closed")
         else:
+            r = __xar_t18_tmp851
             return acr_h2__h2_srv_coord_loop(srv_grant_credit(r), handler)
     else:
         return None
@@ -1641,10 +1817,11 @@ def acr_h2__h2_srv_mgr_loop(handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespMa
 # Start a multiplexed HTTP/2 (h2c) server with explicit max request body and max concurrent streams.
 # !caps: (!io !actors !e)
 def acr_h2__acr_h2_start_opts(port: int, handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespMap], max_body: int, max_streams: int) -> AcrH2__H2Server | None:
-    lp = net.acr_tcp_listen_opt(port)
-    if (lp is None):
+    __xar_t18_tmp851 = net.acr_tcp_listen_opt(port)
+    if (__xar_t18_tmp851 is None):
         return None
     else:
+        lp = __xar_t18_tmp851
         lfd = head(lp)
         bport = tail(lp)
         mgr = spawn(
@@ -1724,8 +1901,11 @@ def acr_h2__fail_all_ping_waiters(waiters: dict[str, AcrH2__H2PingWait], ks: lis
         return True
     else:
         w = waiters.get(head(ks))
-        rt = acr_h2__h2pingwait_reply_to(w)
-        if (not (rt is None)):
+        __xar_t18_tmp851 = acr_h2__h2pingwait_reply_to(w)
+        if (__xar_t18_tmp851 is None):
+            None
+        else:
+            rt = __xar_t18_tmp851
             send(rt, AcrH2__H2PingAns(cself, acr_h2__h2pingwait_token(w), None))
         return acr_h2__fail_all_ping_waiters(waiters, tail(ks), cself)
 
@@ -1784,10 +1964,11 @@ def acr_h2__cli_ctl_emit(cs: AcrH2__H2CliState, wire: str) -> AcrH2__H2CliState:
 # local
 # !caps: !actors
 def acr_h2__cli_send_ctl(cs: AcrH2__H2CliState, wire: str) -> AcrH2__H2CliState | None:
-    res = acr_h2__cli_ctl_reserve(cs)
-    if (res is None):
+    __xar_t18_tmp851 = acr_h2__cli_ctl_reserve(cs)
+    if (__xar_t18_tmp851 is None):
         return None
     else:
+        res = __xar_t18_tmp851
         return acr_h2__cli_ctl_emit(res, wire)
 
 # Count one consumed frame and refill the reader's credit window in batches.
@@ -2075,10 +2256,11 @@ def acr_h2__cli_on_settings(cs: AcrH2__H2CliState, payload: str) -> AcrH2__H2Cli
     if (not al_truthy(hp.h2settingsvals_ok(sv))):
         return acr_h2__cli_fatal(cs, hp.h2settingsvals_err_code(sv), "invalid peer SETTINGS")
     else:
-        acked = acr_h2__cli_ctl_reserve(cs)
-        if (acked is None):
+        __xar_t18_tmp851 = acr_h2__cli_ctl_reserve(cs)
+        if (__xar_t18_tmp851 is None):
             return None
         else:
+            acked = __xar_t18_tmp851
             writer = acr_h2__h2clistate_writer(acked)
             send(
                 writer,
@@ -2143,8 +2325,11 @@ def acr_h2__cli_on_ping(cs: AcrH2__H2CliState, flags: int, payload: str) -> AcrH
         return cs
     else:
         w = pings.get(payload)
-        rt = acr_h2__h2pingwait_reply_to(w)
-        if (not (rt is None)):
+        __xar_t18_tmp851 = acr_h2__h2pingwait_reply_to(w)
+        if (__xar_t18_tmp851 is None):
+            None
+        else:
+            rt = __xar_t18_tmp851
             send(rt, AcrH2__H2PingAns(self(), acr_h2__h2pingwait_token(w), payload))
         return acr_h2__h2clistate_with_pings(cs, map_del(pings, payload))
 
@@ -2382,10 +2567,11 @@ def acr_h2__h2_cli_coord_loop(cs: AcrH2__H2CliState) -> str:
             acr_h2__cli_fail_everything(cs, AcrH2__H2Err(detail))
             return sym("proto-err")
         case AcrH2__H2CliInFrame(frame):
-            r = acr_h2__cli_on_frame(cs, frame)
-            if (r is None):
+            __xar_t18_tmp851 = acr_h2__cli_on_frame(cs, frame)
+            if (__xar_t18_tmp851 is None):
                 return sym("closed")
             else:
+                r = __xar_t18_tmp851
                 return acr_h2__h2_cli_coord_loop(acr_h2__cli_grant_credit(r))
 
 # Establish an HTTP/2 client connection over a transport with an explicit response body bound;
@@ -2466,10 +2652,11 @@ def acr_h2__acr_h2_connect_transport(tr: AcrH2__H2Transport, authority: str, sch
 # Connect a cleartext HTTP/2 (h2c) client to host:port with an explicit response body bound.
 # !caps: (!io !actors)
 def acr_h2__acr_h2_connect_opts(host: str, port: int, max_body: int) -> AcrH2__H2Client | None:
-    fd = net.acr_tcp_connect_opt(host, port, 10000)
-    if (fd is None):
+    __xar_t18_tmp851 = net.acr_tcp_connect_opt(host, port, 10000)
+    if (__xar_t18_tmp851 is None):
         return None
     else:
+        fd = __xar_t18_tmp851
         return acr_h2__acr_h2_connect_transport_opts(acr_h2__acr_h2_tcp_transport(fd), (host + ":" + str(port)), "http", max_body)
 
 # Connect a cleartext HTTP/2 (h2c) client to host:port over ACR non-blocking TCP.
