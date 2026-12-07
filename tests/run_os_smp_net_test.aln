@@ -5,9 +5,10 @@
 ;;; per-CPU GS_BASE, LAPIC-timer preemption of a never-yielding domain, TLB shootdown IPIs on capability
 ;;; revocation with a clean fault on the next access, pinned 4-vCPU SMP fault/stop race stress, the virtio-net
 ;;; wire suite (ARP, UDP echo with checksum faults, HTTP/1.0 and HTTP/1.1, framed RPC, capability revocation
-;;; and re-grant) in both device modes with identical reply digests, direct leaf net_poll budget<=0, strict
-;;; CRLF HTTP/1.0/1.1 and malformed RPC op==1 parity, scripted COM1 >511-char line flushing, an Alien-S
-;;; bounds trap in Ring 0, and alien-ir-verify --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs.
+;;; and re-grant) in both device modes with identical reply digests, direct leaf net_poll budget<=0 (also on a
+;;; misaligned net region), broadcast-MAC Ethernet demux, strict CRLF HTTP/1.0/1.1 and malformed RPC op==1 parity,
+;;; scripted COM1 >511-char line flushing, an Alien-S bounds trap in Ring 0, and alien-ir-verify --strict-unpriv
+;;; over all 45 AArch64 and 45 x86-64 leaf MIRs.
 
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -342,10 +343,11 @@
             (if ok (cat "line_len=" (str (len smp)))
               (cat "rc=" (str (at r 0)) " line_len=" (str (len smp)) " " (at r 2))))))
 
-;; Inline C probe checking net_poll budget<=0, strict CRLF HTTP/1.[01], and malformed RPC op==1 parity (Alien-S + C).
+;; Inline C probe checking net_poll budget<=0 (aligned and misaligned regions), broadcast-MAC Ethernet demux,
+;; strict CRLF HTTP/1.[01] and malformed RPC op==1 parity on both Alien-S and C leaves; a trap names the probe stage.
 (def- leaf-regress-c () -> str
   (cat
-    "#include <fcntl.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+    "#include <fcntl.h>\n#include <signal.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
     "#include <string.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
     "#include \"smp_net.h\"\n#include \"wire_frames.h\"\n"
     "typedef int64_t i64;\n"
@@ -424,6 +426,7 @@
     "  if(g32(n,NET_TXD+8)!=54+28 || memcmp(n+NET_TXB+54,want,28)!=0) return 71;\n"
     "  free(n); free(m); return 0;\n"
     "}\n"
+    (leaf-regress-c-edge)
     "int main(int argc, char **argv){\n"
     "  if(argc!=3) return 2;\n"
     "  FILE *wf=fopen(argv[2],\"rb\"); if(!wf) return 3;\n"
@@ -436,16 +439,73 @@
     "  int fd=open(argv[1],O_RDONLY); struct stat st; if(fd<0||fstat(fd,&st)) return 7;\n"
     "  uint8_t *mm=mmap(NULL,(size_t)st.st_size,PROT_READ|PROT_EXEC,MAP_PRIVATE,fd,0);\n"
     "  close(fd); if(mm==MAP_FAILED) return 8;\n"
-    "  int rc1=run_one((poll_fn)(mm+off+po)); int rc2=run_one(net_poll);\n"
-    "  if(rc1||rc2){fprintf(stderr,\"aos=%d c=%d\\n\",rc1,rc2); return 1;}\n"
+    "  signal(SIGILL,on_trap); signal(SIGSEGV,on_trap); signal(SIGBUS,on_trap);\n"
+    "  poll_fn aos=(poll_fn)(mm+off+po);\n"
+    "  g_stage=\"aos edge checks\"; int rc1=run_one(aos); g_stage=\"c edge checks\"; int rc2=run_one(net_poll);\n"
+    "  int rc3=run_misaligned(aos,\"aos budget<=0 on a misaligned net region\");\n"
+    "  int rc4=run_misaligned(net_poll,\"c budget<=0 on a misaligned net region\");\n"
+    "  int rc5=run_bcast(aos,net_poll);\n"
+    "  if(rc1||rc2||rc3||rc4||rc5){\n"
+    "    fprintf(stderr,\"aos=%d c=%d misaligned(aos=%d c=%d) bcast=%d\\n\",rc1,rc2,rc3,rc4,rc5); return 1;\n"
+    "  }\n"
     "  return 0;\n"
     "}\n"))
 
-;; Direct leaf regression probe for net_poll budget<=0, strict CRLF HTTP/1.[01], and malformed RPC op==1 parity.
+;; C probe pieces for leaf-regress-c: the trap reporter, net_poll with budget<=0 on a misaligned net region (must
+;; return 0 and leave the region untouched) and the broadcast-MAC demux matrix (Alien-S and C must leave identical
+;; regions; broadcast IPv4 is dropped as "other" even when the device MAC is ff:ff:ff:ff:ff:ff).
+(def- leaf-regress-c-edge () -> str
+  (cat
+    "static const char *volatile g_stage=\"start\";\n"
+    "static void on_trap(int s){\n"
+    "  (void)s; const char *p=g_stage;\n"
+    "  if(write(2,\"trap in \",8)<0||write(2,p,strlen(p))<0||write(2,\"\\n\",1)<0) _exit(71);\n"
+    "  _exit(70);\n"
+    "}\n"
+    "static int run_misaligned(poll_fn fn, const char *who){\n"
+    "  uint8_t *raw=aligned_alloc(4096,NET_LEN+4096), *m=aligned_alloc(4096,4096), *snap=malloc(NET_LEN), f[64];\n"
+    "  if(!raw||!m||!snap) return 1;\n"
+    "  static const i64 bs[3]={0,-1,INT64_MIN};\n"
+    "  for(int a=1;a<4;++a){\n"
+    "    uint8_t *n=raw+a; uint16_t u=0; init_n(n,m);\n"
+    "    size_t l=w_udp_frame(f,40000,7,\"hi\",2,0); push_f(n,&u,f,l); memcpy(snap,n,NET_LEN);\n"
+    "    for(int k=0;k<3;++k){\n"
+    "      g_stage=who;\n"
+    "      if(fn(m,512,n,NET_LEN,bs[k])!=0 || memcmp(snap,n,NET_LEN)!=0) return 100+3*a+k;\n"
+    "    }\n"
+    "  }\n"
+    "  free(raw); free(m); free(snap); return 0;\n"
+    "}\n"
+    "static int run_bcast(poll_fn a, poll_fn c){\n"
+    "  uint8_t *n=aligned_alloc(4096,NET_LEN), *m=aligned_alloc(4096,4096), *sn=malloc(NET_LEN), *sm=malloc(4096);\n"
+    "  uint8_t f[2048]; static const uint8_t bmac[6]={0xff,0xff,0xff,0xff,0xff,0xff};\n"
+    "  if(!n||!m||!sn||!sm) return 1;\n"
+    "  for(int k=0;k<6;++k){\n"
+    "    i64 r0=0;\n"
+    "    size_t l=k>>1==2 ? w_arp_frame(f,w_guest_ip) : w_udp_frame(f,40000,7,\"hi\",2,(k>>1)?WF_BCAST:0);\n"
+    "    for(int w=0;w<2;++w){\n"
+    "      uint16_t u=0; init_n(n,m); if(k&1) memcpy(n+H_MAC,bmac,6);\n"
+    "      push_f(n,&u,f,l);\n"
+    "      g_stage=w?\"c broadcast-MAC demux\":\"aos broadcast-MAC demux\";\n"
+    "      i64 r=(w?c:a)(m,512,n,NET_LEN,32);\n"
+    "      if(!w){r0=r; memcpy(sn,n,NET_LEN); memcpy(sm,m,4096);}\n"
+    "      else if(r!=r0 || memcmp(sn,n,NET_LEN)!=0 || memcmp(sm,m,4096)!=0) return 120+k;\n"
+    "    }\n"
+    "    if(k==3 && (r0!=1 || g64(n,H_TXAV)!=0 || g64(n,C_DOTHER)!=1)) return 130;\n"
+    "  }\n"
+    "  free(n); free(m); free(sn); free(sm); return 0;\n"
+    "}\n"))
+
+;; Report name of the direct leaf regression probe.
+(def- leaf-regress-name () -> str
+  "leaf net_poll budget<=0 (+misaligned), broadcast-MAC demux, strict CRLF HTTP/1.[01] & RPC op==1 parity (Alien-S + C)")
+
+;; Direct leaf regression probe for net_poll budget<=0 (also misaligned), broadcast-MAC demux, strict CRLF
+;; HTTP/1.[01] and malformed RPC op==1 parity on the Alien-S and C twins.
 (def- check-leaf-regress ((work str)) -> sym (!fs-ro !fs !exec !io)
   (let ((cc-bin (sh/which "cc")))
     (if (null cc-bin)
-      (skip "leaf net_poll budget<=0, strict CRLF HTTP/1.[01] & malformed RPC op==1 parity (Alien-S + C)" "cc not found")
+      (skip (leaf-regress-name) "cc not found")
       (let* ((src (cat work "/leaf_regress.c"))
              (bin (cat work "/leaf_regress"))
              (_ (write-file src (leaf-regress-c)))
@@ -457,8 +517,7 @@
                     (sh/exec-timeout 30 nil
                       (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) nil)
                     cc)))
-        (report (fx= (at run 0) 0)
-                "leaf net_poll budget<=0, strict CRLF HTTP/1.[01] & malformed RPC op==1 parity (Alien-S + C)"
+        (report (fx= (at run 0) 0) (leaf-regress-name)
                 (if (fx= (at run 0) 0) "ok" (cat (at run 1) (at run 2))))))))
 
 ;; Boot, scheduler, isolation, shootdown and SMP stress checks of one guest build.
