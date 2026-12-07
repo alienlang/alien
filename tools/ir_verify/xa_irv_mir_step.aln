@@ -1721,8 +1721,8 @@
                         (if (fx>= ib 0)
                           (values ib im zb zm)
                           (values zb zm -1 0)))))))
-              (bind (ub-blk ub-reg ub-lim)
-                (if need-ubnd (xav-ubnd-branch-edge imap s e l2b nb1) (values -1 -1 0))
+              (bind (ub-blk ub-reg ub-lim ub-copy)
+                (if need-ubnd (xav-ubnd-branch-edge imap s e l2b nb1) (values -1 -1 0 -1))
                 (values t (vec s e succs is-jtbl disp-tlbl jinfo next-tail-k
                             fx-blk fx-mask z-blk z-mask
                             (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e))
@@ -1730,7 +1730,8 @@
                             (xav-amir-fallthrough-catch-ptr-p imap s e)
                             (xav-amir-fallthrough-mv-marker-p imap s e l2b nb1)
                             (xav-amir-clo-guard-info imap s e l2b nb1
-                              (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b)))) (if (pairp pre) (car pre) nil)))))))))))))
+                              (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b)))) (if (pairp pre) (car pre) nil)))
+                            ub-copy))))))))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
 ;; fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges with per-block static fact caching.
@@ -1768,7 +1769,10 @@
                         (fx-edges (xav-amir-make-edges-fx succs out-st nb1 (at desc 7) (at desc 8) (at desc 11)
                                     (at desc 9) (at desc 10) (at desc 15) (at desc 16) nil))
                         (ub-blk (at desc 12))
-                        (ub-edges0 (if (fx< ub-blk 0) fx-edges (xav-ubnd-mark-edges fx-edges ub-blk (at desc 13) (at desc 14) nil)))
+                        (ub-edges1 (if (fx< ub-blk 0) fx-edges
+                                     (xav-ubnd-mark-edges fx-edges ub-blk (at desc 13) (at desc 14) nil)))
+                        (ub-edges0 (if (or (fx< ub-blk 0) (fx< (at desc 18) 0)) ub-edges1
+                                     (xav-ubnd-mark-edges ub-edges1 ub-blk (at desc 18) (at desc 14) nil)))
                         (ub-edges (if (null (at desc 17)) ub-edges0 (xav-amir-mark-clo-edges ub-edges0 (at desc 17) nil)))
                         (all-edges
                           (if (fx= (map-len (at out-st 10)) 0)
