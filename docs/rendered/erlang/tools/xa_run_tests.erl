@@ -3432,7 +3432,7 @@ xrt_compression_jobs(Cfg) ->
         )
     ].
 
-%% Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
+%% Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 xrt_mt_ml_jobs(Cfg) ->
     Repo = maps:get("repo", Cfg, nil),
     Wd = case al_truthy(maps:get("need-cd", Cfg, nil)) of
