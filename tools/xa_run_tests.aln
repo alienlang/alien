@@ -1739,6 +1739,7 @@
         "bench/pgm/alien_arm.aln" "bench/pgm/run.aln"
         "bench/interp_rbf/alien_arm.aln" "bench/interp_rbf/run.aln"
         "bench/tsa/alien_arm.aln" "bench/tsa/run.aln"
+        "bench/nfilt/alien_arm.aln" "bench/nfilt/run.aln"
         "bench/ssm/alien_arm.aln" "bench/ssm/run.aln"
         "bench/ecc/alien_arm.aln" "bench/ecc/run.aln"
         "bench/orbital/alien_arm.aln" "bench/orbital/run.aln"
@@ -1834,6 +1835,7 @@
         "tests/exp_pgm_hmm_crf_test.aln" "tests/exp_pgm_hmm_crf_edge_test.aln"
         "tests/exp_interp_rbf_test.aln" "tests/exp_interp_rbf_edge_test.aln" "tests/exp_interp_rbf_scale_test.aln"
         "tests/exp_tsa_arima_garch_test.aln" "tests/exp_tsa_arima_garch_edge_test.aln" "tests/exp_tsa_scaling_test.aln"
+        "tests/exp_nfilt_ukf_pf_test.aln" "tests/exp_nfilt_ukf_pf_edge_test.aln"
         "tests/exp_ssm_kalman_test.aln" "tests/exp_ssm_kalman_edge_test.aln" "tests/exp_ssm_kalman_review_test.aln"
         "tests/exp_orbital_test.aln" "tests/exp_orbital_edge_test.aln" "tests/exp_orbital_review_test.aln"
         "tests/exp_geodesy_test.aln" "tests/exp_geodesy_edge_test.aln" "tests/exp_geodesy_regress_test.aln"
@@ -2209,6 +2211,7 @@
     (xrt-cmd-job "exp-tsa-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsa")) env-s wd nil)
     (xrt-cmd-job "exp-sat-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sat")) env-s wd nil)
+    (xrt-cmd-job "exp-nfilt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "nfilt")) env-s wd nil)
     (xrt-cmd-job "exp-ssm-kalman-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ssm")) env-s wd nil)
     (xrt-cmd-job "exp-ecc-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ecc")) env-s wd nil)
     (xrt-cmd-job "exp-geodesy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geodesy")) env-s wd nil)
