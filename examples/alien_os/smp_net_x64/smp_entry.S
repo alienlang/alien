@@ -1,6 +1,8 @@
 /* AlienOS SMP + VirtIO-Net guest: Xen PVH 32-bit entry, the real-mode AP startup trampoline, the
  * uniform 22-quadword trap frame stubs (with SWAPGS for Ring-3 entries) and the Ring-3 domain code. */
 
+#include "smp_net.h"
+
 .section .note.Xen,"a",@note
 .balign 4
     .long 4, 4, 18           /* XEN_ELFNOTE_PHYS32_ENTRY */
@@ -63,6 +65,7 @@ enter_long_mode32:
     mov %eax, %cr3
     mov $0xc0000080, %ecx
     rdmsr
+    and $~1, %eax            /* SCE stays disabled: this kernel has no SYSCALL entry. */
     or $0x900, %eax
     wrmsr
     mov %cr0, %eax
@@ -181,9 +184,19 @@ isr_\vec:
     jmp trap_common
 .endm
 
+/* NMIs are fatal for this guest. A dedicated IST and a lock-free, GS-independent shutdown
+ * path are safe even when one interrupts the common stub during a SWAPGS transition. */
+.global isr_2
+isr_2:
+    mov $G_SHUTDOWN_PORT, %dx
+    mov $G_SHUTDOWN_NMI, %ax
+    outw %ax, %dx
+    cli
+1:  hlt
+    jmp 1b
+
 ISR_NOERR 0
 ISR_NOERR 1
-ISR_NOERR 2
 ISR_NOERR 3
 ISR_NOERR 4
 ISR_NOERR 5

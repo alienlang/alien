@@ -6,7 +6,7 @@
  * blocking RX thread fills receive buffers. "poll" mode sets VIRTQ_USED_F_NO_NOTIFY on the transmit used
  * ring and one device thread busy-polls both the socket and the transmit avail ring (no VM exits). The
  * guest polls its used rings (VIRTQ_AVAIL_F_NO_INTERRUPT); no interrupt is ever injected. Every ring and
- * buffer address is bounds-checked against guest RAM; a malformed request stops the device. */
+ * buffer address is bounds-checked against the dedicated network DMA aperture; a malformed request stops the device. */
 #ifndef VMM_VNET_H
 #define VMM_VNET_H
 
@@ -40,8 +40,8 @@ typedef struct {
 
 typedef struct {
     pthread_mutex_t lock;
-    uint8_t *ram;
-    uint64_t ram_size;
+    uint8_t *dma;
+    uint64_t dma_base, dma_size;
     int fd; /* device end of the socketpair */
     int poll_mode;
     uint32_t status, dfsel, gfsel, qsel, isr;
@@ -55,15 +55,19 @@ typedef struct {
 
 static const uint64_t vnet_features = (1ull << 5) | (1ull << 32) | (1ull << 35);
 
-static void vnet_init_dev(Vnet *v, uint8_t *ram, uint64_t ram_size, int fd, int poll_mode) {
+static void vnet_init_dev(Vnet *v, uint8_t *dma, uint64_t dma_base, uint64_t dma_size, int fd, int poll_mode) {
     static const uint8_t mac[6] = {GUEST_MAC_BYTES};
     memset(v, 0, sizeof *v);
     pthread_mutex_init(&v->lock, NULL);
-    v->ram = ram;
-    v->ram_size = ram_size;
+    v->dma = dma;
+    v->dma_base = dma_base;
+    v->dma_size = dma_size;
     v->fd = fd;
     v->poll_mode = poll_mode;
     memcpy(v->mac, mac, 6);
+    atomic_init(&v->broken, 0);
+    atomic_init(&v->err_claimed, 0);
+    atomic_init(&v->tx_pending, 0);
 }
 
 static void vnet_fail(Vnet *v, const char *why) {
@@ -72,9 +76,16 @@ static void vnet_fail(Vnet *v, const char *why) {
     atomic_store_explicit(&v->broken, 1, memory_order_release);
 }
 
+/* For live rings only: their entire spans were checked when they became ready. */
+static uint8_t *vnet_ring(Vnet *v, uint64_t a) {
+    return v->dma + (a - v->dma_base);
+}
+
 static uint8_t *vnet_gpa(Vnet *v, uint64_t a, uint64_t n) {
-    if (a > v->ram_size || n > v->ram_size - a) return NULL;
-    return v->ram + a;
+    if (a < v->dma_base) return NULL;
+    uint64_t off = a - v->dma_base;
+    if (off > v->dma_size || n > v->dma_size - off) return NULL;
+    return v->dma + off;
 }
 
 static void vnet_reset_dev(Vnet *v) {
@@ -129,7 +140,7 @@ static int vnet_live(Vnet *v, int qi) {
 
 /* Publishes one used element and the used index with release ordering. */
 static void vnet_push_used(Vnet *v, VnetQueue *q, uint32_t id, uint32_t len) {
-    uint8_t *u = v->ram + q->used;
+    uint8_t *u = vnet_ring(v, q->used);
     uint32_t e[2] = {id, len};
     memcpy(u + 4 + 8ull * (q->used_idx % q->num), e, 8);
     ++q->used_idx;
@@ -138,9 +149,9 @@ static void vnet_push_used(Vnet *v, VnetQueue *q, uint32_t id, uint32_t len) {
 
 /* Only a validated ready queue's used ring is ever written. */
 static void vnet_set_used_flags(Vnet *v) {
-    if (vnet_queue_ok(v, &v->q[0])) __atomic_store_n((uint16_t *)(v->ram + v->q[0].used), 1, __ATOMIC_RELEASE);
+    if (vnet_queue_ok(v, &v->q[0])) __atomic_store_n((uint16_t *)vnet_ring(v, v->q[0].used), 1, __ATOMIC_RELEASE);
     if (vnet_queue_ok(v, &v->q[1]))
-        __atomic_store_n((uint16_t *)(v->ram + v->q[1].used), v->poll_mode ? 1 : 0, __ATOMIC_RELEASE);
+        __atomic_store_n((uint16_t *)vnet_ring(v, v->q[1].used), v->poll_mode ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 /* Sends every newly available transmit chain (header + frame, device-readable only) as one datagram. */
@@ -150,7 +161,8 @@ static int vnet_tx_drain(Vnet *v) {
         return 0;
     }
     VnetQueue *q = &v->q[1];
-    uint16_t aidx = __atomic_load_n((uint16_t *)(v->ram + q->avail + 2), __ATOMIC_ACQUIRE);
+    const uint8_t *avail = vnet_ring(v, q->avail), *desc = vnet_ring(v, q->desc);
+    uint16_t aidx = __atomic_load_n((const uint16_t *)(avail + 2), __ATOMIC_ACQUIRE);
     int sent = 0, backed_off = 0;
     if ((uint16_t)(aidx - q->last_avail) > q->num) {
         atomic_store_explicit(&v->tx_pending, 0, memory_order_release);
@@ -158,7 +170,7 @@ static int vnet_tx_drain(Vnet *v) {
     }
     while (q->last_avail != aidx) {
         uint16_t head;
-        memcpy(&head, v->ram + q->avail + 4 + 2ull * (q->last_avail % q->num), 2);
+        memcpy(&head, avail + 4 + 2ull * (q->last_avail % q->num), 2);
         uint8_t buf[VIRTIO_NET_HDR_SIZE + VNET_FRAME_MAX];
         size_t total = 0;
         uint32_t idx = head;
@@ -169,7 +181,7 @@ static int vnet_tx_drain(Vnet *v) {
                 return vnet_fail(v, "tx: bad descriptor chain"), sent;
             }
             visited[idx >> 6] |= 1ull << (idx & 63);
-            uint8_t *d = v->ram + q->desc + 16ull * idx;
+            const uint8_t *d = desc + 16ull * idx;
             uint64_t addr;
             uint32_t len;
             uint16_t flags, next;
@@ -228,13 +240,14 @@ static int vnet_rx_deliver(Vnet *v, const uint8_t *frame, size_t n) {
     }
     if (!vnet_live(v, 0)) return 0;
     VnetQueue *q = &v->q[0];
-    uint16_t aidx = __atomic_load_n((uint16_t *)(v->ram + q->avail + 2), __ATOMIC_ACQUIRE);
+    const uint8_t *avail = vnet_ring(v, q->avail);
+    uint16_t aidx = __atomic_load_n((const uint16_t *)(avail + 2), __ATOMIC_ACQUIRE);
     if (q->last_avail == aidx) return 0;
     if ((uint16_t)(aidx - q->last_avail) > q->num) return vnet_fail(v, "rx: avail index ran past the ring"), 0;
     uint16_t head;
-    memcpy(&head, v->ram + q->avail + 4 + 2ull * (q->last_avail % q->num), 2);
+    memcpy(&head, avail + 4 + 2ull * (q->last_avail % q->num), 2);
     if (head >= q->num) return vnet_fail(v, "rx: bad descriptor index"), 0;
-    uint8_t *d = v->ram + q->desc + 16ull * head;
+    const uint8_t *d = vnet_ring(v, q->desc) + 16ull * head;
     uint64_t addr;
     uint32_t len;
     uint16_t flags;
@@ -312,10 +325,10 @@ static int vnet_write_reg(Vnet *v, uint64_t off, uint32_t val) {
     case VM_DEV_FEAT_SEL: v->dfsel = val; return 0;
     case VM_DRV_FEAT_SEL: v->gfsel = val; return 0;
     case VM_DRV_FEAT:
-        if (v->gfsel > 1 || (v->status & (VNET_S_FEATURES_OK | VNET_S_DRIVER_OK | VNET_S_FAILED | VNET_S_NEEDS_RESET)))
-            return -1;
+        if (v->gfsel > 1 || (v->status & VNET_S_DRIVER_MASK) != (VNET_S_ACK | VNET_S_DRIVER) ||
+            (v->status & VNET_S_NEEDS_RESET)) return -1;
         v->gfeat = (v->gfeat & ~(0xffffffffull << (32 * v->gfsel))) | (uint64_t)val << (32 * v->gfsel);
-        return (v->gfeat & ~vnet_features) ? -1 : 0;
+        return 0; /* The device accepts or refuses the proposed feature set at FEATURES_OK. */
     case VM_QUEUE_SEL: v->qsel = val; return 0;
     case VM_QUEUE_NOTIFY:
         if (val >= 2u) return -1;
@@ -336,12 +349,13 @@ static int vnet_write_reg(Vnet *v, uint64_t off, uint32_t val) {
         if (!(next & VNET_S_FAILED)) {
             if ((next & VNET_S_DRIVER) && !(next & VNET_S_ACK)) return -1;
             if (next & VNET_S_FEATURES_OK) {
-                if ((next & (VNET_S_ACK | VNET_S_DRIVER)) != (VNET_S_ACK | VNET_S_DRIVER) ||
-                    !(v->gfeat & (1ull << 32)))
+                if ((prev & (VNET_S_ACK | VNET_S_DRIVER)) != (VNET_S_ACK | VNET_S_DRIVER) ||
+                    !(v->gfeat & (1ull << 32)) || (v->gfeat & ~vnet_features))
                     next &= ~VNET_S_FEATURES_OK;
             }
-            if ((next & VNET_S_DRIVER_OK) &&
-                ((next & VNET_S_FEAT_READY) != VNET_S_FEAT_READY || sticky))
+            if ((next & VNET_S_DRIVER_OK) && !(prev & VNET_S_DRIVER_OK) &&
+                ((prev & VNET_S_FEAT_READY) != VNET_S_FEAT_READY ||
+                 !v->q[0].ready || !v->q[1].ready || sticky))
                 return -1;
         }
         v->status = next;
