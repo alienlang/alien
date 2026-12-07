@@ -694,7 +694,155 @@
       (vec in-bench in-bench)
       (sdh-step-bench-line-loop line 0 (len line) in-bench in-bench)))
 
-  ;; Runs prose em-dash, README table, BENCH marker pairing, OSS IP, and pre-migration path guards over one Markdown file's lines.
+  ;; Advances past a balanced Markdown link target after "](" until its closing ")", or -1 if unclosed.
+  (def- sdh-skip-paren-target ((line str) (i i64) (n i64) (depth i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte line i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (sdh-skip-paren-target line (fx+ i 2) n depth))
+          ((fx= b 40)
+           (sdh-skip-paren-target line (fx+ i 1) n (fx+ depth 1)))
+          ((fx= b 41)
+           (if (fx<= depth 1)
+             (fx+ i 1)
+             (sdh-skip-paren-target line (fx+ i 1) n (fx- depth 1))))
+          (t (sdh-skip-paren-target line (fx+ i 1) n depth))))))
+
+  ;; Advances past an HTML comment ("<!-- ... -->") or tag ("<tag ...>") at i (when not preceded by an ident byte), or -1.
+  (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
+    (cond
+      ((and (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
+       (let ((cl (string-find line "-->" (fx+ i 4))))
+         (if (fx>= cl 0) (fx+ cl 3) -1)))
+      ((and (or (fx= i 0) (not (sdh-ident-byte-p (byte line (fx- i 1)))))
+            (fx< (fx+ i 1) n))
+       (let ((nx (sdh-lower-byte (byte line (fx+ i 1)))))
+         (if (or (fx= nx 47) (and (fx>= nx 97) (fx<= nx 122)))
+           (let ((gt (bytes-find-byte line (fx+ i 2) 62)))
+             (if (fx>= gt 0) (fx+ gt 1) -1))
+           -1)))
+      (t -1)))
+
+  ;; Advances past a reference-style Markdown link label after "][" until "]", or -1 if unclosed.
+  (def- sdh-skip-bracket-ref ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte line i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n)) (sdh-skip-bracket-ref line (fx+ i 2) n))
+          ((fx= b 93) (fx+ i 1))
+          (t (sdh-skip-bracket-ref line (fx+ i 1) n))))))
+
+  ;; Advances past a bare http:// or https:// URL token until whitespace or a closing delimiter.
+  (def- sdh-skip-url-end ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte line i)))
+        (if (or (fx<= b 32) (fx= b 41) (fx= b 62) (fx= b 34) (fx= b 39) (fx= b 96))
+          i
+          (sdh-skip-url-end line (fx+ i 1) n)))))
+
+  ;; Tests whether line is a Markdown reference-link definition ("[label]: url").
+  (def- sdh-ref-link-def-p ((line str)) -> bool
+    (let* ((n (len line))
+           (s (sdh-skip-htab line 0 n)))
+      (if (or (fx> s 3) (fx>= s n) (not (fx= (byte line s) 91)))
+        nil
+        (let ((cl (sdh-skip-bracket-ref line (fx+ s 1) n)))
+          (and (fx> cl 0) (fx< cl n) (fx= (byte line cl) 58))))))
+
+  ;; Advances over trailing ASCII identifier bytes starting at i to capture the full matched sprint label.
+  (def- sdh-scan-ident-end ((line str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sdh-ident-byte-p (byte line i)))
+      (sdh-scan-ident-end line (fx+ i 1) n)
+      i))
+
+  ;; Skips optional separator characters (spaces, tabs, hyphen, underscore) after a sprint keyword.
+  (def- sdh-skip-sprint-sep ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte line i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 45) (fx= b 95))
+          (sdh-skip-sprint-sep line (fx+ i 1) n)
+          i))))
+
+  ;; Matches a capitalized word-bounded sprint label (Wave/Phase/Cycle + sep + <N>, or Wave-T<N>) at i, or nil.
+  (def- sdh-timeless-label-at ((line str) (i i64) (n i64)) -> (? str)
+    (let ((prev-ok (or (fx= i 0)
+                       (let ((p (byte line (fx- i 1))))
+                         (and (not (sdh-ident-byte-p p)) (not (fx= p 45)))))))
+      (if (not prev-ok)
+        nil
+        (let* ((b0 (byte line i))
+               (kw-len (cond
+                         ((and (fx= b0 87) (fx<= (fx+ i 4) n) (sdh-ci-match-at line i "wave" 0 4)) 4)
+                         ((and (fx= b0 80) (fx<= (fx+ i 5) n) (sdh-ci-match-at line i "phase" 0 5)) 5)
+                         ((and (fx= b0 67) (fx<= (fx+ i 5) n) (sdh-ci-match-at line i "cycle" 0 5)) 5)
+                         (t 0)))
+               (after-kw (fx+ i kw-len)))
+          (if (or (fx= kw-len 0) (fx>= after-kw n))
+            nil
+            (let ((num-pos (sdh-skip-sprint-sep line after-kw n)))
+              (if (fx>= num-pos n)
+                nil
+                (let ((d0 (byte line num-pos))
+                      (had-sep (fx> num-pos after-kw)))
+                  (cond
+                    ((and (fx>= d0 48) (fx<= d0 57))
+                     (sub line i (sdh-scan-ident-end line (fx+ num-pos 1) n)))
+                    ((and had-sep
+                          (fx= kw-len 4)
+                          (or (fx= d0 84) (fx= d0 116))
+                          (fx< (fx+ num-pos 1) n)
+                          (let ((d1 (byte line (fx+ num-pos 1))))
+                            (and (fx>= d1 48) (fx<= d1 57))))
+                     (sub line i (sdh-scan-ident-end line (fx+ num-pos 2) n)))
+                    (t nil))))))))))
+
+  ;; Scans line[i..n) outside inline code, Markdown link URLs/refs, bare URLs, and HTML tags for a sprint label.
+  (def- sdh-line-sprint-label-loop ((line str) (i i64) (n i64)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let ((b (byte line i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n)
+                (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
+           (sdh-line-sprint-label-loop line (fx+ i 2) n))
+          ((fx= b 96)
+           (let* ((end-run (sdh-skip-byte-run line i n 96))
+                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+             (sdh-line-sprint-label-loop line (if (fx>= close-bt 0) close-bt end-run) n)))
+          ((and (fx= b 93) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 40))
+           (let ((cl (sdh-skip-paren-target line (fx+ i 2) n 1)))
+             (sdh-line-sprint-label-loop line (if (fx>= cl 0) cl (fx+ i 2)) n)))
+          ((and (fx= b 93) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 91))
+           (let ((cl (sdh-skip-bracket-ref line (fx+ i 2) n)))
+             (sdh-line-sprint-label-loop line (if (fx>= cl 0) cl (fx+ i 2)) n)))
+          ((and (or (fx= b 104) (fx= b 72))
+                (or (and (fx<= (fx+ i 7) n) (sdh-ci-match-at line i "http://" 0 7))
+                    (and (fx<= (fx+ i 8) n) (sdh-ci-match-at line i "https://" 0 8))))
+           (sdh-line-sprint-label-loop line (sdh-skip-url-end line i n) n))
+          ((fx= b 60)
+           (let ((cl (sdh-skip-html-tag line i n)))
+             (sdh-line-sprint-label-loop line (if (fx>= cl 0) cl (fx+ i 1)) n)))
+          (t
+           (let ((lbl (sdh-timeless-label-at line i n)))
+             (if (not (null lbl))
+               lbl
+               (sdh-line-sprint-label-loop line (fx+ i 1) n))))))))
+
+  ;; Returns the first sprint/wave label in README.md prose outside code spans, link targets, bare URLs, and HTML tags.
+  (def- sdh-line-sprint-label ((line str)) -> (? str)
+    (if (and (not (sdh-ref-link-def-p line))
+             (or (sdh-ci-contains line "wave")
+                 (sdh-ci-contains line "phase")
+                 (sdh-ci-contains line "cycle")))
+      (sdh-line-sprint-label-loop line 0 (len line))
+      nil))
+
+  ;; Runs prose em-dash, README table/timeless, BENCH marker pairing, OSS IP, and pre-migration path guards over one Markdown file's lines.
   (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state bench-open
                                  (bench-seen (map str i64)) (ip-toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
@@ -717,9 +865,18 @@
                    (cons (cat "[README-TABLE] " doc-rel ":" (str ln) ": Markdown table separator in README.md (use nested bullets per AGENTS.md)")
                          e1)
                    e1))
+             (e2b (if (and (not in-fence) (equal doc-rel "README.md"))
+                    (let ((lbl (sdh-line-sprint-label line)))
+                      (if (null lbl)
+                        e2
+                        (cons (cat "[README-TIMELESS] " doc-rel ":" (str ln)
+                                   ": sprint/wave label '" lbl
+                                   "' in README.md prose (keep README.md timeless per AGENTS.md)")
+                              e2)))
+                    e2))
              (bm (if (not in-fence)
-                   (sdh-check-bench-markers doc-rel ln line bench-open bench-seen e2)
-                   (vec bench-open bench-seen e2)))
+                   (sdh-check-bench-markers doc-rel ln line bench-open bench-seen e2b)
+                   (vec bench-open bench-seen e2b)))
              (next-bench (at bm 0))
              (next-seen (at bm 1))
              (e3 (sdh-check-ip-line doc-rel ln line ip-toks (at bm 2)))
