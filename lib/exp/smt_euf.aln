@@ -555,24 +555,25 @@
         ((fx= err 3) (r/Err "EUF: closure work limit"))
         (t (let ((bad (find-contradicted mw par (euf-neqs e))))
              (if (null bad) (r/Ok (EufModel (extract-classes mw par 0 (graph-n g) (vec-make (graph-n g) 0))))
-               (let* ((x (car bad)) (ptop (at mw 0)))
-                 (if (fx> (fx+ ptop 32) (mainl-pcap ml)) (r/Err "EUF: proof storage limit")
-                   (let* (((mw2 !i32-vec) (path-pid ml (put mw 4 -1) (premise-a x) (premise-b x)))
-                          (why (at mw2 4)) (pt2 (at mw2 0)) (eqc (euf-eq-count e))
-                          (seen-b 1) (stk-b (fx+ seen-b (fx+ pt2 1))) (out-b (fx+ stk-b (fx+ pt2 2)))
-                          (tot (fx+ out-b (if (fx> eqc 0) eqc 1)))
-                          ((abuf0 !i32-vec) (put (i32-vec-make tot 0) stk-b why))
-                          ((abuf1 !i32-vec) (collect-ants mw2 (mainl-pl ml) (mainl-pr ml) abuf0 seen-b stk-b out-b
-                                              (if (fx< why 0) 0 1) 0))
-                          (acnt (at abuf1 0))
-                          (ants (if (fx> acnt 1) (reverse-slice abuf1 out-b 0 (fx- acnt 1)) abuf1)))
-                     (minimize-conflict g ants out-b acnt eab eqc er x))))))))))
+               (let* ((x (car bad))
+                      ((mw2 !i32-vec) (path-pid ml (put mw 4 -1) (premise-a x) (premise-b x)))
+                      (why (at mw2 4)) (pt2 (at mw2 0)) (eqc (euf-eq-count e))
+                      (seen-b 1) (stk-b (fx+ seen-b (fx+ pt2 1))) (out-b (fx+ stk-b (fx+ pt2 2)))
+                      (tot (fx+ out-b (if (fx> eqc 0) eqc 1)))
+                      ((abuf0 !i32-vec) (put (i32-vec-make tot 0) stk-b why))
+                      ((abuf1 !i32-vec) (collect-ants mw2 (mainl-pl ml) (mainl-pr ml) abuf0 seen-b stk-b out-b
+                                          (if (fx< why 0) 0 1) 0))
+                      (acnt (at abuf1 0))
+                      (ants (if (fx> acnt 1) (reverse-slice abuf1 out-b 0 (fx- acnt 1)) abuf1)))
+                 (minimize-conflict g ants out-b acnt eab eqc er x))))))))
 
-  ;; Runs the flat main closure with the requested proof-table capacity.
+  ;; Runs the flat main closure with the requested proof-table capacity. The closure never lets the proof top pass
+  ;; pcap, and each table has 32 slots past pcap, so the final conflict path (at most 28 joins: union by size keeps
+  ;; the forest of at most 16384 terms 14 deep) always fits.
   (def- run-main ((e Euf) (g Graph) (eab i32-vec) (er i64-vec) (pcap i64)) -> (r/Result EufAnswer str)
     (let* ((n (graph-n g)) (eqc (euf-eq-count e)) (ht-cap (fx+ (graph-ht-mask g) 1))
            (par 8) (sz (fx+ par n)) (ep (fx+ sz n)) (ht-e (fx+ ep n)) (ht-t (fx+ ht-e ht-cap))
-           (pl (fx+ ht-t ht-cap)) (pr (fx+ pl pcap)) (tot (fx+ pr pcap))
+           (pl (fx+ ht-t ht-cap)) (pr (fx+ pl (fx+ pcap 32))) (tot (fx+ pr (fx+ pcap 32)))
            (ml (make-mainl n par sz ep ht-e ht-t pl pr pcap))
            ((w0 !i32-vec) (fill-iota (i32-vec-make tot 0) par 0 n))
            ((w1 !i32-vec) (fill-const w0 sz (fx+ sz n) 1))
