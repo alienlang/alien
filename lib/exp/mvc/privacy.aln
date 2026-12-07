@@ -87,14 +87,20 @@
                          (er (snap-subject-erased-p snap oid)))
                      (res/Ok (pol/make-subjectmeta oid (car ce) (cdr ce) er))))))))))))
 
-  ;; Check whether decoded JSON targets array contains exact (table-id, pk).
+  ;; True iff decoded target object el stores exactly the fixnum want under key k: two distinct fallbacks expose a
+  ;; missing key (which never matches) and fixnump rejects floats.
+  (def- (target-field-is-p v) ((el v) (k str) (want i64)) -> bool
+    (let ((a (json/get-int el k 0)) (b (json/get-int el k 1)))
+      (and (fixnump a) (fixnump b) (fx= a b) (fx= a want))))
+
+  ;; Check whether decoded JSON targets array contains exact (table-id, pk), for any fixnum PK (including negative).
   (def- (targets-vec-has-p v) ((xs (vec v)) (i i64) (n i64) (tid i64) (pk i64)) -> bool
     (if (fx>= i n)
       nil
       (let ((el (at xs i)))
         (if (and (mapp el)
-                 (fx= (json/get-int el "t" -1) tid)
-                 (fx= (json/get-int el "k" -1) pk))
+                 (target-field-is-p el "t" tid)
+                 (target-field-is-p el "k" pk))
           t
           (targets-vec-has-p xs (fx+ i 1) n tid pk)))))
 
