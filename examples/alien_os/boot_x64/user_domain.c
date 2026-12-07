@@ -15,6 +15,7 @@
 #define NX (UINT64_C(1) << 63)
 #define ADDR UINT64_C(0x000ffffffffff000)
 #define USER_FLAGS UINT64_C(0x8d5) /* Arithmetic flags only; no IOPL, TF, DF, AC or IF. */
+#define CR4_UMIP (UINT64_C(1) << 11)
 #define CR4_PCIDE (UINT64_C(1) << 17)
 #define CR4_SMEP (UINT64_C(1) << 20)
 #define CR4_SMAP (UINT64_C(1) << 21)
@@ -50,7 +51,7 @@ struct process {
     struct cap caps[NCAP];
     uint64_t generation, next_handle, message;
     uint64_t y, moves;
-    int full, status;
+    int full, status, quiet_fault;
     enum state state;
     const char *name;
 };
@@ -69,6 +70,17 @@ static uint8_t owners[NFRAME];
 static struct process proc[NPROC], *running;
 static int pcid, sep, amd_syscall;
 static uintptr_t cr4_protection;
+static uint64_t dirty_traps, dirty_flag_bits, flag_leaks;
+
+void os_note_entry_flag_leak(void) { ++flag_leaks; }
+
+void os_note_dirty_trap(uint64_t saved_rflags) {
+    uint64_t bits = saved_rflags & ((UINT64_C(1) << 10) | (UINT64_C(1) << 18));
+    if (bits != 0u) {
+        ++dirty_traps;
+        dirty_flag_bits |= bits;
+    }
+}
 
 static inline void cr3(uint64_t value) { __asm__ volatile("mov %0,%%cr3" :: "r"(value) : "memory"); }
 static inline void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
@@ -109,6 +121,7 @@ static uintptr_t supported_cr4(uint32_t max_basic, uint32_t leaf1_c) {
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7u), "c"(0u));
         if (b & (1u << 7)) bits |= CR4_SMEP;
         if (b & (1u << 20)) bits |= CR4_SMAP;
+        if (c & (1u << 2)) bits |= CR4_UMIP;
     }
     return bits;
 }
@@ -462,8 +475,13 @@ static int valid_return(const struct process *p, uint64_t rip, uint64_t rsp) {
 }
 
 int os_user_syscall(struct user_regs *r) {
+    if (!os_supervisor_flags_ok()) {
+        os_note_entry_flag_leak();
+        os_panic("syscall entry flags");
+    }
     struct process *p = running;
     if (!p) os_panic("syscall outside user dispatch");
+    os_note_dirty_trap(r->flags);
     if (!valid_return(p, r->rip, r->rsp)) {
         p->state = FAULTED;
         p->status = -1;
@@ -486,6 +504,7 @@ static void retire_trap(struct process *p, uint64_t vector, uint64_t error, uint
     int moved = vector == 14 && (error & 29) == 4 && addr >= USER_MOVE && addr < USER_MOVE + PAGE &&
                 *pte(p, addr) == MOVED;
     p->status = moved ? -116 : (int)vector;
+    if (p->quiet_fault) return;
     os_print("elf fault "); os_print(p->name);
     if (vector == 14) {
         os_print(moved ? " #PF ERR_MOVED" : " #PF");
@@ -758,11 +777,34 @@ static int kernel_mappings_ok(void) {
            kernel_span_ok((uintptr_t)__alien_leaves_vma, (uintptr_t)__alien_leaves_end, 0, 0);
 }
 
-/* Run a harmless context-switch witness and read back the privileged entry state. */
+/* Run context-switch, live Ring-3 AC/DF, and UMIP witnesses, then read back privileged state. */
 static int verify_arch(void) {
-    struct process *a = &proc[1], *b = &proc[2];
+    struct process *a = &proc[1], *b = &proc[2], *rf = &proc[3];
     if (!load(a, &mover, 0, SEGMENT_SET) || !load(b, &mover, 0, SEGMENT_CHECK) || !schedule()) {
         drop(a); drop(b); return 0;
+    }
+    uint64_t dirty_before = dirty_traps;
+    dirty_flag_bits = 0;
+    if (!load(rf, &rogue, 0, ROGUE_FLAGS) || !schedule() ||
+        rf->state != FAULTED || rf->status != 6 ||
+        dirty_traps - dirty_before != 3u ||
+        dirty_flag_bits != ((UINT64_C(1) << 10) | (UINT64_C(1) << 18)) ||
+        flag_leaks != 0u) {
+        drop(rf);
+        os_print("elf-arch: AC/DF flag-leak witness failed\n");
+        return 0;
+    }
+    if ((cr4_protection & CR4_UMIP) != 0u) {
+        if (!load(rf, &rogue, 0, ROGUE_UMIP)) {
+            os_print("elf-arch: UMIP witness load failed\n");
+            return 0;
+        }
+        rf->quiet_fault = 1;
+        if (!schedule() || rf->state != FAULTED || rf->status != 13) {
+            drop(rf);
+            os_print("elf-arch: UMIP did not trap sgdt\n");
+            return 0;
+        }
     }
     uint16_t ds, es, ss, fs, gs;
     uintptr_t cr0, cr4;
@@ -771,7 +813,7 @@ static int verify_arch(void) {
     __asm__ volatile("mov %%cr0,%0; mov %%cr4,%1" : "=r"(cr0), "=r"(cr4));
     if (!os_debug_gate_ok()) { os_print("elf-arch: unexpected TSS or IDT\n"); return 0; }
     if (!kernel_mappings_ok()) { os_print("elf-arch: unexpected kernel mappings\n"); return 0; }
-    if ((cr4 & (CR4_PCIDE | CR4_SMEP | CR4_SMAP)) != cr4_protection) {
+    if ((cr4 & (CR4_UMIP | CR4_PCIDE | CR4_SMEP | CR4_SMAP)) != cr4_protection) {
         os_print("elf-arch: unexpected CR4 protection\n"); return 0;
     }
     return a->state == EXITED && b->state == EXITED && !a->status && !b->status && a->y == 1 &&
@@ -784,12 +826,16 @@ static int verify_arch(void) {
 static void rogue_command(const char *arg) {
     unsigned test = equal(arg, "kernel") ? ROGUE_KERNEL : equal(arg, "sibling") ? ROGUE_SIBLING :
                     equal(arg, "wx") ? ROGUE_RX_WRITE : equal(arg, "nx") ? ROGUE_NX :
-                    equal(arg, "divide") ? ROGUE_DIVIDE : 0;
+                    equal(arg, "divide") ? ROGUE_DIVIDE : equal(arg, "flags") ? ROGUE_FLAGS :
+                    equal(arg, "umip") ? ROGUE_UMIP : 0;
     if (!test || (test == ROGUE_SIBLING && proc[0].state != WAITING)) {
-        os_print("error: elf-rogue <kernel|sibling|wx|nx|divide> (sibling requires kv-svc)\n"); return;
+        os_print("error: elf-rogue <kernel|sibling|wx|nx|divide|flags|umip> (sibling requires kv-svc)\n"); return;
+    }
+    if (test == ROGUE_UMIP && !(cr4_protection & CR4_UMIP)) {
+        os_print("umip=off\n"); return;
     }
     struct process *p = &proc[3];
-    int want = test == ROGUE_DIVIDE ? 0 : 14;
+    int want = test == ROGUE_DIVIDE ? 0 : test == ROGUE_FLAGS ? 6 : test == ROGUE_UMIP ? 13 : 14;
     if (load(p, &rogue, 0, test) && schedule() && p->state == FAULTED && p->status == want) return;
     drop(p);
     os_print("error: unexpected rogue result\n");
@@ -851,7 +897,14 @@ int os_user_command(const char *cmd, char *args) {
                                                "elf-invalid ok\n" : "error: malformed ELF accepted\n");
     else if (equal(cmd, "elf-pointer-check")) os_print(verify_user_pointers() ?
                                        "elf-pointer-check ok\n" : "error: syscall pointer guard regression\n");
-    else if (equal(cmd, "elf-arch")) os_print(verify_arch() ? "elf-arch ok\n" : "error: invalid ELF arch state\n");
+    else if (equal(cmd, "elf-arch")) {
+        if (verify_arch()) {
+            os_print("elf-arch ok dirty_traps="); os_number(dirty_traps);
+            os_print(" flag_leaks="); os_number(flag_leaks); os_print("\n");
+        } else {
+            os_print("error: invalid ELF arch state\n");
+        }
+    }
     else if (equal(cmd, "elf-kv-bounds")) os_print(verify_kv_bounds() ?
                                                    "elf-kv-bounds ok\n" : "error: invalid KV bounds\n");
     else if (equal(cmd, "elf-move") || equal(cmd, "elf-move-write")) {
