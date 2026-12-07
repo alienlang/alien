@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 127 fns, 0 structs | 7 effectful]
+# [Alien pure view (python) | 130 fns, 0 structs | 7 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -500,6 +500,36 @@ def xa_xao_format(objid, initsym, tres, gres, mres, cres, expnames, mod, user_te
     __th_8 = xa_xao_fmt_glob_flag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7)
     __th_9 = cons("END\n", __th_8)
     return xa_join_rev(__th_9)
+
+# Embedded-stdlib functions that compiler-generated code calls although the unit's source need not name them, so
+# `alien-link`'s reference scan cannot list them as externs, as `(name . arity)` for a unit whose function table is
+# `funs`: the variadic `apply` proper-list guard, and, when the unit defines the refined-container `pvec` loop, the
+# private `pvec` readers that loop calls (`xa-ref-ctr-helper`).
+def xa_xao_gen_std_refs(funs):
+    plp = [cons("xa-std-proper-list-p", 1)]
+    if (xa_sb_get("__xa_ref_all_pvec_l", funs) is None):
+        return plp
+    else:
+        return cons(cons("xa-pvec-len", 1), cons(cons("xa-pvec-ref", 2), plp))
+
+# Seeds each generated stdlib callee of `refs` (`xa-xao-gen-std-refs`) that the module neither defines nor already
+# imports as an extern.
+def xa_xao_seed_gen_refs(refs, mod):
+    if (refs is None):
+        return mod
+    elif (not (xa_sb_get(head(head(refs)), xa_cmod_xcmfuns(mod)) is None)):
+        return xa_xao_seed_gen_refs(tail(refs), mod)
+    else:
+        return xa_xao_seed_gen_refs(tail(refs), xa_xao_seed_externs([head(refs)], mod))
+
+# `extalist` with each generated stdlib callee of `refs` that `local-set` does not define added in front.
+def xa_xao_gen_ref_externs(refs, local_set, extalist):
+    if (refs is None):
+        return extalist
+    elif (not (xa_sb_get(head(head(refs)), local_set) is None)):
+        return xa_xao_gen_ref_externs(tail(refs), local_set, extalist)
+    else:
+        return xa_xao_gen_ref_externs(tail(refs), local_set, cons(head(refs), extalist))
 
 # Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
 # An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
@@ -1925,13 +1955,8 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
-    mod1 = xa_rstl_lower_cmod(
-        (
-            mod1a
-            if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
-            else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a)
-        )
-    )
+    gen_refs = xa_xao_gen_std_refs(xa_cmod_xcmfuns(mod1a))
+    mod1 = xa_rstl_lower_cmod(xa_xao_seed_gen_refs(gen_refs, mod1a))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
     mod1s0 = xa_shake_mod(xa_trm_keep_impls(mod1u), None)
     mod1s = (
@@ -1942,11 +1967,7 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     mod1f = xa_infer_fixparams(mod1s)
     mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f))
     local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None)
-    extalist1 = (
-        extalist
-        if (not (xa_sb_get("xa-std-proper-list-p", local_set) is None))
-        else cons(cons("xa-std-proper-list-p", 1), extalist)
-    )
+    extalist1 = xa_xao_gen_ref_externs(gen_refs, local_set, extalist)
     alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm))
     mv_ret_map = xa_xao_a64_mv_ret_map(xa_tgx_ext_items(ifitems), alias_metas, {})
     ext_sigs = xa_xao_a64_ext_sigs_loop(extalist1, local_set, mv_ret_map, {})
