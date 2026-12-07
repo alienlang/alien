@@ -1853,7 +1853,12 @@ static void quantize_cached(const Image *im, QuantCache *qc, uint8_t *out) {
 
 static void draw_divider(Image *canvas, int y, int gap) {
     if (gap <= 0) return;
-    if (gap >= 4) {
+    if (gap >= 12) {
+        /* Crisp horizontal line break between stacked platform GIFs */
+        fill_rect(canvas, 0, y, canvas->w, gap, 0x0B1120);
+        int mid = y + gap / 2;
+        fill_rect(canvas, 24, mid - 1, canvas->w - 48, 2, 0x475569);
+    } else if (gap >= 4) {
         fill_rect(canvas, 0, y, canvas->w, 1, 0x0B1120);
         fill_rect(canvas, 0, y + 1, canvas->w, gap - 2, 0x334155);
         fill_rect(canvas, 0, y + gap - 1, canvas->w, 1, 0x0B1120);

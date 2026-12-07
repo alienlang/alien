@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-browser-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-browser-banner-light.svg">
+    <img src="assets/alien-browser-banner-light.svg" alt="AlienBrowser: Capability-Isolated AML and Web Browser" width="440">
+  </picture>
+</p>
+
 # AlienBrowser User Guide
 
 **AlienBrowser** (`lib/exp/browser/`) is a pure-Alien, capability-isolated web & AML browser engine designed for **AlienOS** (`lib/exp/os*.aln`), native CLI/desktop hosts, and zero-server `wasm32-web` embedding.

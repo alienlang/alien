@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-lang-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-lang-banner-light.svg">
+    <img src="assets/alien-lang-banner-light.svg" alt="Alien Language: Pure Native S-Expression Compiler" width="440">
+  </picture>
+</p>
+
 # Alien Language Guide
 
 [Docs Index](README.md) · [Concurrency Guide](concurrency-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
