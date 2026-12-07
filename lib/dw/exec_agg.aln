@@ -664,24 +664,33 @@
       ((fx= (char-code-at bs (fx+ base pi)) (char-code-at pfx pi)) (q10-tail-eq bs base pfx (fx+ pi 1) plen))
       (t nil)))
 
-  ;; Fast non-null Q10 inner loop: branch-free unboxed Knuth TwoSum + 7B-skipped inline suffix check!
-  (def- q10-chunk-loop-nn ((offs i64-vec) (bs str) (pfx7v i64-vec) (amtv f64-vec)
-                           (pfx str) (plen i64) (p7-target i64) (p7-mask i64)
-                           (i i64) (n i64) (cnt i64) (sum-a f64) (comp-a f64)) -> (tuple i64 f64 f64)
+  ;; Tight 5-register prefix7 skip scan: first row index >= i whose masked prefix7 equals p7-target, or n when none.
+  (def- q10-skip-p7 ((pfx7v i64-vec) (p7-target i64) (p7-mask i64) (i i64) (n i64)) -> i64
     (cond
-      ((fx>= i n) (vec cnt sum-a comp-a))
-      ((fx= (fxand (i64-vec-ref pfx7v i) p7-mask) p7-target)
-       (let ((s0 (i64-vec-ref offs i))
-             (s1 (i64-vec-ref offs (fx+ i 1))))
-         (if (and (fx<= plen (fx- s1 s0)) (if (fx<= plen 7) t (q10-tail-eq bs s0 pfx 7 plen)))
-           (let* ((av (f64-vec-ref amtv i))
-                  (nt (f64+ sum-a av))
-                  (bb (f64- nt sum-a))
-                  (nc (f64+ comp-a (f64+ (f64- sum-a (f64- nt bb)) (f64- av bb)))))
-             (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-target p7-mask (fx+ i 1) n (fx+ cnt 1) nt nc))
-           (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-target p7-mask (fx+ i 1) n cnt sum-a comp-a))))
-      (t
-       (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-target p7-mask (fx+ i 1) n cnt sum-a comp-a))))
+      ((fx>= i n) n)
+      ((fx= (fxand (i64-vec-ref pfx7v i) p7-mask) p7-target) i)
+      (t (q10-skip-p7 pfx7v p7-target p7-mask (fx+ i 1) n))))
+
+  ;; Skip non-matching prefix7 lanes before checking lengths or doing compensated addition.
+  ;; For 8–14 byte prefixes, the leading and trailing 7-byte words cover the entire prefix.
+  (def- q10-chunk-loop-nn ((offs i64-vec) (bs str) (pfx7v i64-vec) (amtv f64-vec)
+                           (pfx str) (plen i64) (p7-target i64) (p7-mask i64) (tail7 i64)
+                           (i0 i64) (n i64) (cnt i64) (sum-a f64) (comp-a f64)) -> (tuple i64 f64 f64)
+    (let ((i (q10-skip-p7 pfx7v p7-target p7-mask i0 n)))
+      (if (fx>= i n)
+        (vec cnt sum-a comp-a)
+        (let ((s0 (i64-vec-ref offs i))
+              (s1 (i64-vec-ref offs (fx+ i 1))))
+          (if (and (fx<= plen (fx- s1 s0))
+                   (cond ((fx<= plen 7) t)
+                         ((fx>= tail7 0) (fx= (bytes-u56-at bs (fx+ s0 (fx- plen 7))) tail7))
+                         (t (string-eq-at bs s0 pfx))))
+            (let* ((av (f64-vec-ref amtv i))
+                   (nt (f64+ sum-a av))
+                   (bb (f64- nt sum-a))
+                   (nc (f64+ comp-a (f64+ (f64- sum-a (f64- nt bb)) (f64- av bb)))))
+              (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-target p7-mask tail7 (fx+ i 1) n (fx+ cnt 1) nt nc))
+            (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-target p7-mask tail7 (fx+ i 1) n cnt sum-a comp-a))))))
 
   ;; Exact SafeNeumaier Q10 chunk loop (nullable columns or non-finite Inf/NaN fallback!).
   (def- q10-chunk-loop ((offs i64-vec) (bs str) (pfx7v i64-vec) (s-bm (? i64-vec))
@@ -717,7 +726,8 @@
            (match acol
              ((c/ChunkF64 amtv abm)
               (if (and (null sbm) (null abm))
-                (let* ((fast (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-t p7-m 0 nr 0 0.0 0.0))
+                (let* ((tail7 (if (and (fx> plen 7) (fx<= plen 14)) (bytes-u56-at pfx (fx- plen 7)) -1))
+                       (fast (q10-chunk-loop-nn offs bs pfx7v amtv pfx plen p7-t p7-m tail7 0 nr 0 0.0 0.0))
                        (cc (vec-ref fast 0))
                        (fs (vec-ref fast 1))
                        (fk (vec-ref fast 2)))

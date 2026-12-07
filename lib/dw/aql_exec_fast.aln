@@ -23,8 +23,8 @@
     dw-fast-dict-like-grp-slice
     dw-fast-band-merge-topn
     dw-fast-merge-topn-cands
-    dw-fast-band-merge-topn-cnt
-    dw-fast-merge-topn-cnt-cands
+    dw-fast-topn-cnt
+    dw-fast-emit-topn-cnt
     dw-fast-band-merge-topn-cs
     dw-fast-direct1-cnt-slice
     dw-fast-direct1-cs-slice
@@ -611,53 +611,26 @@
   ;; 3. Band-Local Parallel Merge + Top-K (Zero 50K Vector Stitching!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Merge band [lo..hi) across `gs` for (COUNT(*), SUM(f64)) DirectArray and emit ONLY Top-K (slot, cnt, sum)!
-  (def- sum-workers-cs ((gs (pvec av/DwGrpResult)) (wi i64) (nw i64) (sl i64) (nslots i64)
-                        (c-acc i64) (s-acc f64)) -> (pair i64 f64)
-    (if (fx>= wi nw) (cons c-acc s-acc)
-      (let ((g (pvec-ref gs wi)))
-        (sum-workers-cs gs (fx+ wi 1) nw sl nslots
-                        (fx+ c-acc (i64-vec-ref (av/dwgrpresult-iv g) sl))
-                        (f64+ s-acc (f64-vec-ref (av/dwgrpresult-fv g) (fx+ nslots sl)))))))
-
-  (def- band-ins-f64 ((gs (pvec av/DwGrpResult)) (nw i64) (nslots i64) (sl i64) (hi i64) (kcap i64) (desc bool)
-                      (c0 i64) (v f64) (j i64) (ks !i64-vec) (cs !i64-vec) (vs !f64-vec) (ncur i64))
-                     -> (list (tuple i64 i64 f64))
-    (if (or (fx<= j 0) (let ((cm (s/dw-f64-cmp-total v (f64-vec-ref vs (fx- j 1))))) (if desc (fx<= cm 0) (fx>= cm 0))))
-      (band-topn-lp gs nw nslots (fx+ sl 1) hi kcap desc
-                    (i64-vec-set ks j sl) (i64-vec-set cs j c0) (f64-vec-set vs j v) ncur)
-      (band-ins-f64 gs nw nslots sl hi kcap desc c0 v (fx- j 1)
-                    (i64-vec-set ks j (i64-vec-ref ks (fx- j 1)))
-                    (i64-vec-set cs j (i64-vec-ref cs (fx- j 1)))
-                    (f64-vec-set vs j (f64-vec-ref vs (fx- j 1))) ncur)))
+  ;; Split worker DwGrpResults into pvecs of their COUNT(*) iv and SUM(f64) fv arrays (fv slot = nslots + slot).
+  (def- split-grp-vecs ((gs (pvec av/DwGrpResult)) (i i64) (n i64) (ci (pvec i64-vec)) (cf (pvec f64-vec)))
+                       -> (pair (pvec i64-vec) (pvec f64-vec))
+    (if (fx>= i n) (cons ci cf)
+      (let ((g (pvec-ref gs i)))
+        (split-grp-vecs gs (fx+ i 1) n (pvec-push ci (av/dwgrpresult-iv g)) (pvec-push cf (av/dwgrpresult-fv g))))))
 
   (def- pack-cands-lp ((ks i64-vec) (cs i64-vec) (vs f64-vec) (i i64) (n i64)
                        (acc (list (tuple i64 i64 f64)))) -> (list (tuple i64 i64 f64))
     (if (fx>= i n) (reverse acc)
       (pack-cands-lp ks cs vs (fx+ i 1) n (cons (vec (i64-vec-ref ks i) (i64-vec-ref cs i) (f64-vec-ref vs i)) acc))))
 
-  (def- band-topn-lp ((gs (pvec av/DwGrpResult)) (nw i64) (nslots i64) (sl i64) (hi i64) (kcap i64) (desc bool)
-                      (ks !i64-vec) (cs !i64-vec) (vs !f64-vec) (cur i64)) -> (list (tuple i64 i64 f64))
-    (if (fx>= sl hi)
-      (pack-cands-lp ks cs vs 0 cur nil)
-      (let* ((pr (sum-workers-cs gs 0 nw sl nslots 0 0.0))
-             (c0 (car pr))
-             (v (cdr pr)))
-        (cond
-          ((fx= c0 0)
-           (band-topn-lp gs nw nslots (fx+ sl 1) hi kcap desc ks cs vs cur))
-          ((and (fx= cur kcap)
-                (let ((cm (s/dw-f64-cmp-total v (f64-vec-ref vs (fx- kcap 1))))) (if desc (fx<= cm 0) (fx>= cm 0))))
-           (band-topn-lp gs nw nslots (fx+ sl 1) hi kcap desc ks cs vs cur))
-          (t
-           (let ((ncur (if (fx< cur kcap) (fx+ cur 1) kcap)))
-             (band-ins-f64 gs nw nslots sl hi kcap desc c0 v (fx- ncur 1) ks cs vs ncur)))))))
-
   ;; Run fused band-merge + local Top-K over slot range [lo..hi) in one worker (0 stitching!).
   (def dw-fast-band-merge-topn ((gs (pvec av/DwGrpResult)) (lo i64) (hi i64) (nslots i64) (kcap i64) (desc bool))
                                -> (list (tuple i64 i64 f64))
-    (band-topn-lp gs (pvec-len gs) nslots lo hi kcap desc
-                  (i64-vec-make kcap 0) (i64-vec-make kcap 0) (f64-vec-make kcap 0.0) 0))
+    (let* ((n (if (fx> hi lo) (fx- hi lo) 0))
+           (sp (split-grp-vecs gs 0 (pvec-len gs) (pvec-empty) (pvec-empty)))
+           (m (cons (sum-band-cnt (car sp) 0 (pvec-len gs) lo n (i64-vec-make n 0))
+                    (sum-band-f64 (cdr sp) 0 (pvec-len gs) (fx+ nslots lo) n (f64-vec-make n 0.0)))))
+      (band-raw-lp m lo lo hi kcap desc (i64-vec-make kcap 0) (i64-vec-make kcap 0) (f64-vec-make kcap 0.0) 0)))
 
   ;; Merge tiny lists of (slot, cnt, sum) candidates from W bands into global Top-K DwVal rows!
   (def- ins-cand-sorted ((x (tuple i64 i64 f64)) (desc bool) (xs (list (tuple i64 i64 f64)))) -> (list (tuple i64 i64 f64))
@@ -906,6 +879,36 @@
       (let ((gid (i32-vec-ref rm (i32-vec-ref gcodes i))))
         (dict-rm-all-cnt-row gcodes rm (fx+ i 1) n (i64-vec-set cnts gid (fx+ (i64-vec-ref cnts gid) 1))))))
 
+  ;; Chunk-local dictionary histogram via the native i32-vec-hist builtin, or nil when it would not pay off (dict larger
+  ;; than the chunk) or when some code is out of [0..nd) (the row loops then raise the usual bounds error).
+  (def- dict-chunk-hist ((codes i32-vec) (nd i64) (nr i64)) -> (? i64-vec)
+    (if (or (fx<= nr 0) (fx> nd nr) (fx> nd 1048576))
+      nil
+      (let* ((h (i32-vec-hist codes 0 nr nd)) (tot (i64-vec-sum h)))
+        (if (and (fixnump tot) (fx= tot nr)) h nil))))
+
+  ;; Fold a chunk histogram into the group counters: slot = code (identity dict) or rm[code], skipping codes whose
+  ;; filter LUT bit is 0 when has-f.
+  (def- add-hist-cnt ((h i64-vec) (id bool) (rm i32-vec) (has-f bool) (lut u8-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((c (i64-vec-ref h i)))
+        (if (or (fx= c 0) (and has-f (fx= (u8-vec-ref lut i) 0)))
+          (add-hist-cnt h id rm has-f lut (fx+ i 1) n cnts)
+          (let ((g (if id i (i32-vec-ref rm i))))
+            (add-hist-cnt h id rm has-f lut (fx+ i 1) n (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) c))))))))
+
+  ;; COUNT(*) GROUP BY one dict chunk: histogram path when unfiltered or filtered on the grouped column itself (same),
+  ;; else the branchless per-row loops.
+  (def- dict-grp-cnt ((gcodes i32-vec) (id bool) (rm i32-vec) (has-f bool) (same bool) (fcodes i32-vec) (lut u8-vec)
+                      (nd i64) (nr i64) (cnts !i64-vec)) -> !i64-vec
+    (let ((h (if (or (not has-f) same) (dict-chunk-hist gcodes nd nr) nil)))
+      (cond
+        ((not (null h)) (add-hist-cnt h id rm has-f lut 0 nd cnts))
+        ((and id (not has-f)) (dict-id-cnt-row gcodes 0 nr cnts))
+        ((not has-f) (dict-rm-all-cnt-row gcodes rm 0 nr cnts))
+        (id (dict-id-like-cnt-row gcodes fcodes lut 0 nr cnts))
+        (t (dict-rm-like-cnt-row gcodes rm fcodes lut 0 nr cnts)))))
+
   (def- seed-gmap-from-dict ((gd (pvec str)) (i i64) (n i64) (gm (map str i64))) -> (map str i64)
     (if (fx>= i n) gm (seed-gmap-from-dict gd (fx+ i 1) n (map-put gm (pvec-ref gd i) i))))
 
@@ -926,13 +929,13 @@
              (if stay-id
                (if (or (null fpr) (null spred))
                  (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap t gmap gd gd prev-rm prev-fd prev-lut
-                                   (dict-id-cnt-row gcodes 0 nr cnts))
+                                   (dict-grp-cnt gcodes t prev-rm nil nil gcodes prev-lut (pvec-len gd) nr cnts))
                  (match (pvec-ref cols fcol)
                    ((c/ChunkStrDict fcodes fd _)
                     (let* ((same-f (and (not (null prev-fd)) (eq fd prev-fd)))
                            (lut (if same-f prev-lut (build-dict-pred-lut fd fpr (u8-vec-make (pvec-len fd) 0) 0 (pvec-len fd)))))
                       (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap t gmap gd gd prev-rm fd lut
-                                        (dict-id-like-cnt-row gcodes fcodes lut 0 nr cnts))))
+                                        (dict-grp-cnt gcodes t prev-rm t (fx= fcol gcol) fcodes lut (pvec-len gd) nr cnts))))
                    (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap t gmap gd gd prev-rm prev-fd prev-lut cnts))))
                ;; Switch to remapped dict mode seamlessly if chunk dicts diverge.
                (let* ((gm0 (if id-p (seed-gmap-from-dict gdict 0 (pvec-len gdict) (make-map)) gmap))
@@ -943,13 +946,13 @@
                       ((c1 !i64-vec) (fit-i64-slots cnts (pvec-len gd1))))
                  (if (or (null fpr) (null spred))
                    (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm prev-fd prev-lut
-                                     (dict-rm-all-cnt-row gcodes rm 0 nr c1))
+                                     (dict-grp-cnt gcodes nil rm nil nil gcodes prev-lut (pvec-len gd) nr c1))
                    (match (pvec-ref cols fcol)
                      ((c/ChunkStrDict fcodes fd _)
                       (let* ((same-f (and (not (null prev-fd)) (eq fd prev-fd)))
                              (lut (if same-f prev-lut (build-dict-pred-lut fd fpr (u8-vec-make (pvec-len fd) 0) 0 (pvec-len fd)))))
                         (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm fd lut
-                                          (dict-rm-like-cnt-row gcodes rm fcodes lut 0 nr c1))))
+                                          (dict-grp-cnt gcodes nil rm t (fx= fcol gcol) fcodes lut (pvec-len gd) nr c1))))
                      (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm prev-fd prev-lut c1))))))))
           (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap id-p gmap gdict prev-gd prev-rm prev-fd prev-lut cnts))))))
 
@@ -963,43 +966,47 @@
   ;; 6. Compact Direct1 Slices + Band-Local Top-K for COUNT(*) and (COUNT, SUM) (W8A)
   ;; ---------------------------------------------------------------------------
 
-  (def- d1-cnt-i32-row0 ((kd i32-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+  (def- d1-cnt-i32-row0 ((kd i32-vec) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
     (if (fx>= i n) cnts
       (let ((k (i32-vec-ref kd i)))
-        (d1-cnt-i32-row0 kd (fx+ i 1) n (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))))))
+        (d1-cnt-i32-row0 kd (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1))))))
 
-  (def- d1-cnt-i32-row ((kd i32-vec) (min0 i64) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+  (def- d1-cnt-i32-row ((kd i32-vec) (min0 i64) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
     (if (fx>= i n) cnts
       (let ((k (fx- (i32-vec-ref kd i) min0)))
-        (d1-cnt-i32-row kd min0 (fx+ i 1) n (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))))))
+        (d1-cnt-i32-row kd min0 (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1))))))
 
-  (def- d1-cnt-i64-row0 ((kd i64-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+  (def- d1-cnt-i64-row0 ((kd i64-vec) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
     (if (fx>= i n) cnts
       (let ((k (i64-vec-ref kd i)))
-        (d1-cnt-i64-row0 kd (fx+ i 1) n (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))))))
+        (d1-cnt-i64-row0 kd (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1))))))
 
-  (def- d1-cnt-i64-row ((kd i64-vec) (min0 i64) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+  (def- d1-cnt-i64-row ((kd i64-vec) (min0 i64) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
     (if (fx>= i n) cnts
       (let ((k (fx- (i64-vec-ref kd i) min0)))
-        (d1-cnt-i64-row kd min0 (fx+ i 1) n (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))))))
+        (d1-cnt-i64-row kd min0 (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1))))))
 
+  ;; Reject slices that could overflow a signed count lane before updating any such lane.
   (def- d1-cnt-chunks-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
-                          (gcol i64) (min0 i64) (cnts !i64-vec)) -> !i64-vec
+                          (gcol i64) (min0 i64) (budget i64) (cnts !i32-vec)) -> !i32-vec
     (if (fx>= lo hi) cnts
       (let* ((ch (car (pvec-ref work lo))) (nr (c/dwchunk-rows ch)))
-        (match (pvec-ref (c/dwchunk-cols ch) gcol)
-          ((c/ChunkI32 kd _)
-           (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0
-                             (if (fx= min0 0) (d1-cnt-i32-row0 kd 0 nr cnts) (d1-cnt-i32-row kd min0 0 nr cnts))))
-          ((c/ChunkI64 kd _)
-           (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0
-                             (if (fx= min0 0) (d1-cnt-i64-row0 kd 0 nr cnts) (d1-cnt-i64-row kd min0 0 nr cnts))))
-          (_ (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0 cnts))))))
+        (if (fx> nr budget) (error "Direct1 count slice exceeds i32 row budget")
+          (let ((left (fx- budget nr)))
+            (match (pvec-ref (c/dwchunk-cols ch) gcol)
+              ((c/ChunkI32 kd _)
+               (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0 left
+                                 (if (fx= min0 0) (d1-cnt-i32-row0 kd 0 nr cnts) (d1-cnt-i32-row kd min0 0 nr cnts))))
+              ((c/ChunkI64 kd _)
+               (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0 left
+                                 (if (fx= min0 0) (d1-cnt-i64-row0 kd 0 nr cnts) (d1-cnt-i64-row kd min0 0 nr cnts))))
+              (_ (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0 left cnts))))))))
 
-  ;; Compact 1-array Direct1 COUNT(*) over unfiltered work[lo..hi) (half the RAM of DwGrpResult!).
+  ;; Compact 1-array Direct1 COUNT(*) over unfiltered work[lo..hi) into i32 per-slot counts (a quarter of the
+  ;; DwGrpResult RAM; callers only take this path for tables under 2^31 rows so no worker count can overflow).
   (def dw-fast-direct1-cnt-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
-                                  (gcol i64) (min0 i64) (span i64)) -> i64-vec
-    (d1-cnt-chunks-lp work lo hi gcol min0 (i64-vec-make span 0)))
+                                  (gcol i64) (min0 i64) (span i64)) -> i32-vec
+    (d1-cnt-chunks-lp work lo hi gcol min0 2147483647 (i32-vec-make span 0)))
 
   (def- d1-cs-i32-row0 ((kd i32-vec) (fd f64-vec) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)
                         (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64) (gcol i64) (fcol i64) (min0 i64))
@@ -1064,54 +1071,53 @@
                                  (gcol i64) (fcol i64) (min0 i64) (span i64)) -> (pair i64-vec f64-vec)
     (d1-cs-chunks-lp work lo hi gcol fcol min0 (i64-vec-make span 0) (f64-vec-make span 0.0)))
 
-  ;; Band-local parallel Top-K over raw worker COUNT(*) i64-vec arrays!
-  (def- sum-workers-cnt ((vs (pvec i64-vec)) (wi i64) (nw i64) (sl i64) (acc i64)) -> i64
-    (if (fx>= wi nw) acc (sum-workers-cnt vs (fx+ wi 1) nw sl (fx+ acc (i64-vec-ref (pvec-ref vs wi) sl)))))
+  ;; Band-local parallel Top-K over raw worker COUNT(*) arrays: each band first sums its slot range of every worker
+  ;; array into one dense i64 band vector (one pvec-ref per worker, not per slot), then scans it once.
+  ;; add-band-cnt: dst[i] += src[lo + i] over [0..n) for one i64 worker count array.
+  (def- add-band-cnt ((src i64-vec) (lo i64) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (add-band-cnt src lo (fx+ i 1) n (i64-vec-set dst i (fx+ (i64-vec-ref dst i) (i64-vec-ref src (fx+ lo i)))))))
 
-  (def- band-ins-cnt ((vs (pvec i64-vec)) (nw i64) (sl i64) (hi i64) (kcap i64) (desc bool)
+  ;; SIMD-merge worker counts. Each slot is bounded by the table's row count (< 2^31).
+  (def- merge-cnt32 ((vs (list i32-vec)) (acc i32-vec)) -> i32-vec
+    (if (null vs) acc (merge-cnt32 (cdr vs) (i32-vec-add acc (car vs)))))
+
+  ;; Sum slot range [lo..lo+n) of every worker i64 count array into dst, one worker at a time.
+  (def- sum-band-cnt ((vs (pvec i64-vec)) (wi i64) (nw i64) (lo i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= wi nw) dst (sum-band-cnt vs (fx+ wi 1) nw lo n (add-band-cnt (pvec-ref vs wi) lo 0 n dst))))
+
+  ;; Insert by count, preserving slot order on ties, then resume the scan.
+  (def- band-ins-cnt ((m i32-vec) (sl i64) (hi i64) (kcap i64) (desc bool)
                       (c0 i64) (j i64) (ks !i64-vec) (cs !i64-vec) (ncur i64)) -> (list (pair i64 i64))
     (if (or (fx<= j 0) (let ((prev (i64-vec-ref cs (fx- j 1)))) (if desc (fx<= c0 prev) (fx>= c0 prev))))
-      (band-cnt-lp vs nw (fx+ sl 1) hi kcap desc (i64-vec-set ks j sl) (i64-vec-set cs j c0) ncur)
-      (band-ins-cnt vs nw sl hi kcap desc c0 (fx- j 1)
+      (band-cnt-lp m (fx+ sl 1) hi kcap desc (i64-vec-set ks j sl) (i64-vec-set cs j c0) ncur)
+      (band-ins-cnt m sl hi kcap desc c0 (fx- j 1)
                     (i64-vec-set ks j (i64-vec-ref ks (fx- j 1)))
                     (i64-vec-set cs j (i64-vec-ref cs (fx- j 1))) ncur)))
 
   (def- pack-cnt-cands ((ks i64-vec) (cs i64-vec) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (fx>= i n) (reverse acc) (pack-cnt-cands ks cs (fx+ i 1) n (cons (cons (i64-vec-ref ks i) (i64-vec-ref cs i)) acc))))
 
-  (def- band-cnt-lp ((vs (pvec i64-vec)) (nw i64) (sl i64) (hi i64) (kcap i64) (desc bool)
+  ;; Scan nonempty groups, retaining only the best kcap slot/count pairs.
+  (def- band-cnt-lp ((m i32-vec) (sl i64) (hi i64) (kcap i64) (desc bool)
                      (ks !i64-vec) (cs !i64-vec) (cur i64)) -> (list (pair i64 i64))
     (if (fx>= sl hi)
       (pack-cnt-cands ks cs 0 cur nil)
-      (let ((c0 (sum-workers-cnt vs 0 nw sl 0)))
+      (let ((c0 (i32-vec-ref m sl)))
         (cond
-          ((fx= c0 0) (band-cnt-lp vs nw (fx+ sl 1) hi kcap desc ks cs cur))
+          ((fx= c0 0) (band-cnt-lp m (fx+ sl 1) hi kcap desc ks cs cur))
           ((and (fx= cur kcap) (let ((last (i64-vec-ref cs (fx- kcap 1)))) (if desc (fx<= c0 last) (fx>= c0 last))))
-           (band-cnt-lp vs nw (fx+ sl 1) hi kcap desc ks cs cur))
+           (band-cnt-lp m (fx+ sl 1) hi kcap desc ks cs cur))
           (t
            (let ((ncur (if (fx< cur kcap) (fx+ cur 1) kcap)))
-             (band-ins-cnt vs nw sl hi kcap desc c0 (fx- ncur 1) ks cs ncur)))))))
+             (band-ins-cnt m sl hi kcap desc c0 (fx- ncur 1) ks cs ncur)))))))
 
-  (def dw-fast-band-merge-topn-cnt ((vs (pvec i64-vec)) (lo i64) (hi i64) (kcap i64) (desc bool)) -> (list (pair i64 i64))
-    (band-cnt-lp vs (pvec-len vs) lo hi kcap desc (i64-vec-make kcap 0) (i64-vec-make kcap 0) 0))
+  ;; Merge packed worker counts and compute Top-K without starting a second worker batch.
+  (def dw-fast-topn-cnt ((vs (list i32-vec)) (kcap i64) (desc bool)) -> (list (pair i64 i64))
+    (if (or (null vs) (fx<= kcap 0)) nil
+      (let ((m (merge-cnt32 (cdr vs) (car vs))))
+        (band-cnt-lp m 0 (i32-vec-len m) kcap desc (i64-vec-make kcap 0) (i64-vec-make kcap 0) 0))))
 
-  (def- ins-cnt-cand ((x (pair i64 i64)) (desc bool) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null xs) (list x)
-      (let ((a (cdr x)) (b (cdr (car xs))))
-        (cond
-          ((if desc (fx> a b) (fx< a b)) (cons x xs))
-          ((and (fx= a b) (fx< (car x) (car (car xs)))) (cons x xs))
-          (t (cons (car xs) (ins-cnt-cand x desc (cdr xs))))))))
-
-  (def- merge-cnt-cands-lp ((lists (list (list (pair i64 i64)))) (desc bool) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null lists) acc
-      (merge-cnt-cands-lp (cdr lists) desc
-                          (let ((xs (car lists)))
-                            (fold-cnt-cands xs desc acc)))))
-
-  (def- fold-cnt-cands ((xs (list (pair i64 i64))) (desc bool) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null xs) acc (fold-cnt-cands (cdr xs) desc (ins-cnt-cand (car xs) desc acc))))
-
+  ;; Materialize the requested page of already sorted slot/count pairs.
   (def- emit-cnt-cands ((xs (list (pair i64 i64))) (min0 i64) (ty s/DwType) (off i64) (lim i64)
                         (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (cond
@@ -1122,45 +1128,59 @@
                 (row (pvec-push (pvec-push (pvec-empty) kv) (s/DwValI64 (cdr (car xs))))))
            (emit-cnt-cands (cdr xs) min0 ty 0 (fx- lim 1) (cons row acc))))))
 
-  (def dw-fast-merge-topn-cnt-cands ((lists (list (list (pair i64 i64)))) (min0 i64) (ty s/DwType)
-                                     (desc bool) (lim i64) (off i64)) -> (list (pvec s/DwVal))
-    (emit-cnt-cands (merge-cnt-cands-lp lists desc nil) min0 ty off lim nil))
+  ;; Turn sorted COUNT(*) candidates into AQL rows after applying OFFSET and LIMIT.
+  (def dw-fast-emit-topn-cnt ((xs (list (pair i64 i64))) (min0 i64) (ty s/DwType)
+                              (lim i64) (off i64)) -> (list (pvec s/DwVal))
+    (emit-cnt-cands xs min0 ty off lim nil))
 
-  ;; Band-local parallel Top-K over raw worker (i64-vec, f64-vec) pairs (zero DwGrpResult overhead!).
-  (def- sum-workers-raw-cs ((ps (pvec (pair i64-vec f64-vec))) (wi i64) (nw i64) (sl i64) (ca i64) (sa f64)) -> (pair i64 f64)
-    (if (fx>= wi nw) (cons ca sa)
-      (let ((p0 (pvec-ref ps wi)))
-        (sum-workers-raw-cs ps (fx+ wi 1) nw sl (fx+ ca (i64-vec-ref (car p0) sl)) (f64+ sa (f64-vec-ref (cdr p0) sl))))))
+  ;; Band-local parallel Top-K over raw worker (i64-vec, f64-vec) pairs: each band sums its slot range of every worker
+  ;; pair into dense band vectors in worker order (so f64 sums match the per-slot worker fold bit-for-bit), then scans once.
+  ;; dst[i] += src[lo + i] over [0..n) for one worker f64 sum array.
+  (def- add-band-f64 ((src f64-vec) (lo i64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (add-band-f64 src lo (fx+ i 1) n (f64-vec-set dst i (f64+ (f64-vec-ref dst i) (f64-vec-ref src (fx+ lo i)))))))
 
-  (def- band-ins-raw ((ps (pvec (pair i64-vec f64-vec))) (nw i64) (sl i64) (hi i64) (kcap i64) (desc bool)
+  ;; Sum slot range [lo..lo+n) of every worker f64 sum array into dst in worker order (bit-exact per-slot fold).
+  (def- sum-band-f64 ((vs (pvec f64-vec)) (wi i64) (nw i64) (lo i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= wi nw) dst (sum-band-f64 vs (fx+ wi 1) nw lo n (add-band-f64 (pvec-ref vs wi) lo 0 n dst))))
+
+  ;; Split worker (cnt . sum) pairs into parallel pvecs of their i64 and f64 arrays.
+  (def- split-cs-pairs ((ps (pvec (pair i64-vec f64-vec))) (i i64) (n i64) (ci (pvec i64-vec)) (cf (pvec f64-vec)))
+                       -> (pair (pvec i64-vec) (pvec f64-vec))
+    (if (fx>= i n) (cons ci cf)
+      (let ((p0 (pvec-ref ps i))) (split-cs-pairs ps (fx+ i 1) n (pvec-push ci (car p0)) (pvec-push cf (cdr p0))))))
+
+  (def- band-ins-raw ((m (pair i64-vec f64-vec)) (lo i64) (sl i64) (hi i64) (kcap i64) (desc bool)
                       (c0 i64) (v f64) (j i64) (ks !i64-vec) (cs !i64-vec) (vs !f64-vec) (ncur i64)) -> (list (tuple i64 i64 f64))
     (if (or (fx<= j 0) (let ((cm (s/dw-f64-cmp-total v (f64-vec-ref vs (fx- j 1))))) (if desc (fx<= cm 0) (fx>= cm 0))))
-      (band-raw-lp ps nw (fx+ sl 1) hi kcap desc (i64-vec-set ks j sl) (i64-vec-set cs j c0) (f64-vec-set vs j v) ncur)
-      (band-ins-raw ps nw sl hi kcap desc c0 v (fx- j 1)
+      (band-raw-lp m lo (fx+ sl 1) hi kcap desc (i64-vec-set ks j sl) (i64-vec-set cs j c0) (f64-vec-set vs j v) ncur)
+      (band-ins-raw m lo sl hi kcap desc c0 v (fx- j 1)
                     (i64-vec-set ks j (i64-vec-ref ks (fx- j 1)))
                     (i64-vec-set cs j (i64-vec-ref cs (fx- j 1)))
                     (f64-vec-set vs j (f64-vec-ref vs (fx- j 1))) ncur)))
 
-  (def- band-raw-lp ((ps (pvec (pair i64-vec f64-vec))) (nw i64) (sl i64) (hi i64) (kcap i64) (desc bool)
+  (def- band-raw-lp ((m (pair i64-vec f64-vec)) (lo i64) (sl i64) (hi i64) (kcap i64) (desc bool)
                      (ks !i64-vec) (cs !i64-vec) (vs !f64-vec) (cur i64)) -> (list (tuple i64 i64 f64))
     (if (fx>= sl hi)
       (pack-cands-lp ks cs vs 0 cur nil)
-      (let* ((pr (sum-workers-raw-cs ps 0 nw sl 0 0.0))
-             (c0 (car pr))
-             (v (cdr pr)))
+      (let ((c0 (i64-vec-ref (car m) (fx- sl lo)))
+            (v (f64-vec-ref (cdr m) (fx- sl lo))))
         (cond
           ((fx= c0 0)
-           (band-raw-lp ps nw (fx+ sl 1) hi kcap desc ks cs vs cur))
+           (band-raw-lp m lo (fx+ sl 1) hi kcap desc ks cs vs cur))
           ((and (fx= cur kcap)
                 (let ((cm (s/dw-f64-cmp-total v (f64-vec-ref vs (fx- kcap 1))))) (if desc (fx<= cm 0) (fx>= cm 0))))
-           (band-raw-lp ps nw (fx+ sl 1) hi kcap desc ks cs vs cur))
+           (band-raw-lp m lo (fx+ sl 1) hi kcap desc ks cs vs cur))
           (t
            (let ((ncur (if (fx< cur kcap) (fx+ cur 1) kcap)))
-             (band-ins-raw ps nw sl hi kcap desc c0 v (fx- ncur 1) ks cs vs ncur)))))))
+             (band-ins-raw m lo sl hi kcap desc c0 v (fx- ncur 1) ks cs vs ncur)))))))
 
   (def dw-fast-band-merge-topn-cs ((ps (pvec (pair i64-vec f64-vec))) (lo i64) (hi i64) (kcap i64) (desc bool))
                                   -> (list (tuple i64 i64 f64))
-    (band-raw-lp ps (pvec-len ps) lo hi kcap desc (i64-vec-make kcap 0) (i64-vec-make kcap 0) (f64-vec-make kcap 0.0) 0))
+    (let* ((n (if (fx> hi lo) (fx- hi lo) 0))
+           (sp (split-cs-pairs ps 0 (pvec-len ps) (pvec-empty) (pvec-empty)))
+           (m (cons (sum-band-cnt (car sp) 0 (pvec-len ps) lo n (i64-vec-make n 0))
+                    (sum-band-f64 (cdr sp) 0 (pvec-len ps) lo n (f64-vec-make n 0.0)))))
+      (band-raw-lp m lo lo hi kcap desc (i64-vec-make kcap 0) (i64-vec-make kcap 0) (f64-vec-make kcap 0.0) 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. 1-Pass Fused Direct2 Filter + Multi-Agg Kernel (TPC-H Q1 & General!) (W8A)
