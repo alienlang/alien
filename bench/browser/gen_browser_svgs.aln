@@ -8,30 +8,52 @@
 (import sjson :as j)
 (import sh :as sh)
 
-(def- mget (m k) (if (and (mapp m) (has m k)) (get m k) nil))
+;; Safely fetches key k from map m, returning nil when m is not a map or k is absent.
+(def- mget (m k)
+  (if (and (mapp m) (has m k)) (get m k) nil))
 
+;; Reads a numeric JSON field as f64, defaulting to 0.0 when absent or non-numeric.
 (def- jnum (m k)
   (let ((v (mget m k)))
-    (cond ((null v) 0.0) ((f64p v) v) ((fixnump v) (f64 v)) (t 0.0))))
+    (cond
+      ((null v) 0.0)
+      ((f64p v) v)
+      ((fixnump v) (f64 v))
+      (t 0.0))))
 
+;; Returns the UTF-8 middle dot character (U+00B7) used as a compact card separator.
+(def- u-mdot ()
+  (bytes-concat (list (bytes-byte 194) (bytes-byte 183))))
+
+;; Tail-recursively escapes XML special characters across s[i..n).
 (def- xesc-go (s i n acc)
   (if (fx>= i n)
     (string-join (reverse acc) "")
     (let* ((c (byte s i))
-           (rep (cond ((fx= c 38) "&amp;") ((fx= c 60) "&lt;") ((fx= c 62) "&gt;")
-                      ((fx= c 34) "&quot;") (t (sub s i (fx+ i 1))))))
+           (rep (cond
+                  ((fx= c 38) "&amp;")
+                  ((fx= c 60) "&lt;")
+                  ((fx= c 62) "&gt;")
+                  ((fx= c 34) "&quot;")
+                  (t (sub s i (fx+ i 1))))))
       (xesc-go s (fx+ i 1) n (cons rep acc)))))
 
-(def- xesc (s) (xesc-go s 0 (len s) nil))
+;; Escapes &, <, >, and " for safe SVG text and attribute interpolation.
+(def- xesc (s)
+  (xesc-go s 0 (len s) nil))
 
+;; Formats a non-negative f64 with one decimal place rounded to nearest tenth.
 (def- fmt-f1 (v)
   (let* ((t10 (f64->int (f64+ (f64* v 10.0) 0.5)))
          (q (fx/ t10 10))
          (r (mod t10 10)))
     (cat (str q) "." (str r))))
 
-(def- fmt-us (v) (cat (str (f64->int (f64+ v 0.5))) " us"))
+;; Formats a microsecond timing rounded to the nearest integer with " us" suffix.
+(def- fmt-us (v)
+  (cat (str (f64->int (f64+ v 0.5))) " us"))
 
+;; Formats a nanosecond timing, promoting values >= 1,000 ns into microseconds.
 (def- fmt-ns (v)
   (if (not (f64< v 1000.0))
     (let* ((us (f64/ v 1000.0)))
@@ -40,12 +62,14 @@
         (cat (fmt-f1 us) " us")))
     (cat (str (f64->int (f64+ v 0.5))) " ns")))
 
+;; Computes the maximum bar value across non-outlier rows for linear scaling.
 (def- max-bar-val (rows cur)
   (if (null rows)
     cur
     (let* ((r (car rows)) (v (at r 1)) (note-only (at r 4)))
       (max-bar-val (cdr rows) (if (and (not note-only) (f64> v cur)) v cur)))))
 
+;; Emits mobile-first 14.5px bar rows (11px rx=4 bars) and 13px italic outlier rows matching bench_docs_resp_svg.
 (def- emit-rows (rows y stride max-v fmt-fn dark? acc)
   (if (null rows)
     acc
@@ -63,49 +87,55 @@
            (col (if dark? c-d c-l))
            (lbl-col (if is-al fg muted))
            (lbl-wt (if is-al "700" "600"))
-           (val-col (if is-al col fg))
+           (val-col (if is-al (if dark? "#2dd4bf" "#0f766e") fg))
            (ys (fmt-f1 y))
-           (by (fmt-f1 (f64+ y 5.5)))
-           (bw
-             (let ((raw (if (f64> max-v 0.0) (f64* 354.0 (f64/ val max-v)) 0.0)))
-               (cond
-                 ((f64< raw 6.0) 6.0)
-                 ((f64> raw 354.0) 354.0)
-                 (t raw))))
-           (a1 (cons (cat "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14\" font-weight=\"" lbl-wt
-                          "\" fill=\"" lbl-col "\">" (xesc lbl) "</text>") acc))
-           (a2 (cons (cat "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14\" font-weight=\"700\" fill=\""
-                          val-col "\">" (xesc (funcall fmt-fn val)) "</text>") a1))
+           (by (fmt-f1 (f64+ y 7.0)))
+           (bw (let ((raw (if (f64> max-v 0.0) (f64* 354.0 (f64/ val max-v)) 0.0)))
+                 (cond
+                   ((f64< raw 6.0) 6.0)
+                   ((f64> raw 354.0) 354.0)
+                   (t raw))))
+           (a1 (cons (cat "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"" lbl-wt
+                          "\" fill=\"" lbl-col "\">" (xesc lbl) "</text>")
+                     acc))
+           (a2 (cons (cat "  <text x=\"370.0\" y=\"" ys
+                          "\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" val-col "\">"
+                          (xesc (funcall fmt-fn val)) "</text>")
+                     a1))
            (a3 (if note-only
-                 (cons (cat "  <text x=\"16.0\" y=\"" (fmt-f1 (f64+ y 16.0))
-                            "\" font-size=\"13\" font-style=\"italic\" fill=\""
-                            (if dark? "#8b949e" "#6e7781") "\">" (xesc note-txt) "</text>") a2)
+                 (cons (cat "  <text x=\"16.0\" y=\"" (fmt-f1 (f64+ y 18.0))
+                            "\" font-size=\"13.0\" font-style=\"italic\" fill=\""
+                            (if dark? "#8b949e" "#6e7781") "\">" (xesc note-txt) "</text>")
+                       a2)
                  (cons (cat "  <rect x=\"16.0\" y=\"" by "\" width=\"" (fmt-f1 bw)
-                            "\" height=\"10.0\" rx=\"3\" fill=\"" col "\"/>")
-                   (cons (cat "  <rect x=\"16.0\" y=\"" by "\" width=\"354.0\" height=\"10.0\" rx=\"3\" fill=\"" track "\"/>")
-                         a2)))))
+                            "\" height=\"11.0\" rx=\"4\" fill=\"" col "\"/>")
+                       (cons (cat "  <rect x=\"16.0\" y=\"" by
+                                  "\" width=\"354.0\" height=\"11.0\" rx=\"4\" fill=\"" track "\"/>")
+                             a2)))))
       (emit-rows (cdr rows) (f64+ y stride) stride max-v fmt-fn dark? a3))))
 
+;; Renders one 386px responsive Light or Dark card matching the shared bench_docs_resp_svg design system.
 (def- render-card (title sub desc rows fmt-fn badge dark?)
   (let* ((n (len rows))
-         (stride 35.0)
-         (y0 68.0)
-         (badge-y (f64+ y0 (f64+ (f64* (f64 n) stride) 4.0)))
-         (ph (f64+ badge-y 34.0))
-         (h-int (f64->int (f64+ ph 4.5)))
+         (y0 72.0)
+         (stride 38.0)
+         (badge-y (f64- (f64+ y0 (f64* (f64 n) stride)) 6.0))
+         (ph (f64+ badge-y 42.0))
+         (h-int (fx+ (f64->int (f64+ ph 0.5)) 4))
          (bg (if dark? "#161b22" "#f6f8fa"))
          (brd (if dark? "#30363d" "#d0d7de"))
          (fg (if dark? "#f0f6fc" "#1f2328"))
          (muted (if dark? "#94a3b8" "#57606a"))
-         (bbg (if dark? "#0d2a2a" "#ccfbf1"))
+         (bbg (if dark? "#0f3d3b" "#ccfbf1"))
          (bstr (if dark? "#14b8a6" "#5eead4"))
          (bfg (if dark? "#2dd4bf" "#0f766e"))
          (max-v (max-bar-val rows 0.0))
          (head (list
-                 (cat "  <text x=\"16.0\" y=\"45.0\" font-size=\"13\" fill=\"" muted "\">" (xesc sub) "</text>")
-                 (cat "  <text x=\"16.0\" y=\"26.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" fg "\">" (xesc title) "</text>")
+                 (cat "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"" muted "\">" (xesc sub) "</text>")
+                 (cat "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" fg "\">"
+                      (xesc title) "</text>")
                  (cat "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (fmt-f1 ph)
-                      "\" rx=\"8\" fill=\"" bg "\" stroke=\"" brd "\" stroke-width=\"1\"/>")
+                      "\" rx=\"10\" fill=\"" bg "\" stroke=\"" brd "\" stroke-width=\"1\"/>")
                  "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>"
                  (cat "  <desc>" (xesc desc) "</desc>")
                  (cat "  <title>" (xesc title) "</title>")
@@ -113,22 +143,25 @@
                       "\" width=\"390\" height=\"" (str h-int) "\" role=\"img\" aria-label=\"" (xesc title) "\">")))
          (body (emit-rows rows y0 stride max-v fmt-fn dark? head))
          (foot (cons "</svg>\n"
-                 (cons (cat "  <text x=\"193.0\" y=\"" (fmt-f1 (f64+ badge-y 17.5))
-                            "\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\""
-                            bfg "\">" (xesc badge) "</text>")
-                   (cons (cat "  <rect x=\"16.0\" y=\"" (fmt-f1 badge-y)
-                              "\" width=\"354.0\" height=\"26\" rx=\"4\" fill=\"" bbg
-                              "\" stroke=\"" bstr "\" stroke-width=\"0.8\"/>")
-                         body)))))
+                     (cons (cat "  <text x=\"193.0\" y=\"" (fmt-f1 (f64+ badge-y 19.5))
+                                "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+                                bfg "\">" (xesc badge) "</text>")
+                           (cons (cat "  <rect x=\"16.0\" y=\"" (fmt-f1 badge-y)
+                                      "\" width=\"354.0\" height=\"30.0\" rx=\"6\" fill=\"" bbg
+                                      "\" stroke=\"" bstr "\" stroke-width=\"0.9\"/>")
+                                 body)))))
     (string-join (reverse foot) "\n")))
 
+;; Produces the (light . dark) output path/content pair for one AlienBrowser chart stem.
 (def- pair-entry (out-dir stem title sub desc rows fmt-fn badge)
   (list
     (cons (sh/path-join out-dir (cat stem "-light.svg")) (render-card title sub desc rows fmt-fn badge nil))
     (cons (sh/path-join out-dir (cat stem "-dark.svg")) (render-card title sub desc rows fmt-fn badge t))))
 
+;; Builds all 8 equal-height AlienBrowser responsive Light/Dark SVGs from parsed bench/browser/results.json.
 (def- build-all (out-dir data)
-  (let* ((eng (mget data "engines"))
+  (let* ((sep (cat " " (u-mdot) " "))
+         (eng (mget data "engines"))
          (avl (mget data "aml_vs_legacy"))
          (pf (mget eng "paint_full_720p_us"))
          (tr (mget eng "tab_recycle_us"))
@@ -144,7 +177,7 @@
                   (vec "Node.js (V8)" (jnum pf "node_v8") "#4f46e5" "#818cf8" nil nil "")))
          (rows2 (list
                   (vec ".amlb Parse+Audit" (jnum pa "amlb") "#0f766e" "#2dd4bf" nil t "")
-                  (vec ".aml Parse+Audit" (jnum pa "aml") "#0d9488" "#5eead4" nil t "")
+                  (vec ".aml Parse+Audit" (jnum pa "aml") "#14b8a6" "#5eead4" nil t "")
                   (vec "HTML5+CSS4 Parse" (jnum pa "legacy_html5_css4") "#4f46e5" "#818cf8" nil nil "")
                   (vec ".amlb Cold 720p" (jnum cf "amlb") "#0f766e" "#2dd4bf" nil t "")
                   (vec "Legacy Cold 720p" (jnum cf "legacy_html5_css4") "#b45309" "#f59e0b" nil nil "")))
@@ -157,7 +190,6 @@
          (v-al-p (jnum pf "alien"))
          (v-c-p (jnum pf "c_o3"))
          (v-rs-p (jnum pf "rust_o3"))
-         (v-v8-p (jnum pf "node_v8"))
          (v-amlb-pa (jnum pa "amlb"))
          (v-leg-pa (jnum pa "legacy_html5_css4"))
          (v-amlb-cf (jnum cf "amlb"))
@@ -168,46 +200,47 @@
          (v-amlv1 (jnum rx "alien_amlv1"))
          (v-jbc (jnum rx "alien_js_jbc"))
          (v-ast (jnum rx "alien_js_ast"))
-         (b1 (cat "#1: " (fmt-f1 (f64/ v-c-p v-al-p)) "x C11 | "
-                  (fmt-f1 (f64/ v-rs-p v-al-p)) "x Rust | Tile " (fmt-us (jnum dt "alien"))))
-         (b2 (cat ".amlb v2: " (fmt-f1 (f64/ v-leg-pa v-amlb-pa)) "x parse | "
+         (b1 (cat "#1: " (fmt-f1 (f64/ v-c-p v-al-p)) "x C11" sep (fmt-f1 (f64/ v-rs-p v-al-p))
+                  "x Rust" sep "Tile " (fmt-us (jnum dt "alien"))))
+         (b2 (cat ".amlb v2: " (fmt-f1 (f64/ v-leg-pa v-amlb-pa)) "x parse" sep
                   (fmt-f1 (f64/ v-leg-cf v-amlb-cf)) "x cold 720p"))
-         (b3 (cat "#1: " (fmt-f1 (f64/ v-bn-tr v-al-tr)) "x Bun | "
+         (b3 (cat "#1: " (fmt-f1 (f64/ v-bn-tr v-al-tr)) "x Bun" sep
                   (fmt-f1 (f64/ v-rs-tr v-al-tr)) "x Rust"))
-         (b4 (cat "#1 vs VMs (" (fmt-ns v-amlv1) ") | JBC "
+         (b4 (cat "#1 vs VMs (" (fmt-ns v-amlv1) ")" sep "JBC "
                   (fmt-f1 (f64/ v-ast v-jbc)) "x over AST"))
          (ast-note (cat (str (f64->int (f64+ (f64/ v-ast v-amlv1) 0.5)))
                         "x slower than AMLV1 (outlier)")))
     (append
       (pair-entry out-dir "browser-1"
         "AlienBrowser: 720p Full-Fidelity Paint"
-        "Linear scale | Lower is better | Rounded + glyphs"
+        (cat "Linear scale" sep "Lower is better" sep "Rounded + glyphs")
         "200-card 1280x720 RGBA paint across AlienBrowser, C11, Rust, Bun, and Node.js."
         rows1 fmt-us b1)
       (append
         (pair-entry out-dir "browser-2"
           "AlienBrowser: AML vs Legacy Pipeline"
-          "Linear scale | Lower is better | 200-card page"
+          (cat "Linear scale" sep "Lower is better" sep "200-card page")
           "AML binary (.amlb) and text (.aml) vs Legacy HTML5+CSS4 parse, audit, and cold 720p first frame."
           rows2 fmt-us b2)
         (append
           (pair-entry out-dir "browser-3"
             "AlienBrowser: Tab Isolation Recycle"
-            "Linear scale | Lower is better | Crash/respawn"
+            (cat "Linear scale" sep "Lower is better" sep "Crash/respawn")
             "20-domain AlienOS DRAIN_SLOT recycle vs Bun/Node VM contexts and C/Rust OS processes."
             rows3 fmt-us b3)
           (pair-entry out-dir "browser-4"
-            "AlienBrowser: Sandboxed Reactive Update"
-            "Linear scale | Lower is better | AST text outlier"
+            "AlienBrowser: Sandboxed Reactivity"
+            (cat "Linear scale" sep "Lower is better" sep "AST text outlier")
             "Transactional AMLV1 click vs Node V8, Bun JSC, and Alien Legacy JS JBC vs AST."
             (list
               (vec "Alien AML (AMLV1)" v-amlv1 "#0f766e" "#2dd4bf" nil t "")
               (vec "Node.js (V8)" (jnum rx "node_v8") "#4f46e5" "#818cf8" nil nil "")
               (vec "Bun (JSC)" (jnum rx "bun_jsc") "#0284c7" "#38bdf8" nil nil "")
-              (vec "Legacy JS (JBC)" v-jbc "#0d9488" "#5eead4" nil t "")
+              (vec "Legacy JS (JBC)" v-jbc "#14b8a6" "#5eead4" nil t "")
               (vec "Legacy JS (AST)" v-ast "#be185d" "#f472b6" t nil ast-note))
             fmt-ns b4))))))
 
+;; Writes every generated SVG pair to disk, or errors on stale files when check? is true.
 (def- check-or-write (pairs check?) (!fs-ro !fs-rw)
   (if (null pairs)
     0
@@ -222,9 +255,14 @@
         (let ((_ (write-file path content)))
           (check-or-write (cdr pairs) check?))))))
 
+;; Tests whether CLI argument list xs contains exact string target.
 (def- has-arg? (xs target)
-  (cond ((null xs) nil) ((equal (car xs) target) t) (t (has-arg? (cdr xs) target))))
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) target) t)
+    (t (has-arg? (cdr xs) target))))
 
+;; CLI entrypoint generating or verifying all 8 AlienBrowser responsive Light/Dark SVGs.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw)
   (let* ((args (sys-argv))
          (check? (has-arg? args "--check"))
