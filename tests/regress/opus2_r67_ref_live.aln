@@ -1,0 +1,417 @@
+;; regress: modes=o1,noa64
+;; Opus-2 R67 live gate for the R66 findings, at every tier: -O1, and -O1, -O2, GC64K and AArch64 (qemu) under
+;; `--check-contracts`, then alien-eval without and with `--check-contracts`. The regress harness passes no flags, so
+;; this case drives `./build/alien` and `./build/alien-eval` itself:
+;; - R66 HIGH-1: a module beside any `defmacro`, and a `defun`-only unit, still run the refinement desugaring.
+;; - R66 HIGH-2: alien-eval conjoins the predicate of a refined head of a two-element `-> (T pred)` return (an inline
+;;   spec or a nullable `(? ...)` included, on trait methods too) and walks that head's spec in its static checks.
+;; - R66 HIGH-3: alien-eval skips a capability clause before `ensures`, which keeps `result`, and reads a lambda's
+;;   leading `(ensures ...)` as a call.
+;; - R66 HIGH-4: module rewriting qualifies a module helper in a macro template's `(? spec)`, one-slot `(values spec)`
+;;   and `((spec) pred)` returns, and keeps parameters and `result` in scope in a compound `(T pred)` head.
+;; - R66 MED-1: a module trait's required method return `(T pred)` is qualified as its impls' returns are.
+;; - R66 MED-2: a typed `let` / `let*` / `par-let` binder is in scope for its own spec in modules and module macros.
+
+;; Case table: a name, a program and seven expectations, one per tier (O1, O1+CC, O2+CC, GC64K+CC, AArch64+CC,
+;; alien-eval, alien-eval+CC). `=V` is a whole output line, `*` is not checked (alien-eval models no lambda guard), `A||B`
+;; accepts either substring, and anything else is a substring of the output.
+(def- r67-cases () -> (list (list str))
+  (append (r67-high1-cases) (append (r67-high2-cases) (append (r67-high3-cases) (r67-mod-cases)))))
+
+;; R66 HIGH-1 programs: the desugaring runs beside a `defmacro` and in a `defun`-only unit.
+(def- r67-high1-cases () -> (list (list str))
+  (list
+    (list "high1-mod-macro-ok"
+      "(defmacro noop (x) x)
+(module m
+  (export f)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (def f ((x (? (i64 p (pos-p p))))) -> (? i64) x))
+(import m)
+(def main () -> (? i64) (m/f (noop 5)))"
+      "=5" "=5" "=5" "=5"
+      "=5" "=5" "=5")
+    (list "high1-mod-macro-param"
+      "(defmacro noop (x) x)
+(module m
+  (export f)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (def f ((x (? (i64 p (pos-p p))))) -> (? i64) x))
+(import m)
+(def main () -> (? i64) (m/f (noop -5)))"
+      "=-5" "Contract violation: requires in m/f" "Contract violation: requires in m/f" "Contract violation: requires in m/f"
+      "Contract violation: requires in m/f" "=-5" "Contract violation (requires) in m/f")
+    (list "high1-mod-macro-values"
+      "(defmacro noop (x) x)
+(module m
+  (export g)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (def g ((x i64)) -> (values (i64 p (pos-p p)) i64) (values x 1)))
+(import m)
+(def main () -> i64 (mv-let (a b) (m/g (noop -2)) a))"
+      "=-2" "Contract violation: ensures in m/g" "Contract violation: ensures in m/g" "Contract violation: ensures in m/g"
+      "Contract violation: ensures in m/g" "=-2" "Contract violation (ensures) in m/g")
+    (list "high1-mod-macro-lam"
+      "(defmacro noop (x) x)
+(module m
+  (export h)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (def h ((x i64)) -> i64 (funcall (lambda ((a (i64 p (pos-p p)))) -> i64 a) x)))
+(import m)
+(def main () -> i64 (m/h (noop -3)))"
+      "lambda parameter a failed refinement check" "lambda parameter a failed refinement check"
+      "lambda parameter a failed refinement check" "lambda parameter a failed refinement check"
+      "lambda parameter a failed refinement check" "*" "*")
+    (list "high1-defun-mvlet"
+      "(defun main () -> i64
+  (mv-let ((a (i64 p (> p 0))) b) (values -5 1) a))"
+      "=-5" "mv-let binder a failed refinement check" "mv-let binder a failed refinement check"
+      "mv-let binder a failed refinement check" "mv-let binder a failed refinement check"
+      "=-5" "Contract violation (mv-let) in mv-let")
+    (list "high1-defun-ret"
+      "(defun f ((x i64)) -> (i64 r (> r 0)) x)
+(defun main () -> i64 (f -5))"
+      "=-5" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-5" "Contract violation (ensures) in f")
+    (list "high1-defun-param"
+      "(defun f ((x (i64 p (> p 0)))) -> i64 x)
+(defun main () -> i64 (f -5))"
+      "=-5" "Contract violation: requires in f" "Contract violation: requires in f" "Contract violation: requires in f"
+      "Contract violation: requires in f" "=-5" "Contract violation (requires) in f")))
+
+;; R66 HIGH-2 programs: the refined head of a two-element return in alien-eval.
+(def- r67-high2-cases () -> (list (list str))
+  (list
+    (list "high2-ret2-spec"
+      "(def f ((x i64)) -> ((i64 q (> q 0)) (< result 10)) x)
+(def main () -> i64 (f -5))"
+      "=-5" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-5" "Contract violation (ensures) in f")
+    (list "high2-ret2-opt-alias"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((x (? i64))) -> ((? Even) (or (null result) (< result 10))) x)
+(def main () -> (? i64) (f 3))"
+      "=3" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=3" "Contract violation (ensures) in f")
+    (list "high2-ret2-opt-spec"
+      "(def f ((x (? i64))) -> ((? (i64 q (> q 0))) (or (null result) (< result 10))) x)
+(def main () -> (? i64) (f -5))"
+      "=-5" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-5" "Contract violation (ensures) in f")
+    (list "high2-ret2-result-pred"
+      "(def f ((x i64)) -> ((i64 q (> q 0)) result) x)
+(def main () -> i64 (f -5))"
+      "=-5" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-5" "Contract violation (ensures) in f")
+    (list "high2-trait-ret2-opt-alias"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(trait (C a) (g ((x a) (y i64)) -> ((? Even) (or (null result) (< result 10)))))
+(impl (C i64) (def g ((x i64) (y i64)) -> ((? Even) (or (null result) (< result 10))) y))
+(def main () -> (? i64) (g 0 3))"
+      "=3" "Contract violation: ensures in __xat_impl_c_i64_g" "Contract violation: ensures in __xat_impl_c_i64_g"
+      "Contract violation: ensures in __xat_impl_c_i64_g" "Contract violation: ensures in __xat_impl_c_i64_g"
+      "=3" "Contract violation (ensures) in g")
+    (list "high2-trait-ret2-spec"
+      "(trait (C a) (g ((x a) (y i64)) -> ((i64 q (> q 0)) (< result 10))))
+(impl (C i64) (def g ((x i64) (y i64)) -> ((i64 q (> q 0)) (< result 10)) y))
+(def main () -> i64 (g 0 -5))"
+      "=-5" "Contract violation: ensures in __xat_impl_c_i64_g" "Contract violation: ensures in __xat_impl_c_i64_g"
+      "Contract violation: ensures in __xat_impl_c_i64_g" "Contract violation: ensures in __xat_impl_c_i64_g"
+      "=-5" "Contract violation (ensures) in g")
+    (list "high2-ret2-hyg"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((even-p (fn (i64) bool)) (x i64)) -> ((i64 q (= (let (((w Even) q)) w) q)) (> result 0)) x)
+(def main () -> i64 (f (lambda ((z i64)) -> bool t) 3))"
+      "let binder w calls even-p, which a local binding" "let binder w calls even-p, which a local binding"
+      "let binder w calls even-p, which a local binding" "let binder w calls even-p, which a local binding"
+      "let binder w calls even-p, which a local binding" "let binder w calls even-p, which a local binding"
+      "let binder w calls even-p, which a local binding")
+    (list "high2-ret2-tp"
+      "(def (f E) ((x i64)) -> ((i64 q (= (let (((b (i64 E (> E 0))) q)) b) q)) (> result 0)) x)
+(def main () -> i64 (f 5))"
+      "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2"
+      "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2"
+      "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2"
+      "Type i64 expects 0 type arguments, got 2")
+    (list "high2-ret2-nested-ok"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((x i64)) -> ((i64 q (= (let (((w Even) q)) w) q)) (> result 0)) x)
+(def main () -> i64 (f 3))"
+      "=3" "let binder w failed refinement check" "let binder w failed refinement check" "let binder w failed refinement check"
+      "let binder w failed refinement check" "=3" "Contract violation (let) in let")))
+
+;; R66 HIGH-3 programs: capability clauses before contracts, and a lambda's local `ensures`, in alien-eval.
+(def- r67-high3-cases () -> (list (list str))
+  (list
+    (list "high3-cap-ensures"
+      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type R (i64 p (result p)))
+(def f ((x i64)) -> (fn (i64) bool) !io
+  (ensures (= (let (((w R) x)) w) x))
+  (lambda ((z i64)) -> bool t))
+(def main () -> i64 (progn (f 3) 99))"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding")
+    (list "high3-caplist-ensures"
+      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type R (i64 p (result p)))
+(def f ((x i64)) -> (fn (i64) bool) (!io)
+  (ensures (= (let (((w R) x)) w) x))
+  (lambda ((z i64)) -> bool t))
+(def main () -> i64 (progn (f 3) 99))"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding")
+    (list "high3-trait-cap-ensures"
+      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type R (i64 p (result p)))
+(trait (C a)
+  (m ((x a) (y i64)) -> (fn (i64) bool) !io
+    (ensures (= (let (((w R) y)) w) y))))
+(impl (C i64)
+  (def m ((x i64) (y i64)) -> (fn (i64) bool) !io (lambda ((z i64)) -> bool t)))
+(def main () -> i64 (progn (m 0 3) 99))"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding" "let binder w calls result, which a local binding"
+      "let binder w calls result, which a local binding")
+    (list "high3-lam-ensures-call"
+      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type R (i64 p (result p)))
+(def f ((ensures (fn (i64) i64)) (x i64)) -> i64
+  (funcall (lambda ((y i64)) -> i64
+    (ensures (let (((w R) y)) w))
+    y) x))
+(def main () -> i64 (f (lambda ((z i64)) -> i64 z) 4))"
+      "=4" "=4" "=4" "=4"
+      "=4" "=4" "=4")
+    (list "high3-cap-ensures-ok"
+      "(def f ((x i64)) -> i64 !io
+  (ensures (> result 0))
+  x)
+(def main () -> i64 (f -3))"
+      "=-3" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-3" "Contract violation (ensures) in f")))
+
+;; R66 HIGH-4, MED-1 and MED-2 programs: module and module-macro rewriting.
+(def- r67-mod-cases () -> (list (list str))
+  (append (r67-tpl-cases) (r67-modrw-cases)))
+
+;; Module macro templates emitting refined returns (R66 HIGH-4).
+(def- r67-tpl-cases () -> (list (list str))
+  (list
+    (list "high4-tpl-opt-ret"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm)
+    `(def ,nm ((x i64)) -> (? (i64 p (pos-p p))) x)))
+(import m :as ma)
+(ma/mk f)
+(def main () -> (? i64) (f -5))"
+      "=-5" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-5" "Contract violation (ensures) in f")
+    (list "high4-tpl-opt-ret-unbound"
+      "(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm)
+    `(def ,nm ((x i64)) -> (? (i64 p (pos-p p))) x)))
+(import m :as ma)
+(ma/mk f)
+(def main () -> (? i64) (f 5))"
+      "=5" "=5" "=5" "=5"
+      "=5" "=5" "=5")
+    (list "high4-tpl-values1-ret"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm)
+    `(def ,nm ((x i64)) -> (values (i64 p (pos-p p))) x)))
+(import m :as ma)
+(ma/mk f)
+(def main () -> i64 (f -5))"
+      "=-5" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-5" "Contract violation (ensures) in f")
+    (list "high4-tpl-ret2"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm)
+    `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) (< result 10)) x)))
+(import m :as ma)
+(ma/mk f)
+(def main () -> i64 (f -5))"
+      "=-5" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-5" "Contract violation (ensures) in f")
+    (list "high4-tpl-ret2-unbound"
+      "(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm)
+    `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) (< result 10)) x)))
+(import m :as ma)
+(ma/mk f)
+(def main () -> i64 (f 5))"
+      "=5" "=5" "=5" "=5"
+      "=5" "=5" "=5")
+    (list "high4-tpl-ret2-opt"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export mk pos-p)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (defmacro mk (nm)
+    `(def ,nm ((x (? i64))) -> ((? (i64 p (pos-p p))) (or (null result) (< result 10))) x)))
+(import m :as ma)
+(ma/mk f)
+(def main () -> (? i64) (f -5))"
+      "=-5" "Contract violation: ensures in f" "Contract violation: ensures in f" "Contract violation: ensures in f"
+      "Contract violation: ensures in f" "=-5" "Contract violation (ensures) in f")
+    (list "med2-tpl-let-self"
+      "(module m
+  (export mk)
+  (def- lim ((x i64)) -> bool (= x 999))
+  (defmacro mk (nm)
+    `(def ,nm ((x i64)) -> i64
+       (let* ((y x) ((lim (i64 p (= p lim))) y))
+         lim))))
+(import m :as ma)
+(ma/mk f)
+(def main () -> i64 (f 5))"
+      "=5" "=5" "=5" "=5"
+      "=5" "=5" "=5")))
+
+;; Module definitions and traits (R66 HIGH-4, MED-1, MED-2).
+(def- r67-modrw-cases () -> (list (list str))
+  (list
+    (list "high4-mod-ret2-param"
+      "(module m
+  (export f g)
+  (def- lim ((x i64)) -> bool (= x 999))
+  (def f ((lim (fn (i64) bool)) (x i64)) -> ((i64 p (funcall lim p)) (< result 10)) x)
+  (def g ((lim (fn (i64) bool)) (x (? i64))) -> ((? (i64 p (funcall lim p))) (or (null result) (< result 10))) x))
+(import m)
+(def main () -> i64
+  (let ((pos (lambda ((z i64)) -> bool (> z 0))))
+    (let ((b (m/g pos 4)))
+      (+ (m/f pos 5) (if (null b) 0 b)))))"
+      "=9" "=9" "=9" "=9"
+      "=9" "=9" "=9")
+    (list "high4-mod-ret2-result"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export f)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (def f ((x i64)) -> ((i64 p (pos-p p)) result) x))
+(import m)
+(def main () -> i64 (m/f -5))"
+      "=-5" "Contract violation: ensures in m/f" "Contract violation: ensures in m/f" "Contract violation: ensures in m/f"
+      "Contract violation: ensures in m/f" "=-5" "Contract violation (ensures) in m/f")
+    (list "med1-mod-trait-ret2"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export C g)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (trait (C a)
+    (g ((x a) (y i64)) -> (i64 (pos-p result))))
+  (impl (C i64)
+    (def g ((x i64) (y i64)) -> (i64 (pos-p result)) y)))
+(import m)
+(def main () -> i64 (m/g 0 -5))"
+      "=-5" "Contract violation: ensures in __xat_impl_" "Contract violation: ensures in __xat_impl_"
+      "Contract violation: ensures in __xat_impl_" "Contract violation: ensures in __xat_impl_"
+      "=-5" "Contract violation (ensures) in m/g")
+    (list "med1-mod-trait-spec2"
+      "(def pos-p ((x i64)) -> bool t)
+(module m
+  (export C g)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (trait (C a)
+    (g ((x a) (y i64)) -> ((i64 q (pos-p q)) (< result 10))))
+  (impl (C i64)
+    (def g ((x i64) (y i64)) -> ((i64 q (pos-p q)) (< result 10)) y)))
+(import m)
+(def main () -> i64 (m/g 0 -5))"
+      "=-5" "Contract violation: ensures in __xat_impl_" "Contract violation: ensures in __xat_impl_"
+      "Contract violation: ensures in __xat_impl_" "Contract violation: ensures in __xat_impl_"
+      "=-5" "Contract violation (ensures) in m/g")
+    (list "med2-mod-let-self"
+      "(module m
+  (export f)
+  (def- lim ((x i64)) -> bool (= x 999))
+  (def f ((x i64)) -> i64
+    (+ (let (((lim (i64 p (= p lim))) x)) lim)
+       (let* (((lim (i64 p (= p lim))) x)) lim)
+       (par-let (((lim (i64 p (= p lim))) x)) lim))))
+(import m)
+(def main () -> i64 (m/f 5))"
+      "=15" "=15" "=15" "=15"
+      "=15" "=15" "=15")))
+
+;; stdout plus stderr of one subprocess run.
+(def- r67-out ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; The command line of tier `i` (see `r67-cases`) on the program at `p`.
+(def- r67-argv ((i i64) (p str)) -> (list str)
+  (cond
+    ((fx= i 0) (list "./build/alien" "--file" p "--run" "main"))
+    ((fx= i 1) (list "./build/alien" "--file" p "--check-contracts" "--run" "main"))
+    ((fx= i 2) (list "./build/alien" "--file" p "-O2" "--check-contracts" "--run" "main"))
+    ((fx= i 3) (list "./build/alien" "--file" p "--gc-size" "65536" "--check-contracts" "--run" "main"))
+    ((fx= i 4) (list "./build/alien" "--file" p "--target" "aarch64-linux" "-O2" "--check-contracts" "--run" "main"))
+    ((fx= i 5) (list "./build/alien-eval" "--eval-file" p "--call" "main"))
+    (t (list "./build/alien-eval" "--check-contracts" "--eval-file" p "--call" "main"))))
+
+;; True when `needle` occurs in `hay`.
+(def- r67-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when the output `out` of one tier meets its expectation `e` (see `r67-cases`).
+(def- r67-meets-p ((out str) (e str)) -> bool
+  (let ((k (string-find e "||" 0)))
+    (cond
+      ((equal e "*") t)
+      ((and (> (len e) 0) (string-eq-at e 0 "=")) (r67-has (cat "\n" out) (cat "\n" (cat (sub e 1 (len e)) "\n"))))
+      ((< k 0) (r67-has out e))
+      (t (or (r67-has out (sub e 0 k)) (r67-has out (sub e (+ k 2) (len e))))))))
+
+;; True when `qemu-aarch64` is on the host, so the AArch64 tier runs instead of a reported skip.
+(def- r67-qemu-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 >/dev/null 2>&1") "")) 0))
+
+;; Labels `name/T<i>` of the tiers from `i` on of one case whose output misses its expectation, pushed onto `acc`.
+(def- r67-tier-fails ((c (list str)) (p str) (q bool) (i i64) (acc (list str))) -> (list str) (!io !fs !exec)
+  (cond
+    ((fx> i 6) acc)
+    ((or (and (fx= i 4) (not q)) (equal (nth (+ i 2) c) "*")) (r67-tier-fails c p q (+ i 1) acc))
+    ((r67-meets-p (r67-out (r67-argv i p)) (nth (+ i 2) c)) (r67-tier-fails c p q (+ i 1) acc))
+    (t (r67-tier-fails c p q (+ i 1) (cons (cat (car c) (cat "/T" (str i))) acc)))))
+
+;; Every failing `name/T<i>` label of the cases `cs`, each program written to `p` before its tiers run.
+(def- r67-all-fails ((cs (list (list str))) (p str) (q bool) (acc (list str))) -> (list str) (!io !fs !exec)
+  (if (null cs)
+    (reverse acc)
+    (let ((_w (write-file p (nth 1 (car cs)))))
+      (r67-all-fails (cdr cs) p q (r67-tier-fails (car cs) p q 0 acc)))))
+
+;; Runs every case at every tier and returns `(all-passed failing-labels)`.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((stamp (str (sys-time-ns)))
+         (p (cat "/tmp/alien_opus2_r67_live_" (cat stamp ".aln")))
+         (q (r67-qemu-p))
+         (_sk (if q t (print "[SKIP] opus2_r67_ref_live AArch64 tier: qemu-aarch64 not found")))
+         (fails (r67-all-fails (r67-cases) p q nil))
+         (_r (xa-try (lambda () (sys-unlink p)))))
+    (list (null fails) fails)))

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R67 (R66 HIGH-3): an `ensures` clause after a capability annotation still sees `result`, so a typed `let` in it
+;; calling the function `result` is rejected; alien-eval stopped its clause walk at `!io` and, under
+;; `--check-contracts`, called the returned closure instead, waiving `R` on an odd 3.
+(def result ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type R (i64 p (result p)))
+(def f ((x i64)) -> (fn (i64) bool) !io
+  (ensures (= (let (((w R) x)) w) x))
+  (lambda ((z i64)) -> bool t))
+(def main () -> i64 (progn (f 3) 99))

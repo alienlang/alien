@@ -52,10 +52,15 @@
        (sc 1 0)"
       "Contract violation (requires) in sc: (> y 0)" (xae-make-env-ct))
     (xae-assert-run "t11-fix-impl-ret-refinement"
+      "(trait (Sc a) (sc ((x a)) -> (i64 (>= result 0))))
+       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))
+       (sc 1)"
+      7 (xae-make-env-ct))
+    (xae-assert-err-msg "t11-fix-impl-ret-refinement-sig"
       "(trait (Sc a) (sc ((x a)) -> i64))
        (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))
        (sc 1)"
-      7 (xae-make-env-ct))))
+      "Impl error: method sc of trait sc for i64 must return i64" (xae-make-env-ct))))
 
 ;; Suite 17 part 1: the `int` and `num` runtime guards on def parameters and returns, with their error wording.
 (def xae-test-t11-num () (!io !fs !net !exec !actors !jit !try)
