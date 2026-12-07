@@ -594,6 +594,157 @@
       (chk "seal-trailing-chunk-bytes-rejected" (match bad-trail ((res/Err _) t) (_ nil)))
       (chk "seal-20-digit-session-no-overflow" (match (sess/session-cookie-open cc cval-big 1700000100) ((res/Err _) t) (_ nil))))))
 
+;; Model with ordered FK column used to verify negative-PK SubPreloadByFk ReadCache isolation.
+(mdl/defmodel P6NegChild
+  (:table-id 22)
+  (:pk id i64 :auto t :expose t)
+  (:col parent-id i64 :permit (create) :expose t :index :ordered)
+  (:col tag str :permit (create) :expose t))
+
+(mig/defmigration m-p6-neg-init (:version 1) (:schema-key "p6-neg:v1")
+  (:up (lambda ((tx db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+         (db/db-txn-create-table tx (p6negchild-schema)))))
+
+;; Minimal controller for keep-alive pipelining entropy uniqueness and Bearer empty-body checks.
+(ctl/defcontroller P6SealCtrl ((svc app/MvcServices))
+  (:action ping ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (ctl/render-json 200
+      (cat "{\"n\":\"" (wt/reqenv-nonce (mvc/mvcctx-env ctx))
+           "\",\"c\":\"" (mvc/ctx-csrf ctx)
+           "\",\"s\":\"" (mvc/sessiondata-sid (mvc/mvcctx-session ctx)) "\"}")))
+  (:action ok-json ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+    (ctl/render-json 200 "{\"ok\":true}")))
+
+(rt/defroutes p6-seal-routes ((svc app/MvcServices))
+  (:effects !io !actors !try !fs-ro !fs)
+  (:get "/ping" (P6SealCtrl ping) :as ping :format :json)
+  (:scope "/api" :format :json :auth :bearer
+    (:get "/items" (P6SealCtrl ok-json) :as list-items)
+    (:post "/items" (P6SealCtrl ok-json) :as create-item)))
+
+(app/defapp boot-p6-seal-app (:params ())
+  (:routes p6-seal-routes p6-seal-routes-dispatch)
+  (:dev-ephemeral-secret t)
+  (:acceptors 1))
+
+;; Read one HTTP/1.1 response with Content-Length framing, returning (resp . leftover).
+(def- p6-read-h1-resp ((fd i64) (buf str)) -> (pair str str) !io
+  (let ((hend (string-find buf "\r\n\r\n" 0)))
+    (if (fx< hend 0)
+      (let ((c (net/acr-tcp-read-opt fd 4096 2000)))
+        (if (or (null c) (equal c "")) (cons buf "") (p6-read-h1-resp fd (cat buf c))))
+      (let* ((head (sub buf 0 hend))
+             (clp (string-find head "content-length: " 0))
+             (cle (if (fx< clp 0) -1 (string-find head "\r\n" clp)))
+             (cl (if (fx< clp 0) 0
+                   (or (wt/parse-nonneg-i64-strict (sub head (fx+ clp 16) (if (fx< cle 0) hend cle))) 0)))
+             (need (fx+ (fx+ hend 4) cl)))
+        (if (fx>= (len buf) need)
+          (cons (sub buf 0 need) (sub buf need (len buf)))
+          (let ((c (net/acr-tcp-read-opt fd 4096 2000)))
+            (if (or (null c) (equal c "")) (cons buf "") (p6-read-h1-resp fd (cat buf c)))))))))
+
+;; Return HTTP response body substring after the CRLF-CRLF header terminator.
+(def- p6-resp-body ((resp str)) -> str
+  (let ((p (string-find resp "\r\n\r\n" 0)))
+    (if (fx< p 0) resp (sub resp (fx+ p 4) (len resp)))))
+
+;; Build a contiguous list [lo .. lo+n-1] for cache-key cap regression checks.
+(def- p6-iota ((lo i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc) (p6-iota (fx+ lo 1) (fx- n 1) (cons lo acc))))
+
+;; Verify keep-alive pipelining in serve-ka-held-arena never replays outer CSPRNG entropy (nonce, CSRF, SID).
+(def- test-p6b-ka-pipelined-entropy () -> bool (!io !actors !try !fs-ro !fs)
+  (match (boot-p6-seal-app)
+    ((res/Err e) (error (cat "p6-seal-app boot failed: " e)))
+    ((res/Ok h)
+     (let* ((port (app/mvc-app-port h))
+            (req-s (cat "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: keep-alive\r\n\r\n"))
+            (fd (net/acr-tcp-connect "127.0.0.1" port 2000))
+            (_w0 (net/acr-tcp-write-opt fd req-s 2000))
+            (p0 (p6-read-h1-resp fd ""))
+            (_w1 (net/acr-tcp-write-opt fd req-s 2000))
+            (p1 (p6-read-h1-resp fd (cdr p0)))
+            (_w2 (net/acr-tcp-write-opt fd req-s 2000))
+            (p2 (p6-read-h1-resp fd (cdr p1)))
+            (_w34 (net/acr-tcp-write-opt fd (cat req-s req-s) 2000))
+            (p3 (p6-read-h1-resp fd (cdr p2)))
+            (p4 (p6-read-h1-resp fd (cdr p3)))
+            (_w5 (net/acr-tcp-write-opt fd req-s 2000))
+            (p5 (p6-read-h1-resp fd (cdr p4)))
+            (b3 (p6-resp-body (car p3)))
+            (b4 (p6-resp-body (car p4)))
+            (b5 (p6-resp-body (car p5)))
+            (_cl (net/acr-tcp-close fd))
+            (_st (app/mvc-drain-stop h 3000)))
+       (and
+         (chk "seal-ka-pipe-b3-nonempty" (has-sub b3 "\"n\":\""))
+         (chk "seal-ka-pipe-b3-ne-b4" (not (equal b3 b4)))
+         (chk "seal-ka-pipe-b3-ne-b5-no-entropy-replay" (not (equal b3 b5)))
+         (chk "seal-ka-pipe-b4-ne-b5" (not (equal b4 b5))))))))
+
+;; Verify negative-PK SubPreloadByFk cache keys never collide and return exact rows from MvcRepo ReadCache.
+(def- test-p6b-neg-pk-cache-key () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((k-one (rf/read-cache-key-preload-fk 22 "_mvc_p6negchild_parent_id" (list -5) 200))
+         (k-two (rf/read-cache-key-preload-fk 22 "_mvc_p6negchild_parent_id" (list -5 100) 200))
+         (k-rng (rf/read-cache-key-preload-fk 22 "_mvc_p6negchild_parent_id" (list -5 -4 -3 -2 -1) 200))
+         (k-over (rf/read-cache-key-preload-fk 22 "_mvc_p6negchild_parent_id" (p6-iota -5 257 nil) 200))
+         (ddb0 (match (mig/disk-db-create "" "p6neg01234567890" (mig/DurableMemory) 100000) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb (car (mig/migrate-up! ddb0 (list (m-p6-neg-init)) 1700000000)))
+         (repo (match (mdl/mvc-repo-start ddb (list (p6negchild-table-meta)) 1 nil) ((res/Ok r) r) (_ (error "repo"))))
+         (_w (mdl/repo-write-batch-sync repo nil
+               (list (mdl/OpPutRow (p6negchild-table-id) (p6negchild->dbrow (make-p6negchild 0 -5 "n5" 1)) (p6negchild-table-id))
+                     (mdl/OpPutRow (p6negchild-table-id) (p6negchild->dbrow (make-p6negchild 0 100 "p100" 1)) (p6negchild-table-id)))))
+         (r1 (mdl/mvc__decode-packed-groups-chunks
+               (mdl/repo-read-packed-chunks repo 0 (mdl/SubPreloadByFk (p6negchild-table-id) "parent-id" (list -5) 200))
+               packed->p6negchild))
+         (r2 (mdl/mvc__decode-packed-groups-chunks
+               (mdl/repo-read-packed-chunks repo 0 (mdl/SubPreloadByFk (p6negchild-table-id) "parent-id" (list -5 100) 200))
+               packed->p6negchild))
+         (_st (mdl/mvc-repo-stop repo))
+         (m1 (match r1 ((res/Ok m) m) (_ (map))))
+         (m2 (match r2 ((res/Ok m) m) (_ (map)))))
+    (and
+      (chk "seal-neg-pk-key-distinct-pair" (not (equal k-one k-two)))
+      (chk "seal-neg-pk-key-distinct-range" (and (not (equal k-one k-rng)) (not (equal k-two k-rng))))
+      (chk "seal-neg-pk-overcap-uncacheable" (equal k-over ""))
+      (chk "seal-neg-pk-e2e-preload-isolated"
+        (and (fx= (len (get-or m1 -5 nil)) 1) (fx= (len (get-or m1 100 nil)) 0)
+             (fx= (len (get-or m2 -5 nil)) 1) (fx= (len (get-or m2 100 nil)) 1))))))
+
+;; Verify Bearer dispatch validates Content-Type consistently for both ReqEmpty and ReqBytes "".
+(def- test-p6b-bearer-empty-body-validation () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((key "0123456789abcdef0123456789abcdef")
+         (now 1700000000)
+         (prof (mw/make-jwtprofile (mw/PinHs256) key "iss1" "aud1" 900))
+         (tok (raw-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"u1\",\"iat\":1700000000,\"exp\":1700000500}"))
+         (ccfg (mw/make-cookiecfg "sid" "k1" (put (map) "k1" key) "" nil 3600 "Lax"))
+         (scfg (sess/make-sessioncfg ccfg key "http://localhost" 86400))
+         (dcfg (ctl/make-mvcdispatchcfg scfg 'session prof))
+         (tbl (match (p6-seal-routes) ((res/Ok r) r) (_ (error "rt"))))
+         (env (wt/make-reqenv now 1000 "nonce0123456789ab" nil "" ""))
+         (ent (match (mvc/mvc-entropy-make "0123456789abcdef" "0123456789abcdef" "0123456789abcdef0123456789abcdef")
+                ((res/Ok x) x) ((res/Err e) (error e))))
+         (auth-h (cons "authorization" (cat "Bearer " tok)))
+         (r-get (wt/make-webreq (wt/ProtoH1) "GET" "/api/items" "" "localhost" (list auth-h) #() (wt/ReqEmpty) "127.0.0.1:1" "" 0 ""))
+         (r-json-e (wt/make-webreq (wt/ProtoH1) "POST" "/api/items" "" "localhost"
+                     (list auth-h (cons "content-type" "application/json")) #() (wt/ReqEmpty) "127.0.0.1:1" "" 0 ""))
+         (r-json-b (wt/make-webreq (wt/ProtoH1) "POST" "/api/items" "" "localhost"
+                     (list auth-h (cons "content-type" "application/json")) #() (wt/ReqBytes "") "127.0.0.1:1" "" 0 ""))
+         (r-mp-e (wt/make-webreq (wt/ProtoH1) "POST" "/api/items" "" "localhost"
+                   (list auth-h (cons "content-type" "multipart/form-data")) #() (wt/ReqEmpty) "127.0.0.1:1" "" 0 ""))
+         (look (lambda ((_ mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr) (res/Ok (mvc/make-authuser 0 'none 0))))
+         (act (lambda ((_id i64) (_ctx mvc/MvcCtx)) -> mvc/MvcResp (ctl/render-json 200 "{\"ok\":true}")))
+         (st-get (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-get env ent "nonce0123456789ab" look act)))
+         (st-je (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-json-e env ent "nonce0123456789ab" look act)))
+         (st-jb (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-json-b env ent "nonce0123456789ab" look act)))
+         (st-me (wt/webresp-status (ctl/mvc-dispatch-pure dcfg tbl r-mp-e env ent "nonce0123456789ab" look act))))
+    (and
+      (chk "seal-bearer-get-empty-200" (fx= st-get 200))
+      (chk "seal-bearer-json-reqempty-400" (fx= st-je 400))
+      (chk "seal-bearer-json-reqbytes-empty-400" (fx= st-jb 400))
+      (chk "seal-bearer-bad-multipart-reqempty-400" (fx= st-me 400)))))
+
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (and
     (test-swar-escaping)
@@ -606,6 +757,9 @@
     (test-p6b-web-headers-csrf-jwt)
     (test-p6b-params-form-view-schema)
     (test-p6b-burst-chunks-and-norev)
-    (test-p6b-review-seals))
+    (test-p6b-review-seals)
+    (test-p6b-ka-pipelined-entropy)
+    (test-p6b-neg-pk-cache-key)
+    (test-p6b-bearer-empty-body-validation))
   (print "PASS mvc_p6_perf_test")
   42)
