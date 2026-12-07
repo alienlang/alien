@@ -6,6 +6,7 @@
 (import result :as res)
 (import exp.db.fts :as fts)
 (import exp.db.jsonb :as jb)
+(import exp.db.jsonb_gin :as jg)
 (import exp.db.vector :as vec)
 
 ;; 30-bit LCG matching bench_fts_oss.c bit-for-bit.
@@ -130,10 +131,10 @@
       (run-q3 idx vocab (fx+ q 1) nq (sum-res-ids res sink)))))
 
 ;; Run 1,000 JSONB GIN @> containment queries.
-(def- run-jq ((gin jb/JsonbGinIndex) (jqs (vec jb/Jsonb)) (q i64) (nq i64) (sink i64)) -> i64
+(def- run-jq ((gin jg/JsonbGinIdx) (jqs (vec jb/Jsonb)) (q i64) (nq i64) (sink i64)) -> i64
   (if (fx>= q nq)
     sink
-    (let ((res (jb/jsonb-gin-contains gin (vec-ref jqs q))))
+    (let ((res (jg/jsonb-gin-contains gin (vec-ref jqs q))))
       (run-jq gin jqs (fx+ q 1) nq (sum-ids res sink)))))
 
 ;; Run 500 Hybrid HNSW + BM25 RRF queries (10k docs x 128-d).
@@ -212,7 +213,7 @@
            (s3 (run-q3 idx vocab 0 500 s2))
            (d3 (ms-since t03))
            (t0jb (sys-time-ns))
-           (gin (jb/jsonb-gin-build jdocs))
+           (gin (jg/jsonb-gin-build jdocs))
            (djb (ms-since t0jb))
            (t0jq (sys-time-ns))
            (s4 (run-jq gin jqs 0 1000 s3))

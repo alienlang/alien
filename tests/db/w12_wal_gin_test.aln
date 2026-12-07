@@ -1,0 +1,207 @@
+;;; Build with --strict-types -O2 --lib-dir lib and run main.
+(import result :as res)
+(import exp.db.wal_fast :as w)
+(import exp.db.jsonb :as jb)
+(import exp.db.jsonb_gin :as gin)
+
+;; Turn a failing invariant into a nonzero process exit.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 0 (error msg)))
+
+;; Convert missing handles into a test failure.
+(def- must-open ((log (? w/WalFastLog))) -> w/WalFastLog
+  (if log log (error "cannot open fast WAL")))
+
+;; Commit distinct values without releasing the generation or breaking affine ownership.
+(def- fill ((log w/WalFastLog) (buf !u8-vec) (i i64) (n i64)) -> !u8-vec (!fs !fs-ro)
+  (if (fx= i n) buf
+    (fill log (w/wal-fast-put log buf i (fx- 0 i) (fx* i 17) (fxand i 3)) (fx+ i 1) n)))
+
+;; Check the full persisted payload, including signed values and zero key.
+(def- verify-rows ((log w/WalFastLog) (buf &u8-vec) (i i64) (n i64)) -> bool !fs-ro
+  (or (fx= i n)
+      (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get log buf i)
+        (and ok (fx= a (fx- 0 i)) (fx= b (fx* i 17)) (fx= c (fxand i 3))
+             (verify-rows log buf (fx+ i 1) n)))))
+
+;; Child acknowledges committed rows, then blocks without close, flush or checkpoint.
+(def kill-child ((dir str)) -> i64 (!io !fs !fs-ro)
+  (let* ((log (must-open (w/wal-fast-create dir 128 (w/FastUnbuffered))))
+         (buf (fill log (w/wal-fast-state log) 0 128))
+         (_ (check (verify-rows log buf 0 128) "child failed to commit"))
+         (_ack (print 90210)) (_wait (read-line)))
+    (error "child unexpectedly survived SIGKILL handshake")))
+
+;; Kill the exact child after its last successful write and recover all acknowledged rows.
+(def- kill-test ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cat "(\"" dir "\")"))
+         (h (proc-spawn (list "sh" "-c" "printf '%s\\n' \"$$\"; exec \"$@\"" "wal-child"
+                            (car (sys-argv)) "--call" "kill-child" "--args" args)))
+         (pid (proc-read-line h))
+         (ready (proc-read-line h))
+         (locked (if (equal ready "90210") (w/wal-fast-open dir 128 (w/FastUnbuffered)) nil))
+         (kill (if (and pid (fixnump (int pid)) (fx> (int pid) 1))
+                 (sys-exec (list "sh" "-c" "kill -KILL \"$1\"" "kill-wal" pid) "")
+                 (error "missing child pid")))
+         (rc (proc-wait h))
+         (_ (check (and (equal ready "90210") (not locked) (fx= (at kill 0) 0) (fx= rc 137))
+              "SIGKILL handshake or live LOCK exclusion failed"))
+         (log (must-open (w/wal-fast-open dir 128 (w/FastUnbuffered))))
+         (buf (w/wal-fast-state log))
+         (_v (check (verify-rows log buf 0 128) "SIGKILL lost a committed row")))
+    (check (fx= (w/wal-fast-close log buf) 0) "close after SIGKILL recovery failed")))
+
+;; Append bytes to simulate a torn write after the last acknowledged record.
+(def- append-tail ((dir str) (bytes str)) -> i64 (!fs !fs-ro)
+  (let* ((fd (fd-open (cat dir "/fast.adbw") 2 0))
+         (_ (check (fx>= fd 0) "cannot open tail fixture"))
+         (rc (fd-pwrite fd bytes (fd-size fd))) (_cl (fd-close fd)))
+    (check (fx= rc (len bytes)) "cannot append tail fixture")))
+
+;; Check that replay removes only the bad append and retains each acknowledged record.
+(def- replay-tail ((dir str) (bytes str)) -> i64 (!fs !fs-ro !try)
+  (let* ((_ (append-tail dir bytes)) (log (must-open (w/wal-fast-open dir 128 (w/FastUnbuffered))))
+         ((buf !u8-vec) (w/wal-fast-state log))
+         (_v (check (and (verify-rows log buf 0 128) (fx= (fd-size (w/walfastlog-fd log)) (fx+ 24 (fx* 128 48))))
+               "tail recovery changed prior records or retained torn bytes")))
+    (check (fx= (w/wal-fast-close log buf) 0) "tail replay close failed")))
+
+;; Check that generation replacement keeps the lock and preserves later synced appends across reopen.
+(def- checkpoint-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((old (must-open (w/wal-fast-open dir 129 (w/FastSync))))
+         ((buf !u8-vec) (w/wal-fast-state old))
+         (log (must-open (w/wal-fast-checkpoint old buf)))
+         (_alive (check (and (not (w/wal-fast-alive-p old)) (w/wal-fast-alive-p log)
+                             (fx< (w/wal-fast-abort old) 0) (not (w/wal-fast-open dir 129 (w/FastSync))))
+                   "checkpoint failed to fence old handle or dropped LOCK"))
+         ((next !u8-vec) (fill log (w/wal-fast-state log) 128 129))
+         (_p (check (fx= (fd-size (w/walfastlog-fd log)) (fx+ 24 (fx* 129 48))) "sync append missing on disk"))
+         (_cl (check (fx= (w/wal-fast-close log next) 0) "checkpoint generation close failed"))
+         (opened (must-open (w/wal-fast-open dir 129 (w/FastSync))))
+         (state (w/wal-fast-state opened))
+         (_v (check (verify-rows opened state 0 129) "bad checkpoint replay")))
+    (check (fx= (w/wal-fast-close opened state) 0) "sync close failed")))
+
+;; Force a checkpoint failure, then occupy the exact old WAL fd with an unrelated file.
+(def- victim-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((stale (must-open (w/wal-fast-open dir 129 (w/FastBuffered))))
+         (old-fd (w/walfastlog-fd stale))
+         ((state !u8-vec) (w/wal-fast-state stale))
+         (second (res/from-try (xa-try (lambda () -> i64 (len (w/wal-fast-state stale))))))
+         (_claim (match second ((res/Err _) 0) ((res/Ok _) (error "state could be claimed twice"))))
+         (_ (sys-mkdir (cat dir "/fast.adbw.tmp")))
+         (failed (w/wal-fast-checkpoint stale (w/wal-fast-put stale state 0 -3 4 -5)))
+         (_f (check (and (not failed) (not (w/wal-fast-alive-p stale))) "failed checkpoint did not fence generation"))
+         (path (cat dir "/victim")) (_w (write-file path "unrelated file"))
+         (guard (fd-open path 2 0)) (victim (fd-open path 2 0))
+         (_reuse (check (fx= victim old-fd) "test did not reproduce WAL fd reuse"))
+         (retry (res/from-try (xa-try (lambda () -> i64
+                     (len (w/wal-fast-put stale (u8-vec-make 32784 0) 0 1 2 3))))))
+         (_retry (match retry ((res/Err _) 0) ((res/Ok _) (error "stale handle accepted a write"))))
+         (_close (check (and (fx< (w/wal-fast-close stale (u8-vec-make 32784 0)) 0)
+                             (fx< (w/wal-fast-abort stale) 0)) "stale close succeeded"))
+         (_intact (check (and (fx= (fd-size victim) 14) (equal (fd-pread victim 14 0) "unrelated file"))
+                    "stale operation closed or overwrote the victim fd"))
+         (_v (fd-close victim)) (_g (fd-close guard))
+         (live (must-open (w/wal-fast-open dir 129 (w/FastUnbuffered))))
+         (buf (w/wal-fast-state live)))
+    (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get live buf 0)
+      (let ((_value (check (and ok (fx= a -3) (fx= b 4) (fx= c -5)) "checkpoint failure lost the prior flush")))
+        (check (fx= (w/wal-fast-close live buf) 0) "cannot close reopened victim test")))))
+
+;; Fail closed when corruption is inside the checkpoint rather than the append tail.
+(def- corrupt-checkpoint ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((fd (fd-open (cat dir "/fast.adbw") 2 0))
+         (_w (check (fx= (fd-pwrite fd "BAD!" 24) 4) "cannot corrupt checkpoint fixture"))
+         (_c (fd-close fd)))
+    (check (not (w/wal-fast-open dir 129 (w/FastUnbuffered))) "ignored checkpoint corruption")))
+
+;; Buffered mode persists complete batches only. The last 18 commits require a flush or close.
+(def- buffered-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((path (cat dir "/buffered")) (_m (sys-mkdir path))
+         (log (must-open (w/wal-fast-create path 700 (w/FastBuffered))))
+         ((buf !u8-vec) (fill log (w/wal-fast-state log) 0 700))
+         (_s (check (and (verify-rows log buf 0 700) (fx= (fd-size (w/walfastlog-fd log)) (fx+ 24 (fx* 682 48))))
+               "buffered WAL did not flush precisely the first full batch"))
+         (_a (check (fx= (w/wal-fast-abort log) 0) "buffered abort failed"))
+         (readback (must-open (w/wal-fast-open path 700 (w/FastSync))))
+         ((state !u8-vec) (w/wal-fast-state readback)))
+    (bind ((found bool) (_a i64) (_b i64) (_c i64)) (w/wal-fast-get readback state 699)
+      (let* ((_v (check (and (not found) (verify-rows readback state 0 682)) "buffered abort recovery mismatch"))
+             ((next !u8-vec) (w/wal-fast-put readback state 699 -1152921504606846976 1152921504606846975 -1))
+             (_cl (check (fx= (w/wal-fast-close readback next) 0) "buffered recovery close failed"))
+             (r (must-open (w/wal-fast-open path 700 (w/FastUnbuffered)))) (out (w/wal-fast-state r)))
+        (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get r out 699)
+          (let ((_edge (check (and ok (fx= a -1152921504606846976) (fx= b 1152921504606846975) (fx= c -1))
+                         "signed endpoints did not survive recovery")))
+            (check (fx= (w/wal-fast-close r out) 0) "buffered test final close failed")))))))
+
+;; Exercise the disk modes and failure cases in one private directory tree.
+(def- check-disk ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_ (kill-test dir))
+         (_s (replay-tail dir "partial torn record"))
+         (_c (replay-tail dir "012345678901234567890123456789012345678901234567"))
+         (_ck (checkpoint-test dir)) (_v (victim-test dir)) (_buf (buffered-test dir)))
+    (corrupt-checkpoint dir)))
+
+;; Parse fixture data exactly as a supplied document or needle would be parsed.
+(def- json ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s) ((res/Ok d) d) ((res/Err _) (error "bad JSON fixture"))))
+
+;; Scan the independent document map using only the JSONB containment oracle.
+(def- oracle ((docs (map i64 jb/Jsonb)) (ids (list i64)) (q jb/Jsonb) (acc (list i64))) -> (list i64)
+  (if (null ids) (reverse acc)
+    (let ((doc (get docs (car ids))))
+      (oracle docs (cdr ids) q (if (and doc (jb/jsonb-contains? doc q)) (cons (car ids) acc) acc)))))
+
+;; Include empty containers, nested arrays, signed zero, strings, booleans, nulls and correlation decoys.
+(def- query ((i i64)) -> jb/Jsonb
+  (json (case (fxmod i 13)
+    (0 "{}") (1 "[]") (2 "{\"a\":[]}") (3 "{\"a\":[{}]}")
+    (4 "{\"a\":[{\"k\":true,\"v\":1.0}]}") (5 "{\"a\":[[null]]}")
+    (6 "{\"n\":-0.0}") (7 "{\"n\":4611686018427387904.0}")
+    (8 "true") (9 "null") (10 "\"ok\"") (11 "{\"a\":{\"z\":false}}")
+    (else (cat "{\"user\":{\"id\":" (str (fxmod i 29)) "}}")))))
+
+;; Generate both matching values and documents where array predicates occur in different elements.
+(def- doc ((i i64)) -> jb/Jsonb
+  (json (case (fxmod i 11)
+    (0 "{}") (1 "[]") (2 "{\"a\":[{\"k\":true},{\"v\":1}]}")
+    (3 "{\"a\":[{\"k\":true,\"v\":1},{\"k\":true,\"v\":1}]}") (4 "{\"a\":[[null]]}")
+    (5 "{\"n\":0,\"a\":[]}") (6 "{\"n\":4611686018427387904}") (7 "[null,\"ok\",true]")
+    (8 "true") (9 "{\"a\":{\"z\":false}}")
+    (else (cat "{\"user\":{\"id\":" (str (fxmod i 29)) "}}")))))
+
+;; Compare exact ordered results after each edit and also confirm the old snapshot was not mutated.
+(def- mutate ((idx gin/JsonbGinIdx) (docs (map i64 jb/Jsonb)) (i i64)) -> i64
+  (if (fx= i 500) i
+    (let* ((id (fxmod (fx* i 17) 29)) (remove (fx= (fxmod i 3) 0)) (d (doc i))
+           (edited (if remove (gin/jsonb-gin-del idx id) (gin/jsonb-gin-put idx id d)))
+           (after (if remove (del docs id) (put docs id d))) (q (query i))
+           (_ (check (and (fx= (gin/jsonb-gin-doc-count edited) (len after))
+                          (equal (gin/jsonb-gin-contains edited q) (oracle after (map-keys after) q nil))
+                          (equal (gin/jsonb-gin-contains idx q) (oracle docs (map-keys docs) q nil)))
+                (cat "GIN oracle mismatch at edit " (str i)))))
+      (mutate edited after (fx+ i 1)))))
+
+;; Regression entrypoint that checks the opt-in index without performing disk I/O.
+(def gin-only () -> i64
+  (let* ((a (doc 3)) (b (doc 7)) (c (doc 10)) (idx (gin/jsonb-gin-build (vec a b c)))
+         (docs (put (put (put (map) 0 a) 1 b) 2 c)))
+    (mutate idx docs 0)))
+
+;; Use a private directory and clean it even when the disk suite fails an assertion.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien-w12-wal.XXXXXXXX") ""))
+         (raw (at mk 1))
+         (dir (if (and (fx= (at mk 0) 0) (fx> (len raw) 1)) (sub raw 0 (fx- (len raw) 1))
+                (error "mktemp failed")))
+         (disk (res/from-try (xa-try (lambda () -> i64 (check-disk dir)))))
+         (rm (sys-exec (list "rm" "-rf" "--" dir) "")))
+    (match disk
+      ((res/Err e) (error e))
+      ((res/Ok _)
+       (let* ((_cleanup (check (fx= (at rm 0) 0) "test directory cleanup failed"))
+              (n (gin-only)) (_v (check (fx= n 500) "GIN count mismatch"))
+              (_p (print "PASS: fast WAL SIGKILL, lifecycle, locking, CRC recovery, checkpoint, sync; 500 GIN oracle edits")))
+         0)))))
