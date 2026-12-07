@@ -912,7 +912,10 @@ func xavAmirStagedSlotsBadP(rslots XaiRslotsMap, lo int64, hi int64) bool {
 		return nil
 	} else if alTruthy(func() any {
 		v := xavRsGet(rslots, lo)
-		return ((!(v == nil)) && (!(alEq(v, alSym("nfx")))) && (!(alEq(v, alSym("fx")))))
+		return ((!(v == nil)) &&
+			(!(alEq(v, alSym("nfx")))) &&
+			(!(alEq(v, alSym("nfx-nil")))) &&
+			(!(alEq(v, alSym("fx")))))
 	}()) {
 		return true
 	} else {
@@ -2269,11 +2272,11 @@ func xavAmirClobSpillP(ins []any, c0 int64, rsp int64, framed bool, fpm XaiFpMap
 		}()))
 }
 
-// Advance the packed slot-13 word `cd` (xav-amir-mk-st: dead GPR mask, multi-value publication word, sticky
-// `'clob`-spill bit) across one non-call instruction, returning `cd` itself when nothing changed (the common case).
+// Advance the call-clobber fields of packed slot-13 word `cd` (bits 0..15 dead GPR mask, 16..19 multi-value publication
+// word, bit 20 sticky `'clob`-spill marker) across one non-call instruction while preserving R2-03 bits 21..55 untouched.
 func xavAmirClobDeadStep(ins []any, prevIns any, rsp int64, framed bool, rslots XaiRslotsMap, fpm XaiFpMap, cd int64, ubnds XaiIntIntMap, um int64, rmask int64, wmask int64) int64 {
 	op := alHead(ins)
-	if ((cd == 0) && (!((op == 71) || (op == 150)))) {
+	if (((cd & 2097151) == 0) && (!((op == 71) || (op == 150)))) {
 		return cd
 	} else {
 		c0 := xavCdDead(cd)
@@ -2285,7 +2288,7 @@ func xavAmirClobDeadStep(ins []any, prevIns any, rsp int64, framed bool, rslots 
 		if ((c1 == c0) && (mv1 == mv0) && (sp1 == (cd & 1048576))) {
 			return cd
 		} else {
-			return xavCdPack(c1, mv1, sp1)
+			return xavCdPack(c1, mv1, (sp1 | (cd & 144115188073758720)))
 		}
 	}
 }

@@ -9972,7 +9972,16 @@ xav_air_negative_tests() ->
             xav_air_neg_group_39(),
             xav_air_neg_group_40(),
             xav_air_neg_group_41(),
-            xav_air_neg_group_42()
+            xav_air_neg_group_42(),
+            xav_air_negative_tests_r2_03(),
+            xav_air_negative_tests_r2_03_sib_xmm(),
+            xav_air_negative_tests_r65_xmm(),
+            xav_air_negative_tests_r65_xpc_tc(),
+            xav_air_negative_tests_r67_tc(),
+            xav_air_negative_tests_r69_w10_ror(),
+            xav_air_negative_tests_r71_rmw_partial(),
+            xav_air_negative_tests_r73_low1_low2(),
+            xav_air_negative_tests_r75_low2()
         ],
         nil
     ).

@@ -612,35 +612,26 @@ def xa_obj_ir_insert_after(ir, pat, ins, acc):
         return xa_obj_ir_insert_after(tail(ir), pat, ins, cons(head(ir), acc))
 
 # Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
-# SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
-# main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+# Delegates tc-r15/Win64 and SysV stubs to `xa_be_x64.aln` helpers.
 def xa_obj_x64_standalone_cb_enter_ir(tc_r15_p):
     if al_truthy(tc_r15_p):
-        return [
-            [0, "rt_lib_enter"],
-            [16, 0, "rt_sa_main_tc"],
-            [10, 0, 0],
-            [5, "e", ".Lrt_sa_enter_fail"],
-            [16, 1, "rt_sa_main_sp_hi"],
-            [22, 4, 1],
-            [5, "ae", ".Lrt_sa_enter_fail"],
-            [2, 1, 0, 504],
-            [12, 1, 65536],
-            [5, "b", ".Lrt_sa_enter_ok"],
-            [22, 4, 1],
-            [5, "b", ".Lrt_sa_enter_fail"],
-            [0, ".Lrt_sa_enter_ok"],
-            [21],
-            [0, ".Lrt_sa_enter_fail"],
-            [4, 0, 0],
-            [21]
-        ]
+        return xa_be_x64_standalone_cb_enter_tcr15_ir()
     else:
-        return [[0, "rt_lib_enter"], [70, 0, 0], [1, 2, 0], [21]]
+        return xa_be_x64_standalone_cb_enter_sysv_ir()
 
-# Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+# Zero-initialized 8-byte-aligned standalone main-TC anchor and live-thread list slots (x86-64 IR data forms).
 def xa_obj_x64_sa_anchor_data():
-    return [[50], [0, "rt_sa_main_tc"], [46, 0], [0, "rt_sa_main_sp_hi"], [46, 0]]
+    return [
+        [50],
+        [0, "rt_sa_main_tc"],
+        [46, 0],
+        [0, "rt_sa_main_sp_hi"],
+        [46, 0],
+        [0, "rt_sa_thr_lock"],
+        [46, 0],
+        [0, "rt_sa_thr_head"],
+        [46, 0]
+    ]
 
 # Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
 def xa_obj_a64_sa_anchor_data():
@@ -652,9 +643,9 @@ def xa_obj_a64_sa_anchor_data():
         [sym("u64"), 0]
     ]
 
-# Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
-def xa_obj_x64_sa_anchor_main(main_ir):
-    return xa_obj_ir_insert_after(main_ir, [9, "rt_init_main_tc"], [[17, "rt_sa_main_tc", 15], [17, "rt_sa_main_sp_hi", 4]], None)
+# Register the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and the C main frame rsp right after rt_init_main_tc.
+def xa_obj_x64_sa_anchor_main(main_ir, tc_r15_p):
+    return xa_obj_ir_insert_after(main_ir, [9, "rt_init_main_tc"], xa_be_x64_sa_anchor_ins(tc_r15_p), None)
 
 # Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
 def xa_obj_a64_sa_anchor_main(main_ir):
@@ -720,7 +711,6 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     )
     cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
     sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
-    sa_slots_p = ((tc_r15_p if al_truthy(tc_r15_p) else win64_p) if al_truthy(sa_p) else None)
     cb_enter_ir = (
         xa_obj_x64_standalone_cb_enter_ir((tc_r15_p if al_truthy(tc_r15_p) else win64_p))
         if al_truthy(sa_p)
@@ -731,14 +721,18 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         if al_truthy(lib_p)
         else xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes)
     )
-    entry_ir = (xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0) if al_truthy(sa_slots_p) else main_ir0))
+    entry_ir = (xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0, (tc_r15_p if al_truthy(tc_r15_p) else win64_p)) if al_truthy(sa_p) else main_ir0))
     code_all = xa_obj_flatten_irs_rev([
         entry_ir,
         cb_enter_ir,
         exp_ir,
         cb_ir,
         tramp_ir,
-        (None if (al_truthy(tc_r15_p) or al_truthy(win64_p)) else xa_be_x64_emit_pthread_start_tramp()),
+        (
+            None
+            if (al_truthy(tc_r15_p) or al_truthy(win64_p))
+            else xa_be_x64_emit_pthread_start_tramp(sa_p)
+        ),
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
@@ -750,7 +744,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     )
     rt_bss_labels = tail(tail(rt_split))
     udata0 = xa_build_user_data_pooled(modf)
-    udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_slots_p) else udata0)
+    udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
     ncode = xa_norm_insts(code_all)
     ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
     watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names(lib_pfx) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))

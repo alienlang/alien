@@ -47,12 +47,12 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 /**
  * The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
- * the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
- * the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
+ * the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, plus reg_gql and reg_tailfall air/m4b), AIR
+ * negatives (including the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
  */
 /** @returns {string} */
 function xavSelfTestUsage() {
-  return ("  --self-test         Run AIR/MIR (" + al_str(xavListLen(xavAirSelfTestTargets())) + "x2+" + al_str(xavListLen(xavAirO2SelfTestTargets())) + "xO2 + " + al_str(al_wrap((al_wrap((3n * xavListLen(xavAirReg3Tags()))) + 2n))) + " regress + " + al_str(al_wrap((xavListLen(xavAirNegativeTests()) + 2n))) + " neg), " + al_str(xavListLen(xavGcdUnitCases())) + " gcd + " + al_str(xavListLen(xavShUnitCases())) + " stub-hoist units & encoder cross-check");
+  return ("  --self-test         Run AIR/MIR (" + al_str(xavListLen(xavAirSelfTestTargets())) + "x2+" + al_str(xavListLen(xavAirO2SelfTestTargets())) + "xO2 + " + al_str(al_wrap((al_wrap((3n * xavListLen(xavAirReg3Tags()))) + 4n))) + " regress + " + al_str(al_wrap((xavListLen(xavAirNegativeTests()) + 2n))) + " neg), " + al_str(xavListLen(xavGcdUnitCases())) + " gcd + " + al_str(xavListLen(xavShUnitCases())) + " stub-hoist units & encoder cross-check");
 }
 
 /** Print CLI usage and option descriptions for alien-ir-verify. */

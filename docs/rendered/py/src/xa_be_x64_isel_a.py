@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3964,8 +3964,63 @@ def xa_be_x64_emit_call_ext_raw_td(dsts, args, loc_map, vmap, fr, valtbl, data_m
 def xa_be_x64_emit_call_ext_raw(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
     return xa_be_x64_emit_call_ext_raw_td(dsts, args, loc_map, vmap, fr, valtbl, data_map, None, st)
 
+# Emit pre-call host gs: swap for SysV call.ext (saving Alien TC at [rsp+fp-off+16] and skipping when host gs is 0
+# under standalone --out-obj via [rsp+fp-off+24]); uses wrgsbase when available or clobber-safe arch_prctl otherwise.
+# local
+def xa_be_x64_emit_ext_gs_pre(fp_off, zero_skip_p, lpre, lcall, st):
+    __th_1 = st
+    __th_2 = xa_be_x64_emit([70, 11, 0], __th_1)
+    __th_3 = xa_be_x64_emit([3, 4, al_wrap((fp_off + 16)), 11], __th_2)
+    __th_4 = xa_be_x64_emit([70, 10, 70032], __th_3)
+    __th_5 = xa_be_x64_emit_if(zero_skip_p, [3, 4, al_wrap((fp_off + 24)), 10], __th_4)
+    __th_6 = xa_be_x64_emit_if(zero_skip_p, [28, 10, 10], __th_5)
+    __th_7 = xa_be_x64_emit_if(zero_skip_p, [5, "e", lcall], __th_6)
+    __th_8 = xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], __th_7)
+    __th_9 = xa_be_x64_emit([10, 11, 0], __th_8)
+    __th_10 = xa_be_x64_emit([5, "e", lpre], __th_9)
+    __th_11 = xa_be_x64_emit([178, 10], __th_10)
+    __th_12 = xa_be_x64_emit([7, lcall], __th_11)
+    __th_13 = xa_be_x64_emit([0, lpre], __th_12)
+    __th_14 = xa_be_x64_emit([18, 7], __th_13)
+    __th_15 = xa_be_x64_emit([18, 6], __th_14)
+    __th_16 = xa_be_x64_emit([18, 1], __th_15)
+    __th_17 = xa_be_x64_emit([18, 2], __th_16)
+    __th_18 = xa_be_x64_emit([4, 0, 158], __th_17)
+    __th_19 = xa_be_x64_emit([4, 7, 4097], __th_18)
+    __th_20 = xa_be_x64_emit([1, 6, 10], __th_19)
+    __th_21 = xa_be_x64_emit([53], __th_20)
+    __th_22 = xa_be_x64_emit([19, 2], __th_21)
+    __th_23 = xa_be_x64_emit([19, 1], __th_22)
+    __th_24 = xa_be_x64_emit([19, 6], __th_23)
+    __th_25 = xa_be_x64_emit([19, 7], __th_24)
+    return xa_be_x64_emit([0, lcall], __th_25)
+
+# Emit post-call Alien gs: restore from [rsp+fp-off+16] (skipping when [rsp+fp-off+24] is 0 under standalone --out-obj),
+# preserving return rax and xmm0 across wrgsbase or arch_prctl.
+# local
+def xa_be_x64_emit_ext_gs_post(fp_off, zero_skip_p, lpost, ldone, st):
+    __th_1 = st
+    __th_2 = xa_be_x64_emit_if(zero_skip_p, [2, 10, 4, al_wrap((fp_off + 24))], __th_1)
+    __th_3 = xa_be_x64_emit_if(zero_skip_p, [28, 10, 10], __th_2)
+    __th_4 = xa_be_x64_emit_if(zero_skip_p, [5, "e", ldone], __th_3)
+    __th_5 = xa_be_x64_emit([2, 10, 4, al_wrap((fp_off + 16))], __th_4)
+    __th_6 = xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], __th_5)
+    __th_7 = xa_be_x64_emit([10, 11, 0], __th_6)
+    __th_8 = xa_be_x64_emit([5, "e", lpost], __th_7)
+    __th_9 = xa_be_x64_emit([178, 10], __th_8)
+    __th_10 = xa_be_x64_emit([7, ldone], __th_9)
+    __th_11 = xa_be_x64_emit([0, lpost], __th_10)
+    __th_12 = xa_be_x64_emit([3, 4, al_wrap((fp_off + 24)), 0], __th_11)
+    __th_13 = xa_be_x64_emit([4, 0, 158], __th_12)
+    __th_14 = xa_be_x64_emit([4, 7, 4097], __th_13)
+    __th_15 = xa_be_x64_emit([1, 6, 10], __th_14)
+    __th_16 = xa_be_x64_emit([53], __th_15)
+    __th_17 = xa_be_x64_emit([2, 0, 4, al_wrap((fp_off + 24))], __th_16)
+    return xa_be_x64_emit([0, ldone], __th_17)
+
 # Lower call.ext for target descriptor td: combined 16B frame (shadow + stack args + FP-segment node),
-# bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64).
+# bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64). Standalone --out-obj SysV skips both swaps
+# while the startup host gs: (TC[70032]) is 0 and swaps whenever it is non-zero, matching xa-be-x64-emit-call-ext.
 def xa_be_x64_emit_call_ext_td(dsts, args, loc_map, vmap, fr, valtbl, data_map, td, st):
     c_name = xa_air_v_callee_name(args)
     nfixed = xa_air_v_op_arg1(nth(1, args))
@@ -3979,7 +4034,13 @@ def xa_be_x64_emit_call_ext_td(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
     spill_bytes = nth(2, meta)
     cmod = nth(2, st)
     lib_p = (xa_cmod_lib_mode_p(cmod) if (not (cmod is None)) else None)
-    swap_gs_p = (al_bool((not al_truthy(tc_r15_p))) if al_truthy(lib_p) else None)
+    out_obj_p = (xa_cmod_out_obj_p(cmod) if (not (cmod is None)) else None)
+    swap_gs_p = (
+        al_bool((not al_truthy(tc_r15_p)))
+        if al_truthy((lib_p if al_truthy(lib_p) else out_obj_p))
+        else None
+    )
+    zero_skip_p = (al_bool((not al_truthy(lib_p))) if al_truthy(swap_gs_p) else None)
     if (xa_list_len(cargs) > 16):
         raise RuntimeError(("x64 call.ext exceeds 16-parameter FFI v2 limit: " + c_name))
     elif ((not al_truthy(win64_p)) and (not al_truthy(tc_r15_p)) and al_num_eq(spill_bytes, 0)):
@@ -4018,67 +4079,7 @@ def xa_be_x64_emit_call_ext_td(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
                                                                 lambda __th_7:
                                                                     (
                                                                         lambda __th_8:
-                                                                            (
-                                                                                lambda __th_9:
-                                                                                    (
-                                                                                        lambda __th_10:
-                                                                                            (
-                                                                                                lambda __th_11:
-                                                                                                    (
-                                                                                                        lambda __th_12:
-                                                                                                            (
-                                                                                                                lambda __th_13:
-                                                                                                                    (
-                                                                                                                        lambda __th_14:
-                                                                                                                            (
-                                                                                                                                lambda __th_15:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_16:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_17:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_18:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_19:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_20:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_21:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda __th_22:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda __th_23:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda __th_24:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda __th_25:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda __th_26:
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                lambda __th_27:
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        lambda __th_28:
-                                                                                                                                                                                                                                            (lambda __th_29: xa_be_x64_emit([0, lcall], __th_29))(xa_be_x64_emit([19, 7], __th_28))
-                                                                                                                                                                                                                                    )(xa_be_x64_emit([19, 6], __th_27))
-                                                                                                                                                                                                                            )(xa_be_x64_emit([19, 1], __th_26))
-                                                                                                                                                                                                                    )(xa_be_x64_emit([19, 2], __th_25))
-                                                                                                                                                                                                            )(xa_be_x64_emit([53], __th_24))
-                                                                                                                                                                                                    )(xa_be_x64_emit([1, 6, 10], __th_23))
-                                                                                                                                                                                            )(xa_be_x64_emit([4, 7, 4097], __th_22))
-                                                                                                                                                                                    )(xa_be_x64_emit([4, 0, 158], __th_21))
-                                                                                                                                                                            )(xa_be_x64_emit([18, 2], __th_20))
-                                                                                                                                                                    )(xa_be_x64_emit([18, 1], __th_19))
-                                                                                                                                                            )(xa_be_x64_emit([18, 6], __th_18))
-                                                                                                                                                    )(xa_be_x64_emit([18, 7], __th_17))
-                                                                                                                                            )(xa_be_x64_emit([0, lpre], __th_16))
-                                                                                                                                    )(xa_be_x64_emit([7, lcall], __th_15))
-                                                                                                                            )(xa_be_x64_emit([178, 10], __th_14))
-                                                                                                                    )(xa_be_x64_emit([5, "e", lpre], __th_13))
-                                                                                                            )(xa_be_x64_emit([10, 11, 0], __th_12))
-                                                                                                    )(xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], __th_11))
-                                                                                            )(xa_be_x64_emit([70, 10, 70032], __th_10))
-                                                                                    )(xa_be_x64_emit([3, 4, al_wrap((fp_off + 16)), 11], __th_9))
-                                                                            )(xa_be_x64_emit([70, 11, 0], __th_8))
+                                                                            xa_be_x64_emit_ext_gs_pre(fp_off, zero_skip_p, lpre, lcall, __th_8)
                                                                     )(xa_be_x64_emit([71, 70024, 13], __th_7))
                                                             )(xa_be_x64_emit([71, 70016, 12], __th_6))
                                                     )(xa_be_x64_emit([71, 70056, 11], __th_5))
@@ -4100,53 +4101,11 @@ def xa_be_x64_emit_call_ext_td(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
                                                 lambda __th_5:
                                                     (
                                                         lambda __th_6:
-                                                            (
-                                                                lambda __th_7:
-                                                                    (
-                                                                        lambda __th_8:
-                                                                            (
-                                                                                lambda __th_9:
-                                                                                    (
-                                                                                        lambda __th_10:
-                                                                                            (
-                                                                                                lambda __th_11:
-                                                                                                    (
-                                                                                                        lambda __th_12:
-                                                                                                            (
-                                                                                                                lambda __th_13:
-                                                                                                                    (
-                                                                                                                        lambda __th_14:
-                                                                                                                            (
-                                                                                                                                lambda __th_15:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_16:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_17:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_18:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_19:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_20:
-                                                                                                                                                                            xa_be_x64_emit([11, 4, tot], __th_20)
-                                                                                                                                                                    )(xa_be_x64_emit([71, 70056, 11], __th_19))
-                                                                                                                                                            )(xa_be_x64_emit([2, 11, 4, fp_off], __th_18))
-                                                                                                                                                    )(xa_be_x64_emit([70, 13, 70024], __th_17))
-                                                                                                                                            )(xa_be_x64_emit([70, 12, 70016], __th_16))
-                                                                                                                                    )(xa_be_x64_emit([0, ldone], __th_15))
-                                                                                                                            )(xa_be_x64_emit([2, 0, 4, al_wrap((fp_off + 24))], __th_14))
-                                                                                                                    )(xa_be_x64_emit([53], __th_13))
-                                                                                                            )(xa_be_x64_emit([1, 6, 10], __th_12))
-                                                                                                    )(xa_be_x64_emit([4, 7, 4097], __th_11))
-                                                                                            )(xa_be_x64_emit([4, 0, 158], __th_10))
-                                                                                    )(xa_be_x64_emit([3, 4, al_wrap((fp_off + 24)), 0], __th_9))
-                                                                            )(xa_be_x64_emit([0, lpost], __th_8))
-                                                                    )(xa_be_x64_emit([7, ldone], __th_7))
-                                                            )(xa_be_x64_emit([178, 10], __th_6))
-                                                    )(xa_be_x64_emit([5, "e", lpost], __th_5))
-                                            )(xa_be_x64_emit([10, 11, 0], __th_4))
-                                    )(xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], __th_3))
-                            )(xa_be_x64_emit([2, 10, 4, al_wrap((fp_off + 16))], __th_2))
+                                                            (lambda __th_7: xa_be_x64_emit([11, 4, tot], __th_7))(xa_be_x64_emit([71, 70056, 11], __th_6))
+                                                    )(xa_be_x64_emit([2, 11, 4, fp_off], __th_5))
+                                            )(xa_be_x64_emit([70, 13, 70024], __th_4))
+                                    )(xa_be_x64_emit([70, 12, 70016], __th_3))
+                            )(xa_be_x64_emit_ext_gs_post(fp_off, zero_skip_p, lpost, ldone, __th_2))
                     )(xa_be_x64_emit([9, c_name], __th_1))
             )(st5)
             return xa_be_x64_emit_recv_c_ret(dsts, loc_map, vmap, fr, st6)
@@ -4192,8 +4151,10 @@ def xa_be_x64_emit_call_ext_td(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
             )(st5)
             return xa_be_x64_emit_recv_c_ret(dsts, loc_map, vmap, fr, st6)
 
-# Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
-# call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
+# Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --out-obj/--lib mode,
+# call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056]. A standalone --out-obj
+# skips both swaps while the host gs saved at startup (TC[70032]) is 0, the glibc default: C code that never set gs
+# does not read it, and the two wrgsbase (or arch_prctl syscalls) would otherwise cost every call 35 to 500 ns.
 def xa_be_x64_emit_call_ext(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
     c_name = xa_air_v_callee_name(args)
     nfixed = xa_air_v_op_arg1(nth(1, args))
@@ -4203,11 +4164,13 @@ def xa_be_x64_emit_call_ext(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
     nf = tail(cnts)
     cmod = nth(2, st)
     lib_p = (xa_cmod_lib_mode_p(cmod) if (not (cmod is None)) else None)
+    swap_gs_p = (lib_p if al_truthy(lib_p) else (xa_cmod_out_obj_p(cmod) if (not (cmod is None)) else None))
+    zero_skip_p = (al_bool((not al_truthy(lib_p))) if al_truthy(swap_gs_p) else None)
     if ((ng > 6) or (nf > 8)):
         raise RuntimeError(("x64 call.ext exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): " + c_name))
     else:
         st1 = xa_be_x64_emit_fixed_args_setup(cargs, None, valtbl, loc_map, vmap, fr, data_map, st)
-        if al_truthy(lib_p):
+        if al_truthy(swap_gs_p):
             lpre_r = xa_be_x64_new_lbl(".Lext_prctl_pre_", st1)
             lpre = head(lpre_r)
             lcall_r = xa_be_x64_new_lbl(".Lext_call_", tail(lpre_r))
@@ -4232,67 +4195,7 @@ def xa_be_x64_emit_call_ext(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
                                                                 lambda __th_7:
                                                                     (
                                                                         lambda __th_8:
-                                                                            (
-                                                                                lambda __th_9:
-                                                                                    (
-                                                                                        lambda __th_10:
-                                                                                            (
-                                                                                                lambda __th_11:
-                                                                                                    (
-                                                                                                        lambda __th_12:
-                                                                                                            (
-                                                                                                                lambda __th_13:
-                                                                                                                    (
-                                                                                                                        lambda __th_14:
-                                                                                                                            (
-                                                                                                                                lambda __th_15:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_16:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_17:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_18:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_19:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_20:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_21:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda __th_22:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda __th_23:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda __th_24:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda __th_25:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda __th_26:
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                lambda __th_27:
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        lambda __th_28:
-                                                                                                                                                                                                                                            (lambda __th_29: xa_be_x64_emit([0, lcall], __th_29))(xa_be_x64_emit([19, 7], __th_28))
-                                                                                                                                                                                                                                    )(xa_be_x64_emit([19, 6], __th_27))
-                                                                                                                                                                                                                            )(xa_be_x64_emit([19, 1], __th_26))
-                                                                                                                                                                                                                    )(xa_be_x64_emit([19, 2], __th_25))
-                                                                                                                                                                                                            )(xa_be_x64_emit([53], __th_24))
-                                                                                                                                                                                                    )(xa_be_x64_emit([1, 6, 10], __th_23))
-                                                                                                                                                                                            )(xa_be_x64_emit([4, 7, 4097], __th_22))
-                                                                                                                                                                                    )(xa_be_x64_emit([4, 0, 158], __th_21))
-                                                                                                                                                                            )(xa_be_x64_emit([18, 2], __th_20))
-                                                                                                                                                                    )(xa_be_x64_emit([18, 1], __th_19))
-                                                                                                                                                            )(xa_be_x64_emit([18, 6], __th_18))
-                                                                                                                                                    )(xa_be_x64_emit([18, 7], __th_17))
-                                                                                                                                            )(xa_be_x64_emit([0, lpre], __th_16))
-                                                                                                                                    )(xa_be_x64_emit([7, lcall], __th_15))
-                                                                                                                            )(xa_be_x64_emit([178, 10], __th_14))
-                                                                                                                    )(xa_be_x64_emit([5, "e", lpre], __th_13))
-                                                                                                            )(xa_be_x64_emit([10, 11, 0], __th_12))
-                                                                                                    )(xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], __th_11))
-                                                                                            )(xa_be_x64_emit([70, 10, 70032], __th_10))
-                                                                                    )(xa_be_x64_emit([3, 4, 16, 11], __th_9))
-                                                                            )(xa_be_x64_emit([70, 11, 0], __th_8))
+                                                                            xa_be_x64_emit_ext_gs_pre(0, zero_skip_p, lpre, lcall, __th_8)
                                                                     )(xa_be_x64_emit([71, 70024, 13], __th_7))
                                                             )(xa_be_x64_emit([71, 70016, 12], __th_6))
                                                     )(xa_be_x64_emit([71, 70056, 4], __th_5))
@@ -4314,50 +4217,11 @@ def xa_be_x64_emit_call_ext(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
                                                 lambda __th_5:
                                                     (
                                                         lambda __th_6:
-                                                            (
-                                                                lambda __th_7:
-                                                                    (
-                                                                        lambda __th_8:
-                                                                            (
-                                                                                lambda __th_9:
-                                                                                    (
-                                                                                        lambda __th_10:
-                                                                                            (
-                                                                                                lambda __th_11:
-                                                                                                    (
-                                                                                                        lambda __th_12:
-                                                                                                            (
-                                                                                                                lambda __th_13:
-                                                                                                                    (
-                                                                                                                        lambda __th_14:
-                                                                                                                            (
-                                                                                                                                lambda __th_15:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_16:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_17:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_18:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_19:
-                                                                                                                                                                    (lambda __th_20: xa_be_x64_emit([11, 4, 32], __th_20))(xa_be_x64_emit([71, 70056, 11], __th_19))
-                                                                                                                                                            )(xa_be_x64_emit([2, 11, 4, 0], __th_18))
-                                                                                                                                                    )(xa_be_x64_emit([70, 13, 70024], __th_17))
-                                                                                                                                            )(xa_be_x64_emit([70, 12, 70016], __th_16))
-                                                                                                                                    )(xa_be_x64_emit([0, ldone], __th_15))
-                                                                                                                            )(xa_be_x64_emit([2, 0, 4, 24], __th_14))
-                                                                                                                    )(xa_be_x64_emit([53], __th_13))
-                                                                                                            )(xa_be_x64_emit([1, 6, 10], __th_12))
-                                                                                                    )(xa_be_x64_emit([4, 7, 4097], __th_11))
-                                                                                            )(xa_be_x64_emit([4, 0, 158], __th_10))
-                                                                                    )(xa_be_x64_emit([3, 4, 24, 0], __th_9))
-                                                                            )(xa_be_x64_emit([0, lpost], __th_8))
-                                                                    )(xa_be_x64_emit([7, ldone], __th_7))
-                                                            )(xa_be_x64_emit([178, 10], __th_6))
-                                                    )(xa_be_x64_emit([5, "e", lpost], __th_5))
-                                            )(xa_be_x64_emit([10, 11, 0], __th_4))
-                                    )(xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], __th_3))
-                            )(xa_be_x64_emit([2, 10, 4, 16], __th_2))
+                                                            (lambda __th_7: xa_be_x64_emit([11, 4, 32], __th_7))(xa_be_x64_emit([71, 70056, 11], __th_6))
+                                                    )(xa_be_x64_emit([2, 11, 4, 0], __th_5))
+                                            )(xa_be_x64_emit([70, 13, 70024], __th_4))
+                                    )(xa_be_x64_emit([70, 12, 70016], __th_3))
+                            )(xa_be_x64_emit_ext_gs_post(0, zero_skip_p, lpost, ldone, __th_2))
                     )(xa_be_x64_emit([9, c_name], __th_1))
             )(st3)
             return xa_be_x64_emit_recv_c_ret(dsts, loc_map, vmap, fr, st4)

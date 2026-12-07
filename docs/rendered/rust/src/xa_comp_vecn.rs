@@ -732,7 +732,7 @@ pub fn xa_gtyp_eval_packed_vecn(hn: Val, argc: Val, args_orig: Val, arg_vals: Va
 /// (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
 pub fn xa_gtyp_eval_vec_make(args_orig: Val, arg_vals: Val, state: Val, dyn_: Val) -> Val {
     let dyn1 = xa_gtyp_chk_bi_args("vec-make", 2, arg_vals, 0, state, dyn_);
-    let er = xa_gtyp_eval_vec_elems(tail(arg_vals), dyn1);
+    let er = xa_gtyp_eval_vec_elems(tail(arg_vals), dyn1, state[10]);
     let vt = head(er);
     let et0 = (if (pairp(vt) && (head(vt) == "g")) { head(nth(2, vt)) } else { None });
     let et = (if ((et0 == "nil") || (head(args_orig) == 0)) { None } else { et0 });

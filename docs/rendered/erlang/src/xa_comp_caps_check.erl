@@ -3304,18 +3304,25 @@ xa_rstl_mk_apply(Shape, Args, K, Rmap) ->
     Lead = al_car(Sp),
     Tl = al_car(al_cdr(Sp)),
     Proper = xa_rstl_tail_proper_p(Tl, Rmap),
-    case (N < K) of
-        true -> xa_rstl_apply_narrow(Shape, Lead, (K - N), Tl, Proper);
-        false -> case al_truthy(Proper) of
-            true -> xa_rstl_apply_wide(Shape, Lead, K, Tl);
-            false -> [
-                'let*',
-                xa_append_fast(xa_rstl_apply_bnds(Lead, 0, nil), [['__xa_rest_apply_tail', Tl]]),
-                xa_rstl_apply_guard(
-                    xa_rstl_apply_wide(Shape, xa_rstl_apply_names(Lead, 0, nil), K, '__xa_rest_apply_tail'),
-                    nil
-                )
-            ]
+    case (al_truthy(Proper) andalso
+        (is_list(Tl) andalso Tl =/= []) andalso
+        is_atom(al_car(Tl)) andalso
+        (not (string:lowercase(al_str(al_car(Tl))) =:= "quote")) andalso
+        ((N + xa_list_len(al_cdr(Tl))) >= K)) of
+        true -> xa_rstl_mk_call(Shape, xa_append_fast(Lead, al_cdr(Tl)), K);
+        false -> case (N < K) of
+            true -> xa_rstl_apply_narrow(Shape, Lead, (K - N), Tl, Proper);
+            false -> case al_truthy(Proper) of
+                true -> xa_rstl_apply_wide(Shape, Lead, K, Tl);
+                false -> [
+                    'let*',
+                    xa_append_fast(xa_rstl_apply_bnds(Lead, 0, nil), [['__xa_rest_apply_tail', Tl]]),
+                    xa_rstl_apply_guard(
+                        xa_rstl_apply_wide(Shape, xa_rstl_apply_names(Lead, 0, nil), K, '__xa_rest_apply_tail'),
+                        nil
+                    )
+                ]
+            end
         end
     end.
 
@@ -4023,11 +4030,25 @@ xa_num_exact_join(Acc, T0) ->
 xa_num_exact_err(Fname, Hn) ->
     error(("Type error in " ++ (Fname ++ (": operands of " ++ (Hn ++ " must be all exact integers or all f64"))))).
 
-%% Exactness class of a generic-pass builtin call's already-inferred argument types.
+%% Exactness class of a generic-pass builtin call's already-inferred argument types (a flow-refined rigid
+%% parameter `("tp" a kind)` counts as its refined kind, so a `numberp`-refined `int` never mixes with `f64`).
 xa_gtyp_num_fold(Args, Subst, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Acc;
-        false -> xa_gtyp_num_fold(al_cdr(Args), Subst, xa_num_exact_join(Acc, xa_gtyp_deref(al_car(Args), Subst)))
+        false ->
+            T0 = xa_gtyp_deref(al_car(Args), Subst),
+            xa_gtyp_num_fold(
+                al_cdr(Args),
+                Subst,
+                xa_num_exact_join(
+                    Acc,
+                    case xa_gtyp_tp_ref_kind(T0) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            T0
+                    end
+                )
+            )
     end.
 
 %% Argument gate of the generic arithmetic and comparison builtins: the exactness rule, then the known-non-numeric

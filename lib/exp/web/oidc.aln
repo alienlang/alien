@@ -127,7 +127,7 @@
 
   ;; Erase the declared type of a value already narrowed by a runtime predicate (raw JSON nodes).
   (def- (erase a b) ((x a)) -> b
-    (vec-ref (vec 0 x) 1))
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Byte classes: 0 unreserved [A-Za-z0-9-._~], 1 VSCHAR, 2 RFC 6749 scope-token, 3 compact JWS, 4 URL-safe VSCHAR,
   ;; 5 space-delimited scope list.

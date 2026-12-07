@@ -744,6 +744,8 @@ pub fn xa_ffi_export_reserved_why(s: Val, pal_imports: Val) -> Val {
         "a libc/libSystem symbol the Alien runtime imports"
     } else if al_truthy(&(xa_ffi_libc_reserved_p(s))) {
         "a core libc/loader symbol (a global definition would interpose it)"
+    } else if ((s.len() >= 1) && (al_at(s, 0) == 95) && (!(s == "_start"))) {
+        "a reserved C file-scope identifier (leading _)"
     } else {
         None
     }

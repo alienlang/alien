@@ -1385,20 +1385,27 @@ function xavAlignDown8(x) {
   return (x & -8n);
 }
 
-/** Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi) */
+/** Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi), keeping `'clob` and `'adr`. */
 /** @param {bigint} slot @param {bigint} endSlot @param {XaiRslotsMap} rslots @returns {XaiRslotsMap} */
 function xavTaintGcLoop(slot, endSlot, rslots) {
   if ((slot > endSlot)) {
     return rslots;
   } else {
-    return xavTaintGcLoop(al_wrap((slot + 8n)), endSlot, (al_eq(xavRsGet(rslots, slot), sym("clob")) ? rslots : xavRsPut(rslots, slot, true)));
+    return xavTaintGcLoop(al_wrap((slot + 8n)), endSlot, (() => {
+      const tg = xavRsGet(rslots, slot);
+      if ((al_eq(tg, sym("clob")) || al_eq(tg, sym("adr")))) {
+        return rslots;
+      } else {
+        return xavRsPut(rslots, slot, true);
+      }
+    })());
   }
 }
 
 /**
  * Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
- * while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
- * call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
+ * while a partially covered 'uninit or 'adr slot keeps its tag so unwritten bytes stay unreadable and address bytes keep
+ * provenance, and a call-clobbered dead spill ('clob) always stays 'clob.
  */
 /** @param {bigint} slot @param {bigint} endSlot @param {bigint} lo @param {bigint} hi @param {XaiRslotsMap} rslots @returns {XaiRslotsMap} */
 function xavTaintStoreLoop(slot, endSlot, lo, hi, rslots) {
@@ -1408,7 +1415,8 @@ function xavTaintStoreLoop(slot, endSlot, lo, hi, rslots) {
     return xavTaintStoreLoop(al_wrap((slot + 8n)), endSlot, lo, hi, (() => {
       const tag = xavRsGet(rslots, slot);
       if ((al_eq(tag, sym("clob")) ||
-        (((slot < lo) || (al_wrap((slot + 8n)) > hi)) && al_eq(tag, sym("uninit"))))) {
+        (((slot < lo) || (al_wrap((slot + 8n)) > hi)) &&
+          (al_eq(tag, sym("uninit")) || al_eq(tag, sym("adr")))))) {
         return rslots;
       } else {
         return xavRsPut(rslots, slot, true);
@@ -1432,8 +1440,8 @@ function xavTaintStoreRange(lo, hi, rslots) {
 }
 
 /**
- * Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
- * slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
+ * Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); `'clob` dead
+ * spills and `'adr` address spills always keep their tag across slot reuse, and with KEEP-RAW plain raw slots stay raw.
  */
 function xavUninitRangeLoop(off, end, rslots, keepRaw) {
   if ((off < end)) {
@@ -1441,7 +1449,7 @@ function xavUninitRangeLoop(off, end, rslots, keepRaw) {
   } else {
     return xavUninitRangeLoop(al_wrap((off - 8n)), end, (() => {
       const tag = xavRsGet(rslots, off);
-      if ((al_eq(tag, sym("clob")) || (al_truthy(keepRaw) && al_eq(tag, true)))) {
+      if ((al_eq(tag, sym("clob")) || al_eq(tag, sym("adr")) || (al_truthy(keepRaw) && al_eq(tag, true)))) {
         return rslots;
       } else {
         return xavRsPut(rslots, off, sym("uninit"));
@@ -1471,7 +1479,7 @@ function xavFrameLoadKind(roff, top, rslots, gcP) {
     }
   } else {
     const rtag = xavRsGet(rslots, roff);
-    if ((al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("fx")))) {
+    if ((al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("nfx-nil")) || al_eq(rtag, sym("fx")))) {
       return 1n;
     } else if (al_eq(rtag, sym("uninit"))) {
       if (al_truthy(gcP)) {
@@ -1927,7 +1935,18 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
         return [xavVkSet(vk, dst, 2n), rslots, xavNfxClr(nfx, dst)];
       } else if ((al_truthy(framed) && numberp(be))) {
         const roff = al_wrap((al_wrap((be + off)) + 8n));
-        return [xavVkSet(vk, dst, xavFrameLoadKind(roff, -40n, rslots, xavIsGcSlotP(framed, nslots, roff))), rslots, xavNfxPut(nfx, dst, (al_bool(((roff & 7n) === 0n)) && al_eq(xavRsGet(rslots, roff), sym("nfx"))))];
+        return [xavVkSet(vk, dst, xavFrameLoadKind(roff, -40n, rslots, xavIsGcSlotP(framed, nslots, roff))), rslots, xavNfxPut(
+          nfx,
+          dst,
+          (
+            ((roff & 7n) === 0n)
+              ? (() => {
+                const rt = xavRsGet(rslots, roff);
+                return (al_eq(rt, sym("nfx")) || al_eq(rt, sym("nfx-nil")));
+              })()
+              : null
+          )
+        )];
       } else if (numberp(be)) {
         return [xavVkSet(vk, dst, 2n), rslots, xavNfxClr(nfx, dst)];
       } else {
@@ -2016,7 +2035,14 @@ function xavUpdateVkindMem(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, v
       const dk = ((op === 74n) ? xavVkJoin1(lk, xavVkGet(vk, 0n)) : lk);
       const ln = (
         al_truthy(fp)
-          ? (al_bool(((roff & 7n) === 0n)) && al_eq(xavRsGet(rslots, roff), sym("nfx")))
+          ? (
+            ((roff & 7n) === 0n)
+              ? (() => {
+                const rt = xavRsGet(rslots, roff);
+                return (al_eq(rt, sym("nfx")) || al_eq(rt, sym("nfx-nil")));
+              })()
+              : null
+          )
           : null
       );
       const dnfx = ((op === 74n) ? (al_truthy(ln) ? ln : xavNfxP(nfx, 0n)) : ln);

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 101 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 104 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -732,9 +732,10 @@ function xavSetEqP(a, b) {
 }
 
 /**
- * Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
- * or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
- * spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
+ * Encode a live rslots tag (`nil`, `'fx`, `'nfx`, `'nfx-nil`, `'uninit`, `t`, `'clob`, `'adr`) into a 3-bit code
+ * `0..7`, or `-1` for any other tag (such as legacy `'alloc`, which routes to the overflow HAMT map losslessly).
+ * `'clob` (code 6) marks a frame spill of a call-clobbered dead register (top of the join lattice); `'adr` (code 7)
+ * marks an R2-03 address spill right below `'clob`.
  */
 // local
 /** @returns {bigint} */
@@ -745,20 +746,22 @@ function xavRsEnc(v) {
     return 1n;
   } else if (al_eq(v, sym("nfx"))) {
     return 2n;
-  } else if (al_eq(v, sym("uninit"))) {
+  } else if (al_eq(v, sym("nfx-nil"))) {
     return 3n;
-  } else if (al_eq(v, true)) {
+  } else if (al_eq(v, sym("uninit"))) {
     return 4n;
-  } else if (al_eq(v, sym("alloc"))) {
+  } else if (al_eq(v, true)) {
     return 5n;
   } else if (al_eq(v, sym("clob"))) {
     return 6n;
+  } else if (al_eq(v, sym("adr"))) {
+    return 7n;
   } else {
     return -1n;
   }
 }
 
-/** Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag. */
+/** Decode a 3-bit rslots code `0..7` back to its symbolic/boolean tag. */
 // local
 /** @param {bigint} c */
 function xavRsDec(c) {
@@ -777,15 +780,19 @@ function xavRsDec(c) {
     }
     case 3n:
     {
-      return sym("uninit");
+      return sym("nfx-nil");
     }
-    case 5n:
+    case 4n:
     {
-      return sym("alloc");
+      return sym("uninit");
     }
     case 6n:
     {
       return sym("clob");
+    }
+    case 7n:
+    {
+      return sym("adr");
     }
     default:
     {
@@ -794,7 +801,7 @@ function xavRsDec(c) {
   }
 }
 
-/** Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`). */
+/** Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..7`). */
 // local
 /** @param {bigint} w @param {bigint} slot @param {bigint} c @returns {bigint} */
 function xavRsSetLane(w, slot, c) {
@@ -946,16 +953,16 @@ function xavRsDel(rs, off) {
 function xavRsMergeCode(ca, cb) {
   if (((ca === 6n) || (cb === 6n))) {
     return 6n;
+  } else if (((ca === 7n) || (cb === 7n))) {
+    return 7n;
+  } else if (((ca === 5n) || (cb === 5n))) {
+    return 5n;
   } else if (((ca === 4n) || (cb === 4n))) {
     return 4n;
-  } else if (((ca === 5n) && (cb === 5n))) {
-    return 5n;
-  } else if (((ca === 5n) || (cb === 5n))) {
-    return 4n;
-  } else if (((ca === 3n) || (cb === 3n))) {
-    return 3n;
   } else if (((ca === 2n) || (cb === 2n))) {
     return 2n;
+  } else if (((ca === 3n) || (cb === 3n))) {
+    return 3n;
   } else if (((ca === 1n) && (cb === 1n))) {
     return 1n;
   } else {
@@ -981,12 +988,14 @@ function xavRsMergeWord(wa, wb, diff, sh) {
 }
 
 /**
- * Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
- * both paths agree.
+ * Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates `'adr`, which dominates plain raw taint;
+ * an allocation pointer survives only when both paths agree.
  */
 function xavRslotsMergeVal(va, vb) {
   if ((al_eq(va, sym("clob")) || al_eq(vb, sym("clob")))) {
     return sym("clob");
+  } else if ((al_eq(va, sym("adr")) || al_eq(vb, sym("adr")))) {
+    return sym("adr");
   } else if ((al_eq(va, true) || al_eq(vb, true))) {
     return true;
   } else if ((al_eq(va, sym("alloc")) && al_eq(vb, sym("alloc")))) {
@@ -997,6 +1006,8 @@ function xavRslotsMergeVal(va, vb) {
     return sym("uninit");
   } else if ((al_eq(va, sym("nfx")) || al_eq(vb, sym("nfx")))) {
     return sym("nfx");
+  } else if ((al_eq(va, sym("nfx-nil")) || al_eq(vb, sym("nfx-nil")))) {
+    return sym("nfx-nil");
   } else if ((al_eq(va, sym("fx")) && al_eq(vb, sym("fx")))) {
     return sym("fx");
   } else {
@@ -1091,7 +1102,36 @@ function xavRslotsEqP(a, b) {
   }
 }
 
-/** Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames. */
+/** Fold overflow keys `ks` into `acc` using full `(xav-rs-get a k)` / `(xav-rs-get b k)` so mixed packed+overflow slots stay canonical. */
+// local
+/** @param {XaiIntList} ks @param {XaiRslotsMap} a @param {XaiRslotsMap} b @param {XaiRslotsMap} acc @returns {XaiRslotsMap} */
+function xavRslotsMergeOvKeys(ks, a, b, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    const v = xavRslotsMergeVal(xavRsGet(a, k), xavRsGet(b, k));
+    return xavRslotsMergeOvKeys(tail(ks), a, b, xavRsPut(acc, k, v));
+  }
+}
+
+/** True when any overflow key in `ks` falls in the 38-slot packed range (`-312..-16`, 8-aligned; only synthetic legacy `'alloc` slots). */
+// local
+/** @param {XaiIntList} ks @returns {boolean} */
+function xavRsOvHasPackedP(ks) {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const k = head(ks);
+    return (al_bool((k <= -16n)) && (al_bool((k >= -312n)) && al_bool(((k & 7n) === 0n))));
+  })())) {
+    return true;
+  } else {
+    return xavRsOvHasPackedP(tail(ks));
+  }
+}
+
+/** Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames and shared-HAMT fast paths. */
 /** @param {XaiRslotsMap} a @param {XaiRslotsMap} b @returns {XaiRslotsMap} */
 function xavRslotsMerge(a, b) {
   if (al_eq(a, b)) {
@@ -1107,25 +1147,49 @@ function xavRslotsMerge(a, b) {
     const ovb = (numberp(b) ? new Map() : tail(tail(b)));
     const nw0 = ((w0a === w0b) ? w0a : xavRsMergeWord(w0a, w0b, (w0a ^ w0b), 0n));
     const nw1 = ((w1a === w1b) ? w1a : xavRsMergeWord(w1a, w1b, (w1a ^ w1b), 0n));
-    const nov = xavRslotsOvMerge(ova, ovb);
-    if (((nw1 === 0n) && (al_len(nov) === 0n))) {
-      return nw0;
-    } else if (((!numberp(a)) && (nw0 === w0a) && (nw1 === w1a) && al_eq(nov, ova))) {
-      return a;
+    if ((al_eq(ova, ovb) || ((al_len(ova) === 0n) && (al_len(ovb) === 0n)))) {
+      if (((nw1 === 0n) && (al_len(ova) === 0n))) {
+        return nw0;
+      } else if (((!numberp(a)) && (nw0 === w0a) && (nw1 === w1a))) {
+        return a;
+      } else {
+        return cons(nw0, cons(nw1, ova));
+      }
     } else {
-      return cons(nw0, cons(nw1, nov));
+      const ka = ((al_len(ova) === 0n) ? null : mapKeys(ova));
+      const kb = ((al_len(ovb) === 0n) ? null : mapKeys(ovb));
+      if ((al_truthy(xavRsOvHasPackedP(ka)) || al_truthy(xavRsOvHasPackedP(kb)))) {
+        const base = ((nw1 === 0n) ? nw0 : cons(nw0, cons(nw1, new Map())));
+        const r1 = ((ka === null) ? base : xavRslotsMergeOvKeys(ka, a, b, base));
+        const r2 = ((kb === null) ? r1 : xavRslotsMergeOvKeys(kb, a, b, r1));
+        if (al_truthy(xavRslotsEqP(a, r2))) {
+          return a;
+        } else {
+          return r2;
+        }
+      } else {
+        const nov0 = ((ka === null) ? ova : xavRslotsMergeLeft(ka, ova, ovb));
+        const nov = ((kb === null) ? nov0 : xavRslotsMergeRight(kb, ova, nov0, ovb));
+        if (((nw1 === 0n) && (al_len(nov) === 0n))) {
+          return nw0;
+        } else if (((!numberp(a)) && (nw0 === w0a) && (nw1 === w1a) && al_eq(nov, ova))) {
+          return a;
+        } else {
+          return cons(nw0, cons(nw1, nov));
+        }
+      }
     }
   }
 }
 
-/** True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`. */
+/** True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`5/6/7`) below `hi` or `'uninit` (`4`) below `lo`. */
 /** @param {bigint} w @param {bigint} slot @param {bigint} rem @param {bigint} lo @param {bigint} hi @returns {boolean} */
 function xavRsWordBadP(w, slot, rem, lo, hi) {
   if (((w === 0n) || (rem <= 0n) || (slot >= hi))) {
     return null;
   } else {
     const c = (w & 7n);
-    if (((c >= 4n) || ((c === 3n) && (slot < lo)))) {
+    if (((c >= 5n) || ((c === 4n) && (slot < lo)))) {
       return true;
     } else {
       return xavRsWordBadP((w >> 3n), al_wrap((slot + 1n)), al_wrap((rem - 1n)), lo, hi);
@@ -2650,16 +2714,100 @@ function xavInstNeedsUbndP(ins, op) {
 }
 
 /**
- * Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and `need-ubnd`
- * directly without intermediate `bstarts`, `l2i`, `i2b`, or `(map-keys l2i)` sorting.
+ * True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
+ * (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
  */
-/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} curStart @param {bigint} nb @param {boolean} prevTerm @param {readonly unknown[]} bacc @param {XaiStrIntMap} l2b @param {readonly unknown[]} llist @param {boolean} needUbnd @returns {readonly unknown[]} */
-function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, needUbnd) {
+// local
+/** @param {readonly unknown[]} ins @param {bigint} op @returns {boolean} */
+function xavInstNeedsPtr60P(ins, op) {
+  switch (op) {
+    case 17n:
+    case 26n:
+    case 72n:
+    case 73n:
+    case 74n:
+    case 79n:
+    case 81n:
+    case 92n:
+    case 95n:
+    case 97n:
+    case 106n:
+    case 111n:
+    case 114n:
+    case 121n:
+    case 126n:
+    case 127n:
+    case 134n:
+    case 171n:
+    {
+      return true;
+    }
+    case 31n:
+    {
+      return (
+        pairp(tail(ins))
+          ? (
+            (!(al_equal(xavI1(ins), 4n)))
+              ? (
+                pairp(tail(tail(ins)))
+                  ? (() => {
+                    const imm = xavI2(ins);
+                    return al_bool((!(numberp(imm) && (imm >= 0n) && (imm <= 7n))));
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    }
+    case 70n:
+    {
+      return (pairp(tail(ins)) && (pairp(tail(tail(ins))) && al_equal(xavI2(ins), 0n)));
+    }
+    case 71n:
+    {
+      return (
+        pairp(tail(ins))
+          ? (() => {
+            const off = xavI1(ins);
+            return (
+              numberp(off) &&
+              (
+                (al_bool((off < 232n)) && al_bool((al_wrap((off + 8n)) > 216n))) ||
+                (al_bool((off < 336n)) && al_bool((al_wrap((off + 8n)) > 328n)))
+              )
+            );
+          })()
+          : null
+      );
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
+ * packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
+ */
+/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} curStart @param {bigint} nb @param {boolean} prevTerm @param {readonly unknown[]} bacc @param {XaiStrIntMap} l2b @param {readonly unknown[]} llist @param {bigint} nfBits @returns {readonly unknown[]} */
+function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nfBits) {
   if ((insts === null)) {
     const hasTail = al_bool((curStart < idx));
     const bacc2 = (al_truthy(hasTail) ? cons(cons(curStart, idx), bacc) : bacc);
     const nb2 = (al_truthy(hasTail) ? al_wrap((nb + 1n)) : nb);
-    return [idx, vec(...reverse(bacc2)), nb2, l2b, reverse(llist), needUbnd];
+    return [
+      idx,
+      vec(...reverse(bacc2)),
+      nb2,
+      l2b,
+      reverse(llist),
+      al_bool((!((nfBits & 1n) === 0n))),
+      al_bool((!((nfBits & 2n) === 0n)))
+    ];
   } else {
     const ins = head(insts);
     const op = head(ins);
@@ -2671,16 +2819,26 @@ function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, ne
     const l2b1 = (al_truthy(isLbl) ? mapPut(l2b, xavLblKey(xavI1(ins)), nb1) : l2b);
     const llist1 = (al_truthy(isLbl) ? cons(xavI1(ins), llist) : llist);
     const termP = xavIsTermInstP(ins);
-    const nu1 = (al_truthy(needUbnd) ? needUbnd : xavInstNeedsUbndP(ins, op));
-    return xavIndexFnLoop(tail(insts), al_wrap((idx + 1n)), cs1, nb1, termP, bacc1, l2b1, llist1, nu1);
+    const nf1 = ((((nfBits & 1n) === 0n) && al_truthy(xavInstNeedsUbndP(ins, op))) ? (nfBits | 1n) : nfBits);
+    const nf2 = ((((nf1 & 2n) === 0n) && al_truthy(xavInstNeedsPtr60P(ins, op))) ? (nf1 | 2n) : nf1);
+    return xavIndexFnLoop(tail(insts), al_wrap((idx + 1n)), cs1, nb1, termP, bacc1, l2b1, llist1, nf2);
   }
 }
 
-/** Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, and `need-ubnd` in one pass. */
+/** Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass. */
 /** @param {readonly unknown[]} insts @returns {readonly unknown[]} */
 function xavIndexFn(insts) {
-  const res = xavIndexFnLoop(insts, 0n, 0n, 0n, null, null, new Map(), null, null);
-  return [nth(0n, res), vec(...insts), nth(1n, res), nth(2n, res), nth(3n, res), nth(4n, res), nth(5n, res)];
+  const res = xavIndexFnLoop(insts, 0n, 0n, 0n, null, null, new Map(), null, 0n);
+  return [
+    nth(0n, res),
+    vec(...insts),
+    nth(1n, res),
+    nth(2n, res),
+    nth(3n, res),
+    nth(4n, res),
+    nth(5n, res),
+    nth(6n, res)
+  ];
 }
 
 /**

@@ -819,7 +819,10 @@ def xav_amir_staged_slots_bad_p(rslots: XaiRslotsMap, lo: int, hi: int) -> bool:
         lambda v:
             (
                 al_bool((not (v is None))) and
-                (al_bool((not al_eq(v, sym("nfx")))) and al_bool((not al_eq(v, sym("fx")))))
+                (
+                    al_bool((not al_eq(v, sym("nfx")))) and
+                    (al_bool((not al_eq(v, sym("nfx-nil")))) and al_bool((not al_eq(v, sym("fx")))))
+                )
             )
     )(xav_rs_get(rslots, lo))):
         return True
@@ -2022,11 +2025,11 @@ def xav_amir_clob_spill_p(ins: list[Any], c0: int, rsp: int, framed: bool, fpm: 
         else None
     )
 
-# Advance the packed slot-13 word `cd` (xav-amir-mk-st: dead GPR mask, multi-value publication word, sticky
-# `'clob`-spill bit) across one non-call instruction, returning `cd` itself when nothing changed (the common case).
+# Advance the call-clobber fields of packed slot-13 word `cd` (bits 0..15 dead GPR mask, 16..19 multi-value publication
+# word, bit 20 sticky `'clob`-spill marker) across one non-call instruction while preserving R2-03 bits 21..55 untouched.
 def xav_amir_clob_dead_step(ins: list[Any], prev_ins, rsp: int, framed: bool, rslots: XaiRslotsMap, fpm: XaiFpMap, cd: int, ubnds: XaiIntIntMap, um: int, rmask: int, wmask: int) -> int:
     op = head(ins)
-    if (al_num_eq(cd, 0) and (not (al_num_eq(op, 71) or al_num_eq(op, 150)))):
+    if (al_num_eq((cd & 2097151), 0) and (not (al_num_eq(op, 71) or al_num_eq(op, 150)))):
         return cd
     else:
         c0 = xav_cd_dead(cd)
@@ -2051,7 +2054,7 @@ def xav_amir_clob_dead_step(ins: list[Any], prev_ins, rsp: int, framed: bool, rs
         if (al_num_eq(c1, c0) and al_num_eq(mv1, mv0) and al_num_eq(sp1, (cd & 1048576))):
             return cd
         else:
-            return xav_cd_pack(c1, mv1, sp1)
+            return xav_cd_pack(c1, mv1, (sp1 | (cd & 144115188073758720)))
 
 # True when some 8-byte frame slot from `slot` (8-aligned) below the rbp-relative end `hi` is a `'clob` spill.
 # local

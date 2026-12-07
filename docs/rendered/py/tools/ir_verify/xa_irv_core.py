@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 101 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 104 fns, 0 structs | 13 effectful]
 # effects: sys-exec=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -593,9 +593,10 @@ def xav_map_union(a: XaiStrSet, b: XaiStrSet) -> XaiStrSet:
 def xav_set_eq_p[K](a: dict[K, bool], b: dict[K, bool]) -> bool:
     return al_equal(a, b)
 
-# Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
-# or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
-# spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
+# Encode a live rslots tag (`nil`, `'fx`, `'nfx`, `'nfx-nil`, `'uninit`, `t`, `'clob`, `'adr`) into a 3-bit code
+# `0..7`, or `-1` for any other tag (such as legacy `'alloc`, which routes to the overflow HAMT map losslessly).
+# `'clob` (code 6) marks a frame spill of a call-clobbered dead register (top of the join lattice); `'adr` (code 7)
+# marks an R2-03 address spill right below `'clob`.
 # local
 def xav_rs_enc(v) -> int:
     if (v is None):
@@ -604,18 +605,20 @@ def xav_rs_enc(v) -> int:
         return 1
     elif al_eq(v, sym("nfx")):
         return 2
-    elif al_eq(v, sym("uninit")):
+    elif al_eq(v, sym("nfx-nil")):
         return 3
-    elif al_eq(v, True):
+    elif al_eq(v, sym("uninit")):
         return 4
-    elif al_eq(v, sym("alloc")):
+    elif al_eq(v, True):
         return 5
     elif al_eq(v, sym("clob")):
         return 6
+    elif al_eq(v, sym("adr")):
+        return 7
     else:
         return -1
 
-# Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag.
+# Decode a 3-bit rslots code `0..7` back to its symbolic/boolean tag.
 # local
 def xav_rs_dec(c: int):
     __xar_case_k = c
@@ -626,15 +629,17 @@ def xav_rs_dec(c: int):
     elif al_equal(__xar_case_k, 2):
         return sym("nfx")
     elif al_equal(__xar_case_k, 3):
+        return sym("nfx-nil")
+    elif al_equal(__xar_case_k, 4):
         return sym("uninit")
-    elif al_equal(__xar_case_k, 5):
-        return sym("alloc")
     elif al_equal(__xar_case_k, 6):
         return sym("clob")
+    elif al_equal(__xar_case_k, 7):
+        return sym("adr")
     else:
         return True
 
-# Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`).
+# Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..7`).
 # local
 def xav_rs_set_lane(w: int, slot: int, c: int) -> int:
     sh = al_wrap((slot * 3))
@@ -759,16 +764,16 @@ def xav_rs_del(rs: XaiRslotsMap, off: int) -> XaiRslotsMap:
 def xav_rs_merge_code(ca: int, cb: int) -> int:
     if (al_num_eq(ca, 6) or al_num_eq(cb, 6)):
         return 6
+    elif (al_num_eq(ca, 7) or al_num_eq(cb, 7)):
+        return 7
+    elif (al_num_eq(ca, 5) or al_num_eq(cb, 5)):
+        return 5
     elif (al_num_eq(ca, 4) or al_num_eq(cb, 4)):
         return 4
-    elif (al_num_eq(ca, 5) and al_num_eq(cb, 5)):
-        return 5
-    elif (al_num_eq(ca, 5) or al_num_eq(cb, 5)):
-        return 4
-    elif (al_num_eq(ca, 3) or al_num_eq(cb, 3)):
-        return 3
     elif (al_num_eq(ca, 2) or al_num_eq(cb, 2)):
         return 2
+    elif (al_num_eq(ca, 3) or al_num_eq(cb, 3)):
+        return 3
     elif (al_num_eq(ca, 1) and al_num_eq(cb, 1)):
         return 1
     else:
@@ -792,11 +797,13 @@ def xav_rs_merge_word(wa: int, wb: int, diff: int, sh: int) -> int:
         )
         return xav_rs_merge_word(wa1, wb, (diff >> 3), al_wrap((sh + 3)))
 
-# Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
-# both paths agree.
+# Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates `'adr`, which dominates plain raw taint;
+# an allocation pointer survives only when both paths agree.
 def xav_rslots_merge_val(va, vb):
     if (al_eq(va, sym("clob")) or al_eq(vb, sym("clob"))):
         return sym("clob")
+    elif (al_eq(va, sym("adr")) or al_eq(vb, sym("adr"))):
+        return sym("adr")
     elif (al_eq(va, True) or al_eq(vb, True)):
         return True
     elif (al_eq(va, sym("alloc")) and al_eq(vb, sym("alloc"))):
@@ -807,6 +814,8 @@ def xav_rslots_merge_val(va, vb):
         return sym("uninit")
     elif (al_eq(va, sym("nfx")) or al_eq(vb, sym("nfx"))):
         return sym("nfx")
+    elif (al_eq(va, sym("nfx-nil")) or al_eq(vb, sym("nfx-nil"))):
+        return sym("nfx-nil")
     elif (al_eq(va, sym("fx")) and al_eq(vb, sym("fx"))):
         return sym("fx")
     else:
@@ -882,7 +891,30 @@ def xav_rslots_eq_p(a: XaiRslotsMap, b: XaiRslotsMap) -> bool:
             else None
         )
 
-# Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames.
+# Fold overflow keys `ks` into `acc` using full `(xav-rs-get a k)` / `(xav-rs-get b k)` so mixed packed+overflow slots stay canonical.
+# local
+def xav_rslots_merge_ov_keys(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap, acc: XaiRslotsMap) -> XaiRslotsMap:
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        v = xav_rslots_merge_val(xav_rs_get(a, k), xav_rs_get(b, k))
+        return xav_rslots_merge_ov_keys(tail(ks), a, b, xav_rs_put(acc, k, v))
+
+# True when any overflow key in `ks` falls in the 38-slot packed range (`-312..-16`, 8-aligned; only synthetic legacy `'alloc` slots).
+# local
+def xav_rs_ov_has_packed_p(ks: XaiIntList) -> bool:
+    if (ks is None):
+        return None
+    elif al_truthy((
+        lambda k:
+            (al_bool((k <= -16)) and (al_bool((k >= -312)) and al_bool(al_num_eq((k & 7), 0))))
+    )(head(ks))):
+        return True
+    else:
+        return xav_rs_ov_has_packed_p(tail(ks))
+
+# Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames and shared-HAMT fast paths.
 def xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
     if al_eq(a, b):
         return a
@@ -897,21 +929,41 @@ def xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
         ovb = ({} if numberp(b) else tail(tail(b)))
         nw0 = (w0a if al_num_eq(w0a, w0b) else xav_rs_merge_word(w0a, w0b, (w0a ^ w0b), 0))
         nw1 = (w1a if al_num_eq(w1a, w1b) else xav_rs_merge_word(w1a, w1b, (w1a ^ w1b), 0))
-        nov = xav_rslots_ov_merge(ova, ovb)
-        if (al_num_eq(nw1, 0) and al_num_eq(al_len(nov), 0)):
-            return nw0
-        elif ((not numberp(a)) and al_num_eq(nw0, w0a) and al_num_eq(nw1, w1a) and al_eq(nov, ova)):
-            return a
+        if (al_eq(ova, ovb) or (al_num_eq(al_len(ova), 0) and al_num_eq(al_len(ovb), 0))):
+            if (al_num_eq(nw1, 0) and al_num_eq(al_len(ova), 0)):
+                return nw0
+            elif ((not numberp(a)) and al_num_eq(nw0, w0a) and al_num_eq(nw1, w1a)):
+                return a
+            else:
+                return cons(nw0, cons(nw1, ova))
         else:
-            return cons(nw0, cons(nw1, nov))
+            ka = (None if al_num_eq(al_len(ova), 0) else map_keys(ova))
+            kb = (None if al_num_eq(al_len(ovb), 0) else map_keys(ovb))
+            if (al_truthy(xav_rs_ov_has_packed_p(ka)) or al_truthy(xav_rs_ov_has_packed_p(kb))):
+                base = (nw0 if al_num_eq(nw1, 0) else cons(nw0, cons(nw1, {})))
+                r1 = (base if (ka is None) else xav_rslots_merge_ov_keys(ka, a, b, base))
+                r2 = (r1 if (kb is None) else xav_rslots_merge_ov_keys(kb, a, b, r1))
+                if al_truthy(xav_rslots_eq_p(a, r2)):
+                    return a
+                else:
+                    return r2
+            else:
+                nov0 = (ova if (ka is None) else xav_rslots_merge_left(ka, ova, ovb))
+                nov = (nov0 if (kb is None) else xav_rslots_merge_right(kb, ova, nov0, ovb))
+                if (al_num_eq(nw1, 0) and al_num_eq(al_len(nov), 0)):
+                    return nw0
+                elif ((not numberp(a)) and al_num_eq(nw0, w0a) and al_num_eq(nw1, w1a) and al_eq(nov, ova)):
+                    return a
+                else:
+                    return cons(nw0, cons(nw1, nov))
 
-# True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`.
+# True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`5/6/7`) below `hi` or `'uninit` (`4`) below `lo`.
 def xav_rs_word_bad_p(w: int, slot: int, rem: int, lo: int, hi: int) -> bool:
     if (al_num_eq(w, 0) or (rem <= 0) or (slot >= hi)):
         return None
     else:
         c = (w & 7)
-        if ((c >= 4) or (al_num_eq(c, 3) and (slot < lo))):
+        if ((c >= 5) or (al_num_eq(c, 4) and (slot < lo))):
             return True
         else:
             return xav_rs_word_bad_p((w >> 3), al_wrap((slot + 1)), al_wrap((rem - 1)), lo, hi)
@@ -2055,14 +2107,63 @@ def xav_inst_needs_ubnd_p(ins: list[Any], op: int) -> bool:
     else:
         return None
 
-# Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and `need-ubnd`
-# directly without intermediate `bstarts`, `l2i`, `i2b`, or `(map-keys l2i)` sorting.
-def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_term: bool, bacc: list[Any], l2b: XaiStrIntMap, llist: list[Any], need_ubnd: bool) -> list[Any]:
+# True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
+# (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+# local
+def xav_inst_needs_ptr60_p(ins: list[Any], op: int) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
+        return True
+    elif al_equal(__xar_case_k, 31):
+        return (
+            (
+                (
+                    (lambda imm: al_bool((not (numberp(imm) and (imm >= 0) and (imm <= 7)))))(xav_i2(ins))
+                    if pairp(tail(tail(ins)))
+                    else None
+                )
+                if (not al_equal(xav_i1(ins), 4))
+                else None
+            )
+            if pairp(tail(ins))
+            else None
+        )
+    elif al_equal(__xar_case_k, 70):
+        return (pairp(tail(ins)) and (pairp(tail(tail(ins))) and al_equal(xav_i2(ins), 0)))
+    elif al_equal(__xar_case_k, 71):
+        return (
+            (
+                lambda off:
+                    (
+                        numberp(off) and
+                        (
+                            (al_bool((off < 232)) and al_bool((al_wrap((off + 8)) > 216))) or
+                            (al_bool((off < 336)) and al_bool((al_wrap((off + 8)) > 328)))
+                        )
+                    )
+            )(xav_i1(ins))
+            if pairp(tail(ins))
+            else None
+        )
+    else:
+        return None
+
+# Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
+# packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
+def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_term: bool, bacc: list[Any], l2b: XaiStrIntMap, llist: list[Any], nf_bits: int) -> list[Any]:
     if (insts is None):
         has_tail = al_bool((cur_start < idx))
         bacc2 = (cons(cons(cur_start, idx), bacc) if al_truthy(has_tail) else bacc)
         nb2 = (al_wrap((nb + 1)) if al_truthy(has_tail) else nb)
-        return [idx, vec(*reverse(bacc2)), nb2, l2b, reverse(llist), need_ubnd]
+        return [
+            idx,
+            vec(*reverse(bacc2)),
+            nb2,
+            l2b,
+            reverse(llist),
+            al_bool((not al_num_eq((nf_bits & 1), 0))),
+            al_bool((not al_num_eq((nf_bits & 2), 0)))
+        ]
     else:
         ins = head(insts)
         op = head(ins)
@@ -2074,13 +2175,27 @@ def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_
         l2b1 = (map_put(l2b, xav_lbl_key(xav_i1(ins)), nb1) if al_truthy(is_lbl) else l2b)
         llist1 = (cons(xav_i1(ins), llist) if al_truthy(is_lbl) else llist)
         term_p = xav_is_term_inst_p(ins)
-        nu1 = (need_ubnd if al_truthy(need_ubnd) else xav_inst_needs_ubnd_p(ins, op))
-        return xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nu1)
+        nf1 = (
+            (nf_bits | 1)
+            if (al_num_eq((nf_bits & 1), 0) and al_truthy(xav_inst_needs_ubnd_p(ins, op)))
+            else nf_bits
+        )
+        nf2 = ((nf1 | 2) if (al_num_eq((nf1 & 2), 0) and al_truthy(xav_inst_needs_ptr60_p(ins, op))) else nf1)
+        return xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf2)
 
-# Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, and `need-ubnd` in one pass.
+# Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass.
 def xav_index_fn(insts: list[Any]) -> list[Any]:
-    res = xav_index_fn_loop(insts, 0, 0, 0, None, None, {}, None, None)
-    return [nth(0, res), vec(*insts), nth(1, res), nth(2, res), nth(3, res), nth(4, res), nth(5, res)]
+    res = xav_index_fn_loop(insts, 0, 0, 0, None, None, {}, None, 0)
+    return [
+        nth(0, res),
+        vec(*insts),
+        nth(1, res),
+        nth(2, res),
+        nth(3, res),
+        nth(4, res),
+        nth(5, res),
+        nth(6, res)
+    ]
 
 # Check if jmp-r at last-idx is a case jump-table dispatch:
 # Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
