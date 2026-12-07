@@ -1876,6 +1876,7 @@ def xa_be_x64_selftest():
     _peep_ctz_check = xa_be_x64_peep_ctz_selftest()
     _rotate_check = xa_be_x64_rotate_selftest()
     _mmio_check = xa_be_x64_mmio_selftest()
+    _crf_demote_check = xa_be_x64_crf_demote_selftest()
     _nhr_harden_check = xa_be_x64_nhr_harden_selftest()
     _word_abi_check = xa_word_abi_selftest()
     abi_vec = xa_be_x64_rt_abi("rt_b_vec")
