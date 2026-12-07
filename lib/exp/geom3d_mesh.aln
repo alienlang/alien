@@ -39,28 +39,36 @@
   (def- moment ((a f64) (b f64) (c f64) (u f64) (v f64) (w f64) (f f64)) -> f64
     (f64* f (f64+ (f64* (f64+ (f64+ a b) c) (f64+ (f64+ u v) w))
                     (f64+ (f64+ (f64* a u) (f64* b v)) (f64* c w)))))
-  ;; Accumulate a triangle's area, first and second moments in translated coordinates.
-  (def- add-moments ((acc Moments) (a P) (b P) (c P)) -> Moments
-    (let* ((ax (g/point3-x a)) (ay (g/point3-y a)) (az (g/point3-z a))
-           (bx (g/point3-x b)) (by (g/point3-y b)) (bz (g/point3-z b))
-           (cx (g/point3-x c)) (cy (g/point3-y c)) (cz (g/point3-z c))
-           (det (g/dot a (g/cross b c))) (w (f64/ det 120.0))
-           (area (f64* 0.5 (g/norm (g/cross (g/point- b a) (g/point- c a))))))
-      (make-moments (f64+ (moments-area acc) area)
-        (g/point+ (moments-first acc) (g/point* (g/point+ (g/point+ a b) c) (f64/ det 24.0)))
-        (f64+ (moments-xx acc) (moment ax bx cx ax bx cx w))
-        (f64+ (moments-xy acc) (moment ax bx cx ay by cy w))
-        (f64+ (moments-xz acc) (moment ax bx cx az bz cz w))
-        (f64+ (moments-yy acc) (moment ay by cy ay by cy w))
-        (f64+ (moments-yz acc) (moment ay by cy az bz cz w))
-        (f64+ (moments-zz acc) (moment az bz cz az bz cz w)))))
-  ;; Traverse each oriented tetrahedron once.
-  (def- moments ((p f64-vec) (f i32-vec) (o P) (j i64) (acc Moments)) -> Moments
-    (if (fx= j (len f)) acc
-      (moments p f o (fx+ j 3) (add-moments acc
-        (g/point- (g/point-at p (i32-vec-ref f j)) o)
-        (g/point- (g/point-at p (i32-vec-ref f (fx+ j 1))) o)
-        (g/point- (g/point-at p (i32-vec-ref f (fx+ j 2))) o)))))
+  ;; Scaled Euclidean norm of three scalar lanes without Point3 boxing.
+  (def- norm3-raw ((x f64) (y f64) (z f64)) -> f64
+    (let* ((ax (if (f64< x 0.0) (f64- 0.0 x) x)) (ay (if (f64< y 0.0) (f64- 0.0 y) y)) (az (if (f64< z 0.0) (f64- 0.0 z) z))
+           (m0 (if (f64> ax ay) ax ay)) (m (if (f64> m0 az) m0 az)))
+      (if (f64= m 0.0) 0.0
+        (let ((u (f64/ x m)) (v (f64/ y m)) (w (f64/ z m)))
+          (f64* m (f64sqrt (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))))))
+  ;; Traverse each oriented tetrahedron once in raw scalar registers without Point3 or Moments boxing.
+  (def- moments-flat ((p f64-vec) (f i32-vec) (ox f64) (oy f64) (oz f64) (j i64) (nf3 i64)
+                      (area f64) (f1x f64) (f1y f64) (f1z f64)
+                      (xx f64) (xy f64) (xz f64) (yy f64) (yz f64) (zz f64)) -> Moments
+    (if (fx>= j nf3) (make-moments area (g/make-point3 f1x f1y f1z) xx xy xz yy yz zz)
+      (let* ((ja (fx* (i32-vec-ref f j) 3)) (jb (fx* (i32-vec-ref f (fx+ j 1)) 3)) (jc (fx* (i32-vec-ref f (fx+ j 2)) 3))
+             (ax (f64- (f64-vec-ref p ja) ox)) (ay (f64- (f64-vec-ref p (fx+ ja 1)) oy)) (az (f64- (f64-vec-ref p (fx+ ja 2)) oz))
+             (bx (f64- (f64-vec-ref p jb) ox)) (by (f64- (f64-vec-ref p (fx+ jb 1)) oy)) (bz (f64- (f64-vec-ref p (fx+ jb 2)) oz))
+             (cx (f64- (f64-vec-ref p jc) ox)) (cy (f64- (f64-vec-ref p (fx+ jc 1)) oy)) (cz (f64- (f64-vec-ref p (fx+ jc 2)) oz))
+             (det (f64+ (f64+ (f64* ax (f64- (f64* by cz) (f64* bz cy)))
+                              (f64* ay (f64- (f64* bz cx) (f64* bx cz))))
+                        (f64* az (f64- (f64* bx cy) (f64* by cx)))))
+             (w (f64/ det 120.0)) (w24 (f64/ det 24.0))
+             (ex (f64- bx ax)) (ey (f64- by ay)) (ez (f64- bz az))
+             (gx (f64- cx ax)) (gy (f64- cy ay)) (gz (f64- cz az))
+             (da (f64* 0.5 (norm3-raw (f64- (f64* ey gz) (f64* ez gy)) (f64- (f64* ez gx) (f64* ex gz)) (f64- (f64* ex gy) (f64* ey gx))))))
+        (moments-flat p f ox oy oz (fx+ j 3) nf3
+          (f64+ area da)
+          (f64+ f1x (f64* (f64+ (f64+ ax bx) cx) w24))
+          (f64+ f1y (f64* (f64+ (f64+ ay by) cy) w24))
+          (f64+ f1z (f64* (f64+ (f64+ az bz) cz) w24))
+          (f64+ xx (moment ax bx cx ax bx cx w)) (f64+ xy (moment ax bx cx ay by cy w)) (f64+ xz (moment ax bx cx az bz cz w))
+          (f64+ yy (moment ay by cy ay by cy w)) (f64+ yz (moment ay by cy az bz cz w)) (f64+ zz (moment az bz cz az bz cz w))))))
   ;; Translate the tensor from the integration origin to the center of mass.
   (def- inertia ((s Moments) (v f64) (c P)) -> f64-vec
     (let* ((x (g/point3-x c)) (y (g/point3-y c)) (z (g/point3-z c))
@@ -76,34 +84,43 @@
     (match (g/topology m l)
       ((r/Err e) (r/Err e))
       ((r/Ok _)
-       (let* ((p (mc/mesh-positions m)) (f (mc/mesh-tris m)) (o (g/point-at p 0))
+       (let* ((p (mc/mesh-positions m)) (f (mc/mesh-tris m))
+              (ox (f64-vec-ref p 0)) (oy (f64-vec-ref p 1)) (oz (f64-vec-ref p 2))
               (v (exact/signed-volume p f)) (nv (fx/ (len p) 3)) (nf (fx/ (len f) 3)) (ne (fx/ (len f) 2)))
          (if (or (not (g/finite? v)) (f64= v 0.0)) (r/Err "geom3d: zero or unrepresentable signed volume")
-           (let* ((a (moments p f o 0 (make-moments 0.0 (g/make-point3 0.0 0.0 0.0) 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (let* ((a (moments-flat p f ox oy oz 0 (len f) 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
                   (first (moments-first a)) (c (g/make-point3 (f64/ (g/point3-x first) v)
                                 (f64/ (g/point3-y first) v) (f64/ (g/point3-z first) v)))
-                  (center (g/point+ c o)) (tensor (inertia a v c)))
+                  (center (g/make-point3 (f64+ (g/point3-x c) ox) (f64+ (g/point3-y c) oy) (f64+ (g/point3-z c) oz)))
+                  (tensor (inertia a v c)))
              (if (and (g/finite-point? center) (g/finite? (moments-area a)) (mc/f64-vec-all-finite? tensor))
                (r/Ok (make-meshprops v (moments-area a) center tensor (fx- (fx+ nv nf) ne) nv ne nf t t))
                (r/Err "geom3d: unrepresentable mass properties"))))))))
 
-  ;; Sum the one-ring of a vertex by walking the validated half-edge link.
-  (def- neighbors ((p f64-vec) (f i32-vec) (tw i32-vec) (h i64) (degree i64) (s P)) -> P
-    (if (fx= degree 0) s
-      (let ((k (i32-vec-ref tw h)))
-        (neighbors p f tw (g/next-edge k) (fx- degree 1) (g/point+ s (g/point-at p (i32-vec-ref f k)))))))
+  ;; Sum the one-ring of a vertex in scalar XMMs and write the updated vertex position directly into out.
+  (def- vertex-ring-put ((p f64-vec) (f i32-vec) (tw i32-vec) (h i64) (deg i64)
+                         (sx f64) (sy f64) (sz f64) (v i64) (w0 f64) (b f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= deg 0)
+      (let ((jv (fx* v 3)))
+        (f64-vec-set (f64-vec-set (f64-vec-set out jv (f64+ (f64* (f64-vec-ref p jv) w0) (f64* sx b)))
+          (fx+ jv 1) (f64+ (f64* (f64-vec-ref p (fx+ jv 1)) w0) (f64* sy b)))
+          (fx+ jv 2) (f64+ (f64* (f64-vec-ref p (fx+ jv 2)) w0) (f64* sz b))))
+      (let* ((k (i32-vec-ref tw h)) (jk (fx* (i32-vec-ref f k) 3)))
+        (vertex-ring-put p f tw (g/next-edge k) (fx- deg 1)
+          (f64+ sx (f64-vec-ref p jk)) (f64+ sy (f64-vec-ref p (fx+ jk 1))) (f64+ sz (f64-vec-ref p (fx+ jk 2)))
+          v w0 b out))))
   ;; Original Loop valence-dependent even-vertex coefficient.
   (def- loop-beta ((n f64)) -> f64
     (let ((x (f64+ 0.375 (f64* 0.25 (math/cos (f64/ 6.283185307179586 n))))))
       (f64/ (f64- 0.625 (f64* x x)) n)))
-  ;; Evaluate either Loop even weights or one uniform Laplacian step on the same topology.
+  ;; Evaluate either Loop even weights or one uniform Laplacian step on the same topology without Point3 boxing.
   (def- vertex-step ((p f64-vec) (f i32-vec) (top g/Topology) (is-loop bool) (weight f64) (v i64) (nv i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= v nv) out
+    (if (fx>= v nv) out
       (let* ((degree (i32-vec-ref (g/topology-degrees top) v)) (n (f64 degree))
-             (sum (neighbors p f (g/topology-twins top) (i32-vec-ref (g/topology-first top) v) degree (g/make-point3 0.0 0.0 0.0)))
              (b (if is-loop (loop-beta n) (f64/ weight n)))
-             (q (g/point+ (g/point* (g/point-at p v) (f64- 1.0 (f64* n b))) (g/point* sum b))))
-        (vertex-step p f top is-loop weight (fx+ v 1) nv (g/put-point out v q)))))
+             (w0 (f64- 1.0 (f64* n b))))
+        (vertex-step p f top is-loop weight (fx+ v 1) nv
+          (vertex-ring-put p f (g/topology-twins top) (i32-vec-ref (g/topology-first top) v) degree 0.0 0.0 0.0 v w0 b out)))))
   ;; Edge vertices use the two endpoints and the opposite vertex on each incident face.
   (def- odd-point ((p f64-vec) (f i32-vec) (h i64) (tw i64)) -> P
     (let ((a (g/point-at p (i32-vec-ref f h))) (b (g/point-at p (i32-vec-ref f tw)))
