@@ -930,7 +930,7 @@
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-      (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type")
+      (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype") (equal hn "type")
       (equal hn "trait") (equal hn "impl") (equal hn "pack-dyn")
       (equal hn "module") (equal hn "import") (equal hn "export") (equal hn "law")
       (equal hn "bidi-law") (equal hn "verify-theorem") (equal hn "requires")

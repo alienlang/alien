@@ -2064,7 +2064,9 @@ pub fn xa_type_fbip_base_p(s: Val) -> Val {
 
 /// Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix.
 pub fn xa_type_is_unique_p(typ: Val) -> Val {
-    if (symbolp(typ) || stringp(typ)) {
+    if al_truthy(&(xa_nt_ntu_p(typ))) {
+        true
+    } else if (symbolp(typ) || stringp(typ)) {
         let s = (if stringp(typ) { typ } else { typ.to_string() });
         ((s.len() > 0) && (al_at(s, 0) == 33))
     } else if (pairp(typ) && symbolp(head(typ))) {
@@ -2077,7 +2079,9 @@ pub fn xa_type_is_unique_p(typ: Val) -> Val {
 
 /// Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations.
 pub fn xa_type_unique_base(typ: Val) -> Val {
-    if (symbolp(typ) || stringp(typ)) {
+    if al_truthy(&(xa_nt_ntu_p(typ))) {
+        xa_type_unique_base(nth(2, typ))
+    } else if (symbolp(typ) || stringp(typ)) {
         let s = (if stringp(typ) { typ } else { typ.to_string() });
         let base = if (s.len() > 1) {
             string_downcase((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
@@ -2804,7 +2808,9 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
         let expr = head(head(stk));
         let intarg = tail(head(stk));
         let rem = tail(stk);
-        if (intarg.is_none() && al_truthy(&(xa_bor_type_p(expr)))) {
+        if (intarg.is_none() && (al_truthy(&(xa_nt_ntu_p(expr))) || al_truthy(&(xa_nt_marker_p(expr))))) {
+            xa_is_type_expr_loop(cons(cons(nth(1, expr), None), rem), stbl, isstypes, tpset, allow_alltp, strict)
+        } else if (intarg.is_none() && al_truthy(&(xa_bor_type_p(expr)))) {
             xa_is_type_expr_loop(cons(cons(xa_bor_erase(expr), None), rem), stbl, isstypes, tpset, allow_alltp, strict)
         } else if symbolp(expr) {
             let s = string_downcase(expr.to_string());
@@ -3058,7 +3064,17 @@ pub fn xa_norm_type_validate_app(expr: Val, intarg: Val, rem: Val, stbl: Val, is
     let args = tail(expr);
     let td = xa_lookup_tdecl_info(hs, stbl, isstypes);
     let got = xa_list_len(args);
-    if al_truthy(&(xa_bor_type_p(expr))) {
+    if (hs == "__xa_ntbase") {
+        xa_norm_type_validate_core(cons(cons(head(args), None), rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+    } else if (al_truthy(&(intarg)) && al_truthy(&(xa_str_in(hs, "__xa_ntu", "__xa_ntb")))) {
+        panic!("{}", if (hs == "__xa_ntb") {
+    xa_bor_pos_msg()
+} else {
+    "Type error: uniqueness annotation ! is only allowed at top level"
+});
+    } else if al_truthy(&(xa_str_in(hs, "__xa_ntu", "__xa_ntb"))) {
+        xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+    } else if al_truthy(&(xa_bor_type_p(expr))) {
         let _bb = (if al_truthy(&(intarg)) { panic!("{}", xa_bor_pos_msg()) } else { xa_bor_base(expr) });
         xa_norm_type_validate_core(cons(cons(xa_bor_erase(expr), None), rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
     } else if al_truthy(&(xa_rec_type_p(expr))) {
@@ -3335,6 +3351,12 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
         0
     } else if ((typ == 0) || (typ == 1)) {
         typ
+    } else if al_truthy(&(xa_nt_marker_p(typ))) {
+        xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
+    } else if (al_truthy(&(xa_nt_ntu_p(typ))) || al_truthy(&(xa_nt_ntb_p(typ)))) {
+        xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
+    } else if (!(xa_nt_code_of_raw(typ, stbl)).is_none()) {
+        xa_nt_norm_code(typ, stbl)
     } else if al_truthy(&(xa_bor_type_p(typ))) {
         xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
     } else if (!xa_vecn_parse(typ).is_none()) {
@@ -3465,6 +3487,8 @@ pub fn xa_typ_name(typ: Val) -> Val {
         "any"
     } else if (typ == 1) {
         "i64"
+    } else if al_truthy(&(xa_nt_code_p(typ))) {
+        xa_nt_code_name(typ)
     } else if stringp(typ) {
         if al_truthy(&(xa_sym_lit_p(typ))) {
             xa_sym_disp(typ)
@@ -3670,7 +3694,8 @@ pub fn xa_typ_struct_nf(sname: Val, mod_: Val) -> Val {
 pub fn xa_typ_all_f64_fields_loop(ftypes: Val, cnt: Val) -> Val {
     if ftypes.is_none() {
         ((cnt > 0) && (cnt <= 6))
-    } else if (head(ftypes) == "f64") {
+    } else if ((head(ftypes) == "f64") ||
+        (al_truthy(&(xa_nt_code_p(head(ftypes)))) && (xa_nt_code_cls(head(ftypes)) == "f"))) {
         if (cnt >= 6) {
             None
         } else {
@@ -3732,7 +3757,9 @@ pub fn xa_typ_struct_all_f64_p(st: Val, mod_: Val) -> Val {
 pub fn xa_typ_all_i64_fields_loop(ftypes: Val, cnt: Val) -> Val {
     if ftypes.is_none() {
         ((cnt > 0) && (cnt <= 6))
-    } else if ((head(ftypes) == 1) || (head(ftypes) == "i64")) {
+    } else if ((head(ftypes) == 1) ||
+        (head(ftypes) == "i64") ||
+        (al_truthy(&(xa_nt_code_p(head(ftypes)))) && (xa_nt_code_cls(head(ftypes)) == "i"))) {
         if (cnt >= 6) {
             None
         } else {

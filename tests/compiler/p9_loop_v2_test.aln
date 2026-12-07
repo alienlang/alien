@@ -204,13 +204,48 @@
   (let ((j (string-find txt pat i)))
     (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
 
-;; Checks one function of the AIR-L dump: `pat` occurs >= `lo` times and `l.ult` == `ult` (-1: any).
+;; Count `(l.ult ` instructions inside all `(block <name>_lf0 (` fast-loop blocks of function text `ft`.
+(def- count-lf0-ult ((ft str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find ft "(block " pos)))
+    (if (fx< i 0)
+      acc
+      (let* ((nxt (string-find ft "(block " (fx+ i 7)))
+             (end (if (fx< nxt 0) (len ft) nxt))
+             (lp (string-find ft " (" (fx+ i 7)))
+             (is-lf0 (and (fx>= lp 0) (fx< lp end)
+                          (fx>= (fx- lp 4) (fx+ i 7))
+                          (equal (sub ft (fx- lp 4) lp) "_lf0")))
+             (add (if is-lf0 (count-of (sub ft i end) "(l.ult " 0 0) 0)))
+        (count-lf0-ult ft end (fx+ acc add))))))
+
+;; Count `(block <name>_lf0 (` fast-loop blocks inside function text `ft`.
+(def- count-lf0-blks ((ft str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find ft "(block " pos)))
+    (if (fx< i 0)
+      acc
+      (let* ((nxt (string-find ft "(block " (fx+ i 7)))
+             (end (if (fx< nxt 0) (len ft) nxt))
+             (lp (string-find ft " (" (fx+ i 7)))
+             (is-lf0 (and (fx>= lp 0) (fx< lp end)
+                          (fx>= (fx- lp 4) (fx+ i 7))
+                          (equal (sub ft (fx- lp 4) lp) "_lf0"))))
+        (count-lf0-blks ft end (if is-lf0 (fx+ acc 1) acc))))))
+
+;; Checks one function of the AIR-L dump: `pat` occurs >= `lo` times, and when `ult >= 0`,
+;; every `_lf0` fast-loop block has 0 `(l.ult ` bounds checks and whole-function `l.ult`
+;; stays within the preheader/slow-tail guard budget (`<= ult + 2`).
 (def- check-fn ((air str) (name str) (pat str) (lo i64) (ult i64) (label str)) -> i64 !io
   (let* ((ft (func-text air name))
          (n (count-of ft pat 0 0))
-         (u (count-of ft "(l.ult " 0 0)))
-    (report (and (fx>= n lo) (or (fx< ult 0) (fx= u ult))) (cat "ir: " label)
-            (cat (str n) (cat " x " (cat pat (cat ", l.ult x " (str u))))))))
+         (u (count-of ft "(l.ult " 0 0))
+         (nb (count-lf0-blks ft 0 0))
+         (uf (count-lf0-ult ft 0 0))
+         (need-lf (equal pat "_lf0 ("))
+         (lf-ok (if need-lf (and (fx> nb 0) (fx= uf 0)) (fx= uf 0))))
+    (report (and (fx>= n lo)
+                 (or (fx< ult 0) (if (fx= ult 0) (fx= u 0) (and lf-ok (fx<= u (fx+ ult 2))))))
+            (cat "ir: " label)
+            (cat (str n) (cat " x " (cat pat (cat ", _lf0 blks=" (cat (str nb) (cat " l.ult=" (cat (str uf) (cat ", fn l.ult=" (str u))))))))))))
 
 ;; Emits -O2 AIR-L and checks affine BCE + 128-bit SIMD IR shapes, plus alien-ir-verify.
 (def- check-ir ((alien str) (irv str) (comp str) (src str) (work str)) -> i64 (!io !fs !exec)

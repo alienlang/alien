@@ -1117,14 +1117,23 @@ export namespace acr_h3 {
     }
   }
 
-  /** Response header fields for r. */
+  /**
+   * Response header fields for r. A HEAD response sends no content (RFC 9110 8.6): a strict decimal content-length
+   * supplied by the handler is the GET length it reports; without one the body length is used when a body was
+   * supplied, and content-length is omitted for an empty body.
+   */
   // local
-  function responseFields(r: H3Response): readonly [string, string][] {
+  function responseFields(r: H3Response, head_2: boolean): readonly [string, string][] {
     const body = h3responseBody(r);
     const st = h3responseStatus(r);
     const bare = (al_bool((st === 204n)) || al_bool((st === 304n)));
     const uhs = h3responseHeaders(r);
-    const cl = (al_truthy(bare) ? null : [cons("content-length", al_str(al_len(body)))]);
+    const hcl = (
+      al_truthy(head_2)
+        ? parseDec(h3HeaderGet(lowerHeaders(uhs, null), "content-length"), 0n, 0n)
+        : -1n
+    );
+    const cl = (al_truthy(bare) ? null : ((hcl >= 0n) ? [cons("content-length", al_str(hcl))] : ((al_truthy(head_2) && (al_len(body) === 0n)) ? null : [cons("content-length", al_str(al_len(body)))])));
     if ((uhs === null)) {
       return cons(cons(":status", al_str(st)), cl);
     } else {
@@ -1149,7 +1158,7 @@ export namespace acr_h3 {
   /** Wire form of a response using static-only QPACK encoding. */
   // local
   function responseWire(r: H3Response, head_2: boolean): string {
-    return responseWireBlk(r, head_2, qpackEncodeFieldSection(responseFields(r)));
+    return responseWireBlk(r, head_2, qpackEncodeFieldSection(responseFields(r, head_2)));
   }
 
   /**
@@ -2182,11 +2191,11 @@ export namespace acr_h3 {
     } else {
       const resp = handler(req);
       const head_2 = al_equal(h3requestMethod(req), "HEAD");
-      const encBlk = (al_truthy(qpackOn) ? qpackRpcEncOpt(owner, sid, responseFields(resp)) : null);
+      const encBlk = (al_truthy(qpackOn) ? qpackRpcEncOpt(owner, sid, responseFields(resp, head_2)) : null);
       const encOk = (al_bool((!al_truthy(qpackOn))) || al_bool((!(encBlk === null))));
       const out = (
         al_truthy(qpackOn)
-          ? responseWireBlk(resp, head_2, ((encBlk === null) ? qpackEncodeFieldSection(responseFields(resp)) : encBlk))
+          ? responseWireBlk(resp, head_2, ((encBlk === null) ? qpackEncodeFieldSection(responseFields(resp, head_2)) : encBlk))
           : responseWire(resp, head_2)
       );
       q.quicStreamSendAsync(c, sid, out, true);

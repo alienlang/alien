@@ -4682,7 +4682,9 @@ func xaeT12ModRwRtype(texpr any, tpset any, env any, lex any) any {
 // p)))` became the module helper `m/lim`, and `(vec (i64 p (pos-p p)))` called a top-level `pos-p` instead of the
 // module's own. Mirrors the compiler's `xa-mod-rw-type-lex`.
 func xaeModRwTypeLex(texpr any, tpset any, env any, lex any) any {
-	if alTruthy(xaeT12WrapTypeP(texpr)) {
+	if alTruthy(xaeT21aNtbaseP(texpr)) {
+		return []any{xaeT21aNtbaseTag, xaeModRwTypeLex(alHead(alTail(texpr)), tpset, env, lex)}
+	} else if alTruthy(xaeT12WrapTypeP(texpr)) {
 		return alCons(alHead(texpr), xaeModRwWrapTypes(alTail(texpr), tpset, env, lex, nil))
 	} else if alTruthy(xaeT15RecordFormP(texpr)) {
 		return xaeT15ModRwRecord(texpr, tpset, env, lex)

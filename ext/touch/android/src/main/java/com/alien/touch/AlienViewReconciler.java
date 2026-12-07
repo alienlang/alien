@@ -1,10 +1,13 @@
 package com.alien.touch;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 
 /**
  * Full two-pass atomic AMBP v1 validator and applier for AlienTouch Android Host.
@@ -49,11 +52,146 @@ public final class AlienViewReconciler {
         }
     }
 
+    /**
+     * Unboxed primitive long[] list implementing java.util.List<Long> so external
+     * callers keep 100% source/binary compatibility with ShadowNode.children while
+     * internal reconciler paths avoid all Long boxing/unboxing.
+     */
+    static final class LongArrayList extends AbstractList<Long> implements RandomAccess {
+        private static final long[] EMPTY_DATA = new long[0];
+
+        private long[] data;
+        private int size;
+
+        LongArrayList() {
+            this.data = EMPTY_DATA;
+            this.size = 0;
+        }
+
+        LongArrayList(LongArrayList src) {
+            int n = src.size;
+            this.size = n;
+            this.data = (n > 0) ? Arrays.copyOf(src.data, n) : EMPTY_DATA;
+        }
+
+        @Override
+        public int size() {
+            return size;
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return size == 0;
+        }
+
+        @Override
+        public Long get(int index) {
+            if (index < 0 || index >= size) {
+                throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
+            }
+            return Long.valueOf(data[index]);
+        }
+
+        @Override
+        public Long set(int index, Long element) {
+            if (index < 0 || index >= size) {
+                throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
+            }
+            long old = data[index];
+            data[index] = element.longValue();
+            return Long.valueOf(old);
+        }
+
+        @Override
+        public void add(int index, Long element) {
+            addLongAt(index, element.longValue());
+        }
+
+        @Override
+        public Long remove(int index) {
+            if (index < 0 || index >= size) {
+                throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
+            }
+            long old = data[index];
+            int moved = size - index - 1;
+            if (moved > 0) {
+                System.arraycopy(data, index + 1, data, index, moved);
+            }
+            size--;
+            modCount++;
+            return Long.valueOf(old);
+        }
+
+        long getLong(int index) {
+            if (index < 0 || index >= size) {
+                throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
+            }
+            return data[index];
+        }
+
+        void addLong(long value) {
+            ensureCapacity(size + 1);
+            data[size++] = value;
+            modCount++;
+        }
+
+        void addLongAt(int index, long value) {
+            if (index < 0 || index > size) {
+                throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
+            }
+            ensureCapacity(size + 1);
+            int moved = size - index;
+            if (moved > 0) {
+                System.arraycopy(data, index, data, index + 1, moved);
+            }
+            data[index] = value;
+            size++;
+            modCount++;
+        }
+
+        boolean removeLong(long value) {
+            long[] arr = data;
+            int n = size;
+            for (int i = 0; i < n; i++) {
+                if (arr[i] == value) {
+                    int moved = n - i - 1;
+                    if (moved > 0) {
+                        System.arraycopy(arr, i + 1, arr, i, moved);
+                    }
+                    size = n - 1;
+                    modCount++;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void copyFrom(LongArrayList src) {
+            int n = src.size;
+            if (n > 0) {
+                ensureCapacity(n);
+                System.arraycopy(src.data, 0, data, 0, n);
+            }
+            size = n;
+            modCount++;
+        }
+
+        private void ensureCapacity(int minCapacity) {
+            int oldCap = data.length;
+            if (minCapacity <= oldCap) {
+                return;
+            }
+            int newCap = (oldCap == 0) ? Math.max(4, minCapacity) : Math.max(minCapacity, oldCap + (oldCap >> 1));
+            data = Arrays.copyOf(data, newCap);
+        }
+    }
+
     public static final class ShadowNode {
         public final long id;
         public final int kind;
         final int incarnation;
         public long parentId;
+        final LongArrayList childrenRaw;
         public final List<Long> children;
 
         /* Cached frame (window-relative for children of LAZY_LIST). */
@@ -100,63 +238,90 @@ public final class AlienViewReconciler {
         public int a11yTraits;
         public boolean enabled = true;
 
-        /* Bound event handlers: evKind -> handlerId */
-        public final Map<Integer, Long> bindings;
+        /* Bound event handlers: evKind -> handlerId (lazily allocated on first binding). */
+        public Map<Integer, Long> bindings;
 
         ShadowNode(long id, int kind, int incarnation) {
             this.id = id;
             this.kind = kind;
             this.incarnation = incarnation;
             this.parentId = 0L;
-            this.children = AmProtocol.isContainerKind(kind)
-                ? new ArrayList<Long>(0) : Collections.<Long>emptyList();
-            this.bindings = new HashMap<Integer, Long>(2);
+            if (AmProtocol.isContainerKind(kind)) {
+                this.childrenRaw = new LongArrayList();
+                this.children = this.childrenRaw;
+            } else {
+                this.childrenRaw = null;
+                this.children = Collections.<Long>emptyList();
+            }
+            this.bindings = Collections.<Integer, Long>emptyMap();
+        }
+
+        private ShadowNode(ShadowNode src) {
+            this.id = src.id;
+            this.kind = src.kind;
+            this.incarnation = src.incarnation;
+            this.parentId = src.parentId;
+            if (src.childrenRaw != null) {
+                this.childrenRaw = new LongArrayList(src.childrenRaw);
+                this.children = this.childrenRaw;
+            } else {
+                this.childrenRaw = null;
+                this.children = Collections.<Long>emptyList();
+            }
+            this.hasFrame = src.hasFrame;
+            this.xQ4 = src.xQ4;
+            this.yQ4 = src.yQ4;
+            this.wQ4 = src.wQ4;
+            this.hQ4 = src.hQ4;
+            this.fieldId = src.fieldId;
+            this.textRev = src.textRev;
+            this.text = src.text;
+            this.checked = src.checked;
+            this.scrollContentHQ4 = src.scrollContentHQ4;
+            this.committedScrollYQ4 = src.committedScrollYQ4;
+            this.hasWindow = src.hasWindow;
+            this.listId = src.listId;
+            this.totalItems = src.totalItems;
+            this.firstIdx = src.firstIdx;
+            this.endIdx = src.endIdx;
+            this.itemHQ4 = src.itemHQ4;
+            this.contentHQ4 = src.contentHQ4;
+            this.windowOriginYQ4 = src.windowOriginYQ4;
+            this.restoreScrollYQ4 = src.restoreScrollYQ4;
+            this.logicalBaseYQ4 = src.logicalBaseYQ4;
+            this.scrollGen = src.scrollGen;
+            this.jumpSeq = src.jumpSeq;
+            this.imageFit = src.imageFit;
+            this.imageAspectQ4 = src.imageAspectQ4;
+            this.assetId = src.assetId;
+            this.imageUri = src.imageUri;
+            this.imagePlaceholder = src.imagePlaceholder;
+            this.refreshing = src.refreshing;
+            this.navTransition = src.navTransition;
+            this.a11yLabel = src.a11yLabel;
+            this.a11yRole = src.a11yRole;
+            this.a11yTraits = src.a11yTraits;
+            this.enabled = src.enabled;
+            this.bindings = src.bindings.isEmpty()
+                ? Collections.<Integer, Long>emptyMap()
+                : new HashMap<Integer, Long>(src.bindings);
         }
 
         ShadowNode copy() {
-            ShadowNode c = new ShadowNode(id, kind, incarnation);
-            c.parentId = parentId;
-            if (!children.isEmpty()) {
-                c.children.addAll(children);
+            return new ShadowNode(this);
+        }
+
+        void setBinding(int evKind, long handlerId) {
+            if (handlerId == 0L) {
+                if (!bindings.isEmpty()) {
+                    bindings.remove(evKind);
+                }
+            } else {
+                if (bindings == Collections.<Integer, Long>emptyMap()) {
+                    bindings = new HashMap<Integer, Long>(2);
+                }
+                bindings.put(evKind, handlerId);
             }
-            c.hasFrame = hasFrame;
-            c.xQ4 = xQ4;
-            c.yQ4 = yQ4;
-            c.wQ4 = wQ4;
-            c.hQ4 = hQ4;
-            c.fieldId = fieldId;
-            c.textRev = textRev;
-            c.text = text;
-            c.checked = checked;
-            c.scrollContentHQ4 = scrollContentHQ4;
-            c.committedScrollYQ4 = committedScrollYQ4;
-            c.hasWindow = hasWindow;
-            c.listId = listId;
-            c.totalItems = totalItems;
-            c.firstIdx = firstIdx;
-            c.endIdx = endIdx;
-            c.itemHQ4 = itemHQ4;
-            c.contentHQ4 = contentHQ4;
-            c.windowOriginYQ4 = windowOriginYQ4;
-            c.restoreScrollYQ4 = restoreScrollYQ4;
-            c.logicalBaseYQ4 = logicalBaseYQ4;
-            c.scrollGen = scrollGen;
-            c.jumpSeq = jumpSeq;
-            c.imageFit = imageFit;
-            c.imageAspectQ4 = imageAspectQ4;
-            c.assetId = assetId;
-            c.imageUri = imageUri;
-            c.imagePlaceholder = imagePlaceholder;
-            c.refreshing = refreshing;
-            c.navTransition = navTransition;
-            c.a11yLabel = a11yLabel;
-            c.a11yRole = a11yRole;
-            c.a11yTraits = a11yTraits;
-            c.enabled = enabled;
-            if (!bindings.isEmpty()) {
-                c.bindings.putAll(bindings);
-            }
-            return c;
         }
     }
 
@@ -169,18 +334,27 @@ public final class AlienViewReconciler {
     private static final ShadowNode DELETED_SENTINEL = new ShadowNode(0L, -1, 0);
 
     private static final class ListWindowData {
-        final long totalItems;
-        final long firstIdx;
-        final long endIdx;
-        final long logicalBaseYQ4;
-        final long windowOriginYQ4;
-        final long scrollGen;
-        final long restoreScrollYQ4;
-        final long jumpSeq;
+        long totalItems;
+        long firstIdx;
+        long endIdx;
+        long logicalBaseYQ4;
+        long windowOriginYQ4;
+        long scrollGen;
+        long restoreScrollYQ4;
+        long jumpSeq;
+
+        ListWindowData() {}
 
         ListWindowData(long totalItems, long firstIdx, long endIdx,
                        long logicalBaseYQ4, long windowOriginYQ4, long scrollGen,
                        long restoreScrollYQ4, long jumpSeq) {
+            set(totalItems, firstIdx, endIdx, logicalBaseYQ4,
+                windowOriginYQ4, scrollGen, restoreScrollYQ4, jumpSeq);
+        }
+
+        void set(long totalItems, long firstIdx, long endIdx,
+                 long logicalBaseYQ4, long windowOriginYQ4, long scrollGen,
+                 long restoreScrollYQ4, long jumpSeq) {
             this.totalItems = totalItems;
             this.firstIdx = firstIdx;
             this.endIdx = endIdx;
@@ -193,7 +367,7 @@ public final class AlienViewReconciler {
     }
 
     private static final class ParsedOp {
-        final int opcode;
+        int opcode;
         boolean skip;
         int incarnation;
         long a;
@@ -205,8 +379,20 @@ public final class AlienViewReconciler {
         int i3;
         Object aux; /* String (PROP_STR), PresentationEntry[] (PRESENT_STACK), or ListWindowData (LIST_WINDOW) */
 
-        ParsedOp(int opcode) {
+        ParsedOp() {}
+
+        void reset(int opcode) {
             this.opcode = opcode;
+            this.skip = false;
+            this.incarnation = 0;
+            this.a = 0L;
+            this.b = 0L;
+            this.c = 0L;
+            this.i0 = 0;
+            this.i1 = 0;
+            this.i2 = 0;
+            this.i3 = 0;
+            this.aux = null;
         }
     }
 
@@ -215,6 +401,7 @@ public final class AlienViewReconciler {
         private final AlienViewReconciler owner;
         private final long baseRevision;
         final ParsedOp[] ops;
+        final int opCount;
         final AmProtocol.LongObjMap<ShadowNode> baseNodes; /* null for FULL_RESET */
         final AmProtocol.LongObjMap<ShadowNode> stagedNodes; /* may be null if no shadow node mutated */
         final long nextRootId;
@@ -226,7 +413,7 @@ public final class AlienViewReconciler {
         final AmProtocol.LongSet destroyedIds;
         final int nextIncarnation;
 
-        ValidatedPatch(AlienViewReconciler owner, PatchHeader header, ParsedOp[] ops,
+        ValidatedPatch(AlienViewReconciler owner, PatchHeader header, ParsedOp[] ops, int opCount,
                        AmProtocol.LongObjMap<ShadowNode> baseNodes,
                        AmProtocol.LongObjMap<ShadowNode> stagedNodes,
                        long nextRootId,
@@ -241,6 +428,7 @@ public final class AlienViewReconciler {
             this.owner = owner;
             this.baseRevision = owner.shadowRevision;
             this.ops = ops;
+            this.opCount = opCount;
             this.baseNodes = baseNodes;
             this.stagedNodes = stagedNodes;
             this.nextRootId = nextRootId;
@@ -297,10 +485,58 @@ public final class AlienViewReconciler {
         return profile;
     }
 
+    /* Reusable Pass 1 scratch pool (borrowed by a single in-flight ValidatedPatch,
+     * released on applyValidated/resetShadow/exception; concurrent sibling validatePatch
+     * calls transparently fall back to unpooled allocation). */
+    private static final int OP_POOL_INIT_CAP = 64;
+    private static final int OP_POOL_MAX_RETAIN = 4096;
+    private static final ParsedOp[] EMPTY_OPS = new ParsedOp[0];
+    private ParsedOp[] opPool = new ParsedOp[OP_POOL_INIT_CAP];
+    private int opPoolPopulated = 0;
+    private int opPoolActiveLen = 0;
+    private boolean scratchInUse = false;
     /* Reusable Pass 2 scratch lists (applyValidated is owner-thread synchronous). */
     private final List<ParsedOp> pass2FrameOps = new ArrayList<ParsedOp>(32);
     private final List<ParsedOp> pass2ScrollOps = new ArrayList<ParsedOp>(8);
     private final List<ParsedOp> pass2LazyRowFrameOps = new ArrayList<ParsedOp>(32);
+
+    private void clearOpPoolAux(int count) {
+        int n = Math.min(count, opPoolPopulated);
+        for (int i = 0; i < n; i++) {
+            opPool[i].aux = null;
+        }
+    }
+
+    private ParsedOp[] acquireOpArray(boolean usePool, int opCount) {
+        if (opCount == 0) {
+            return EMPTY_OPS;
+        }
+        if (usePool) {
+            if (opPool.length < opCount) {
+                int newCap = Math.max(opCount, opPool.length * 2);
+                opPool = Arrays.copyOf(opPool, newCap);
+            }
+            while (opPoolPopulated < opCount) {
+                opPool[opPoolPopulated++] = new ParsedOp();
+            }
+            scratchInUse = true;
+            opPoolActiveLen = opCount;
+            return opPool;
+        }
+        ParsedOp[] fresh = new ParsedOp[opCount];
+        for (int i = 0; i < opCount; i++) {
+            fresh[i] = new ParsedOp();
+        }
+        return fresh;
+    }
+
+    private void releaseAllScratch() {
+        if (scratchInUse) {
+            clearOpPoolAux(opPoolActiveLen);
+            opPoolActiveLen = 0;
+            scratchInUse = false;
+        }
+    }
 
     public long getCommittedRootId() {
         return committedRootId;
@@ -365,6 +601,7 @@ public final class AlienViewReconciler {
     public void resetShadow() {
         if (applying) throw new IllegalStateException("Cannot reset shadow during patch application");
         shadowRevision++;
+        releaseAllScratch();
         committedNodes.clear();
         committedFieldIdToNode.clear();
         committedListIdToNode.clear();
@@ -494,9 +731,10 @@ public final class AlienViewReconciler {
         final boolean isWave3 = (profile == AmProtocol.PROFILE_WAVE3_V1);
 
         int incCounter = isFullReset ? 1 : this.nextIncarnation;
-        ParsedOp[] ops = new ParsedOp[opCount];
+        final boolean usePool = !scratchInUse && opCount > 0 && opCount <= OP_POOL_MAX_RETAIN;
+        ParsedOp[] ops = acquireOpArray(usePool, opCount);
         int pos = AmProtocol.AM_AMBP_HDR_SIZE;
-
+        try {
         for (int i = 0; i < opCount; i++) {
             requireBytes(length, pos, 1, "opcode");
             int opcode = AmProtocol.rdU8(bytes, pos);
@@ -535,7 +773,8 @@ public final class AlienViewReconciler {
                         if (createdScrollViewIds == null) createdScrollViewIds = new AmProtocol.LongSet(4);
                         createdScrollViewIds.add(nodeId);
                     }
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.incarnation = inc;
                     op.a = nodeId;
                     op.i0 = kind;
@@ -570,7 +809,8 @@ public final class AlienViewReconciler {
                         }
                     }
                     shadowRoot = nodeId;
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = nodeId;
                     ops[i] = op;
                     break;
@@ -668,7 +908,8 @@ public final class AlienViewReconciler {
                         shadowPresentRoots = seenRoots;
                     }
                     presentChanged = true;
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.aux = entries;
                     ops[i] = op;
                     break;
@@ -693,7 +934,8 @@ public final class AlienViewReconciler {
                         if (roleCheckIds == null) roleCheckIds = new AmProtocol.LongSet(8);
                         roleCheckIds.add(childId);
                     }
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = parentId;
                     op.b = childId;
                     ops[i] = op;
@@ -738,7 +980,8 @@ public final class AlienViewReconciler {
                     if (listFrameHChanged != null) listFrameHChanged.remove(nodeId);
                     if (listWindowUpdated != null) listWindowUpdated.remove(nodeId);
                     if (rebasedLists != null) rebasedLists.remove(nodeId);
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = nodeId;
                     ops[i] = op;
                     break;
@@ -765,7 +1008,8 @@ public final class AlienViewReconciler {
                     }
                     int targetIdx = (int) targetIdxLong;
                     parent.children.add(targetIdx, childId);
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = parentId;
                     op.b = childId;
                     op.i0 = targetIdx;
@@ -831,7 +1075,8 @@ public final class AlienViewReconciler {
                         if (roleCheckIds == null) roleCheckIds = new AmProtocol.LongSet(8);
                         roleCheckIds.add(childId);
                     }
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = parentId;
                     op.b = childId;
                     op.i0 = idx;
@@ -929,7 +1174,8 @@ public final class AlienViewReconciler {
                         if (wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
                         wave3CheckIds.add(nodeId);
                     }
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = nodeId;
                     op.i0 = propId;
                     op.i1 = val;
@@ -959,7 +1205,8 @@ public final class AlienViewReconciler {
                         throw new PatchValidationException("OP_SET_PROP_STR: invalid UTF-8");
                     }
                     pos += len;
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = nodeId;
                     op.i0 = propId;
                     op.aux = decoded;
@@ -1069,7 +1316,8 @@ public final class AlienViewReconciler {
                         if (wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
                         wave3CheckIds.add(nodeId);
                     }
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = nodeId;
                     op.i0 = propId;
                     ops[i] = op;
@@ -1092,16 +1340,13 @@ public final class AlienViewReconciler {
                     if (!bindOk) {
                         throw new PatchValidationException("OP_BIND_EVENT: invalid ev_kind " + evKind);
                     }
-                    if (handlerId == 0L) {
-                        node.bindings.remove(evKind);
-                    } else {
-                        node.bindings.put(evKind, handlerId);
-                    }
+                    node.setBinding(evKind, handlerId);
                     if (isWave3 && evKind == AmProtocol.EV_REFRESH) {
                         if (wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
                         wave3CheckIds.add(nodeId);
                     }
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.a = nodeId;
                     op.b = handlerId;
                     op.i0 = evKind;
@@ -1141,7 +1386,8 @@ public final class AlienViewReconciler {
                         mut.hasFrame = true;
                         node = mut;
                     }
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.incarnation = node.incarnation;
                     op.a = nodeId;
                     op.i0 = xQ4;
@@ -1236,7 +1482,8 @@ public final class AlienViewReconciler {
                     if (listWindowUpdated == null) listWindowUpdated = new AmProtocol.LongSet(4);
                     listWindowUpdated.add(nodeId);
 
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.incarnation = node.incarnation;
                     op.a = nodeId;
                     op.b = listId;
@@ -1266,7 +1513,8 @@ public final class AlienViewReconciler {
                     node.committedScrollYQ4 = targetYQ4;
                     if (scrollToTargets == null) scrollToTargets = new AmProtocol.LongObjMap<long[]>(4);
                     scrollToTargets.put(nodeId, new long[]{targetYQ4, jumpSeq});
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.incarnation = node.incarnation;
                     op.a = nodeId;
                     op.b = targetYQ4;
@@ -1295,7 +1543,8 @@ public final class AlienViewReconciler {
                         throw new PatchValidationException("OP_SCROLL_RESTORE: negative restore_scroll_y_q4");
                     }
                     node.committedScrollYQ4 = restoreYQ4;
-                    ParsedOp op = new ParsedOp(opcode);
+                    ParsedOp op = ops[i];
+                    op.reset(opcode);
                     op.incarnation = node.incarnation;
                     op.a = nodeId;
                     op.b = restoreYQ4;
@@ -1376,9 +1625,13 @@ public final class AlienViewReconciler {
             validateWave3CandidateNodes(wave3CheckIds, baseNodes, stagedNodes, shadowPresent);
         }
 
-        return new ValidatedPatch(this, hdr, ops, baseNodes, stagedNodes, shadowRoot,
+        return new ValidatedPatch(this, hdr, ops, opCount, baseNodes, stagedNodes, shadowRoot,
             shadowPresent, shadowPresentRoots, presentChanged, rebasedLists, listWindowUpdated,
             destroyedIds, incCounter);
+        } catch (RuntimeException ex) {
+            if (usePool) releaseAllScratch();
+            throw ex;
+        }
     }
 
     private void validateWave3CandidateNodes(AmProtocol.LongSet ids,
@@ -1635,6 +1888,9 @@ public final class AlienViewReconciler {
             publishCommitted(patch);
         } finally {
             applying = false;
+            if (patch.ops == opPool) {
+                releaseAllScratch();
+            }
         }
     }
 
@@ -1651,7 +1907,7 @@ public final class AlienViewReconciler {
 
         try {
             ParsedOp[] opsArr = patch.ops;
-            int opCount = opsArr.length;
+            int opCount = patch.opCount;
             for (int i = 0; i < opCount; i++) {
                 ParsedOp op = opsArr[i];
                 if (op.skip) continue;

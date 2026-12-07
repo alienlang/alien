@@ -1712,6 +1712,7 @@
         ((not (eq (chg/cs-model-tag cs) tag)) (res/Err (core/RepoErrValidation "changeset model mismatch")))
         ((not (eq (chg/cs-op-kind cs) 'update)) (res/Err (core/RepoErrValidation "expected update changeset")))
         ((fx<= ev 0) (res/Err (core/RepoErrValidation "missing expected row-ver")))
+        ((fx>= ev (dbt/DB-I61-MAX)) (res/Err (core/RepoErrValidation "row-ver exhausted")))
         ((not (fx= id (funcall get-pk d0))) (res/Err (core/RepoErrValidation "changeset pk disagrees with target id")))
         (t
          (let ((d1 (funcall set-ver d0 (fx+ ev 1))))

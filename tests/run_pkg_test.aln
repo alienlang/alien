@@ -1,9 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_pkg_test.aln -- Test runner for the lib library package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|combust_cea|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|sonar_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|mat_constit] ...
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|combust_cea|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|mat_constit] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|gnss_nav|combust_cea|physio_pk|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|sonar_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|pelec_motor|mat_constit] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|gnss_nav|combust_cea|physio_pk|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|pelec_motor|mat_constit] ...
 ;;;   ocean_wave Finite-depth waves, spectra and pile loads; strict AIR-L, four-target parity and 51,200 edge trials.
 ;;;   combust_cea Pure NASA-7 gas properties, adiabatic equilibrium, and checked input boundaries.
+;;;   physio_pk Pure PK/PD, Windkessel, HH/FHN oracles, AIR-L, four-target parity and 52,800 validation trials.
+;;;   cosmo_star Pure FLRW distances, stellar structure and radiative transfer with AIR-L and cross-target parity.
+;;;   gnss_nav Civil GPS LNAV, WLS/DOP/RAIM and INS/GNSS oracles and review regressions.
+;;;   pelec_motor Pure switched converters, inverter harmonics, PMSM and induction-machine oracles.
 ;;;   proc_eng Pure distillation, reactors, packed beds, RTD and hostile input validation.
 ;;;   semi_tcad Pure silicon band statistics, conservative drift-diffusion, and MOS C-V/IV.
 ;;;   echem_battery Pure kinetics and CV, equivalent circuit fits, and single-particle cell simulation.
@@ -3584,8 +3588,10 @@
   (let* ((combust (if (or all-p (equal section "combust_cea")) (run-combust-cea repo alien tmp tally) tally))
          (semi (if (or all-p (equal section "semi_tcad")) (run-semi-tcad repo alien tmp combust) combust))
          (next (if (or all-p (equal section "flight_dyn")) (run-flight-dyn repo alien tmp semi) semi))
-         (vib (if (or all-p (equal section "vib_rotor")) (run-vib-rotor repo alien tmp next) next)))
-    (if (or all-p (equal section "turbo_cycle")) (run-turbo-cycle repo alien tmp vib) vib)))
+         (vib (if (or all-p (equal section "vib_rotor")) (run-vib-rotor repo alien tmp next) next))
+         (turbo (if (or all-p (equal section "turbo_cycle")) (run-turbo-cycle repo alien tmp vib) vib))
+         (cosmo (if (or all-p (equal section "cosmo_star")) (run-cosmo-star repo alien tmp turbo) turbo)))
+    (if (or all-p (equal section "gnss_nav")) (run-gnss-nav repo alien tmp cosmo) cosmo)))
 
 ;; Counts the displayed package headings, grouped classical modules, and scripting table entries.
 (def- catalog-count (lines apps scripts)
@@ -3854,11 +3860,44 @@
       (transcript-parity repo alien tmp "ocean_quadrature" "tests/ocean_wave_quad_test.aln")
       (ocean-edges repo alien tmp))))
 
+;; Bounds both resident memory and runtime in each nursery configuration.
+(def- atmo-edges ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "atmo-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "ulimit -v 1048576; exec \"$@\"" "_" bin) (list bin)))
+         (marker "ATMO_EDGE_OK trials=51200 finite=6400 rejected=44800 raises=0 nonfinite_ok=0")
+         (bounds (vec 8388608 268435456 (if measure 65536 0) 30))
+         (built (run-marker-check repo "atmo strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/atmo_met_edge_test.aln" "--bin" bin)
+                  nil nil tally)))
+    (if measure nil (print "[SKIP] atmo edge RSS: GNU time or sh not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "atmo 51,200 trials -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "atmo 51,200 trials GC64K" "main" marker bounds))
+      built)))
+
+;; Checks physics oracles, raw binary64 parity across targets, and both hostile-input heaps.
+(def- run-atmo-met ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((mods (list "atmo_psychro" "atmo_skewt" "atmo_rad")) (verifier (sh/path-join repo "build/alien-ir-verify"))
+         (oracle "tests/atmo_met_test.aln")
+         (flags (list "--strict-types" "--caps" "none"))
+         (compiled (->> tally (run-catalog-count repo) (run-pdf-compiles repo alien tmp mods)
+                     (run-reject-check repo alien tmp "atmo-private-limits.aln" "AtmoLimits constructor stays private"
+                       "(import atmo_psychro :as a)\n(def main () (a/make-atmolimits 1 1))\n" "not exported")))
+         (verified (if (sh/exec-p verifier) (verify-lib-air repo alien tmp verifier mods compiled)
+                     (progn (print "[SKIP] atmospheric AIR-L: alien-ir-verify not found") compiled))))
+    (->> verified
+      (run-modes repo alien "atmo physics references" oracle flags "ATMO_ORACLES_OK" (list 'o2))
+      (transcript-parity repo alien tmp "atmo_met" oracle)
+      (atmo-edges repo alien tmp))))
+
 ;; Dispatches adjacent engineering sections without growing the main function.
-(def- run-geotech-and-ocean ((repo str) (alien str) (tmp str) (section str) (all-p bool) (tally (pair i64 i64)))
+(def- run-geotech-ocean-atmo ((repo str) (alien str) (tmp str) (section str) (all-p bool) (tally (pair i64 i64)))
   -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let ((next (if (or all-p (equal section "geotech")) (run-geotech repo alien tmp tally) tally)))
-    (if (or all-p (equal section "ocean_wave")) (run-ocean repo alien tmp next) next)))
+  (let* ((geotech (if (or all-p (equal section "geotech")) (run-geotech repo alien tmp tally) tally))
+         (ocean (if (or all-p (equal section "ocean_wave")) (run-ocean repo alien tmp geotech) geotech)))
+    (if (or all-p (equal section "atmo_met")) (run-atmo-met repo alien tmp ocean) ocean)))
 
 ;; Run identical bounded campaigns under the default heap and a 64 KiB nursery.
 (def- sonar-edges ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -3893,6 +3932,142 @@
         "(import sonar_mode :as s)\n(def main () (s/make-pekeris 95.0 140.0 1500.0 1800.0 1025.0 1630.0))\n" "not exported")
       (transcript-parity repo alien tmp "sonar_ray" "tests/sonar_ray_test.aln")
       (sonar-edges repo alien tmp))))
+
+
+;; Exercise hostile and successful public calls under bounded native processes.
+(def- physio-edges ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "physio-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (marker "PHYSIO_EDGE_OK trials=52800 accepted=4800 rejected=48000 raises=0 nonfinite_ok=0")
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c"
+                          "ulimit -v 1048576; \"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bound (vec 8388608 268435456 (if measure 65536 0) 45))
+         (base (run-marker-check repo "physio edge strict native build"
+                 (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                   "--file" "tests/physio_pk_edge_test.aln" "--bin" bin) nil nil tally)))
+    (if measure nil (print "[SKIP] physio edge RSS: GNU time or sh not found"))
+    (if (fx= (cdr base) (cdr tally))
+      (->> base
+        (run-peak-live-case cmd "physio 52,800 edge inputs -O2" "main" marker bound)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "physio 52,800 edge inputs GC64K" "main" marker bound)) base)))
+
+;; Require strict standalone modules and compare the raw IEEE trajectory on four native configurations.
+(def- run-physio-pk ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods (list "physio_pkpd" "physio_hemo" "physio_neuro")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (base (->> tally
+                 (run-catalog-count repo)
+                 (run-pdf-compiles repo alien tmp mods)
+                 (run-reject-check repo alien tmp "physio-private.aln" "physio raw limits constructor stays private"
+                   "(import physio_pkpd :as p)\n(def main () (p/make-physiolimits 16 16))\n" "not exported")))
+         (air (if (sh/exec-p ir) (verify-exp-air-modules repo alien tmp ir mods base)
+                (progn (print "[SKIP] physio AIR-L: alien-ir-verify not found") base))))
+    (->> air
+      (transcript-parity repo alien tmp "physio_pk" "tests/physio_pk_test.aln")
+      (run-modes repo alien "physio seven numerical scaling regressions" "tests/physio_pk_scale_test.aln"
+        (list "--strict-types" "--caps" "none") "PHYSIO_SCALE_OK cases=7" (list 'o2))
+      (transcript-parity repo alien tmp "physio_pk_scale" "tests/physio_pk_scale_test.aln")
+      (physio-edges repo alien tmp))))
+
+
+;; Verify edge output and independent RSS ceilings under both GC configurations.
+(def- cosmo-edge ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "cosmo-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (rss (and (stringp timer) (stringp shell)))
+         (cmd (if rss (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "ulimit -v 1048576; exec \"$@\"" "_" bin) (list bin)))
+         (marker "COSMO_EDGE_OK trials=51200 finite-ok=6400 rejected=44800 raises=0 nonfinite-ok=0")
+         (bounds (vec 16777216 268435456 (if rss 65536 0) 45))
+         (built (run-marker-check repo "cosmo strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                        "tests/cosmo_star_edge_test.aln" "--bin" bin) nil nil tally)))
+    (if rss nil (print "[SKIP] cosmo edge RSS: GNU time or sh not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "cosmo 51,200 trials -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "cosmo 51,200 trials GC64K" "main" marker bounds))
+      built)))
+
+;; Compile all public modules, check their emitted IR, and run cross-target science and boundary oracles.
+(def- run-cosmo-star ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods (list "cosmo_flrw" "cosmo_star" "cosmo_rad")) (ver (sh/path-join repo "build/alien-ir-verify"))
+         (checked (->> tally
+                    (run-catalog-count repo)
+                    (run-pdf-compiles repo alien tmp mods)
+                    (run-reject-check repo alien tmp "cosmo-private-model.aln" "cosmo raw FLRW constructor is private"
+                      "(import cosmo_flrw :as c)\n(def main () (c/make-flrw 70.0 0.3 0.0 0.0 -1.0 0.0))\n" "not exported")
+                    (run-reject-check repo alien tmp "cosmo-private-policy.aln" "cosmo raw limits constructor is private"
+                      "(import cosmo_flrw :as c)\n(def main () (c/make-cosmolimits 100 100))\n" "not exported")))
+         (verified (if (sh/exec-p ver) (verify-exp-air-modules repo alien tmp ver mods checked)
+                      (progn (print "[SKIP] cosmo AIR-L: alien-ir-verify not found") checked))))
+    (->> verified
+      (transcript-parity repo alien tmp "cosmo_star" "tests/cosmo_star_test.aln")
+      (cosmo-edge repo alien tmp))))
+
+
+;; Runs the deterministic boundary campaign in both native heap modes with measured limits.
+(def- gnss-nav-edge ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "gnss-nav-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c"
+                            "ulimit -v 1048576; \"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (marker "GNSS_EDGE_OK trials=52800 finite=6400 rejected=46400 raises=0 nonfinite_ok=0")
+         (bounds (vec 16777216 536870912 (if measure 65536 0) 45))
+         (built (run-marker-check repo "GNSS strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                    "tests/gnss_nav_edge_test.aln" "--bin" bin) nil nil tally)))
+    (if measure nil (print "[SKIP] GNSS edge RSS: GNU time or sh not found"))
+    (cond ((null (sh/which "timeout")) (progn (print "[SKIP] GNSS edge deadline: timeout not found") built))
+          ((sh/file-p bin)
+           (->> built
+             (run-peak-live-case cmd "GNSS 52,800 trials -O2" "main" marker bounds)
+             (run-peak-live-case (append cmd (list "--gc-size" "65536")) "GNSS 52,800 trials GC64K" "main" marker bounds)))
+          (t built))))
+
+;; Checks strict modules, private records, numeric transcript parity, and hostile dimensions.
+(def- run-gnss-nav ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods (list "gnss_ephem" "gnss_pos" "gnss_ins")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (checked (->> tally
+                    (run-catalog-count repo)
+                    (run-pdf-compiles repo alien tmp mods)
+                    (run-reject-check repo alien tmp "gnss-private-orbit.aln" "GNSS hides its orbit constructor"
+                      "(import gnss_ephem :as g)\n(def main () (g/make-gnssorbit))\n" "not exported")
+                    (run-reject-check repo alien tmp "gnss-private-state.aln" "GNSS hides its ESKF constructor"
+                      "(import gnss_ins :as g)\n(def main () (g/make-gnsseskf 9 nil nil))\n" "not exported")))
+         (verified (if (sh/exec-p ir) (verify-lib-air repo alien tmp ir mods checked)
+                     (progn (print "[SKIP] GNSS AIR-L: alien-ir-verify not found") checked))))
+    (->> verified
+      (transcript-parity repo alien tmp "gnss_nav" "tests/gnss_nav_test.aln")
+      (transcript-parity repo alien tmp "gnss_nav_review" "tests/gnss_nav_review_test.aln")
+      (gnss-nav-edge repo alien tmp))))
+
+
+;; Checks strict pure builds, private constructors, raw numeric transcript parity and both hostile heaps.
+(def- run-pelec-motor ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods '("pelec_conv" "pelec_pwm" "pelec_motor")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (timer (sh/find-gnu-time)) (shell (sh/which "sh")) (bin (sh/path-join tmp "pelec-edge"))
+         (measure (and (stringp timer) (stringp shell)))
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 4194304 67108864 (if measure 32768 0) 30))
+         (edge "PELEC_EDGE_OK trials=51200 finite=3200 rejected=48000 raises=0 nonfinite_ok=0")
+         (base (->> tally
+                 (run-catalog-count repo)
+                 (run-pdf-compiles repo alien tmp mods)
+                 (run-reject-check repo alien tmp "pelec-private-limits.aln" "pelec raw limits constructor is private"
+                   "(import pelec_pwm :as p) (def main () (p/make-peleclimits 1 1 1))" "not exported")
+                 (run-reject-check repo alien tmp "pelec-private-pmsm.aln" "pelec raw motor constructor is private"
+                   "(import pelec_motor :as p) (def main () (p/make-pelecpmsm 1 nil))" "not exported")
+                 (transcript-parity repo alien tmp "pelec_motor" "tests/pelec_motor_test.aln")
+                 (transcript-parity repo alien tmp "pelec_motor_review" "tests/pelec_motor_review_test.aln")))
+         (checked (if (sh/exec-p ir) (run-pure-module-air repo alien tmp ir mods base)
+                    (progn (print "[SKIP] power electronics AIR-L: alien-ir-verify not found") base)))
+         (built (run-marker-check repo "power electronics strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/pelec_motor_edge_test.aln" "--bin" bin) nil nil checked)))
+    (if (not measure) (print "[SKIP] power electronics edge RSS: GNU time or sh not found") nil)
+    (if (fx= (cdr built) (cdr checked))
+      (->> built
+        (run-peak-live-case cmd "power electronics 51,200 trials -O2" "main" edge bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "power electronics 51,200 trials GC64K" "main" edge bounds))
+      built)))
 
 
 ;; Check strict modules, private raw constructors, numerical transcript parity, and both hostile-input heaps.
@@ -7105,8 +7280,9 @@
          (tchem (if (or all-p (equal section "chem_kinetics")) (run-chem-kinetics repo-dir alien tmp-dir t57d) t57d))
          (tproc (if (or all-p (equal section "proc_eng")) (run-proc-eng repo-dir alien tmp-dir tchem) tchem))
          (t57hydro (if (or all-p (equal section "hydro_pipe")) (run-hydro-pipe repo-dir alien tmp-dir tproc) tproc))
-         (t57heat (if (or all-p (equal section "heat_transfer")) (run-heat-transfer repo-dir alien tmp-dir t57hydro) t57hydro))
-         (tgeo (run-geotech-and-ocean repo-dir alien tmp-dir section all-p t57heat))
+         (tphysio (if (or all-p (equal section "physio_pk")) (run-physio-pk repo-dir alien tmp-dir t57hydro) t57hydro))
+         (t57heat (if (or all-p (equal section "heat_transfer")) (run-heat-transfer repo-dir alien tmp-dir tphysio) tphysio))
+         (tgeo (run-geotech-ocean-atmo repo-dir alien tmp-dir section all-p t57heat))
          (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir tgeo) tgeo))
          (t57sdp (if (or all-p (equal section "sdp")) (run-sdp repo-dir alien tmp-dir t57cone) t57cone))
          (tnth (if (or all-p (equal section "ntheory")) (run-ntheory repo-dir alien tmp-dir t57sdp) t57sdp))
@@ -7126,7 +7302,8 @@
          (trf (if (or all-p (equal section "rf_network")) (run-rf-network repo-dir alien tmp-dir toptics) toptics))
          (pgrid (if (or all-p (equal section "power_grid")) (run-power-grid repo-dir alien tmp-dir trf) trf))
          (techem (if (or all-p (equal section "echem_battery")) (run-echem-battery repo-dir alien tmp-dir pgrid) pgrid))
-         (mcon (if (or all-p (equal section "mat_constit")) (run-mat-constit repo-dir alien tmp-dir techem) techem))
+         (pelec (if (or all-p (equal section "pelec_motor")) (run-pelec-motor repo-dir alien tmp-dir techem) techem))
+         (mcon (if (or all-p (equal section "mat_constit")) (run-mat-constit repo-dir alien tmp-dir pelec) pelec))
          (t58spec (if (or all-p (equal section "specfn")) (run-specfn repo-dir alien tmp-dir mcon) mcon))
          (t58surv (if (or all-p (equal section "survival")) (run-survival repo-dir alien tmp-dir t58spec) t58spec))
          (ti (if (or all-p (equal section "interp_rbf")) (run-interp-rbf repo-dir alien tmp-dir t58surv) t58surv))
@@ -7502,7 +7679,7 @@
 
 ;; Valid CLI section names accepted by run_pkg_test.aln.
 (def valid-sections ()
-  (list "combust_cea" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "pelec_motor" "gnss_nav" "combust_cea" "physio_pk" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "cosmo_star" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -7513,7 +7690,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -7585,8 +7762,8 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_pkg_test.aln [all|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|sonar_ray|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|mat_constit] ...")
-         (print-err "usage: tests/run_pkg_test.aln [all|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|mat_constit] ...")
+         (print-err "usage: tests/run_pkg_test.aln [all|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|sonar_ray|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|pelec_motor|mat_constit] ...")
+         (print-err "usage: tests/run_pkg_test.aln [all|flight_dyn|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|atmo_met|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|pelec_motor|mat_constit] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/pkg_test.aln"))))
        (progn

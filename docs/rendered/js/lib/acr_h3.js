@@ -1229,15 +1229,24 @@ function acr_h3__userHeaders(hs, acc) {
   }
 }
 
-/** Response header fields for r. */
+/**
+ * Response header fields for r. A HEAD response sends no content (RFC 9110 8.6): a strict decimal content-length
+ * supplied by the handler is the GET length it reports; without one the body length is used when a body was
+ * supplied, and content-length is omitted for an empty body.
+ */
 // local
-/** @param {AcrH3__H3Response} r @returns {readonly [string, string][]} */
-function acr_h3__responseFields(r) {
+/** @param {AcrH3__H3Response} r @param {boolean} head_2 @returns {readonly [string, string][]} */
+function acr_h3__responseFields(r, head_2) {
   const body = acr_h3__h3responseBody(r);
   const st = acr_h3__h3responseStatus(r);
   const bare = (al_bool((st === 204n)) || al_bool((st === 304n)));
   const uhs = acr_h3__h3responseHeaders(r);
-  const cl = (al_truthy(bare) ? null : [cons("content-length", al_str(al_len(body)))]);
+  const hcl = (
+    al_truthy(head_2)
+      ? acr_h3__parseDec(acr_h3__h3HeaderGet(acr_h3__lowerHeaders(uhs, null), "content-length"), 0n, 0n)
+      : -1n
+  );
+  const cl = (al_truthy(bare) ? null : ((hcl >= 0n) ? [cons("content-length", al_str(hcl))] : ((al_truthy(head_2) && (al_len(body) === 0n)) ? null : [cons("content-length", al_str(al_len(body)))])));
   if ((uhs === null)) {
     return cons(cons(":status", al_str(st)), cl);
   } else {
@@ -1268,7 +1277,7 @@ function acr_h3__responseWireBlk(r, head_2, blk) {
 // local
 /** @param {AcrH3__H3Response} r @param {boolean} head_2 @returns {string} */
 function acr_h3__responseWire(r, head_2) {
-  return acr_h3__responseWireBlk(r, head_2, acr_h3__qpackEncodeFieldSection(acr_h3__responseFields(r)));
+  return acr_h3__responseWireBlk(r, head_2, acr_h3__qpackEncodeFieldSection(acr_h3__responseFields(r, head_2)));
 }
 
 /**
@@ -2361,11 +2370,19 @@ function acr_h3__requestActor(c, sid, owner, handler, qpackOn, init, initFin) {
   } else {
     const resp = handler(req);
     const head_2 = al_equal(acr_h3__h3requestMethod(req), "HEAD");
-    const encBlk = (al_truthy(qpackOn) ? acr_h3__qpackRpcEncOpt(owner, sid, acr_h3__responseFields(resp)) : null);
+    const encBlk = (
+      al_truthy(qpackOn)
+        ? acr_h3__qpackRpcEncOpt(owner, sid, acr_h3__responseFields(resp, head_2))
+        : null
+    );
     const encOk = (al_bool((!al_truthy(qpackOn))) || al_bool((!(encBlk === null))));
     const out = (
       al_truthy(qpackOn)
-        ? acr_h3__responseWireBlk(resp, head_2, ((encBlk === null) ? acr_h3__qpackEncodeFieldSection(acr_h3__responseFields(resp)) : encBlk))
+        ? acr_h3__responseWireBlk(resp, head_2, (
+          (encBlk === null)
+            ? acr_h3__qpackEncodeFieldSection(acr_h3__responseFields(resp, head_2))
+            : encBlk
+        ))
         : acr_h3__responseWire(resp, head_2)
     );
     q.quicStreamSendAsync(c, sid, out, true);

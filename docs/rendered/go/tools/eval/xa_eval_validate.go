@@ -1734,6 +1734,7 @@ func xaeMacReservedP(hn any) any {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
+		alEqual(hn, "newtype") ||
 		alEqual(hn, "type") ||
 		alEqual(hn, "trait") ||
 		alEqual(hn, "impl") ||

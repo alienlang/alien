@@ -1912,7 +1912,7 @@ func xaGtypNthFrontLoop(i any, xs any, acc any) any {
 // and then with all non-covariant arguments partitioned first. Under `--strict-types` a successful fit then goes through
 // `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol.
 func xaGtypChkArgPairs(hn any, args any, exps any, state any, dyn any) any {
-	r := xaGtypArgPairsFit(args, exps, dyn, 0)
+	r := func() any { if alTruthy(xaNtGchkRefinedArgs(args, exps, state, dyn)) { return xaGtypArgPairsFit(args, exps, dyn, 0) }; return nil }()
 	if (alHead(r) < 0) {
 		return xaGtypStrictPidFix(hn, args, exps, state, alTail(r))
 	} else {

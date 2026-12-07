@@ -1,0 +1,4 @@
+;; regress: modes=notc
+;; Under --no-typecheck <n>-p is the plain representation test.
+(newtype UserId i64)
+(def main () (list (userid-p 42) (userid-p "x")))

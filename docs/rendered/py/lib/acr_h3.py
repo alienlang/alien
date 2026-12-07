@@ -1059,14 +1059,21 @@ def acr_h3__user_headers(hs: list[tuple[str, str]], acc: list[tuple[str, str]]) 
             else cons(head(hs), acc)
         ))
 
-# Response header fields for r.
+# Response header fields for r. A HEAD response sends no content (RFC 9110 8.6): a strict decimal content-length
+# supplied by the handler is the GET length it reports; without one the body length is used when a body was
+# supplied, and content-length is omitted for an empty body.
 # local
-def acr_h3__response_fields(r: AcrH3__H3Response) -> list[tuple[str, str]]:
+def acr_h3__response_fields(r: AcrH3__H3Response, head_2: bool) -> list[tuple[str, str]]:
     body = acr_h3__h3response_body(r)
     st = acr_h3__h3response_status(r)
     bare = (al_bool(al_num_eq(st, 204)) or al_bool(al_num_eq(st, 304)))
     uhs = acr_h3__h3response_headers(r)
-    cl = (None if al_truthy(bare) else [cons("content-length", str(al_len(body)))])
+    hcl = (
+        acr_h3__parse_dec(acr_h3__h3_header_get(acr_h3__lower_headers(uhs, None), "content-length"), 0, 0)
+        if al_truthy(head_2)
+        else -1
+    )
+    cl = (None if al_truthy(bare) else ([cons("content-length", str(hcl))] if (hcl >= 0) else (None if (al_truthy(head_2) and al_num_eq(al_len(body), 0)) else [cons("content-length", str(al_len(body)))])))
     if (uhs is None):
         return cons(cons(":status", str(st)), cl)
     else:
@@ -1088,7 +1095,7 @@ def acr_h3__response_wire_blk(r: AcrH3__H3Response, head_2: bool, blk: str) -> s
 # Wire form of a response using static-only QPACK encoding.
 # local
 def acr_h3__response_wire(r: AcrH3__H3Response, head_2: bool) -> str:
-    return acr_h3__response_wire_blk(r, head_2, acr_h3__qpack_encode_field_section(acr_h3__response_fields(r)))
+    return acr_h3__response_wire_blk(r, head_2, acr_h3__qpack_encode_field_section(acr_h3__response_fields(r, head_2)))
 
 # H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
 # 7.1, 7.2): HTTP/2-only types (0x02, 0x06, 0x08, 0x09) and control-only frames (CANCEL_PUSH,
@@ -1922,14 +1929,14 @@ def acr_h3__request_actor(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], han
         resp = handler(req)
         head_2 = al_equal(acr_h3__h3request_method(req), "HEAD")
         enc_blk = (
-            acr_h3__qpack_rpc_enc_opt(owner, sid, acr_h3__response_fields(resp))
+            acr_h3__qpack_rpc_enc_opt(owner, sid, acr_h3__response_fields(resp, head_2))
             if al_truthy(qpack_on)
             else None
         )
         enc_ok = (al_bool((not al_truthy(qpack_on))) or al_bool((not (enc_blk is None))))
         out = (
             acr_h3__response_wire_blk(resp, head_2, (
-                acr_h3__qpack_encode_field_section(acr_h3__response_fields(resp))
+                acr_h3__qpack_encode_field_section(acr_h3__response_fields(resp, head_2))
                 if (enc_blk is None)
                 else enc_blk
             ))

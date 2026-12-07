@@ -186,11 +186,12 @@
                 (xal-xif-proper-list-p (nth 5 f)) (xal-t15-binds-p (nth 5 f))
                 (or (fx= n 6) (xal-t18-impl-eff-p (nth 6 f) ivs)))))))
 
-;; `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
+;; `xal-xif-valid-meta-p` arm for Wave-T15/T18/T21 heads: meta2 records, newtype metadata, and the feature marker.
 (def xal-xif-valid-meta2-p ((h str) (m str) f) -> bool
   (cond
     ((equal h "__xa_trait_meta2") (and (string-eq-at m 0 "(__xa_trait_meta2 ") (xal-t15-trait2-p f)))
     ((equal h "__xa_impl_meta2") (and (string-eq-at m 0 "(__xa_impl_meta2 ") (xal-t15-impl2-p f)))
+    ((equal h "__xa_newtype_meta") (xal-t21a-meta-p m f))
     ((equal h "__xa_xif_feat") (xal-t18-feat-marker-p m))
     (t nil)))
 

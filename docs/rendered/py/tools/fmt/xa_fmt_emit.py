@@ -581,6 +581,8 @@ def xaf_emit_list_node(src, nd, col):
                 return flat
             else:
                 return xaf_emit_list_default(src, nd, hd_s, args, trail, col)
+        elif al_eq(al_vec_get_or(nd, 6, None), sym("t21a-newtype")):
+            return xaf_t21a_emit_newtype(src, nd, hd_s, args, trail, col)
         else:
             return xaf_emit_list_default(src, nd, hd_s, args, trail, col)
 
@@ -990,6 +992,7 @@ def xaf_stream_prescan(src: str, i: int, n: int, decls: list[list[Any]], ldefs: 
                         al_equal(hn, "struct") or
                         al_equal(hn, "defstruct") or
                         al_equal(hn, "data") or
+                        al_equal(hn, "newtype") or
                         al_equal(hn, "trait") or
                         al_equal(hn, "impl")):
                         return xaf_prescan_decl(src, p, n, decls, ldefs, has_uq)

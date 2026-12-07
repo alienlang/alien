@@ -1226,7 +1226,7 @@
                               (xal-xif-typ-list-p (nth 3 f))
                               (xal-xif-str-list-p (nth 4 f))
                               (xal-xif-str-list-p (nth 5 f))))
-                        ((xal-t15-member-p h (list "__xa_trait_meta2" "__xa_impl_meta2" "__xa_xif_feat"))
+                        ((xal-t15-member-p h (list "__xa_trait_meta2" "__xa_impl_meta2" "__xa_xif_feat" "__xa_newtype_meta"))
                          (xal-xif-valid-meta2-p h m f))
                         ((xal-xu-head-p h) (xal-xu-valid-p h m f))
                         (t nil))))))))))
@@ -1566,7 +1566,7 @@
 ;; Test whether a top-level form head keyword requires XIF1 interface extraction.
 (def xal-iface-head-kw-p ((tok str)) -> bool
   (or (equal tok "defmacro") (equal tok "module")
-      (equal tok "struct") (equal tok "defstruct") (equal tok "data")
+      (equal tok "struct") (equal tok "defstruct") (equal tok "newtype") (equal tok "data")
       (equal tok "trait") (equal tok "impl")
       (equal tok "type") (equal tok "extern-c") (equal tok "export-c")))
 
@@ -1744,7 +1744,7 @@
        (let ((tok (string-downcase (sub s i e))))
          (cond
            ((equal tok "defmacro") (values nil t))
-           ((or (equal tok "struct") (equal tok "defstruct") (equal tok "data") (equal tok "type") (equal tok "export") (equal tok "import") (equal tok "extern-c") (equal tok "export-c") (equal tok "trait") (equal tok "impl"))
+           ((or (equal tok "struct") (equal tok "defstruct") (equal tok "newtype") (equal tok "data") (equal tok "type") (equal tok "export") (equal tok "import") (equal tok "extern-c") (equal tok "export-c") (equal tok "trait") (equal tok "impl"))
             (xal-iface-hdr-loop s e n depth bdepth 2 t (xal-xif-push-tok (xal-xif-push-tok acc "(") tok)))
            ((equal tok "module")
             (if (fx> bdepth 0)
@@ -2111,6 +2111,7 @@
            (needs-sib (and (not (eq mode 'pin))
                            rec
                            (or (xal-xif-sd-needs-refine-p idx rec ictx)
+                               (xal-t21a-needs-refine-p idx rec ictx)
                                (and has-iface (fx> (len (at sum 6)) 0))
                                (xal-xif-tgen-retry-p (at rec 1)))))
            (sib (if needs-sib
@@ -2240,6 +2241,7 @@
 (def xal-xif-meta-dup-key ((m str))
   (cond
     ((xal-t15-member-p (xal-t15-meta-head m) (list "__xa_impl_meta2" "__xa_xif_feat")) nil)
+    ((equal (xal-t15-meta-head m) "__xa_newtype_meta") (xal-t21a-dup-key m))
     ((xal-xu-head-p (xal-t15-meta-head m)) (xal-xu-dup-key m))
     (t (xal-xif-meta-dup-key-1 m))))
 
@@ -2275,20 +2277,15 @@
 
 ;; Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
 ;; reject cross-file module, type, or (trait, type) impl collisions.
-(def xal-xif-dup-metas ((ms xal-StrList) (idx i64) (paths xal-StrList) (seen xal-IntMap)) -> (pair any xal-IntMap)
+(def xal-xif-dup-metas ((ms xal-StrList) (idx i64) (paths xal-StrList) (seen (map str any))) -> (pair any (map str any))
   (if (null ms)
     (cons nil seen)
     (let* ((m (car ms))
            (kn (xal-xif-meta-dup-key m)))
       (if (null kn)
         (xal-xif-dup-metas (cdr ms) idx paths seen)
-        (let* ((key (cat (car kn) ":" (cdr kn)))
-               (prev (get seen key)))
-          (if (and (not (null prev)) (not (fx= prev idx)))
-            (cons (cat (xal-xif-dup-kind-msg (car kn))
-                       (cdr kn) " defined in both " (nth prev paths) " and " (nth idx paths))
-                  seen)
-            (xal-xif-dup-metas (cdr ms) idx paths (put seen key idx))))))))
+        (let ((r (xal-t21a-dup-step m kn idx paths seen)))
+          (if (car r) r (xal-xif-dup-metas (cdr ms) idx paths (cdr r))))))))
 
 ;; `((method . trait) ...)` of every method the `__xa_trait_meta` records of one unit declare.
 (def xal-xif-trait-methods-of ((ms xal-StrList) (acc (list any))) -> (list any)
@@ -2573,7 +2570,7 @@
     (xal-imported-descs (cdr names) tname (cons (cons (car names) (cat "imported " tname "/" (car names))) acc))))
 
 ;; Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
-(def xal-xif-dup-check ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (seen xal-IntMap))
+(def xal-xif-dup-check ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (seen (map str any)))
   (if (fx>= i n)
     (xal-xu-coherence n imap paths)
     (let ((r (xal-xif-dup-metas (at (get imap i) 1) i paths seen)))
@@ -2606,10 +2603,10 @@
            (sm (xal-xif-index-sigs (at rec 2) i smap msmap)))
       (xal-xif-index-loop (fx+ i 1) n imap tm2 (at sm 0) (at sm 1)))))
 
-;;; Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
+;;; Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-info
 (def xal-xif-context ((imap xal-IdxVecMap) (n i64) (ovr xal-StrSet)) -> vec
   (let ((ix (xal-xif-index-loop 0 n imap (map) (map) (map))))
-    (vec imap (at ix 0) (at ix 1) (at ix 2) ovr nil (xal-t21-status-map imap (map-keys imap) (map)))))
+    (vec imap (at ix 0) (at ix 1) (at ix 2) ovr nil (xal-t21a-build-info imap))))
 
 ;; Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
 ;; other units stop treating them as the read-only builtin borrows (`xif-ustd` items, U4).
@@ -2646,13 +2643,10 @@
     mods
     (xal-xif-add-idxs (cdr idxs) self (if (fx= (car idxs) self) mods (put mods (car idxs) t)))))
 
-;; Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+;; Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer's t21 marker.
 (def xal-xif-add-sig ((nm str) (self i64) (ictx vec) (sigs xal-StrSet)) -> xal-StrSet
   (let ((rec (get (at ictx 2) nm)))
-    (if (and rec (not (fx= (at rec 0) self)))
-      (let ((_chk (xal-t21-chk-producer-ctx (at rec 0) ictx)))
-        (put sigs nm t))
-      sigs)))
+    (if (and rec (not (fx= (at rec 0) self))) (progn (xal-t21a-chk-producer (at rec 0) ictx) (put sigs nm t)) sigs)))
 
 ;; Record all sibling XIF1 signature names exported by an imported module.
 (def xal-xif-add-sig-names ((names xal-StrList) (self i64) (ictx vec) (sigs xal-StrSet)) -> xal-StrSet
@@ -2694,12 +2688,13 @@
         (xal-xif-add-idxs (map-get-or (at ictx 1) (cat "mod:" m) nil) self mods)
         (xal-xif-add-sig-names (map-get-or (at ictx 3) m nil) self ictx sigs)))))
 
-;; Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
-(def xal-xif-meta-items ((idxs xal-IntList) (imap xal-IdxVecMap) (acc xal-StrList)) -> xal-StrList
+;; Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer.
+(def xal-xif-meta-items ((idxs xal-IntList) (ictx vec) (acc xal-StrList)) -> xal-StrList
   (if (null idxs)
     acc
-    (let ((_chk (xal-t21-chk-producer (car idxs) imap)))
-      (xal-xif-meta-items (cdr idxs) imap (xal-xif-meta-items-one (at (get imap (car idxs)) 1) acc)))))
+    (progn
+      (xal-t21a-chk-producer (car idxs) ictx)
+      (xal-xif-meta-items (cdr idxs) ictx (xal-xif-meta-items-one (at (get (at ictx 0) (car idxs)) 1) acc)))))
 
 ;; Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base
 ;; reservations and the Wave-T14 __xa_tgen_retry marker.
@@ -2910,7 +2905,7 @@
 
 ;; Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 (def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
-  (xal-t21-meta-text-for (at (xal-xif-mods-for self cbin pbin ibin ictx) 0) ictx))
+  (xal-t21a-meta-text-for (at (xal-xif-mods-for self cbin pbin ibin ictx) 0) ictx))
 
 ;;; Interface item text for module `self` (or "" when it references no sibling interface names)
 (def xal-xif-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
@@ -2923,7 +2918,7 @@
          (ustd (xal-xif-ustd-scan cbin 0 (len cbin) (at ictx 4) (map))))
     (if (and (fx= (xal-list-len (map-keys mods)) 0) (null snames) (fx= (xal-list-len (map-keys ustd)) 0))
       ""
-      (xal-t21-text-of mods snames (xal-xif-ustd-items (xal-sort-str-list (map-keys ustd)) nil) ictx))))
+      (xal-t21a-text-of mods snames ustd ictx))))
 
 ;; Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
 (def (xal-xif-drop-self v) ((exts (list (pair str v))) (self-names xal-StrSet) (acc (list (pair str v)))) -> (list (pair str v))

@@ -208,7 +208,7 @@ xae_eval_let_bnds_d(Bnds, Lenv, Genv, D, BodyEnv, Seen, Who) ->
                 true ->
                     case is_atom(al_car(B)) of
                         true -> al_car(B);
-                        false -> xae_extract_bind_lhs(al_car(B))
+                        false -> xae_t21a_extract_bind_lhs(al_car(B), xae_genv_structs(Genv))
                     end;
                 false -> nil
             end,
@@ -256,7 +256,7 @@ xae_eval_letstar_bnds_d(Bnds, Lenv, Genv, D) ->
                     Lhs = al_car(B),
                     Vsym = case is_atom(Lhs) of
                         true -> Lhs;
-                        false -> xae_extract_bind_lhs(Lhs)
+                        false -> xae_t21a_extract_bind_lhs(Lhs, xae_genv_structs(Genv))
                     end,
                     case (not (Vsym =:= nil orelse Vsym =:= [])) of
                         true ->

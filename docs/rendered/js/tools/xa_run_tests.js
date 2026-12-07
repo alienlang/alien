@@ -1770,6 +1770,7 @@ function xrtCompilerModules() {
     "src/xa_be_wasm_isel.aln",
     "src/xa_comp_mac.aln",
     "src/xa_comp_mac_struct.aln",
+    "src/xa_comp_newtype.aln",
     "src/xa_comp_mac_match.aln",
     "src/xa_comp_mpat.aln",
     "src/xa_comp_mac_expand.aln",
@@ -1790,6 +1791,7 @@ function xrtCompilerModules() {
     "src/xa_comp_types_apply.aln",
     "src/xa_comp_types_chk.aln",
     "src/xa_comp_types_strict.aln",
+    "src/xa_comp_nt_erase.aln",
     "src/xa_comp_o2.aln",
     "src/xa_comp_o2_rewrite.aln",
     "src/xa_comp_o2_fbip.aln",
@@ -2827,7 +2829,48 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "p11-ra-loop-opt", "", [repo, needCd, "p11rlo", xrtAlnScript(repo, "tests/compiler/p11_ra_loop_opt_test.aln", null), envS]),
-    xrtMkJob(sym("temp-cmd"), "p13-slp-divsqrt", "", [repo, needCd, "p13sds", xrtAlnScript(repo, "tests/compiler/p13_slp_divsqrt_test.aln", null), envS])
+    xrtMkJob(sym("temp-cmd"), "p13-slp-divsqrt", "", [repo, needCd, "p13sds", xrtAlnScript(repo, "tests/compiler/p13_slp_divsqrt_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "r16-f64vec-raw-entries", "", [
+      repo,
+      needCd,
+      "r16fre",
+      xrtAlnScript(repo, "tests/compiler/r16_f64vec_raw_entries_airl_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "p13-simd-lane-emul", "", [
+      repo,
+      needCd,
+      "p13sle",
+      xrtAlnScript(repo, "tests/compiler/p13_simd_lane_emul_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "mt6-licm-remat", "", [repo, needCd, "mt6lr", xrtAlnScript(repo, "tests/compiler/mt6_licm_remat_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p8-struct-inline", "", [repo, needCd, "p8si", xrtAlnScript(repo, "tests/compiler/p8_struct_inline_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p9-sroa-inline", "", [repo, needCd, "p9si", xrtAlnScript(repo, "tests/compiler/p9_sroa_inline_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "r16-fbip-if-join-airl", "", [
+      repo,
+      needCd,
+      "r16fbip",
+      xrtAlnScript(repo, "tests/compiler/r16_fbip_if_join_airl_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "t14-vecn-bce-airl", "", [
+      repo,
+      needCd,
+      "t14bce",
+      xrtAlnScript(repo, "tests/compiler/t14_vecn_bce_airl_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "t18c-fbip-join-airl", "", [
+      repo,
+      needCd,
+      "t18cfb",
+      xrtAlnScript(repo, "tests/compiler/t18c_fbip_join_airl_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "t21c-bce-airl", "", [repo, needCd, "t21cbce", xrtAlnScript(repo, "tests/compiler/t21c_bce_airl_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p8-loop-opt", "", [repo, needCd, "p8lo", xrtAlnScript(repo, "tests/compiler/p8_loop_opt_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p9-loop-v2", "", [repo, needCd, "p9lv2", xrtAlnScript(repo, "tests/compiler/p9_loop_v2_test.aln", null), envS])
   ];
 }
 

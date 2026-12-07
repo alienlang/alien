@@ -224,7 +224,7 @@ pub fn xa_air_xao_x64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, da
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val, xme_p: Val) -> Val {
     let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let unit = (if al_truthy(&(xme_p)) { xa_mod_xao_privmeta(forms0) } else { cons(forms0, None) });
+    let unit = xa_nt_unit(forms0, xme_p);
     let mforms = xa_expand_program_if(head(unit), ifm);
     let privmap = xa_mod_unit_privmap(head(unit), ifm, tail(unit));
     let _pchk = xa_check_pure_syntax(mforms);
@@ -1302,7 +1302,7 @@ pub fn xa_xif_canon_vlin_rawvars(rvs: Val, acc: Val) -> Val {
     }
 }
 
-/// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+/// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
 pub fn xa_xif_canon_vlin_metas(ms: Val, acc: Val) -> Val {
     if pairp(ms).is_none() {
         reverse(acc)
@@ -1342,7 +1342,15 @@ pub fn xa_xif_canon_vlin_metas(ms: Val, acc: Val) -> Val {
             nth(4, m),
             nth(5, m),
             xa_xif_canon_vlin_rawvars(nth(6, m), None)
-        ] } else { m }) }) });
+        ] } else { (if ((mh == "__xa_newtype_meta") && (ml == 7)) { vec![
+            nth(0, m),
+            nth(1, m),
+            nth(2, m),
+            nth(3, m),
+            xa_xif_canon_vlin_raw(nth(4, m)),
+            nth(5, m),
+            nth(6, m)
+        ] } else { m }) }) }) });
         xa_xif_canon_vlin_metas(tail(ms), cons(nm, acc))
     }
 }
@@ -1360,7 +1368,8 @@ pub fn xa_xif_metas_need_t21_p(ms: Val) -> Val {
 
 /// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 /// without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
-pub fn xa_xif_sig_line_pair(f: Val, stypes: Val, isgen: Val) -> Val {
+pub fn xa_xif_sig_line_pair(f0: Val, stypes: Val, isgen: Val) -> Val {
+    let f = xa_nte_user_spell(f0);
     let hdr = nth(1, f);
     let isgenfn = pairp(hdr);
     let hdn = xa_def_hdr_name(hdr);
@@ -1666,7 +1675,7 @@ pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
     };
     let raw_items = (if pairp(extforms) { head(extforms) } else { None });
     let _ok = xa_xao_chk_ifitems(raw_items);
-    let items = xa_xao_drop_unit_items(raw_items, None);
+    let items = xa_nte_items(raw_items);
     let _t18 = xa_tref_chk_items_t18(items, None, None);
     let ifm = xa_xif_pick_item_metas(items, None);
     xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), ifm.is_none(), None)
@@ -1716,7 +1725,7 @@ pub fn xa_xif_udefs_sig_types(defs: Val, acc: Val) -> Val {
 // !caps: (!jit !try)
 pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: Val) -> Val {
     let tp0 = (if al_truthy(&(xme_p)) { xa_mod_xao_privmeta(forms0) } else { cons(forms0, None) });
-    let forms0b = head(tp0);
+    let forms0b = xa_nt_desugar_forms(head(tp0));
     let _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0b, None, None));
     let has_mac = xa_umac_has_defmacro_p(forms0b);
     let has_mod = (if al_truthy(&(has_mac)) { None } else { xa_mod_has_forms_p(forms0b) });
@@ -1740,9 +1749,9 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     let init = (if al_truthy(&(partial)) { xa_avl_put("__xif_partial_fields", true, None) } else { None });
     let seed = xa_mac_seed_metas(xa_append_fast(ifm, pins), init, None);
     let alltp = tail(xa_avl_get("__all_tparams", seed));
-    let stbl = xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, alltp));
+    let stbl = xa_nt_collect_all(sd, seed, alltp);
     let exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None);
-    let sdmetas = xa_xif_pick(exp, vec!["__xa_struct_meta", "__xa_data_meta"], None);
+    let sdmetas = xa_xif_pick(exp, vec!["__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta"], None);
     let mod1 = xa_scan_pre_metas(sdmetas, xa_cmod_new());
     let tt = xa_cmod_typtbl(mod1);
     let stypes = (if tt.is_none() { None } else { head(tail(tt)) });
@@ -1801,7 +1810,17 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     } else {
         None
     };
-    let t21p = al_or(nth(2, r2), || xa_xif_metas_need_t21_p(metas0));
+    let t21p = al_or(
+        nth(2, r2),
+        || al_or(
+            xa_xif_metas_need_t21_p(metas0),
+            || xa_nte_iface_t21_p(
+                pub_metas,
+                vec![udefs, gdefs],
+                xa_nte_meta_names(xa_append_fast(sdmetas, ifm), None)
+            )
+        )
+    );
     let feat = if al_truthy(&(t21p)) {
         xa_append_fast(feat0, vec![vec![sym("__xa_xif_feat"), "t21"]])
     } else {
@@ -2259,12 +2278,13 @@ pub fn xa_xif_scan_unit(forms: Val, objid: Val, items: Val, ifm: Val, privmap: V
     );
     let _rsv = (if (objid == "std_") { true } else { xa_xao_chk_reserved_defs(xforms) });
     let alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
+    let items_2 = xa_nte_rw_items(items, ifm);
     let __th_1 = mod_;
     let __th_2 = xa_scan_pre_metas(ifm, __th_1);
-    let __th_3 = xa_xif_pre_mark_gen(items, alias_metas, __th_2);
+    let __th_3 = xa_xif_pre_mark_gen(items_2, alias_metas, __th_2);
     let __th_4 = xa_scan_pre_metas(xforms, __th_3);
     let __th_5 = xa_scan_top_raw(xforms, __th_4);
-    let __th_6 = xa_xif_apply_sigs_loop(items, alias_metas, __th_5);
+    let __th_6 = xa_xif_apply_sigs_loop(items_2, alias_metas, __th_5);
     xa_tgx_mark_mod(linked, __th_6)
 }
 

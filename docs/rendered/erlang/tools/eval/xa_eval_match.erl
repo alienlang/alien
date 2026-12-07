@@ -2764,17 +2764,18 @@ xae_sym_set_loop(Stk, Acc) ->
 %% compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_eval_program(Forms0, Genv) ->
-    Forms = xae_t18c_erase_forms(xae_norm_f64_lits(Forms0), nil),
-    _Pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(Forms, nil, nil)),
-    _Nxam = case al_truthy(xae_has_defmacro_p(Forms)) of
-        true -> xae_mac_chk_no_xam(Forms);
+    Forms0a = xae_t18c_erase_forms(xae_norm_f64_lits(Forms0), nil),
+    _Pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(Forms0a, nil, nil)),
+    _Nxam = case al_truthy(xae_has_defmacro_p(Forms0a)) of
+        true -> xae_mac_chk_no_xam(Forms0a);
         false -> true
     end,
-    Hasmac = xae_has_defmacro_p(Forms),
+    Hasmac = xae_has_defmacro_p(Forms0a),
     _Pv0 = case al_truthy(Hasmac) of
-        true -> xae_pvi_forms(Forms);
-        false -> xae_prevalidate(Forms)
+        true -> xae_pvi_forms(Forms0a);
+        false -> xae_prevalidate(Forms0a)
     end,
+    Forms = xae_t21a_desugar_forms(Forms0a),
     Hasm = xae_mod_has_forms_p(Forms),
     Mres = case al_truthy(Hasm) of
         true -> xae_expand_modules_with_privs_u(Forms);
@@ -2831,13 +2832,17 @@ xae_eval_program(Forms0, Genv) ->
         true -> xae_mod_chk_gen_collisions(Stripped, #{});
         false -> true
     end,
-    Expanded = case (al_truthy(Hasm) orelse (al_len(Privmap) > 0)) of
+    ExpandedPre = case (al_truthy(Hasm) orelse (al_len(Privmap) > 0)) of
         true -> xae_mod_enforce_privs_loop(Stripped, Privmap, true, Authcounts2, nil);
         false -> Expanded1
     end,
     _Pv1 = case al_truthy(Hasmac) of
-        true -> xae_prevalidate(Expanded);
+        true -> xae_prevalidate(ExpandedPre);
         false -> true
+    end,
+    Expanded = case al_truthy(Hasmac) of
+        true -> xae_t21a_desugar_forms(ExpandedPre);
+        false -> ExpandedPre
     end,
     Smap1 = xae_t15_prescan_assocs(Expanded, xae_prescan_type_decls_loop(Expanded, xae_genv_structs(Genv))),
     _Smv = xae_smv_program(Expanded, Smap1),

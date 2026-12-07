@@ -1499,6 +1499,7 @@ def xal_run_self_test():
             fail_if(xal_st_cap_link_checks()),
             fail_if(xal_st_t18c_borrow_checks()),
             fail_if(xal_run_self_test_t21()),
+            fail_if(xal_run_self_test_t21a()),
             rt_text(xal_bytes_of([232, 0, 0, 0, 0, 232, 0, 0, 0, 0, 72, 137, 199, 184, 60, 0, 0, 0, 15, 5])),
             rt_cdata(bytes_concat([bytes_u64(10), bytes_u64(0)])),
             mock_rt(

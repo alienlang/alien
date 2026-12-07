@@ -2563,7 +2563,7 @@ xa_xao_t21_defs_links_types(Defs, Links, Acc) ->
         end
     end.
 
-%% Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+%% Extracts the type-position worklist of one XIF1 metadata record `m` (a `__xa_newtype_meta` contributes its base type) for Pillar C validation and `t21` marker checks.
 xa_xao_t21_meta_types(M) ->
     Mh = string:lowercase(al_str(al_car(M))),
     Ml = xa_list_len(M),
@@ -2647,7 +2647,13 @@ xa_xao_t21_meta_types(M) ->
                                         end,
                                         nil
                                     );
-                                    false -> nil
+                                    false -> case (Mh =:= "__xa_newtype_meta") of
+                                        true -> case (Ml >= 5) of
+                                            true -> [al_nth(4, M)];
+                                            false -> nil
+                                        end;
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -2733,8 +2739,12 @@ xa_xao_chk_meta_item_p(It, InGrp, GrpT21) ->
                                                                                                                     case case al_truthy(xa_trxu_meta_p(M)) of true -> xa_trxu_valid_meta_p(M); false -> nil end of
                                                                                                                         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                                                                         _ ->
-                                                                                                                            ((Mh =:= "__xa_xif_feat") andalso
-                                                                                                                                ((al_cdr(M) =:= ["t15"]) orelse (al_cdr(M) =:= ["t18"]) orelse (al_cdr(M) =:= ["t21"])))
+                                                                                                                            case case (Mh =:= "__xa_newtype_meta") of true -> xa_nte_valid_meta_p(M); false -> nil end of
+                                                                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                                                                _ ->
+                                                                                                                                    ((Mh =:= "__xa_xif_feat") andalso
+                                                                                                                                        ((al_cdr(M) =:= ["t15"]) orelse (al_cdr(M) =:= ["t18"]) orelse (al_cdr(M) =:= ["t21"])))
+                                                                                                                            end
                                                                                                                     end
                                                                                                             end
                                                                                                     end
@@ -2886,7 +2896,7 @@ xa_xao_unpack_extforms(Extforms) ->
                     true -> _Ok1 = xa_xao_chk_extalist(al_car(Extforms)),
                     RawItems = al_car(al_cdr(Extforms)),
                     _Ok2 = xa_xao_chk_ifitems(RawItems),
-                    Items = xa_xao_drop_unit_items(RawItems, nil),
+                    Items = xa_nte_items(RawItems),
                     _T18 = xa_tref_chk_items_t18(Items, nil, nil),
                     al_cons(al_car(Extforms), Items);
                     false -> error("Malformed XAO extforms: unexpected trailing forms")
@@ -3090,10 +3100,7 @@ xa_xao_opt_hooks_a64(LocalSet, Force) ->
 % !caps: (!jit !io !try)
 xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P, XmeP) ->
     Ifm = xa_xif_pick_item_metas(Ifitems, nil),
-    Unit = case al_truthy(XmeP) of
-        true -> xa_mod_xao_privmeta(Forms0);
-        false -> [Forms0]
-    end,
+    Unit = xa_nt_unit(Forms0, XmeP),
     Mforms = xa_expand_program_if(al_car(Unit), Ifm),
     Privmap = xa_mod_unit_privmap(al_car(Unit), Ifm, al_cdr(Unit)),
     _Pchk = xa_check_pure_syntax(Mforms),

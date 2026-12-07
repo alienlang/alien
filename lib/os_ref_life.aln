@@ -120,38 +120,66 @@
     (not (null (member op '("clock_ns" "cap_inspect" "ipc_wait" "fs_read" "fs_list" "fs_stat" "frame_read" "dom_info"
                             "domain_begin_crash" "domain_begin_recovery" "domain_finish_respawn" "domain_fail" "latch_ro")))))
 
-  ;; Route a verified call to its handler (thin one-line arms).
+  ;; Route a verified call to its handler: a jump on the first byte picks the op family, so a trap compares
+  ;; its op name against at most one family's names instead of all 30 op names.
   (def- dispatch ((st (map str any)) (p y/Principal) (op str) (args (vec any))) -> (vec any)
-    (cond ((equal op "mem_alloc_pages") (i/ipc-alloc-pages st p args))
-          ((or (equal op "mem_unmap") (equal op "ipc_release_frame")) (i/ipc-unmap st p args))
-          ((equal op "dma_alloc_pinned") (i/ipc-dma-alloc st p args))
-          ((equal op "cap_derive") (r/ref-cap-derive st p args))
-          ((equal op "cap_revoke") (r/ref-cap-revoke st p args))
-          ((equal op "cap_inspect") (r/ref-cap-inspect st p args))
-          ((equal op "ipc_send_move") (i/ipc-send-move st p args))
+    (case (if (fx> (len op) 0) (byte op 0) 0)
+      ((105) (dispatch-i st p op args))
+      ((100) (dispatch-d st p op args))
+      ((99) (dispatch-c st p op args))
+      ((102) (dispatch-f st p op args))
+      ((109) (cond ((equal op "mem_alloc_pages") (i/ipc-alloc-pages st p args))
+                   ((equal op "mem_unmap") (i/ipc-unmap st p args))
+                   (t (no-op st op))))
+      ((121) (if (equal op "yield") (r/ref-yield st p args) (no-op st op)))
+      ((108) (if (equal op "latch_ro") (latch-ro st p args) (no-op st op)))
+      (else (no-op st op))))
+
+  ;; Unknown op name.
+  (def- no-op ((st (map str any)) (op str)) -> (vec any)
+    (y/os-fail st "ERR_NOSYS" (cat "unknown op " op)))
+
+  ;; `ipc_*` and `irq_*` ops.
+  (def- dispatch-i ((st (map str any)) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+    (cond ((equal op "ipc_send_move") (i/ipc-send-move st p args))
           ((equal op "ipc_recv") (i/ipc-recv st p args))
           ((equal op "ipc_wait") (i/ipc-wait st p args))
-          ((equal op "domain_spawn") (domain-spawn st p args))
-          ((equal op "domain_kill") (domain-kill st p args))
-          ((equal op "irq_register") (r/ref-irq-register st p args))
-          ((equal op "irq_ack") (r/ref-irq-ack st p args))
-          ((equal op "clock_ns") (r/ref-clock-ns st p args))
-          ((equal op "yield") (r/ref-yield st p args))
-          ((equal op "fs_read") (r/ref-fs-read st p args))
-          ((equal op "fs_stat") (r/ref-fs-stat st p args))
-          ((equal op "fs_write") (r/ref-fs-write st p args))
-          ((equal op "fs_list") (r/ref-fs-list st p args))
-          ((equal op "frame_read") (i/ipc-frame-read st p args))
-          ((equal op "dom_info") (r/ref-dom-info st p args))
           ((equal op "ipc_reserve_move") (i/ipc-reserve-move st p args))
           ((equal op "ipc_commit_detach") (i/ipc-commit-detach st p args))
           ((equal op "ipc_abort_move") (i/ipc-abort-move st p args))
-          ((equal op "domain_begin_crash") (begin-crash st p args))
+          ((equal op "ipc_release_frame") (i/ipc-unmap st p args))
+          ((equal op "irq_register") (r/ref-irq-register st p args))
+          ((equal op "irq_ack") (r/ref-irq-ack st p args))
+          (t (no-op st op))))
+
+  ;; `domain_*`, `dom_info` and `dma_alloc_pinned` ops.
+  (def- dispatch-d ((st (map str any)) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+    (cond ((equal op "domain_begin_crash") (begin-crash st p args))
           ((equal op "domain_begin_recovery") (begin-recovery st p args))
           ((equal op "domain_finish_respawn") (finish-respawn st p args))
           ((equal op "domain_fail") (domain-fail st p args))
-          ((equal op "latch_ro") (latch-ro st p args))
-          (t (y/os-fail st "ERR_NOSYS" (cat "unknown op " op)))))
+          ((equal op "domain_spawn") (domain-spawn st p args))
+          ((equal op "domain_kill") (domain-kill st p args))
+          ((equal op "dom_info") (r/ref-dom-info st p args))
+          ((equal op "dma_alloc_pinned") (i/ipc-dma-alloc st p args))
+          (t (no-op st op))))
+
+  ;; `cap_*` and `clock_ns` ops.
+  (def- dispatch-c ((st (map str any)) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+    (cond ((equal op "cap_derive") (r/ref-cap-derive st p args))
+          ((equal op "cap_revoke") (r/ref-cap-revoke st p args))
+          ((equal op "cap_inspect") (r/ref-cap-inspect st p args))
+          ((equal op "clock_ns") (r/ref-clock-ns st p args))
+          (t (no-op st op))))
+
+  ;; `fs_*` and `frame_read` ops.
+  (def- dispatch-f ((st (map str any)) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+    (cond ((equal op "fs_read") (r/ref-fs-read st p args))
+          ((equal op "fs_write") (r/ref-fs-write st p args))
+          ((equal op "fs_stat") (r/ref-fs-stat st p args))
+          ((equal op "fs_list") (r/ref-fs-list st p args))
+          ((equal op "frame_read") (i/ipc-frame-read st p args))
+          (t (no-op st op))))
 
   ;; Reference trap: principal first, then the framed_ro gate, then the handler.
   (def ref-trap ((kst any) (p y/Principal) (op str) (args (vec any))) -> (vec any)

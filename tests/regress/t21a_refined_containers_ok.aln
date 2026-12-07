@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Refined newtype values read back from typed containers and type patterns stay refined.
+(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+(def- first-port ((xs (vec Port))) -> i64 (port-val (vec-ref xs 0)))
+(def- head-port ((xs (list Port))) -> i64 (port-val (car xs)))
+(def- use-u ((p (or Port str))) -> i64 (match p ((: s str) 0) ((: pt Port) (port-val pt))))
+(def main () (list (first-port (vec (make-port 80))) (head-port (list (make-port 81))) (use-u (make-port 82)) (apply port-val (list (make-port 83)))))

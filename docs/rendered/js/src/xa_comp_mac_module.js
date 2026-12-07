@@ -1697,7 +1697,7 @@ function xaModFilterPubMetas(metas, privmap, pubSet, pubKeys, sigTypes, acc) {
     const mh = ((pairp(m) && symbolp(head(m))) ? stringDowncase(al_str(head(m))) : "");
     const nm = ((pairp(m) && pairp(tail(m)) && stringp(nth(1n, m))) ? stringDowncase(nth(1n, m)) : "");
     const inSig = (al_bool((!(sigTypes === null))) && al_bool((!(xaSbHasP(nm, sigTypes) === null))));
-    const keep = (al_equal(mh, "__xa_type_meta") ? ((xaSbHasP(nm, privmap) === null) ? true : inSig) : (al_equal(mh, "__xa_struct_meta") ? (
+    const keep = (al_equal(mh, "__xa_type_meta") ? ((xaSbHasP(nm, privmap) === null) ? true : inSig) : (al_truthy(xaStrIn(mh, "__xa_struct_meta", "__xa_newtype_meta")) ? (
       ((xaSbHasP(nm, privmap) === null) || al_truthy(inSig))
         ? true
         : (() => {
@@ -2607,7 +2607,7 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
         );
         const _ok = xaModChkPrivLoopEx([f], privmap, own, chkTypesP);
         return xaModEnforceLoop(tail(forms), privmap, hasauth, tail(cr), chkTypesP, cons(f, acc));
-      } else if ((al_equal(hn, "__xa_struct_meta") || al_equal(hn, "__xa_data_meta"))) {
+      } else if (al_truthy(xaStrIn(hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta"))) {
         if ((al_truthy(hasauth) &&
           pairp(tail(f)) &&
           stringp(nth(1n, f)) &&
@@ -3210,6 +3210,8 @@ function xaTaCollectSdLoop(forms, acc) {
       if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), (al_equal(hn, "data") ? "Data error" : "Struct error"));
         return xaTaCollectSdLoop(tail(forms), xaAvlPut(nth(0n, hinfo), nth(1n, hinfo), acc));
+      } else if (al_truthy(xaNtMetaFormP(f))) {
+        return xaTaCollectSdLoop(tail(forms), xaAvlPut(nth(1n, f), nth(2n, f), acc));
       } else if ((al_equal(hn, "__xa_struct_meta") || al_equal(hn, "__xa_data_meta"))) {
         const nt = ((pairp(tail(tail(tail(tail(f))))) && numberp(nth(4n, f))) ? nth(4n, f) : 0n);
         return xaTaCollectSdLoop(tail(forms), xaAvlPut(nth(1n, f), nt, acc));
@@ -4204,7 +4206,8 @@ function xaTaRwTopLoop(forms, sdmap, declstbl, tamap, tlim, acc) {
         al_equal(hn, "__xa_mod_priv_meta") ||
         al_equal(hn, "__xa_struct_meta") ||
         al_equal(hn, "__xa_data_meta") ||
-        al_equal(hn, "__xa_type_meta"))) {
+        al_equal(hn, "__xa_type_meta") ||
+        al_equal(hn, "__xa_newtype_meta"))) {
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc));
       } else if (al_equal(hn, "__xa_mod_top")) {
         const ni = xaTaRwExprEval(nth(2n, f), null, sdmap, tamap, tlim, null);
@@ -4400,7 +4403,10 @@ function xaExpandMacrosPreB(forms00, nodelim) {
   const forms = xaExpandTypeAliasesLim((al_truthy(need) ? head(pa) : forms0), null, nodelim);
   const stbl0 = xaTratMacAssocMap(pa, xaMacCollectStructs(forms, null));
   const stbl = ((nodelim > 0n) ? xaAvlPut("__sbx_nodelim", nodelim, stbl0) : stbl0);
-  const res0 = xaMacExpandTopLoop(forms, stbl, cons(1n, cons(sym("lazy"), forms)), null);
+  const res0 = (() => {
+    const rf = xaNtRwForms(forms, stbl0);
+    return xaMacExpandTopLoop(rf, stbl, cons(1n, cons(sym("lazy"), rf)), null);
+  })();
   return [res0, pa, stbl];
 }
 

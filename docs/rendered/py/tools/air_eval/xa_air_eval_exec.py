@@ -108,7 +108,32 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 (rs(xaire_call_packed_rt(bname, xaire_packed_rt_spec(bname), vals, st)))(),
                 xaire_ok_star_((fv(xaire_rt_unbox_f64(head(rs), dgen, mem)))(), (True, [xaire_mk_f64(fv)]))
             )
-    )(("rt_b_f64_vec_sum" if al_equal(rname, "rt_b_f64_vec_sum_u") else "rt_b_f64_vec_dot")) if al_equal(__xar_k, "rt_b_f64_vec_sum_u") or al_equal(__xar_k, "rt_b_f64_vec_dot_u") else (xaire_req_arity(
+    )(("rt_b_f64_vec_sum" if al_equal(rname, "rt_b_f64_vec_sum_u") else "rt_b_f64_vec_dot")) if al_equal(__xar_k, "rt_b_f64_vec_sum_u") or al_equal(__xar_k, "rt_b_f64_vec_dot_u") else ((
+        lambda scale_p:
+            (
+                lambda bname:
+                    (
+                        lambda fv:
+                            (
+                                xaire_trap("type", (rname + " expects its operands and an f64 scalar"))
+                                if (not f64p(fv))
+                                else (
+                                    lambda bv:
+                                        xaire_call_packed_rt(
+                                            bname,
+                                            xaire_packed_rt_spec(bname),
+                                            ([head(vals), bv] if al_truthy(scale_p) else cons(bv, tail(vals))),
+                                            st
+                                        )
+                                )(xaire_wrap_arena(fv, astk))
+                            )
+                    )((
+                            xaire_unwrap_f64(nth((1 if al_truthy(scale_p) else 0), vals))
+                            if al_num_eq(xaire_list_len(vals), (2 if al_truthy(scale_p) else 3))
+                            else None
+                        ))
+            )(("rt_b_f64_vec_scale" if al_truthy(scale_p) else "rt_b_f64_vec_axpy"))
+    )(al_equal(rname, "rt_b_f64_vec_scale_u")) if al_equal(__xar_k, "rt_b_f64_vec_axpy_u") or al_equal(__xar_k, "rt_fbip_f64_vec_axpy_u") or al_equal(__xar_k, "rt_b_f64_vec_scale_u") else (xaire_req_arity(
         1,
         rname,
         vals,
@@ -165,7 +190,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     (True, [(True if al_truthy(res) else None)])
             )((lambda __xar_k_2: (al_bool((fa < fb)) if al_equal(__xar_k_2, "rt_b_f64_lt") else (al_bool((fa > fb)) if al_equal(__xar_k_2, "rt_b_f64_gt") else al_bool(al_num_eq(fa, fb)))))(rname))
         )
-    ) if al_equal(__xar_k, "rt_b_f64_lt") or al_equal(__xar_k, "rt_b_f64_gt") or al_equal(__xar_k, "rt_b_f64_eq") else xaire_call_rt_num_str(rname, vals, st))))))))))))))))))))(rname))
+    ) if al_equal(__xar_k, "rt_b_f64_lt") or al_equal(__xar_k, "rt_b_f64_gt") or al_equal(__xar_k, "rt_b_f64_eq") else xaire_call_rt_num_str(rname, vals, st)))))))))))))))))))))(rname))
 
 # Runtime routines for generic arithmetic/comparison, equality, vectors and string access,
 # falling through to `xaire-call-rt-conv` for unmatched names.

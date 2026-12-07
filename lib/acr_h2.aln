@@ -1,8 +1,7 @@
 ;;; lib/acr_h2.aln -- Pure-Alien RFC 9113 HTTP/2 + RFC 7541 HPACK Library for ACR
-;;; Zero external dependencies: RFC 9113 binary framing & protocol validation,
-;;; RFC 7541 HPACK static/dynamic tables + integer coding + Appendix B Huffman codec,
-;;; pluggable transport abstraction (TCP h2c and TLS 1.3 ALPN h2 ready), and
-;;; multiplexed non-HOL-blocking green-actor client & server with flow control.
+;;; Zero external dependencies: RFC 9113 binary framing & protocol validation, RFC 7541 HPACK static/dynamic tables
+;;; + integer coding + Appendix B Huffman codec, pluggable transport abstraction (TCP h2c and TLS 1.3 ALPN h2 ready),
+;;; and multiplexed non-HOL-blocking green-actor client & server with flow control (plus RFC 8297 103 Early Hints).
 ;;; The frame codec and HPACK live in lib/acr_h2_hpack.aln (imported as hp) and connection state helpers in
 ;;; lib/acr_h2_conn.aln; H2Frame and HpackCtx are re-exported here as type aliases with their accessors.
 ;;; Usage:
@@ -814,6 +813,13 @@
            (ws1 (h2wstate-with-rcache (h2wstate-with-hpack ws (at res 1)) (at res 2))))
       (writer-emit-block ws1 sid (at res 0) body)))
 
+  ;; HPACK-encode an interim 103 Early Hints HEADERS block (no END_STREAM) on a stream the writer still tracks.
+  (def- writer-send-info ((ws H2WState) (sid i64) (headers (map str str))) -> H2WState (!io !actors)
+    (if (or (h2wstate-closed ws) (not (has (h2wstate-swins ws) sid))) ws
+      (let ((enc (acr-h2-hpack-encode (h2wstate-hpack ws)
+                   (cons (cons ":status" "103") (map-to-header-pairs headers (map-keys headers) nil)) t)))
+        (write-header-block (h2wstate-with-hpack ws (cdr enc)) sid (car enc) 0 nil t))))
+
   ;; Apply a peer WINDOW_UPDATE: connection overflow is a GOAWAY, stream overflow resets only that
   ;; stream (notifying the coordinator), and updates for streams the writer no longer tracks are ignored.
   (def- writer-window-update ((ws H2WState) (sid i64) (inc i64)) -> H2WState (!io !actors)
@@ -870,6 +876,7 @@
                (list (cons ":method" method) (cons ":scheme" scheme)
                      (cons ":authority" authority) (cons ":path" path)))
              headers body))))
+      ((H2WSendInfo sid headers) (h2-writer-loop (writer-send-info ws sid headers)))
       ((H2WSendResp sid status headers body)
        (if (or (h2wstate-closed ws) (not (has (h2wstate-swins ws) sid)))
          (h2-writer-loop ws)
@@ -879,8 +886,7 @@
        (h2-writer-loop (writer-window-update ws sid inc)))
       ((H2WPeerSettings new-max-frame new-init-win new-hdr-tbl)
        (h2-writer-loop (writer-peer-settings ws new-max-frame new-init-win new-hdr-tbl)))
-      ((H2WCancelStream sid)
-       (h2-writer-loop (writer-drop-stream ws sid)))
+      ((H2WCancelStream sid) (h2-writer-loop (writer-drop-stream ws sid)))
       ((H2WCancelAndReset sid err-code)
        (h2-writer-loop (writer-drop-stream (writer-write ws (acr-h2-frame-rst-stream sid err-code)) sid)))
       ((H2WResetIfOpen sid err-code)
@@ -978,7 +984,7 @@
     (match (funcall handler req)
       ((record (:status status) (:headers hdrs) (:body body) &open)
        (send coord (H2SrvWorkerDone sid (self) (srv-small-job-p (acr-h2-req-body req) body)))
-       (send writer (H2WSendResp sid status hdrs body))
+       (srv-send-resp writer sid status hdrs body)
        t)))
 
   ;; Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;

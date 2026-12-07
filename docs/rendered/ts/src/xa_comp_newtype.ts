@@ -1,0 +1,1983 @@
+// [Alien pure view (ts) | 138 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+
+/** Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced. */
+export function xaNtErr(msg: unknown): unknown {
+  throw new Error(("Macro expansion error: newtype: " + msg));
+}
+
+/** Lowercased name of a form's head symbol, or nil when the form is not a symbol-headed list. */
+export function xaNtHeadName(f: unknown): unknown {
+  if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)))) {
+    return stringDowncase(al_str(head(f)));
+  } else {
+    return null;
+  }
+}
+
+/** True when `hn` spells the newtype declaration head in a scope whose `macros` aliases are `als`. */
+export function xaNtHeadP(hn: unknown, als: unknown): unknown {
+  if ((hn === null)) {
+    return null;
+  } else if (al_equal(hn, "newtype")) {
+    return true;
+  } else if (al_equal(hn, "macros/newtype")) {
+    return true;
+  } else if (((al_len(hn) > 8n) && al_truthy(stringEqAt(hn, (al_len(hn) - 8n), "/newtype")))) {
+    return al_bool((!(member(al_sub(hn, 0n, (al_len(hn) - 8n)), als) === null)));
+  } else {
+    return null;
+  }
+}
+
+/** True when a head name could be a newtype declaration in any scope (the cheap fast-path test). */
+export function xaNtHeadAnyP(hn: unknown): unknown {
+  return (
+    (!(hn === null))
+      ? (
+        al_equal(hn, "newtype")
+          ? true
+          : ((al_len(hn) > 8n) ? stringEqAt(hn, (al_len(hn) - 8n), "/newtype") : null)
+      )
+      : null
+  );
+}
+
+/** Aliases `m` that `(import macros :as m)` forms in one scope bind. */
+export function xaNtImportAliases(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const al = (
+      (al_equal(xaNtHeadName(f), "import") &&
+        al_equal(xaListLen(f), 4n) &&
+        symbolp(nth(1n, f)) &&
+        al_equal(stringDowncase(al_str(nth(1n, f))), "macros") &&
+        symbolp(nth(2n, f)) &&
+        al_equal(stringDowncase(al_str(nth(2n, f))), ":as") &&
+        symbolp(nth(3n, f)))
+        ? stringDowncase(al_str(nth(3n, f)))
+        : null
+    );
+    return xaNtImportAliases(tail(forms), ((al === null) ? acc : cons(al, acc)));
+  }
+}
+
+/** True when some form of one scope's list is headed like a newtype declaration. */
+export function xaNtAnyTopP(forms: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return null;
+  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadName(head(forms))))) {
+    return true;
+  } else {
+    return xaNtAnyTopP(tail(forms));
+  }
+}
+
+/** True when some form of the list, or of a directly nested module body, is headed like a newtype declaration. */
+export function xaNtAnyP(forms: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return null;
+  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadName(head(forms))))) {
+    return true;
+  } else if ((al_equal(xaNtHeadName(head(forms)), "module") &&
+    pairp(tail(head(forms))) &&
+    al_truthy(xaNtAnyTopP(tail(tail(head(forms))))))) {
+    return true;
+  } else {
+    return xaNtAnyP(tail(forms));
+  }
+}
+
+/**
+ * Desugars every newtype declaration at top level and in module bodies; returns `forms` itself when none occurs.
+ * A declaration nested anywhere else raises message 9.
+ */
+export function xaNtDesugarForms(forms: unknown): unknown {
+  const _n = xaNtChkNested(xaNtNestedRoots(forms, null));
+  if ((xaNtAnyP(forms) === null)) {
+    return forms;
+  } else {
+    return xaNtDsList(forms, xaNtImportAliases(forms, null), null);
+  }
+}
+
+/** Sub-forms of the declaration positions (top level and module bodies) that may not hold a newtype declaration. */
+export function xaNtNestedRoots(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return acc;
+  } else if ((al_equal(xaNtHeadName(head(forms)), "module") &&
+    pairp(tail(head(forms))) &&
+    al_truthy(xaProperListP(head(forms))))) {
+    return xaNtNestedRoots(xaRevPrepend(tail(tail(head(forms))), tail(forms)), acc);
+  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadName(head(forms))))) {
+    return xaNtNestedRoots(tail(forms), acc);
+  } else if ((pairp(head(forms)) && al_truthy(xaProperListP(head(forms))))) {
+    return xaNtNestedRoots(tail(forms), xaRevPrepend(tail(head(forms)), acc));
+  } else {
+    return xaNtNestedRoots(tail(forms), acc);
+  }
+}
+
+/** Pushes the bodies of `case` clauses (never their literal keys) onto `stk`. */
+export function xaNtCaseBodies(cls: unknown, stk: unknown): unknown {
+  if ((pairp(cls) === null)) {
+    return stk;
+  } else if ((pairp(head(cls)) && al_truthy(xaProperListP(head(cls))))) {
+    return xaNtCaseBodies(tail(cls), xaRevPrepend(tail(head(cls)), stk));
+  } else {
+    return xaNtCaseBodies(tail(cls), stk);
+  }
+}
+
+/** Explicit-stack walk raising message 9 on a `newtype`-headed form below declaration position (quoted data skipped). */
+export function xaNtChkNested(stk: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else if ((pairp(head(stk)) === null)) {
+    return xaNtChkNested(tail(stk));
+  } else if (al_truthy(xaStrIn(xaNtHeadName(head(stk)), "quote", "quasiquote"))) {
+    return xaNtChkNested(tail(stk));
+  } else if ((al_equal(xaNtHeadName(head(stk)), "case") &&
+    pairp(tail(head(stk))) &&
+    al_truthy(xaProperListP(head(stk))))) {
+    return xaNtChkNested(cons(nth(1n, head(stk)), xaNtCaseBodies(tail(tail(head(stk))), tail(stk))));
+  } else if ((al_truthy(xaNtHeadAnyP(xaNtHeadName(head(stk)))) &&
+    pairp(tail(head(stk))) &&
+    pairp(tail(tail(head(stk)))))) {
+    return xaNtNestedErr();
+  } else if (al_truthy(xaProperListP(head(stk)))) {
+    return xaNtChkNested(xaRevPrepend(head(stk), tail(stk)));
+  } else {
+    return xaNtChkNested(tail(stk));
+  }
+}
+
+/** Rewrites one scope's form list, recursing into directly nested module bodies. */
+export function xaNtDsList(forms: unknown, als: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return xaRevPrepend(acc, forms);
+  } else {
+    const f = head(forms);
+    const hn = xaNtHeadName(f);
+    const nf = (al_truthy(xaNtHeadP(hn, als)) ? xaNtDesugarForm(f) : ((al_equal(hn, "module") && pairp(tail(f)) && al_truthy(xaNtAnyTopP(tail(tail(f))))) ? cons(
+      head(f),
+      cons(nth(1n, f), xaNtDsBody(tail(tail(f)), xaNtImportAliases(tail(tail(f)), null), null))
+    ) : f));
+    return xaNtDsList(tail(forms), als, cons(nf, acc));
+  }
+}
+
+/** Rewrites one module body's form list (modules do not nest). */
+export function xaNtDsBody(forms: unknown, als: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return xaRevPrepend(acc, forms);
+  } else {
+    const f = head(forms);
+    return xaNtDsBody(tail(forms), als, cons((al_truthy(xaNtHeadP(xaNtHeadName(f), als)) ? xaNtDesugarForm(f) : f), acc));
+  }
+}
+
+/** Old macro `valid-sym-p`: a non-nil symbol that is not a keyword, `!`-name, quote head or reserved prefix. */
+export function xaNtValidSymP(s: unknown): unknown {
+  if (((symbolp(s) === null) || (s === null) || al_eq(s, true))) {
+    return null;
+  } else {
+    const low = stringDowncase(al_str(s));
+    const n = al_len(low);
+    if (al_equal(n, 0n)) {
+      return null;
+    } else if (al_truthy(xaStrIn(low, "nil", "t", "&rest", "quote", "quasiquote", "unquote", "unquote-splicing"))) {
+      return null;
+    } else if (al_equal(al_at(low, 0n), 58n)) {
+      return null;
+    } else if (al_equal(al_at(low, 0n), 33n)) {
+      return null;
+    } else if (al_truthy(stringEqAt(low, 0n, "__xa_"))) {
+      return null;
+    } else if (al_truthy(stringEqAt(low, 0n, "__xam_"))) {
+      return null;
+    } else if (al_truthy(stringEqAt(low, 0n, "xa-std-"))) {
+      return null;
+    } else {
+      return true;
+    }
+  }
+}
+
+/** Old macro `valid-binder-p`: a valid symbol with no module qualifier. */
+export function xaNtValidBinderP(s: unknown): unknown {
+  return (al_truthy(xaNtValidSymP(s)) ? al_bool((stringFind(al_str(s), "/", 0n) < 0n)) : null);
+}
+
+/** Old macro `valid-type-ident-p`: a binder that is a bar-quoted name or not a builtin type or form name. */
+export function xaNtValidTypeIdentP(s: unknown): unknown {
+  return (
+    al_truthy(xaNtValidBinderP(s))
+      ? (() => {
+        const low = stringDowncase(al_str(s));
+        return (
+          al_bool((stringFind(low, "|", 0n) >= 0n)) ||
+          al_bool((stringFind(
+            "|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
+            ("|" + (low + "|")),
+            0n
+          ) < 0n))
+        );
+      })()
+      : null
+  );
+}
+
+/** True when `s` (text after a `!`) reads back as a number literal rather than a symbol. */
+export function xaNtNumericTextP(s: unknown): unknown {
+  const n = al_len(s);
+  if (al_equal(n, 0n)) {
+    return null;
+  } else if (((al_at(s, 0n) >= 48n) && (al_at(s, 0n) <= 57n))) {
+    return true;
+  } else if (((n > 1n) &&
+    (al_equal(al_at(s, 0n), 43n) || al_equal(al_at(s, 0n), 45n) || al_equal(al_at(s, 0n), 46n)) &&
+    (al_at(s, 1n) >= 48n) &&
+    (al_at(s, 1n) <= 57n))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/** Old macro `valid-type-sym-p`: base symbols including qualified types and `!`-prefixed linear types, never `_`. */
+export function xaNtValidTypeSymP(s: unknown): unknown {
+  return (
+    symbolp(s)
+      ? (
+        (!(s === null))
+          ? (() => {
+            const low = stringDowncase(al_str(s));
+            const n = al_len(low);
+            return (
+              (n > 0n)
+                ? (
+                  (!(al_equal(low, "_")))
+                    ? (
+                      (!(al_equal(al_at(low, 0n), 47n)))
+                        ? (
+                          (!(al_equal(al_at(low, (n - 1n)), 47n)))
+                            ? (
+                              al_equal(al_at(low, 0n), 33n)
+                                ? (() => {
+                                  const base = al_sub(low, 1n, n);
+                                  return (
+                                    (n > 1n)
+                                      ? (
+                                        (!(al_equal(base, "_")))
+                                          ? (
+                                            (!(al_equal(al_at(base, 0n), 47n)))
+                                              ? ((xaNtNumericTextP(base) === null) ? xaNtValidSymP(stringToSymbol(base)) : null)
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  );
+                                })()
+                                : xaNtValidSymP(s)
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Validates header parameters: type identifiers or `!e` effect parameters, unique case-insensitively. */
+export function xaNtChkTparams(ps: unknown, seen: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else {
+    const tp = head(ps);
+    const en = xaEffTokenName(tp);
+    const low = (stringp(en) ? ("!" + en) : (al_truthy(xaNtValidTypeIdentP(tp)) ? stringDowncase(al_str(tp)) : xaNtErr(("invalid type parameter " + formatSexp(tp)))));
+    if (al_truthy(member(low, seen))) {
+      return xaNtErr(("duplicate type parameter " + formatSexp(tp)));
+    } else {
+      return xaNtChkTparams(tail(ps), cons(low, seen));
+    }
+  }
+}
+
+/** Validates a header as a type identifier or `(Name tp ...)` with at least one unique parameter. */
+export function xaNtChkHdr(hdr: unknown): unknown {
+  if (symbolp(hdr)) {
+    if (al_truthy(xaNtValidTypeIdentP(hdr))) {
+      return true;
+    } else {
+      return xaNtErr(("invalid type name " + formatSexp(hdr)));
+    }
+  } else if ((pairp(hdr) && al_truthy(xaProperListP(hdr)) && al_truthy(xaNtValidTypeIdentP(head(hdr))))) {
+    if (pairp(tail(hdr))) {
+      return xaNtChkTparams(tail(hdr), [stringDowncase(al_str(head(hdr)))]);
+    } else {
+      return xaNtErr(("generic type header expects at least 1 type parameter " + formatSexp(hdr)));
+    }
+  } else {
+    return xaNtErr(("invalid type header " + formatSexp(hdr)));
+  }
+}
+
+/** Validates a base type with the old macro's rule: a valid type symbol or a proper application of one. */
+export function xaNtChkBase(base: unknown): unknown {
+  if ((al_truthy(xaNtValidTypeSymP(base)) ||
+    (pairp(base) &&
+      al_truthy(xaProperListP(base)) &&
+      al_truthy(xaNtValidTypeSymP(head(base))) &&
+      pairp(tail(base))))) {
+    return true;
+  } else {
+    return xaNtErr(("invalid base type " + formatSexp(base)));
+  }
+}
+
+/** The field name: `val` by default, else one binder other than `p` and `_`. */
+export function xaNtChkField(rest: unknown): unknown {
+  if ((rest === null)) {
+    return sym("val");
+  } else if ((pairp(rest) && (tail(rest) === null))) {
+    const f = head(rest);
+    if ((al_truthy(xaNtValidBinderP(f)) &&
+      (!(al_equal(al_str(f), "_"))) &&
+      (!(al_equal(stringDowncase(al_str(f)), "p"))))) {
+      return f;
+    } else {
+      return xaNtErr(("invalid field name " + formatSexp(f)));
+    }
+  } else {
+    return xaNtErr("expected (newtype Name BaseType [field-name])");
+  }
+}
+
+/** Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil. */
+export function xaNtLenSlot(t0: unknown): unknown {
+  const hn0 = xaNtHeadName(t0);
+  const hn = (
+    (stringp(hn0) && (al_len(hn0) > 1n) && al_equal(al_at(hn0, 0n), 33n))
+      ? al_sub(hn0, 1n, al_len(hn0))
+      : hn0
+  );
+  if ((hn === null)) {
+    return null;
+  } else if ((al_equal(hn, "vec") && al_equal(xaListLen(t0), 3n))) {
+    return nth(2n, t0);
+  } else if ((al_truthy(xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) &&
+    al_equal(xaListLen(t0), 2n))) {
+    return nth(1n, t0);
+  } else {
+    return null;
+  }
+}
+
+/** Explicit-stack walk rejecting a header parameter used as a vector length anywhere in the base (message 17). */
+export function xaNtChkNoLenParam(stk: unknown, tps: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const t0 = head(stk);
+    const ls = xaNtLenSlot(t0);
+    if ((symbolp(ls) && (!(ls === null)) && al_truthy(member(stringDowncase(al_str(ls)), tps)))) {
+      return xaNtErr(("length parameter " + (formatSexp(ls) + " is not supported in a newtype header")));
+    } else if ((pairp(t0) && al_truthy(xaProperListP(t0)))) {
+      return xaNtChkNoLenParam(xaRevPrepend(t0, tail(stk)), tps);
+    } else {
+      return xaNtChkNoLenParam(tail(stk), tps);
+    }
+  }
+}
+
+/** Lowercased names of a header's plain type parameters. */
+export function xaNtHdrTparams(hdr: unknown, acc: unknown): unknown {
+  if ((pairp(hdr) === null)) {
+    return reverse(acc);
+  } else if ((symbolp(head(hdr)) && (xaEffTokenName(head(hdr)) === null))) {
+    return xaNtHdrTparams(tail(hdr), cons(stringDowncase(al_str(head(hdr))), acc));
+  } else {
+    return xaNtHdrTparams(tail(hdr), acc);
+  }
+}
+
+/** Validates one declaration and returns its carrier `(struct Hdr (field (__xa_ntbase Base)))`. */
+export function xaNtDesugarForm(f: unknown): unknown {
+  if (((al_truthy(xaProperListP(f)) ? (pairp(tail(f)) && pairp(tail(tail(f)))) : null) === null)) {
+    return xaNtErr("expected (newtype Name BaseType [field-name])");
+  } else {
+    const hdr = nth(1n, f);
+    const base = nth(2n, f);
+    const _h = xaNtChkHdr(hdr);
+    const _b = xaNtChkBase(base);
+    const field = xaNtChkField(tail(tail(tail(f))));
+    const _l = (pairp(hdr) ? xaNtChkNoLenParam([base], xaNtHdrTparams(tail(hdr), null)) : true);
+    return [sym("struct"), hdr, [field, [sym("__xa_ntbase"), base]]];
+  }
+}
+
+/**
+ * Declaration arguments the internal-symbol checks read: a carrier's marker is removed, since a carrier is exactly
+ * the desugared `newtype` it came from (writing it by hand declares the same newtype).
+ */
+export function xaNtDeclArgs(hn: unknown, args: unknown): unknown {
+  if ((al_truthy(xaStrIn(hn, "struct", "defstruct")) &&
+    al_truthy(xaNtCarrierP(cons(sym("struct"), args))))) {
+    const sp = nth(1n, args);
+    return [head(args), cons(head(sp), cons(nth(1n, nth(1n, sp)), tail(tail(sp))))];
+  } else {
+    return args;
+  }
+}
+
+/** A unit's `(forms . privmap)` for the XAO compile paths (`.xme` privacy restored first), newtypes desugared. */
+export function xaNtUnit(forms0: unknown, xmeP: unknown): unknown {
+  const u = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
+  return cons(xaNtDesugarForms(head(u)), tail(u));
+}
+
+/** Raises message 9 for a newtype declaration reached in expression position. */
+export function xaNtNestedErr(): unknown {
+  return xaNtErr("a newtype declaration is only allowed at top level or directly inside a module");
+}
+
+/** True when a field type is the carrier marker `(__xa_ntbase Base)`. */
+export function xaNtMarkerP(t0: unknown): unknown {
+  return (
+    pairp(t0) &&
+    (
+      symbolp(head(t0)) &&
+      (
+        al_equal(al_str(head(t0)), "__xa_ntbase") &&
+        (pairp(tail(t0)) && al_bool((tail(tail(t0)) === null)))
+      )
+    )
+  );
+}
+
+/** A field type with the carrier marker removed (`(__xa_ntbase B)` -> `B`). */
+export function xaNtStripMarker(t0: unknown): unknown {
+  if (al_truthy(xaNtMarkerP(t0))) {
+    return nth(1n, t0);
+  } else {
+    return t0;
+  }
+}
+
+/** The single field spec of a carrier struct form, or nil when the form is not a newtype carrier. */
+export function xaNtCarrierSpec(f: unknown): unknown {
+  if ((pairp(f) &&
+    symbolp(head(f)) &&
+    al_truthy(xaStrIn(al_str(head(f)), "struct", "defstruct")) &&
+    pairp(tail(f)) &&
+    pairp(tail(tail(f))) &&
+    (tail(tail(tail(f))) === null))) {
+    const sp = nth(2n, f);
+    if ((pairp(sp) && symbolp(head(sp)) && pairp(tail(sp)) && al_truthy(xaNtMarkerP(nth(1n, sp))))) {
+      return sp;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when a top-level form is a newtype carrier struct. */
+export function xaNtCarrierP(f: unknown): unknown {
+  return al_bool((!(xaNtCarrierSpec(f) === null)));
+}
+
+/** The base type inside a carrier's marker. */
+export function xaNtCarrierBase(f: unknown): unknown {
+  return nth(1n, nth(1n, xaNtCarrierSpec(f)));
+}
+
+/**
+ * Validates a carrier's base and field name like the declaration it stands for (its header may be
+ * module-qualified by now); returns it.
+ */
+export function xaNtChkCarrier(f: unknown): unknown {
+  const sp = xaNtCarrierSpec(f);
+  const _b = xaNtChkBase(nth(1n, nth(1n, sp)));
+  const _f = xaNtChkField([head(sp)]);
+  return f;
+}
+
+/** The canonical seven-element record `(__xa_newtype_meta name ntparams tparams base field preds)` of a carrier. */
+export function xaNtMeta(f: unknown): unknown {
+  const hdr = nth(1n, f);
+  const sp = xaNtCarrierSpec(f);
+  const nstr = stringDowncase(al_str((pairp(hdr) ? head(hdr) : hdr)));
+  const tps = (pairp(hdr) ? xaNtMetaTparams(tail(hdr), null) : null);
+  const pred = (pairp(tail(tail(sp))) ? [nth(2n, sp)] : null);
+  return [
+    sym("__xa_newtype_meta"),
+    nstr,
+    xaListLen(tps),
+    tps,
+    nth(1n, nth(1n, sp)),
+    stringDowncase(al_str(head(sp))),
+    pred
+  ];
+}
+
+/** Lowercased parameter names of a header, effect parameters spelled with their `!`. */
+export function xaNtMetaTparams(ps: unknown, acc: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return reverse(acc);
+  } else {
+    const en = xaEffTokenName(head(ps));
+    return xaNtMetaTparams(tail(ps), cons((stringp(en) ? ("!" + en) : stringDowncase(al_str(head(ps)))), acc));
+  }
+}
+
+/** True when a form is a well-shaped seven-element newtype record. */
+export function xaNtMetaFormP(f: unknown): unknown {
+  return (
+    pairp(f) &&
+    (
+      symbolp(head(f)) &&
+      (
+        al_equal(al_str(head(f)), "__xa_newtype_meta") &&
+        (al_equal(xaListLen(f), 7n) && (stringp(nth(1n, f)) && numberp(nth(2n, f))))
+      )
+    )
+  );
+}
+
+/** Records every carrier and imported newtype record of `forms` under ` ?ntmeta:<n>` (the record tail). */
+export function xaNtCollectMetas(forms: unknown, tbl: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return tbl;
+  } else {
+    const f = head(forms);
+    const m = (al_truthy(xaNtCarrierP(f)) ? xaNtMeta(xaNtChkCarrier(f)) : (al_truthy(xaNtMetaFormP(f)) ? f : null));
+    return xaNtCollectMetas(tail(forms), ((m === null) ? tbl : xaSbPut((" ?ntmeta:" + nth(1n, m)), tail(m), tbl)));
+  }
+}
+
+/** Newtype name an erased-base walk steps into from type `t0`, or nil when `t0` names no newtype. */
+export function xaNtStepName(t0: unknown, tbl: unknown): unknown {
+  const s = ((symbolp(t0) && (!(t0 === null))) ? stringDowncase(al_str(t0)) : ((pairp(t0) && symbolp(head(t0)) && (!(head(t0) === null))) ? stringDowncase(al_str(head(t0))) : null));
+  if ((stringp(s) && (!(xaSbGetVal((" ?ntmeta:" + s), tbl) === null)))) {
+    return s;
+  } else {
+    return null;
+  }
+}
+
+/** True when raw type `t0` mentions one of the header parameter names `tps`. */
+export function xaNtMentionsP(stk: unknown, tps: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else if ((symbolp(head(stk)) &&
+    (!(head(stk) === null)) &&
+    al_truthy(member(stringDowncase(al_str(head(stk))), tps)))) {
+    return true;
+  } else if ((pairp(head(stk)) && al_truthy(xaProperListP(head(stk))))) {
+    return xaNtMentionsP(xaRevPrepend(head(stk), tail(stk)), tps);
+  } else {
+    return xaNtMentionsP(tail(stk), tps);
+  }
+}
+
+/** Plain (non-effect) parameter names of a newtype record. */
+export function xaNtPlainTps(tps: unknown, acc: unknown): unknown {
+  if ((tps === null)) {
+    return reverse(acc);
+  } else if ((stringp(head(tps)) && (al_len(head(tps)) > 0n) && al_equal(al_at(head(tps), 0n), 33n))) {
+    return xaNtPlainTps(tail(tps), acc);
+  } else {
+    return xaNtPlainTps(tail(tps), cons(head(tps), acc));
+  }
+}
+
+/** Formats a cycle path `a -> b -> ... -> a` for message 16. */
+export function xaNtFmtPath(path: unknown, acc: unknown): unknown {
+  if ((path === null)) {
+    return acc;
+  } else {
+    return xaNtFmtPath(tail(path), (al_equal(acc, "") ? head(path) : (head(path) + (" -> " + acc))));
+  }
+}
+
+/** Follows a newtype chain from `n` to its erased raw base, rejecting cycles; a base naming a parameter is `any`. */
+export function xaNtResolveChain(n: unknown, tbl: unknown, seen: unknown): unknown {
+  if (al_truthy(member(n, seen))) {
+    return xaNtErr(("cyclic newtype definition " + xaNtFmtPath(cons(n, seen), "")));
+  } else {
+    const m = xaSbGetVal((" ?ntmeta:" + n), tbl);
+    const tps = nth(2n, m);
+    const base = nth(3n, m);
+    const nx = xaNtStepName(base, tbl);
+    if ((!(nx === null))) {
+      return xaNtResolveChainNext(nx, base, tps, tbl, cons(n, seen));
+    } else if (al_truthy(xaNtAffineRawP(base))) {
+      return base;
+    } else if (((!(tps === null)) && al_truthy(xaNtMentionsP([base], xaNtPlainTps(tps, null))))) {
+      return sym("any");
+    } else {
+      return base;
+    }
+  }
+}
+
+/**
+ * Chain step of `xa-nt-resolve-chain`: the next newtype's erased base (cycles detected first); a step through a
+ * parameter-mentioning application of a non-affine newtype erases to `any`.
+ */
+export function xaNtResolveChainNext(nx: unknown, base: unknown, tps: unknown, tbl: unknown, seen: unknown): unknown {
+  const r = xaNtResolveChain(nx, tbl, seen);
+  if ((al_truthy(xaNtAffineRawP(r)) ||
+    (tps === null) ||
+    (xaNtMentionsP([base], xaNtPlainTps(tps, null)) === null))) {
+    return r;
+  } else {
+    return sym("any");
+  }
+}
+
+/** Representation class of an erased raw base: `"f"` for `f64`, `"i"` for `i64`, else `"o"`. */
+export function xaNtCodeRk(raw: unknown): unknown {
+  const s = ((symbolp(raw) && (!(raw === null))) ? stringDowncase(al_str(raw)) : "");
+  if (al_truthy(xaStrIn(s, "f64", "float"))) {
+    return "f";
+  } else if (al_truthy(xaStrIn(s, "i64", "fixnum"))) {
+    return "i";
+  } else {
+    return "o";
+  }
+}
+
+/** True when an erased raw base is an FBIP unique form (`!vec`, `(!vec i64)`), making the newtype affine. */
+export function xaNtAffineRawP(raw: unknown): unknown {
+  const h = (symbolp(raw) ? raw : (pairp(raw) ? head(raw) : null));
+  return (
+    symbolp(h) &&
+    (
+      al_bool((!(h === null))) &&
+      (al_bool((al_len(al_str(h)) > 1n)) && al_equal(al_at(al_str(h), 0n), 33n))
+    )
+  );
+}
+
+/** Seeds ` ?ntrep:<n>` = `(raw rk affine-p)` for every newtype name in `names`. */
+export function xaNtSeedReps(names: unknown, tbl: unknown): unknown {
+  if ((names === null)) {
+    return tbl;
+  } else {
+    const raw = xaNtResolveChain(head(names), tbl, null);
+    return xaNtSeedReps(tail(names), xaSbPut((" ?ntrep:" + head(names)), [raw, xaNtCodeRk(raw), xaNtAffineRawP(raw)], tbl));
+  }
+}
+
+/** Newtype names declared or imported by `forms`. */
+export function xaNtNames(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    return xaNtNames(tail(forms), (al_truthy(xaNtCarrierP(f)) ? cons(nth(1n, xaNtMeta(f)), acc) : (al_truthy(xaNtMetaFormP(f)) ? cons(nth(1n, f), acc) : acc)));
+  }
+}
+
+/** Collects every local carrier and imported record of `forms` into the newtype tables of `tbl` (fast no-op). */
+export function xaNtCollectBases(forms: unknown, tbl: unknown): unknown {
+  const names = xaNtNames(forms, null);
+  if ((names === null)) {
+    return tbl;
+  } else {
+    const t1 = xaSbPut(" ?nt", true, xaNtCollectMetas(forms, tbl));
+    return xaNtSeedReps(names, t1);
+  }
+}
+
+/** Header, newtype and body collection in one call, the shared entry of the macro and interface front ends. */
+export function xaNtCollectAll(forms: unknown, stbl: unknown, alltp: unknown): unknown {
+  return xaNtCollectBodies(forms, xaNtCollectBases(forms, xaMacCollectHdrs(forms, stbl, alltp)));
+}
+
+/**
+ * Struct and ADT body collection over forms whose `!N` / `&N` / affine field types are rewritten first, so a field
+ * type naming an affine newtype normalizes like its wrapper (and `!UserId` raises message 14).
+ */
+export function xaNtCollectBodies(forms: unknown, tbl: unknown): unknown {
+  return xaMacCollectBodies(xaNtRwForms(forms, tbl), tbl);
+}
+
+/** Unwraps a module-flattened `(__xa_mod_top owner form)` to its form. */
+export function xaNtUnwrapTop(f: unknown): unknown {
+  if ((pairp(f) &&
+    symbolp(head(f)) &&
+    al_equal(al_str(head(f)), "__xa_mod_top") &&
+    pairp(tail(f)) &&
+    pairp(tail(tail(f))))) {
+    return nth(2n, f);
+  } else {
+    return f;
+  }
+}
+
+/** Newtype record forms of an expanded form list (module wrappers unwrapped). */
+export function xaNtMetaForms(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return reverse(acc);
+  } else {
+    const f = xaNtUnwrapTop(head(forms));
+    return xaNtMetaForms(tail(forms), (al_truthy(xaNtMetaFormP(f)) ? cons(f, acc) : acc));
+  }
+}
+
+/** Registers each record's one-field struct view under ` ?typmeta:<n>` (variance, kinds, effect parameters). */
+export function xaNtSeedTypmeta(ms: unknown, st: unknown): unknown {
+  if ((ms === null)) {
+    return st;
+  } else {
+    const m = head(ms);
+    const ntp = nth(2n, m);
+    const tps = nth(3n, m);
+    const st1 = xaSbPut((" ?typmeta:" + nth(1n, m)), [ntp, tps, [nth(4n, m)], null], st);
+    const st2 = (((ntp > 0n) || (!(nth(6n, m) === null))) ? xaSbPut(" ?has_gen", true, st1) : st1);
+    const oldall = xaSbGetVal(" ?all_tparams", st2);
+    const st3 = (
+      (tps === null)
+        ? st2
+        : xaSbPut(" ?all_tparams", xaStrListToAvl(xaNtPlainTps(tps, null), oldall), st2)
+    );
+    return xaNtSeedTypmeta(tail(ms), st3);
+  }
+}
+
+/** Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without one). */
+export function xaNtScanSeed(forms: unknown, mod: unknown): unknown {
+  const ms = xaNtMetaForms(forms, null);
+  if ((ms === null)) {
+    return mod;
+  } else {
+    const tt = xaCmodTyptbl(mod);
+    const ft = ((tt === null) ? null : head(tt));
+    const st = ((tt === null) ? null : head(tail(tt)));
+    const st1 = xaNtCollectBases(ms, st);
+    const st2 = xaSbPut(" ?nt_names", xaNtNames(ms, null), xaNtSeedTypmeta(ms, st1));
+    return xaCmodSetTyptbl(mod, [ft, st2]);
+  }
+}
+
+/** Number of generated helper defuns following a newtype record (three for an affine newtype, which has no `-p`). */
+export function xaNtGenfnCount(f: unknown, mod: unknown): unknown {
+  const tt = xaCmodTyptbl(mod);
+  const rep = xaNtRep(nth(1n, f), ((tt === null) ? null : head(tail(tt))));
+  if ((pairp(rep) && al_truthy(nth(2n, rep)))) {
+    return 3n;
+  } else {
+    return 4n;
+  }
+}
+
+/** ` ?ntrep:<n>` record of a newtype name, or nil. */
+export function xaNtRep(n: unknown, tbl: unknown): unknown {
+  if (((tbl === null) || (stringp(n) === null))) {
+    return null;
+  } else {
+    return xaSbGetVal((" ?ntrep:" + n), tbl);
+  }
+}
+
+/**
+ * Representation test of the erased base on variable `v`: the AIR entry guard for primitives, the declared
+ * predicate for a struct or ADT base, `t` when the base erases to `any`.
+ */
+export function xaNtRepTest(v: unknown, raw: unknown, tbl: unknown): unknown {
+  const code = xaNormTypeIn(raw, null, null, null, null);
+  const pg = ((al_equal(code, 1n) || al_equal(code, "i64")) ? [sym("__xa_b_fixnump"), v] : (stringp(code) ? xaAirLCmodPrimGuardExpr(v, code) : null));
+  if ((!(pg === null))) {
+    return pg;
+  } else if ((stringp(code) && al_truthy(xaTypIsStructP(code)))) {
+    return [stringToSymbol((al_sub(code, 7n, al_len(code)) + "-p")), v];
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Raw struct slot read `(refop __xa_sv idx)`, wrapped back into the nominal type when field spec `sp` of a raw
+ * struct names a newtype, so accessors, updaters and `match` projections agree with the nominal field type.
+ */
+export function xaNtRawRead(refop: unknown, idx: unknown, sp: unknown, stbl: unknown): unknown {
+  const rd = [refop, sym("__xa_sv"), idx];
+  const ft = ((pairp(sp) && pairp(tail(sp))) ? nth(1n, sp) : null);
+  if ((symbolp(refop) &&
+    al_truthy(xaStrIn(al_str(refop), "__xa_raw_f64_ref", "__xa_raw_i64_ref")) &&
+    (!(ft === null)) &&
+    (!(xaNtStepName(ft, stbl) === null)))) {
+    return [sym("__xa_ntwrap"), [sym("quote"), ft], rd];
+  } else {
+    return rd;
+  }
+}
+
+/** Generic header parameters as `(Name a ...)` symbols for helper headers, or nil for a plain header. */
+export function xaNtTpsyms(hdr: unknown): unknown {
+  if (pairp(hdr)) {
+    return tail(hdr);
+  } else {
+    return null;
+  }
+}
+
+/** Constructor `make-<n>`: wraps its (possibly refined) parameter into the nominal type with a cast. */
+export function xaNtMkFn(nstr: unknown, hdr: unknown, sp: unknown): unknown {
+  const mp = xaSplitModPrefix(nstr);
+  const mksym = stringToSymbol((head(mp) + ("make-" + tail(mp))));
+  const par = xaRefMkParam([head(sp), nth(1n, nth(1n, sp)), xaNthSafe(2n, sp)]);
+  return xaMacGenDefun(
+    mksym,
+    xaNtTpsyms(hdr),
+    [xaNtStripNil(par)],
+    hdr,
+    [sym("__xa_ntwrap"), [sym("quote"), hdr], head(sp)]
+  );
+}
+
+/** Drops a trailing nil predicate slot from a three-element parameter spec. */
+export function xaNtStripNil(par: unknown): unknown {
+  if ((pairp(par) && al_equal(xaListLen(par), 3n) && (nth(2n, par) === null))) {
+    return [head(par), nth(1n, par)];
+  } else {
+    return par;
+  }
+}
+
+/** Accessor `<n>-<field>`: unwraps to the base, ensuring a refinement on `result`. */
+export function xaNtAccFn(nstr: unknown, hdr: unknown, sp: unknown): unknown {
+  const fstr = stringDowncase(al_str(head(sp)));
+  const accsym = stringToSymbol((nstr + ("-" + fstr)));
+  const base = nth(1n, nth(1n, sp));
+  const fsp = (pairp(tail(tail(sp))) ? [head(sp), base, nth(2n, sp)] : [head(sp), base]);
+  return xaMacGenDefunPure(
+    accsym,
+    xaNtTpsyms(hdr),
+    [[sym("__xa_sv"), hdr]],
+    xaRefAccRet(fsp),
+    [sym("__xa_ntunwrap"), [sym("quote"), base], sym("__xa_sv")]
+  );
+}
+
+/** Updater `<n>-with-<field>`: rewraps the replacement value, checking its refinement like the constructor. */
+export function xaNtWithFn(nstr: unknown, hdr: unknown, sp: unknown): unknown {
+  const fstr = stringDowncase(al_str(head(sp)));
+  const updsym = stringToSymbol((nstr + ("-with-" + fstr)));
+  const base = nth(1n, nth(1n, sp));
+  const fsp = (pairp(tail(tail(sp))) ? [head(sp), base, nth(2n, sp)] : [head(sp), base]);
+  return xaMacGenDefun(
+    updsym,
+    xaNtTpsyms(hdr),
+    [[sym("__xa_sv"), hdr], xaRefUpdParam(fsp, sym("__xa_snv"))],
+    hdr,
+    [sym("__xa_ntwrap"), [sym("quote"), hdr], sym("__xa_snv")]
+  );
+}
+
+/** Predicate `<n>-p`: the representation test of the erased base only, never the refinement. */
+export function xaNtPredFn(nstr: unknown, raw: unknown, tbl: unknown): unknown {
+  return [
+    sym("defun"),
+    stringToSymbol((nstr + "-p")),
+    [sym("v")],
+    sym("->"),
+    sym("bool"),
+    xaNtRepTest(sym("v"), raw, tbl)
+  ];
+}
+
+/** Expands one carrier into its record and helpers, consed onto `acc` in expansion order (affine: no `-p`). */
+export function xaNtExpandDecl(form: unknown, stbl: unknown, acc: unknown): unknown {
+  const hdr = nth(1n, form);
+  const sp = xaNtCarrierSpec(form);
+  const meta = xaNtMeta(form);
+  const nstr = nth(1n, meta);
+  const rep = xaNtRep(nstr, stbl);
+  const raw = ((rep === null) ? sym("any") : head(rep));
+  const a1 = cons(xaNtRwExpr(xaNtMkFn(nstr, hdr, sp), stbl), cons(meta, acc));
+  const a2 = ((pairp(rep) && al_truthy(nth(2n, rep))) ? a1 : cons(xaNtPredFn(nstr, raw, stbl), a1));
+  return cons(
+    xaNtRwExpr(xaNtWithFn(nstr, hdr, sp), stbl),
+    cons(xaNtRwExpr(xaNtAccFn(nstr, hdr, sp), stbl), a2)
+  );
+}
+
+/** Nominal code `"nt:<n>:<rk>"` of a declared newtype name, or nil when `s` names none in `tbl`. */
+export function xaNtCode(s: unknown, tbl: unknown): unknown {
+  const rep = xaNtRep(s, tbl);
+  if ((rep === null)) {
+    return null;
+  } else {
+    return ("nt:" + (s + (":" + nth(1n, rep))));
+  }
+}
+
+/** Nominal code of a raw type head (symbol or application), or nil. */
+export function xaNtCodeOfRaw(typ: unknown, tbl: unknown): unknown {
+  if ((tbl === null)) {
+    return null;
+  } else if ((xaSbHasP(" ?nt", tbl) === null)) {
+    return null;
+  } else if ((symbolp(typ) && (!(typ === null)))) {
+    return xaNtCode(stringDowncase(al_str(typ)), tbl);
+  } else if ((pairp(typ) && symbolp(head(typ)) && (!(head(typ) === null)))) {
+    return xaNtCode(stringDowncase(al_str(head(typ))), tbl);
+  } else {
+    return null;
+  }
+}
+
+/** Code a newtype-headed raw type normalizes to: the nominal code, or the erased base once the module is erased. */
+export function xaNtNormCode(typ: unknown, tbl: unknown): unknown {
+  if (al_truthy(xaSbHasP(" ?nt_erased", tbl))) {
+    return xaNteNameCode(stringDowncase(al_str((pairp(typ) ? head(typ) : typ))), tbl);
+  } else {
+    return xaNtCodeOfRaw(typ, tbl);
+  }
+}
+
+/** True for a nominal newtype code string. */
+export function xaNtCodeP(c: unknown): unknown {
+  return (stringp(c) ? ((al_len(c) > 5n) ? stringEqAt(c, 0n, "nt:") : null) : null);
+}
+
+/** Newtype name inside a nominal code. */
+export function xaNtCodeName(c: unknown): unknown {
+  const e = (al_len(c) - 2n);
+  return al_sub(c, 3n, e);
+}
+
+/** Representation class letter of a nominal code. */
+export function xaNtCodeCls(c: unknown): unknown {
+  return al_sub(c, (al_len(c) - 1n), al_len(c));
+}
+
+/** Internal raw type heads of Wave-T21 Pillar A, validated by their arguments. */
+export function xaNtInternalTypeHeadP(hs: unknown): unknown {
+  return xaStrIn(hs, "__xa_ntbase", "__xa_ntu", "__xa_ntb");
+}
+
+/** True for the two internal casts. */
+export function xaNtCastHeadP(hn: unknown): unknown {
+  return (al_equal(hn, "__xa_ntwrap") || al_equal(hn, "__xa_ntunwrap"));
+}
+
+/** Raw type quoted in a cast's first argument. */
+export function xaNtCastType(args: unknown): unknown {
+  const a = head(args);
+  if ((pairp(a) && symbolp(head(a)) && al_equal(al_str(head(a)), "quote"))) {
+    return nth(1n, a);
+  } else {
+    return a;
+  }
+}
+
+/** Nominal (or base) code a cast evaluates to, normalized through stypes `st`. */
+export function xaNtCastCode(args: unknown, st: unknown): unknown {
+  return xaNormTypeIn(xaNtCastType(args), st, true, null, true);
+}
+
+/** Canonical disjointness class of a mono code: `"*"` overlaps every class. */
+export function xaNtCodeClsOf(c: unknown): unknown {
+  if (al_equal(c, 1n)) {
+    return "i";
+  } else if ((al_equal(c, 0n) || (stringp(c) === null))) {
+    return "*";
+  } else if (al_equal(c, "f64")) {
+    return "f";
+  } else if (al_truthy(xaStrIn(c, "int", "num", "number"))) {
+    return "*";
+  } else if (al_truthy(xaStrIn(c, "sym", "bool"))) {
+    return "sym";
+  } else if (al_truthy(xaStrIn(c, "list", "pair"))) {
+    return "pair";
+  } else if ((al_truthy(xaStrIn(c, "vec", "pvec")) ||
+    al_truthy(xaTypIsStructP(c)) ||
+    al_truthy(stringEqAt(c, 0n, "tup:")) ||
+    al_truthy(stringEqAt(c, 0n, "vecn:")))) {
+    return "vec";
+  } else if (al_truthy(xaTypRecCodeP(c))) {
+    return "map";
+  } else {
+    return c;
+  }
+}
+
+/** Disjointness class of one mono member, reading a nominal code through its erased base. */
+export function xaNtMemberCls(c: unknown, st: unknown): unknown {
+  if (al_truthy(xaNtCodeP(c))) {
+    const rep = xaNtRep(xaNtCodeName(c), st);
+    if ((rep === null)) {
+      return "*";
+    } else {
+      return xaNtCodeClsOf(xaNormTypeIn(head(rep), null, null, null, null));
+    }
+  } else {
+    return xaNtCodeClsOf(c);
+  }
+}
+
+/** Members of a mono code (flattening `(or ...)` and `(opt ...)`, adding `"nil"` for nullable forms). */
+export function xaNtMembers(c: unknown): unknown {
+  if ((pairp(c) && (al_eq(head(c), sym("or")) || al_eq(head(c), sym("or-inf"))))) {
+    return tail(c);
+  } else if ((pairp(c) && al_eq(head(c), sym("opt")))) {
+    return cons("nil", xaNtMembersInner(tail(c)));
+  } else if (al_truthy(xaTypIsOptP(c))) {
+    return ["nil", xaTypOptInner(c)];
+  } else {
+    return [c];
+  }
+}
+
+/** Members of the inner code of a nullable descriptor. */
+export function xaNtMembersInner(c: unknown): unknown {
+  if ((pairp(c) && (al_eq(head(c), sym("or")) || al_eq(head(c), sym("or-inf"))))) {
+    return tail(c);
+  } else {
+    return [c];
+  }
+}
+
+/** First member of `ms` (other than nominal code `self`) whose class overlaps class `cls`, or nil. */
+export function xaNtOverlap(ms: unknown, self: unknown, cls: unknown, st: unknown): unknown {
+  if ((ms === null)) {
+    return null;
+  } else if (al_equal(head(ms), self)) {
+    return xaNtOverlap(tail(ms), self, cls, st);
+  } else if (al_equal(head(ms), "nil")) {
+    if (al_truthy(xaStrIn(cls, "sym", "pair", "*"))) {
+      return "nil";
+    } else {
+      return xaNtOverlap(tail(ms), self, cls, st);
+    }
+  } else {
+    const mc = xaNtMemberCls(head(ms), st);
+    if ((al_equal(mc, "*") || al_equal(cls, "*") || al_equal(mc, cls))) {
+      return head(ms);
+    } else {
+      return xaNtOverlap(tail(ms), self, cls, st);
+    }
+  }
+}
+
+/** Message 11 check for `(<n>-p e)` given the argument's static code; returns t when admissible. */
+export function xaNtChkPredCall(n: unknown, targ: unknown, st: unknown): unknown {
+  const self = xaNtCode(n, st);
+  const cls = xaNtMemberCls(self, st);
+  const bad = (al_equal(targ, 0n) ? 0n : xaNtOverlap(xaNtMembers(targ), self, cls, st));
+  if ((bad === null)) {
+    return true;
+  } else {
+    throw new Error(("Type error: " + (n + ("-p cannot distinguish " + (n + (" from " + (xaTypName(xaNtDisp(bad)) + "; newtypes are erased to their base representation, so test a tagged data type instead")))))));
+  }
+}
+
+/** Displayable code: a nominal code prints as its newtype name. */
+export function xaNtDisp(c: unknown): unknown {
+  if (al_truthy(xaNtCodeP(c))) {
+    return xaNtCodeName(c);
+  } else {
+    return c;
+  }
+}
+
+/** Newtype name when `hn` is a `<n>-p` predicate of a non-affine newtype in `st`, else nil. */
+export function xaNtPredName(hn: unknown, st: unknown): unknown {
+  if ((stringp(hn) &&
+    (al_len(hn) > 2n) &&
+    al_truthy(stringEqAt(hn, (al_len(hn) - 2n), "-p")) &&
+    al_truthy(xaSbHasP(" ?nt", st)))) {
+    const n = al_sub(hn, 0n, (al_len(hn) - 2n));
+    const rep = xaNtRep(n, st);
+    if ((pairp(rep) && (nth(2n, rep) === null))) {
+      return n;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Message 12: a newtype predicate used as a first-class value. */
+export function xaNtChkPredValue(hn: unknown, st: unknown): unknown {
+  const n = xaNtPredName(hn, st);
+  if ((n === null)) {
+    return true;
+  } else {
+    throw new Error(("Type error: newtype predicate " + (hn + " cannot be used as a value; its answer depends on the static type of its argument")));
+  }
+}
+
+/** True when a mono code mentions a nominal newtype code anywhere. */
+export function xaNtCodeHasNtP(c: unknown): unknown {
+  if (al_truthy(xaNtCodeP(c))) {
+    return true;
+  } else if (al_truthy(xaTypIsOptP(c))) {
+    return xaNtCodeHasNtP(xaTypOptInner(c));
+  } else if (pairp(c)) {
+    return xaNtListHasNtP(tail(c));
+  } else {
+    return null;
+  }
+}
+
+/** List form of `xa-nt-code-has-nt-p`. */
+export function xaNtListHasNtP(xs: unknown): unknown {
+  if ((pairp(xs) === null)) {
+    return xaNtCodeHasNtP(xs);
+  } else if (al_truthy(xaNtCodeHasNtP(head(xs)))) {
+    return true;
+  } else {
+    return xaNtListHasNtP(tail(xs));
+  }
+}
+
+/** True when every member code is a known identity (no `any`, unknown or error member). */
+export function xaNtAllKnownP(ms: unknown): unknown {
+  if ((ms === null)) {
+    return true;
+  } else if ((al_equal(head(ms), "nil") || al_truthy(xaNtKnownP(head(ms))))) {
+    return xaNtAllKnownP(tail(ms));
+  } else {
+    return null;
+  }
+}
+
+/** True when the member lists share a member. */
+export function xaNtCommonP(m1: unknown, m2: unknown): unknown {
+  if ((m1 === null)) {
+    return null;
+  } else if (al_truthy(member(head(m1), m2))) {
+    return true;
+  } else {
+    return xaNtCommonP(tail(m1), m2);
+  }
+}
+
+/** Display name of a mono code for messages 13 and 19: nominal codes print as their newtype name. */
+export function xaNtCodeDisp(c: unknown): unknown {
+  const n = xaNtIdent(c);
+  if (((!(n === null)) && al_equal(n, c))) {
+    return xaNtCodeName(n);
+  } else if ((pairp(c) && (al_eq(head(c), sym("or")) || al_eq(head(c), sym("or-inf"))))) {
+    return ("(or" + (xaNtDispList(tail(c), "") + ")"));
+  } else {
+    return xaTypName(xaNtDisp(c));
+  }
+}
+
+/** Space-prefixed display names of member codes. */
+export function xaNtDispList(ms: unknown, acc: unknown): unknown {
+  if ((ms === null)) {
+    return acc;
+  } else {
+    return xaNtDispList(tail(ms), (acc + (" " + xaNtCodeDisp(head(ms)))));
+  }
+}
+
+/** The one nominal identity of a mono code (a bare `nt:` code or its nullable form), else nil. */
+export function xaNtIdent(c: unknown): unknown {
+  if (al_truthy(xaNtCodeP(c))) {
+    return c;
+  } else if ((al_truthy(xaTypIsOptP(c)) && al_truthy(xaNtCodeP(xaTypOptInner(c))))) {
+    return xaTypOptInner(c);
+  } else if ((pairp(c) && al_eq(head(c), sym("opt")))) {
+    return xaNtIdent(tail(c));
+  } else {
+    return null;
+  }
+}
+
+/** True when `c` is a known nominal identity (a newtype, struct, ADT or concrete base) other than `any`. */
+export function xaNtKnownP(c: unknown): unknown {
+  return (
+    al_bool((!(al_equal(c, 0n)))) &&
+    ((stringp(c) || al_equal(c, 1n)) && al_bool((!(al_truthy(xaStrIn(c, "nil", "__err__"))))))
+  );
+}
+
+/**
+ * Message 13 for an equality builtin between two fully known static types with a newtype among them and no
+ * member in common (two different identities, `(or UserId str)` against `OrderId`, a newtype against its base).
+ */
+export function xaNtChkEqCall(op: unknown, t1: unknown, t2: unknown): unknown {
+  const m1 = xaNtMembers(t1);
+  const m2 = xaNtMembers(t2);
+  if (((al_truthy(xaNtListHasNtP(m1)) || al_truthy(xaNtListHasNtP(m2))) &&
+    al_truthy(xaNtAllKnownP(m1)) &&
+    al_truthy(xaNtAllKnownP(m2)) &&
+    (xaNtCommonP(m1, m2) === null))) {
+    return xaNtEqErr(op, xaNtCodeDisp(t1), xaNtCodeDisp(t2));
+  } else {
+    return true;
+  }
+}
+
+/** Raises message 13 with display names `d1` and `d2`. */
+export function xaNtEqErr(op: unknown, d1: unknown, d2: unknown): unknown {
+  throw new Error(("Type error: " + (op + (" compares " + (d1 + (" with " + (d2 + "; newtypes are erased to their base representation, so unwrap both sides or compare values of one type")))))));
+}
+
+/**
+ * Message 13 for `case` literal keys compared against a newtype scrutinee; returns `v` (the exhaustiveness result
+ * the caller threads through) when admissible.
+ */
+export function xaNtChkCaseMono(scrut: unknown, cls: unknown, env: unknown, state: unknown, v: unknown): unknown {
+  const st = nth(2n, state);
+  if (((st === null) || (xaSbHasP(" ?nt", st) === null))) {
+    return v;
+  } else {
+    const n = xaNtIdent(xaTypInferVal(scrut, env, state));
+    const lit = ((n === null) ? null : xaNtCaseLit(cls));
+    if ((lit === null)) {
+      return v;
+    } else {
+      return xaNtEqErr("case", xaNtCodeName(n), lit);
+    }
+  }
+}
+
+/** Type name of the first number or string literal key among `case` clauses, else nil. */
+export function xaNtCaseLit(cls: unknown): unknown {
+  if ((pairp(cls) === null)) {
+    return null;
+  } else if ((pairp(head(cls)) === null)) {
+    return xaNtCaseLit(tail(cls));
+  } else {
+    const k = xaNtLitKind(head(head(cls)));
+    if ((k === null)) {
+      return xaNtCaseLit(tail(cls));
+    } else {
+      return k;
+    }
+  }
+}
+
+/** Type name of a literal `case` key (or the first literal of a key list): `i64`, `f64` or `str`. */
+export function xaNtLitKind(k: unknown): unknown {
+  if (stringp(k)) {
+    return "str";
+  } else if ((numberp(k) && f64p(k))) {
+    return "f64";
+  } else if (numberp(k)) {
+    return "i64";
+  } else if ((pairp(k) && (xaStrIn(xaNtHeadName(k), "quote") === null))) {
+    return xaNtLitKindList(k);
+  } else {
+    return null;
+  }
+}
+
+/** List form of `xa-nt-lit-kind`. */
+export function xaNtLitKindList(ks: unknown): unknown {
+  if ((pairp(ks) === null)) {
+    return null;
+  } else if ((stringp(head(ks)) || numberp(head(ks)))) {
+    return xaNtLitKind(head(ks));
+  } else {
+    return xaNtLitKindList(tail(ks));
+  }
+}
+
+/** Collection builtins that never apply to a newtype implicitly (message 19). */
+export function xaNtCollOpP(hn: unknown): unknown {
+  return xaStrIn(
+    hn,
+    "at",
+    "len",
+    "put",
+    "get",
+    "has",
+    "del",
+    "vec-set",
+    "vec-ref",
+    "vec-len",
+    "sub",
+    "slice",
+    "map-get",
+    "map-put",
+    "map-has",
+    "map-del",
+    "string-length",
+    "length",
+    "first",
+    "rest",
+    "car",
+    "cdr",
+    "nth",
+    "vec-push",
+    "push"
+  );
+}
+
+/** Message 19: a collection builtin applied to a value of static newtype type. */
+export function xaNtChkCollCall(op: unknown, targ: unknown, st: unknown): unknown {
+  const n = xaNtIdent(targ);
+  if (((!(n === null)) && al_equal(n, targ))) {
+    const nm = xaNtCodeName(n);
+    const m = xaSbGetVal((" ?ntmeta:" + nm), st);
+    throw new Error(("Type error: " + (op + (" cannot take newtype " + (nm + ("; unwrap it with " + (nm + ("-" + ((pairp(m) ? nth(4n, m) : "val") + " first")))))))));
+  } else {
+    return true;
+  }
+}
+
+/** True for the equality builtins message 13 covers. */
+export function xaNtEqOpP(hn: unknown): unknown {
+  return xaStrIn(hn, "equal", "eq", "=", "/=", "__xa_b_equal", "__xa_b_eq", "__xa_b_num_eq");
+}
+
+/** True when newtype `n` is refined in `st`: its own record or a newtype it is declared over carries a predicate. */
+export function xaNtRefinedNameP(n: unknown, st: unknown, seen: unknown): unknown {
+  const m = xaSbGetVal((" ?ntmeta:" + n), st);
+  if (((pairp(m) === null) || al_truthy(member(n, seen)))) {
+    return null;
+  } else if ((!(nth(5n, m) === null))) {
+    return true;
+  } else {
+    const nx = xaNtStepName(nth(3n, m), st);
+    if ((nx === null)) {
+      return null;
+    } else {
+      return xaNtRefinedNameP(nx, st, cons(n, seen));
+    }
+  }
+}
+
+/** Refined newtype a generic expected term requires (through `(? T)` and unions), or nil. */
+export function xaNtGrefinedName(d: unknown, dyn: unknown, st: unknown): unknown {
+  if ((al_truthy(xaNtCodeP(d)) && al_truthy(xaNtRefinedNameP(xaNtCodeName(d), st, null)))) {
+    return xaNtCodeName(d);
+  } else if ((pairp(d) &&
+    al_equal(head(d), "g") &&
+    stringp(nth(1n, d)) &&
+    al_truthy(xaNtRefinedNameP(nth(1n, d), st, null)))) {
+    return nth(1n, d);
+  } else if ((pairp(d) && al_equal(head(d), "?") && pairp(tail(d)))) {
+    return xaNtGrefinedName(xaGtypDeref(nth(1n, d), head(dyn)), dyn, st);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Message 18 in the generic checker: an actual term of static type `any` (unknown) where a refined newtype is
+ * expected; returns t when admissible.
+ */
+export function xaNtGchkRefined(ta: unknown, tk: unknown, state: unknown, dyn: unknown): unknown {
+  const st = al_vec_ref(state, 3n);
+  if (((st === null) || (xaSbHasP(" ?nt", st) === null) || (!(xaGtypDeref(ta, head(dyn)) === null)))) {
+    return true;
+  } else {
+    const n = xaNtGrefinedName(xaGtypDeref(tk, head(dyn)), dyn, st);
+    if ((n === null)) {
+      return true;
+    } else {
+      throw new Error(("Type error: a value of type any cannot flow into refined newtype " + (n + ("; construct it with make-" + n))));
+    }
+  }
+}
+
+/** `xa-nt-gchk-refined` over argument and parameter term lists. */
+export function xaNtGchkRefinedArgs(args: unknown, exps: unknown, state: unknown, dyn: unknown): unknown {
+  if (((pairp(args) === null) || (pairp(exps) === null))) {
+    return true;
+  } else {
+    const _r = xaNtGchkRefined(head(args), head(exps), state, dyn);
+    return xaNtGchkRefinedArgs(tail(args), tail(exps), state, dyn);
+  }
+}
+
+/** Message 12 for a newtype predicate read as a value (a bare symbol not bound locally); returns t otherwise. */
+export function xaNtChkSymVal(expr: unknown, env: unknown, st: unknown): unknown {
+  if ((symbolp(expr) &&
+    (!(expr === null)) &&
+    al_truthy(xaSbHasP(" ?nt", st)) &&
+    (xaSbHasP(al_str(expr), env) === null))) {
+    return xaNtChkPredValue(stringDowncase(al_str(expr)), st);
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Mono-checker newtype rules for one call: `<n>-p` admissibility, nominal equality and refined flow
+ * (arguments and the expected result); a module without newtypes returns t at once.
+ */
+export function xaNtChkMonoCall(hn: unknown, args: unknown, expr: unknown, env: unknown, exp: unknown, state: unknown): unknown {
+  const st = nth(2n, state);
+  if (((st === null) || (xaSbHasP(" ?nt", st) === null) || al_truthy(xaSbHasP(hn, env)))) {
+    return true;
+  } else {
+    const pn = xaNtPredName(hn, st);
+    const fhit = xaSbGetVal(hn, nth(1n, state));
+    const _p = (
+      ((!(pn === null)) && pairp(args) && (tail(args) === null))
+        ? xaNtChkPredCall(pn, xaTypInferVal(head(args), env, state), st)
+        : true
+    );
+    const _e = (
+      (al_truthy(xaNtEqOpP(xaBiName(hn))) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        (tail(tail(args)) === null))
+        ? xaNtChkEqCall(xaBiName(hn), xaTypInferVal(head(args), env, state), xaTypInferVal(nth(1n, args), env, state))
+        : true
+    );
+    if (((fhit === null) && pairp(args) && al_truthy(xaNtCollOpP(xaBiName(hn))))) {
+      return xaNtChkCollCall(xaBiName(hn), xaTypInferVal(head(args), env, state), st);
+    } else {
+      return true;
+    }
+  }
+}
+
+/**
+ * Mono view of one dereferenced generic member term: nominal codes, base codes, `"struct:<n>"`, container heads,
+ * `0` for unknown, parametric and unification terms.
+ */
+export function xaNtGmemberCode(t0: unknown, st: unknown): unknown {
+  if ((t0 === null)) {
+    return 0n;
+  } else if (al_equal(t0, "i64")) {
+    return 1n;
+  } else if (stringp(t0)) {
+    return t0;
+  } else if ((pairp(t0) && al_equal(head(t0), "g") && stringp(nth(1n, t0)))) {
+    const c = xaNtCode(nth(1n, t0), st);
+    if ((!(c === null))) {
+      return c;
+    } else if (al_truthy(xaStrIn(nth(1n, t0), "vec", "list", "pvec", "map", "pair", "tuple"))) {
+      return nth(1n, t0);
+    } else if (al_truthy(xaGtrecNameP(nth(1n, t0)))) {
+      return "map";
+    } else {
+      return ("struct:" + nth(1n, t0));
+    }
+  } else if ((pairp(t0) && al_equal(head(t0), "fn"))) {
+    return "fn";
+  } else {
+    return 0n;
+  }
+}
+
+/** Mono union code of a generic term (members of `("or" ...)` and `("?" x)` flattened, `nil` kept). */
+export function xaNtGcode(t0: unknown, dyn: unknown, st: unknown): unknown {
+  const d = xaGtypDeref(t0, head(dyn));
+  if ((pairp(d) && al_equal(head(d), "?"))) {
+    return cons(sym("or"), cons("nil", xaNtGcodeList([nth(1n, d)], dyn, st, null)));
+  } else if ((pairp(d) && al_equal(head(d), "or"))) {
+    return cons(sym("or"), xaNtGcodeList(tail(d), dyn, st, null));
+  } else {
+    return xaNtGmemberCode(d, st);
+  }
+}
+
+/** Member codes of a list of generic terms, flattening nested unions. */
+export function xaNtGcodeList(ts: unknown, dyn: unknown, st: unknown, acc: unknown): unknown {
+  if ((pairp(ts) === null)) {
+    return reverse(acc);
+  } else {
+    const c = xaNtGcode(head(ts), dyn, st);
+    return xaNtGcodeList(tail(ts), dyn, st, ((pairp(c) && al_eq(head(c), sym("or"))) ? xaRevPrepend(tail(c), acc) : cons(c, acc)));
+  }
+}
+
+/** Generic-checker newtype rules for one builtin or user call: nominal equality and `<n>-p` admissibility. */
+export function xaNtGchkCall(hn: unknown, argc: unknown, arg_vals: unknown, state: unknown, dyn: unknown): unknown {
+  const st = al_vec_ref(state, 3n);
+  if (((st === null) || (xaSbHasP(" ?nt", st) === null))) {
+    return true;
+  } else if ((al_equal(argc, 2n) && al_truthy(xaNtEqOpP(hn)))) {
+    return xaNtChkEqCall(hn, xaNtGeqCode(head(arg_vals), dyn, st), xaNtGeqCode(nth(1n, arg_vals), dyn, st));
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "apply"))) {
+    return xaNtGchkApply(head(arg_vals), nth(1n, arg_vals), state, dyn);
+  } else if (((argc > 0n) && al_truthy(xaNtCollOpP(hn)) && (xaSbHasP((" ?gfn:" + hn), st) === null))) {
+    return xaNtChkCollCall(hn, xaNtGcode(head(arg_vals), dyn, st), st);
+  } else if ((al_equal(argc, 1n) && (!(xaNtPredName(hn, st) === null)))) {
+    const c = xaNtGcode(head(arg_vals), dyn, st);
+    return xaNtChkPredCall(xaNtPredName(hn, st), ((pairp(c) && al_truthy(member(0n, tail(c)))) ? 0n : c), st);
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Message 18 for `(apply f xs)`: an argument list whose element type is unknown cannot feed a refined newtype
+ * parameter of `f`.
+ */
+export function xaNtGchkApply(ft: unknown, lt: unknown, state: unknown, dyn: unknown): unknown {
+  const df = xaGtypDeref(ft, head(dyn));
+  const dl = xaGtypDeref(lt, head(dyn));
+  const el = (
+    (pairp(dl) && al_equal(head(dl), "g") && pairp(tail(tail(dl))) && pairp(nth(2n, dl)))
+      ? head(nth(2n, dl))
+      : null
+  );
+  if ((pairp(df) && al_equal(head(df), "fn") && pairp(tail(df)))) {
+    return xaNtGchkRefinedAll(el, nth(1n, df), state, dyn);
+  } else {
+    return true;
+  }
+}
+
+/** `xa-nt-gchk-refined` of one actual term against every expected term of a list. */
+export function xaNtGchkRefinedAll(ta: unknown, exps: unknown, state: unknown, dyn: unknown): unknown {
+  if ((pairp(exps) === null)) {
+    return true;
+  } else {
+    const _r = xaNtGchkRefined(ta, head(exps), state, dyn);
+    return xaNtGchkRefinedAll(ta, tail(exps), state, dyn);
+  }
+}
+
+/**
+ * Equality view of a generic term: an applied newtype with ground arguments keeps them (`(id user)` and
+ * `(id order)` are different identities), everything else is `xa-nt-gcode`.
+ */
+export function xaNtGeqCode(t0: unknown, dyn: unknown, st: unknown): unknown {
+  const d = xaGtypDeref(t0, head(dyn));
+  if ((pairp(d) &&
+    al_equal(head(d), "g") &&
+    stringp(nth(1n, d)) &&
+    pairp(tail(tail(d))) &&
+    pairp(nth(2n, d)) &&
+    (!(xaNtRep(nth(1n, d), st) === null)))) {
+    const f = xaGtypFmtEval(d, head(dyn), null);
+    const c = xaNtCode(nth(1n, d), st);
+    if (((stringFind(f, "?", 0n) >= 0n) || (stringFind(f, "any", 0n) >= 0n))) {
+      return c;
+    } else {
+      return ("nt:" + (xaNtStripStructPfx(f, "") + al_sub(c, (al_len(c) - 2n), al_len(c))));
+    }
+  } else {
+    return xaNtGcode(t0, dyn, st);
+  }
+}
+
+/** Display text with every `struct:` prefix removed. */
+export function xaNtStripStructPfx(s: unknown, acc: unknown): unknown {
+  const i = stringFind(s, "struct:", 0n);
+  if ((i < 0n)) {
+    return (acc + s);
+  } else {
+    return xaNtStripStructPfx(al_sub(s, (i + 7n), al_len(s)), (acc + al_sub(s, 0n, i)));
+  }
+}
+
+/** Generic term of a cast's quoted raw type. */
+export function xaNtGcastTerm(args: unknown, state: unknown): unknown {
+  return xaGtypRawEval(xaNtCastType(args), null, al_vec_ref(state, 3n), null);
+}
+
+/** True for the internal unique wrapper `(__xa_ntu RawNominal BaseBang)`. */
+export function xaNtNtuP(t0: unknown): unknown {
+  return (
+    pairp(t0) &&
+    (
+      symbolp(head(t0)) &&
+      (
+        al_bool((!(head(t0) === null))) &&
+        (al_equal(al_str(head(t0)), "__xa_ntu") && (pairp(tail(t0)) && pairp(tail(tail(t0)))))
+      )
+    )
+  );
+}
+
+/** True for the internal borrow wrapper `(__xa_ntb RawNominal BaseAmp)`. */
+export function xaNtNtbP(t0: unknown): unknown {
+  return (
+    pairp(t0) &&
+    (
+      symbolp(head(t0)) &&
+      (
+        al_bool((!(head(t0) === null))) &&
+        (al_equal(al_str(head(t0)), "__xa_ntb") && (pairp(tail(t0)) && pairp(tail(tail(t0)))))
+      )
+    )
+  );
+}
+
+/** The `&` spelling of an FBIP `!` base (`(!vec i64)` -> `(&vec i64)`, `!strbuf` -> `&strbuf`). */
+export function xaNtAmpOf(b: unknown): unknown {
+  const h = (pairp(b) ? head(b) : b);
+  const a = stringToSymbol(("&" + al_sub(al_str(h), 1n, al_len(al_str(h)))));
+  if (pairp(b)) {
+    return cons(a, tail(b));
+  } else {
+    return a;
+  }
+}
+
+/**
+ * Rewrites one newtype reference `raw` (symbol or application of newtype `n`) under prefix `pfx`
+ * (`""`, `"!"` or `"&"`), raising messages 14 and 15 for a newtype whose base has no unique form.
+ */
+export function xaNtRwRef(n: unknown, raw: unknown, pfx: unknown, stbl: unknown): unknown {
+  const rep = xaNtRep(n, stbl);
+  const aff = (pairp(rep) ? nth(2n, rep) : null);
+  if ((al_equal(pfx, "!") && (aff === null))) {
+    throw new Error(("Type error: !" + (n + (" is not a unique type: newtype " + (n + (" erases to " + (formatSexp(head(rep)) + ", which has no unique form")))))));
+  } else if ((al_equal(pfx, "&") && (aff === null))) {
+    throw new Error(("Type error: &" + (n + (" is not a borrow type: newtype " + (n + (" erases to " + (formatSexp(head(rep)) + ", which has no borrowed form")))))));
+  } else if ((aff === null)) {
+    return raw;
+  } else if (al_equal(pfx, "&")) {
+    return [sym("__xa_ntb"), raw, xaNtAmpOf(head(rep))];
+  } else {
+    return [sym("__xa_ntu"), raw, head(rep)];
+  }
+}
+
+/** Newtype name and prefix of a type head symbol (`Buf`, `!Buf`, `&Buf`), as `(n . pfx)`, or nil. */
+export function xaNtHeadRef(h: unknown, stbl: unknown): unknown {
+  if ((symbolp(h) && (!(h === null)))) {
+    const s = stringDowncase(al_str(h));
+    const c0 = ((al_len(s) > 1n) ? al_at(s, 0n) : 0n);
+    const pfx = (al_equal(c0, 33n) ? "!" : (al_equal(c0, 38n) ? "&" : ""));
+    const n = (al_equal(pfx, "") ? s : al_sub(s, 1n, al_len(s)));
+    if ((xaNtRep(n, stbl) === null)) {
+      return null;
+    } else {
+      return cons(n, pfx);
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Rewrites one raw type: affine and prefixed newtype references become internal wrappers; other applications
+ * are rewritten argument by argument.
+ */
+export function xaNtRwType(t0: unknown, stbl: unknown): unknown {
+  if (al_truthy(xaNtMarkerP(t0))) {
+    return t0;
+  } else if ((al_truthy(xaNtNtuP(t0)) || al_truthy(xaNtNtbP(t0)))) {
+    return t0;
+  } else if (symbolp(t0)) {
+    const r = xaNtHeadRef(t0, stbl);
+    if ((r === null)) {
+      return t0;
+    } else {
+      return xaNtRwRef(head(r), (al_equal(tail(r), "") ? t0 : stringToSymbol(head(r))), tail(r), stbl);
+    }
+  } else if ((pairp(t0) && al_truthy(xaProperListP(t0)))) {
+    const r = xaNtHeadRef(head(t0), stbl);
+    if ((r === null)) {
+      return xaNtRwTypes(t0, stbl, null);
+    } else {
+      return xaNtRwRef(head(r), (al_equal(tail(r), "") ? t0 : cons(stringToSymbol(head(r)), tail(t0))), tail(r), stbl);
+    }
+  } else {
+    return t0;
+  }
+}
+
+/** Type-rewrites each element of a type application. */
+export function xaNtRwTypes(ts: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((ts === null)) {
+    return reverse(acc);
+  } else {
+    return xaNtRwTypes(tail(ts), stbl, cons(xaNtRwType(head(ts), stbl), acc));
+  }
+}
+
+/** Rewrites the type slot of each `(name T ...)` parameter or field spec of a list. */
+export function xaNtRwParams(ps: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else if ((pairp(ps) === null)) {
+    return xaRevPrepend(acc, ps);
+  } else if ((pairp(head(ps)) && symbolp(head(head(ps))) && pairp(tail(head(ps))))) {
+    const p = head(ps);
+    return xaNtRwParams(tail(ps), stbl, cons(cons(head(p), cons(xaNtRwType(nth(1n, p), stbl), tail(tail(p)))), acc));
+  } else {
+    return xaNtRwParams(tail(ps), stbl, cons(head(ps), acc));
+  }
+}
+
+/** Rewrites a definition tail `[-> T] body...`: the return type, then the body expressions. */
+export function xaNtRwTail(rest: unknown, stbl: unknown): unknown {
+  if ((pairp(rest) && symbolp(head(rest)) && al_equal(al_str(head(rest)), "->") && pairp(tail(rest)))) {
+    return cons(head(rest), cons(xaNtRwType(nth(1n, rest), stbl), xaNtRwList(tail(tail(rest)), stbl, null)));
+  } else {
+    return xaNtRwList(rest, stbl, null);
+  }
+}
+
+/**
+ * Rewrites the typed bindings `((x T) e)` (and the legacy `(x T e)` spelling) of a `let` / `let*` and the
+ * initializers of all bindings, so an affine `((b Buf) e)` binder becomes `(__xa_ntu ...)` and is tracked as unique.
+ */
+export function xaNtRwBinds(bs: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((bs === null)) {
+    return reverse(acc);
+  } else if ((pairp(bs) === null)) {
+    return xaRevPrepend(acc, bs);
+  } else if (al_truthy(xaNtTypedBindP(head(bs)))) {
+    const b = head(bs);
+    return xaNtRwBinds(tail(bs), stbl, cons(
+      cons([head(head(b)), xaNtRwType(nth(1n, head(b)), stbl)], xaNtRwList(tail(b), stbl, null)),
+      acc
+    ));
+  } else if ((pairp(head(bs)) && al_truthy(xaProperListP(head(bs))) && al_equal(xaListLen(head(bs)), 3n))) {
+    const b = head(bs);
+    return xaNtRwBinds(tail(bs), stbl, cons([head(b), xaNtRwType(nth(1n, b), stbl), xaNtRwExpr(nth(2n, b), stbl)], acc));
+  } else if (pairp(head(bs))) {
+    return xaNtRwBinds(tail(bs), stbl, cons(xaNtRwList(head(bs), stbl, null), acc));
+  } else {
+    return xaNtRwBinds(tail(bs), stbl, cons(head(bs), acc));
+  }
+}
+
+/** True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`. */
+export function xaNtTypedBindP(b: unknown): unknown {
+  return (
+    pairp(b)
+      ? (
+        al_truthy(xaProperListP(b))
+          ? (
+            al_equal(xaListLen(b), 2n)
+              ? (
+                pairp(head(b))
+                  ? (
+                    al_truthy(xaProperListP(head(b)))
+                      ? (
+                        al_equal(xaListLen(head(b)), 2n) &&
+                        (symbolp(head(head(b))) && al_bool((!(head(head(b)) === null))))
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten. */
+export function xaNtRwExpr(e: unknown, stbl: unknown): unknown {
+  const hn = xaNtHeadName(e);
+  if ((pairp(e) === null)) {
+    return e;
+  } else if (al_truthy(xaStrIn(hn, "quote", "quasiquote"))) {
+    return e;
+  } else if ((al_truthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) &&
+    pairp(tail(e)) &&
+    pairp(tail(tail(e))))) {
+    return cons(
+      head(e),
+      cons(nth(1n, e), cons(xaNtRwParams(nth(2n, e), stbl, null), xaNtRwTail(tail(tail(tail(e))), stbl)))
+    );
+  } else if ((al_equal(hn, "lambda") && pairp(tail(e)) && al_truthy(xaProperListP(nth(1n, e))))) {
+    return cons(head(e), cons(xaNtRwParams(nth(1n, e), stbl, null), xaNtRwTail(tail(tail(e)), stbl)));
+  } else if ((al_truthy(xaStrIn(hn, "let", "let*")) && pairp(tail(e)))) {
+    return cons(head(e), cons(xaNtRwBinds(nth(1n, e), stbl, null), xaNtRwList(tail(tail(e)), stbl, null)));
+  } else if ((al_truthy(xaStrIn(hn, "struct", "defstruct")) && pairp(tail(e)) && (xaNtCarrierP(e) === null))) {
+    return cons(head(e), cons(nth(1n, e), xaNtRwParams(tail(tail(e)), stbl, null)));
+  } else if ((al_truthy(xaStrIn(hn, "data", "defdata")) && pairp(tail(e)) && al_truthy(xaProperListP(e)))) {
+    return cons(head(e), cons(nth(1n, e), xaNtRwVariants(tail(tail(e)), stbl, null)));
+  } else {
+    return xaNtRwList(e, stbl, null);
+  }
+}
+
+/** Rewrites the field types of ADT variants `(V f (g T) ...)` (bare or typed field specs, like struct fields). */
+export function xaNtRwVariants(vs: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((vs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(vs)) && al_truthy(xaProperListP(head(vs))))) {
+    return xaNtRwVariants(tail(vs), stbl, cons(cons(head(head(vs)), xaNtRwVfields(tail(head(vs)), stbl, null)), acc));
+  } else {
+    return xaNtRwVariants(tail(vs), stbl, cons(head(vs), acc));
+  }
+}
+
+/** Variant field entries: typed `(f T)` entries like struct fields, and positional `!N` / `&N` type symbols. */
+export function xaNtRwVfields(fs: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((pairp(fs) === null)) {
+    return xaRevPrepend(acc, fs);
+  } else if ((symbolp(head(fs)) &&
+    (!(head(fs) === null)) &&
+    (al_len(al_str(head(fs))) > 1n) &&
+    (al_equal(al_at(al_str(head(fs)), 0n), 33n) || al_equal(al_at(al_str(head(fs)), 0n), 38n)))) {
+    return xaNtRwVfields(tail(fs), stbl, cons(xaNtRwType(head(fs), stbl), acc));
+  } else {
+    return xaNtRwVfields(tail(fs), stbl, cons(head(xaNtRwParams([head(fs)], stbl, null)), acc));
+  }
+}
+
+/** Rewrites each form of a list, keeping an improper tail. */
+export function xaNtRwList(xs: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(xs) === null)) {
+    return xaRevPrepend(acc, xs);
+  } else {
+    return xaNtRwList(tail(xs), stbl, cons(xaNtRwExpr(head(xs), stbl), acc));
+  }
+}
+
+/** Rewrites `!N`, `&N` and bare affine `N` in every type slot after newtype collection (fast no-op without newtypes). */
+export function xaNtRwForms(forms: unknown, stbl: unknown): unknown {
+  if ((xaSbHasP(" ?nt", stbl) === null)) {
+    return forms;
+  } else {
+    return xaNtRwList(forms, stbl, null);
+  }
+}
+
+/** Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil. */
+export function xaNtAffineAccName(hn: unknown, ns: unknown, st: unknown): unknown {
+  if ((ns === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const n = head(ns);
+    const m = xaSbGetVal((" ?ntmeta:" + n), st);
+    const rep = xaNtRep(n, st);
+    return (
+      pairp(rep)
+        ? (al_truthy(nth(2n, rep)) ? (pairp(m) && al_equal(hn, (n + ("-" + nth(4n, m))))) : null)
+        : null
+    );
+  })())) {
+    return head(ns);
+  } else {
+    return xaNtAffineAccName(hn, tail(ns), st);
+  }
+}
+
+/**
+ * True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
+ * builtin operand) it projects that variable in borrow mode instead of consuming it.
+ */
+export function xaNtProjCallP(a: unknown, st: unknown): unknown {
+  return (
+    pairp(a) &&
+    (
+      symbolp(head(a)) &&
+      (
+        al_bool((!(head(a) === null))) &&
+        (
+          pairp(tail(a)) &&
+          (
+            al_bool((tail(tail(a)) === null)) &&
+            (
+              symbolp(nth(1n, a)) &&
+              (
+                al_bool((!(nth(1n, a) === null))) &&
+                al_bool((!(xaNtAffineAccName(al_str(head(a)), xaSbGetVal(" ?nt_names", st), st) === null)))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project. */
+export function xaNtUnprojArgs(args: unknown, st: unknown, acc: unknown): unknown {
+  if (((st === null) || (xaSbHasP(" ?nt", st) === null))) {
+    return args;
+  } else if ((pairp(args) === null)) {
+    return xaRevPrepend(acc, args);
+  } else if (al_truthy(xaNtProjCallP(head(args), st))) {
+    return xaNtUnprojArgs(tail(args), st, cons(nth(1n, head(args)), acc));
+  } else {
+    return xaNtUnprojArgs(tail(args), st, cons(head(args), acc));
+  }
+}
+
+/**
+ * Module qualification of a `!`- or `&`-prefixed type symbol: the name after the prefix is qualified like any type
+ * name (`!buf` -> `!bufs/buf` for an imported newtype), while builtin `!vec` / `&vec` forms are kept.
+ */
+export function xaNtModRwPrefixed(texpr: unknown, tpset: unknown, env: unknown): unknown {
+  const s = al_str(texpr);
+  const rest = al_sub(s, 1n, al_len(s));
+  const q = (
+    (al_truthy(xaTypeFbipBaseP(stringDowncase(rest))) || al_equal(stringDowncase(rest), "record"))
+      ? null
+      : xaModRwSym(stringToSymbol(rest), tpset, true, env)
+  );
+  if (((q === null) || al_equal(al_str(q), rest))) {
+    return texpr;
+  } else {
+    return stringToSymbol((al_sub(s, 0n, 1n) + al_str(q)));
+  }
+}
+

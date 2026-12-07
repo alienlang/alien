@@ -1,0 +1,624 @@
+;;; xa_eval_t21a.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) support for alien-eval.
+;;; Desugars `(newtype Hdr Base [field])` (plus `macros/newtype` and `<alias>/newtype`) into
+;;; unforgeable carriers before module expansion, enforces Section 2.10 diagnostics 1-9 and 16-17,
+;;; erases newtype runtime representations, and evaluates helpers as guarded identities.
+
+;;; ============================================================================
+;;; T21A.1 Unforgeable carrier tag and predicates
+;;; ============================================================================
+
+;; Unforgeable marker function tagging the base type of a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`.
+(def xae-t21a-ntbase-tag () nil)
+
+;; True when `x` is a carrier base wrapper `(<xae-t21a-ntbase-tag> Base)`.
+(def xae-t21a-ntbase-p (x) -> bool
+  (and (pairp x) (eq (car x) xae-t21a-ntbase-tag) (pairp (cdr x)) (null (cddr x))))
+
+;; True when a struct field-spec list `r2` is a single newtype carrier field `((field (<tag> Base)))`.
+(def xae-t21a-carrier-r2-p (r2) -> bool
+  (and (pairp r2) (null (cdr r2))
+       (let ((f0 (car r2)))
+         (and (pairp f0) (symbolp (car f0)) (not (null (car f0)))
+              (pairp (cdr f0)) (null (cddr f0))
+              (xae-t21a-ntbase-p (cadr f0))))))
+
+;; True when `args` of a `(struct ...)` form is a desugared newtype carrier `(Hdr (field (<tag> Base)))`.
+(def xae-t21a-carrier-args-p (args) -> bool
+  (and (pairp args) (xae-t21a-carrier-r2-p (cdr args))))
+
+;; True when top-level form `f` is a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`.
+(def xae-t21a-carrier-p (f) -> bool
+  (and (pairp f) (symbolp (car f)) (not (null (car f)))
+       (equal (string-downcase (str (car f))) "struct")
+       (xae-t21a-carrier-args-p (cdr f))))
+
+;; Unwrap a carrier field list `((field (<tag> Base)))` to `((field Base))` for generic struct field readers.
+(def xae-t21a-unwrap-carrier-r2 (r2)
+  (let ((f0 (car r2)))
+    (list (list (car f0) (cadr (cadr f0))))))
+
+;; Record newtype base metadata into `smap` during type prescanning when `f` is a desugared newtype carrier.
+(def xae-t21a-prescan-carrier (f (nm str) tps smap)
+  (if (not (xae-t21a-carrier-p f))
+    smap
+    (let* ((f0 (nth 2 f))
+           (field (car f0))
+           (base (cadr (cadr f0)))
+           (prev (get-or smap '__nt_names nil)))
+      (put (put smap (sym (cat "__nt_base:" nm)) (vec tps base field))
+           '__nt_names (cons nm prev)))))
+
+;;; ============================================================================
+;;; T21A.2 Byte-identical validation matching legacy lib/macros.aln (messages 1-8, 17)
+;;; ============================================================================
+
+;; Rejects non-symbols, booleans, keywords, `!`-prefixed names, reader forms, and internal prefixes.
+(def- xae-t21a-valid-sym-p (s) -> bool
+  (if (or (null (symbolp s)) (null s) (eq s t))
+    nil
+    (let* ((low (string-downcase (str s)))
+           (n (len low)))
+      (cond
+        ((fx= n 0) nil)
+        ((or (equal low "nil") (equal low "t")) nil)
+        ((or (fx= (at low 0) 58) (fx= (at low 0) 33)) nil)
+        ((or (equal low "&rest") (equal low "quote") (equal low "quasiquote")
+             (equal low "unquote") (equal low "unquote-splicing")) nil)
+        ((or (xae-str-pfx-p low "__xa_") (xae-str-pfx-p low "__xam_") (xae-str-pfx-p low "xa-std-")) nil)
+        (t t)))))
+
+;; Restricts `xae-t21a-valid-sym-p` to unqualified local binder names (no `/`).
+(def- xae-t21a-valid-binder-p (s) -> bool
+  (and (xae-t21a-valid-sym-p s) (fx< (string-find (str s) "/" 0) 0)))
+
+;; Legal user type or type-parameter identifier: excludes builtins, `_`, and declaration keywords.
+(def- xae-t21a-valid-type-ident-p (s) -> bool
+  (and (xae-t21a-valid-binder-p s)
+       (let ((low (string-downcase (str s))))
+         (or (fx>= (string-find low "|" 0) 0)
+             (fx< (string-find
+                    "|any|t|nil|_|?|or|tuple|future|i64|int|num|number|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|strbuf|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|defstruct|data|type|newtype|trait|impl|record|dyn|pack-dyn|module|import|export|"
+                    (cat "|" low "|") 0)
+                  0)))))
+
+;; Legal `!e` effect parameter in a newtype header (excludes capabilities, `!pure`, `!unique`, and FBIP bases).
+(def- xae-t21a-valid-eff-param-p (s) -> bool
+  (and (symbolp s) (not (null s)) (not (eq s t))
+       (let* ((low (string-downcase (str s)))
+              (n (len low)))
+         (and (fx> n 1) (fx= (at low 0) 33) (fx< (string-find low "/" 0) 0)
+              (let ((tail (sub low 1 n)))
+                (and (not (equal tail "pure")) (not (equal tail "unique"))
+                     (not (xae-cap-name-valid-p tail))
+                     (not (xae-type-fbip-base-p tail))
+                     (not (equal tail "record")) (not (equal tail "strbuf"))
+                     (xae-t21a-valid-binder-p (sym tail))))))))
+
+;; Legal base-type symbol: plain or qualified non-reserved symbols, or `!`-prefixed valid symbols (rejecting `!nil`, `!123`).
+(def- xae-t21a-valid-type-sym-p (s) -> bool
+  (and (symbolp s) (not (null s)) (not (eq s t))
+       (let* ((low (string-downcase (str s)))
+              (n (len low)))
+         (and (fx> n 0) (not (equal low "_"))
+              (not (fx= (at low 0) 47)) (not (fx= (at low (fx- n 1)) 47))
+              (if (fx= (at low 0) 33)
+                (and (fx> n 1)
+                     (let* ((base (sub low 1 n))
+                            (p (try-parse-lisp base)))
+                       (and (not (equal base "_"))
+                            (not (fx= (at base 0) 47))
+                            (eq (at p 0) 'ok)
+                            (equal (at p 1) (list (sym base)))
+                            (xae-t21a-valid-sym-p (sym base)))))
+                (xae-t21a-valid-sym-p s))))))
+
+;; Validates newtype header parameters and rejects duplicates (case-insensitively, including the type name).
+(def- xae-t21a-check-tparams (ps seen acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((tp (car ps))
+           (ok (or (xae-t21a-valid-type-ident-p tp) (xae-t21a-valid-eff-param-p tp)))
+           (low (if ok (string-downcase (str tp))
+                  (xae-raise (cat "newtype: invalid type parameter " (xae-format-sexp tp))))))
+      (if (has seen low)
+        (xae-raise (cat "newtype: duplicate type parameter " (xae-format-sexp tp)))
+        (xae-t21a-check-tparams (cdr ps) (put seen low t) (cons low acc))))))
+
+;; Validates a newtype header (`Name` or `(Name tp1 ...)`), returning the list of lowercased parameter names.
+(def- xae-t21a-check-hdr (hdr)
+  (cond
+    ((and (symbolp hdr) (not (null hdr)))
+     (if (xae-t21a-valid-type-ident-p hdr)
+       nil
+       (xae-raise (cat "newtype: invalid type name " (xae-format-sexp hdr)))))
+    ((and (pairp hdr) (xae-proper-list-p hdr) (xae-t21a-valid-type-ident-p (car hdr)))
+     (if (pairp (cdr hdr))
+       (xae-t21a-check-tparams (cdr hdr) (put (map) (string-downcase (str (car hdr))) t) nil)
+       (xae-raise (cat "newtype: generic type header expects at least 1 type parameter " (xae-format-sexp hdr)))))
+    (t (xae-raise (cat "newtype: invalid type header " (xae-format-sexp hdr))))))
+
+;; Raises message 17 if any symbol inside a vector length expression names a header type parameter in `tpset`.
+(def- xae-t21a-chk-len-expr (e tpset) -> bool
+  (cond
+    ((and (symbolp e) (not (null e)))
+     (let ((low (string-downcase (str e))))
+       (if (has tpset low)
+         (xae-raise (cat "newtype: length parameter " low " is not supported in a newtype header"))
+         t)))
+    ((pairp e)
+     (progn (xae-t21a-chk-len-expr (car e) tpset) (xae-t21a-chk-len-expr (cdr e) tpset)))
+    (t t)))
+
+;; Recursively scans a newtype base type for any header type parameter used as a vector length index (message 17).
+(def- xae-t21a-chk-no-len-param (ty tpset) -> bool
+  (if (not (and (pairp ty) (xae-proper-list-p ty) (symbolp (car ty)) (not (null (car ty)))))
+    t
+    (let* ((hs (xae-unbang-type-str (car ty)))
+           (args (cdr ty))
+           (n (xae-proper-list-len-loop args 0)))
+      (cond
+        ((and (or (equal hs "vec") (equal hs "vector")) (fx= n 2))
+         (progn
+           (xae-t21a-chk-no-len-param (car args) tpset)
+           (xae-t21a-chk-len-expr (cadr args) tpset)))
+        ((and (xae-typed-vec-head-p hs) (fx= n 1))
+         (xae-t21a-chk-len-expr (car args) tpset))
+        (t (xae-t21a-chk-no-len-list args tpset))))))
+
+;; Helper walking child type expressions for `xae-t21a-chk-no-len-param`.
+(def- xae-t21a-chk-no-len-list (xs tpset) -> bool
+  (if (not (pairp xs))
+    t
+    (progn (xae-t21a-chk-no-len-param (car xs) tpset) (xae-t21a-chk-no-len-list (cdr xs) tpset))))
+
+;; Validates a `(newtype Hdr Base [field])` form (messages 1-8 and 17) and emits `(struct Hdr (field (<tag> Base)))`.
+(def- xae-t21a-desugar-one (f)
+  (if (or (not (xae-proper-list-p f))
+          (not (pairp (cdr f)))
+          (not (pairp (cddr f))))
+    (xae-raise "newtype: expected (newtype Name BaseType [field-name])")
+    (let* ((hdr (cadr f))
+           (base (nth 2 f))
+           (rest (cdr (cddr f)))
+           (tps (xae-t21a-check-hdr hdr))
+           (_bt (if (or (xae-t21a-valid-type-sym-p base)
+                        (and (pairp base) (xae-proper-list-p base)
+                             (xae-t21a-valid-type-sym-p (car base)) (pairp (cdr base))))
+                  t
+                  (xae-raise (cat "newtype: invalid base type " (xae-format-sexp base)))))
+           (field (cond
+                    ((null rest) 'val)
+                    ((and (pairp rest) (null (cdr rest)))
+                     (let ((fn (car rest)))
+                       (if (and (xae-t21a-valid-binder-p fn)
+                                (not (equal (str fn) "_"))
+                                (not (equal (string-downcase (str fn)) "p")))
+                         fn
+                         (xae-raise (cat "newtype: invalid field name " (xae-format-sexp fn))))))
+                    (t (xae-raise "newtype: expected (newtype Name BaseType [field-name])"))))
+           (_nl (if (null tps) t (xae-t21a-chk-no-len-param base (xae-tparam-set tps (map))))))
+      (list 'struct hdr (list field (list xae-t21a-ntbase-tag base))))))
+
+;;; ============================================================================
+;;; T21A.3 Scope-aware desugar pass (top level, modules, macros aliases, message 9)
+;;; ============================================================================
+
+;; True when `hd` names `newtype`, `macros/newtype`, or `<alias>/newtype` for an active `macros` alias in `maliases`.
+(def- xae-t21a-newtype-head-p (hd maliases) -> bool
+  (and (symbolp hd) (not (null hd))
+       (let ((s (string-downcase (str hd))))
+         (or (equal s "newtype")
+             (and (fx> (len s) 8)
+                  (equal (sub s (fx- (len s) 8) (len s)) "/newtype")
+                  (has maliases (sub s 0 (fx- (len s) 8))))))))
+
+;; True when `forms` defines an explicit `(module macros ...)` declaration.
+(def- xae-t21a-has-macros-mod-p (forms) -> bool
+  (if (not (pairp forms))
+    nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (not (null (car f)))
+               (equal (string-downcase (str (car f))) "module")
+               (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))
+               (equal (string-downcase (str (cadr f))) "macros"))
+        t
+        (xae-t21a-has-macros-mod-p (cdr forms))))))
+
+;; Extract the `:as` alias from an `(import macros ...)` form, returning `(is-macros-import . alias-or-nil)`.
+(def- xae-t21a-parse-macros-import (f)
+  (if (and (pairp f) (symbolp (car f)) (not (null (car f)))
+           (equal (string-downcase (str (car f))) "import")
+           (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))
+           (equal (string-downcase (str (cadr f))) "macros")
+           (xae-proper-list-p f))
+    (cons t (xae-t21a-find-as-alias (cddr f)))
+    (cons nil nil)))
+
+;; Scan import option list for `:as <sym>` and return the lowercased alias string or nil.
+(def- xae-t21a-find-as-alias (opts)
+  (cond
+    ((not (pairp opts)) nil)
+    ((and (symbolp (car opts)) (not (null (car opts)))
+          (equal (string-downcase (str (car opts))) ":as")
+          (pairp (cdr opts)) (symbolp (cadr opts)) (not (null (cadr opts))))
+     (string-downcase (str (cadr opts))))
+    (t (xae-t21a-find-as-alias (cdr opts)))))
+
+;; Walk `let`/`let*`/`par-let` binding initializers (skipping binding pair heads like `(newtype 5)`) for `xae-t21a-chk-nested`.
+(def- xae-t21a-chk-nested-bnds (bnds maliases) -> bool
+  (if (not (pairp bnds))
+    t
+    (let ((b (car bnds)))
+      (progn
+        (if (and (pairp b) (pairp (cdr b)))
+          (xae-t21a-chk-nested-list (cdr b) maliases)
+          t)
+        (xae-t21a-chk-nested-bnds (cdr bnds) maliases)))))
+
+;; Reject any nested `(newtype Name Base ...)` declaration (2+ args) in expression position (message 9),
+;; while allowing binders, parameters, and 1-arg forms named `newtype`.
+(def- xae-t21a-chk-nested (e maliases) -> bool
+  (if (not (pairp e))
+    t
+    (let ((hd (car e)))
+      (cond
+        ((and (symbolp hd) (not (null hd)))
+         (let ((hn (string-downcase (str hd))))
+           (cond
+             ((or (equal hn "quote") (equal hn "quasiquote") (equal hn "__xa_vec_lit") (equal hn "defmacro")
+                  (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+              t)
+             ((and (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+                   (pairp (cdr e)) (pairp (cddr e)))
+              (xae-t21a-chk-nested-list (cdr (cddr e)) maliases))
+             ((and (equal hn "lambda") (pairp (cdr e)))
+              (xae-t21a-chk-nested-list (cddr e) maliases))
+             ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp (cdr e)))
+              (progn
+                (xae-t21a-chk-nested-bnds (cadr e) maliases)
+                (xae-t21a-chk-nested-list (cddr e) maliases)))
+             ((and (xae-t21a-newtype-head-p hd maliases) (pairp (cdr e)) (pairp (cddr e)))
+              (xae-raise "newtype: a newtype declaration is only allowed at top level or directly inside a module"))
+             (t (xae-t21a-chk-nested-list (cdr e) maliases)))))
+        (t (progn (xae-t21a-chk-nested hd maliases) (xae-t21a-chk-nested-list (cdr e) maliases)))))))
+
+;; Walk a list of sub-expressions for `xae-t21a-chk-nested`.
+(def- xae-t21a-chk-nested-list (xs maliases) -> bool
+  (if (not (pairp xs))
+    t
+    (progn (xae-t21a-chk-nested (car xs) maliases) (xae-t21a-chk-nested-list (cdr xs) maliases))))
+
+;; Desugar one scope's forms (top level or module body), returning `(values out-forms found-newtype-p)`.
+(def- xae-t21a-desugar-scope (forms maliases (has-mm bool) (in-mod bool) acc (found bool))
+  (if (not (pairp forms))
+    (values (reverse acc) found)
+    (let ((f (car forms)))
+      (cond
+        ((not (pairp f))
+         (xae-t21a-desugar-scope (cdr forms) maliases has-mm in-mod (cons f acc) found))
+        ((xae-t21a-newtype-head-p (car f) maliases)
+         (xae-t21a-desugar-scope (cdr forms) maliases has-mm in-mod
+           (cons (xae-t21a-desugar-one f) acc) t))
+        ((and (not in-mod) (symbolp (car f)) (not (null (car f)))
+              (equal (string-downcase (str (car f))) "module")
+              (pairp (cdr f)) (xae-proper-list-p f))
+         (bind (mbody mfound) (xae-t21a-desugar-scope (cddr f) (put (map) "macros" t) has-mm t nil nil)
+           (let ((mbody2 (if (and mfound (not has-mm)) (xae-t21a-strip-macros-imports mbody nil) mbody)))
+             (xae-t21a-desugar-scope (cdr forms) maliases has-mm in-mod
+               (cons (cons (car f) (cons (cadr f) mbody2)) acc) (or found mfound)))))
+        (t
+         (let ((mi (xae-t21a-parse-macros-import f)))
+           (if (car mi)
+             (let ((ma2 (if (null (cdr mi)) maliases (put maliases (cdr mi) t))))
+               (xae-t21a-desugar-scope (cdr forms) ma2 has-mm in-mod (cons f acc) found))
+             (progn
+               (xae-t21a-chk-nested f maliases)
+               (xae-t21a-desugar-scope (cdr forms) maliases has-mm in-mod (cons f acc) found)))))))))
+
+;; Drop synthetic `(import macros ...)` directives when no `(module macros ...)` is defined and newtype was used.
+(def- xae-t21a-strip-macros-imports (forms acc)
+  (if (not (pairp forms))
+    (reverse acc)
+    (let ((mi (xae-t21a-parse-macros-import (car forms))))
+      (xae-t21a-strip-macros-imports (cdr forms) (if (car mi) acc (cons (car forms) acc))))))
+
+;; Entry point called by `xae-eval-program` to desugar compiler-native `newtype` declarations across top level and modules.
+(def xae-t21a-desugar-forms (forms)
+  (let ((has-mm (xae-t21a-has-macros-mod-p forms)))
+    (bind (out found) (xae-t21a-desugar-scope forms (put (map) "macros" t) has-mm nil nil nil)
+      (if (and found (not has-mm))
+        (xae-t21a-strip-macros-imports out nil)
+        out))))
+
+;;; ============================================================================
+;;; T21A.4 Cycle detection (message 16), representation erasure, and runtime helpers
+;;; ============================================================================
+
+;; Extract the base target newtype name of `ty` (unwrapping refinements, `!`, and type aliases), or nil if non-newtype.
+(def- xae-t21a-base-target (ty tpset smap (depth i64))
+  (cond
+    ((fx> depth 32) nil)
+    ((and (symbolp ty) (not (null ty)))
+     (let ((s (xae-unbang-type-str ty)))
+       (cond
+         ((has tpset s) nil)
+         ((has smap (sym (cat "__nt_base:" s))) s)
+         ((not (null (xae-lookup-alias s smap)))
+          (let ((ar (xae-lookup-alias s smap)))
+            (if (null (at ar 0)) (xae-t21a-base-target (at ar 1) (map) smap (fx+ depth 1)) nil)))
+         (t nil))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+     (let ((hs (xae-unbang-type-str (car ty))))
+       (cond
+         ((has smap (sym (cat "__nt_base:" hs))) hs)
+         ((xae-t12-refine-p ty smap tpset) (xae-t21a-base-target (car ty) tpset smap (fx+ depth 1)))
+         ((not (null (xae-lookup-alias hs smap)))
+          (let ((ar (xae-lookup-alias hs smap)))
+            (xae-t21a-base-target (at ar 1) (xae-tparam-set (at ar 0) (map)) smap (fx+ depth 1))))
+         (t nil))))
+    (t nil)))
+
+;; Slice an ordered cycle path starting at `target`, returning `("a" "b" ... "a")`.
+(def- xae-t21a-cycle-slice ((path xae-str-list) (target str)) -> xae-str-list
+  (cond
+    ((not (pairp path)) (list target))
+    ((equal (car path) target) (append path (list target)))
+    (t (xae-t21a-cycle-slice (cdr path) target))))
+
+;; True when `target` already appears in `path`.
+(def- xae-t21a-in-path-p ((path xae-str-list) (target str)) -> bool
+  (and (pairp path) (or (equal (car path) target) (xae-t21a-in-path-p (cdr path) target))))
+
+;; Follow newtype base links from `nm`, raising message 16 on any cycle.
+(def- xae-t21a-check-one-cycle ((nm str) (path xae-str-list) smap) -> bool
+  (let ((rec (get smap (sym (cat "__nt_base:" nm)))))
+    (if (null rec)
+      t
+      (let* ((tpset (xae-tparam-set (at rec 0) (map)))
+             (nxt (xae-t21a-base-target (at rec 1) tpset smap 0)))
+        (cond
+          ((null nxt) t)
+          ((xae-t21a-in-path-p path nxt)
+           (xae-raise (cat "newtype: cyclic newtype definition "
+                           (string-join (xae-t21a-cycle-slice path nxt) " -> "))))
+          (t (xae-t21a-check-one-cycle nxt (append path (list nxt)) smap)))))))
+
+;; True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype).
+(def- xae-t21a-base-affine-p (ty tpset smap (depth i64)) -> bool
+  (cond
+    ((fx> depth 32) nil)
+    ((and (symbolp ty) (not (null ty)))
+     (or (xae-sym-bang-p ty)
+         (let ((s (string-downcase (str ty))))
+           (if (has tpset s)
+             nil
+             (let ((rec (get smap (sym (cat "__nt_base:" s)))))
+               (if (null rec) nil
+                 (xae-t21a-base-affine-p (at rec 1) (xae-tparam-set (at rec 0) (map)) smap (fx+ depth 1))))))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+     (or (xae-sym-bang-p (car ty))
+       (let* ((hs (string-downcase (str (car ty))))
+              (rec (get smap (sym (cat "__nt_base:" hs)))))
+         (if (null rec) nil
+           (xae-t21a-base-affine-p (at rec 1) (xae-tparam-set (at rec 0) (map)) smap (fx+ depth 1))))))
+    (t nil)))
+
+;; Compute and memoize the erased runtime descriptor `__nt_erased:<nm>` for one newtype (after cycle checks).
+(def- xae-t21a-erase-one ((nm str) smap)
+  (let ((ek (sym (cat "__nt_erased:" nm))))
+    (if (has smap ek)
+      smap
+      (let ((rec (get smap (sym (cat "__nt_base:" nm)))))
+        (if (null rec)
+          smap
+          (let* ((tpset (xae-tparam-set (at rec 0) (map)))
+                 (base (at rec 1))
+                 (nxt (xae-t21a-base-target base tpset smap 0))
+                 (sm1 (if (null nxt) smap (xae-t21a-erase-one nxt smap)))
+                 (pt (xae-norm-type base tpset sm1))
+                 (aff (xae-t21a-base-affine-p base tpset sm1 0)))
+            (put (put sm1 ek pt) (sym (cat "__nt_affine:" nm)) aff)))))))
+
+;; Check all prescanned newtypes for cycles (message 16) and populate `__nt_erased:<n>` and `__nt_affine:<n>`.
+(def xae-t21a-finalize-prescan (nt-names smap)
+  (if (null nt-names)
+    smap
+    (let ((_chk (xae-t21a-check-cycles-all nt-names smap)))
+      (xae-t21a-erase-all nt-names smap))))
+
+;; Helper running cycle detection over all prescanned newtype names.
+(def- xae-t21a-check-cycles-all (nms smap) -> bool
+  (if (not (pairp nms))
+    t
+    (progn
+      (xae-t21a-check-one-cycle (car nms) (list (car nms)) smap)
+      (xae-t21a-check-cycles-all (cdr nms) smap))))
+
+;; Helper computing erased runtime descriptors for all prescanned newtype names.
+(def- xae-t21a-erase-all (nms smap)
+  (if (not (pairp nms))
+    smap
+    (xae-t21a-erase-all (cdr nms) (xae-t21a-erase-one (car nms) smap))))
+
+;; True when `x` is a `&`-prefixed borrow type symbol (`&Buf`, `&Ids`), excluding `&rest` and `&open`.
+(def xae-t21a-sym-amp-p (x) -> bool
+  (and (symbolp x) (not (null x))
+       (let ((s (string-downcase (str x))))
+         (and (fx> (len s) 1) (fx= (at s 0) 38) (not (equal s "&rest")) (not (equal s "&open"))))))
+
+;; True when `hd` is a `!`- or `&`-prefixed symbol whose tail names a declared newtype in `smap`.
+(def xae-t21a-qual-nt-head-p (hd smap) -> bool
+  (and (or (xae-sym-bang-p hd) (xae-t21a-sym-amp-p hd))
+       (let ((s (string-downcase (str hd))))
+         (and (fx> (len s) 1) (has smap (sym (cat "__nt_erased:" (sub s 1 (len s)))))))))
+
+;; Human-readable erased base name of declared newtype `nm` in `smap` for diagnostics 14 and 15.
+(def xae-t21a-erased-name ((nm str) smap) -> str
+  (let ((pt (get smap (sym (cat "__nt_erased:" nm)))))
+    (cond
+      ((equal pt 1) "i64")
+      ((equal pt 0) "any")
+      ((pairp pt)
+       (cond
+         ((xae-or-pt-p pt) "or")
+         ((xae-opt-pt-p pt) "?")
+         (t (str (car pt)))))
+      ((stringp pt)
+       (cond
+         ((xae-str-pfx-p pt "opt:") (cat "(? " (sub pt 4 (len pt)) ")"))
+         ((xae-str-pfx-p pt "tup:") "tuple")
+         ((xae-str-pfx-p pt "sym:") (cat "'" (sub pt 4 (len pt))))
+         (t pt)))
+      (t "any"))))
+
+;; Raise diagnostic 14 (`!N`) or 15 (`&N`) when newtype `tail` does not erase to an FBIP container base.
+(def- xae-t21a-raise-bad-qual ((is-amp bool) (tail str) smap)
+  (let ((bn (xae-t21a-erased-name tail smap)))
+    (if is-amp
+      (xae-raise (cat "Type error: &" tail " is not a borrow type: newtype " tail " erases to " bn ", which has no borrowed form"))
+      (xae-raise (cat "Type error: !" tail " is not a unique type: newtype " tail " erases to " bn ", which has no unique form")))))
+
+;; Validate a bare `!N` or `&N` newtype annotation, enforcing FBIP base eligibility, top-level placement, and 0-arity.
+(def xae-t21a-validate-qual-sym ((is-amp bool) (tail str) smap intarg) -> bool
+  (cond
+    ((and (not is-amp) intarg) (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
+    ((and is-amp intarg) (xae-raise (cat "Type error: unknown type &" tail)))
+    ((not (xae-t21a-bang-nt-ok-p tail smap)) (xae-t21a-raise-bad-qual is-amp tail smap))
+    (t
+     (let ((ar (xae-lookup-tdecl-arity tail smap)))
+       (if (and (not (null ar)) (fx= ar 0))
+         t
+         (xae-raise (cat "Type error: type " tail " expects " (str ar)
+                         (if (fx= ar 1) " type argument, got 0" " type arguments, got 0"))))))))
+
+;; Validate a parameterized `(!N a ...)` or `(&N a ...)` newtype annotation, enforcing FBIP base, arity, and args.
+(def xae-t21a-validate-qual-app ((is-amp bool) (tail str) args smap tpset effset intarg) -> bool
+  (cond
+    ((and (not is-amp) intarg) (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
+    ((and is-amp intarg) (xae-raise (cat "Type error: unknown parameterized type &" tail)))
+    ((not (xae-t21a-bang-nt-ok-p tail smap)) (xae-t21a-raise-bad-qual is-amp tail smap))
+    (t
+     (let ((ar (xae-lookup-tdecl-arity tail smap))
+           (n (xae-proper-list-len-loop args 0)))
+       (if (or (null ar) (not (fx= n ar)))
+         (xae-raise (cat "Type error: type " tail " expects " (str ar)
+                         (if (fx= ar 1) " type argument, got " " type arguments, got ") (str n)))
+         (xae-validate-targ-list-pos args (xae-lookup-tdecl-params tail smap) nil tail smap tpset effset))))))
+
+;; Rewrite a `!`- or `&`-prefixed type symbol inside a module, qualifying non-builtin user newtype names.
+(def xae-t21a-mod-rw-qual-sym (texpr tpset env)
+  (let* ((s (str texpr))
+         (low (string-downcase s))
+         (n (len s)))
+    (if (or (fx<= n 1) (has tpset low))
+      texpr
+      (let* ((pfx (sub s 0 1))
+             (tail (sub s 1 n))
+             (tlow (sub low 1 n)))
+        (if (or (xae-type-fbip-base-p tlow) (equal tlow "record") (equal tlow "strbuf")
+                (equal tlow "rest") (equal tlow "open") (equal tlow "pure")
+                (xae-cap-name-valid-p tlow))
+          texpr
+          (let ((rw (xae-mod-rw-sym (sym tail) tpset t env)))
+            (if (equal (string-downcase (str rw)) tlow)
+              texpr
+              (sym (cat pfx (str rw))))))))))
+
+;; Extract a let/let* typed binding variable while permitting `!N` / `(!N ...)` newtypes validated by `smap`.
+(def xae-t21a-extract-bind-lhs (lhs smap)
+  (cond
+    ((symbolp lhs) lhs)
+    ((and (pairp lhs) (symbolp (car lhs)) (pairp (cdr lhs)) (null (cddr lhs)))
+     (let ((ty (cadr lhs)))
+       (if (or (and (symbolp ty) (xae-t21a-qual-nt-head-p ty smap))
+               (and (pairp ty) (symbolp (car ty)) (xae-t21a-qual-nt-head-p (car ty) smap)))
+         (car lhs)
+         (xae-extract-bind-lhs lhs))))
+    (t nil)))
+
+;; True when `s` (without leading `!`) names a declared newtype whose erased base is an FBIP container type.
+(def xae-t21a-bang-nt-ok-p ((s str) smap) -> bool
+  (if (not (has smap (sym (cat "__nt_erased:" s))))
+    nil
+    (let ((pt (get smap (sym (cat "__nt_erased:" s)))))
+      (and (stringp pt)
+           (or (xae-type-fbip-base-p pt) (equal pt "strbuf") (xae-str-pfx-p pt "rec:")
+               (xae-str-pfx-p pt "vecn:") (xae-str-pfx-p pt "i64vn:") (xae-str-pfx-p pt "f64vn:")
+               (xae-str-pfx-p pt "f32vn:") (xae-str-pfx-p pt "i32vn:") (xae-str-pfx-p pt "u8vn:"))))))
+
+;; True when lowercase name `low` is a declared newtype in `smap`.
+(def xae-t21a-is-newtype-p ((low str) smap) -> bool
+  (has smap (sym (cat "__nt_erased:" low))))
+
+;; Evaluates a type-pattern runtime test `(: p N)` for declared newtype `low` using its erased base representation
+;; (strict `bool` matching `xae-t18-leaf-test`, `t` when base erases to `any`, else `xae-type-ok-p`).
+(def xae-t21a-type-pat-test ((low str) val smap) -> bool
+  (let ((pt (get smap (sym (cat "__nt_erased:" low)))))
+    (cond
+      ((or (equal pt "bool") (equal pt "opt:bool")) (or (eq val t) (null val)))
+      (t (xae-type-ok-p pt val smap)))))
+
+;; Internal evaluator form `(__xae_b_nt_ok_p base-pt expr)` implementing `<n>-p` as the base representation test.
+(def xae-t21a-eval-nt-ok-p (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (bind (v ng1) (xae-eval-nt-d (cadr args) lenv genv d)
+    (values (xae-type-ok-p (car args) v (xae-genv-structs ng1)) ng1)))
+
+;; Evaluates a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`, binding erased guarded identity helpers.
+(def xae-t21a-eval-newtype (args genv)
+  (let* ((hinfo (xae-parse-type-hdr (car args) "Struct error"))
+         (nstr (at hinfo 0))
+         (_dchk (xae-chk-struct-redecl nstr (xae-genv-structs genv)))
+         (ntparams (at hinfo 1))
+         (tparams (at hinfo 2))
+         (tpset (xae-tparam-set tparams (map)))
+         (sname (sym nstr))
+         (f0 (cadr args))
+         (field-sym (car f0))
+         (fstr (string-downcase (str field-sym)))
+         (base (cadr (cadr f0)))
+         (smap (xae-genv-structs genv))
+         (smap0 (xae-smap-add-all-tparams
+                  (put (put (put smap (sym (cat "__typ_decl:" nstr)) ntparams)
+                            (sym (cat "__typ_params:" nstr)) tparams)
+                       (sym (cat "__stype:" nstr)) t)
+                  tparams))
+         (raw-fields (list (list field-sym base)))
+         (_vbase (xae-strip-param-types raw-fields "newtype" smap0 tpset))
+         (base-pt (if (has smap0 (sym (cat "__nt_erased:" nstr)))
+                    (get smap0 (sym (cat "__nt_erased:" nstr)))
+                    (xae-norm-type base tpset smap0)))
+         (is-aff (get-or smap0 (sym (cat "__nt_affine:" nstr))
+                   (xae-t21a-base-affine-p base tpset smap0 0)))
+         (freqs (xae-t12-field-reqs raw-fields (list field-sym) smap0 tpset))
+         (fupds (xae-t12-field-upd-reqs raw-fields smap0 tpset))
+         (fens (xae-t12-preds-for base smap0 tpset 'result))
+         (tsc (xae-t12-tscope tpset))
+         (mp (xae-split-mod-prefix nstr))
+         (mksym (sym (cat (car mp) "make-" (cdr mp))))
+         (accsym (sym (cat nstr "-" fstr)))
+         (updsym (sym (cat nstr "-with-" fstr)))
+         (predsym (sym (cat nstr "-p")))
+         (_rm (xae-chk-reserved-name mksym))
+         (_ra (xae-chk-reserved-name accsym))
+         (_ru (xae-chk-reserved-name updsym))
+         (_rp (xae-chk-reserved-name predsym))
+         (g1 (xae-genv-with-structs genv smap0))
+         (g2 (xae-env-define-global mksym
+               (xae-make-clo-t (list field-sym) (list field-sym) tsc g1 (str mksym)
+                 freqs nil nil (xae-opt-pts (list base-pt)) nil)
+               g1))
+         (g3 (xae-env-define-global accsym
+               (xae-make-clo-t '(__xa_sv) '(__xa_sv) tsc g2 (str accsym)
+                 nil fens nil (xae-opt-pts (list base-pt)) nil)
+               g2))
+         (g4 (xae-env-define-global updsym
+               (xae-make-clo-t '(__xa_sv __xa_snv) '(__xa_snv) tsc g3 (str updsym)
+                 (if (pairp fupds) (car fupds) nil) nil nil
+                 (xae-opt-pts (list base-pt base-pt)) nil)
+               g3))
+         (g5 (if is-aff
+               g4
+               (xae-env-define-global predsym
+                 (xae-make-clo '(v) (list (list '__xae_b_nt_ok_p base-pt 'v)) nil g4 (str predsym))
+                 g4))))
+    (values sname g5)))

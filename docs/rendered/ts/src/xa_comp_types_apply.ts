@@ -1194,6 +1194,7 @@ function xaGtypApcvPlain(hn: unknown, args_orig: unknown, arg_vals: unknown, env
       ? xaGtypChkStrictLamArgs(args_orig, ptypes, state, dyn)
       : true
   );
+  const _nt = xaNtGchkCall(hn, argc, arg_vals, state, dyn);
   const dyn1 = (al_truthy(xaGtypGenPredCallP(hn, argc, state)) ? dyn : ((al_truthy(hasf) && (argc === par) && ((fnent === null) || (al_at(fnent, 4n) === null))) ? (() => {
     const la = (
       ((fnent === null) || al_truthy(al_at(fnent, 3n)))
@@ -1331,8 +1332,11 @@ function xaGtypApcvGenCheck(hn: unknown, args_orig: unknown, arg_vals: unknown, 
 function xaGtypApcvBi(hn: unknown, args_orig: unknown, arg_vals: unknown, env: unknown, state: unknown, dyn: unknown, argc: unknown): unknown {
   const hn_2 = xaBiName(hn);
   const _dop = xaTrdynBiOpaque(hn_2, arg_vals, state, dyn);
-  const fastBi = xaGtypApcvFastBi(hn_2, argc, arg_vals, state);
-  if ((!(al_eq(fastBi, sym("slow"))))) {
+  const _nte = xaNtGchkCall(hn_2, argc, arg_vals, state, dyn);
+  const fastBi = (al_truthy(xaNtCastHeadP(hn_2)) ? sym("slow") : xaGtypApcvFastBi(hn_2, argc, arg_vals, state));
+  if (al_truthy(xaNtCastHeadP(hn_2))) {
+    return cons(xaNtGcastTerm(args_orig, state), dyn);
+  } else if ((!(al_eq(fastBi, sym("slow"))))) {
     return cons(fastBi, dyn);
   } else if ((al_equal(hn_2, "error") || al_equal(hn_2, "__xa_contract_fail"))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);

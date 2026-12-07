@@ -1459,7 +1459,8 @@
                  (bad-ns (xat-append-list (xat-check-ns-loop names nil)
                                           (xat-check-type-ns-loop tnames nil)))
                  (bor-g (xat-phase0-t21-selfcheck raw-forms))
-                 (t18g (or (xat-phase0-t18c-guard-selfcheck) (xat-phase0-t18c-borrow-guard raw-forms))))
+                 (t18g (or (xat-phase0-t18c-guard-selfcheck) (xat-phase0-t18c-borrow-guard raw-forms)
+                           (xat-phase0-t21a-guard raw-forms))))
             (cond
               (bor-g (cat "Phase 0 linear length source guard: " bor-g))
               (t18g (cat "Phase 0 Wave-T18 borrow source guard: " t18g))

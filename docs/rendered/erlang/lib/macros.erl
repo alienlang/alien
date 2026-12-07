@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
 -module(macros).
 -export([]).
 
@@ -267,7 +267,7 @@ valid_fn_sym_p(S) ->
             ((not (Low =:= "_")) andalso
                 ((string_find(Low, "|", 0) >= 0) orelse
                     (string_find(
-                        "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+                        "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/do-with|",
                         ("|" ++ (Low ++ "|")),
                         0
                     ) < 0)))
@@ -375,112 +375,6 @@ expand_and_let(Bnds, Body) ->
                 true -> al_car(al_cdr(B));
                 false -> ['let', [B], ['if', Var, expand_and_let(Rem, Body), nil]]
             end
-    end.
-
-%% Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
-% local
-valid_type_ident_p(S) ->
-    case al_truthy(valid_binder_p(S)) of
-        true ->
-            begin
-                Low = string:lowercase(al_str(S)),
-                ((string_find(Low, "|", 0) >= 0) orelse
-                    (string_find(
-                        "|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
-                        ("|" ++ (Low ++ "|")),
-                        0
-                    ) < 0))
-            end;
-        false -> nil
-    end.
-
-%% Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
-% local
-check_newtype_tparams(Ps, Seen) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> true;
-        false ->
-            Tp = al_car(Ps),
-            Low = case al_truthy(valid_type_ident_p(Tp)) of
-                true -> string:lowercase(al_str(Tp));
-                false -> error(("newtype: invalid type parameter " ++ format_sexp(Tp)))
-            end,
-            case al_truthy(member(Low, Seen)) of
-                true -> error(("newtype: duplicate type parameter " ++ format_sexp(Tp)));
-                false -> check_newtype_tparams(al_cdr(Ps), al_cons(Low, Seen))
-            end
-    end.
-
-%% Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params.
-% local
-check_newtype_hdr(Hdr) ->
-    case is_atom(Hdr) of
-        true -> case al_truthy(valid_type_ident_p(Hdr)) of
-            true -> true;
-            false -> error(("newtype: invalid type name " ++ format_sexp(Hdr)))
-        end;
-        false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso
-            al_truthy(proper_list_p(Hdr)) andalso
-            al_truthy(valid_type_ident_p(al_car(Hdr)))) of
-            true -> case al_pairp(al_cdr(Hdr)) of
-                true -> check_newtype_tparams(al_cdr(Hdr), [string:lowercase(al_str(al_car(Hdr)))]);
-                false -> error(("newtype: generic type header expects at least 1 type parameter " ++ format_sexp(Hdr)))
-            end;
-            false -> error(("newtype: invalid type header " ++ format_sexp(Hdr)))
-        end
-    end.
-
-%% Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
-% local
-valid_type_sym_p(S) ->
-    case is_atom(S) of
-        true ->
-            begin
-                Low = string:lowercase(al_str(S)),
-                N = al_len(Low),
-                case (N > 0) of
-                    true ->
-                        case (not (Low =:= "_")) of
-                            true ->
-                                case (not (al_at(Low, 0) == 47)) of
-                                    true ->
-                                        case (not (al_at(Low, (N - 1)) == 47)) of
-                                            true ->
-                                                case (al_at(Low, 0) == 33) of
-                                                    true ->
-                                                        case (N > 1) of
-                                                            true ->
-                                                                begin
-                                                                    Base = al_sub(Low, 1, N),
-                                                                    P = al_try_parse_lisp(Base),
-                                                                    case (not (Base =:= "_")) of
-                                                                        true ->
-                                                                            case (not (al_at(Base, 0) == 47)) of
-                                                                                true ->
-                                                                                    case (al_at(P, 0) =:= ok) of
-                                                                                        true ->
-                                                                                            case (al_at(P, 1) =:= [al_sym(Base)]) of true -> valid_sym_p(al_sym(Base)); false -> nil end;
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end
-                                                                end;
-                                                            false -> nil
-                                                        end;
-                                                    false -> valid_sym_p(S)
-                                                end;
-                                            false -> nil
-                                        end;
-                                    false -> nil
-                                end;
-                            false -> nil
-                        end;
-                    false -> nil
-                end
-            end;
-        false -> nil
     end.
 
 %% Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
@@ -652,34 +546,6 @@ let_some(Arg1, Rest) ->
     P = parse_adt_let(Arg1, Rest, "result/Some", "result/None", "let-some"),
     expand_let_some(al_nth(2, P), al_nth(3, P), 'o#', 0, al_nth(0, P), al_nth(1, P)).
 
-%% Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
-%% write (struct Name ((field BaseType))) directly since modules expand before user macros).
-% @macro
-newtype(Hdr, BaseType, Rest) ->
-    _H = check_newtype_hdr(Hdr),
-    _T = case (al_truthy(valid_type_sym_p(BaseType)) orelse
-        ((is_list(BaseType) andalso BaseType =/= []) andalso
-            al_truthy(proper_list_p(BaseType)) andalso
-            al_truthy(valid_type_sym_p(al_car(BaseType))) andalso
-            al_pairp(al_cdr(BaseType)))) of
-        true -> true;
-        false -> error(("newtype: invalid base type " ++ format_sexp(BaseType)))
-    end,
-    Field = case (Rest =:= nil orelse Rest =:= []) of
-        true -> val;
-        false -> case ((is_list(Rest) andalso Rest =/= []) andalso al_null(al_cdr(Rest))) of
-            true -> F = al_car(Rest),
-            case (al_truthy(valid_binder_p(F)) andalso
-                (not (al_str(F) =:= "_")) andalso
-                (not (string:lowercase(al_str(F)) =:= "p"))) of
-                true -> F;
-                false -> error(("newtype: invalid field name " ++ format_sexp(F)))
-            end;
-            false -> error("newtype: expected (newtype Name BaseType [field-name])")
-        end
-    end,
-    [struct, Hdr, [[Field, BaseType]]].
-
 %% Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
 %% direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
 % @macro
@@ -734,17 +600,11 @@ al_at(L, I) when is_list(L) ->
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
 
-al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
-al_try_parse_lisp(_) -> erlang:error(badarg).
-
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
-
-al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
-al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

@@ -279,6 +279,21 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 						alValues(true, []any{xaireMkF64(fv)}),
 					),
 				)
+			case "rt_b_f64_vec_axpy_u", "rt_fbip_f64_vec_axpy_u", "rt_b_f64_vec_scale_u":
+				scaleP := alEqual(rname, "rt_b_f64_vec_scale_u")
+				bname := func() any { if alTruthy(scaleP) { return "rt_b_f64_vec_scale" }; return "rt_b_f64_vec_axpy" }()
+				fv := func() any { if (xaireListLen(vals) == func() any { if alTruthy(scaleP) { return 2 }; return 3 }()) { return xaireUnwrapF64(nth(func() any { if alTruthy(scaleP) { return 1 }; return 0 }(), vals)) }; return nil }()
+				if (!f64p(fv)) {
+					return xaireTrap("type", alCat(rname, " expects its operands and an f64 scalar"))
+				} else {
+					bv := xaireWrapArena(fv, astk)
+					return xaireCallPackedRt(
+						bname,
+						xairePackedRtSpec(bname),
+						func() any { if alTruthy(scaleP) { return []any{alHead(vals), bv} }; return alCons(bv, alTail(vals)) }(),
+						st,
+					)
+				}
 			case "rt_val_to_i64", "rt_val_to_raw_i64":
 				return xaireReqArity(
 					1,

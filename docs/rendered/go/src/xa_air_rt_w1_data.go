@@ -1987,7 +1987,7 @@ func xaAirRtW1dHelperPart02() any {
 }
 
 // Part 3 of the Group A helper routine bundle assembled by xa-air-rt-w1d-helper-routines:
-// `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (5 routines), verbatim in template order.
+// `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (4 routines), verbatim in template order.
 // local
 func xaAirRtW1dHelperPart03() any {
 	return []any{
@@ -2332,50 +2332,6 @@ func xaAirRtW1dHelperPart03() any {
 					alSym("if"),
 					[]any{alSym("=="), alSym("tg"), 6},
 					[]any{alSym("tailcall"), "rt_w1d_big_to_f64", alSym("x")},
-				},
-				[]any{alSym("call-void"), "rt_err_not_f64", alSym("w")},
-				[]any{alSym("ret"), []any{alSym("f"), 0.0}},
-			},
-		},
-		[]any{
-			alSym("routine"),
-			"rt_w1d_scalar_f64",
-			[]any{[]any{alSym("x"), alSym("val")}},
-			alSym("->"),
-			[]any{alSym("f64")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("let"),
-				[]any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}},
-				[]any{
-					alSym("if"),
-					[]any{alSym("=="), []any{alSym("and"), alSym("w"), 7}, 5},
-					[]any{
-						alSym("if"),
-						[]any{
-							alSym("=="),
-							[]any{
-								alSym("and"),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}},
-									0,
-								},
-								248,
-							},
-							216,
-						},
-						[]any{
-							alSym("ret"),
-							[]any{
-								alSym("load"),
-								alSym("f64"),
-								[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}},
-								8,
-							},
-						},
-					},
 				},
 				[]any{alSym("call-void"), "rt_err_not_f64", alSym("w")},
 				[]any{alSym("ret"), []any{alSym("f"), 0.0}},
@@ -4726,9 +4682,10 @@ func xaAirRtW1dSimdPart04() any {
 				[]any{alSym("nf"), alSym("i64")},
 				[]any{alSym("nu"), alSym("i64")},
 				[]any{alSym("sc"), alSym("f64")},
+				[]any{alSym("res"), alSym("val")},
 			},
 			alSym("->"),
-			nil,
+			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("impl"),
@@ -4845,7 +4802,7 @@ func xaAirRtW1dSimdPart04() any {
 							[]any{alSym("set!"), alSym("y"), []any{alSym("ptr+"), alSym("y"), 8}},
 							[]any{alSym("set!"), alSym("k"), []any{alSym("-"), alSym("k"), 1}},
 						},
-						[]any{alSym("ret")},
+						[]any{alSym("ret"), alSym("res")},
 					},
 				},
 				[]any{
@@ -4928,10 +4885,10 @@ func xaAirRtW1dSimdPart04() any {
 							[]any{alSym("set!"), alSym("y"), []any{alSym("ptr+"), alSym("y"), 8}},
 							[]any{alSym("set!"), alSym("k"), []any{alSym("-"), alSym("k"), 1}},
 						},
-						[]any{alSym("ret")},
+						[]any{alSym("ret"), alSym("res")},
 					},
 				},
-				[]any{alSym("portable"), []any{alSym("ret")}},
+				[]any{alSym("portable"), []any{alSym("ret"), alSym("res")}},
 			},
 		},
 		[]any{
@@ -4943,9 +4900,10 @@ func xaAirRtW1dSimdPart04() any {
 				[]any{alSym("py"), alSym("i64")},
 				[]any{alSym("nu"), alSym("i64")},
 				[]any{alSym("sc"), alSym("f64")},
+				[]any{alSym("res"), alSym("val")},
 			},
 			alSym("->"),
-			nil,
+			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("impl"),
@@ -5002,10 +4960,10 @@ func xaAirRtW1dSimdPart04() any {
 								},
 							},
 						},
-						[]any{alSym("ret")},
+						[]any{alSym("ret"), alSym("res")},
 					},
 				},
-				[]any{alSym("portable"), []any{alSym("ret")}},
+				[]any{alSym("portable"), []any{alSym("ret"), alSym("res")}},
 			},
 		},
 	}

@@ -1098,7 +1098,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_f32_vec_from_list") orelse
             (Nm =:= "rt_b_f32_vec_len") orelse
             (Nm =:= "rt_b_f32_vec_sum") orelse
-            (Nm =:= "rt_b_f64_to_bits")) of
+            (Nm =:= "rt_b_f64_to_bits") orelse
+            (Nm =:= "rt_b_f64_vec_scale_u")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_f64_vec_axpy") orelse
                 (Nm =:= "rt_b_f64_vec_set") orelse

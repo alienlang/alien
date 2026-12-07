@@ -1653,6 +1653,16 @@ def xan_vc_eval_app_b(hd, args, alen, expr, env, st, genv, exp_k):
             (ar(xan_vc_eval_args_typed(args, pkinds, env, st, genv)))(),
             xan_vc_eval_fn_call(hd, ar, genv, exp_k, None)
         )
+    elif (al_num_eq(alen, 1) and
+        (not (xan_t21a_nom_pred_target(hd, xan_ge_smap(genv), xan_ge_dmap(genv)) is None))):
+        return xan_t21a_eval_nom_pred(
+            xan_t21a_nom_pred_target(hd, xan_ge_smap(genv), xan_ge_dmap(genv)),
+            hd,
+            args,
+            env,
+            st,
+            genv
+        )
     else:
         return cons(None, ("Unsupported or unmodeled op in verified contract/body: (" + str(hd) + " ...)"))
 

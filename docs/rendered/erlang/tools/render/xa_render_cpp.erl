@@ -3978,6 +3978,7 @@ xar_cpp_render_compound_call(Expr, Hn, Args, N, Env, Stbl) ->
             (Hn =:= "recv-match") orelse
             (Hn =:= "setq") orelse
             (Hn =:= "while")))(xar_cpp_render_iife(Expr, Env, Stbl)),
+        (xar_t21a_call_p(Hn, Env, Stbl))(xar_t21a_cpp_call(Hn, Args, Env, Stbl)),
         (xar_adt_ctor_head_p(Hn, Env, Stbl))(xar_cpp_render_adt_lit(Hn, Args, Env, Stbl)),
         t(
             begin

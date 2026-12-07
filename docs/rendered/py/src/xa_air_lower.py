@@ -3278,7 +3278,9 @@ def xa_air_l_sacc_copy(v, nv, st):
         return st
 
 # Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
-# (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
+# (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact). The refinement is the same
+# object, so it inherits the variable's ownership and known-struct facts (`xa-air-l-s1-km-copy`): a raw f64/i64 struct
+# parameter its own body-wrapping guard refines keeps its unchecked, unboxed field reads.
 def xa_air_l_apply_refine(bname, ref_info, env, st):
     if ((not (ref_info is None)) and al_equal(bname, nth(0, ref_info))):
         sym_2 = nth(1, ref_info)
@@ -3287,7 +3289,7 @@ def xa_air_l_apply_refine(bname, ref_info, env, st):
         rr = xa_air_l_emit1((sym_2 + "_r"), "val", "h.refine", [[sym("var"), orig_v], [sym("imm-fact"), ("fix" if al_equal(kind, "fix") else ["kind", kind])]], st)
         return cons(
             xa_sb_put(sym_2, head(rr), env),
-            xa_air_l_refine_own_copy(sym_2, orig_v, head(rr), xa_air_l_sacc_copy(orig_v, head(rr), tail(rr)))
+            xa_air_l_refine_own_copy(sym_2, orig_v, head(rr), xa_air_l_s1_km_copy(orig_v, head(rr), tail(rr)))
         )
     else:
         return cons(env, st)

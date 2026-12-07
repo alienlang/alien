@@ -1184,7 +1184,11 @@ pub fn xa_tr_add_fields(owner: Val, fields: Val, tvs: Val, ctx: Val) -> Val {
     } else {
         let fl = head(fields);
         let fname = (if symbolp(fl) { string_downcase(fl.to_string()) } else { (if (pairp(fl) && symbolp(head(fl))) { string_downcase(head(fl).to_string()) } else { None }) });
-        let fty = (if (pairp(fl) && pairp(tail(fl))) { xa_tr_exp_ty(nth(1, fl), tvs, ctx) } else { None });
+        let fty = if (pairp(fl) && pairp(tail(fl))) {
+            xa_tr_exp_ty(xa_nt_strip_marker(nth(1, fl)), tvs, ctx)
+        } else {
+            None
+        };
         let ctx1 = if fname.is_none() {
             ctx
         } else {

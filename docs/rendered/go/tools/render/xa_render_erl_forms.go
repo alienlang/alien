@@ -840,7 +840,7 @@ func xarErlCollectTypeAliasesLoop(forms any, env any, stbl any, posPfx any, idx 
 					seen1,
 					xarRevAppend(subEntries, acc),
 				)
-			} else if (alEqual(hn, "type") &&
+			} else if ((alEqual(hn, "type") || alEqual(hn, "newtype")) &&
 				(flen >= 3) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 				_, traw, tparams0 := xarSplitTypeHdr(alHead(alTail(f)))
@@ -852,6 +852,15 @@ func xarErlCollectTypeAliasesLoop(forms any, env any, stbl any, posPfx any, idx 
 				taKey := alCat(tatom, "/", alStr(arity))
 				posKey := alCat(posPfx, alStr(idx))
 				dupTp := xarErlTparamsDupP(tparams, map[any]any{})
+				rawTgt := alHead(alTail(alTail(f)))
+				tgt := func() any {
+					if alEqual(hn, "newtype") {
+						bc, _ := xarT21aUnwrapBase(rawTgt, stbl, xarEnvToModCtx(env))
+						return bc
+					} else {
+						return rawTgt
+					}
+				}()
 				if (alTruthy(dupTp) || alHas(seen, taKey) || alHas(builtins, taKey)) {
 					return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen, acc)
 				} else {
@@ -863,7 +872,7 @@ func xarErlCollectTypeAliasesLoop(forms any, env any, stbl any, posPfx any, idx 
 						nidx,
 						builtins,
 						alPut(seen, taKey, true),
-						alCons([]any{taKey, posKey, tparams, alHead(alTail(alTail(f))), env, tparams0}, acc),
+						alCons([]any{taKey, posKey, tparams, tgt, env, tparams0}, acc),
 					)
 				}
 			} else {
@@ -1089,6 +1098,22 @@ func xarErlRenderFormsLoop(forms any, env any, stbl any, docs any, docPfx any, p
 				(flen >= 3) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 				tdecl := xarErlRenderTypeAlias(f, env, stbl, doc, annotate, alCat(posPfx, alStr(idx)))
+				return xarErlRenderFormsLoop(
+					rem,
+					env,
+					stbl,
+					docs,
+					docPfx,
+					posPfx,
+					nidx,
+					annotate,
+					recAcc,
+					alCons(tdecl, typeAcc),
+					fnAcc,
+					topAcc,
+				)
+			} else if alTruthy(xarT21aNewtypeFormP(f)) {
+				tdecl := xarT21aRenderErlDecl(f, env, stbl, doc, annotate, alCat(posPfx, alStr(idx)))
 				return xarErlRenderFormsLoop(
 					rem,
 					env,

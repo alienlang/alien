@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 85 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 87 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -139,7 +139,9 @@ def xa_mty_nom_classes(nm, st0):
 
 # Classes a base-type string occupies.
 def xa_mty_base_classes(m, st0):
-    if al_truthy(xa_str_in(m, "i64", "fixnum")):
+    if al_truthy(xa_nt_code_p(m)):
+        return xa_mty_nt_classes(xa_nt_code_name(m), st0)
+    elif al_truthy(xa_str_in(m, "i64", "fixnum")):
         return ["FIX"]
     elif al_truthy(xa_str_in(m, "int", "integer")):
         return ["FIX", "BIG"]
@@ -172,6 +174,30 @@ def xa_mty_base_classes(m, st0):
     else:
         return [("K:" + m)]
 
+# Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+def xa_mty_nt_classes(n, st0):
+    c = xa_nte_name_code(n, st0)
+    if al_equal(c, 0):
+        return ["ANY"]
+    elif al_equal(c, 1):
+        return xa_mty_base_classes("i64", st0)
+    elif stringp(c):
+        return xa_mty_base_classes(c, st0)
+    else:
+        return ["ANY"]
+
+# Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+def xa_mty_nt_may_p(n, m, cls, cx):
+    c = xa_nte_name_code(n, nth(1, cx))
+    if al_equal(c, 0):
+        return True
+    elif al_equal(c, 1):
+        return xa_mty_str_may_p("i64", m, cls, cx)
+    elif stringp(c):
+        return xa_mty_str_may_p(c, m, cls, cx)
+    else:
+        return True
+
 # Runtime classes of one member; unknown and parametric members are `"ANY"`.
 def xa_mty_classes(m, st0):
     if (m is None):
@@ -180,7 +206,9 @@ def xa_mty_classes(m, st0):
         return xa_mty_base_classes(m, st0)
     elif (pairp(m) and al_equal(head(m), "g")):
         nm = nth(1, m)
-        if al_truthy(xa_gtrec_name_p(nm)):
+        if (not (xa_nt_rep(nm, st0) is None)):
+            return xa_mty_nt_classes(nm, st0)
+        elif al_truthy(xa_gtrec_name_p(nm)):
             return ["R"]
         elif al_equal(nm, "list"):
             return ["NIL", "PAIR"]
@@ -307,6 +335,10 @@ def xa_mty_exact_loop(stk, cx):
             return xa_mty_exact_loop(rem, cx)
         elif (pairp(d) and (al_equal(head(d), "?") or al_equal(head(d), "or"))):
             return xa_mty_exact_loop(xa_append_fast(xa_mty_members(d, nth(0, cx)), rem), cx)
+        elif al_truthy(xa_nt_code_p(d)):
+            return None
+        elif (pairp(d) and al_equal(head(d), "g") and (not (xa_nt_rep(nth(1, d), nth(1, cx)) is None))):
+            return None
         elif stringp(d):
             if al_truthy(xa_typ_is_struct_p(d)):
                 tm = xa_sb_get_val((" ?typmeta:" + al_sub(d, 7, al_len(d))), nth(1, cx))
@@ -382,7 +414,9 @@ def xa_mty_nom_may_p(nm, m, cls, cx):
 
 # Predicate inclusion for a base-type string member `tm` of a pattern type.
 def xa_mty_str_may_p(tm, m, cls, cx):
-    if al_truthy(xa_str_in(tm, "i64", "fixnum")):
+    if al_truthy(xa_nt_code_p(tm)):
+        return xa_mty_nt_may_p(xa_nt_code_name(tm), m, cls, cx)
+    elif al_truthy(xa_str_in(tm, "i64", "fixnum")):
         return al_equal(cls, "FIX")
     elif al_truthy(xa_str_in(tm, "int", "integer")):
         return xa_str_in(cls, "FIX", "BIG")
@@ -483,6 +517,8 @@ def xa_mty_tm_may_p(tm, m, cls, cx):
             return xa_str_in(cls, "MAP", "R")
         elif al_truthy(xa_str_in(nm, "pid", "future")):
             return al_equal(cls, ("K:" + nm))
+        elif (not (xa_nt_rep(nm, nth(1, cx)) is None)):
+            return xa_mty_nt_may_p(nm, m, cls, cx)
         else:
             return xa_mty_nom_may_p(nm, m, cls, cx)
     elif (pairp(tm) and al_equal(head(tm), "fn")):

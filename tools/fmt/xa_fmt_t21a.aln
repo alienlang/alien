@@ -1,0 +1,137 @@
+;;; xa_fmt_t21a.aln -- Wave-T21 Pillar A (compiler-native newtype) formatting and tests for alien-fmt.
+;;; Formats `(newtype Hdr Base [field])` on one line when it fits within 88 columns,
+;;; otherwise keeping header and base together followed by the field (or breaking base when needed).
+
+;; Construct a rebuilt newtype CST list node tagged `'t21a-newtype` for custom layout emission.
+(def- xaf-t21a-mk-node (items trail)
+  (vec 'list items trail -1 -1 -1 't21a-newtype))
+
+;; Register a newtype's type name and generated helper names (`make-<n>`, `<n>-p`, `<n>-<field>`, `<n>-with-<field>`) in topdefs.
+(def xaf-t21a-add-newtype-defs ((sn str) r2 (topdefs xaf-StrSet)) -> xaf-StrSet
+  (let* ((f-str (if (and (pairp r2) (pairp (cdr r2)))
+                  (let ((fn (xaf-sym-low (xaf-item-node (cadr r2)))))
+                    (if (null fn) "val" fn))
+                  "val"))
+         (t1 (put (put (put topdefs sn t) (cat "make-" sn) t) (cat sn "-p") t)))
+    (put (put t1 (cat sn "-" f-str) t) (cat sn "-with-" f-str) t)))
+
+;; Render a comment-free item inline at `col`, or nil when comments or internal newlines prevent inlining.
+(def- xaf-t21a-inline-item ((src str) (it vec) (col i64))
+  (if (or (not (null (xaf-item-triv it))) (fx> (len (xaf-item-eol it)) 0))
+    nil
+    (let ((s (xaf-emit-node src (xaf-item-node it) col)))
+      (if (xaf-has-nl s) nil s))))
+
+;; Emit a `(newtype Hdr Base [field])` node: one line when it fits (<= 88 cols), else header + base then field.
+(def xaf-t21a-emit-newtype ((src str) (nd vec) (hd-s str) (args (list vec)) trail (col i64)) -> str
+  (let ((n (xaf-list-len args)))
+    (if (or (fx< n 2) (fx> n 3))
+      (xaf-emit-close (cat "(" hd-s (if (null args) "" (cat "\n" (xaf-emit-lines-loop src args (fx+ col 2) nil))))
+        trail (fx+ col 2))
+      (let* ((hdr-it (car args))
+             (base-it (cadr args))
+             (has-f (fx= n 3))
+             (f-it (if has-f (nth 2 args) nil))
+             (hcol (fx+ col (fx+ (len hd-s) 2)))
+             (hdr-inl (xaf-t21a-inline-item src hdr-it hcol))
+             (bcol (if (null hdr-inl) (fx+ col 2) (fx+ hcol (fx+ (len hdr-inl) 1))))
+             (base-inl (if (null hdr-inl) nil (xaf-t21a-inline-item src base-it bcol)))
+             (fcol (if (null base-inl) (fx+ col 2) (fx+ bcol (fx+ (len base-inl) 1))))
+             (f-inl (if (and has-f (not (null base-inl))) (xaf-t21a-inline-item src f-it fcol) nil))
+             (one-line (cond
+                         ((not (null trail)) nil)
+                         ((or (null hdr-inl) (null base-inl)) nil)
+                         ((and has-f (null f-inl)) nil)
+                         (t
+                          (let ((s (if has-f
+                                     (cat "(" hd-s " " hdr-inl " " base-inl " " f-inl ")")
+                                     (cat "(" hd-s " " hdr-inl " " base-inl ")"))))
+                            (if (fx<= (fx+ col (len s)) 88) s nil))))))
+        (cond
+          ((not (null one-line)) one-line)
+          ((and has-f (not (null hdr-inl)) (not (null base-inl))
+                (fx<= (fx+ col (fx+ (len hd-s) (fx+ (len hdr-inl) (fx+ (len base-inl) 4)))) 88))
+           (xaf-emit-close
+             (cat "(" hd-s " " hdr-inl " " base-inl "\n" (xaf-emit-lines-loop src (list f-it) (fx+ col 2) nil))
+             trail (fx+ col 2)))
+          ((not (null hdr-inl))
+           (xaf-emit-close
+             (cat "(" hd-s " " hdr-inl "\n" (xaf-emit-lines-loop src (cdr args) (fx+ col 2) nil))
+             trail (fx+ col 2)))
+          (t
+           (xaf-emit-close
+             (cat "(" hd-s "\n" (xaf-emit-lines-loop src args (fx+ col 2) nil))
+             trail (fx+ col 2))))))))
+
+;; Transform a `(newtype Hdr Base [field])` declaration: transform its base type and canonicalize layout when needed.
+(def xaf-t21a-xform-newtype ((nd vec) (items (list vec)) (bound map) (flags vec))
+  (let ((n (xaf-list-len items)))
+    (if (or (fx< n 3) (fx> n 4))
+      (values nil nd)
+      (let* ((hd-it (car items))
+             (hdr-it (cadr items))
+             (base-it (nth 2 items))
+             (hdr-nd (xaf-item-node hdr-it))
+             (b1 (if (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1)) (pairp (cdr (at hdr-nd 1))))
+                   (put bound "__xaf_fn_tparams__"
+                     (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound "__xaf_fn_tparams__" (map))))
+                   bound)))
+        (bind (bchg bnd2) (xaf-xform-type-node (xaf-item-node base-it) b1 flags)
+          (let* ((base-it2 (if bchg (xaf-item-with-node base-it bnd2) base-it))
+                 (items2 (if (fx= n 4)
+                           (list hd-it hdr-it base-it2 (nth 3 items))
+                           (list hd-it hdr-it base-it2)))
+                 (cand (xaf-t21a-mk-node items2 (at nd 2)))
+                 (src (get-or bound "__xaf_src__" ""))
+                 (st (xaf-node-start nd))
+                 (en (xaf-node-end nd)))
+            (if (or bchg (fx< st 0) (fx= (len src) 0))
+              (values t cand)
+              (let* ((col (xaf-node-col nd))
+                     (hd-s (xaf-emit-node src (xaf-item-node hd-it) (fx+ col 1)))
+                     (emitted (xaf-t21a-emit-newtype src cand hd-s (cdr items2) (at nd 2) col)))
+                (if (equal emitted (sub src st en))
+                  (values nil nd)
+                  (values t cand))))))))))
+
+;; Exercise one-line fitting, header+base then field wrapping, module nesting, `->>` guard, and idempotence for newtype.
+(def xaf-run-wave-t21a-self-tests () (!io !fs !exec)
+  (let ((flags (vec t t t t nil nil)))
+    (xaf-all-pass
+      (xaf-st-case "t21a-newtype-collapse-short"
+        (cat "(newtype UserId\n"
+             "  i64)\n"
+             "(newtype Price\n"
+             "  f64\n"
+             "  amount)\n")
+        (cat "(newtype UserId i64)\n"
+             "(newtype Price f64 amount)\n")
+        flags)
+      (xaf-st-unchanged "t21a-newtype-one-line-and-module"
+        (cat "(newtype UserId i64)\n"
+             "(newtype (Id a) i64)\n"
+             "(newtype (Cb !e) (fn (i64) i64 !e))\n"
+             "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+             "(newtype Buf (!vec i64))\n"
+             "(module acct\n"
+             "  (export UserId make-userid userid-val)\n"
+             "  (newtype UserId i64))\n")
+        flags)
+      (xaf-st-case "t21a-newtype-wrap-field-over-88"
+        "(newtype AccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999))) transaction-id)\n"
+        (cat "(newtype AccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999)))\n"
+             "  transaction-id)\n")
+        flags)
+      (xaf-st-case "t21a-newtype-wrap-base-and-field-over-88"
+        "(newtype VeryLongAccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999999))) transaction-id)\n"
+        (cat "(newtype VeryLongAccountTransactionIdentifier\n"
+             "  (i64 p (and (>= p 1) (<= p 999999999999)))\n"
+             "  transaction-id)\n")
+        flags)
+      (let* ((s1 (cat "(newtype AccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999)))\n"
+                      "  transaction-id)\n"))
+             (ok-idem (xaf-st-unchanged "t21a-newtype-wrap-idempotent" s1 flags))
+             (ok-bad (xaf-thread-bad-head-p "newtype")))
+        (progn
+          (print (cat (if ok-bad "  [PASS] " "[FAIL] ") "t21a-newtype-thread-bad-head"))
+          (and ok-idem ok-bad))))))

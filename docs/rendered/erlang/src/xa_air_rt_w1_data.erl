@@ -1284,7 +1284,7 @@ xa_air_rt_w1d_helper_part_02() ->
     ].
 
 %% Part 3 of the Group A helper routine bundle assembled by xa-air-rt-w1d-helper-routines:
-%% `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (5 routines), verbatim in template order.
+%% `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (4 routines), verbatim in template order.
 % local
 xa_air_rt_w1d_helper_part_03() ->
     [
@@ -1454,29 +1454,6 @@ xa_air_rt_w1d_helper_part_03() ->
                     ]
                 ],
                 ['if', ['==', tg, 6], [tailcall, "rt_w1d_big_to_f64", x]],
-                ['call-void', "rt_err_not_f64", w],
-                [ret, [f, 0.0]]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1d_scalar_f64",
-            [[x, val]],
-            '->',
-            [f64],
-            [attrs, noguard],
-            [
-                'let',
-                [[w, i64, ['val->i64', x]]],
-                [
-                    'if',
-                    ['==', ['and', w, 7], 5],
-                    [
-                        'if',
-                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 216],
-                        [ret, [load, f64, ['i64->ptr', ['-', w, 5]], 8]]
-                    ]
-                ],
                 ['call-void', "rt_err_not_f64", w],
                 [ret, [f, 0.0]]
             ]
@@ -2529,9 +2506,9 @@ xa_air_rt_w1d_simd_part_04() ->
         [
             routine,
             "rt_w1x_f64_axpy_avx",
-            [[dp, i64], [px, i64], [py, i64], [nf, i64], [nu, i64], [sc, f64]],
+            [[dp, i64], [px, i64], [py, i64], [nf, i64], [nu, i64], [sc, f64], [res, val]],
             '->',
-            nil,
+            [val],
             [attrs, noguard],
             [
                 impl,
@@ -2609,7 +2586,7 @@ xa_air_rt_w1d_simd_part_04() ->
                             ['set!', y, ['ptr+', y, 8]],
                             ['set!', k, ['-', k, 1]]
                         ],
-                        [ret]
+                        [ret, res]
                     ]
                 ],
                 [
@@ -2654,18 +2631,18 @@ xa_air_rt_w1d_simd_part_04() ->
                             ['set!', y, ['ptr+', y, 8]],
                             ['set!', k, ['-', k, 1]]
                         ],
-                        [ret]
+                        [ret, res]
                     ]
                 ],
-                [portable, [ret]]
+                [portable, [ret, res]]
             ]
         ],
         [
             routine,
             "rt_w1x_f64_axpy_sse",
-            [[dp, i64], [px, i64], [py, i64], [nu, i64], [sc, f64]],
+            [[dp, i64], [px, i64], [py, i64], [nu, i64], [sc, f64], [res, val]],
             '->',
-            nil,
+            [val],
             [attrs, noguard],
             [
                 impl,
@@ -2700,10 +2677,10 @@ xa_air_rt_w1d_simd_part_04() ->
                             ['!=', ['and', nu, 1], 0],
                             [store, f64, d, 0, [fadd, [fmul, [load, f64, x, 0], sc], [load, f64, y, 0]]]
                         ],
-                        [ret]
+                        [ret, res]
                     ]
                 ],
-                [portable, [ret]]
+                [portable, [ret, res]]
             ]
         ]
     ].

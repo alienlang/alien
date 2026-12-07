@@ -1369,14 +1369,27 @@ func userHeaders(hs []struct{ Head string; Tail string }, acc []struct{ Head str
 	}
 }
 
-// Response header fields for r.
+// Response header fields for r. A HEAD response sends no content (RFC 9110 8.6): a strict decimal content-length
+// supplied by the handler is the GET length it reports; without one the body length is used when a body was
+// supplied, and content-length is omitted for an empty body.
 // local
-func responseFields(r H3Response) []struct{ Head string; Tail string } {
+func responseFields(r H3Response, head bool) []struct{ Head string; Tail string } {
 	body := h3responseBody(r)
 	st := h3responseStatus(r)
 	bare := ((st == 204) || (st == 304))
 	uhs := h3responseHeaders(r)
-	cl := func() any { if alTruthy(bare) { return nil }; return []any{alCons("content-length", alStr(alLen(body)))} }()
+	hcl := func() any { if alTruthy(head) { return parseDec(h3HeaderGet(lowerHeaders(uhs, nil), "content-length"), 0, 0) }; return -1 }()
+	cl := func() any {
+		if alTruthy(bare) {
+			return nil
+		} else if (hcl >= 0) {
+			return []any{alCons("content-length", alStr(hcl))}
+		} else if (alTruthy(head) && (alLen(body) == 0)) {
+			return nil
+		} else {
+			return []any{alCons("content-length", alStr(alLen(body)))}
+		}
+	}()
 	if (uhs == nil) {
 		return alCons(alCons(":status", alStr(st)), cl)
 	} else {
@@ -1394,7 +1407,7 @@ func responseWireBlk(r H3Response, head bool, blk string) string {
 // Wire form of a response using static-only QPACK encoding.
 // local
 func responseWire(r H3Response, head bool) string {
-	return responseWireBlk(r, head, qpackEncodeFieldSection(responseFields(r)))
+	return responseWireBlk(r, head, qpackEncodeFieldSection(responseFields(r, head)))
 }
 
 // H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
@@ -2467,14 +2480,14 @@ func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Re
 	} else {
 		resp := handler(req)
 		head := alEqual(h3requestMethod(req), "HEAD")
-		encBlk := func() any { if alTruthy(qpackOn) { return qpackRpcEncOpt(owner, sid, responseFields(resp)) }; return nil }()
+		encBlk := func() any { if alTruthy(qpackOn) { return qpackRpcEncOpt(owner, sid, responseFields(resp, head)) }; return nil }()
 		encOk := ((!alTruthy(qpackOn)) || (!(encBlk == nil)))
 		out := func() any {
 			if alTruthy(qpackOn) {
 				return responseWireBlk(
 					resp,
 					head,
-					func() any { if (encBlk == nil) { return qpackEncodeFieldSection(responseFields(resp)) }; return encBlk }(),
+					func() any { if (encBlk == nil) { return qpackEncodeFieldSection(responseFields(resp, head)) }; return encBlk }(),
 				)
 			} else {
 				return responseWire(resp, head)

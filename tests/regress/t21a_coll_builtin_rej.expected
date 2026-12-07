@@ -1,0 +1,1 @@
+COMPILE-ERROR: at cannot take newtype scores; unwrap it with scores-val first

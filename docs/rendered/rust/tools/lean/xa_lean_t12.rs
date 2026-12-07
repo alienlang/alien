@@ -1133,7 +1133,10 @@ pub fn xal_t14_ref_kind_p(k: Val) -> bool {
 pub fn xal_t14_ref_kind(ty: Val, tp_env: Val, smap: Val, dmap: Val) -> Val {
     let base = xal_type_kind_in(head(tail(ty)), tp_env, smap, dmap, None);
     let binder = head(tail(tail(ty)));
-    let vt = if (al_eq(base, sym("int")) || al_eq(base, sym("str")) || al_truthy(&(xal_t12_symish_p(base)))) {
+    let vt = if (al_eq(base, sym("int")) ||
+            al_eq(base, sym("str")) ||
+            al_truthy(&(xal_t12_symish_p(base))) ||
+            al_truthy(&(xal_t21a_nt_kind_p(base, smap)))) {
         map_put(HashMap::new(), binder, base)
     } else {
         None
@@ -1145,7 +1148,7 @@ pub fn xal_t14_ref_kind(ty: Val, tp_env: Val, smap: Val, dmap: Val) -> Val {
             xal_t12_conj(tail(tail(tail(ty)))),
             vt,
             HashMap::new(),
-            vec![smap, dmap, None, None]
+            xal_t21a_ref_tenv(base, smap, dmap)
         )
     };
     if pred.is_none() {

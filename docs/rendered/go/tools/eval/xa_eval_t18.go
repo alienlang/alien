@@ -444,7 +444,7 @@ func xaeT18BuiltinLeafP(s string) bool {
 	return pairp(xaeT18LeafTest(s, nil))
 }
 
-// Tests `val` against a nominal struct or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
+// Tests `val` against a nominal struct, newtype, or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
 // local
 func xaeT18NominalTest(nm any, val any, smap any) any {
 	st := xaeStructLookup(nm, smap)
@@ -453,7 +453,9 @@ func xaeT18NominalTest(nm any, val any, smap any) any {
 	} else {
 		low := stringDowncase(alStr(nm))
 		dt := alGet(smap, alSym(alCat("__dtype:", low)))
-		if (dt == nil) {
+		if alTruthy(xaeT21aIsNewtypeP(low, smap)) {
+			return alCons(alSym("ok"), xaeT21aTypePatTest(low, val, smap))
+		} else if (dt == nil) {
 			return alSym("unknown")
 		} else {
 			return alCons(alSym("ok"), alAnd(
@@ -703,6 +705,7 @@ func xaeT18RtTypeValidP(rawTy any, smap any, tpset any) bool {
 		} else if alTruthy(xaeT18BuiltinLeafP(low)) {
 			return true
 		} else if ((!(xaeStructLookup(ty, smap) == nil)) ||
+			alTruthy(xaeT21aIsNewtypeP(low, smap)) ||
 			(!(alGet(smap, alSym(alCat("__dtype:", low))) == nil))) {
 			return true
 		} else {
@@ -713,8 +716,17 @@ func xaeT18RtTypeValidP(rawTy any, smap any, tpset any) bool {
 			ty,
 			rawTy,
 			func(hs any) any {
-				return ((!(xaeStructLookup(alSym(hs), smap) == nil)) ||
-					(!(alGet(smap, alSym(alCat("__dtype:", hs))) == nil)))
+				return alOr(
+					(!(xaeStructLookup(alSym(hs), smap) == nil)),
+					func() any {
+						return alOr(
+							xaeT21aIsNewtypeP(hs, smap),
+							func() any {
+								return (!(alGet(smap, alSym(alCat("__dtype:", hs))) == nil))
+							},
+						)
+					},
+				)
 			},
 			func(x any) any {
 				return xaeT12RefineP(x, smap, tpset)
@@ -745,6 +757,7 @@ func xaeT18SmvTypeValidP(rawTy any, tbl any, fntps any) bool {
 		} else if ((!(alGet(tbl, alCat("s:", low)) == nil)) ||
 			(!(alGet(tbl, alCat("d:", low)) == nil)) ||
 			(!(xaeStructLookup(ty, smap) == nil)) ||
+			alTruthy(xaeT21aIsNewtypeP(low, smap)) ||
 			(!(alGet(smap, alSym(alCat("__dtype:", low))) == nil))) {
 			return true
 		} else {
@@ -755,10 +768,27 @@ func xaeT18SmvTypeValidP(rawTy any, tbl any, fntps any) bool {
 			ty,
 			rawTy,
 			func(hs any) any {
-				return ((!(alGet(tbl, alCat("s:", hs)) == nil)) ||
-					(!(alGet(tbl, alCat("d:", hs)) == nil)) ||
-					(!(xaeStructLookup(alSym(hs), smap) == nil)) ||
-					(!(alGet(smap, alSym(alCat("__dtype:", hs))) == nil)))
+				return alOr(
+					(!(alGet(tbl, alCat("s:", hs)) == nil)),
+					func() any {
+						return alOr(
+							(!(alGet(tbl, alCat("d:", hs)) == nil)),
+							func() any {
+								return alOr(
+									(!(xaeStructLookup(alSym(hs), smap) == nil)),
+									func() any {
+										return alOr(
+											xaeT21aIsNewtypeP(hs, smap),
+											func() any {
+												return (!(alGet(smap, alSym(alCat("__dtype:", hs))) == nil))
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
 			},
 			func(x any) any {
 				return alAnd((alLen(smap) > 0), func() any { return xaeT12RefineP(x, smap, fntps) })

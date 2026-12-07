@@ -165,6 +165,7 @@ def xa_gtyp_eval_sym(expr, env, state, dyn):
     elif al_eq(expr, True):
         return cons("bool", dyn)
     else:
+        _n = xa_nt_chk_pred_value(nm, state[3])
         return xa_gtyp_fn_ref_type(nm, state, dyn)
 
 # `xa-gtyp-eval` `lambda` arm helper: allocates fresh param uvars, computes the body effect, and directly tail-calls
@@ -585,6 +586,7 @@ def xa_gtyp_chk_ret(expr, env, exp, state, dyn):
     er = xa_gtyp_eval(expr, env, None, state, dyn)
     tr = head(er)
     dyn1 = tail(er)
+    _nt = (True if (exp is None) else xa_nt_gchk_refined(tr, exp, state, dyn1))
     if ((exp is None) and (xa_gtyp_eff_claim_neg_p(tr, head(dyn1)) is None)):
         return dyn1
     else:
@@ -2539,7 +2541,10 @@ def xa_infer_types_mod_core(mod, do_chk, do_f64abi, defer):
         else None
     )
     fixp0 = xa_cmod_xcmfixparams(mod)
-    if ((hasexp is None) and (untyped_ho is None) and (xa_cmod_o2_p(mod) is None)):
+    if ((hasexp is None) and
+        (untyped_ho is None) and
+        (xa_cmod_o2_p(mod) is None) and
+        (xa_nte_needed_p(st0pre) is None)):
         if (fixp0 is None):
             return cons(mod, None)
         else:
@@ -2646,9 +2651,16 @@ def xa_infer_types_mod_core(mod, do_chk, do_f64abi, defer):
         if al_truthy(head(okc)):
             v = tail(tail(tail(mod)))
             mod1 = xa_cmod_with_v(mod, map_put(v, 17, tail(synced)))
-            mod2 = xa_cmod_set_typtbl(mod1, [ft2, st0])
+            mod2 = (
+                xa_nte_finish(xa_nte_cmod_with(mod1, ft2, st0))
+                if (al_truthy(xa_nte_needed_p(st0)) and (xa_sb_has_p(" ?nt_erased", st0) is None))
+                else xa_cmod_set_typtbl(mod1, [ft2, st0])
+            )
             mod3 = xa_strip_let_ann_mod(mod2)
-            return cons((xa_o2_attach_f64abi(mod3) if (al_truthy(do_f64abi) and (notc is None)) else mod3), tail(okc))
+            return cons(
+                xa_nte_assert_done((xa_o2_attach_f64abi(mod3) if (al_truthy(do_f64abi) and (notc is None)) else mod3)),
+                tail(okc)
+            )
         else:
             return cons(mod, None)
 

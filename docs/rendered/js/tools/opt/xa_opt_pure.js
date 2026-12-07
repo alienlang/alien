@@ -2203,7 +2203,9 @@ function xaoTypeExprSymStep(expr, intarg, subst, visiting, depth, curAl, rem, tp
       }
     }
   } else if (((al_len(s) >= 1n) && (al_at(s, 0n) === 33n))) {
-    if (((intarg === null) && (al_len(s) > 1n) && al_truthy(xaoTypeFbipBaseP(al_sub(s, 1n, al_len(s)))))) {
+    if (((intarg === null) &&
+      (((al_len(s) > 1n) && al_truthy(xaoTypeFbipBaseP(al_sub(s, 1n, al_len(s))))) ||
+        al_truthy(xaoT21aBangNewtypeP(s, curAl))))) {
       return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
     } else if ((al_eq(intarg, sym("uarg")) && al_truthy(xaoValidFnEffSpecCtxP(expr, epset, subst, depth)))) {
       return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
@@ -2637,6 +2639,15 @@ function xaoCollectTypeDeclsLoop(forms, aliases, decls, seen) {
             return xaoCollectTypeDeclsLoop(tail(forms), mapPut(aliases, name, ent), cons(cons(name, ent), decls), mapPut(seen, name, true));
           }
         }
+      } else if (al_eq(hd, sym("newtype"))) {
+        const nr = xaoT21aCollectEntry(f, seen);
+        if ((al_at(nr, 0n) === null)) {
+          return [null, aliases, null, seen];
+        } else {
+          const nm = al_at(nr, 1n);
+          const ent = al_at(nr, 2n);
+          return xaoCollectTypeDeclsLoop(tail(forms), mapPut(aliases, nm, ent), cons(cons(nm, ent), decls), mapPut(seen, nm, true));
+        }
       } else if (al_eq(hd, sym("data"))) {
         if ((!(al_truthy(xaoProperListP(f)) &&
           (xaoProperListLen(f) >= 2n) &&
@@ -2694,6 +2705,12 @@ function xaoValidateTypeDeclsLoop(decls, aliases, seenVars) {
     const epset = tail(psets);
     if (al_eq(al_at(entry, 0n), sym("alias"))) {
       if (al_truthy(xaoTypeExprLoopEffCtx([[al_at(entry, 2n), null, null, mapPut(new Map(), k, true), 0n, null]], tpset, epset, true, aliases))) {
+        return xaoValidateTypeDeclsLoop(tail(decls), aliases, seenVars);
+      } else {
+        return null;
+      }
+    } else if (al_eq(al_at(entry, 3n), sym("newtype"))) {
+      if (al_truthy(xaoT21aValidateBase(al_at(entry, 2n), tpset, epset, aliases))) {
         return xaoValidateTypeDeclsLoop(tail(decls), aliases, seenVars);
       } else {
         return null;
@@ -4347,7 +4364,9 @@ function xaoCtorsAddEntry(k, ent, aliases, ctors) {
     const raw = al_at(ent, 2n);
     const kind = al_at(ent, 3n);
     const defAl = (((al_len(ent) > 4n) && (!(al_at(ent, 4n) === null))) ? al_at(ent, 4n) : aliases);
-    if (al_eq(kind, sym("struct"))) {
+    if (al_eq(kind, sym("newtype"))) {
+      return ctors;
+    } else if (al_eq(kind, sym("struct"))) {
       const psets = xaoSplitParamSetsLoop(tparams, new Map(), new Map());
       const fields = xaoExtractStructFieldsWithAliases(raw, head(psets), defAl);
       const ftys = xaoExtractFieldTypes(fields, null);

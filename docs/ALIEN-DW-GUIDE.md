@@ -8,7 +8,7 @@
 
 # AlienDW User Guide (`dw`)
 
-**AlienDW (`dw`)** is an opt-in, pure-by-default, formally verified columnar analytical warehouse and lakehouse (`lib/dw/`, 47 modules, 40,124 LOC) built directly on Alien. It unifies:
+**AlienDW (`dw`)** is an opt-in, pure-by-default, formally verified columnar analytical warehouse and lakehouse (`lib/dw/`, 48 modules, 41,137 LOC) built directly on Alien. It unifies:
 
 - **Native columnar lakehouse storage (`ALNDW1` / `ALNDWC1`) & direct-on-disk `io_uring` Parquet pushdown**:
   - Immutable Castagnoli CRC32C-checksummed stripes (`<= 65,536` rows per stripe, fixed `2,048`-row vectorized chunks), per-stripe total-order zone maps, and 256-bit split-block Bloom filters (SBBF).
@@ -54,7 +54,7 @@ build/alien -O2 --strict-types --lib-dir lib --file tools/dw/alien_dw.aln --out-
 # 4. Zero-dependency native contract verifier on pure AlienDW invariants (7 contracts, 20 VCs)
 build/alien --strict-types --caps none --file lib/dw/verify_dw.aln --verify-native --json
 
-# 5. Mechanized Lean 4.36.0 proofs (112 #print axioms-audited / 114 public / 118 total zero-sorry theorems; requires lean)
+# 5. Mechanized Lean 4.36.0 proofs (132 #print axioms-audited / 134 public / 138 total zero-sorry theorems; requires lean)
 build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
 ```
 
@@ -131,7 +131,7 @@ Both the compile-time staged query (`rev-by-region`) and dynamic AlienQL (`dw-aq
 
 ## 3. Core Capabilities & Module Map
 
-All 47 checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore execution, local/cloud storage, `ALNR` wire servers, disk spilling, W^X sandboxed UDFs, and multi-GPU CUDA execution:
+All 48 checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore execution, local/cloud storage, `ALNR` wire servers, disk spilling, W^X sandboxed UDFs, and multi-GPU CUDA execution:
 
 - **Schema, Columnar Format, Planning & Core Operators (Pure `--caps none`)**:
   - [`lib/dw/schema.aln`](../lib/dw/schema.aln): `DwType`, `DwSchema` (`u60` schema hash), `DwVal`, `DwExecConfig`, exact 117-bit `IntSum117`, 3-limb checked `DwDec64`, canonical float total order, `SafeNeumaier` summation, and `8 x 256` `u56` tabulation SBBF hashing.
@@ -150,10 +150,11 @@ All 47 checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a 
   - [`lib/dw/aql_exec_vec.aln`](../lib/dw/aql_exec_vec.aln) *(Pure `--caps none`)*: Vectorized physical `DwPlan` executor (`dw-vec-eval-plan`), flat columnar `DwVecHashTable`, early-stop `PlanLimit`, and bounded `PlanTopN`.
   - [`lib/dw/aql_exec_agg.aln`](../lib/dw/aql_exec_agg.aln) *(Pure `--caps none`)*: O(stripes) metadata global agg, fused `F64ExprKind`, column-at-a-time SoA affine-FBIP grouped agg (`Direct1`/`Direct2`/`HashI64`/`HashStr`), aggregate CSE, `COUNT(DISTINCT)` bitset/hash-set, and unboxed Top-N.
   - [`lib/dw/aql_exec_fast.aln`](../lib/dw/aql_exec_fast.aln) *(Pure `--caps none`)*: Zero-materialization `FastStarHT` fused star-join+agg, `ChunkStrDict` DirectArray group-by, band-local parallel Top-K, and 1-pass fused `f64` range+expression scans.
+  - [`lib/dw/aql_exec_semi.aln`](../lib/dw/aql_exec_semi.aln) *(Pure `--caps none`)*: Streaming filtering-join bitsets, fused probe aggregation, and sorted `COUNT(DISTINCT)` fast paths.
   - [`lib/dw/aql_exec_ext.aln`](../lib/dw/aql_exec_ext.aln) *(Pure `--caps none`)*: Zero-flatten dense bitset SEMI/ANTI joins, columnar `ExprLit`/`ExprBin` projection, vectorized `CASE WHEN` conditional agg, stripe-disjoint Direct1+HAVING, fused LEFT JOIN+COUNT, multi-key `COUNT(DISTINCT)`, and zero-boxing `PlanTopN`.
   - [`lib/dw/parquet_footer_fast.aln`](../lib/dw/parquet_footer_fast.aln) *(Pure `--caps none`)*: Zero-DOM streaming Thrift Compact Parquet footer & V1 PLAIN page decoder (`10x` faster footer open, `5/5 #1` direct-on-disk Parquet sweep).
   - [`lib/dw/htap_delta.aln`](../lib/dw/htap_delta.aln) *(Pure `--caps none`)*: Incremental HTAP delta-stripe ingestion with strict monotonic LSN watermark fencing, O(1) snapshots, and automatic compaction (companion to `db.dw_live_bridge`).
-  - [`lib/dw/embed_lite_wasm.aln`](../lib/dw/embed_lite_wasm.aln) *(Pure `--caps none`)*: Pay-for-what-you-use **`101.8 KiB` raw / `46.1 KiB` gzip** `AlienDW-Lite` wasm32 (**344x smaller** than DuckDB-Wasm) & `224 KiB` AArch64 `--lib` C-ABI edge OLAP library.
+  - [`lib/dw/embed_lite_wasm.aln`](../lib/dw/embed_lite_wasm.aln) *(Pure `--caps none`)*: Pay-for-what-you-use **`85.9 KiB` raw / `39.5 KiB` gzip** `AlienDW-Lite` wasm32 (**>400x smaller** than ~35 MiB DuckDB-Wasm; `<90 KiB` raw / `<40 KiB` gzip gate in `tests/dw/dw_w9d_lite_wasm_test.aln`) & `224 KiB` AArch64 `--lib` C-ABI edge OLAP library.
   - [`lib/dw/aql_exec_par.aln`](../lib/dw/aql_exec_par.aln) *(`!actors`)*: Multi-core `pmap` morsel physical `DwPlan` executor (`dw-par-eval-plan`, `dw-aql-exec-par`) with deterministic ascending reductions.
   - [`lib/dw/exec_par.aln`](../lib/dw/exec_par.aln) *(`!actors`)*: Multicore `pmap` morsel execution with canonical ascending `0..M-1` reduction (`T=1 == T=W` parity).
   - [`lib/dw/aql_session.aln`](../lib/dw/aql_session.aln) *(`!io !fs !fs-ro !actors !try`)*: Stateful AlienQL session (`create-table`, `insert`, `load/save-parquet|csv|arrow|iceberg`, parallel `query`, `render-sql`, `explain`, `tables`, `set-threads`) backing `tools/dw/alien_dw.aln`.
@@ -165,7 +166,7 @@ All 47 checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a 
   - [`lib/dw/codec_parquet.aln`](../lib/dw/codec_parquet.aln) *(Pure `--caps none`)*: Pure-Alien Apache Parquet reader/writer (`PLAIN`/`RLE`/`DICT` -> zero-copy `ChunkStrDict`, `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`LZ4`/`ZSTD`), footer-only metadata `COUNT`/`MIN`/`MAX`, and sound 3VL row-group min/max pruning.
   - [`lib/dw/parquet_scan.aln`](../lib/dw/parquet_scan.aln) *(`!fs !fs-ro !actors !try`)*:
     - Direct-on-disk batched `io_uring` (`uring-ring-pread-u8`) Parquet lakehouse engine with footer-only metadata, byte-range column projection, row-group pruning, bulk PLAIN `bytes-to-vec` decode, and 1-pass worker-local fused evaluation.
-  - [`lib/dw/embed_wasm.aln`](../lib/dw/embed_wasm.aln) & [`lib/dw/embed_lite_wasm.aln`](../lib/dw/embed_lite_wasm.aln) *(Pure `--caps none`)*: Zero-dependency `AlienDW-Wasm` (`2.76 MiB` full AQL/HLL/SQL renderer) and **`101.8 KiB` raw / `46.1 KiB` gzip `AlienDW-Lite`** (`344x` smaller than DuckDB-Wasm, plus `224 KiB` AArch64 `--lib` C-ABI).
+  - [`lib/dw/embed_wasm.aln`](../lib/dw/embed_wasm.aln) & [`lib/dw/embed_lite_wasm.aln`](../lib/dw/embed_lite_wasm.aln) *(Pure `--caps none`)*: Zero-dependency `AlienDW-Wasm` (`2.76 MiB` full AQL/HLL/SQL renderer) and **`85.9 KiB` raw / `39.5 KiB` gzip `AlienDW-Lite`** (`>400x` smaller than ~35 MiB DuckDB-Wasm, plus `224 KiB` AArch64 `--lib` C-ABI).
   - [`lib/dw/codec_iceberg.aln`](../lib/dw/codec_iceberg.aln) *(Pure `--caps none`)*: Pure Apache Iceberg v2 metadata/manifest JSON codec (RFC 8259 string/depth-aware scanner) and scoped S3 orphan GC planner.
   - [`lib/dw/iceberg_ext.aln`](../lib/dw/iceberg_ext.aln) *(Pure `--caps none`)*:
     - Full Apache Iceberg v2 extensions: Appendix B Murmur3-32 and hidden partition transforms (`year`/`month`/`day`/`bucket[N]`/`truncate[W]` with UTF-8 code-point truncation).
@@ -208,7 +209,8 @@ Unit tests only check the few datasets someone thought to construct.
 
 AlienDW backs its query optimizer, pruning rules, and storage invariants with **machine-checked mathematical proofs** that hold for **every possible input**, checked by a small proof kernel with zero skipped steps and zero unproven gaps:
 
-- **112 machine-checked zero-sorry theorems** in [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) (Lean 4.36.0, 0 errors, 0 warnings, 0 `sorryAx`):
+- **132 `#print axioms`-audited (134 public / 138 total) machine-checked zero-sorry theorems** in [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) (Lean 4.36.0, 0 errors, 0 warnings, 0 `sorryAx`):
+  - **20 Wave 10 theorems**: probe-range SEMI/ANTI pruning, bitset span overflow guard, multi-way semi-join bitset pushdown & intersection exactness, Snappy SWAR8/overlap causality, fast Parquet PLAIN bounds, HLL zero-count & linear-counting monotonicity, multi-stripe HTAP LSN fencing, row conservation, idempotent compaction & schema compatibility, Iceberg schema-match & multi-file union row conservation, and non-NaN Top-N trichotomy & cutoff pruning.
   - **26 Wave 9 theorems**: build-side 32-bit bitset bijection & SEMI/ANTI soundness, direct-head slot injectivity, `[bmin, bmax]` range pushdown, inner-join build-side flip commutativity, vectorized `CASE WHEN` conditional sum & 3VL else soundness, stripe-disjoint Direct1+HAVING partition exactness, zero-boxing `PlanTopN` cutoff completeness, unique-left `LEFT JOIN + COUNT` equivalence, 3-key 61-bit `pack3`/`unpack3` bijection, 3VL `PredAnd` commutativity, interior-RG filter-column elision soundness, Thrift Compact ZigZag roundtrip, multi-file Iceberg pruning & row conservation, 1-RG streaming fold equivalence, GPU K17–K22 & DDP all-reduce invariants, and HTAP delta-stripe LSN monotonicity & compaction preservation.
   - **16 `Int` / `Option Int` zone-map pruning theorems**: proving that skipping a stripe on `<`, `<=`, `=`, `>=`, `>`, `<>`, `BETWEEN`, `IS NULL`, or `IS NOT NULL` can never drop a matching row.
   - **8 3-valued logic (`Option Bool`) & bag relational rewrite theorems**: covering filter splitting/merging, projection pruning, join pushdowns, and an explicit counterexample proving why `LEFT JOIN` right-side pushdown is forbidden.
@@ -298,6 +300,8 @@ build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
 1. **50,000-row Zero-ETL handoff**: compares zero-copy `ColSegment` handoff (`db.dw_bridge/db-snap->dw-table-fast`) against row-by-row `dw.db_bridge/dw-db-ingest-snap`.
 2. **Concurrent `--acr -O2` HTAP**: runs a live OLTP writer (`2,000` mixed update/insert/delete transactions streaming CDC to an HTAP actor) concurrently with an OLAP reader executing `20` analytical `GROUP BY region SUM(amount)` rollups, asserting bit-exact final checksum parity.
 
+The current [pinned Parquet A/B sweep](../bench/dw/results.json) records **37.85 ms before and 33.51 ms after** for the 6M-row Snappy PQ4 group-by. Packing four price totals per group reduces the live accumulator state without changing the summation order. All five queries matched bit-for-bit, with identical row-group and column reads. The cross-engine runs below are historical comparisons on their original builds.
+
 ### Multi-Wave Scale-Out, AlienQL Core/ClickBench/TPC-H, Direct-on-Parquet `io_uring`, Streaming Spill & 8x A100 GPU Benchmarks (Waves 2-9)
 
 All Wave 2-9 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parquet `io_uring`, disk-spilling, WebAssembly edge, multimodal, and GPU suites are checked in and verified bit-exact against DuckDB 1.4.5/2.0.1, ClickHouse (`chdb` 4.5.1), Polars 1.36.1/2.2.0, and Apache DataFusion 50.1/55.0:
@@ -305,7 +309,7 @@ All Wave 2-9 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parq
 - **Wave 9A Dynamic AQL 22-Query TPC-H SF1 (`T=8`)**: **5.0x** end-to-end speedup over Wave 8A (`5,980 ms -> 1,180 ms`, beating DuckDB 1.4.5's `1,258 ms` full-suite wall time!): `Q18` `2,695 -> 24.9 ms` (**108x**, #1 over DataFusion & DuckDB), `Q13` `420 -> 13.9 ms` (**30x**, #1), `Q12` `495 -> 31.4 ms` (**15.8x**), `Q22` `132 -> 9.0 ms` (**14.7x**, #1).
 - **Wave 9B Direct-on-Disk `io_uring` Parquet (`5/5 #1` clean sweep, 100% pure zero-C Alien!)**: `PQ1` footer meta **`0.227 ms`** (3.6x-460x faster), `PQ2` pruned 5% **`2.03 ms`** (1.6x-34.5x), `PQ3` Q6 disk **`3.93 ms`** (1.24x-19.4x), `PQ4` Q1 Snappy **`24.4 ms`** (beats DuckDB/Polars/DataFusion/chdb), `PQ5` ZSTD pruned **`0.87 ms`** (3.7x-141x).
 - **Wave 9C 22/22 Verified PTX, 8x A100 SF100 (600M Rows) & DDP MLP**: `K17` bit-unpack `0.52 ms` (`123.4 GB/s`), `K21` SEMI 75M `1.21 ms` (`62.1B rows/s`), `K18` gather `0.31 ms` (`95.6 GB/s`), 8x A100 **600M-row SF100** Q6 `7.28 ms` / Q1 `19.8 ms` / K19 3-table Star-Join / K20 CASE-Ratio + **64M-row 8-GPU zero-copy VRAM feature-store → DDP ReLU MLP** (`MSE 0.245 -> 0.145`, 0 host copies); plus Wave 8C **10B-row 480 GB OOV** in `1.98 s` Q6 / `2.20 s` Q1.
-- **Wave 9D `101.8 KiB` `AlienDW-Lite` Wasm, HTAP Delta-Stripe, 2,500-Query Fuzzer & 112 Lean 4 Proofs**: `embed_lite_wasm.aln` compiles to **`101.8 KiB` raw / `46.1 KiB` gzip** (**344x smaller** than DuckDB-Wasm, `0.68 ms` Node inst, `224 KiB` AArch64 `--lib`), **2,500/2,500** 4-oracle DuckDB parity, and **112/112** zero-sorry Lean 4.36.0 theorems.
+- **Wave 9D/10 `<90 KiB` `AlienDW-Lite` Wasm, HTAP Delta-Stripe, 2,500-Query Fuzzer & 132 Audited (134 Public / 138 Total) Lean 4 Proofs**: `embed_lite_wasm.aln` compiles to **`85.9 KiB` raw (`87,939 B`) / `39.5 KiB` gzip (`40,425 B`)** (**>400x smaller** than ~35 MiB DuckDB-Wasm, `1.12 ms` Node inst / `1.02 ms` StarJoin live in `dw_w9d_lite_wasm_test.aln`, `224 KiB` AArch64 `--lib`), **2,500/2,500** 4-oracle DuckDB parity, and **132** `#print axioms`-audited (**134** public / **138** total) zero-sorry Lean 4.36.0 theorems.
 
 <details>
 <summary>Full Multi-Wave scale-out, AlienQL, Parquet io_uring, disk spill & GPU benchmark table (Waves 2-9)</summary>
@@ -315,7 +319,7 @@ All Wave 2-9 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parq
 | **Wave 9A: Full 22-Query TPC-H SF1 Dynamic AQL (6M, T=8)** | All 22 queries Q1-Q22 dynamically (`bench/dw/bench_w8a_tpch22_aql.aln`: direct-index/bitset/flipped/projected joins, CASE/CD/HAVING/TopN) | **`1,180 ms` total** (`Q1=13.3`, `Q2=5.9`, `Q6=5.0`, `Q13=13.9`, `Q18=24.9`, `Q22=9.0 ms`) | `1,258 ms` total DuckDB 1.4.5 (`Q13=36.8`, `Q18=58.2`, `Q22=27.3 ms`) | **5.0x vs W8A; beats DuckDB 1.4.5 total 22-query time!** |
 | **Wave 9B: Direct-on-Disk `io_uring` Parquet Pushdown (6M, 60 RGs, T=8)** | `PQ1` footer meta · `PQ2` pruned 5% · `PQ3` Q6 disk · `PQ4` Q1 Snappy · `PQ5` ZSTD pruned (zero-DOM footer/V1-page + interior-RG elision) | **0.227 / 2.03 / 3.93 / 24.4 / 0.87 ms** (100% pure zero-C Alien!) | 0.82 / 3.20 / 4.89 / 24.84 / 3.24 ms (best of DuckDB / Polars / DataFusion / chdb) | **5/5 #1 clean sweep (1.02x-460x faster!)** |
 | **Wave 9C: 22/22 Verified PTX, 8x A100 SF100 (600M) & 8-GPU DDP MLP** | `K17` bit-unpack (`0.52 ms`) · `K21` SEMI 75M (`1.21 ms`) · `K18` gather (`0.31 ms`) · 600M Q6 (`7.28 ms`) / Q1 (`19.8 ms`) / Star3 (`97.2 ms`) / CASE (`88.5 ms`) · **64M-row DDP MLP** | **82.5B rows/s** SF100 Q6 · **64M VRAM rows -> 12-ep DDP MLP** (`1.22 s`, MSE `0.245->0.145`) | Zero feature rows leave HBM2e across 8x A100 | **22/22 PTX verified (`sm_80`+`sm_90`); 8-GPU DDP** |
-| **Wave 9D: `AlienDW-Lite` Edge Wasm & AArch64 `--lib`** | Pay-for-what-you-use `lib/dw/embed_lite_wasm.aln` (Node.js & Bun) + `libaliendw_lite_a64.o` | **`101.8 KiB` raw / `46.1 KiB` gzip** (`0.68 ms` Node inst · `1.79 ms` StarJoin) · `224 KiB` A64 `.o` | DuckDB-Wasm (~35 MiB raw / ~11 MiB gzip) | **344x smaller than DuckDB-Wasm; 2,500/2,500 4-oracle fuzz** |
+| **Wave 9D/10: `AlienDW-Lite` Edge Wasm & AArch64 `--lib`** | Pay-for-what-you-use `lib/dw/embed_lite_wasm.aln` (Node.js & Bun) + `libaliendw_lite_a64.o` | **`85.9 KiB` raw / `39.5 KiB` gzip** (`1.12 ms` Node inst · `1.02 ms` StarJoin) · `224 KiB` A64 `.o` | DuckDB-Wasm (~35 MiB raw / ~11 MiB gzip) | **>400x smaller than ~35 MiB DuckDB-Wasm; 2,500/2,500 4-oracle fuzz** |
 | **Wave 8A: Dynamic AQL Ceiling Push (T=8)** | `TPCH_Q1_6M` / `CB_Q20_LIKE` / `CB_Q11_SP` / `CB_Q21_URL` / `CB_Q16_UID` | **8.65-14.4 / 0.215 / 0.559 / 0.538 / 2.12 ms** (Dyn AQL) | 31.21 ms DuckDB Q1 · 1.84 / 2.70 / 2.08 / 6.32 ms W7 baseline | **2.2x-8.6x vs W7; 2.2x-13.6x vs DuckDB Q1** |
 | **Wave 8A: Full 22-Query TPC-H SF1 Dynamic AQL (6M, T=8)** | All 22 queries Q1-Q22 dynamically via CTEs, Semi/Anti/2-Key Joins, Having (`bench/dw/bench_w8a_tpch22_aql.aln`) | **6.19 ms** Q2 · **8.65 ms** Q1 · **8.59 ms** Q6 · **11.5 ms** Q15 · **35.6 ms** Q17 (22/22 bit-exact!) | 43.6 / 117.8 / 112.5 / 97.8 / 160.2 ms (DuckDB 1.4.5) | **22/22 dynamic AQL parity; 4.5x-13.6x on core queries** |
 | **Wave 8B: Direct-on-Disk `io_uring` Parquet Pushdown (6M, 60 RGs, T=8)** | Footer meta (`0/60` RGs) · Pruned 5% (`4/60` RGs, `2/10` cols) · Q1 disk (`58/60` RGs, pure-Alien Snappy) · ZSTD (`3/60` RGs) | **2.95 / 9.56 / 73.1 / 9.50 ms** (`0.08%`-`19.3%` file bytes read) | 4.36 / 3.07 / 116.6 / 106.5 ms (DuckDB / ClickHouse `chdb`) | **Beats DuckDB/Polars on footer meta & ClickHouse 5/5** |

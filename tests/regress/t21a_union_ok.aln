@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A union over one representation is a legal type that erases and guards as the base.
+(newtype UserId i64)
+(newtype OrderId i64)
+(def- raw ((x (or UserId OrderId))) -> i64 (if (fx> 0 1) 0 7))
+(def main () (list (raw (make-userid 1)) (raw (make-orderid 2))))

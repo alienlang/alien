@@ -637,7 +637,7 @@
         ((eq h 'module)
          (let ((inside (xar-t18-aliases (cddr e) index)))
            (xar-t18-list2 h (cadr e) (xar-t18-walk-list (cddr e) inside used lang))))
-        ((or (eq h 'type) (eq h 'struct) (eq h 'defstruct) (eq h 'data) (eq h 'import) (eq h 'export)) e)
+        ((or (eq h 'type) (eq h 'struct) (eq h 'defstruct) (eq h 'data) (eq h 'newtype) (eq h 'import) (eq h 'export)) e)
         ((or (eq h 'def) (eq h 'def-) (eq h 'defun) (eq h 'defun-local) (eq h 'defmacro))
          (let ((params (nth 2 e)))
            (xar-t18-list3 h (cadr e) params
