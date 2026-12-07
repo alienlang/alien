@@ -68,10 +68,11 @@
     (json-hdrs (map str str))
     (text-hdrs (map str str))
     (nosniff-hdrs (map str str))
-    (trace-resp h2/H2RespMap))
+    (trace-resp h2/H2RespMap)
+    (peer-addr str))
 
-  ;; Build per-connection pre-allocated H2 constants once on ALPN h2 handoff.
-  (def- make-h2-fast-ctx () -> H2FastCtx
+  ;; Build per-connection pre-allocated H2 constants once on ALPN h2 handoff, carrying kernel peer-addr.
+  (def- make-h2-fast-ctx ((peer-addr str)) -> H2FastCtx
     (make-h2fastctx
       (wt/ProtoH2)
       (wt/ReqEmpty)
@@ -80,7 +81,8 @@
       (map "content-type" "text/plain; charset=utf-8" "x-content-type-options" "nosniff")
       (map "x-content-type-options" "nosniff")
       (h2/acr-h2-response 405 (map "allow" "GET, HEAD, OPTIONS" "x-content-type-options" "nosniff")
-        "Method Not Allowed")))
+        "Method Not Allowed")
+      peer-addr))
 
   ;; Draw 128 bits directly from the OS CSPRNG. If entropy is unavailable, abort rather than issue a nonce.
   (def- fresh-csp-nonce () -> str !fs-ro
@@ -113,7 +115,7 @@
       (wt/make-webreq (h2fastctx-proto ctx) (h2/acr-h2-req-method hreq) path raw-q
         (h2/acr-h2-req-authority hreq) hlist (h2fastctx-empty-params ctx)
         (if (fx= (len body) 0) (h2fastctx-empty-body ctx) (wt/ReqBytes body))
-        "" peer-cert 0 "")))
+        (h2fastctx-peer-addr ctx) peer-cert 0 "")))
 
   ;; True iff s[i..n) holds an ASCII uppercase byte.
   (def- has-upper-p ((s str) (i i64) (n i64)) -> bool
@@ -295,7 +297,7 @@
 
   ;; Serve HTTPS/1.1 keep-alive directly inside the connection supervisor (zero unlinked child actors!).
   (def- (serve-tls-h1 !e) ((conn tls/TLSConnection) (buf str) (handled i64) (max-ka i64) (max-body i64) (wall-off-s i64)
-                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !e)
+                           (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !e)
     (let* ((dl-ns (fx+ (net/acr-monotonic-ns) 5000000000))
            (hr (tls-read-head-init conn buf (wt/WEB-MAX-HEADER-BYTES) dl-ns))
            (c1 (car hr))
@@ -342,7 +344,7 @@
                                           (req (wt/make-webreq (wt/ProtoH1) meth (srv/h1head-path hd)
                                                  (srv/h1head-raw-query hd) (srv/h1head-authority hd) (srv/h1head-headers hd)
                                                  #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes body-s))
-                                                 "" (tls/acr-tls-peer-cert c2) 0 ""))
+                                                 peer-addr (tls/acr-tls-peer-cert c2) 0 ""))
                                           (resp (funcall handler req (tls-req-env wall-off-s))))
                                      (match (wt/webresp-body resp)
                                        ((wt/RespAssetId _) (tls-write-err-and-close c2 501))
@@ -357,7 +359,7 @@
                                                (cond
                                                  ((null c3) nil)
                                                  (ka
-                                                  (serve-tls-h1 c3 leftover (fx+ handled 1) max-ka max-body wall-off-s handler))
+                                                  (serve-tls-h1 c3 leftover (fx+ handled 1) max-ka max-body wall-off-s peer-addr handler))
                                                  (t
                                                   (progn (tls/acr-tls-close-notify c3) t))))))))))))))))))))))))))
 
@@ -383,6 +385,7 @@
         nil
         (let ((alpn (tls/acr-tls-alpn conn))
               (pcert (tls/acr-tls-peer-cert conn))
+              (peer (or (net/acr-tcp-peer-addr cfd) ""))
               ((me (pid sym)) (self)))
           (if (equal alpn "h2")
             (let (((rep (pid bool)) (self)))
@@ -395,7 +398,7 @@
                     (send acc-pid (TlsAccH2Transferred me me-h2 tr))
                     (if (null tr)
                       (progn (send acc-pid (TlsAccH2Done me nil)) nil)
-                      (let* ((ctx (make-h2-fast-ctx))
+                      (let* ((ctx (make-h2-fast-ctx peer))
                              (res (h2/acr-h2-serve-transport-opts tr
                                     (lambda ((hreq h2/H2ReqMap)) -> h2/H2RespMap
                                       (dispatch-h2-req hreq pcert wall-off-s ctx handler))
@@ -407,7 +410,7 @@
               (let ((go (recv-match
                           (ok ok)
                           ((:after 1000) nil))))
-                (if go (serve-tls-h1 conn "" 0 1000 h1-max-body wall-off-s handler) (tls/acr-tls-close-notify conn))
+                (if go (serve-tls-h1 conn "" 0 1000 h1-max-body wall-off-s peer handler) (tls/acr-tls-close-notify conn))
                 (net/acr-tcp-close cfd)
                 t)))))))
 
