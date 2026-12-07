@@ -72,15 +72,15 @@
          (r/Ok (make-tsagarch p o q family z)) (r/Err "tsa-garch: invalid orders, positivity, persistence or nu")))))
 
   ;; Cast only after checking the underlying boxed representation.
-  (def- (cast a z) ((x a)) -> z (at (vec 0 x) 1))
+  (def- (cast a z) ((x a)) -> z (let ((k 1)) (at (vec 0 x) k)))
 
   ;; The reader and vec-set can forge a tag or fields, so validate every field before use.
   (def- (valid-model? a) ((x a) (cap i64) (dim i64)) -> bool
     (and (vecp x) (fx= (len x) 6) (eq (at x 0) '__struct_exp.tsa_garch/tsagarch)
-      (fixnump (at x 1)) (fixnump (at x 2)) (fixnump (at x 3))
-      (symbolp (at x 4)) (f64-vecp (at x 5))
-      (valid-orders? (at x 1) (at x 2) (at x 3) (at x 4) cap dim)
-      (parameters? (cast (at x 5)) (c/ctrl-lane (at x 1)) (c/ctrl-lane (at x 2)) (c/ctrl-lane (at x 3)) (at x 4))))
+      (let ((p (at x 1)) (o (at x 2)) (q (at x 3)) (fam (at x 4)) (z (at x 5)))
+        (and (fixnump p) (fixnump o) (fixnump q) (symbolp fam) (f64-vecp z)
+          (valid-orders? p o q fam cap dim)
+          (parameters? (cast z) (c/ctrl-lane p) (c/ctrl-lane o) (c/ctrl-lane q) fam)))))
 
   ;; Stable softmax uses a fixed zero logit for unused persistence.
   (def- max-logit ((u f64-vec) (i i64) (n i64) (mx f64)) -> f64

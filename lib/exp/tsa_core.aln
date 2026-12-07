@@ -13,9 +13,13 @@
   ;; Verify the reader representation before narrowing; generated accessors alone are insufficient.
   (def- (policy? a) ((x a)) -> bool
     (and (vecp x) (fx= (len x) 5) (eq (at x 0) '__struct_exp.tsa_core/tsalimits)
-      (fixnump (at x 1)) (fixnump (at x 2)) (fixnump (at x 3)) (fixnump (at x 4))
-      (c/ctrl-bounded-int? (at x 1) 1 33554432) (c/ctrl-bounded-int? (at x 2) 1 64)
-      (c/ctrl-bounded-int? (at x 3) 1 33554432) (c/ctrl-bounded-int? (at x 4) 1 10000)))
+      (let ((v1 (at x 1)) (v2 (at x 2)) (v3 (at x 3)) (v4 (at x 4)))
+        (and (fixnump v1) (fixnump v2) (fixnump v3) (fixnump v4)
+          (c/ctrl-bounded-int? v1 1 33554432) (c/ctrl-bounded-int? v2 1 64)
+          (c/ctrl-bounded-int? v3 1 33554432) (c/ctrl-bounded-int? v4 1 10000)))))
+
+  ;; Cast only after `policy?` has checked the raw fields.
+  (def- (narrow a z) ((x a)) -> z (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Build a checked policy without exposing the raw constructor.
   (def tsa-limits ((cells int) (dim int) (rows int) (iterations int)) -> (r/Result TsaLimits str)
@@ -29,7 +33,7 @@
   ;; Return validated bounds in parameter order, including when the policy came from parse-lisp.
   (def (tsa-budget a) ((x a)) -> (r/Result (tuple i64 i64 i64 i64) str)
     (if (and (vecp x) (policy? x))
-      (let (((b (tuple i64 i64 i64 i64)) (vec (at x 1) (at x 2) (at x 3) (at x 4)))) (r/Ok b))
+      (let (((b (tuple i64 i64 i64 i64)) (narrow (vec (at x 1) (at x 2) (at x 3) (at x 4))))) (r/Ok b))
       (r/Err "tsa: malformed limits")))
 
   ;; Compute a packed length without multiplying dimensions until they have been bounded.
