@@ -400,7 +400,7 @@ function da(x: DemoAtom): DemoAtom {
   return x;
 }
 
-/** Exercises all 16 standard macros from lib/macros.aln alongside Wave-T7/T9A/T18A typed forms. */
+/** Exercises all 15 standard macros from lib/macros.aln alongside compiler-native newtype and typed forms. */
 export function demo(): readonly DemoRow[] {
   const scores: ScoreMap = new Map<any, any>([["alpha", 10n], ["beta", 0n]]);
   const a = when(al_bool((3n > 2n)), 10n, 11n);

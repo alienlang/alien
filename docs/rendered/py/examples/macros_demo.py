@@ -356,7 +356,7 @@ def demo_t18a(scores: ScoreMap) -> list[DemoAtom]:
 def da(x: DemoAtom) -> DemoAtom:
     return x
 
-# Exercises all 16 standard macros from lib/macros.aln alongside Wave-T7/T9A/T18A typed forms.
+# Exercises all 15 standard macros from lib/macros.aln alongside compiler-native newtype and typed forms.
 def demo() -> list[DemoRow]:
     scores: ScoreMap = {"alpha": 10, "beta": 0}
     a = when(al_bool((3 > 2)), 10, 11)
