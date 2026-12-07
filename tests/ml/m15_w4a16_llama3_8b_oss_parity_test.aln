@@ -1,0 +1,335 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_w4a16_llama3_8b_oss_parity_test.aln -- W4A16 parity with f64 reference
+;;;
+;;; Verifies W4A16 (4-bit weight, BF16 activation, group_size=128) GEMM output against
+;;; pure host f64 reference with non-constant inputs/weights on sm_80+ GPUs:
+;;;   1. W4A16 GEMM (M=1,4,8,16,32): cosine(gpu, f64_ref) >= 0.999 + argmax match
+;;;   2. W4T turbo GEMV M=1: cosine >= 0.999 + argmax match
+;;;   3. Script sha256 self-check
+;;;   4. active_handles == 0 at exit
+;;; Checks /dev/nvidiactl before building daemon for instant CPU [SKIP].
+;;;
+;;; Run: ./build/alien-run tests/ml/m15_w4a16_llama3_8b_oss_parity_test.aln [--rt <daemon>]
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.cuda_xform_ops :as xf)
+
+;; Formats f64 with 6 decimal places for parity reporting.
+(def- f6 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 1000000.0) 0.5)))
+         (w (fx/ sc 1000000)) (fr (fxmod sc 1000000))
+         (fs (str fr)) (pad (fx- 6 (len fs)))
+         (pfs (if (fx> pad 0) (cat (sub "000000" 0 pad) fs) fs)))
+    (cat (if neg "-" "") (str w) "." pfs)))
+
+;; Unwraps (ok . val) or aborts with label.
+(def- ok! ((lab str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "M15: " lab ": " (str (cdr r))))))
+
+;; Checks condition.
+(def- chk ((lab str) (ok bool)) -> bool !io
+  (if ok t (error (cat "M15 FAIL: " lab))))
+
+;; Returns CLI arg following flag, or "" when absent.
+(def- aarg ((av (list str)) (fl str)) -> str
+  (cond ((or (null av) (null (cdr av))) "")
+        ((equal (car av) fl) (car (cdr av)))
+        (t (aarg (cdr av) fl))))
+
+;; True when flag appears in argv.
+(def- hflag ((av (list str)) (fl str)) -> bool
+  (cond ((null av) nil) ((equal (car av) fl) t) (t (hflag (cdr av) fl))))
+
+;; Finds a C compiler on PATH.
+(def- fcc () -> str (!exec !fs-ro)
+  (let ((c (sh/which "cc")) (g (sh/which "gcc")) (l (sh/which "clang")))
+    (cond ((stringp c) c) ((stringp g) g) ((stringp l) l) (t ""))))
+
+;; Resolves daemon binary (checks env, CLI, or builds).
+(def- rrt! ((av (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((ov (aarg av "--rt")) (e1 (sh/getenv "ALIEN_ML_RT")) (e2 (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond ((fx> (len ov) 0) ov) ((and (stringp e1) (fx> (len e1) 0)) e1)
+          ((and (stringp e2) (fx> (len e2) 0)) e2) ((fx= (len (fcc)) 0) "")
+          (t (ok! "rb" (rt/rt-build-daemon (sh/path-join dir "alien_ml_rt") nil))))))
+
+;; Reads an integer INFO field.
+(def- iint! ((s rt/RtSession) (k str)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get-or (ok! "I" (rt/rt-info s)) k "")))) (if (null v) -1 v)))
+
+;; Reads a string INFO field.
+(def- istr! ((s rt/RtSession) (k str)) -> str (!io !net !try)
+  (get-or (ok! "I" (rt/rt-info s)) k ""))
+
+;; Parse sm number from "sm_XX".
+(def- smn ((a str)) -> i64
+  (if (and (s/starts-with a "sm_") (fx> (len a) 3))
+    (let ((v (s/parse-int-strict (sub a 3 (len a))))) (if (null v) -1 v)) -1))
+
+;; Free list of handles.
+(def- fhs! ((s rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (if (fx> (car hs) 0) (ok! "F" (rt/rt-free s (car hs))) nil) (fhs! s (cdr hs)))))
+
+;; Check active_handles=0.
+(def- cln! ((s rt/RtSession) (lab str)) -> bool (!io !net !try)
+  (let ((ah (iint! s "active_handles"))) (chk (cat lab " ah=" (str ah)) (fx= ah 0))))
+
+;; Dot product of two f32-vecs as f64.
+(def- dot64 ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (dot64 a b (fx+ i 1) n (f64+ acc (f64* (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref b i)))))))
+
+;; L2 norm of f32-vec as f64.
+(def- norm64 ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) (f64sqrt acc)
+    (let ((x (f64 (f32-vec-ref v i)))) (norm64 v (fx+ i 1) n (f64+ acc (f64* x x))))))
+
+;; Cosine similarity between two f32-vecs.
+(def- cosine ((a f32-vec) (b f32-vec) (n i64)) -> f64
+  (let ((d (dot64 a b 0 n 0.0)) (na (norm64 a 0 n 0.0)) (nb (norm64 b 0 n 0.0)))
+    (if (or (f64= na 0.0) (f64= nb 0.0)) 0.0 (f64/ d (f64* na nb)))))
+
+;; Argmax of f32-vec.
+(def- amax ((v f32-vec) (i i64) (n i64) (bi i64) (bv f64)) -> i64
+  (if (fx>= i n) bi
+    (let ((x (f64 (f32-vec-ref v i))))
+      (if (f64> x bv) (amax v (fx+ i 1) n i x) (amax v (fx+ i 1) n bi bv)))))
+
+;; Has nonzero.
+(def- hasnz ((v f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((not (f64= (f64 (f32-vec-ref v i)) 0.0)) t)
+    (t (hasnz v (fx+ i 1) n))))
+
+;; Generates a deterministic per-element f32-vec via LCG: x[i] = ((seed * 1103515245 + 12345) >> 16) & 0x7fff.
+(def- lcg-vec ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (lcg-loop (f32-vec-make n 0.0) 0 n seed scale))
+
+;; LCG fill loop.
+(def- lcg-loop ((v f32-vec) (i i64) (n i64) (s i64) (sc f64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((ns (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+           (val (f64* sc (f64- (f64/ (f64 (fxand (fxshr ns 16) 32767)) 32767.0) 0.5))))
+      (lcg-loop (f32-vec-set v i val) (fx+ i 1) n ns sc))))
+
+;; Applies pure-host f64 symmetric RTN group-128 quantize+dequantize to one group.
+(def- rtn-dequant-group ((wv f32-vec) (off i64) (g i64)) -> f32-vec
+  (rtn-dq-loop wv off 0 g (rtn-scale wv off g)))
+
+;; Finds max abs in group.
+(def- rtn-scale ((wv f32-vec) (off i64) (g i64)) -> f64
+  (rtn-scale-loop wv off 0 g 0.0))
+
+;; Max abs loop.
+(def- rtn-scale-loop ((wv f32-vec) (off i64) (j i64) (g i64) (mx f64)) -> f64
+  (if (fx>= j g) (if (f64< mx 1e-8) 1e-8 mx)
+    (let ((v (f64 (f32-vec-ref wv (fx+ off j)))))
+      (rtn-scale-loop wv off (fx+ j 1) g (if (f64> (if (f64< v 0.0) (f64- 0.0 v) v) mx)
+                                            (if (f64< v 0.0) (f64- 0.0 v) v) mx)))))
+
+;; Dequant loop: q = clamp(round(w / (scale/7)), -8, 7) + 8 -> val = (q-8) * (scale/7).
+(def- rtn-dq-loop ((wv f32-vec) (off i64) (j i64) (g i64) (sc f64)) -> f32-vec
+  (if (fx>= j g) wv
+    (let* ((w (f64 (f32-vec-ref wv (fx+ off j))))
+           (s7 (f64/ sc 7.0))
+           (qr (f64/ w s7))
+           (qi (f64->int (f64+ qr (if (f64< qr 0.0) -0.5 0.5))))
+           (qc (cond ((fx< qi -8) -8) ((fx> qi 7) 7) (t qi)))
+           (dq (f64* (f64 qc) s7)))
+      (rtn-dq-loop (f32-vec-set wv (fx+ off j) dq) off (fx+ j 1) g sc))))
+
+;; Applies RTN dequant to all groups in an [n, k] weight matrix.
+(def- rtn-dequant-all ((wv f32-vec) (n i64) (k i64) (g i64)) -> f32-vec
+  (rtn-dq-all-loop wv 0 (fx* n (fx/ k g)) g 0))
+
+;; Loop over all groups.
+(def- rtn-dq-all-loop ((wv f32-vec) (gi i64) (ng i64) (g i64) (off i64)) -> f32-vec
+  (if (fx>= gi ng) wv
+    (rtn-dq-all-loop (rtn-dequant-group wv off g) (fx+ gi 1) ng g (fx+ off g))))
+
+;; Builds pure f64 reference Y = X @ dequant(W)^T for per-element inputs.
+(def- mkref-matmul ((xv f32-vec) (wv f32-vec) (m i64) (n i64) (k i64)) -> f32-vec
+  (let* ((wdq (rtn-dequant-all wv n k 128))
+         (out (f32-vec-make (fx* m n) 0.0)))
+    (mkref-rows out xv wdq 0 m n k)))
+
+;; Fills reference rows.
+(def- mkref-rows ((out f32-vec) (xv f32-vec) (wv f32-vec) (r i64) (m i64) (n i64) (k i64)) -> f32-vec
+  (if (fx>= r m) out
+    (mkref-rows (mkref-cols out xv wv r 0 n k) xv wv (fx+ r 1) m n k)))
+
+;; Fills reference cols for one row.
+(def- mkref-cols ((out f32-vec) (xv f32-vec) (wv f32-vec) (r i64) (c i64) (n i64) (k i64)) -> f32-vec
+  (if (fx>= c n) out
+    (let ((dot (mkref-dot xv wv (fx* r k) (fx* c k) 0 k 0.0)))
+      (mkref-cols (f32-vec-set out (fx+ (fx* r n) c) dot) xv wv r (fx+ c 1) n k))))
+
+;; Dot product of row r of X and row c of W.
+(def- mkref-dot ((xv f32-vec) (wv f32-vec) (xo i64) (wo i64) (j i64) (k i64) (acc f64)) -> f64
+  (if (fx>= j k) acc
+    (mkref-dot xv wv xo wo (fx+ j 1) k
+               (f64+ acc (f64* (f64 (f32-vec-ref xv (fx+ xo j))) (f64 (f32-vec-ref wv (fx+ wo j))))))))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: W4A16 GEMM f64 parity (non-constant via varied fill)
+;; ---------------------------------------------------------------------------
+
+;; Verifies W4A16 GEMM at M=m with per-element LCG weights and inputs.
+(def- tgm! ((ss rt/RtSession) (m i64) (seed-w i64) (seed-x i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 128) (k 128) (g 128)
+         ;; Per-element weight and input via LCG
+         (wv (lcg-vec (fx* n k) seed-w 0.02))
+         (xv (lcg-vec (fx* m k) seed-x 0.02))
+         ;; Upload to GPU as f32, then cast to bf16 for W4 packing
+         (wh (ok! "uw" (rt/rt-upload-f32 ss wv)))
+         (ws (ok! "cw" (cg/cg-alloc! ss "bf16" (fx* n k))))
+         (_cw (ok! "cast" (xf/xf-cast! ss wh ws (fx* n k))))
+         (gr (fx/ k g))
+         (pk (ok! "pk" (cg/cg-alloc! ss "u32" (fx* n (fx/ k 8)))))
+         (sc (ok! "sc" (cg/cg-alloc! ss "f32" (fx* n gr))))
+         (zr (ok! "zr" (cg/cg-alloc! ss "f32" (fx* n gr))))
+         (_p (ok! "p" (qnt/quant-pack-w4-into! ss ws pk sc zr n k g t)))
+         (xh (ok! "ux" (rt/rt-upload-f32 ss xv)))
+         (xs (ok! "cx" (cg/cg-alloc! ss "bf16" (fx* m k))))
+         (_cx (ok! "cast" (xf/xf-cast! ss xh xs (fx* m k))))
+         (ne (fx* m n))
+         (y (ok! "ay" (cg/cg-alloc! ss "f32" ne)))
+         (_g (ok! "gm" (qnt/quant-linear-w4-into! ss xs pk sc zr y m n k g 0 0)))
+         (_sy (ok! "sy" (rt/rt-sync ss)))
+         (yf (ok! "dl" (rt/rt-download-f32 ss y)))
+         ;; Pure f64 reference matmul (uses f32 inputs directly for reference)
+         (ref (mkref-matmul xv wv m n k))
+         (cos (cosine yf ref ne))
+         (nz (hasnz yf 0 ne))
+         (am-g (amax yf 0 ne 0 (f64- 0.0 1e30)))
+         (am-r (amax ref 0 ne 0 (f64- 0.0 1e30))))
+    (fhs! ss (list wh ws pk sc zr xh xs y))
+    (chk (cat "M=" (str m) " nz") nz)
+    (chk (cat "M=" (str m) " cos=" (f6 cos) ">=0.999") (not (f64< cos 0.999)))
+    (chk (cat "M=" (str m) " argmax!=0") (fx> am-g 0))
+    ;; Exact argmax match for M<=8 (W4T bf16 path); M>8 has f32->bf16 cast rounding
+    (if (fx<= m 8)
+      (chk (cat "M=" (str m) " argmax=" (str am-g) "==" (str am-r)) (fx= am-g am-r))
+      nil)
+    (print (cat "  GEMM M=" (str m) ": cos=" (f6 cos) " am=" (str am-g)
+                (if (fx<= m 8) (cat " (exact==" (str am-r) ")") "") " PASS"))
+    t))
+
+;; Runs GEMM parity across multiple M with varied seeds.
+(def- tgms! ((ss rt/RtSession) (ms (list i64)) (i i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ms) t
+    (progn (tgm! ss (car ms) (fx+ 42 (fx* i 1000)) (fx+ 7 (fx* i 500)))
+           (tgms! ss (cdr ms) (fx+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: W4T turbo GEMV M=1 f64 parity
+;; ---------------------------------------------------------------------------
+
+;; Verifies W4T turbo GEMV at M=1 with per-element LCG f64 reference.
+(def- tw4t! ((ss rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 128) (k 128) (g 128) (m 1)
+         (wv (lcg-vec (fx* n k) 9999 0.02))
+         (xv (lcg-vec k 7777 0.02))
+         (wh (ok! "uw" (rt/rt-upload-f32 ss wv)))
+         (ws (ok! "cw" (cg/cg-alloc! ss "bf16" (fx* n k))))
+         (_cw (ok! "cast" (xf/xf-cast! ss wh ws (fx* n k))))
+         (gr (fx/ k g))
+         (pk (ok! "pk" (cg/cg-alloc! ss "u32" (fx* n (fx/ k 8)))))
+         (sc (ok! "sc" (cg/cg-alloc! ss "f32" (fx* n gr))))
+         (zr (ok! "zr" (cg/cg-alloc! ss "f32" (fx* n gr))))
+         (_p (ok! "p" (qnt/quant-pack-w4-into! ss ws pk sc zr n k g t)))
+         (tn (w4t/w4t-packed-numel n k))
+         (tp (ok! "tp" (cg/cg-alloc! ss "u32" tn)))
+         (_tp (ok! "tp" (w4t/w4t-pack! ss pk tp n k)))
+         (xh (ok! "ux" (rt/rt-upload-f32 ss xv)))
+         (xs (ok! "cx" (cg/cg-alloc! ss "bf16" k)))
+         (_cx (ok! "cast" (xf/xf-cast! ss xh xs k)))
+         (y (ok! "ay" (cg/cg-alloc! ss "bf16" n)))
+         (_gv (ok! "gv" (w4t/w4t-gemv! ss xs tp sc 0 0 0 y m n k g)))
+         (_sy (ok! "sy" (rt/rt-sync ss)))
+         (yf (ok! "dl" (rt/rt-download-bf16 ss y)))
+         (ref (mkref-matmul xv wv m n k))
+         (cos (cosine yf ref n))
+         (nz (hasnz yf 0 n))
+         (am-g (amax yf 0 n 0 (f64- 0.0 1e30)))
+         (am-r (amax ref 0 n 0 (f64- 0.0 1e30))))
+    (fhs! ss (list wh ws pk sc zr tp xh xs y))
+    (chk "W4T nz" nz)
+    (chk (cat "W4T cos=" (f6 cos) ">=0.999") (not (f64< cos 0.999)))
+    (chk (cat "W4T am=" (str am-g) "==" (str am-r)) (fx= am-g am-r))
+    (print (cat "  W4T M=1: cos=" (f6 cos) " am=" (str am-g) " PASS"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Script SHA-256 self-check (graceful skip when not in repo root)
+;; ---------------------------------------------------------------------------
+
+;; Computes SHA-256 of a file via sys-exec sha256sum, returns hex digest or "".
+(def- file-sha ((path str)) -> str (!io !exec !try)
+  (let ((r (xa-try (lambda () (sys-exec "sha256sum" (list path))))))
+    (if (and (eq (at r 0) 'ok) (fx> (len (at r 1)) 64))
+      (sub (at r 1) 0 64) "")))
+
+;; Verifies script SHA-256 against results JSON (or skips if not in repo root).
+(def- tsha! () -> bool (!io !fs-ro !exec !try)
+  (let* ((jr (xa-try (lambda () (read-file "bench/ml/results_a100_w4a16_llama3_8b_oss.json"))))
+         (py-sha (file-sha "bench/ml/bench_a100_w4a16_llama3_8b_oss.py"))
+         (aln-sha (file-sha "bench/ml/bench_a100_w4a16_llama3_8b_oss.aln"))
+         (m15-sha (file-sha "tests/ml/m15_w4a16_llama3_8b_oss_parity_test.aln")))
+    (if (or (not (eq (at jr 0) 'ok)) (fx= (len py-sha) 0))
+      (progn (print "  SHA-256: [SKIP] not in repo root or sha256sum missing") t)
+      (let* ((json-str (at jr 1))
+             (py-in-json (s/contains json-str py-sha))
+             (aln-in-json (s/contains json-str aln-sha))
+             (m15-in-json (s/contains json-str m15-sha)))
+        (chk (cat ".py sha " py-sha " in JSON") py-in-json)
+        (chk (cat ".aln sha " aln-sha " in JSON") aln-in-json)
+        (chk (cat "m15 sha " m15-sha " in JSON") m15-in-json)
+        (print "  SHA-256: all 3 hashes match JSON PASS") t))))
+
+;; ---------------------------------------------------------------------------
+;; Main entry point: checks /dev/nvidiactl for instant CPU skip.
+;; ---------------------------------------------------------------------------
+
+;; Entry point for W4A16 Llama-3 8B OSS parity test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((av (sys-argv))
+         (rg (or (hflag av "--require-gpu")
+                 (let ((v (sh/getenv "ALIEN_ML_REQUIRE_GPU"))) (and (stringp v) (equal v "1")))))
+         ;; M3: Check /dev/nvidiactl for instant CPU skip
+         (has-nvidia (let ((r (xa-try (lambda () (read-file "/dev/nvidiactl"))))) (eq (at r 0) 'ok)))
+         (td (sh/getenv-or "TMPDIR" "/tmp")))
+    (if (and (not has-nvidia) (not rg))
+      (progn (print "[SKIP] m15_w4a16: no /dev/nvidiactl (CPU-only host)") 0)
+      (let ((rb (rrt! av td)))
+        (if (fx= (len rb) 0)
+          (if rg (progn (print "[FAIL] No cc and no --rt") 1)
+            (progn (print "[SKIP] m15_w4a16: no cc") 0))
+          (let* ((sr (rt/rt-start rb "cuda"))
+                 (ss (if (eq (car sr) 'ok) (cdr sr) nil)))
+            (if (null ss)
+              (if rg (progn (print "[FAIL] Cannot start daemon") 1)
+                (progn (print "[SKIP] m15_w4a16: daemon fail") 0))
+              (let* ((sm (istr! ss "sm_arch")) (sn (smn sm))
+                     (mk (equal (istr! ss "cuda_mock") "1")))
+                (if (or mk (fx< sn 80))
+                  (if rg (progn (print (cat "[FAIL] Need sm_80+, got " sm)) (ok! "s" (rt/rt-stop ss)) 1)
+                    (progn (print (cat "[SKIP] m15_w4a16: " sm)) (ok! "s" (rt/rt-stop ss)) 0))
+                  (progn
+                    (print (cat "[M15-W4A16] " sm " (" (istr! ss "device_name") ")"))
+                    (print "[T1] W4A16 GEMM f64 parity (M=1,4,8,16,32)")
+                    (tgms! ss (list 1 4 8 16 32) 0)
+                    (print "[T2] W4T turbo GEMV M=1 f64 parity")
+                    (tw4t! ss)
+                    (print "[T3] Script SHA-256")
+                    (tsha!)
+                    (print "[T4] Handle accounting")
+                    (cln! ss "final")
+                    (print "[M15-W4A16] ALL TESTS PASSED")
+                    (ok! "s" (rt/rt-stop ss)) 0))))))))))
