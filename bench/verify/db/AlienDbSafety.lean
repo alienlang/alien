@@ -2,8 +2,8 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves core database invariants in sections 1-13 and 16-33 (256 sealed public theorems in this
-  file, plus 10 `--verify` contract proofs = 266 total, 0 `sorry`) using only Lean 4
+  Proves core database invariants in sections 1-13 and 16-38 (306 sealed public theorems in this
+  file, plus 10 `--verify` contract proofs = 316 total, 0 `sorry`) using only Lean 4
   core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -8329,6 +8329,1318 @@ theorem wasm_stage_row_non_overlapping_24b (ptr idx1 idx2 : Int) (hne : idx1 ≠
     (ptr + idx1 * 24 + 24 ≤ ptr + idx2 * 24) ∨ (ptr + idx2 * 24 + 24 ≤ ptr + idx1 * 24) := by
   omega
 
+/-! ==========================================================================
+    SECTION 34: Pager Write-Buffer, No-WAL Crash Barrier, Mmap Error Fencing
+                & 16 MiB Pool Budget
+    (`lib/exp/db/pager.aln`, `pager_wb.aln`, `pager_mmap.aln`)
+    ========================================================================== -/
+
+/-- State of an `exp.db.pager` handle with bounded write buffer (`pager-open-wb`)
+    and optional read-only mmap (`pager-mmap-open`). -/
+structure W13WbPager where
+  tree    : Int → Option Int
+  wb      : Int → Option Int
+  wbCount : Nat
+  err     : Nat
+  mapped  : Bool
+
+/-- Blind write into the bounded write buffer (`stage-put-in`), no-op when fenced (`err ≠ 0`). -/
+def w13WbPut (s : W13WbPager) (k v : Int) : W13WbPager :=
+  if s.err ≠ 0 then s
+  else
+    { s with
+      wb := fun x => if x == k then some v else s.wb x
+      wbCount := if (s.wb k).isSome then s.wbCount else s.wbCount + 1 }
+
+/-- Flush the write buffer into the B+Tree (`stage-flush` / `pager-wb-flush`). -/
+def w13WbFlush (s : W13WbPager) : W13WbPager :=
+  if s.err ≠ 0 then s
+  else
+    { s with
+      tree := fun x => match s.wb x with | some v => some v | none => s.tree x
+      wb := fun _ => none
+      wbCount := 0 }
+
+/-- Point lookup (`pager-get`): fenced on `err ≠ 0`, else checks write buffer before tree. -/
+def w13WbGet (s : W13WbPager) (k : Int) : Option Int :=
+  if s.err ≠ 0 then none
+  else match s.wb k with
+       | some v => some v
+       | none => s.tree k
+
+/-- Sum of values over keys `ks` via `w13WbGet` (models flush-on-scan parity). -/
+def w13WbRangeSum (s : W13WbPager) : List Int → Int
+  | [] => 0
+  | k :: ks => (match w13WbGet s k with | some v => v | none => 0) + w13WbRangeSum s ks
+
+/-- Exact 1:1 model of `pager-mmap-get` in `lib/exp/db/pager_mmap.aln`:
+    when `err ≠ 0` it skips `pager-wb-probe` and `mapped-p`, returning `none`
+    so buffered rows are never leaked after an I/O error. -/
+def w13PagerMmapGet (s : W13WbPager) (k : Int) : Option Int :=
+  if s.err ≠ 0 then none
+  else if s.wbCount > 0 then
+    match s.wb k with
+    | some v => some v
+    | none => s.tree k
+  else s.tree k
+
+/-- State of a `pager-nowal` checkpoint group (`nowal-group` in `lib/exp/db/pager.aln`). -/
+structure W13NowalState where
+  diskCkpt     : Int → Option Int
+  walCommitted : Option (Int → Option Int)
+  memState     : Int → Option Int
+  err          : Nat
+
+/-- Exact `nowal-group` barrier: `fd-fdatasync` runs BEFORE logging/syncing the WAL block;
+    if `fdatasyncOk = false`, `PG-ERR-IO` is set and `walCommitted` is untouched. -/
+def w13NowalGroupStep (s : W13NowalState) (fdatasyncOk : Bool) : W13NowalState :=
+  if !fdatasyncOk then
+    { s with err := 1 }
+  else
+    { s with walCommitted := some s.memState }
+
+/-- Crash recovery under `pager-nowal`: committed WAL block if present, else pre-session checkpoint. -/
+def w13NowalRecover (s : W13NowalState) : Int → Option Int :=
+  match s.walCommitted with
+  | some m => m
+  | none   => s.diskCkpt
+
+/-- Exact write-buffer word count `8 + 4 * s` (`stage-words` in `lib/exp/db/pager_gap.aln`). -/
+def w13StageWords (s : Nat) : Nat := 8 + 4 * s
+
+/-- Exact `stage-fit` from `lib/exp/db/pager_wb.aln`: halve `s` until `8 + 4 * s ≤ (cap / 8) * 512`
+    or `s ≤ 16`. -/
+def w13StageFit (cap : Nat) : Nat → Nat
+  | s =>
+    if _h : s ≤ 16 ∨ w13StageWords s ≤ (cap / 8) * 512 then s
+    else w13StageFit cap (s / 2)
+termination_by s => s
+decreasing_by omega
+
+/-- Exact `stage-size` from `lib/exp/db/pager_wb.aln`: 0 below 64 frames, else `stage-fit cap s0`. -/
+def w13StageSize (cap s0 : Nat) : Nat :=
+  if cap < 64 then 0 else w13StageFit cap s0
+
+/-- Exact borrowed frame count `wbk` from `pager-open-wb` (`lib/exp/db/pager.aln`):
+    0 when `stage-size = 0`, else `(stage-words s + 511) / 512`. -/
+def w13StageFrames (cap s0 : Nat) : Nat :=
+  let s := w13StageSize cap s0
+  if s = 0 then 0 else (w13StageWords s + 511) / 512
+
+/-- Remaining live B+Tree frames in the `cap`-frame pool when the write buffer is active. -/
+def w13LiveFrames (cap s0 : Nat) : Nat :=
+  cap - w13StageFrames cap s0
+
+/-- Borrowed write-buffer byte footprint (`4096` bytes per 512-word page frame). -/
+def w13StageBytes (cap s0 : Nat) : Nat :=
+  w13StageFrames cap s0 * 4096
+
+private theorem w13_stage_fit_words_le (cap s : Nat) (hcap : 64 ≤ cap) :
+    w13StageWords (w13StageFit cap s) ≤ (cap / 8) * 512 := by
+  induction s using Nat.strongRecOn with
+  | ind n ih =>
+    rw [w13StageFit]
+    split
+    · rename_i h
+      rcases h with hle | hfit
+      · unfold w13StageWords; omega
+      · exact hfit
+    · rename_i h
+      have hgt : 16 < n := by omega
+      exact ih (n / 2) (by omega)
+
+/-- 34.1 Read-your-writes: an unfenced `pager-open-wb` put is immediately visible to `pager-get`. -/
+theorem w13_wb_read_your_writes (s : W13WbPager) (k v : Int) (hok : s.err = 0) :
+    w13WbGet (w13WbPut s k v) k = some v := by
+  simp [w13WbGet, w13WbPut, hok]
+
+/-- 34.2 Isolation: a buffered put to key `k` leaves every distinct key `k' ≠ k` unchanged. -/
+theorem w13_wb_put_other_key_preserved (s : W13WbPager) (k k' v : Int)
+    (hok : s.err = 0) (hne : k' ≠ k) :
+    w13WbGet (w13WbPut s k v) k' = w13WbGet s k' := by
+  simp [w13WbGet, w13WbPut, hok, hne]
+
+/-- 34.3 Flush-on-read/checkpoint equivalence: `pager-wb-flush` preserves `pager-get` for every key. -/
+theorem w13_wb_flush_get_equiv (s : W13WbPager) (k : Int) (hok : s.err = 0) :
+    w13WbGet (w13WbFlush s) k = w13WbGet s k := by
+  simp [w13WbGet, w13WbFlush, hok]
+
+/-- 34.4 `pager-wb-flush` drains the write buffer completely (`wbCount = 0` and empty map). -/
+theorem w13_wb_flush_clears_buffer (s : W13WbPager) (hok : s.err = 0) :
+    (w13WbFlush s).wbCount = 0 ∧ ∀ k, (w13WbFlush s).wb k = none := by
+  simp [w13WbFlush, hok]
+
+/-- 34.5 `pager-wb-flush` is idempotent on any pager state. -/
+theorem w13_wb_flush_idempotent (s : W13WbPager) :
+    w13WbFlush (w13WbFlush s) = w13WbFlush s := by
+  by_cases h : s.err = 0
+  · simp [w13WbFlush, h]
+  · simp [w13WbFlush, h]
+
+/-- 34.6 Flush-on-scan equivalence: scanning any key sequence before or after `pager-wb-flush`
+    produces the exact same aggregate sum. -/
+theorem w13_wb_scan_range_flush_equiv (s : W13WbPager) (ks : List Int) (hok : s.err = 0) :
+    w13WbRangeSum (w13WbFlush s) ks = w13WbRangeSum s ks := by
+  induction ks with
+  | nil => rfl
+  | cons k rest ih =>
+    simp [w13WbRangeSum, w13_wb_flush_get_equiv s k hok, ih]
+
+/-- 34.7 `nowal-group` crash barrier: a failed `fdatasync` sets `PG-ERR-IO` and short-circuits
+    BEFORE writing or syncing `pager.wal`. -/
+theorem w13_nowal_fdatasync_err_short_circuits_wal (s : W13NowalState)
+    (hwal : s.walCommitted = none) :
+    (w13NowalGroupStep s false).err ≠ 0 ∧ (w13NowalGroupStep s false).walCommitted = none := by
+  simp [w13NowalGroupStep, hwal]
+
+/-- 34.8 `nowal-group` crash recovery: when `fdatasync` fails before WAL commit, recovery
+    preserves the exact pre-session checkpoint. -/
+theorem w13_nowal_fdatasync_err_preserves_pre_session_ckpt (s : W13NowalState)
+    (hwal : s.walCommitted = none) :
+    w13NowalRecover (w13NowalGroupStep s false) = s.diskCkpt := by
+  simp [w13NowalRecover, w13NowalGroupStep, hwal]
+
+/-- 34.9 `pager-mmap-get` error-state fencing: when `err ≠ 0`, `pager-mmap-get` bypasses the write
+    buffer and calls `mget`; `mget` checks `mapped-p` (which requires `err = 0`) and falls back to
+    `pg/pager-get` -> `get-tree`, which short-circuits on `err ≠ 0` and never returns buffered or
+    mapped rows (even when `wbCount > 0` and `wb k = some v`). -/
+theorem w13_pager_mmap_get_err_fenced (s : W13WbPager) (k : Int) (herr : s.err ≠ 0) :
+    w13PagerMmapGet s k = none := by
+  simp [w13PagerMmapGet, herr]
+
+/-- 34.10 Write-buffer pool borrowing budget (`stage-fit` / `stage-words` in `pager_wb.aln` and
+    `pager-open-wb` in `pager.aln`): for ANY pool capacity `cap ≥ 8` and requested size `s0`,
+    borrowing `w13StageFrames cap s0` frames uses at most `cap / 8` frames, conserves the exact
+    pool budget (`liveFrames + stageFrames = cap`, zero extra frames), keeps at least `7 * cap / 8`
+    live B+Tree frames, and caps write-buffer bytes at `cap * 512` (1/8 of total pool bytes). -/
+theorem w13_pager_wb_pool_budget (cap s0 : Nat) (_hcap : 8 ≤ cap) :
+    w13StageFrames cap s0 ≤ cap / 8 ∧
+    w13LiveFrames cap s0 + w13StageFrames cap s0 = cap ∧
+    7 * cap / 8 ≤ w13LiveFrames cap s0 ∧
+    w13StageBytes cap s0 ≤ cap * 512 := by
+  have hsf : w13StageFrames cap s0 ≤ cap / 8 := by
+    unfold w13StageFrames w13StageSize
+    by_cases h64 : cap < 64
+    · simp [h64]
+    · simp only [h64, ↓reduceIte]
+      split
+      · omega
+      · have hw := w13_stage_fit_words_le cap s0 (by omega)
+        omega
+  refine ⟨hsf, ?_, ?_, ?_⟩
+  · unfold w13LiveFrames; omega
+  · unfold w13LiveFrames; omega
+  · unfold w13StageBytes; omega
+
+/-! ==========================================================================
+    SECTION 35: Portable Wasm WAL Codec & Accounts Fast-Path Fallback
+    (`lib/exp/db/embed_wasm_wal.aln`, `lib/exp/db/embed_wasm_accounts.aln`)
+    ========================================================================== -/
+
+/-- Maximum u60 LSN (`DB-U60-MAX = 2^60 - 1`). -/
+def W13_U60_MAX : Nat := 1152921504606846975
+
+/-- Portable Wasm WAL operation (`WalPut` / `WalDel`). -/
+inductive W13WasmWalOp where
+  | put (pk val : Int)
+  | del (pk : Int)
+
+/-- One encoded ADBW v2 WAL frame with independent header CRC, payload CRC, and completeness flag. -/
+structure W13WasmWalFrame where
+  lsn          : Nat
+  ops          : List W13WasmWalOp
+  hdrCrcOk     : Bool
+  payloadCrcOk : Bool
+  complete     : Bool
+
+/-- Complete ADBW v2 log: checkpoint base + frame tail. -/
+structure W13WasmWalLog where
+  base      : Int → Option Int
+  baseLsn   : Nat
+  baseCrcOk : Bool
+  frames    : List W13WasmWalFrame
+
+/-- Apply one `W13WasmWalOp` to a key-value snapshot. -/
+def w13ApplyWasmOp (snap : Int → Option Int) : W13WasmWalOp → (Int → Option Int)
+  | .put pk val => fun k => if k == pk then some val else snap k
+  | .del pk     => fun k => if k == pk then none else snap k
+
+/-- Apply an ordered list of operations. -/
+def w13ApplyWasmOps (snap : Int → Option Int) : List W13WasmWalOp → (Int → Option Int)
+  | [] => snap
+  | op :: rest => w13ApplyWasmOps (w13ApplyWasmOp snap op) rest
+
+/-- Apply a list of frames purely (without CRC checks) for specification equivalence. -/
+def w13ApplyWasmFrames (snap : Int → Option Int) : List W13WasmWalFrame → (Int → Option Int)
+  | [] => snap
+  | f :: rest => w13ApplyWasmFrames (w13ApplyWasmOps snap f.ops) rest
+
+/-- Exact 1:1 model of `replay-frames` in `lib/exp/db/embed_wasm_wal.aln`:
+    header CRC fail -> Err; max-LSN or non-consecutive LSN -> Err;
+    incomplete final frame -> Ok prefix; complete payload CRC fail -> Err. -/
+def w13WasmReplayFrames (snap : Int → Option Int) (lastLsn : Nat) :
+    List W13WasmWalFrame → Option ((Int → Option Int) × Nat)
+  | [] => some (snap, lastLsn)
+  | f :: rest =>
+    if !f.hdrCrcOk then none
+    else if lastLsn == W13_U60_MAX || f.lsn != lastLsn + 1 then none
+    else if !f.complete then some (snap, lastLsn)
+    else if !f.payloadCrcOk then none
+    else w13WasmReplayFrames (w13ApplyWasmOps snap f.ops) f.lsn rest
+
+/-- Full ADBW v2 replay: validates mandatory base CRC before replaying frame tail. -/
+def w13WasmWalReplay (log : W13WasmWalLog) : Option ((Int → Option Int) × Nat) :=
+  if !log.baseCrcOk then none
+  else w13WasmReplayFrames log.base log.baseLsn log.frames
+
+/-- Predicate asserting a list of frames is completely valid and consecutive starting after `lastLsn`. -/
+def w13ValidConsecFrames (lastLsn : Nat) : List W13WasmWalFrame → Prop
+  | [] => True
+  | f :: rest =>
+    f.hdrCrcOk = true ∧ f.complete = true ∧ f.payloadCrcOk = true ∧
+    lastLsn < W13_U60_MAX ∧ f.lsn = lastLsn + 1 ∧
+    w13ValidConsecFrames f.lsn rest
+
+/-- 35.1 Consecutive LSN enforcement: any frame whose LSN is not `lastLsn + 1` is rejected. -/
+theorem w13_wasm_wal_nonconsecutive_lsn_rejected (snap : Int → Option Int) (lastLsn : Nat)
+    (f : W13WasmWalFrame) (rest : List W13WasmWalFrame)
+    (hhdr : f.hdrCrcOk = true) (hneq : f.lsn ≠ lastLsn + 1) :
+    w13WasmReplayFrames snap lastLsn (f :: rest) = none := by
+  have hb : (f.lsn != lastLsn + 1) = true := bne_iff_ne.mpr hneq
+  simp [w13WasmReplayFrames, hhdr, hb]
+
+/-- 35.2 Max-LSN boundary: once `lastLsn = DB-U60-MAX`, no further frame can be replayed. -/
+theorem w13_wasm_wal_max_lsn_boundary_rejected (snap : Int → Option Int)
+    (f : W13WasmWalFrame) (rest : List W13WasmWalFrame) (hhdr : f.hdrCrcOk = true) :
+    w13WasmReplayFrames snap W13_U60_MAX (f :: rest) = none := by
+  simp [w13WasmReplayFrames, hhdr]
+
+/-- 35.3 Frame header CRC corruption fails closed immediately. -/
+theorem w13_wasm_wal_hdr_crc_corrupt_fails_closed (snap : Int → Option Int) (lastLsn : Nat)
+    (f : W13WasmWalFrame) (rest : List W13WasmWalFrame) (hbad : f.hdrCrcOk = false) :
+    w13WasmReplayFrames snap lastLsn (f :: rest) = none := by
+  simp [w13WasmReplayFrames, hbad]
+
+/-- 35.4 Complete frame with corrupt payload CRC fails closed (mid-stream corruption rejected). -/
+theorem w13_wasm_wal_mid_stream_payload_crc_fails_closed (snap : Int → Option Int) (lastLsn : Nat)
+    (f : W13WasmWalFrame) (rest : List W13WasmWalFrame)
+    (hhdr : f.hdrCrcOk = true) (hcomp : f.complete = true) (hbad : f.payloadCrcOk = false) :
+    w13WasmReplayFrames snap lastLsn (f :: rest) = none := by
+  unfold w13WasmReplayFrames
+  simp [hhdr, hcomp, hbad]
+
+/-- 35.5 Torn-tail prefix recovery: a valid consecutive prefix followed by an incomplete final frame
+    (valid header CRC & next LSN, `complete = false`) recovers the exact prefix state and LSN. -/
+theorem w13_wasm_wal_torn_tail_recovers_exact_prefix (snap : Int → Option Int) (lastLsn : Nat)
+    (pref : List W13WasmWalFrame) (tail : W13WasmWalFrame) (extra : List W13WasmWalFrame)
+    (hpref : w13ValidConsecFrames lastLsn pref)
+    (thdr : tail.hdrCrcOk = true) (tlt : lastLsn + pref.length < W13_U60_MAX)
+    (tlsn : tail.lsn = lastLsn + pref.length + 1) (tinc : tail.complete = false) :
+    w13WasmReplayFrames snap lastLsn (pref ++ tail :: extra) =
+      some (w13ApplyWasmFrames snap pref, lastLsn + pref.length) := by
+  induction pref generalizing snap lastLsn with
+  | nil =>
+    have hne : (lastLsn == W13_U60_MAX) = false := beq_false_of_ne (Nat.ne_of_lt (by simpa using tlt))
+    have hlsn : (tail.lsn != lastLsn + 1) = false := by
+      simp [bne, tlsn]
+    simp [w13WasmReplayFrames, w13ApplyWasmFrames, thdr, hne, hlsn, tinc]
+  | cons f rest ih =>
+    rcases hpref with ⟨fhdr, fcomp, fpay, flt, flsn, hrest⟩
+    have hne : (lastLsn == W13_U60_MAX) = false := beq_false_of_ne (Nat.ne_of_lt flt)
+    have hflsn : (f.lsn != lastLsn + 1) = false := by simp [bne, flsn]
+    simp only [List.cons_append, w13WasmReplayFrames, w13ApplyWasmFrames,
+               fhdr, hne, hflsn, fcomp, fpay, Bool.not_true, Bool.false_or, Bool.false_eq_true,
+               ↓reduceIte]
+    simp only [List.length_cons] at tlt tlsn
+    have h1 := ih (w13ApplyWasmOps snap f.ops) f.lsn hrest
+      (by omega) (by omega)
+    simpa [flsn, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using h1
+
+/-- 35.6 Corrupt mandatory checkpoint base fails closed before replaying any tail frames. -/
+theorem w13_wasm_wal_base_corrupt_fails_closed (log : W13WasmWalLog) (hbad : log.baseCrcOk = false) :
+    w13WasmWalReplay log = none := by
+  simp [w13WasmWalReplay, hbad]
+
+/-- 35.7 Checkpoint + tail replay equivalence: replaying `pref ++ tail` from `base` yields the
+    exact same result as checkpointing after `pref` and replaying `tail`. -/
+theorem w13_wasm_wal_checkpoint_tail_equiv (base : Int → Option Int) (baseLsn : Nat)
+    (pref tail : List W13WasmWalFrame) (hpref : w13ValidConsecFrames baseLsn pref) :
+    w13WasmWalReplay ⟨base, baseLsn, true, pref ++ tail⟩ =
+      w13WasmWalReplay ⟨w13ApplyWasmFrames base pref, baseLsn + pref.length, true, tail⟩ := by
+  simp only [w13WasmWalReplay, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  induction pref generalizing base baseLsn with
+  | nil => simp [w13ApplyWasmFrames]
+  | cons f rest ih =>
+    rcases hpref with ⟨fhdr, fcomp, fpay, flt, flsn, hrest⟩
+    have hne : (baseLsn == W13_U60_MAX) = false := beq_false_of_ne (Nat.ne_of_lt flt)
+    have hflsn : (f.lsn != baseLsn + 1) = false := by simp [bne, flsn]
+    simp only [List.cons_append, w13WasmReplayFrames, w13ApplyWasmFrames,
+               fhdr, hne, hflsn, fcomp, fpay, Bool.not_true, Bool.false_or, Bool.false_eq_true,
+               ↓reduceIte]
+    have h1 := ih (w13ApplyWasmOps base f.ops) f.lsn hrest
+    simpa [flsn, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using h1
+
+/-- Accounts table snapshot with primary index and secondary `idx_code` index
+    (`lib/exp/db/embed_wasm_accounts.aln`). -/
+structure W13AccSnap where
+  rows    : Int → Option (Int × Int) -- pk -> (code, balance)
+  pkIdx   : Int → Bool               -- pk membership
+  codeIdx : Int → Int → Bool         -- (code, pk) membership
+
+/-- Primary and secondary index coherence invariant for `W13AccSnap`. -/
+def w13AccCoherent (s : W13AccSnap) : Prop :=
+  (∀ pk, s.pkIdx pk = (s.rows pk).isSome) ∧
+  (∀ code pk, s.codeIdx code pk = match s.rows pk with | some (c, _) => c == code | none => false)
+
+/-- General store upsert (`put-account-row`) updating rows, pkIdx, and codeIdx. -/
+def w13PutAccountRow (s : W13AccSnap) (pk code bal : Int) : W13AccSnap :=
+  { rows    := fun k => if k == pk then some (code, bal) else s.rows k
+    pkIdx   := fun k => if k == pk then true else s.pkIdx k
+    codeIdx := fun c k => if k == pk then c == code else s.codeIdx c k }
+
+/-- Exact 1:1 model of `try-insert-integer-row` + `insert-integer-row`: fast-path when PK is new,
+    fallback to `put-account-row` when PK already exists. -/
+def w13TryInsertIntegerRow (s : W13AccSnap) (pk code bal : Int) : Option W13AccSnap :=
+  if (s.rows pk).isSome then none
+  else some
+    { rows    := fun k => if k == pk then some (code, bal) else s.rows k
+      pkIdx   := fun k => if k == pk then true else s.pkIdx k
+      codeIdx := fun c k => if k == pk && c == code then true else s.codeIdx c k }
+
+def w13InsertIntegerRow (s : W13AccSnap) (pk code bal : Int) : W13AccSnap :=
+  match w13TryInsertIntegerRow s pk code bal with
+  | some next => next
+  | none      => w13PutAccountRow s pk code bal
+
+/-- Exact 1:1 model of `try-update-balance-row` + `update-balance-row`: reuses both indexes when
+    PK exists with unchanged code; otherwise falls back to `put-account-row`. -/
+def w13TryUpdateBalanceRow (s : W13AccSnap) (pk code bal : Int) : Option W13AccSnap :=
+  match s.rows pk with
+  | some (oldCode, _) =>
+    if oldCode == code then
+      some { s with rows := fun k => if k == pk then some (code, bal) else s.rows k }
+    else none
+  | none => none
+
+def w13UpdateBalanceRow (s : W13AccSnap) (pk code bal : Int) : W13AccSnap :=
+  match w13TryUpdateBalanceRow s pk code bal with
+  | some next => next
+  | none      => w13PutAccountRow s pk code bal
+
+private theorem w13_put_account_row_coherent (s : W13AccSnap) (pk code bal : Int)
+    (h : w13AccCoherent s) : w13AccCoherent (w13PutAccountRow s pk code bal) := by
+  rcases h with ⟨hpk, hcode⟩
+  constructor
+  · intro k
+    by_cases hk : k = pk
+    · subst hk; simp [w13PutAccountRow]
+    · simp [w13PutAccountRow, hk, hpk k]
+  · intro c k
+    by_cases hk : k = pk
+    · subst hk
+      by_cases hc : c = code
+      · subst hc; simp [w13PutAccountRow]
+      · have h1 : (c == code) = false := beq_false_of_ne hc
+        have h2 : (code == c) = false := beq_false_of_ne (Ne.symm hc)
+        simp [w13PutAccountRow, h1, h2]
+    · simp [w13PutAccountRow, hk, hcode c k]
+
+/-- 35.8 `insert-integer-row` preserves exact primary and secondary index parity on both
+    the fast path (new PK) and the fallback path (existing PK). -/
+theorem w13_wasm_acc_insert_integer_row_preserves_parity (s : W13AccSnap) (pk code bal : Int)
+    (h : w13AccCoherent s) :
+    w13AccCoherent (w13InsertIntegerRow s pk code bal) := by
+  unfold w13InsertIntegerRow w13TryInsertIntegerRow
+  cases hrow : s.rows pk with
+  | some p =>
+    simp only [Option.isSome_some, ↓reduceIte]
+    exact w13_put_account_row_coherent s pk code bal h
+  | none =>
+    simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
+    rcases h with ⟨hpk, hcode⟩
+    constructor
+    · intro k
+      by_cases hk : k = pk
+      · subst hk; simp
+      · simp [hk, hpk k]
+    · intro c k
+      by_cases hk : k = pk
+      · subst hk
+        by_cases hc : c = code
+        · subst hc; simp
+        · have hprev : s.codeIdx c k = false := by simpa [hrow] using hcode c k
+          simp [hc, Ne.symm hc, hprev]
+      · simp [hk, hcode c k]
+
+/-- 35.9 `update-balance-row` preserves exact primary and secondary index parity on both
+    the index-reusing fast path (unchanged code) and the fallback path (missing PK or changed code). -/
+theorem w13_wasm_acc_update_balance_row_preserves_parity (s : W13AccSnap) (pk code bal : Int)
+    (h : w13AccCoherent s) :
+    w13AccCoherent (w13UpdateBalanceRow s pk code bal) := by
+  unfold w13UpdateBalanceRow w13TryUpdateBalanceRow
+  cases hrow : s.rows pk with
+  | none =>
+    exact w13_put_account_row_coherent s pk code bal h
+  | some p =>
+    rcases p with ⟨oldCode, oldBal⟩
+    by_cases hc : oldCode = code
+    · subst hc
+      simp only [beq_self_eq_true, ↓reduceIte]
+      rcases h with ⟨hpk, hcode⟩
+      constructor
+      · intro k
+        by_cases hk : k = pk
+        · subst hk; simpa [hrow] using hpk k
+        · simp [hk, hpk k]
+      · intro c k
+        by_cases hk : k = pk
+        · subst hk; simpa [hrow] using hcode c k
+        · simp [hk, hcode c k]
+    · have hbc : (oldCode == code) = false := beq_false_of_ne hc
+      simp only [hbc, Bool.false_eq_true, ↓reduceIte]
+      exact w13_put_account_row_coherent s pk code bal h
+
+/-- 35.10 When PK exists with unchanged code, `try-update-balance-row` succeeds, reuses both
+    index trees identically, and updates only the balance. -/
+theorem w13_wasm_acc_update_balance_same_code_reuses_indexes (s : W13AccSnap)
+    (pk code oldBal newBal : Int) (hex : s.rows pk = some (code, oldBal)) :
+    ∃ next, w13TryUpdateBalanceRow s pk code newBal = some next ∧
+      next.pkIdx = s.pkIdx ∧ next.codeIdx = s.codeIdx ∧ next.rows pk = some (code, newBal) := by
+  refine ⟨{ s with rows := fun k => if k == pk then some (code, newBal) else s.rows k }, ?_, rfl, rfl, ?_⟩
+  · simp [w13TryUpdateBalanceRow, hex]
+  · simp
+
+/-! ==========================================================================
+    SECTION 36: Async `direct-items` Fast-Path Guard, Rolling Membership
+                & Snapshot-Chunk Rejoin
+    (`lib/exp/db/acr_dist_alnr_node.aln`, `lib/exp/db/acr_dist_alnr.aln`)
+    ========================================================================== -/
+
+/-- Pipelined request item for the async `direct-items` fast path. -/
+inductive W13DirectItem where
+  | opRole (isPrimary : Bool) (fols : List Nat)
+  | opAddReplica (port : Nat)
+  | opPut (k v : Int)
+
+/-- Node state tracked across a pipelined `direct-items` batch. -/
+structure W13DirectNodeSt where
+  isPrimary        : Bool
+  fols             : List Nat
+  members          : List Nat
+  rf               : Nat
+  kv               : Int → Option Int
+  localFastCommits : Nat
+  replicatedWrites : Nat
+
+/-- Exact 1:1 model of `keep-fols` in `lib/exp/db/acr_dist_alnr_node.aln`:
+    retains only attached followers whose port is in `ports` (never attaches new followers). -/
+def w13KeepFols (fs ports : List Nat) : List Nat :=
+  fs.filter (fun p => ports.contains p)
+
+/-- Exact 1:1 model of `direct-items` in `lib/exp/db/acr_dist_alnr_node.aln`:
+    - `opRole` runs via `run-items` -> `do-role`: sets `isPrimary` and attaches followers `fs`
+      when primary (or detaches all followers when demoted).
+    - `opAddReplica` commits via `group-flush` -> `refresh-members`: updates durable `members`
+      and `rf` and filters existing `fols` through `keep-fols` (it never attaches new followers;
+      only `OP_ROLE` / `OP_REJOIN` attach followers).
+    - Every `opPut` re-checks `s.isPrimary && s.fols.isEmpty` on the CURRENT state `s`:
+      if not primary -> status 8 (no mutation); if primary with empty `fols` -> `direct-write`;
+      if primary with non-empty `fols` -> `run-items` (replicated commit). -/
+def w13DirectStep (s : W13DirectNodeSt) : W13DirectItem → (W13DirectNodeSt × Nat)
+  | .opRole prim fs =>
+    ({ s with isPrimary := prim, fols := if prim then fs else [] }, 0)
+  | .opAddReplica port =>
+    if !s.isPrimary then (s, 8)
+    else
+      let members' := if s.members.contains port then s.members else port :: s.members
+      ({ s with
+         members := members'
+         rf := members'.length
+         fols := w13KeepFols s.fols members' }, 0)
+  | .opPut k v =>
+    if !s.isPrimary then (s, 8)
+    else if s.fols.isEmpty then
+      ({ s with
+         kv := fun x => if x == k then some v else s.kv x
+         localFastCommits := s.localFastCommits + 1 }, 0)
+    else
+      ({ s with
+         kv := fun x => if x == k then some v else s.kv x
+         replicatedWrites := s.replicatedWrites + 1 }, 0)
+
+/-- Execute a pipelined batch of items in order, returning final state and reply statuses. -/
+def w13DirectItems (s : W13DirectNodeSt) : List W13DirectItem → (W13DirectNodeSt × List Nat)
+  | [] => (s, [])
+  | it :: rest =>
+    let (s1, st) := w13DirectStep s it
+    let (s2, sts) := w13DirectItems s1 rest
+    (s2, st :: sts)
+
+/-- 36.1 Pipelined `[OP_ROLE(0), OP_PUT]` never commits locally on a demoted follower:
+    the put returns status 8, leaves `kv` untouched, and performs zero fast commits. -/
+theorem w13_direct_items_pipelined_demote_blocks_put (s : W13DirectNodeSt) (k v : Int) :
+    let res := w13DirectItems s [.opRole false [], .opPut k v]
+    res.2 = [0, 8] ∧ res.1.kv = s.kv ∧ res.1.localFastCommits = s.localFastCommits := by
+  simp [w13DirectItems, w13DirectStep]
+
+/-- 36.2 Pipelined `[OP_ROLE(true, [f]), OP_PUT]` on an async fast-path primary never skips
+    follower replication (`direct-items` re-checks `s.fols.isEmpty` after `OP_ROLE` attaches `f`,
+    so `OP_PUT` performs 0 fast local writes and routes to `run-items` replicated commit);
+    and `OP_ADD_REPLICA` updates membership/`rf` via `keep-fols` without ever increasing the
+    attached follower count (leaving `fols = []` unchanged while increasing `rf`). -/
+theorem w13_direct_items_pipelined_role_attach_never_skips_repl (s : W13DirectNodeSt)
+    (f port : Nat) (k v : Int)
+    (hprim : s.isPrimary = true) (hnew : port ∉ s.members) :
+    let resRole := w13DirectItems s [.opRole true [f], .opPut k v]
+    let resAdd  := w13DirectStep s (.opAddReplica port)
+    resRole.2 = [0, 0] ∧
+      resRole.1.localFastCommits = s.localFastCommits ∧
+      resRole.1.replicatedWrites = s.replicatedWrites + 1 ∧
+      resAdd.2 = 0 ∧
+      resAdd.1.rf = s.members.length + 1 ∧
+      resAdd.1.fols.length ≤ s.fols.length ∧
+      (s.fols = [] → resAdd.1.fols = []) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [w13DirectItems, w13DirectStep]
+  · simp [w13DirectItems, w13DirectStep]
+  · simp [w13DirectItems, w13DirectStep]
+  · simp [w13DirectStep, hprim]
+  · simp [w13DirectStep, hprim, hnew]
+  · simp only [w13DirectStep, hprim, Bool.not_true, Bool.false_eq_true, ↓reduceIte, w13KeepFols]
+    exact List.length_filter_le _ _
+  · intro hnil
+    simp [w13DirectStep, hprim, w13KeepFols, hnil]
+
+/-- 36.3 Once demoted (`isPrimary = false`), any tail of `opPut` items in the same batch leaves
+    `kv` unchanged and answers status 8 for every put. -/
+theorem w13_direct_items_demoted_never_commits_any_tail (s : W13DirectNodeSt)
+    (puts : List (Int × Int)) (hdem : s.isPrimary = false) :
+    let res := w13DirectItems s (puts.map fun p => W13DirectItem.opPut p.1 p.2)
+    res.1.kv = s.kv ∧ res.1.localFastCommits = s.localFastCommits ∧
+      res.2 = List.replicate puts.length 8 := by
+  induction puts with
+  | nil => simp [w13DirectItems]
+  | cons p rest ih =>
+    simp only [List.map_cons, w13DirectItems, w13DirectStep, hdem, Bool.not_false, ↓reduceIte,
+               List.length_cons, List.replicate_succ]
+    exact ⟨ih.1, ih.2.1, congrArg (8 :: ·) ih.2.2⟩
+
+/-- Durable membership state (`table 6`, row 0 in `acr_dist_alnr_node.aln`). -/
+structure W13MemberSt where
+  epoch   : Nat
+  members : List Nat
+
+/-- Exact 1:1 model of `plan-member` (`OP_ADD_REPLICA` / `OP_REMOVE_REPLICA`):
+    repeat of current set -> status 0, same epoch; stale epoch -> status 3, unchanged;
+    valid transition -> status 0, `epoch + 1`, updated members. -/
+def w13PlanMember (cur : W13MemberSt) (expEpoch : Nat) (want : List Nat) : (W13MemberSt × Nat) :=
+  if want == [] then (cur, 2)
+  else if want == cur.members then (cur, 0)
+  else if expEpoch != cur.epoch then (cur, 3)
+  else ({ epoch := cur.epoch + 1, members := want }, 0)
+
+/-- 36.4 Stale epoch fencing: a membership change with `expEpoch ≠ cur.epoch` (and `want ≠ cur.members`)
+    is rejected with status 3 and leaves `cur` completely unchanged. -/
+theorem w13_member_stale_epoch_fenced (cur : W13MemberSt) (expEpoch : Nat) (want : List Nat)
+    (hne : want ≠ []) (hdiff : want ≠ cur.members) (hstale : expEpoch ≠ cur.epoch) :
+    w13PlanMember cur expEpoch want = (cur, 3) := by
+  have h1 : (want == []) = false := beq_false_of_ne hne
+  have h2 : (want == cur.members) = false := beq_false_of_ne hdiff
+  have h3 : (expEpoch != cur.epoch) = true := bne_iff_ne.mpr hstale
+  simp [w13PlanMember, h1, h2, h3]
+
+/-- 36.5 Strict epoch monotonicity: any accepted non-idempotent membership transition strictly
+    increments `epoch` by 1. -/
+theorem w13_member_epoch_strictly_monotone (cur : W13MemberSt) (expEpoch : Nat) (want : List Nat)
+    (hne : want ≠ []) (hdiff : want ≠ cur.members)
+    (hok : (w13PlanMember cur expEpoch want).2 = 0) :
+    (w13PlanMember cur expEpoch want).1.epoch = cur.epoch + 1 := by
+  have h1 : (want == []) = false := beq_false_of_ne hne
+  have h2 : (want == cur.members) = false := beq_false_of_ne hdiff
+  unfold w13PlanMember at hok ⊢
+  simp only [h1, h2, Bool.false_eq_true, ↓reduceIte] at hok ⊢
+  by_cases hep : expEpoch = cur.epoch
+  · subst hep; simp
+  · have h3 : (expEpoch != cur.epoch) = true := bne_iff_ne.mpr hep
+    simp [h3] at hok
+
+/-- 36.6 Idempotent replay: replaying an already-applied membership change (`want = cur.members`)
+    returns status 0 and leaves both `epoch` and `members` unchanged. -/
+theorem w13_member_repeat_idempotent (cur : W13MemberSt) (expEpoch : Nat)
+    (hne : cur.members ≠ []) :
+    w13PlanMember cur expEpoch cur.members = (cur, 0) := by
+  have h1 : (cur.members == []) = false := beq_false_of_ne hne
+  simp [w13PlanMember, h1]
+
+private theorem w13_nodup_subset_len_le {α : Type} [DecidableEq α] :
+    ∀ (xs ys : List α), xs.Nodup → (∀ x, x ∈ xs → x ∈ ys) → xs.length ≤ ys.length := by
+  intro xs
+  induction xs with
+  | nil => intro _ _ _; simp
+  | cons a rest ih =>
+    intro ys hnd hsub
+    rw [List.nodup_cons] at hnd
+    have ha : a ∈ ys := hsub a (List.mem_cons_self ..)
+    have hrest_sub : ∀ x, x ∈ rest → x ∈ ys.erase a := by
+      intro x hx
+      have hne : x ≠ a := fun heq => hnd.1 (heq ▸ hx)
+      exact List.mem_erase_of_ne hne |>.mpr (hsub x (List.mem_cons_of_mem a hx))
+    have hle := ih (ys.erase a) hnd.2 hrest_sub
+    have hlen_er : (ys.erase a).length + 1 = ys.length := by
+      have := List.length_erase_of_mem ha
+      have hpos : 0 < ys.length := List.length_pos_of_mem ha
+      omega
+    simp only [List.length_cons]
+    omega
+
+/-- 36.7 Majority quorum intersection: any two strict majorities of a replica set `members`
+    share at least one common replica. -/
+theorem w13_member_quorum_majority_intersection (members q1 q2 : List Nat)
+    (hnd1 : q1.Nodup) (hnd2 : q2.Nodup)
+    (hsub1 : ∀ x, x ∈ q1 → x ∈ members) (hsub2 : ∀ x, x ∈ q2 → x ∈ members)
+    (hmaj1 : 2 * q1.length > members.length) (hmaj2 : 2 * q2.length > members.length) :
+    ∃ m, m ∈ q1 ∧ m ∈ q2 := by
+  by_cases hdisj : ∃ m, m ∈ q1 ∧ m ∈ q2
+  · exact hdisj
+  · exfalso
+    have hnd_app : (q1 ++ q2).Nodup := by
+      rw [List.nodup_append]
+      refine ⟨hnd1, hnd2, ?_⟩
+      intro a ha b hb hab
+      subst hab
+      exact hdisj ⟨a, ha, hb⟩
+    have hsub_app : ∀ x, x ∈ q1 ++ q2 → x ∈ members := by
+      intro x hx
+      rcases List.mem_append.mp hx with h1 | h2
+      · exact hsub1 x h1
+      · exact hsub2 x h2
+    have hle := w13_nodup_subset_len_le (q1 ++ q2) members hnd_app hsub_app
+    rw [List.length_append] at hle
+    omega
+
+/-- Follower snapshot-install state (`plan-install` phases 0, 1, 2 in `acr_dist_alnr_node.aln`). -/
+structure W13SnapInstallSt where
+  seq  : Nat
+  rows : Int → Option Int
+
+/-- Apply a single snapshot chunk of `(pk, val)` rows during phase 1 (seq pinned at 0). -/
+def w13ApplyChunkRows (m : Int → Option Int) : List (Int × Int) → (Int → Option Int)
+  | [] => m
+  | (pk, v) :: rest => w13ApplyChunkRows (fun k => if k == pk then some v else m k) rest
+
+def w13InstallPhase0 : W13SnapInstallSt := { seq := 0, rows := fun _ => none }
+
+def w13InstallPhase1Chunk (s : W13SnapInstallSt) (chunk : List (Int × Int)) : W13SnapInstallSt :=
+  { seq := 0, rows := w13ApplyChunkRows s.rows chunk }
+
+/-- Promotion eligibility predicate: candidate must have `seq ≥ committedSeq` with `committedSeq > 0`. -/
+def w13CanPromote (candSeq committedSeq : Nat) : Prop :=
+  committedSeq > 0 ∧ candSeq ≥ committedSeq
+
+private theorem w13_apply_chunk_rows_lookup (m : Int → Option Int) (chunk : List (Int × Int)) (k : Int) :
+    w13ApplyChunkRows m chunk k =
+      match (chunk.reverse.find? fun p => k == p.1) with
+      | some p => some p.2
+      | none   => m k := by
+  induction chunk generalizing m with
+  | nil => simp [w13ApplyChunkRows]
+  | cons p rest ih =>
+    rcases p with ⟨pk, v⟩
+    simp only [w13ApplyChunkRows, List.reverse_cons, ih]
+    rw [List.find?_append]
+    cases hfind : List.find? (fun x => k == x.1) rest.reverse with
+    | some q => simp
+    | none =>
+      simp only [Option.none_or, List.find?_cons, List.find?_nil]
+      by_cases hk : k = pk
+      · subst hk; simp
+      · have hb : (k == pk) = false := beq_false_of_ne hk
+        simp [hb]
+
+/-- 36.8 `OP_SNAP_CHUNK` idempotent install: applying the same snapshot chunk twice produces the
+    exact same row map and `seq = 0` as applying it once. -/
+theorem w13_snap_chunk_install_idempotent (s : W13SnapInstallSt) (chunk : List (Int × Int)) :
+    w13InstallPhase1Chunk (w13InstallPhase1Chunk s chunk) chunk = w13InstallPhase1Chunk s chunk := by
+  simp only [w13InstallPhase1Chunk, W13SnapInstallSt.mk.injEq, true_and]
+  funext k
+  rw [w13_apply_chunk_rows_lookup, w13_apply_chunk_rows_lookup]
+  cases List.find? (fun p => k == p.1) chunk.reverse <;> rfl
+
+/-- 36.9 Phase 0 wipe and any sequence of phase 1 `OP_SNAP_CHUNK` installs keep `seq = 0`. -/
+theorem w13_snap_install_phase01_seq_zero (s : W13SnapInstallSt) (chunk : List (Int × Int)) :
+    w13InstallPhase0.seq = 0 ∧ (w13InstallPhase1Chunk s chunk).seq = 0 := by
+  exact ⟨rfl, rfl⟩
+
+/-- 36.10 A half-installed replica (`seq = 0` in phase 0 or 1) can never win promotion against
+    any cluster with `committedSeq > 0`. -/
+theorem w13_snap_half_installed_non_promotable (s : W13SnapInstallSt) (chunk : List (Int × Int))
+    (committedSeq : Nat) :
+    ¬ w13CanPromote (w13InstallPhase1Chunk s chunk).seq committedSeq := by
+  intro ⟨hpos, hge⟩
+  simp [w13InstallPhase1Chunk] at hge
+  omega
+
+/-! ==========================================================================
+    SECTION 37: Distributed AQL Scatter-Gather Pushdown Merge Soundness
+    (`lib/exp/db/acr_dist_aql_alnr.aln`, `lib/exp/db/acr_dist_aql_push.aln`)
+    ========================================================================== -/
+
+/-- Exact `lo < 0` clamp from `scan-states` in `lib/exp/db/acr_dist_aql_alnr.aln`. -/
+def w13ClampLo (lo : Int) : Int := if lo < 0 then 0 else lo
+
+/-- 37.1 Negative `lo` clamp equivalence: for any non-negative KV primary key `pk ≥ 0`,
+    `pk ∈ [lo, hi]` iff `pk ∈ [clampLo lo, hi]`. -/
+theorem w13_aql_scan_neg_lo_clamp_equiv (lo hi pk : Int) (hpk : 0 ≤ pk) :
+    (lo ≤ pk ∧ pk ≤ hi) ↔ (w13ClampLo lo ≤ pk ∧ pk ≤ hi) := by
+  unfold w13ClampLo
+  split <;> omega
+
+/-- Sorted 2-way merge under a comparison key `le`. -/
+def w13MergeBy {α : Type} (le : α → α → Bool) : List α → List α → List α
+  | [], ys => ys
+  | xs, [] => xs
+  | x :: xs, y :: ys =>
+    if le x y then x :: w13MergeBy le xs (y :: ys)
+    else y :: w13MergeBy le (x :: xs) ys
+
+private theorem w13_merge_by_nil_right {α : Type} (le : α → α → Bool) (xs : List α) :
+    w13MergeBy le xs [] = xs := by
+  cases xs <;> simp [w13MergeBy]
+
+/-- Sortedness predicate for a PK-ordered shard stream (`r1.1 ≤ r2.1`). -/
+def w13SortedPk : List (Int × Int) → Prop
+  | [] => True
+  | x :: xs => (∀ y, y ∈ xs → x.1 ≤ y.1) ∧ w13SortedPk xs
+
+/-- 37.2 Filtered scan merge soundness: filtering two PK-sorted shard streams and merging them
+    in PK order equals merging first and filtering. -/
+theorem w13_aql_scan_filter_union_equiv (p : (Int × Int) → Bool)
+    (xs ys : List (Int × Int)) (hxs : w13SortedPk xs) (hys : w13SortedPk ys) :
+    (w13MergeBy (fun a b => decide (a.1 ≤ b.1)) xs ys).filter p =
+      w13MergeBy (fun a b => decide (a.1 ≤ b.1)) (xs.filter p) (ys.filter p) := by
+  induction xs generalizing ys with
+  | nil => simp [w13MergeBy]
+  | cons x xs ihx =>
+    induction ys with
+    | nil => simp [w13_merge_by_nil_right]
+    | cons y ys ihy =>
+      rcases hxs with ⟨hxle, hxs'⟩
+      rcases hys with ⟨hyle, hys'⟩
+      simp only [w13MergeBy]
+      by_cases hxy : x.1 ≤ y.1
+      · simp only [decide_eq_true hxy, ↓reduceIte, List.filter_cons]
+        cases hpx : p x <;> cases hpy : p y
+        · simpa [hpx, hpy] using ihx (y :: ys) hxs' ⟨hyle, hys'⟩
+        · simpa [hpx, hpy] using ihx (y :: ys) hxs' ⟨hyle, hys'⟩
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          have h1 := ihx (y :: ys) hxs' ⟨hyle, hys'⟩
+          simp only [List.filter_cons, hpy, Bool.false_eq_true, ↓reduceIte] at h1
+          cases hysf : ys.filter p with
+          | nil =>
+            rw [hysf, w13_merge_by_nil_right] at h1
+            rw [w13_merge_by_nil_right, h1]
+          | cons y' ys' =>
+            have hy'mem : y' ∈ ys := (List.mem_filter.mp (by rw [hysf]; exact List.mem_cons_self ..)).1
+            have hle' : x.1 ≤ y'.1 := Int.le_trans hxy (hyle y' hy'mem)
+            simp only [w13MergeBy, decide_eq_true hle', ↓reduceIte]
+            rw [hysf] at h1
+            exact congrArg (x :: ·) h1
+        · simp only [↓reduceIte, w13MergeBy, decide_eq_true hxy]
+          have h1 := ihx (y :: ys) hxs' ⟨hyle, hys'⟩
+          simp only [List.filter_cons, hpy, ↓reduceIte] at h1
+          exact congrArg (x :: ·) h1
+      · have hxyf : decide (x.1 ≤ y.1) = false := decide_eq_false hxy
+        simp only [hxyf, Bool.false_eq_true, ↓reduceIte, List.filter_cons]
+        cases hpx : p x <;> cases hpy : p y
+        · simpa [hpx, hpy] using ihy hys'
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          have h1 := ihy hys'
+          simp only [List.filter_cons, hpx, Bool.false_eq_true, ↓reduceIte] at h1
+          cases hxsf : xs.filter p with
+          | nil =>
+            rw [hxsf] at h1
+            simp only [w13MergeBy] at h1 ⊢
+            exact congrArg (y :: ·) h1
+          | cons x' xs' =>
+            have hx'mem : x' ∈ xs := (List.mem_filter.mp (by rw [hxsf]; exact List.mem_cons_self ..)).1
+            have hnotle : ¬ (x'.1 ≤ y.1) := by have := hxle x' hx'mem; omega
+            simp only [w13MergeBy, decide_eq_false hnotle, Bool.false_eq_true, ↓reduceIte]
+            rw [hxsf] at h1
+            exact congrArg (y :: ·) h1
+        · simpa [hpx, hpy] using ihy hys'
+        · simp only [↓reduceIte, w13MergeBy, hxyf, Bool.false_eq_true]
+          have h1 := ihy hys'
+          simp only [List.filter_cons, hpx, ↓reduceIte] at h1
+          exact congrArg (y :: ·) h1
+
+/-- Mergeable partial aggregate (`DaqPart` in `lib/exp/db/acr_dist_aql_push.aln`). -/
+structure W13DaqPart where
+  rows  : Nat
+  count : Nat
+  sum   : Int
+  minV  : Option Int
+  maxV  : Option Int
+
+def w13OptMin : Option Int → Option Int → Option Int
+  | none, b => b
+  | a, none => a
+  | some x, some y => some (if x ≤ y then x else y)
+
+def w13OptMax : Option Int → Option Int → Option Int
+  | none, b => b
+  | a, none => a
+  | some x, some y => some (if x ≥ y then x else y)
+
+/-- Empty partial aggregate (identity element). -/
+def w13DaqPartEmpty : W13DaqPart := ⟨0, 0, 0, none, none⟩
+
+/-- Fold one nullable integer value into a partial aggregate (`group-step`). -/
+def w13DaqPartStep (p : W13DaqPart) : Option Int → W13DaqPart
+  | none   => { p with rows := p.rows + 1 }
+  | some v =>
+    { rows  := p.rows + 1
+      count := p.count + 1
+      sum   := p.sum + v
+      minV  := w13OptMin p.minV (some v)
+      maxV  := w13OptMax p.maxV (some v) }
+
+/-- Exact 1:1 model of `daq-part-merge` in `lib/exp/db/acr_dist_aql_push.aln`. -/
+def w13DaqPartMerge (a b : W13DaqPart) : W13DaqPart :=
+  { rows  := a.rows + b.rows
+    count := a.count + b.count
+    sum   := a.sum + b.sum
+    minV  := w13OptMin a.minV b.minV
+    maxV  := w13OptMax a.maxV b.maxV }
+
+private theorem w13_opt_min_assoc (a b c : Option Int) :
+    w13OptMin (w13OptMin a b) c = w13OptMin a (w13OptMin b c) := by
+  cases a <;> cases b <;> cases c <;> simp [w13OptMin]
+  repeat' split
+  all_goals omega
+
+private theorem w13_opt_max_assoc (a b c : Option Int) :
+    w13OptMax (w13OptMax a b) c = w13OptMax a (w13OptMax b c) := by
+  cases a <;> cases b <;> cases c <;> simp [w13OptMax]
+  repeat' split
+  all_goals omega
+
+private theorem w13_opt_min_comm (a b : Option Int) :
+    w13OptMin a b = w13OptMin b a := by
+  cases a <;> cases b <;> simp [w13OptMin]
+  split <;> split <;> omega
+
+private theorem w13_opt_max_comm (a b : Option Int) :
+    w13OptMax a b = w13OptMax b a := by
+  cases a <;> cases b <;> simp [w13OptMax]
+  split <;> split <;> omega
+
+/-- 37.3 Associativity of distributed `GROUP BY` partial aggregate merge. -/
+theorem w13_aql_part_merge_assoc (a b c : W13DaqPart) :
+    w13DaqPartMerge (w13DaqPartMerge a b) c = w13DaqPartMerge a (w13DaqPartMerge b c) := by
+  simp only [w13DaqPartMerge, W13DaqPart.mk.injEq]
+  refine ⟨Nat.add_assoc .., Nat.add_assoc .., Int.add_assoc ..,
+          w13_opt_min_assoc .., w13_opt_max_assoc ..⟩
+
+/-- 37.4 Commutativity of distributed `GROUP BY` partial aggregate merge. -/
+theorem w13_aql_part_merge_comm (a b : W13DaqPart) :
+    w13DaqPartMerge a b = w13DaqPartMerge b a := by
+  simp only [w13DaqPartMerge, W13DaqPart.mk.injEq]
+  refine ⟨Nat.add_comm .., Nat.add_comm .., Int.add_comm ..,
+          w13_opt_min_comm .., w13_opt_max_comm ..⟩
+
+/-- 37.5 Left identity of `w13DaqPartEmpty` under `w13DaqPartMerge`. -/
+theorem w13_aql_part_merge_empty_left (a : W13DaqPart) :
+    w13DaqPartMerge w13DaqPartEmpty a = a := by
+  cases a; simp [w13DaqPartMerge, w13DaqPartEmpty, w13OptMin, w13OptMax]
+
+/-- 37.6 Fold homomorphism: aggregating `xs ++ ys` on one node equals merging the per-shard
+    partials of `xs` and `ys`. -/
+theorem w13_aql_part_merge_homomorphism (xs ys : List (Option Int)) :
+    (xs ++ ys).foldl w13DaqPartStep w13DaqPartEmpty =
+      w13DaqPartMerge (xs.foldl w13DaqPartStep w13DaqPartEmpty)
+                      (ys.foldl w13DaqPartStep w13DaqPartEmpty) := by
+  have hgen : ∀ (a b : W13DaqPart) (zs : List (Option Int)),
+      zs.foldl w13DaqPartStep (w13DaqPartMerge a b) =
+        w13DaqPartMerge a (zs.foldl w13DaqPartStep b) := by
+    intro a b zs
+    induction zs generalizing a b with
+    | nil => rfl
+    | cons z rest ih =>
+      simp only [List.foldl_cons]
+      have hstep : w13DaqPartStep (w13DaqPartMerge a b) z =
+                   w13DaqPartMerge a (w13DaqPartStep b z) := by
+        cases z with
+        | none =>
+          simp only [w13DaqPartStep, w13DaqPartMerge, W13DaqPart.mk.injEq, and_true]
+          exact Nat.add_assoc a.rows b.rows 1
+        | some v =>
+          simp only [w13DaqPartStep, w13DaqPartMerge, W13DaqPart.mk.injEq]
+          exact ⟨Nat.add_assoc a.rows b.rows 1, Nat.add_assoc a.count b.count 1,
+                 Int.add_assoc a.sum b.sum v,
+                 w13_opt_min_assoc a.minV b.minV (some v),
+                 w13_opt_max_assoc a.maxV b.maxV (some v)⟩
+      rw [hstep]
+      exact ih a (w13DaqPartStep b z)
+  rw [List.foldl_append]
+  have h0 := hgen (xs.foldl w13DaqPartStep w13DaqPartEmpty) w13DaqPartEmpty ys
+  have hright : w13DaqPartMerge (xs.foldl w13DaqPartStep w13DaqPartEmpty) w13DaqPartEmpty =
+                xs.foldl w13DaqPartStep w13DaqPartEmpty := by
+    rw [w13_aql_part_merge_comm, w13_aql_part_merge_empty_left]
+  simpa [hright] using h0
+
+private theorem w13_merge_take_gen {α : Type} (le : α → α → Bool) :
+    ∀ (k n m : Nat) (a b : List α), k ≤ n → k ≤ m →
+      (w13MergeBy le (a.take n) (b.take m)).take k = (w13MergeBy le a b).take k := by
+  intro k
+  induction k with
+  | zero => intro _ _ _ _ _ _; simp
+  | succ k ih =>
+    intro n m a b hn hm
+    cases n with
+    | zero => omega
+    | succ n' =>
+      cases m with
+      | zero => omega
+      | succ m' =>
+        cases a with
+        | nil =>
+          simp only [List.take_nil, w13MergeBy, List.take_take]
+          rw [Nat.min_eq_left hm]
+        | cons x xs =>
+          cases b with
+          | nil =>
+            simp only [List.take_nil, w13_merge_by_nil_right, List.take_take]
+            rw [Nat.min_eq_left hn]
+          | cons y ys =>
+            simp only [List.take_succ_cons, w13MergeBy]
+            split
+            · simp only [List.take_succ_cons]
+              congr 1
+              have := ih n' (m' + 1) xs (y :: ys) (by omega) (by omega)
+              simpa [List.take_succ_cons] using this
+            · simp only [List.take_succ_cons]
+              congr 1
+              have := ih (n' + 1) m' (x :: xs) ys (by omega) (by omega)
+              simpa [List.take_succ_cons] using this
+
+/-- 37.7 Distributed `ORDER BY ... LIMIT K` top-K 2-way merge exactness:
+    taking the first `k` elements of merging `a.take k` and `b.take k` equals taking the
+    first `k` elements of merging full sorted `a` and `b`. -/
+theorem w13_aql_topk_two_way_merge_exact {α : Type} (le : α → α → Bool)
+    (k : Nat) (a b : List α) :
+    (w13MergeBy le (a.take k) (b.take k)).take k = (w13MergeBy le a b).take k :=
+  w13_merge_take_gen le k k k a b (Nat.le_refl k) (Nat.le_refl k)
+
+private theorem w13_merge_by_length {α : Type} (le : α → α → Bool) (a b : List α) :
+    (w13MergeBy le a b).length = a.length + b.length := by
+  induction a generalizing b with
+  | nil => simp [w13MergeBy]
+  | cons x xs ihx =>
+    induction b with
+    | nil => simp [w13MergeBy]
+    | cons y ys ihy =>
+      simp only [w13MergeBy]
+      split
+      · simp [ihx (y :: ys)]; omega
+      · simp [ihy]; omega
+
+/-- 37.8 Distributed top-K cardinality: merging per-shard top-K lists and taking `k` yields
+    exact cardinality `min k (a.length + b.length)`. -/
+theorem w13_aql_topk_cardinality {α : Type} (le : α → α → Bool) (k : Nat) (a b : List α) :
+    ((w13MergeBy le (a.take k) (b.take k)).take k).length = min k (a.length + b.length) := by
+  rw [w13_aql_topk_two_way_merge_exact, List.length_take, w13_merge_by_length]
+
+/-- Integer-scaled reciprocal rank score `S / (rrfK + rank)` approximating `1.0 / (rrfK + rank)`
+    from `aql-rrf` (`lib/exp/db/aql.aln`, called by `dist-aql-rrf` in `acr_dist_aql_alnr.aln`). -/
+def w13RrfScaled (S rrfK rank : Nat) : Nat :=
+  S / (rrfK + rank)
+
+/-- 37.9 RRF reciprocal-score monotonicity (exact rational cross-multiplication & integer-scaled):
+    for any `rrfK > 0`, positive numerator `w > 0`, scale `S`, and strictly better rank `1 ≤ r1 < r2`:
+    (1) `0 < rrfK + r1 < rrfK + r2`,
+    (2) exact rational strict monotonicity `w * (rrfK + r1) < w * (rrfK + r2)` (proving
+        `w / (rrfK + r1) > w / (rrfK + r2)` in `ℚ` without floats),
+    (3) integer-scaled RRF score monotonicity `S / (rrfK + r2) ≤ S / (rrfK + r1)`, and
+    (4) strict integer-scaled inequality `S / (rrfK + r2) < S / (rrfK + r1)` whenever
+        `S ≥ (rrfK + r1) * (rrfK + r2)`. -/
+theorem w13_aql_rrf_rank_strict_antitone (S w rrfK r1 r2 : Nat)
+    (hk : 0 < rrfK) (hw : 0 < w) (hr1 : 1 ≤ r1) (hlt : r1 < r2) :
+    (0 < rrfK + r1 ∧ rrfK + r1 < rrfK + r2) ∧
+    (w * (rrfK + r1) < w * (rrfK + r2)) ∧
+    (w13RrfScaled S rrfK r2 ≤ w13RrfScaled S rrfK r1) ∧
+    ((rrfK + r1) * (rrfK + r2) ≤ S → w13RrfScaled S rrfK r2 < w13RrfScaled S rrfK r1) := by
+  have ha : 0 < rrfK + r1 := by omega
+  have hb : 0 < rrfK + r2 := by omega
+  have hab : rrfK + r1 < rrfK + r2 := by omega
+  refine ⟨⟨ha, hab⟩, Nat.mul_lt_mul_of_pos_left hab hw, ?_, ?_⟩
+  · unfold w13RrfScaled
+    have h1 : S / (rrfK + r2) * (rrfK + r1) ≤ S / (rrfK + r2) * (rrfK + r2) :=
+      Nat.mul_le_mul_left _ (by omega)
+    have h2 : S / (rrfK + r2) * (rrfK + r2) ≤ S := Nat.div_mul_le_self S (rrfK + r2)
+    exact (Nat.le_div_iff_mul_le ha).mpr (Nat.le_trans h1 h2)
+  · intro hS
+    unfold w13RrfScaled
+    have hq : rrfK + r1 ≤ S / (rrfK + r2) := (Nat.le_div_iff_mul_le hb).mpr hS
+    have h1 : (S / (rrfK + r2) + 1) * (rrfK + r1) ≤ S / (rrfK + r2) * (rrfK + r1 + 1) := by
+      rw [Nat.add_mul, Nat.one_mul, Nat.mul_add (S / (rrfK + r2)) (rrfK + r1) 1, Nat.mul_one]
+      exact Nat.add_le_add_left hq _
+    have h2 : S / (rrfK + r2) * (rrfK + r1 + 1) ≤ S / (rrfK + r2) * (rrfK + r2) :=
+      Nat.mul_le_mul_left _ (by omega)
+    have h3 : S / (rrfK + r2) * (rrfK + r2) ≤ S := Nat.div_mul_le_self S (rrfK + r2)
+    exact (Nat.le_div_iff_mul_le ha).mpr (Nat.le_trans h1 (Nat.le_trans h2 h3))
+
+/-- Deterministic RRF ranking comparator (`aql-rrf`): higher score wins, smaller PK breaks ties. -/
+def w13RrfBetter (a b : Int × Int) : Prop :=
+  a.1 > b.1 ∨ (a.1 = b.1 ∧ a.2 < b.2)
+
+/-- 37.10 RRF tie-breaking comparator is a strict total order (irreflexive, asymmetric,
+    transitive, and trichotomous on distinct `(score, pk)` pairs). -/
+theorem w13_aql_rrf_tie_break_strict_total_order :
+    (∀ a, ¬ w13RrfBetter a a) ∧
+    (∀ a b, w13RrfBetter a b → ¬ w13RrfBetter b a) ∧
+    (∀ a b c, w13RrfBetter a b → w13RrfBetter b c → w13RrfBetter a c) ∧
+    (∀ a b, a ≠ b → w13RrfBetter a b ∨ w13RrfBetter b a) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro ⟨s, pk⟩ h; unfold w13RrfBetter at h; omega
+  · intro ⟨s1, p1⟩ ⟨s2, p2⟩ h1 h2; unfold w13RrfBetter at h1 h2; omega
+  · intro ⟨s1, p1⟩ ⟨s2, p2⟩ ⟨s3, p3⟩ h1 h2; unfold w13RrfBetter at h1 h2 ⊢; omega
+  · intro ⟨s1, p1⟩ ⟨s2, p2⟩ hne
+    unfold w13RrfBetter
+    by_cases hs : s1 = s2
+    · subst hs
+      have hp : p1 ≠ p2 := fun heq => hne (by rw [heq])
+      omega
+    · omega
+
+/-! ==========================================================================
+    SECTION 38: Live Zero-ETL HTAP Delta Table
+    (`lib/exp/db/dw_htap_delta.aln`)
+    ========================================================================== -/
+
+/-- OLTP mutation op targeting the watched table in `htap-delta-apply-batch`. -/
+inductive W13HtapOp where
+  | put (pk val : Int)
+  | del (pk : Int)
+
+/-- Collapsed intra-batch per-PK maps `(fput, fdel)` matching `apply-ops-loop` 1:1. -/
+structure W13BatchCollapse where
+  fput : Int → Option Int
+  fdel : Int → Bool
+
+def w13CollapseEmpty : W13BatchCollapse := ⟨fun _ => none, fun _ => false⟩
+
+def w13CollapseStep (c : W13BatchCollapse) : W13HtapOp → W13BatchCollapse
+  | .put pk v =>
+    { fput := fun k => if k == pk then some v else c.fput k
+      fdel := fun k => if k == pk then false else c.fdel k }
+  | .del pk =>
+    { fput := fun k => if k == pk then none else c.fput k
+      fdel := fun k => if k == pk then true else c.fdel k }
+
+def w13CollapseBatch (ops : List W13HtapOp) : W13BatchCollapse :=
+  ops.foldl w13CollapseStep w13CollapseEmpty
+
+/-- 38.1 Intra-batch PK collapse (last-write-wins): a trailing `put pk v` sets `fput pk = some v`
+    and clears `fdel pk = false`. -/
+theorem w13_htap_collapse_last_write_wins (ops : List W13HtapOp) (pk v : Int) :
+    (w13CollapseBatch (ops ++ [.put pk v])).fput pk = some v ∧
+    (w13CollapseBatch (ops ++ [.put pk v])).fdel pk = false := by
+  simp [w13CollapseBatch, List.foldl_append, w13CollapseStep]
+
+/-- 38.2 Intra-batch put-then-delete cancels a new PK: `fput pk = none` and `fdel pk = true`. -/
+theorem w13_htap_collapse_put_then_del_cancels (pk v : Int) :
+    (w13CollapseBatch [.put pk v, .del pk]).fput pk = none ∧
+    (w13CollapseBatch [.put pk v, .del pk]).fdel pk = true := by
+  simp [w13CollapseBatch, w13CollapseStep]
+
+/-- 38.3 Disjointness of collapsed maps: for any op batch and any PK, `fput` and `fdel` are
+    never both active for the same PK. -/
+theorem w13_htap_collapse_disjoint_fput_fdel (ops : List W13HtapOp) (pk : Int) :
+    ¬ ((w13CollapseBatch ops).fput pk ≠ none ∧ (w13CollapseBatch ops).fdel pk = true) := by
+  have hgen : ∀ (c : W13BatchCollapse) (os : List W13HtapOp),
+      (∀ k, ¬ (c.fput k ≠ none ∧ c.fdel k = true)) →
+      ∀ k, ¬ ((os.foldl w13CollapseStep c).fput k ≠ none ∧ (os.foldl w13CollapseStep c).fdel k = true) := by
+    intro c os
+    induction os generalizing c with
+    | nil => intro hc k; exact hc k
+    | cons op rest ih =>
+      intro hc
+      apply ih
+      intro k
+      cases op with
+      | put p v =>
+        by_cases hk : k = p
+        · subst hk; simp [w13CollapseStep]
+        · simpa [w13CollapseStep, hk] using hc k
+      | del p =>
+        by_cases hk : k = p
+        · subst hk; simp [w13CollapseStep]
+        · simpa [w13CollapseStep, hk] using hc k
+  exact hgen w13CollapseEmpty ops (by intro k; simp [w13CollapseEmpty]) pk
+
+/-- Columnar stripe with PK zone map `[zmin, zmax]` (`DwStripe` in `dw_htap_delta.aln`). -/
+structure W13HtapStripe where
+  rows : List (Int × Int)
+  zmin : Int
+  zmax : Int
+
+/-- Zone-map soundness invariant: every row PK in the stripe lies within `[zmin, zmax]`. -/
+def w13StripeZoneSound (st : W13HtapStripe) : Prop :=
+  ∀ r, r ∈ st.rows → st.zmin ≤ r.1 ∧ r.1 ≤ st.zmax
+
+/-- Exact `int-zone-overlaps-p` + `suppress-stripes` on a single stripe. -/
+def w13SuppressStripe (sup : Int → Bool) (mn mx : Int) (st : W13HtapStripe) : W13HtapStripe :=
+  if st.zmin ≤ mx && st.zmax ≥ mn then
+    { st with rows := st.rows.filter fun r => !sup r.1 }
+  else st
+
+def w13SuppressStripes (sup : Int → Bool) (mn mx : Int) (stripes : List W13HtapStripe) :
+    List W13HtapStripe :=
+  stripes.map (w13SuppressStripe sup mn mx)
+
+/-- All rows across a stripe list. -/
+def w13AllRows (stripes : List W13HtapStripe) : List (Int × Int) :=
+  stripes.flatMap (fun st => st.rows)
+
+/-- 38.4 Zone-map-pruned suppression exactness: when `sup` keys all lie in `[mn, mx]` and the
+    stripe's zone map is sound, zone-map-pruned suppression yields the exact same rows as
+    unconditional filtering. -/
+theorem w13_htap_zone_prune_suppress_exact (sup : Int → Bool) (mn mx : Int) (st : W13HtapStripe)
+    (hzone : w13StripeZoneSound st)
+    (hbounds : ∀ pk, sup pk = true → mn ≤ pk ∧ pk ≤ mx) :
+    (w13SuppressStripe sup mn mx st).rows = st.rows.filter (fun r => !sup r.1) := by
+  unfold w13SuppressStripe
+  by_cases hov : st.zmin ≤ mx ∧ st.zmax ≥ mn
+  · simp [hov]
+  · have hbf : (decide (st.zmin ≤ mx) && decide (st.zmax ≥ mn)) = false := by
+      by_cases h1 : st.zmin ≤ mx
+      · have h2 : ¬ (st.zmax ≥ mn) := fun h => hov ⟨h1, h⟩
+        simp [h1, h2]
+      · simp [h1]
+    simp only [hbf, Bool.false_eq_true, ↓reduceIte]
+    symm
+    apply List.filter_eq_self.mpr
+    intro r hr
+    cases hsup : sup r.1 with
+    | false => simp
+    | true =>
+      have h1 := hzone r hr
+      have h2 := hbounds r.1 hsup
+      exfalso
+      exact hov ⟨by omega, by omega⟩
+
+/-- 38.5 Zero ghost rows: after `suppressStripes`, no row with `sup pk = true` survives in
+    any zone-sound stripe. -/
+theorem w13_htap_suppress_removes_all_sup_pks (sup : Int → Bool) (mn mx : Int)
+    (stripes : List W13HtapStripe)
+    (hzones : ∀ st, st ∈ stripes → w13StripeZoneSound st)
+    (hbounds : ∀ pk, sup pk = true → mn ≤ pk ∧ pk ≤ mx) :
+    ∀ r, r ∈ w13AllRows (w13SuppressStripes sup mn mx stripes) → sup r.1 = false := by
+  intro r hr
+  rw [w13AllRows, w13SuppressStripes, List.mem_flatMap] at hr
+  rcases hr with ⟨st', hst', hr'⟩
+  rw [List.mem_map] at hst'
+  rcases hst' with ⟨st, hst, rfl⟩
+  rw [w13_htap_zone_prune_suppress_exact sup mn mx st (hzones st hst) hbounds] at hr'
+  rw [List.mem_filter] at hr'
+  simpa using hr'.2
+
+/-- 38.6 Zero double-counting on upsert: suppressing all PKs in `newRows` before appending
+    the new delta stripe preserves global PK uniqueness (`Nodup`). -/
+theorem w13_htap_upsert_no_double_count (oldRows newRows : List (Int × Int))
+    (sup : Int → Bool)
+    (hsup : ∀ r, r ∈ newRows → sup r.1 = true)
+    (hndOld : (oldRows.map Prod.fst).Nodup)
+    (hndNew : (newRows.map Prod.fst).Nodup) :
+    (((oldRows.filter fun r => !sup r.1) ++ newRows).map Prod.fst).Nodup := by
+  rw [List.map_append, List.nodup_append]
+  refine ⟨?_, hndNew, ?_⟩
+  · have hsub : ((oldRows.filter fun r => !sup r.1).map Prod.fst).Sublist (oldRows.map Prod.fst) :=
+      (List.filter_sublist).map Prod.fst
+    exact hndOld.sublist hsub
+  · intro pk1 h1 pk2 h2 heq
+    subst heq
+    rw [List.mem_map] at h1 h2
+    rcases h1 with ⟨r1, hr1, rfl⟩
+    rcases h2 with ⟨r2, hr2, hpk⟩
+    rw [List.mem_filter] at hr1
+    have ht := hsup r2 hr2
+    rw [hpk] at ht
+    simp [ht] at hr1
+
+/-- Sum of integer values in a row list. -/
+def w13RowSum : List (Int × Int) → Int
+  | [] => 0
+  | (_, v) :: rest => v + w13RowSum rest
+
+private theorem w13_row_sum_append (a b : List (Int × Int)) :
+    w13RowSum (a ++ b) = w13RowSum a + w13RowSum b := by
+  induction a with
+  | nil => simp [w13RowSum]
+  | cons r rest ih =>
+    rcases r with ⟨_, v⟩
+    simp [w13RowSum, ih, Int.add_assoc]
+
+/-- 38.7 Delete + reinsert exactness: deleting a unique existing row `(pk, oldVal)` from
+    `rows` and reinserting `(pk, newVal)` preserves row count and shifts the sum by
+    `newVal - oldVal`. -/
+theorem w13_htap_delete_reinsert_exact (pre post : List (Int × Int)) (pk oldVal newVal : Int)
+    (habsPre : ∀ r, r ∈ pre → r.1 ≠ pk)
+    (habsPost : ∀ r, r ∈ post → r.1 ≠ pk) :
+    let orig := pre ++ (pk, oldVal) :: post
+    let after := orig.filter (fun r => r.1 != pk) ++ [(pk, newVal)]
+    after.length = orig.length ∧ w13RowSum after = w13RowSum orig + newVal - oldVal := by
+  have hpre : pre.filter (fun r => r.1 != pk) = pre :=
+    List.filter_eq_self.mpr fun r hr => bne_iff_ne.mpr (habsPre r hr)
+  have hpost : post.filter (fun r => r.1 != pk) = post :=
+    List.filter_eq_self.mpr fun r hr => bne_iff_ne.mpr (habsPost r hr)
+  simp only [List.filter_append, List.filter_cons, bne_self_eq_false, Bool.false_eq_true,
+             ↓reduceIte, hpre, hpost]
+  constructor
+  · simp
+  · simp only [w13_row_sum_append, w13RowSum]; omega
+
+/-- HTAP delta table state (`HtapDeltaSession` + `DwDeltaTable`). -/
+structure W13HtapState where
+  base   : List W13HtapStripe
+  deltas : List W13HtapStripe
+  txId   : Nat
+  lsn    : Nat
+
+/-- Monotonic `(tx-id, lsn)` fence of `htap-delta-apply-batch`. -/
+def w13HtapApplyBatch (st : W13HtapState) (newTxId newLsn : Nat)
+    (newDelta : W13HtapStripe) : Option W13HtapState :=
+  if newLsn ≤ st.lsn || newTxId ≤ st.txId then none
+  else some { st with deltas := st.deltas ++ [newDelta], txId := newTxId, lsn := newLsn }
+
+/-- Exact `htap-delta-compact`: folds all delta stripes into `base`, clearing `deltas`. -/
+def w13HtapCompact (st : W13HtapState) : W13HtapState :=
+  { st with base := st.base ++ st.deltas, deltas := [] }
+
+def w13HtapCount (st : W13HtapState) : Nat :=
+  (w13AllRows (st.base ++ st.deltas)).length
+
+def w13HtapSum (st : W13HtapState) : Int :=
+  w13RowSum (w13AllRows (st.base ++ st.deltas))
+
+/-- 38.8 Strict monotonic LSN fencing: `newLsn ≤ st.lsn` is rejected, leaving state unchanged. -/
+theorem w13_htap_stale_lsn_fenced_unchanged (st : W13HtapState) (newTxId newLsn : Nat)
+    (d : W13HtapStripe) (hle : newLsn ≤ st.lsn) :
+    w13HtapApplyBatch st newTxId newLsn d = none := by
+  simp [w13HtapApplyBatch, hle]
+
+/-- 38.9 Strict monotonic `tx-id` fencing: `newTxId ≤ st.txId` is rejected, leaving state unchanged. -/
+theorem w13_htap_stale_txid_fenced_unchanged (st : W13HtapState) (newTxId newLsn : Nat)
+    (d : W13HtapStripe) (hle : newTxId ≤ st.txId) :
+    w13HtapApplyBatch st newTxId newLsn d = none := by
+  simp [w13HtapApplyBatch, hle]
+
+/-- 38.10 `htap-delta-compact` preserves exact analytical row count and column sum. -/
+theorem w13_htap_compact_preserves_sum_and_count (st : W13HtapState) :
+    w13HtapCount (w13HtapCompact st) = w13HtapCount st ∧
+    w13HtapSum (w13HtapCompact st) = w13HtapSum st := by
+  simp [w13HtapCompact, w13HtapCount, w13HtapSum]
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -8585,5 +9897,55 @@ theorem wasm_stage_row_non_overlapping_24b (ptr idx1 idx2 : Int) (hne : idx1 ≠
 #print axioms wasm_rollback_leaves_snap_identical
 #print axioms wasm_stage_row_rejects_null_misaligned_oob
 #print axioms wasm_stage_row_non_overlapping_24b
+#print axioms w13_wb_read_your_writes
+#print axioms w13_wb_put_other_key_preserved
+#print axioms w13_wb_flush_get_equiv
+#print axioms w13_wb_flush_clears_buffer
+#print axioms w13_wb_flush_idempotent
+#print axioms w13_wb_scan_range_flush_equiv
+#print axioms w13_nowal_fdatasync_err_short_circuits_wal
+#print axioms w13_nowal_fdatasync_err_preserves_pre_session_ckpt
+#print axioms w13_pager_mmap_get_err_fenced
+#print axioms w13_pager_wb_pool_budget
+#print axioms w13_wasm_wal_nonconsecutive_lsn_rejected
+#print axioms w13_wasm_wal_max_lsn_boundary_rejected
+#print axioms w13_wasm_wal_hdr_crc_corrupt_fails_closed
+#print axioms w13_wasm_wal_mid_stream_payload_crc_fails_closed
+#print axioms w13_wasm_wal_torn_tail_recovers_exact_prefix
+#print axioms w13_wasm_wal_base_corrupt_fails_closed
+#print axioms w13_wasm_wal_checkpoint_tail_equiv
+#print axioms w13_wasm_acc_insert_integer_row_preserves_parity
+#print axioms w13_wasm_acc_update_balance_row_preserves_parity
+#print axioms w13_wasm_acc_update_balance_same_code_reuses_indexes
+#print axioms w13_direct_items_pipelined_demote_blocks_put
+#print axioms w13_direct_items_pipelined_role_attach_never_skips_repl
+#print axioms w13_direct_items_demoted_never_commits_any_tail
+#print axioms w13_member_stale_epoch_fenced
+#print axioms w13_member_epoch_strictly_monotone
+#print axioms w13_member_repeat_idempotent
+#print axioms w13_member_quorum_majority_intersection
+#print axioms w13_snap_chunk_install_idempotent
+#print axioms w13_snap_install_phase01_seq_zero
+#print axioms w13_snap_half_installed_non_promotable
+#print axioms w13_aql_scan_neg_lo_clamp_equiv
+#print axioms w13_aql_scan_filter_union_equiv
+#print axioms w13_aql_part_merge_assoc
+#print axioms w13_aql_part_merge_comm
+#print axioms w13_aql_part_merge_empty_left
+#print axioms w13_aql_part_merge_homomorphism
+#print axioms w13_aql_topk_two_way_merge_exact
+#print axioms w13_aql_topk_cardinality
+#print axioms w13_aql_rrf_rank_strict_antitone
+#print axioms w13_aql_rrf_tie_break_strict_total_order
+#print axioms w13_htap_collapse_last_write_wins
+#print axioms w13_htap_collapse_put_then_del_cancels
+#print axioms w13_htap_collapse_disjoint_fput_fdel
+#print axioms w13_htap_zone_prune_suppress_exact
+#print axioms w13_htap_suppress_removes_all_sup_pks
+#print axioms w13_htap_upsert_no_double_count
+#print axioms w13_htap_delete_reinsert_exact
+#print axioms w13_htap_stale_lsn_fenced_unchanged
+#print axioms w13_htap_stale_txid_fenced_unchanged
+#print axioms w13_htap_compact_preserves_sum_and_count
 
 end AlienDbSafety
