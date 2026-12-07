@@ -176,32 +176,45 @@
   (def- positive? ((v f64-vec) (i i64) (size i64)) -> bool
     (or (fx= i size) (and (f64> (f64-vec-ref v i) 0.0) (positive? v (fx+ i 1) size))))
 
-  ;; Back-transforms parameters and inverse-information uncertainty, rejecting degenerate fits.
-  (def- finish ((kind sym) (params f64-vec) (deriv f64-vec) (stats f64-vec) (q i64) (initial f64)) -> (r/Result AftFit str)
+  ;; Back-transforms parameters and inverse-information uncertainty, rejecting degenerate fits. The fit ran on
+  ;; log times minus center, so the intercept gains center and each event's log-time Jacobian loses it.
+  (def- finish ((kind sym) (params f64-vec) (deriv f64-vec) (stats f64-vec) (q i64) (initial f64-vec)
+                (center f64) (events f64)) -> (r/Result AftFit str)
     (let* ((qq (fx* q q)) (info (information deriv (f64-vec-make qq 0.0) (fx+ q 1) 0 qq)))
       (match (c/inverse-info info q initial 0.0)
         ((r/Err e) (r/Err e))
         ((r/Ok cov)
-         (let* ((b (raw-columns params stats cov (f64-vec-make q 0.0) q 1 nil (f64-vec-ref params 0)))
+         (let* ((b (raw-columns params stats cov (f64-vec-make q 0.0) q 1 nil (f64+ (f64-vec-ref params 0) center)))
                 (s0 (f64sqrt (intercept-var cov stats q 0 (fx- q 1) 0.0)))
                 (se (raw-columns params stats cov (f64-vec-make q 0.0) q 1 t s0))
-                (ll (f64-vec-make 1 (f64-vec-ref deriv 0))))
+                (ll (f64-vec-make 1 (f64- (f64-vec-ref deriv 0) (f64* center events)))))
            (if (params? b se ll)
              (r/Ok (make-aftfit kind b se ll))
              (r/Err "survival: unrepresentable AFT summary")))))))
 
-  ;; Fits standardized covariates with safeguarded, sometimes diagonally damped, Newton steps.
+  ;; Shifts every log time by one exact center so residuals carry no rounding from a large |log t| / sigma.
+  (def- shift-times ((y f64-vec) (out !f64-vec) (center f64) (i i64) (size i64)) -> f64-vec
+    (if (fx= i size) out (shift-times y (f64-vec-set out i (f64- (f64-vec-ref y i) center)) center (fx+ i 1) size)))
+
+  ;; Counts failures for the Jacobian correction of the centered log-time likelihood.
+  (def- event-count ((e i64-vec) (i i64) (size i64) (acc i64)) -> i64
+    (if (fx= i size) acc (event-count e (fx+ i 1) size (fx+ acc (i64-vec-ref e i)))))
+
+  ;; Fits standardized covariates with safeguarded, sometimes diagonally damped, Newton steps on centered log times.
   (def- (fit a) ((kind sym) (ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> (r/Result AftFit str)
     (if (not (and (fixnump p) (valid-aft? ts e x p limits))) (r/Err "survival: invalid AFT inputs")
       (let ((size (f64-vec-len ts)) (q (fx+ p 2)))
         (match (c/standard-design x size p limits nil)
           ((r/Err err) (r/Err err))
           ((r/Ok z)
-           (let* ((y (log-times ts (f64-vec-make size 0.0) 0 size)) (data (car z)))
+           (let* ((raw (log-times ts (f64-vec-make size 0.0) 0 size))
+                  (center (f64/ (start-sum raw 0 size 0.0 nil 0.0) (f64 size)))
+                  (y (shift-times raw (f64-vec-make size 0.0) center 0 size)) (data (car z)))
              (match (c/maximize (lambda ((b f64-vec)) -> f64-vec (evaluate kind y e data b p size))
                       (start-params y size q 0.0) limits t)
                ((r/Err err) (r/Err err))
-               ((r/Ok opt) (finish kind (car (car opt)) (cdr (car opt)) (cdr z) q (cdr opt))))))))))
+               ((r/Ok opt) (finish kind (car (car opt)) (cdr (car opt)) (cdr z) q (cdr opt) center
+                             (f64 (event-count e 0 size 0)))))))))))
 
   ;; Fits Weibull with log(scale) modeled by the linear predictor and shape = exp(-log(sigma)).
   (def (surv-aft-weibull a) ((ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> (r/Result AftFit str)
