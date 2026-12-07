@@ -3784,9 +3784,9 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
                                 end
                         end
                     end,
-                    {values, UbBlk, UbReg, UbLim} = case al_truthy(NeedUbnd) of
+                    {values, UbBlk, UbReg, UbLim, UbCopy} = case al_truthy(NeedUbnd) of
                         true -> xav_ubnd_branch_edge(Imap, S, E, L2b, Nb1);
-                        false -> {values, -1, -1, 0}
+                        false -> {values, -1, -1, 0, -1}
                     end,
                     {values, true, al_vec([
     S,
@@ -3825,7 +3825,8 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
                 false -> nil
             end
         end
-    )
+    ),
+    UbCopy
 ])}
             end
     end.
@@ -3923,9 +3924,13 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                                 nil
                             ),
                             UbBlk = al_at(Desc, 12),
-                            UbEdges0 = case (UbBlk < 0) of
+                            UbEdges1 = case (UbBlk < 0) of
                                 true -> FxEdges;
                                 false -> xav_ubnd_mark_edges(FxEdges, UbBlk, al_at(Desc, 13), al_at(Desc, 14), nil)
+                            end,
+                            UbEdges0 = case ((UbBlk < 0) orelse (al_at(Desc, 18) < 0)) of
+                                true -> UbEdges1;
+                                false -> xav_ubnd_mark_edges(UbEdges1, UbBlk, al_at(Desc, 18), al_at(Desc, 14), nil)
                             end,
                             UbEdges = case al_null(al_at(Desc, 17)) of
                                 true -> UbEdges0;

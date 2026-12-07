@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 115 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -292,11 +292,53 @@ export function xavUbndStepInst(ins: readonly unknown[], ubnds: XaiIntIntMap, um
 }
 
 /**
+ * Register equal to `r` at the bound's compare through a same-block copy (`s` the block start): scanning back from
+ * `i`, the nearest `mov x, r` or `mov r, x` when neither register is written between it and the compare (`wm`, the
+ * registers written so far), else -1. The x86-64 peephole forwards a scrutinee spill into a `mov rax, r11` and then
+ * reads the compare from r11 while the jump-table load still indexes with rax.
+ */
+// local
+function xavUbndCopyPartner(imap: XaiInstVec, s: bigint, i: bigint, r: bigint, wm: bigint): bigint {
+  if ((i < s)) {
+    return -1n;
+  } else {
+    const ins = al_at(imap, i);
+    const w = xavGprWriteSuperset(ins);
+    const d = xavI1(ins);
+    const src = xavI2(ins);
+    if (((head(ins) === 1n) &&
+      al_truthy(fixnump(d)) &&
+      al_truthy(fixnump(src)) &&
+      (!(d === src)) &&
+      ((d === r) || (src === r)))) {
+      const x = ((d === r) ? src : d);
+      if (((wm & (xavBitm(r) | xavBitm(x))) === 0n)) {
+        return x;
+      } else {
+        return -1n;
+      }
+    } else if ((!((w & xavBitm(r)) === 0n))) {
+      return -1n;
+    } else {
+      return xavUbndCopyPartner(imap, s, al_wrap((i - 1n)), r, (wm | w));
+    }
+  }
+}
+
+/**
  * Detect an adjacent `cmp-ri r, K` (`op 10`, `0 <= K < 2^31`) immediately followed by an unsigned conditional
  * jump (`op 5|6`, cc in ae/a/b/be/e) ending block `[s, e)` with distinct taken and fallthrough blocks.
- * Returns `(values target-blk reg exclusive-ubnd)`, or `(values -1 -1 0)` when no unsigned bound is proved.
+ * Returns `(values target-blk reg exclusive-ubnd partner)`, the same bound also holding for `partner` (a copy of `reg`
+ * at the compare, xav-ubnd-copy-partner; -1 when none), or `(values -1 -1 0 -1)` when no unsigned bound is proved.
  */
 export function xavUbndBranchEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiStrIntMap, fallBlk: bigint): unknown {
+  const [tb, r, k] = xavUbndBranchEdge0(imap, s, e, l2b, fallBlk);
+  return [tb, r, k, ((tb < 0n) ? -1n : xavUbndCopyPartner(imap, s, al_wrap((e - 3n)), r, 0n))];
+}
+
+/** xav-ubnd-branch-edge without the copy partner: `(values target-blk reg exclusive-ubnd)` or `(values -1 -1 0)`. */
+// local
+function xavUbndBranchEdge0(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiStrIntMap, fallBlk: bigint): unknown {
   const i0 = al_wrap((e - 1n));
   if ((i0 < al_wrap((s + 1n)))) {
     return [-1n, -1n, 0n];

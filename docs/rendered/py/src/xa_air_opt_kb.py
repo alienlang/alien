@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 240 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2044,10 +2044,13 @@ def xa_air_opt_kb_st_review_checks(m0, mk, m):
     ]
 
 # Known-bits self-test: abstract transfers agree with concrete words on every chain, the fixture module optimizes
-# to the expected shapes, and both the fixture and the optimized module pass the AIR verifier. Returns the failing
-# check names.
+# to the expected shapes, and both the fixture and the optimized module pass the AIR verifier; also runs the f64 and
+# non-imm32 constant CSE self-tests. Returns the failing check names.
 def xa_air_opt_kb_selftest():
-    return append(xa_air_opt_kb_selftest_core(), xa_air_opt_kb_f64_selftest())
+    return append(
+        xa_air_opt_kb_selftest_core(),
+        append(xa_air_opt_kb_f64_selftest(), xa_air_opt_ci64_selftest())
+    )
 
 # Known-bits fixture checks of xa-air-opt-kb-selftest (transfer agreement, fixture rewrites, review checks).
 def xa_air_opt_kb_selftest_core():
@@ -2471,11 +2474,12 @@ def xa_air_opt_ci64_pick(ks, cnt_m, valtbl, id, lim: int, km):
         else:
             return xa_air_opt_ci64_pick(tail(ks), cnt_m, valtbl, id, lim, km)
 
-# Rewrites a block's instructions, materializing each chosen constant right before its first use.
+# Rewrites the instructions `insts[i..n)` onto `acc` (reversed), materializing each chosen constant right before its
+# first use.
 # local
 def xa_air_opt_ci64_rw_insts(insts: list[Any], i: int, n: int, valtbl, km, emitted, acc):
     if (i >= n):
-        return xa_air_list_to_vec(reverse(acc))
+        return acc
     else:
         ins = al_vec_ref(insts, i)
         if (not al_truthy(xa_air_opt_ci64_inst_ok_p(ins, valtbl))):
@@ -2518,7 +2522,56 @@ def xa_air_opt_ci64_rw_insts(insts: list[Any], i: int, n: int, valtbl, km, emitt
             )
             return xa_air_opt_ci64_rw_insts(insts, al_wrap((i + 1)), n, valtbl, km, em1, cons(nins, acc1))
 
-# Walks blocks `b..nb-1` materializing repeated intra-block non-imm32 `imm-i` constants (at most 2 per block).
+# True when `ins` ends a constant-sharing run: a call, an allocation, a barrier store or a region/safepoint AIR-H op
+# (xa-air-l-r1w-call-ins-p, except the code-free `h.const` and `h.refine`). A shared constant live across one would
+# take a callee-saved register or a spill and reload, which cost more than a second `movabs`, and alien-ir-verify
+# treats a raw spill slot left unscanned across a GC call as stale, so an `l.and` by a constant reloaded there no
+# longer proves the `tag0` of the fixnum it builds (R1 at a later GC root count).
+# local
+def xa_air_opt_ci64_barrier_p(ins):
+    o = str(xa_air_inst_op(ins))
+    return (
+        (xa_air_l_r1w_call_ins_p(ins) if (not al_equal(o, "h.refine")) else None)
+        if (not al_equal(o, "h.const"))
+        else None
+    )
+
+# Index of the first instruction of `insts[i..n)` that ends a constant-sharing run (xa-air-opt-ci64-barrier-p), or `n`.
+# local
+def xa_air_opt_ci64_run_end(insts: list[Any], i: int, n: int) -> int:
+    if (i >= n):
+        return n
+    elif al_truthy(xa_air_opt_ci64_barrier_p(al_vec_ref(insts, i))):
+        return i
+    else:
+        return xa_air_opt_ci64_run_end(insts, al_wrap((i + 1)), n)
+
+# Rewrites `insts[i..n)` onto `acc` (reversed) one barrier-free run at a time, each run sharing only its own repeated
+# constants (at most 2, xa-air-opt-ci64-pick) and each barrier copied unchanged: `(acc id changed)`.
+# local
+def xa_air_opt_ci64_runs(insts: list[Any], i: int, n: int, valtbl, id, acc, chg):
+    if (i >= n):
+        return [acc, id, chg]
+    else:
+        e = xa_air_opt_ci64_run_end(insts, i, n)
+        cr = xa_air_opt_ci64_count(insts, i, e, valtbl, {}, None)
+        pr = xa_air_opt_ci64_pick(tail(cr), head(cr), valtbl, id, 2, {})
+        km = head(pr)
+        acc1 = xa_air_opt_ci64_rw_insts(insts, i, e, valtbl, km, {}, acc)
+        return xa_air_opt_ci64_runs(insts, al_wrap((e + 1)), n, valtbl, tail(pr), (cons(al_vec_ref(insts, e), acc1) if (e < n) else acc1), (chg if al_truthy(chg) else al_bool((al_len(km) > 0))))
+
+# True when some constant of `ks` occurs at least twice in `cnt-m` (xa-air-opt-ci64-count), so a run may share it.
+# local
+def xa_air_opt_ci64_rep_p(ks, cnt_m):
+    if (ks is None):
+        return None
+    elif (cnt_m.get(head(ks)) >= 2):
+        return True
+    else:
+        return xa_air_opt_ci64_rep_p(tail(ks), cnt_m)
+
+# Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
+# block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
 # local
 def xa_air_opt_ci64_blks(blocks: list[Any], b: int, nb: int, valtbl, id, acc, chg):
     if (b >= nb):
@@ -2527,29 +2580,35 @@ def xa_air_opt_ci64_blks(blocks: list[Any], b: int, nb: int, valtbl, id, acc, ch
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
         ni = al_len(insts)
-        if (ni < 2):
-            return xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, id, cons(blk, acc), chg)
+        r = (
+            None
+            if (ni < 2)
+            else (
+                lambda cr:
+                    (
+                        xa_air_opt_ci64_runs(insts, 0, ni, valtbl, id, None, None)
+                        if al_truthy(xa_air_opt_ci64_rep_p(tail(cr), head(cr)))
+                        else None
+                    )
+            )(xa_air_opt_ci64_count(insts, 0, ni, valtbl, {}, None))
+        )
+        if ((r is None) or (not al_truthy(nth(2, r)))):
+            return xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, (id if (r is None) else nth(1, r)), cons(blk, acc), chg)
         else:
-            cr = xa_air_opt_ci64_count(insts, 0, ni, valtbl, {}, None)
-            pr = xa_air_opt_ci64_pick(tail(cr), head(cr), valtbl, id, 2, {})
-            km = head(pr)
-            if al_num_eq(al_len(km), 0):
-                return xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, tail(pr), cons(blk, acc), chg)
-            else:
-                ninsts = xa_air_opt_ci64_rw_insts(insts, 0, ni, valtbl, km, {}, None)
-                return xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, tail(pr), cons(
-                    xa_air_mk_blk(
-                        b,
-                        xa_air_blk_name(blk),
-                        xa_air_blk_params(blk),
-                        ninsts,
-                        xa_air_blk_term(blk),
-                        xa_air_blk_attrs(blk)
-                    ),
-                    acc
-                ), True)
+            return xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, nth(1, r), cons(
+                xa_air_mk_blk(
+                    b,
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_list_to_vec(reverse(nth(0, r))),
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                ),
+                acc
+            ), True)
 
-# Intra-block CSE for repeated non-imm32 64-bit `imm-i` constants (max 2 per block), avoiding repeated `movabs`.
+# Intra-block CSE for non-imm32 64-bit `imm-i` constants repeated between two calls or safepoints (max 2 per run,
+# xa-air-opt-ci64-barrier-p), avoiding repeated `movabs` without keeping a constant live across a call.
 def xa_air_opt_l_cse_imm64_fn(fn):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
@@ -2561,6 +2620,41 @@ def xa_air_opt_l_cse_imm64_fn(fn):
             return fn
         else:
             return xa_air_opt_rebuild_fn_bi(fn, head(r), xa_air_fn_blkidx(fn))
+
+# AIR-L fixture of xa-air-opt-l-cse-imm64-fn: `ci_run` masks two words by 0x7FFFFFFF8 with no call between (one shared
+# constant), `ci_call` masks before and after a call (each use keeps its immediate).
+def xa_air_opt_ci64_st_src():
+    return ("(air-module ci64_st\n" + "  (func ci_run ((x val (fix)) (y val (fix))) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div))\n" + "    (block entry ((x val (fix)) (y val (fix)))\n" + "      (= (w i64) (l.val.bits x))\n" + "      (= (u i64) (l.val.bits y))\n" + "      (= (a i64) (l.and w (i 34359738360)))\n" + "      (= (b i64) (l.and u (i 34359738360)))\n" + "      (= (c i64) (l.or a b))\n" + "      (= (r val) (l.fix.word c) (attr tag0 t))\n" + "      (ret r)))\n" + "  (func ci_call ((x val (fix))) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div))\n" + "    (block entry ((x val (fix)))\n" + "      (= (w i64) (l.val.bits x))\n" + "      (= (a i64) (l.and w (i 34359738360)))\n" + "      (= (q val) (call (sym ci_run) x x))\n" + "      (= (k i64) (l.val.bits q))\n" + "      (= (b i64) (l.and k (i 34359738360)))\n" + "      (= (c i64) (l.or a b))\n" + "      (= (r val) (l.fix.word c) (attr tag0 t))\n" + "      (ret r))))\n")
+
+# xa-air-opt-l-cse-imm64-fn over a function list.
+def xa_air_opt_ci64_st_fns(fns, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_ci64_st_fns(tail(fns), cons(xa_air_opt_l_cse_imm64_fn(head(fns)), acc))
+
+# Non-imm32 constant CSE self-test: the call-free pair shares one materialized constant, the pair split by a call
+# shares none, and the rewritten module verifies. Returns the failing check names.
+def xa_air_opt_ci64_selftest():
+    pr = xa_air_parse_str(xa_air_opt_ci64_st_src())
+    if al_truthy(xa_air_err_p(pr)):
+        return ["ci64-parse"]
+    else:
+        m0 = tail(pr)
+        m = xa_air_mk_mod(
+            xa_air_mod_name(m0),
+            xa_air_mod_data(m0),
+            xa_air_opt_ci64_st_fns(xa_air_mod_funcs(m0), None),
+            xa_air_mod_attrs(m0)
+        )
+        return xa_air_opt_licm_st_fails(
+            [
+                xa_air_opt_kb_st_check(al_bool((not (head(xa_air_verify_mod(m)) is None))), "ci64-out-verify"),
+                xa_air_opt_kb_st_check(al_bool(al_num_eq(xa_air_opt_kb_st_ops(m, "ci_run", "l.add"), 1)), "ci64-call-free-pair-shared"),
+                xa_air_opt_kb_st_check(al_bool(al_num_eq(xa_air_opt_kb_st_ops(m, "ci_call", "l.add"), 0)), "ci64-no-constant-across-call")
+            ],
+            None
+        )
 
 # Collects entry-block `i64` parameter names into a map.
 # local

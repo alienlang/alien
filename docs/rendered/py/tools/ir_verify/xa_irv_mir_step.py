@@ -2654,7 +2654,7 @@ def xav_amir_blk_desc(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist:
                 )
         )(*(xav_fx_guard_edge(imap, s, e, l2b, nb1, (head(pre) if pairp(pre) else None))))
 )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b)))
-            ub_blk, ub_reg, ub_lim = (xav_ubnd_branch_edge(imap, s, e, l2b, nb1) if al_truthy(need_ubnd) else (-1, -1, 0))
+            ub_blk, ub_reg, ub_lim, ub_copy = (xav_ubnd_branch_edge(imap, s, e, l2b, nb1) if al_truthy(need_ubnd) else (-1, -1, 0, -1))
             return (True, [
                 s,
                 e,
@@ -2683,7 +2683,8 @@ def xav_amir_blk_desc(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist:
                         lambda pre:
                             (head(pre) if pairp(pre) else None)
                     )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b)))
-                )
+                ),
+                ub_copy
             ])
 
 # Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
@@ -2726,10 +2727,15 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiBlkVec, imap: XaiInstVec,
                 nb1 = al_wrap((b + 1))
                 fx_edges = xav_amir_make_edges_fx(succs, out_st, nb1, al_at(desc, 7), al_at(desc, 8), al_at(desc, 11), al_at(desc, 9), al_at(desc, 10), al_at(desc, 15), al_at(desc, 16), None)
                 ub_blk = al_at(desc, 12)
-                ub_edges0 = (
+                ub_edges1 = (
                     fx_edges
                     if (ub_blk < 0)
                     else xav_ubnd_mark_edges(fx_edges, ub_blk, al_at(desc, 13), al_at(desc, 14), None)
+                )
+                ub_edges0 = (
+                    ub_edges1
+                    if ((ub_blk < 0) or (al_at(desc, 18) < 0))
+                    else xav_ubnd_mark_edges(ub_edges1, ub_blk, al_at(desc, 18), al_at(desc, 14), None)
                 )
                 ub_edges = (
                     ub_edges0

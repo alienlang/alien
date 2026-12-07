@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -91,9 +91,10 @@ fn xav_amir_tg_target(imap: XaiInstVec, i: i64, rem: i64) -> Val {
 /// straight-line code, `treg` must be last written by the code-pointer load `(2 treg clo 4)`, and `clo` (followed back
 /// through plain `mov` copies, never otherwise rewritten) must have passed the exact arity guard
 /// `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments. The
-/// guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), or a reload of the frame
-/// slot `clo` was reloaded from (xav-amir-clo-slot-scan).
-/// Anything else (no guard, no branch, another register, a call or label on the way) fails closed to all six (966).
+/// guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), across a label the scanned
+/// path alone enters (xav-amir-lbl-pred-idx), or a reload of the frame slot `clo` was reloaded from
+/// (xav-amir-clo-slot-scan). Anything else (no guard, no branch, another register, a call, or a label another path may
+/// enter on the way) fails closed to all six (966).
 // local
 fn xav_amir_clo_arity_mask(imap: XaiInstVec, i: i64, treg: i64) -> i64 {
     xav_amir_clo_tgt_scan(imap, i, 24, treg)
@@ -116,7 +117,7 @@ fn xav_amir_clo_tgt_scan(imap: XaiInstVec, i: i64, rem: i64, treg: i64) -> i64 {
             (xav_i3(ins) == 4) &&
             al_truthy(&(fixnump(xav_i2(ins)))) &&
             (!(xav_i2(ins) == treg))) {
-            xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i2(ins), -1, 0)
+            xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), 2, xav_i2(ins), -1, 0)
         } else {
             966
         }
@@ -148,13 +149,97 @@ fn xav_amir_clo_guard_at(imap: XaiInstVec, i: i64) -> Val {
     }
 }
 
+/// True when `ins` never continues at the next instruction: a jmp, ret, jmp-r or call of a non-returning trap (the
+/// transfers xav-block-succs gives no fallthrough edge).
+// local
+fn xav_amir_no_fall_p(ins: Vec<Val>) -> bool {
+    let op = head(ins);
+    if (op == 7) {
+        true
+    } else {
+        if (op == 8) {
+            true
+        } else {
+            if (op == 21) {
+                true
+            } else {
+                (if (op == 60) { true } else { (if (op == 9) { xav_trap_label_p(xav_i1(ins)) } else { None }) })
+            }
+        }
+    }
+}
+
+/// Number of operands in `xs` that may name the numeric label `lbl`: a number equal to it, its key string `key` (which
+/// xav-lbl-key resolves to the same label), or a nested list.
+// local
+fn xav_amir_lbl_opnd_refs(xs: Vec<Val>, lbl: i64, key: String, acc: i64) -> i64 {
+    if (!pairp(xs)) {
+        acc
+    } else if (pairp(head(xs)) || (numberp(head(xs)) && (head(xs) == lbl)) || (head(xs) == key)) {
+        xav_amir_lbl_opnd_refs(tail(xs), lbl, key, al_wrap((acc + 1)))
+    } else {
+        xav_amir_lbl_opnd_refs(tail(xs), lbl, key, acc)
+    }
+}
+
+/// References to the numeric label `lbl` (key `key`, defined at `def-i`) in `imap[j..n)`: `(values count branch-idx
+/// jmp-r-p)`, with every operand outside the definition that may name it counted (xav-amir-lbl-opnd-refs), `branch-idx`
+/// a direct jcc or jmp targeting the number itself (-1 when none), and `jmp-r-p` true once the function has an
+/// indirect jump (whose jump-table metadata may name `lbl`). It stops early at a second reference or an indirect jump.
+// local
+fn xav_amir_lbl_refs(imap: XaiInstVec, j: i64, n: i64, def_i: i64, lbl: i64, key: String, cnt: i64, bi: i64, jr: bool) -> (i64, i64, bool) {
+    if ((j >= n) || al_truthy(&(jr)) || (cnt > 1)) {
+        (cnt, bi, jr)
+    } else {
+        let ins = al_at(imap, j);
+        let op = head(ins);
+        let k = (if (j == def_i) { 0 } else { xav_amir_lbl_opnd_refs(tail(ins), lbl, key, 0) });
+        let tgt = (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { (if ((op == 7) || (op == 8)) { xav_i1(ins) } else { None }) });
+        xav_amir_lbl_refs(imap, al_wrap((j + 1)), n, def_i, lbl, key, al_wrap((cnt + k)), (if ((k == 1) && (tgt == lbl)) { j } else { bi }), (op == 60))
+    }
+}
+
+/// Largest function, in MIR instructions, whose labels a closure scan may cross: each crossing rescans the whole
+/// function (xav-amir-lbl-refs), so larger functions keep the fail-closed mask instead of a quadratic cost.
+// local
+fn xav_amir_lbl_cross_max() -> i64 {
+    4096
+}
+
+/// Index a backward closure scan continues at from the numeric label `(0 L)` at `i`, when the scanned path is the only
+/// one into it: `i - 1` when nothing names L and the previous instruction falls into it, or `p - 1` when the only
+/// reference is the direct jcc or jmp at `p` (its taken edge reaches L, so a guard ending at `p` proves nothing) and the
+/// previous instruction never falls through (xav-amir-no-fall-p). Any other reference (a second branch, a catch
+/// handler's lea-rip, a data word), an indirect jump anywhere in the function, a string label or a function longer
+/// than xav-amir-lbl-cross-max gives -1.
+// local
+fn xav_amir_lbl_pred_idx(imap: XaiInstVec, i: i64) -> i64 {
+    let lbl = xav_i1(al_at(imap, i));
+    if ((i < 1) || (!al_truthy(&(fixnump(lbl)))) || (imap.len() > xav_amir_lbl_cross_max())) {
+        -1
+    } else {
+        let (cnt, bi, jr) = xav_amir_lbl_refs(imap, 0, imap.len(), i, lbl, xav_lbl_key(lbl), 0, -1, None);
+        let nofall = xav_amir_no_fall_p(al_at(imap, al_wrap((i - 1))));
+        if al_truthy(&(jr)) {
+            -1
+        } else if ((cnt == 0) && (!al_truthy(&(nofall)))) {
+            al_wrap((i - 1))
+        } else if ((cnt == 1) && (bi >= 1) && al_truthy(&(nofall))) {
+            al_wrap((bi - 1))
+        } else {
+            -1
+        }
+    }
+}
+
 /// Look backward for the arity guard of closure register `clo`, following plain `mov clo, src` copies to `src`; any
-/// other write to `clo`, a call or a label fails closed (966). A guard on another register `x` stays pending (`px`
-/// with arity `pk`; `px` -1 when none) and proves `pk` when the nearest earlier write to `clo` or `x` is the copy
+/// other write to `clo` or a call fails closed (966), and so does a label unless the scanned path is the only one into
+/// it (xav-amir-lbl-pred-idx; at most `nx` more labels). A guard on another register `x` stays pending (`px` with
+/// arity `pk`; `px` -1 when none) and proves `pk` when the nearest earlier write to `clo` or `x` is the copy
 /// `mov clo, x` or `mov x, clo`, so `x` held the closure at the guard (any other write to `x` drops it). A reload
 /// `(2 clo 5 off)` from a frame slot continues with that slot's guards (xav-amir-clo-slot-scan).
 // local
-fn xav_amir_clo_chk_scan(imap: XaiInstVec, i: i64, rem: i64, clo: i64, px: i64, pk: i64) -> i64 {
+fn xav_amir_clo_chk_scan(imap: XaiInstVec, i: i64, rem: i64, nx: i64, clo: i64, px: i64, pk: i64) -> i64 {
     if ((i < 2) || (rem < 0)) {
         966
     } else {
@@ -162,7 +247,14 @@ fn xav_amir_clo_chk_scan(imap: XaiInstVec, i: i64, rem: i64, clo: i64, px: i64, 
         let op = head(ins);
         let w = xav_gpr_write_superset(ins);
         let g = xav_amir_clo_guard_at(imap, i);
-        if ((op == 0) || (op == 9) || (op == 59)) {
+        if (op == 0) {
+            let p = (if (nx > 0) { xav_amir_lbl_pred_idx(imap, i) } else { -1 });
+            if (p < 0) {
+                966
+            } else {
+                xav_amir_clo_chk_scan(imap, p, al_wrap((rem - 1)), al_wrap((nx - 1)), clo, px, pk)
+            }
+        } else if ((op == 9) || (op == 59)) {
             966
         } else if ((px >= 0) &&
             (op == 1) &&
@@ -171,11 +263,11 @@ fn xav_amir_clo_chk_scan(imap: XaiInstVec, i: i64, rem: i64, clo: i64, px: i64, 
         } else if (pairp(g) && (head(g) == clo) && (!(xav_i1(al_at(imap, al_wrap((i - 2)))) == clo))) {
             xav_amir_arity_mask(tail(g))
         } else if (pairp(g) && (!(head(g) == clo)) && (!(xav_i1(al_at(imap, al_wrap((i - 2)))) == clo))) {
-            xav_amir_clo_chk_scan(imap, al_wrap((i - 3)), al_wrap((rem - 3)), clo, head(g), tail(g))
+            xav_amir_clo_chk_scan(imap, al_wrap((i - 3)), al_wrap((rem - 3)), nx, clo, head(g), tail(g))
         } else if ((w & xav_bitm(clo)) == 0) {
-            xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), clo, (if ((px >= 0) && (!((w & xav_bitm(px)) == 0))) { -1 } else { px }), pk)
+            xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), nx, clo, (if ((px >= 0) && (!((w & xav_bitm(px)) == 0))) { -1 } else { px }), pk)
         } else if ((op == 1) && (xav_i1(ins) == clo) && al_truthy(&(fixnump(xav_i2(ins))))) {
-            xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i2(ins), (if (xav_i2(ins) == px) { -1 } else { px }), pk)
+            xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), nx, xav_i2(ins), (if (xav_i2(ins) == px) { -1 } else { px }), pk)
         } else if ((op == 2) && (xav_i1(ins) == clo) && (xav_i2(ins) == 5) && al_truthy(&(fixnump(xav_i3(ins))))) {
             xav_amir_clo_slot_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i3(ins))
         } else {

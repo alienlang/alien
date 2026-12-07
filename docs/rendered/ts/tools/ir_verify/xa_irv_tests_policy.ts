@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 51 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -282,10 +282,77 @@ function xavPolPosCases(): readonly unknown[] {
   ];
 }
 
+/**
+ * Jump-table fixture (Opus R107): `pre` leaves the index in rax, then `cmp r11, 2; jae` bounds r11 and the table load
+ * indexes with rax. The x86-64 peephole leaves this shape after forwarding a spilled switch scrutinee into
+ * `mov rax, r11` (mat_hyper -O2): rax is bounded only while it is a same-block copy of r11.
+ */
+// local
+function xavPolJtblCopyDump(p: string, pre: readonly unknown[]): readonly unknown[] {
+  const f = ("xfn_" + p);
+  const jt = ("xjtbl_" + p);
+  const ja = ("xjta_" + p);
+  const jd = ("xjtd_" + p);
+  return xavPolJtblDump(f, 0n, append(
+    [[0n, f], [18n, 5n], [1n, 5n, 4n], [20n, 0n]],
+    append(
+      pre,
+      [
+        [10n, 11n, 2n],
+        [5n, "ae", jd],
+        [15n, 11n, jt],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, ja],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, jd],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]
+    )
+  ), [[jt, ja, jd]]);
+}
+
+/** Jump-table index copies (Opus R107): the bound of a compared register also covers its same-block copy. */
+// local
+function xavPolPosJtblCopyCases(): readonly unknown[] {
+  return [
+    [
+      "v1-pos-jtbl-copy-of-compared",
+      true,
+      xavPolJtblCopyDump("v1cp1", [[1n, 11n, 0n], [36n, 11n, 3n], [1n, 0n, 11n]])
+    ],
+    ["v1-pos-jtbl-compared-is-copy", true, xavPolJtblCopyDump("v1cp2", [[36n, 0n, 3n], [1n, 11n, 0n]])]
+  ];
+}
+
 /** Negative Phase V1.1 jump-table bounds fixtures: `(name strict-only-p dump expected-substr)`. */
 // local
 function xavPolNegJtblCases(): readonly unknown[] {
   return [
+    [
+      "v1-neg-jtbl-copy-index-rewritten",
+      null,
+      xavPolJtblCopyDump("v1cn1", [[1n, 11n, 0n], [36n, 11n, 3n], [1n, 0n, 11n], [36n, 0n, 1n]]),
+      "not proven in [0, 2)"
+    ],
+    [
+      "v1-neg-jtbl-copy-source-rewritten",
+      null,
+      xavPolJtblCopyDump("v1cn2", [[1n, 11n, 0n], [36n, 11n, 3n], [1n, 0n, 11n], [11n, 11n, 1n]]),
+      "not proven in [0, 2)"
+    ],
+    [
+      "v1-neg-jtbl-copy-before-join",
+      null,
+      xavPolJtblCopyDump("v1cn3", [[1n, 11n, 0n], [36n, 11n, 3n], [10n, 0n, 0n], [5n, "ne", 7201n], [1n, 0n, 11n], [0n, 7201n]]),
+      "not proven in [0, 2)"
+    ],
     [
       "v1-neg-jtbl-test-ri",
       null,
@@ -3271,6 +3338,64 @@ function xavPolCloAddRspPush(p: string): readonly unknown[] {
 }
 
 /**
+ * Label-crossing closure fixture (Opus R107): `<p>f` copies its closure rdi to r8, runs `pre` (whose paths reach the
+ * numeric label `lbl`), then at `lbl` guards rdi (closure tag, exact arity 0) and dispatches through the copy r8. It
+ * passes exactly when every path into `lbl` is the scanned one, so r8 still holds the guarded closure (-O2 untyped
+ * higher-order calls copy the closure in the entry block, before the label of the call block).
+ */
+// local
+function xavPolCloCross(p: string, pre: readonly unknown[], lbl: bigint): readonly unknown[] {
+  return xavPolCloFixture(p, 0n, append(
+    [[18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 8n, 7n]],
+    append(
+      pre,
+      [
+        [0n, lbl],
+        [14n, 10n, 7n, -4n],
+        [13n, 10n, 7n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 10n, 7n, 12n],
+        [10n, 10n, 0n],
+        [5n, "ne", "rt_type_err"],
+        [1n, 10n, 8n],
+        [2n, 0n, 8n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]
+    )
+  ));
+}
+
+/** Tag check of r8 as a closure (tag 4), so the forward closure CFI accepts a later dispatch through it. */
+// local
+function xavPolCloTagR8(): readonly unknown[] {
+  return [[14n, 11n, 8n, -4n], [13n, 11n, 7n], [5n, "ne", "rt_type_err"]];
+}
+
+/** r8 := another closure (a word loaded through rdi), tag-checked. */
+// local
+function xavPolCloOtherR8(): readonly unknown[] {
+  return cons([2n, 8n, 7n, 7n], xavPolCloTagR8());
+}
+
+/** xav-pol-clo-cross with the jump-table metadata `jtbls` on `<p>f`. */
+// local
+function xavPolCloCrossJt(p: string, pre: readonly unknown[], lbl: bigint, jtbls: readonly unknown[]): readonly unknown[] {
+  const d = xavPolCloCross(p, pre, lbl);
+  const fs = nth(4n, d);
+  return [
+    nth(0n, d),
+    nth(1n, d),
+    nth(2n, d),
+    nth(3n, d),
+    [nth(0n, fs), nth(1n, fs), append(nth(2n, fs), [jtbls])]
+  ];
+}
+
+/**
  * Positive closure-arity regressions (Opus-2 R82): compiled dispatches whose arity guard tests a copy of the closure
  * register, or a reload of the frame slot the dispatch reloads, take only their proven arguments.
  */
@@ -3351,7 +3476,13 @@ function xavPolPosCloCases(): readonly unknown[] {
         [19n, 5n],
         [21n]
       ])
-    ]
+    ],
+    [
+      "clo-pos-label-single-jcc-pred",
+      true,
+      xavPolCloCross("xfn_clop4", [[10n, 7n, 7n], [5n, "ne", 7101n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]], 7101n)
+    ],
+    ["clo-pos-label-fallthrough-only", true, xavPolCloCross("xfn_clop5", null, 7102n)]
   ];
 }
 
@@ -3475,6 +3606,89 @@ function xavPolNegCloCases(): readonly unknown[] {
       true,
       xavPolCloSlotClob("xfn_clon9", 0n, [[18n, 5n], [1n, 5n, 4n], [20n, 0n], [18n, 7n]], -16n, [[11n, 5n, 0n]]),
       "call-clobbered register passed in rcx to xfn_clon9f"
+    ],
+    [
+      "clo-neg-label-second-branch",
+      null,
+      xavPolCloCross("xfn_clon10", append(
+        [[10n, 7n, 7n], [5n, "ne", 7110n]],
+        append(
+          xavPolCloOtherR8(),
+          cons([7n, 7103n], cons([0n, 7110n], append(xavPolCloTagR8(), [[7n, 7103n]])))
+        )
+      ), 7103n),
+      "call-clobbered register passed in rcx to xfn_clon10f"
+    ],
+    [
+      "clo-neg-label-branch-and-fallthrough",
+      null,
+      xavPolCloCross("xfn_clon11", append(xavPolCloTagR8(), append([[10n, 7n, 7n], [5n, "ne", 7104n]], xavPolCloOtherR8())), 7104n),
+      "call-clobbered register passed in rcx to xfn_clon11f"
+    ],
+    [
+      "clo-neg-label-jtbl-arm",
+      null,
+      xavPolCloCrossJt("xfn_clon13", append(
+        xavPolCloTagR8(),
+        append(
+          [[10n, 7n, 7n], [5n, "ne", 7106n]],
+          append(
+            xavPolCloOtherR8(),
+            [[4n, 0n, 1n], [15n, 11n, "xjtbl_clon13"], [44n, 11n, 11n, 0n], [60n, 11n]]
+          )
+        )
+      ), 7106n, [["xjtbl_clon13", ".L#7106", ".L#7106"]]),
+      "call-clobbered register passed in rcx to xfn_clon13f"
+    ],
+    [
+      "clo-neg-label-key-alias-branch",
+      null,
+      xavPolCloCross("xfn_clon15", append(
+        xavPolCloTagR8(),
+        append([[10n, 7n, 7n], [5n, "ne", 7108n]], append(xavPolCloOtherR8(), [[7n, ".L#7108"]]))
+      ), 7108n),
+      "call-clobbered register passed in rcx to xfn_clon15f"
+    ],
+    [
+      "clo-neg-label-lea-rip",
+      null,
+      xavPolCloCross("xfn_clon14", append(
+        xavPolCloTagR8(),
+        append(
+          [[10n, 7n, 7n], [5n, "ne", 7107n]],
+          append(xavPolCloOtherR8(), [[15n, 11n, 7107n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]])
+        )
+      ), 7107n),
+      "call-clobbered register passed in rcx to xfn_clon14f"
+    ],
+    [
+      "clo-neg-label-guard-taken-edge",
+      null,
+      xavPolCloFixture("xfn_clon12", 0n, [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [1n, 8n, 7n],
+        [14n, 10n, 7n, -4n],
+        [13n, 10n, 7n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 10n, 7n, 12n],
+        [10n, 10n, 0n],
+        [5n, "ne", 7105n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 7105n],
+        [1n, 10n, 8n],
+        [2n, 0n, 8n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "call-clobbered register passed in rcx to xfn_clon12f"
     ]
   ];
 }
@@ -4502,7 +4716,10 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
       xavPolPosV2Cases(),
       append(
         xavPolPosV3Cases(),
-        append(xavPolPosArityCases(), append(xavPolPosCloCases(), xavPolPosS1Cases()))
+        append(
+          xavPolPosArityCases(),
+          append(xavPolPosCloCases(), append(xavPolPosS1Cases(), xavPolPosJtblCopyCases()))
+        )
       )
     )
   ));

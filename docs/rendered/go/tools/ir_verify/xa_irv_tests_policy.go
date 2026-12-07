@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -422,10 +422,100 @@ func xavPolPosCases() []any {
 	}
 }
 
+// Jump-table fixture (Opus R107): `pre` leaves the index in rax, then `cmp r11, 2; jae` bounds r11 and the table load
+// indexes with rax. The x86-64 peephole leaves this shape after forwarding a spilled switch scrutinee into
+// `mov rax, r11` (mat_hyper -O2): rax is bounded only while it is a same-block copy of r11.
+// local
+func xavPolJtblCopyDump(p string, pre []any) []any {
+	f := alCat("xfn_", p)
+	jt := alCat("xjtbl_", p)
+	ja := alCat("xjta_", p)
+	jd := alCat("xjtd_", p)
+	return xavPolJtblDump(
+		f,
+		0,
+		append(
+			[]any{[]any{0, f}, []any{18, 5}, []any{1, 5, 4}, []any{20, 0}},
+			append(
+				pre,
+				[]any{
+					[]any{10, 11, 2},
+					[]any{5, "ae", jd},
+					[]any{15, 11, jt},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, ja},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, jd},
+					[]any{4, 0, 15},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		),
+		[]any{[]any{jt, ja, jd}},
+	)
+}
+
+// Jump-table index copies (Opus R107): the bound of a compared register also covers its same-block copy.
+// local
+func xavPolPosJtblCopyCases() []any {
+	return []any{
+		[]any{
+			"v1-pos-jtbl-copy-of-compared",
+			true,
+			xavPolJtblCopyDump("v1cp1", []any{[]any{1, 11, 0}, []any{36, 11, 3}, []any{1, 0, 11}}),
+		},
+		[]any{
+			"v1-pos-jtbl-compared-is-copy",
+			true,
+			xavPolJtblCopyDump("v1cp2", []any{[]any{36, 0, 3}, []any{1, 11, 0}}),
+		},
+	}
+}
+
 // Negative Phase V1.1 jump-table bounds fixtures: `(name strict-only-p dump expected-substr)`.
 // local
 func xavPolNegJtblCases() []any {
 	return []any{
+		[]any{
+			"v1-neg-jtbl-copy-index-rewritten",
+			nil,
+			xavPolJtblCopyDump(
+				"v1cn1",
+				[]any{[]any{1, 11, 0}, []any{36, 11, 3}, []any{1, 0, 11}, []any{36, 0, 1}},
+			),
+			"not proven in [0, 2)",
+		},
+		[]any{
+			"v1-neg-jtbl-copy-source-rewritten",
+			nil,
+			xavPolJtblCopyDump(
+				"v1cn2",
+				[]any{[]any{1, 11, 0}, []any{36, 11, 3}, []any{1, 0, 11}, []any{11, 11, 1}},
+			),
+			"not proven in [0, 2)",
+		},
+		[]any{
+			"v1-neg-jtbl-copy-before-join",
+			nil,
+			xavPolJtblCopyDump(
+				"v1cn3",
+				[]any{
+					[]any{1, 11, 0},
+					[]any{36, 11, 3},
+					[]any{10, 0, 0},
+					[]any{5, "ne", 7201},
+					[]any{1, 0, 11},
+					[]any{0, 7201},
+				},
+			),
+			"not proven in [0, 2)",
+		},
 		[]any{
 			"v1-neg-jtbl-test-ri",
 			nil,
@@ -3904,6 +3994,66 @@ func xavPolCloAddRspPush(p string) []any {
 	)
 }
 
+// Label-crossing closure fixture (Opus R107): `<p>f` copies its closure rdi to r8, runs `pre` (whose paths reach the
+// numeric label `lbl`), then at `lbl` guards rdi (closure tag, exact arity 0) and dispatches through the copy r8. It
+// passes exactly when every path into `lbl` is the scanned one, so r8 still holds the guarded closure (-O2 untyped
+// higher-order calls copy the closure in the entry block, before the label of the call block).
+// local
+func xavPolCloCross(p string, pre []any, lbl int64) []any {
+	return xavPolCloFixture(
+		p,
+		0,
+		append(
+			[]any{[]any{18, 5}, []any{1, 5, 4}, []any{20, 0}, []any{1, 8, 7}},
+			append(
+				pre,
+				[]any{
+					[]any{0, lbl},
+					[]any{14, 10, 7, -4},
+					[]any{13, 10, 7},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{2, 10, 7, 12},
+					[]any{10, 10, 0},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{1, 10, 8},
+					[]any{2, 0, 8, 4},
+					[]any{59, 0},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		),
+	)
+}
+
+// Tag check of r8 as a closure (tag 4), so the forward closure CFI accepts a later dispatch through it.
+// local
+func xavPolCloTagR8() []any {
+	return []any{[]any{14, 11, 8, -4}, []any{13, 11, 7}, []any{5, "ne", "rt_type_err"}}
+}
+
+// r8 := another closure (a word loaded through rdi), tag-checked.
+// local
+func xavPolCloOtherR8() []any {
+	return alCons([]any{2, 8, 7, 7}, xavPolCloTagR8())
+}
+
+// xav-pol-clo-cross with the jump-table metadata `jtbls` on `<p>f`.
+// local
+func xavPolCloCrossJt(p string, pre []any, lbl int64, jtbls []any) []any {
+	d := xavPolCloCross(p, pre, lbl)
+	fs := nth(4, d)
+	return []any{
+		nth(0, d),
+		nth(1, d),
+		nth(2, d),
+		nth(3, d),
+		[]any{nth(0, fs), nth(1, fs), append(nth(2, fs), []any{jtbls})},
+	}
+}
+
 // Positive closure-arity regressions (Opus-2 R82): compiled dispatches whose arity guard tests a copy of the closure
 // register, or a reload of the frame slot the dispatch reloads, take only their proven arguments.
 // local
@@ -3996,6 +4146,23 @@ func xavPolPosCloCases() []any {
 				},
 			),
 		},
+		[]any{
+			"clo-pos-label-single-jcc-pred",
+			true,
+			xavPolCloCross(
+				"xfn_clop4",
+				[]any{
+					[]any{10, 7, 7},
+					[]any{5, "ne", 7101},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				7101,
+			),
+		},
+		[]any{"clo-pos-label-fallthrough-only", true, xavPolCloCross("xfn_clop5", nil, 7102)},
 	}
 }
 
@@ -4141,6 +4308,123 @@ func xavPolNegCloCases() []any {
 				[]any{[]any{11, 5, 0}},
 			),
 			"call-clobbered register passed in rcx to xfn_clon9f",
+		},
+		[]any{
+			"clo-neg-label-second-branch",
+			nil,
+			xavPolCloCross(
+				"xfn_clon10",
+				append(
+					[]any{[]any{10, 7, 7}, []any{5, "ne", 7110}},
+					append(
+						xavPolCloOtherR8(),
+						alCons([]any{7, 7103}, alCons([]any{0, 7110}, append(xavPolCloTagR8(), []any{[]any{7, 7103}}))),
+					),
+				),
+				7103,
+			),
+			"call-clobbered register passed in rcx to xfn_clon10f",
+		},
+		[]any{
+			"clo-neg-label-branch-and-fallthrough",
+			nil,
+			xavPolCloCross(
+				"xfn_clon11",
+				append(
+					xavPolCloTagR8(),
+					append([]any{[]any{10, 7, 7}, []any{5, "ne", 7104}}, xavPolCloOtherR8()),
+				),
+				7104,
+			),
+			"call-clobbered register passed in rcx to xfn_clon11f",
+		},
+		[]any{
+			"clo-neg-label-jtbl-arm",
+			nil,
+			xavPolCloCrossJt(
+				"xfn_clon13",
+				append(
+					xavPolCloTagR8(),
+					append(
+						[]any{[]any{10, 7, 7}, []any{5, "ne", 7106}},
+						append(
+							xavPolCloOtherR8(),
+							[]any{[]any{4, 0, 1}, []any{15, 11, "xjtbl_clon13"}, []any{44, 11, 11, 0}, []any{60, 11}},
+						),
+					),
+				),
+				7106,
+				[]any{[]any{"xjtbl_clon13", ".L#7106", ".L#7106"}},
+			),
+			"call-clobbered register passed in rcx to xfn_clon13f",
+		},
+		[]any{
+			"clo-neg-label-key-alias-branch",
+			nil,
+			xavPolCloCross(
+				"xfn_clon15",
+				append(
+					xavPolCloTagR8(),
+					append(
+						[]any{[]any{10, 7, 7}, []any{5, "ne", 7108}},
+						append(xavPolCloOtherR8(), []any{[]any{7, ".L#7108"}}),
+					),
+				),
+				7108,
+			),
+			"call-clobbered register passed in rcx to xfn_clon15f",
+		},
+		[]any{
+			"clo-neg-label-lea-rip",
+			nil,
+			xavPolCloCross(
+				"xfn_clon14",
+				append(
+					xavPolCloTagR8(),
+					append(
+						[]any{[]any{10, 7, 7}, []any{5, "ne", 7107}},
+						append(
+							xavPolCloOtherR8(),
+							[]any{[]any{15, 11, 7107}, []any{4, 0, 7}, []any{1, 4, 5}, []any{19, 5}, []any{21}},
+						),
+					),
+				),
+				7107,
+			),
+			"call-clobbered register passed in rcx to xfn_clon14f",
+		},
+		[]any{
+			"clo-neg-label-guard-taken-edge",
+			nil,
+			xavPolCloFixture(
+				"xfn_clon12",
+				0,
+				[]any{
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{1, 8, 7},
+					[]any{14, 10, 7, -4},
+					[]any{13, 10, 7},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{2, 10, 7, 12},
+					[]any{10, 10, 0},
+					[]any{5, "ne", 7105},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 7105},
+					[]any{1, 10, 8},
+					[]any{2, 0, 8, 4},
+					[]any{59, 0},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"call-clobbered register passed in rcx to xfn_clon12f",
 		},
 	}
 }
@@ -5589,7 +5873,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 				xavPolPosV2Cases(),
 				append(
 					xavPolPosV3Cases(),
-					append(xavPolPosArityCases(), append(xavPolPosCloCases(), xavPolPosS1Cases())),
+					append(
+						xavPolPosArityCases(),
+						append(xavPolPosCloCases(), append(xavPolPosS1Cases(), xavPolPosJtblCopyCases())),
+					),
 				),
 			),
 		),
