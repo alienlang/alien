@@ -1,6 +1,6 @@
 # ACR Protocol & Scale Benchmarks (Alien vs Go, Node.js, Erlang)
 
-These benchmarks compare ACR's protocol libraries and actor runtime with standard-library baselines. The same Alien load generator drives every network server. Raft, actor scale, and the QUIC showcase run in-process. The [six-language concurrency suite](../conc_bench/README.md) covers actor ping-pong, ring, fan-out, churn, and plaintext HTTP/1.1.
+These benchmarks compare ACR's protocol libraries and actor runtime with standard-library baselines. One Alien load generator drives the existing server comparisons; `https-psk` uses each language's native client. Raft, actor scale, and the QUIC showcase run in-process. The [six-language concurrency suite](../conc_bench/README.md) covers actor ping-pong, ring, fan-out, churn, and plaintext HTTP/1.1.
 
 ## Reproduce
 
@@ -17,8 +17,13 @@ RUNS=5 WORKERS=4 CLIENT_WORKERS=8 \
 - `RUNS`: rounds per cell (default 5).
 - `WORKERS` and `CLIENT_WORKERS`: server and load-generator workers (default 4 and 8).
 - `SERVER_CPUS` and `CLIENT_CPUS`: disjoint `taskset` lists. Select separate physical cores rather than sibling threads. The published runs set `SERVER_CPUS=4,66,82,100` and `CLIENT_CPUS=24,28,60,64,68,80,126,156`; the command above uses the runner defaults unless you set these variables. Check your CPU topology before reusing these lists.
-- `ONLY` and `LANGS`: comma-separated filters. Omit both for the full suite.
+- `ONLY` and `LANGS`: comma-separated filters. Omit both for the default suite. Select `https-psk` explicitly to include the optional cell.
 - `OUT_JSON`: output path. A partial run writes `results.partial.json` unless this is set.
+- `--only` and `--out` override `ONLY` and `OUT_JSON`. To run just the resumed TLS cell without updating the published results:
+
+  ```sh
+  ./build/alien-run --lib-dir lib bench/acr/proto_bench/run_proto_bench.aln --only https-psk --out /tmp/https-psk.json
+  ```
 
 ## Workloads and measurements
 
@@ -34,7 +39,8 @@ RUNS=5 WORKERS=4 CLIENT_WORKERS=8 \
 
 `n/a` denotes an unimplemented arm, not a failed or skipped run. The installed Erlang/OTP lacks `ssl` and its standard HTTP server is HTTP/1.1 only. There is no Node.js Raft arm and the comparison standard libraries have no QUIC arm. The [Go](bench_go.go) and [Erlang](bench_erl.erl) Raft baselines mirror the Alien workload's message router, 25 ms ticks, staggered elections, batches of up to 128 entries, and log compaction at 256 entries.
 
-- **Network measurements:** [The Alien client](load_alien.aln) warms the connection(s), times from barrier release through the last validated reply, and checks the exact body of every response. For `https-fresh`, the timed phase opens a new connection for every request. Server CPU is the sum of per-thread `/proc/<pid>/task/*/schedstat` run time over the timed interval; VmHWM is server peak RSS. The TLS workloads use a pinned Ed25519 certificate; the JSON reports the negotiated cipher from the HTTPS probe or the gRPC client. There is no PSK resumption arm: using separate native clients would change the common load-generator methodology.
+- **Network measurements:** The clients warm their connection(s), time from barrier release through the last validated reply, and check the exact body of every response. Server CPU sums per-thread `/proc/<pid>/task/*/schedstat` run time over the timed interval; VmHWM is server peak RSS. The TLS workloads use a pinned Ed25519 identity and report the negotiated cipher. `https-fresh` opens a new connection for every request.
+- **`https-psk`:** Four issuers per language warm their ticket caches before timing 64 new HTTP/1.1 connections each. Alien uses `acr_http_pool`, Go uses `tls.NewLRUClientSessionCache`, and Node.js passes the ticket from its TLS `session` event. Each timed request must negotiate TLS 1.3 resumption on a new socket and return the exact echoed ID. Every sample must report `psk_resumed=256`, `checksum=32896`, and `tls_cipher=4865` (`TLS_AES_128_GCM_SHA256`). Alien and Node pin that suite to match Go's TLS 1.3 selection. The rates include native client overhead; they are not a server-only or cipher-matched comparison against `https-fresh`. The test verifies resumption, not ticket rotation or single-use policy. This optional cell is not part of the historical Wave 11 scorecard below.
 - **gRPC isolation:** Each RPC runs in a fresh handler actor. The measured dispatch API passes a top-level function and plain arguments, rather than copying a captured route table into each child. These results do not apply to the route-table API.
 - **Process measurements:** Raft reports commit wall time separately from election. Actor scale times spawn through readiness, then barrier release through summation. CPU and VmHWM describe the workload process. QUIC is a no-loss loopback showcase; SentTree timings include construction and ACK of the oldest half of the packets.
 

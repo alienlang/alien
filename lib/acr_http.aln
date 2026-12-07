@@ -191,6 +191,7 @@
             (:acceptors :opt i64)
             (:reuseport :opt bool)
             (:handshake-timeout-ms :opt i64)
+            (:tls-session-tickets :opt bool)
             &open))
 
   ;; Replies are correlated with the pool PID so independent pools can share a caller mailbox.
@@ -1516,9 +1517,9 @@
           (acceptor-park))
         (https-accept-loop-actor lfd reaper poll-ms))))
 
-  ;; Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle record or nil.
+  ;; Bind and supervise HTTPS once the shared TLS configuration has been validated.
   (def- (https-start-impl v !e) ((port i64) (handler (fn (HttpReq) (map sym v) !e))
-                                 (cert-der str) (priv-seed str) (opts (? HttpStartOpts))) -> (? HttpServerHandle) (!io !fs-ro !actors !e)
+                                 (tcfg tls/TLSServerCfg) (opts (? HttpStartOpts))) -> (? HttpServerHandle) (!io !fs-ro !actors !e)
     (when-some (lp (net/acr-tcp-listen-opt port))
       (let* ((lfd (car lp))
              (bound-port (cdr lp))
@@ -1532,7 +1533,6 @@
                  rd-tmo))
              (poll-ms
                (if-match (record (:accept-poll-ms :opt p 200) &open) opts p 200))
-             (tcfg (tls/acr-tls-server-cfg-opts cert-der priv-seed (map)))
              ((reaper (pid HttpsReaperMsg))
               (spawn (lambda () (https-reaper-loop tcfg handler cfg hs-tmo (self) (map) nil)) nil))
              (specs (list (sup/acr-child-spec 'https-listener
@@ -1546,9 +1546,16 @@
   ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
   ;; Returned server handle works with acr-http-port and acr-http-stop.
   (def (acr-https-serve-opts v !e) ((port i64) (handler (fn (HttpReq) (map sym v) !e))
-                                    (cert-der str) (priv-seed str) (opts (? HttpStartOpts))) -> (? HttpServerHandle)
-                                   (!io !fs-ro !actors !e)
-    (https-start-impl port handler cert-der priv-seed opts))
+                                    (cert-der str) (priv-seed str) (opts (? HttpStartOpts))) -> (? HttpServerHandle) (!io !fs-ro !actors !e)
+    (let* ((tickets
+             (if-match
+               (record (:tls-session-tickets :opt enabled nil) &open)
+               opts
+               enabled
+               nil))
+           (topts (if tickets (map 'session-tickets "true") (map))))
+      (when-some (tcfg (tls/acr-tls-server-cfg-opts cert-der priv-seed topts))
+        (https-start-impl port handler tcfg opts))))
 
   ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
   (def (acr-https-serve v !e) ((port i64) (handler (fn (HttpReq) (map sym v) !e))

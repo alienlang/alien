@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 228 fns, 26 structs | 131 effectful]
+% [Alien pure view (erlang) | 230 fns, 26 structs | 133 effectful]
 % effects: spawn=9
 -module(acr_grpc).
 -export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpctlskeyupdate/1, make_grpctlslink/5, grpctlslink_transport/1, grpctlslink_ctl/1, grpctlslink_cipher/1, grpctlslink_alpn/1, grpctlslink_peer_cert/1, grpcrecvmsg/1, grpcrecveof/0, grpcrecverr/2, grpcstreamconn_transport/1, grpcstreamconn_ctl/1, grpcstreamconn_authority/1, grpcstreamconn_cipher/1, grpcstreamconn_alpn/1, grpcstreamconn_peer_cert/1, grpcclientstream_sid/1, make_grpcresponse/5, grpcresponse_status/1, grpcresponse_message/1, grpcresponse_payload/1, grpcresponse_headers/1, grpcresponse_trailers/1, make_grpcstreamresponse/5, grpcstreamresponse_status/1, grpcstreamresponse_message/1, grpcstreamresponse_messages/1, grpcstreamresponse_headers/1, grpcstreamresponse_trailers/1, grpcclient_h2/1, grpcclient_transport/1, grpcclient_ctl/1, grpcclient_authority/1, grpcclient_cipher/1, grpcclient_alpn/1, grpcclient_peer_cert/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_binary_metadata_values/2, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, make_grpcroutes/2, grpcroutes_unary/1, grpcroutes_stream/1, grpc_route_unary/4, grpc_route_stream/4, grpc_route_client_stream/4, grpc_route_bidi/4, grpc_with_interceptor/2, grpc_with_post_interceptor/2, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_dispatch_unary/5, grpc_dispatch_stream/5, grpc_emit/2, grpc_stream_send/2, grpc_stream_recv_timeout/2, grpc_stream_recv/1, grpc_server_start_dispatch_opts/4, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_dispatch_tls_opts/7, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1, grpc_stream_connect/2, grpc_stream_connect_opts/4, grpc_stream_connect_tls/4, grpc_stream_connect_tls_opts/6, grpc_open_bidi/5, grpc_open_client_stream/5, grpc_client_send/2, grpc_client_close_send/1, grpc_client_recv/1, grpc_client_recv_timeout/2, grpc_client_cancel/1, grpc_client_finish/1, grpc_stream_rekey/2, grpc_stream_close/1]).
@@ -66,7 +66,7 @@
 %% first), progress-at the last progress event, activity its count, rx-progress the body bytes since
 %% the last unit, and watchers every live handler watcher (cancelled ones included) with the stream it runs (0 once
 %% its stream finished); idle holds the watchers that reported their handler gone and may take a new stream.
--record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers, idle}).
+-record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, wbytes, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers, idle}).
 
 %% Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
 -record(gsset, {err, st}).
@@ -622,7 +622,7 @@ gsdisp_with_routes(Rec, Val) -> Rec#gsdisp{routes = Val}.
 gsdisp_use_routes(#gsdisp{use_routes = Val}) -> Val.
 gsdisp_with_use_routes(Rec, Val) -> Rec#gsdisp{use_routes = Val}.
 
-make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, RoutesDispatch, RoutesPaths, Opts, PeerCert, PrefaceUntil, ContAt, ProgressAt, Activity, RxProgress, Watchers, Idle) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, routes_dispatch = RoutesDispatch, routes_paths = RoutesPaths, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt, progress_at = ProgressAt, activity = Activity, rx_progress = RxProgress, watchers = Watchers, idle = Idle}.
+make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, Wbytes, RoutesDispatch, RoutesPaths, Opts, PeerCert, PrefaceUntil, ContAt, ProgressAt, Activity, RxProgress, Watchers, Idle) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, wbytes = Wbytes, routes_dispatch = RoutesDispatch, routes_paths = RoutesPaths, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt, progress_at = ProgressAt, activity = Activity, rx_progress = RxProgress, watchers = Watchers, idle = Idle}.
 gsconn_p(X) -> is_record(X, gsconn).
 gsconn_tr(#gsconn{tr = Val}) -> Val.
 gsconn_with_tr(Rec, Val) -> Rec#gsconn{tr = Val}.
@@ -656,6 +656,8 @@ gsconn_goaway_in(#gsconn{goaway_in = Val}) -> Val.
 gsconn_with_goaway_in(Rec, Val) -> Rec#gsconn{goaway_in = Val}.
 gsconn_wbuf(#gsconn{wbuf = Val}) -> Val.
 gsconn_with_wbuf(Rec, Val) -> Rec#gsconn{wbuf = Val}.
+gsconn_wbytes(#gsconn{wbytes = Val}) -> Val.
+gsconn_with_wbytes(Rec, Val) -> Rec#gsconn{wbytes = Val}.
 gsconn_routes_dispatch(#gsconn{routes_dispatch = Val}) -> Val.
 gsconn_with_routes_dispatch(Rec, Val) -> Rec#gsconn{routes_dispatch = Val}.
 gsconn_routes_paths(#gsconn{routes_paths = Val}) -> Val.
@@ -1056,7 +1058,10 @@ gs_emit_bound() ->
 % !caps: !e
 % -spec gs_push(gsconn(), string()) -> gsconn().
 gs_push(St, Wire) ->
-    gsconn_with_wbuf(St, al_cons(Wire, gsconn_wbuf(St))).
+    gsconn_with_wbytes(
+        gsconn_with_wbuf(St, al_cons(Wire, gsconn_wbuf(St))),
+        al_wrap((gsconn_wbytes(St) + al_len(Wire)))
+    ).
 
 %% HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames.
 % local
@@ -1242,25 +1247,26 @@ gs_stream_tail(St, Sid) ->
         false ->
             S = maps:get(Sid, Ss, nil),
             W = gsstream_waiter(S),
-            S1 = case ((not (W =:= nil orelse W =:= [])) andalso (gsstream_out_bytes(S) < gs_emit_bound())) of
-                true ->
-                    gs_ack(W, true),
-                    gsstream_with_waiter(S, nil);
-                false -> S
-            end,
-            St1 = gs_put(St, Sid, S1),
-            Trl = gsstream_trailers(S1),
-            case (al_null(gsstream_out(S1)) andalso (not (Trl =:= nil orelse Trl =:= []))) of
-                true ->
-                    St2 = gs_emit_headers(St1, Sid, Trl, true),
-                    gs_drop(
-                        case al_truthy(gsstream_remote_closed(S1)) of
-                            true -> St2;
-                            false -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 0))
-                        end,
-                        Sid
-                    );
-                false -> St1
+            Trl = gsstream_trailers(S),
+            case (al_null(gsstream_out(S)) andalso (not (Trl =:= nil orelse Trl =:= []))) of
+                true -> gs_ack(W, true),
+                St1 = case (W =:= nil orelse W =:= []) of
+                    true -> St;
+                    false -> gs_put(St, Sid, gsstream_with_waiter(S, nil))
+                end,
+                St2 = gs_emit_headers(St1, Sid, Trl, true),
+                gs_drop(
+                    case al_truthy(gsstream_remote_closed(S)) of
+                        true -> St2;
+                        false -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 0))
+                    end,
+                    Sid
+                );
+                false -> case ((not (W =:= nil orelse W =:= [])) andalso (gsstream_out_bytes(S) < gs_emit_bound())) of
+                    true -> gs_ack(W, true),
+                    gs_put(St, Sid, gsstream_with_waiter(S, nil));
+                    false -> St
+                end
             end
     end.
 
@@ -1273,11 +1279,14 @@ gs_drain_pass(St, Sids, Progressed) ->
         true -> make_gspass(St, Progressed);
         false ->
             Sid = al_car(Sids),
-            Ss = gsconn_streams(St),
-            case (not maps:is_key(Sid, Ss)) of
+            S = al_map_get_or(gsconn_streams(St), Sid, nil),
+            case ((S =:= nil orelse S =:= []) orelse
+                (al_null(gsstream_out(S)) andalso
+                    al_null(gsstream_trailers(S)) andalso
+                    al_null(gsstream_waiter(S)))) of
                 true -> gs_drain_pass(St, al_cdr(Sids), Progressed);
                 false ->
-                    R = gs_send_one(St, Sid, maps:get(Sid, Ss, nil)),
+                    R = gs_send_one(St, Sid, S),
                     St1 = gs_stream_tail(gspass_st(R), Sid),
                     gs_drain_pass(
                         St1,
@@ -2660,6 +2669,16 @@ gs_cancel_all(St, Ks) ->
             gs_cancel_all(St, al_cdr(Ks))
     end.
 
+%% Reset the wire batch after a successful write without copying an already-empty state.
+% local
+% !caps: !e
+% -spec gs_clear_out(gsconn()) -> gsconn().
+gs_clear_out(St) ->
+    case al_null(gsconn_wbuf(St)) of
+        true -> St;
+        false -> gsconn_with_wbytes(gsconn_with_wbuf(St, nil), 0)
+    end.
+
 %% Flush the output buffer under budget ms (at least 1).
 % local
 % !caps: (!io !actors !try !e)
@@ -2679,6 +2698,15 @@ gs_write_out_ms(St, Ms) ->
                 end
             )
     end.
+
+%% Try to deliver already queued frames on input failure without holding teardown behind a slow peer.
+% local
+% !caps: (!io !actors !try !e)
+% -spec gs_input_closed(gsconn()) -> gsconn() | nil.
+gs_input_closed(St) ->
+    gs_write_out_ms(St, 1000),
+    gs_shutdown(St),
+    nil.
 
 %% Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then 10 s per chunk.
 % local
@@ -2862,13 +2890,12 @@ gs_without(Ws, W, Acc) ->
         end
     end.
 
-%% Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
-%% activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
-%% header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
+%% Coalesce small writes across ready events in FIFO order, without waiting for more work. The
+%% turn and byte caps bound control-frame delay; a full TLS plaintext record flushes immediately.
 % local
 % !caps: (!io !actors !e !try)
-% -spec gs_loop(gsconn(), pid(), integer()) -> atom().
-gs_loop(St, Reader, Seen) ->
+% -spec gs_loop(gsconn(), pid(), integer(), integer()) -> atom().
+gs_loop(St, Reader, Seen, Turn) ->
     Now = acr_net:acr_monotonic_ns(),
     Init = (not al_truthy(gsconn_got_settings(St))),
     InCont = (not (gsconn_cont_sid(St) =:= 0)),
@@ -2876,25 +2903,32 @@ gs_loop(St, Reader, Seen) ->
         true -> al_wrap((gsconn_cont_at(St) + 2000000000));
         false -> 0
     end,
-    S0 = gs_drain(gs_expire_due(St, maps:keys(gsconn_streams(St)), Now)),
-    Busy = gs_busy_p(gsconn_streams(S0), maps:keys(gsconn_streams(S0))),
-    S = case (al_truthy(Busy) orelse (not (gsconn_activity(S0) =:= Seen))) of
-        true -> gsconn_with_progress_at(S0, Now);
+    S0 = gs_expire_due(St, maps:keys(gsconn_streams(St)), Now),
+    Sendable = gs_sendable_p(S0, maps:keys(gsconn_streams(S0))),
+    S1 = case al_truthy(Sendable) of
+        true -> gs_drain(S0);
         false -> S0
     end,
-    Ss = gsconn_streams(S),
+    Ss = gsconn_streams(S1),
+    Keys = maps:keys(Ss),
+    Busy = gs_busy_p(Ss, Keys),
+    S = case (al_truthy(Busy) orelse (not (gsconn_activity(S1) =:= Seen))) of
+        true -> gsconn_with_progress_at(S1, Now);
+        false -> S1
+    end,
     IdleNs = gs_idle_ns(S),
     IdleAt = al_wrap((gsconn_progress_at(S) + IdleNs)),
     BaseUntil = case al_truthy(Init) of
         true -> gsconn_preface_until(S);
         false -> IdleAt
     end,
-    Until = case al_truthy(gs_sendable_p(S, maps:keys(Ss))) of
+    Batch = ((Turn > 0) andalso (gsconn_wbytes(S) > 0) andalso (gsconn_wbytes(S) < 16384)),
+    Until = case (al_truthy(Batch) orelse (al_truthy(Sendable) andalso al_truthy(gs_sendable_p(S, Keys)))) of
         true -> Now;
         false ->
             gs_next_deadline(
                 Ss,
-                maps:keys(Ss),
+                Keys,
                 case al_truthy(InCont) of
                     true -> acr_grpc_codec:imin(BaseUntil, ContUntil);
                     false -> BaseUntil
@@ -2911,32 +2945,30 @@ gs_loop(St, Reader, Seen) ->
             false -> case ((not al_truthy(Init)) andalso (not al_truthy(Busy)) andalso (Now >= IdleAt)) of
                 true -> gs_fatal(S, 0, "idle timeout"),
                 'idle-timeout';
-                false -> case (not al_truthy(gs_write_out(S))) of
+                false -> case ((not al_truthy(Batch)) andalso (not al_truthy(gs_write_out(S)))) of
                     true -> gs_shutdown(S),
                     'write-failed';
-                    false -> S1 = gsconn_with_wbuf(S, nil),
+                    false -> S2 = case al_truthy(Batch) of
+                        true -> S;
+                        false -> gs_clear_out(S)
+                    end,
                     R = receive
                         {gsinframe, Frame, AtNs} -> case al_truthy(acr_grpc_tls:grpc_send(Reader, {gsreadnext})) of
-                            true -> gs_on_frame(gs_check_deadlines(S1), Frame, AtNs);
-                            false ->
-                                gs_shutdown(S1),
-                                nil
+                            true -> gs_on_frame(gs_check_deadlines(S2), Frame, AtNs);
+                            false -> gs_input_closed(S2)
                         end;
                         {gsinend, Code, Detail} -> case (Code =:= 0) of
-                            true ->
-                                gs_shutdown(S1),
-                                nil;
-                            false -> gs_fatal(S1, Code, Detail)
+                            true -> gs_input_closed(S2);
+                            false -> gs_fatal(S2, Code, Detail)
                         end;
-                        [down, P, _] when (P =:= Reader) -> gs_shutdown(S1),
-                        nil;
-                        [down, P_1, _] -> gs_watcher_down(S1, P_1);
-                        {gsemit, Sid, Data, ReplyTo, Token} -> gs_on_emit(gs_check_deadlines(S1), Sid, Data, ReplyTo, Token);
-                        {gsemitcancel, Sid_1, Token_1} -> gs_cancel_emit(S1, Sid_1, Token_1);
-                        {gspull, Sid_2, ReplyTo_1, Token_2} -> gs_on_pull(gs_check_deadlines(S1), Sid_2, ReplyTo_1, Token_2);
-                        {gspullcancel, Sid_3, Token_3} -> gs_cancel_pull(S1, Sid_3, Token_3);
+                        [down, P, _] when (P =:= Reader) -> gs_input_closed(S2);
+                        [down, P_1, _] -> gs_watcher_down(S2, P_1);
+                        {gsemit, Sid, Data, ReplyTo, Token} -> gs_on_emit(gs_check_deadlines(S2), Sid, Data, ReplyTo, Token);
+                        {gsemitcancel, Sid_1, Token_1} -> gs_cancel_emit(S2, Sid_1, Token_1);
+                        {gspull, Sid_2, ReplyTo_1, Token_2} -> gs_on_pull(gs_check_deadlines(S2), Sid_2, ReplyTo_1, Token_2);
+                        {gspullcancel, Sid_3, Token_3} -> gs_cancel_pull(S2, Sid_3, Token_3);
                         {gsfinish, Sid_4, Status, Message, Payload, Unary, Md} -> gs_on_finish(
-                            gs_finished_by(gs_check_deadlines(S1), Sid_4),
+                            gs_finished_by(gs_check_deadlines(S2), Sid_4),
                             Sid_4,
                             Status,
                             Message,
@@ -2944,10 +2976,17 @@ gs_loop(St, Reader, Seen) ->
                             Unary,
                             Md
                         );
-                        {gswatchidle, W} -> gs_watcher_idle(S1, W);
-                        {gsstop} -> gs_fatal(S1, 0, "server shutdown")
+                        {gswatchidle, W} -> gs_watcher_idle(S2, W);
+                        {gsstop} -> gs_fatal(S2, 0, "server shutdown")
                     after acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()) ->
-                        S1
+                        case (not al_truthy(Batch)) of
+                            true -> S2;
+                            false -> case al_truthy(gs_write_out(S2)) of
+                                true -> gs_clear_out(S2);
+                                false -> gs_shutdown(S2),
+                                nil
+                            end
+                        end
                     end,
                     case (R =:= nil orelse R =:= []) of
                         true -> closed;
@@ -2955,7 +2994,15 @@ gs_loop(St, Reader, Seen) ->
                             true -> gs_write_out_ms(R, 1000),
                             gs_shutdown(R),
                             goaway;
-                            false -> gs_loop(R, Reader, gsconn_activity(S))
+                            false -> gs_loop(
+                                R,
+                                Reader,
+                                gsconn_activity(S),
+                                case al_truthy(Batch) of
+                                    true -> al_wrap((Turn - 1));
+                                    false -> 8
+                                end
+                            )
                         end
                     end
                 end
@@ -2993,6 +3040,7 @@ gs_conn_run(Tr, Dispatch, Paths, Opts, PeerCert) ->
         nil,
         nil,
         [Init],
+        al_len(Init),
         Dispatch,
         Paths,
         Opts,
@@ -3006,7 +3054,7 @@ gs_conn_run(Tr, Dispatch, Paths, Opts, PeerCert) ->
         nil
     ),
     erlang:monitor(process, Reader),
-    gs_loop(St, Reader, 0).
+    gs_loop(St, Reader, 0, 0).
 
 make_gsmgr(RoutesDispatch, RoutesPaths, Opts, Conns, Loops) -> #gsmgr{routes_dispatch = RoutesDispatch, routes_paths = RoutesPaths, opts = Opts, conns = Conns, loops = Loops}.
 gsmgr_p(X) -> is_record(X, gsmgr).
