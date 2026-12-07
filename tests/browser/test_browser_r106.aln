@@ -7,6 +7,8 @@
 ;;; inside the rect, so a dirty-tile repaint matches a full repaint and no pixel is blended twice. Group 4: js_vm runs
 ;;; the `for` loops the JBC fast path compiles (a BAIL used to turn them into a SyntaxError), and an untaken block
 ;;; holding a "{" or "}" string literal is skipped exactly (it used to swallow the rest of the script or run its tail).
+;;; Group 5 (R108): js_vm matches tokens by kind, so a "{" string statement in a taken block no longer opens a block
+;;; (which ran the untaken else), and string punctuation in a for header or body is a SyntaxError, as in V8.
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin /tmp/tr106 && /tmp/tr106 --call main
 
 (import result :as res)
@@ -244,12 +246,50 @@
         (equal (js-var "var x = 0; if (1 < 2) { \"}\"; x = 1; } x = x + 1;" "x" nil lims) "2")
         "r106-jsvm-close-brace-string-statement-does-not-end-a-taken-block"))))
 
+;; Value of nm after src on both the js_vm AST path and the JBC fast path when they agree, else "MISMATCH".
+(def js-both ((src str) (nm str) (lims lim/BrowserLimits)) -> str
+  (let ((a (js-var src nm nil lims)) (f (js-var src nm t lims)))
+    (if (equal a f) a (cat "MISMATCH ast=" a " jbc=" f))))
+
+;; Group 5: only the lexer's token kind says what a token is, so a string literal spelling punctuation or a keyword
+;; ("{", ";", "=", "else", "catch", ...) stays a plain value and never opens, ends or shapes a statement (R107).
+(def test-js-kinds ((p0 i64)) -> i64 !io
+  (let ((lims (lim/browser-default-limits)))
+    (->> p0
+      (check
+        (equal (js-both (cat "var x = 0; for (var i = 0; i < 1; i = i + 1) {\n"
+                             "  if (1 < 2) { \"{\"; x = 1; } else { x = 99; }\n}") "x" lims) "1")
+        "r108-jsvm-open-brace-string-statement-never-runs-the-untaken-else")
+      (check
+        (equal (js-both "var x = 0; if (1 < 2) { \"{\"; x = 1; } x = x + 1;" "x" lims) "2")
+        "r108-jsvm-open-brace-string-statement-does-not-open-a-block")
+      (check
+        (starts? (js-both "var x = 0; for (var i = 0; i < 1; i = i + 1) \"{\" x = 1; }" "x" lims) "ERR SyntaxError")
+        "r108-jsvm-for-body-string-brace-is-a-syntax-error")
+      (check
+        (starts? (js-both "var x = 0; for (var i = 0; i < 1; i \"=\" 1) { x = 1; }" "x" lims) "ERR SyntaxError")
+        "r108-jsvm-for-step-string-equals-is-a-syntax-error")
+      (check
+        (starts? (js-both "var x = 0; for (var i = 0; i < 1; i = i + 1 \";\") { x = 1; }" "x" lims) "ERR SyntaxError")
+        "r108-jsvm-for-step-string-semicolon-is-a-syntax-error")
+      (check
+        (and (equal (js-both "var x = 0; if (1 < 2) { x = 1; } \"else\"; { x = x + 1; }" "x" lims) "2")
+             (equal (js-both "var x = 0; x \"=\" 5;" "x" lims) "0")
+             (equal (js-both "var o = {\"}\": 1, \"{\": 2}; var x = o[\"}\"] + o[\"{\"];" "x" lims) "3")
+             (starts? (js-both "var x = 0; var \"x\" = 5;" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = (1 \")\";" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = [1 \",\" 2];" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = 0; if (1 < 0) { x = 1; } else \"{\" x = 2; }" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = 0; try { throw 1; } catch \"(\" e \")\" \"{\" x = 1; }" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = 0; try { x = 1; } \"catch\" (e) { x = 2; }" "x" lims) "ERR SyntaxError"))
+        "r108-jsvm-string-literals-never-act-as-keywords-or-punctuation"))))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-a11y 0))
          (p2 (test-find p1))
          (p3 (test-paint p2))
-         (p4 (test-js p3)))
+         (p4 (test-js-kinds (test-js p3))))
     (if (< p4 0)
       (error "FAIL: test_browser_r106 failed")
       (progn (print (cat "[PASS] test_browser_r106: " (str p4) "/" (str p4) " regression checks PASSED\nALL_TESTS_PASSED\n")) 0))))
