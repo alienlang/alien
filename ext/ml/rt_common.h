@@ -974,6 +974,9 @@ typedef struct {
     CUdeviceptr dev_ptr;
     bool is_metal;         /* host_ptr is the CPU view of a shared MTLBuffer (rt_metal_dispatch.h) */
     uint64_t metal_handle;
+    bool is_external;      /* caller-owned device/host buffer (rt_dlpack.h): never freed to pools */
+    void (*ext_free_fn)(void *);
+    void *ext_free_ctx;
     /* Non-NULL once the buffer was exported as DLPack: while its dlpack_exports count is non-zero,
      * rt_free_slot_idx detaches the buffer instead of recycling it. NULL whenever the slot is free. */
     struct RtDlPin *dl_pin;
@@ -1034,6 +1037,11 @@ typedef struct {
     uint64_t ext_handles[RT_PLAN_MMAP_EXT_INLINE];
     uint64_t non_tbe_in_mask[RT_PLAN_MMAP_MAX_IO_WORDS];
 } RtPlanMmapCache;
+
+typedef struct {
+    void (*fn)(void *);
+    void *ctx;
+} RtExtDefer;
 
 typedef struct {
     bool is_cuda;
@@ -1169,6 +1177,11 @@ typedef struct {
     size_t colred_eager_alloc;
     CUevent colred_ev;
     CUstream colred_ev_stream;
+    CUstream dlpack_saved_stream;
+    bool dlpack_stream_active;
+    RtExtDefer *ext_defers;
+    int n_ext_defers;
+    int cap_ext_defers;
     bool colred_ev_pending;
     /* CR5-W1: nonzero only while PLAN_RUN parks its pre-capture warm-up outputs in cu_pool: the
      * pool limit that admits every one of them (<= RT_MAX_POOL). Trimmed back after the run. */
