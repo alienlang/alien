@@ -424,13 +424,32 @@
            ((res/Err e) (err-f e))
            ((res/Ok d) (if (dc/dsp-all-finite-p d) (res/Ok (make-dspframes nf nb d)) (err-f "dsp: numerical overflow (power exceeds the f64 range)"))))))))
 
-  ;; Band energies of one power frame: dot of each filterbank row's nonzero span [lo, hi) with the frame.
+  ;; Band energies of one power frame: dot of each filterbank row's nonzero span [lo, hi) with the frame, two
+  ;; adjacent bands per pass (span-dot2 runs their sequential sums as two independent chains).
   (def- mel-apply ((p f64-vec) (fb f64-vec) (spans i64-vec) (nb i64) (b i64) (nm i64) (out !f64-vec) (o i64)) -> !f64-vec
-    (if (fx>= b nm)
-      out
-      (mel-apply p fb spans nb (fx+ b 1) nm
-                 (f64-vec-set out (fx+ o b) (span-dot p fb (fx* b nb) (i64-vec-ref spans (fx* 2 b)) (i64-vec-ref spans (fx+ (fx* 2 b) 1)) 0.0))
-                 o)))
+    (cond
+      ((fx>= b nm) out)
+      ((fx< (fx+ b 1) nm)
+       (let* ((la (i64-vec-ref spans (fx* 2 b)))
+              (ha (i64-vec-ref spans (fx+ (fx* 2 b) 1)))
+              (lb (i64-vec-ref spans (fx+ (fx* 2 b) 2)))
+              (hb (i64-vec-ref spans (fx+ (fx* 2 b) 3)))
+              (ra (fx* b nb)))
+         (mel-apply p fb spans nb (fx+ b 2) nm
+                    (span-dot2 p fb ra la (fx+ ra nb) lb (let ((na (fx- ha la)) (nb2 (fx- hb lb))) (if (fx< na nb2) na nb2)) ha hb (fx+ o b) out 0.0 0.0) o)))
+      (t (mel-apply p fb spans nb (fx+ b 1) nm
+                    (f64-vec-set out (fx+ o b) (span-dot p fb (fx* b nb) (i64-vec-ref spans (fx* 2 b)) (i64-vec-ref spans (fx+ (fx* 2 b) 1)) 0.0))
+                    o))))
+
+  ;; Bands at rows ra and rb in lockstep for c more bins (from bins ka and kb), each sum taking its products in
+  ;; span-dot's order; then each finishes its own span (to ha, hb) and both are stored at out[ob], out[ob + 1].
+  (def- span-dot2 ((p f64-vec) (fb f64-vec) (ra i64) (ka i64) (rb i64) (kb i64) (c i64) (ha i64) (hb i64) (ob i64)
+                   (out !f64-vec) (sa f64) (sb f64)) -> !f64-vec
+    (if (fx> c 0)
+      (span-dot2 p fb ra (fx+ ka 1) rb (fx+ kb 1) (fx- c 1) ha hb ob out
+                 (f64+ sa (f64* (f64-vec-ref fb (fx+ ra ka)) (f64-vec-ref p ka)))
+                 (f64+ sb (f64* (f64-vec-ref fb (fx+ rb kb)) (f64-vec-ref p kb))))
+      (f64-vec-set (f64-vec-set out ob (span-dot p fb ra ka ha sa)) (fx+ ob 1) (span-dot p fb rb kb hb sb))))
 
   ;; acc + sum_k fb[row + k] p[k] for k in [k, hi).
   (def- span-dot ((p f64-vec) (fb f64-vec) (row i64) (k i64) (hi i64) (acc f64)) -> f64
