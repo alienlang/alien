@@ -1564,7 +1564,6 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-1-light.svg"><img src="assets/bench/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-2-light.svg"><img src="assets/bench/ml-2-light.svg" alt="Alien-ML vs PyTorch CPU: Graph Plan Compile (ms)" width="390"></picture>
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
