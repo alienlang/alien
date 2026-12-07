@@ -156,14 +156,17 @@
            (x (fx+ (high-bits r gamma2) (fx* h d))))
       (fx- (fx+ x (fxand (sign-mask x) m)) (fxand (eq-mask x m) m))))
 
+  ;; Fold one coefficient into the violation mask: all ones once |x| >= b, branch-free (scalar, Lean-extracted).
+  (def- norm-step ((m i64) (x i64) (b i64)) -> i64
+    (let* ((s (sign-mask x))
+           (ax (fx- (fxxor x s) s)))
+      (fxor m (sign-mask (fx- (fx- b 1) ax)))))
+
   ;; Accumulate all norm violations without branching on coefficient values.
   (def- norm-loop ((v i64-vec) (i i64) (end i64) (b i64) (m i64)) -> i64
     (if (fx= i end)
       m
-      (let* ((x (i64-vec-ref v i))
-             (s (sign-mask x))
-             (ax (fx- (fxxor x s) s)))
-        (norm-loop v (fx+ i 1) end b (fxor m (sign-mask (fx- (fx- b 1) ax)))))))
+      (norm-loop v (fx+ i 1) end b (norm-step m (i64-vec-ref v i) b))))
 
   ;; Return -1 iff any coefficient has absolute value >= the strict bound, otherwise zero.
   (def norm-mask ((v i64-vec) (count i64) (bound i64)) -> i64
@@ -177,15 +180,16 @@
   (def- weight ((v i64-vec) (i i64) (end i64) (sum i64)) -> i64
     (if (fx= i end) sum (weight v (fx+ i 1) end (fx+ sum (i64-vec-ref v i)))))
 
+  ;; Combine the three norm masks with the hint-weight test w > omega (scalar, Lean-extracted).
+  (def- reject-combine ((mz i64) (mr i64) (mt i64) (w i64) (omega i64)) -> i64
+    (fxor (fxor mz mr) (fxor mt (sign-mask (fx- omega w)))))
+
   ;; Scan all four FIPS bounds: r0, ct0 and h have the same length, and h contains only bits.
   (def reject-mask ((z i64-vec) (r0 i64-vec) (ct0 i64-vec) (h i64-vec)
                     (gamma1 i64) (g i64) (beta i64) (omega i64)) -> i64
-    (let* ((kn (i64-vec-len r0))
-           (mz (z-norm-mask z (i64-vec-len z) gamma1 beta))
-           (mr (norm-mask r0 kn (fx- g beta)))
-           (mt (norm-mask ct0 kn g))
-           (mh (sign-mask (fx- omega (weight h 0 kn 0)))))
-      (fxor (fxor mz mr) (fxor mt mh))))
+    (let ((kn (i64-vec-len r0)))
+      (reject-combine (z-norm-mask z (i64-vec-len z) gamma1 beta) (norm-mask r0 kn (fx- g beta)) (norm-mask ct0 kn g)
+                      (weight h 0 kn 0) omega)))
 
   ;; Pack coefficients with offset representation (top - x) or direct representation via public mul=1, top=0.
   (def- emit-bits ((v i64-vec) (i i64) (end i64) (d i64) (mul i64) (top i64) (a i64) (n i64) (s !strbuf))

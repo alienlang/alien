@@ -90,7 +90,7 @@ OPT_MODULES := $(addprefix tools/opt/xa_opt_,core.aln pure.aln laws_verify.aln e
 T9C_MODULES := $(addprefix tools/t9c/xa_t9c_,types.aln audit.aln)
 VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,parse.aln t12.aln t15.aln t18.aln t18a.aln t18b.aln audit.aln kernel.aln vc.aln vc_eval.aln traits.aln t9c_raw.aln equiv.aln selftest.aln t12_selftest.aln t15_selftest.aln t18_selftest.aln t18a_selftest.aln t18b_selftest.aln) tools/xa_verify.aln
 VERIFY_MODULES := $(T9C_MODULES) $(VERIFY_MODULES)
-LEAN_MODULES := $(addprefix tools/lean/xa_lean_,frontend.aln prelude_bytes.aln prelude.aln values.aln typed.aln contracts.aln modules.aln pipeline.aln traits.aln t9c_ext.aln t12.aln t12_pass.aln t15.aln t18.aln t18a.aln t18b.aln selftest_t12.aln selftest_t15.aln selftest_t18.aln selftest_t18a.aln selftest_t18b.aln selftest_core.aln selftest_bytes.aln selftest_types.aln) tools/xa_lean.aln
+LEAN_MODULES := $(addprefix tools/lean/xa_lean_,frontend.aln prelude_bytes.aln prelude.aln values.aln typed.aln contracts.aln modules.aln pipeline.aln mv.aln traits.aln t9c_ext.aln t12.aln t12_pass.aln t15.aln t18.aln t18a.aln t18b.aln selftest_t12.aln selftest_t15.aln selftest_t18.aln selftest_t18a.aln selftest_t18b.aln selftest_core.aln selftest_bytes.aln selftest_types.aln) tools/xa_lean.aln
 LEAN_MODULES := $(T9C_MODULES) $(LEAN_MODULES)
 # alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
@@ -954,9 +954,8 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
 #   1. All bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
-#      + hand-edited Field25519Extracted.lean provenance negative check + ML-DSA, Scalar25519/ML-KEM
-#      (`check-crypto-extraction.aln --check`) and AES/Poly1305 (`check-aes-poly-extraction.aln --check`) drift
-#      checks (FAILS without lean).
+#      + hand-edited Field25519, ML-DSA and P-256 provenance negatives and live extraction drift checks
+#      (FAILS without lean).
 #   2. `tests/run_exp_pkg_test.aln crypto` (15 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
 #      SLH-DSA/HPKE, JWKS, Wycheproof/ACVP, SHA-256 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
 #   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with
