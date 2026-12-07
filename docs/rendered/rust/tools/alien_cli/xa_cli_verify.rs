@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 25 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2672,7 +2672,10 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
                                                                         } else {
                                                                             al_or(
                                                                                 xac_str_starts_with_p(tname, "__xal_inv_"),
-                                                                                || al_or(xac_prelude_t18_a_p(tname), || xac_prelude_t18_b_p(tname))
+                                                                                || al_or(
+                                                                                    xac_prelude_t18_a_p(tname),
+                                                                                    || al_or(xac_prelude_t18_b_p(tname), || xac_prelude_t21c_p(tname))
+                                                                                )
                                                                             )
                                                                         }
                                                                     }
@@ -2692,6 +2695,58 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
             )
         }
     }
+}
+
+/// Identify the Wave-T21C Lean 4 prelude length lemmas of the vector append/push/sub/take/drop/tail builtins,
+/// emitted into every extraction and so excluded from user theorem counts.
+// local
+fn xac_prelude_t21c_p(tname: String) -> bool {
+    (
+        (tname == "aVecAppend_vec_len") ||
+        (
+            (tname == "aVecAppend_i64_len") ||
+            (
+                (tname == "aVecAppend_i32_len") ||
+                (
+                    (tname == "aVecAppend_u8_len") ||
+                    (
+                        (tname == "aVecPush_vec_len") ||
+                        (
+                            (tname == "aVecPush_i64_len") ||
+                            (
+                                (tname == "aVecPush_i32_len") ||
+                                (
+                                    (tname == "aVecPush_u8_len") ||
+                                    (
+                                        (tname == "aVecSub_vec_len") ||
+                                        (
+                                            (tname == "aVecSub_i64_len") ||
+                                            (
+                                                (tname == "aVecAppendChecked_length") ||
+                                                (
+                                                    (tname == "aVecPushChecked_length") ||
+                                                    (
+                                                        (tname == "aVecPushIntChecked_length") ||
+                                                        (
+                                                            (tname == "aVecSubChecked_length") ||
+                                                            (
+                                                                (tname == "aVecTakeChecked_length") ||
+                                                                ((tname == "aVecDropChecked_length") || (tname == "aVecTailChecked_length"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Identify Wave-T18D Lean 4 prelude helper theorems (first half) excluded from user theorem counts.
