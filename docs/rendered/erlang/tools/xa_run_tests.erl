@@ -2795,6 +2795,8 @@ xrt_fmt_check_bench_files() ->
         "bench/sparse_direct/alien_arm.aln",
         "bench/multigrid/run.aln",
         "bench/multigrid/alien_arm.aln",
+        "bench/stiff_ode/run.aln",
+        "bench/stiff_ode/alien_arm.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
         "bench/cfd/run.aln",
@@ -2916,6 +2918,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_multigrid_test.aln",
         "tests/exp_multigrid_edge_test.aln",
         "tests/exp_multigrid_review_test.aln",
+        "tests/exp_stiff_dae_test.aln",
+        "tests/exp_stiff_dae_edge_test.aln",
+        "tests/exp_stiff_dae_review_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -4267,6 +4272,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-multigrid-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["multigrid"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-stiff-dae-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["stiff_dae"]),
             EnvS,
             Wd,
             nil
