@@ -81,7 +81,7 @@
     (state Statevector))
 
   ;; Unchecked type cast used strictly after verifying dynamic runtime predicates and arity.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Narrows an already fixnump-verified exact integer to i64.
   (def- to-fx ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))

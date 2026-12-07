@@ -261,7 +261,7 @@
                 ((res/Some cut) (res/Some cut)))))))))
 
   ;; The validated dictionary can be passed into the exact row builder.
-  (def- (narrow a b) ((v a)) -> b (vec-ref (vec 0 v) 1))
+  (def- (narrow a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
 
   ;; Generates a genuinely violated GMI inequality, or None when no exact dyadic row qualifies.
   (def (milp-gmi-cut h l) ((a f64-vec) (b f64-vec) (f u8-vec) (x f64-vec) (hint h) (limits l))
