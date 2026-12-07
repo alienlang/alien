@@ -1839,6 +1839,8 @@
       (vec repo need-cd "r16fre" (xrt-aln-script repo "tests/compiler/r16_f64vec_raw_entries_airl_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p13-simd-lane-emul" ""
       (vec repo need-cd "p13sle" (xrt-aln-script repo "tests/compiler/p13_simd_lane_emul_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "x64-sib-vec" ""
+      (vec repo need-cd "x64sibvec" (xrt-aln-script repo "tests/compiler/x64_sib_vec_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "mt6-licm-remat" ""
       (vec repo need-cd "mt6lr" (xrt-aln-script repo "tests/compiler/mt6_licm_remat_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p8-struct-inline" ""

@@ -298,13 +298,13 @@ func xaBeX64ShSlotTouch(ins any, off any, groot any) any {
 		} else {
 			return nil
 		}
-	case 148, 40, 42, 44, 187, 196, 197, 120:
+	case 148, 40, 42, 44, 187, 196, 197, 210, 120:
 		if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
 			return alSym("use")
 		} else {
 			return nil
 		}
-	case 41, 43, 45, 188, 190:
+	case 41, 43, 45, 188, 190, 211:
 		if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
 			return alSym("use")
 		} else {
@@ -4159,9 +4159,10 @@ func xaBeX64RaRemat(airFn0 any, fastRaP any, checkP any, target any, nogcFns any
 }
 
 // xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
-// function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+// function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn), then its vector offsets fold into
+// SIB displacements (xa-be-x64-vsib-fold-fn).
 func xaBeX64RaRematIpra(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
-	airFn0 := xaAirLR1wFn(airFn00)
+	airFn0 := xaBeX64VsibFoldFn(xaAirLR1wFn(airFn00))
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
 	mir0 := xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()

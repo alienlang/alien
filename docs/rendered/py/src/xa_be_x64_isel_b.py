@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -978,7 +978,8 @@ def xa_be_x64_vec_info(vty):
     else:
         return ["f64", 2, 8, 16]
 
-# Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot.
+# Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot (a folded
+# displacement, xa-be-x64-vsib-fold-fn, rides on the final load).
 def xa_be_x64_emit_v_load(d0_xloc, d0_ty, rem, loc_map, vmap, fr, data_map, st):
     vi = xa_be_x64_vec_info(d0_ty)
     tb = nth(3, vi)
@@ -987,6 +988,7 @@ def xa_be_x64_emit_v_load(d0_xloc, d0_ty, rem, loc_map, vmap, fr, data_map, st):
     areg = xa_be_x64_pick_gpr_temp(None)
     tmp0 = xa_be_x64_fr_tmp0(fr)
     tmp1 = xa_be_x64_fr_tmp1(fr)
+    d = xa_be_x64_v_ext_disp(tail(tail(rem)))
     s0 = (xa_be_x64_emit([98, 5, tmp0, tx], st) if (dx < 0) else st)
     s1 = (
         lambda __th_1:
@@ -1001,7 +1003,7 @@ def xa_be_x64_emit_v_load(d0_xloc, d0_ty, rem, loc_map, vmap, fr, data_map, st):
                                             xa_be_x64_store_xmm(d0_xloc, tx, fr, __th_5)
                                     )(xa_be_x64_emit([2, areg, 5, tmp1], __th_4))
                             )(xa_be_x64_emit(
-                                    ([114, tx, areg, 0] if (tb <= 4) else ([95, tx, areg, 0] if (tb <= 8) else [97, tx, areg, 0])),
+                                    ([114, tx, areg, d] if (tb <= 4) else ([95, tx, areg, d] if (tb <= 8) else [97, tx, areg, d])),
                                     __th_3
                                 ))
                     )(xa_be_x64_emit_addr_add(areg, nth(0, rem), nth(1, rem), loc_map, vmap, fr, data_map, __th_2))
@@ -1012,7 +1014,7 @@ def xa_be_x64_emit_v_load(d0_xloc, d0_ty, rem, loc_map, vmap, fr, data_map, st):
     else:
         return s1
 
-# Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand.
+# Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand (with any folded displacement).
 def xa_be_x64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st):
     vi = xa_be_x64_vec_info(vty)
     tb = nth(3, vi)
@@ -1020,13 +1022,14 @@ def xa_be_x64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st):
     areg = xa_be_x64_pick_gpr_temp(None)
     tmp0 = xa_be_x64_fr_tmp0(fr)
     tmp1 = xa_be_x64_fr_tmp1(fr)
+    d = xa_be_x64_v_ext_disp(tail(tail(tail(rem))))
     __th_1 = st
     __th_2 = xa_be_x64_emit([98, 5, tmp0, tx], __th_1)
     __th_3 = xa_be_x64_emit([3, 5, tmp1, areg], __th_2)
     __th_4 = xa_be_x64_emit_addr_add(areg, nth(0, rem), nth(1, rem), loc_map, vmap, fr, data_map, __th_3)
     __th_5 = xa_be_x64_load_op_xmm(nth(2, rem), tx, loc_map, vmap, fr, data_map, __th_4)
     __th_6 = xa_be_x64_emit(
-        ([115, areg, 0, tx] if (tb <= 4) else ([96, areg, 0, tx] if (tb <= 8) else [98, areg, 0, tx])),
+        ([115, areg, d, tx] if (tb <= 4) else ([96, areg, d, tx] if (tb <= 8) else [98, areg, d, tx])),
         __th_5
     )
     __th_7 = xa_be_x64_emit([2, areg, 5, tmp1], __th_6)
@@ -2263,23 +2266,6 @@ def xa_be_x64_v_bytes(vty):
     else:
         return 0
 
-# Resolve a register-resident SIMD address `base + off` (base in a GPR) to `(list base-reg disp st)`: an i32
-# immediate offset folds into the displacement, a GPR offset is summed into scratch r11 with one lea. Returns nil
-# when the base or offset is not register-resident, leaving the memory-staged lowering to handle it.
-def xa_be_x64_v_addr(op_base, op_off, loc_map, vmap, fr, st):
-    bg = xa_be_x64_sel_op_gpr(op_base, loc_map, vmap, fr)
-    if (bg < 0):
-        return None
-    elif (al_eq(xa_air_v_op_tag(op_off), sym("imm-i")) and
-        al_truthy(xa_be_x64_i32_fits(xa_air_v_op_arg1(op_off)))):
-        return [bg, xa_air_v_op_arg1(op_off), st]
-    else:
-        og = xa_be_x64_sel_op_gpr(op_off, loc_map, vmap, fr)
-        if ((og < 0) or al_num_eq(og, 4)):
-            return None
-        else:
-            return [11, 0, xa_be_x64_emit([148, 11, bg, og, 0, 0], st)]
-
 # Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
 # for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
 def xa_be_x64_v_binop_opc(opstr, ety, tb):
@@ -2489,15 +2475,11 @@ def xa_be_x64_emit_v_fast(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr
         tb = nth(3, vi)
         dx = xa_be_x64_op_xmm_id(d0_xloc)
         opc = ((106 if al_truthy(fl) else 127) if al_num_eq(tb, 32) else ((97 if al_truthy(fl) else 81) if al_num_eq(tb, 16) else None))
-        ad = (
-            None
-            if ((opc is None) or (dx < 0))
-            else xa_be_x64_v_addr(nth(0, rem), nth(1, rem), loc_map, vmap, fr, st)
-        )
-        if (ad is None):
+        if ((opc is None) or (dx < 0)):
             return None
         else:
-            return xa_be_x64_emit([opc, dx, nth(0, ad), nth(1, ad)], nth(2, ad))
+            ad = xa_be_x64_v_mem_addr(nth(0, rem), nth(1, rem), tail(tail(rem)), loc_map, vmap, fr, st)
+            return xa_be_x64_v_mem_emit(ad, opc, dx, xa_be_x64_v_kind(tb, fl), None)
     elif al_equal(opstr, "v.store"):
         vty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else xa_air_v_op_type(nth(2, rem), valtbl))
         vi = xa_be_x64_vec_info(vty)
@@ -2505,15 +2487,11 @@ def xa_be_x64_emit_v_fast(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr
         tb = xa_be_x64_v_bytes(vty)
         sx = xa_be_x64_v_op_xid(nth(2, rem), loc_map, vmap, fr)
         opc = ((107 if al_truthy(fl) else 128) if al_num_eq(tb, 32) else ((98 if al_truthy(fl) else 151) if al_num_eq(tb, 16) else None))
-        ad = (
-            None
-            if ((opc is None) or (sx < 0))
-            else xa_be_x64_v_addr(nth(0, rem), nth(1, rem), loc_map, vmap, fr, st)
-        )
-        if (ad is None):
+        if ((opc is None) or (sx < 0)):
             return None
         else:
-            return xa_be_x64_emit([opc, nth(0, ad), nth(1, ad), sx], nth(2, ad))
+            ad = xa_be_x64_v_mem_addr(nth(0, rem), nth(1, rem), tail(tail(tail(rem))), loc_map, vmap, fr, st)
+            return xa_be_x64_v_mem_emit(ad, opc, sx, xa_be_x64_v_kind(tb, fl), True)
     elif (al_equal(opstr, "v.add") or
         al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or

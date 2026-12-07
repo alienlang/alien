@@ -1053,6 +1053,8 @@ function xaBeX64PeepFlagTranspP(op) {
     case 206n:
     case 208n:
     case 209n:
+    case 210n:
+    case 211n:
     {
       return true;
     }
@@ -2418,6 +2420,7 @@ function xaBeX64PeepRunExTailB(ins, op, r1, refM, safeSlotMin, hasJtblP, copyM, 
     case 168n:
     case 196n:
     case 197n:
+    case 210n:
     {
       return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, cons(ins, acc));
     }
@@ -2425,6 +2428,7 @@ function xaBeX64PeepRunExTailB(ins, op, r1, refM, safeSlotMin, hasJtblP, copyM, 
     case 43n:
     case 45n:
     case 188n:
+    case 211n:
     {
       const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(-1n, constM, null));
       if (((head(tail(ins)) === 5n) || (nth(2n, ins) === 5n))) {
@@ -3683,6 +3687,8 @@ function xaBeX64ExtDefMask(ins) {
     case 188n:
     case 190n:
     case 191n:
+    case 210n:
+    case 211n:
     {
       return 0n;
     }

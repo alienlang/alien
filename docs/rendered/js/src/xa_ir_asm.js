@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2713,6 +2713,8 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 206n:
     case 208n:
     case 209n:
+    case 210n:
+    case 211n:
     {
       return null;
     }
@@ -2864,6 +2866,8 @@ function xaPeepEflagsDeadP(xs, depth) {
         case 188n:
         case 196n:
         case 197n:
+        case 210n:
+        case 211n:
         case 56n:
         case 70n:
         case 71n:
@@ -3866,6 +3870,7 @@ function xaGcdMemop(ins) {
     case 187n:
     case 196n:
     case 197n:
+    case 210n:
     case 120n:
     case 148n:
     {
@@ -3876,6 +3881,7 @@ function xaGcdMemop(ins) {
     case 45n:
     case 188n:
     case 190n:
+    case 211n:
     {
       return [nth(1n, ins), null, null, 5n];
     }
@@ -4018,8 +4024,13 @@ function xaGcdRegpos(op) {
     }
     case 196n:
     case 197n:
+    case 210n:
     {
       return [3n];
+    }
+    case 211n:
+    {
+      return [2n];
     }
     case 41n:
     case 43n:
@@ -5645,6 +5656,11 @@ function xaGasInstHigh(op, ins) {
     {
       return xaGasXidx("  movss ", "dword ptr ", ins);
     }
+    case 210n:
+    case 211n:
+    {
+      return xaGasVsib(ins);
+    }
     case 191n:
     {
       if (pairp(tail(ins))) {
@@ -6044,6 +6060,43 @@ function xaGasRxDisp(pfx, rname, mid, base, idx, sc, disp) {
 function xaGasXidx(pfx, ptr, ins) {
   const m = xaGasIdxmemDisp(nth(2n, ins), nth(3n, ins), al_wrap((1n << (nth(5n, ins) & 63n))), nth(4n, ins));
   return xaCat5(pfx, xaXmmName(nth(1n, ins)), (", " + ptr), m, "\n");
+}
+
+/**
+ * Render a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`, as
+ * movupd / movdqu (xmmword, kinds 0 / 1) or vmovupd / vmovdqu (ymmword, kinds 2 / 3).
+ */
+function xaGasVsib(ins) {
+  const stP = al_bool((head(ins) === 211n));
+  const k = nth(6n, ins);
+  const r = (al_truthy(stP) ? nth(3n, ins) : nth(1n, ins));
+  const rn = ((k >= 2n) ? xaYmmName(r) : xaXmmName(r));
+  const m = (((k >= 2n) ? "ymmword ptr " : "xmmword ptr ") + xaGasIdxmemDisp((al_truthy(stP) ? nth(1n, ins) : nth(2n, ins)), (al_truthy(stP) ? nth(2n, ins) : nth(3n, ins)), al_wrap((1n << (nth(5n, ins) & 63n))), nth(4n, ins)));
+  const mn = (() => {
+    switch (k) {
+      case 0n:
+      {
+        return "  movupd ";
+      }
+      case 1n:
+      {
+        return "  movdqu ";
+      }
+      case 2n:
+      {
+        return "  vmovupd ";
+      }
+      default:
+      {
+        return "  vmovdqu ";
+      }
+    }
+  })();
+  if (al_truthy(stP)) {
+    return xaCat5(mn, m, ", ", rn, "\n");
+  } else {
+    return xaCat5(mn, rn, ", ", m, "\n");
+  }
 }
 
 /** Render an indexed SIB register-to-memory store with optional displacement in GAS. */

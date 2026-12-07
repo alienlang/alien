@@ -3826,7 +3826,7 @@ xa_be_x64_try_vload_widen(Ins0, Ins1, Ctx, St) ->
                     Dx = xa_be_x64_op_xmm_id(xa_be_x64_vreg_loc(xa_air_v_dst_name(al_car(D1s)), LocMap, Vmap, Fr)),
                     Ad = case (Dx < 0) of
                         true -> nil;
-                        false -> xa_be_x64_v_addr(al_nth(0, Rem0), al_nth(1, Rem0), LocMap, Vmap, Fr, St)
+                        false -> xa_be_x64_v_addr(al_nth(0, Rem0), al_nth(1, Rem0), al_cdr(al_cdr(Rem0)), LocMap, Vmap, Fr, St)
                     end,
                     case (Ad =:= nil orelse Ad =:= []) of
                         true -> nil;
@@ -4431,12 +4431,12 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
             case (not is_number(Op)) of
                 true -> al_cons(("non-integer opcode at #" ++ al_str(Idx)), Errs);
                 false -> case ((Op < 0) orelse
-                    (Op > 209) orelse
+                    (Op > 211) orelse
                     (Op =:= 146) orelse
                     (Op =:= 147) orelse
                     (Op =:= 149) orelse
                     (Op =:= 182)) of
-                    true -> al_cons(("opcode out of range 0..209 at #" ++ al_str(Idx)), Errs);
+                    true -> al_cons(("opcode out of range 0..211 at #" ++ al_str(Idx)), Errs);
                     false -> case (Op =:= 191) of
                         true -> case (al_null(al_cdr(Ins)) orelse
                             (al_null(al_cdr(al_cdr(Ins))) andalso
@@ -4807,57 +4807,82 @@ xa_be_x64_chk_one_inst_ext(Ins, Op, Idx, Errs) ->
                                                             false -> Errs
                                                         end
                                                     end;
-                                                    false -> case (Op =:= 190) of
-                                                        true -> case (not ((xa_list_len(Ins) =:= 6) andalso
+                                                    false -> case ((Op =:= 210) orelse (Op =:= 211)) of
+                                                        true -> case (not ((xa_list_len(Ins) =:= 7) andalso
                                                             al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
                                                             al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso
                                                             al_truthy(xa_be_x64_chk_reg_p(al_nth(3, Ins))) andalso
                                                             is_number(al_nth(4, Ins)) andalso
                                                             al_truthy(xa_be_x64_i32_fits(al_nth(4, Ins))) andalso
-                                                            al_truthy(xa_be_x64_rmw_alu_p(al_nth(5, Ins))))) of
-                                                            true -> al_cons(("invalid SIB read-modify-write operand at #" ++ al_str(Idx)), Errs);
-                                                            false -> case (al_nth(2, Ins) =:= 4) of
+                                                            is_number(al_nth(5, Ins)) andalso
+                                                            (not is_float(al_nth(5, Ins))) andalso
+                                                            (al_nth(5, Ins) >= 0) andalso
+                                                            (al_nth(5, Ins) =< 3) andalso
+                                                            is_number(al_nth(6, Ins)) andalso
+                                                            (not is_float(al_nth(6, Ins))) andalso
+                                                            (al_nth(6, Ins) >= 0) andalso
+                                                            (al_nth(6, Ins) =< 3))) of
+                                                            true -> al_cons(("invalid SIB vector move operand at #" ++ al_str(Idx)), Errs);
+                                                            false -> case (al_nth(case (Op =:= 211) of
+                                                                true -> 2;
+                                                                false -> 3
+                                                            end, Ins) =:= 4) of
                                                                 true -> al_cons(("illegal rsp SIB index at #" ++ al_str(Idx)), Errs);
                                                                 false -> Errs
                                                             end
                                                         end;
-                                                        false -> case ((Op =:= 108) orelse
-                                                            (Op =:= 109) orelse
-                                                            (Op =:= 110) orelse
-                                                            (Op =:= 113) orelse
-                                                            (Op =:= 123) orelse
-                                                            (Op =:= 124) orelse
-                                                            (Op =:= 125) orelse
-                                                            (Op =:= 129) orelse
-                                                            (Op =:= 130) orelse
-                                                            (Op =:= 131) orelse
-                                                            (Op =:= 161) orelse
-                                                            (Op =:= 162) orelse
-                                                            (Op =:= 172) orelse
-                                                            (Op =:= 174) orelse
-                                                            (Op =:= 175) orelse
-                                                            (Op =:= 176)) of
-                                                            true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
+                                                        false -> case (Op =:= 190) of
+                                                            true -> case (not ((xa_list_len(Ins) =:= 6) andalso
+                                                                al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
                                                                 al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso
-                                                                al_truthy(xa_be_x64_chk_reg_p(al_nth(3, Ins)))) of
-                                                                true -> Errs;
-                                                                false -> al_cons(("invalid 3-reg AVX operand at #" ++ al_str(Idx)), Errs)
+                                                                al_truthy(xa_be_x64_chk_reg_p(al_nth(3, Ins))) andalso
+                                                                is_number(al_nth(4, Ins)) andalso
+                                                                al_truthy(xa_be_x64_i32_fits(al_nth(4, Ins))) andalso
+                                                                al_truthy(xa_be_x64_rmw_alu_p(al_nth(5, Ins))))) of
+                                                                true -> al_cons(("invalid SIB read-modify-write operand at #" ++ al_str(Idx)), Errs);
+                                                                false -> case (al_nth(2, Ins) =:= 4) of
+                                                                    true -> al_cons(("illegal rsp SIB index at #" ++ al_str(Idx)), Errs);
+                                                                    false -> Errs
+                                                                end
                                                             end;
-                                                            false -> case (Op =:= 112) of
+                                                            false -> case ((Op =:= 108) orelse
+                                                                (Op =:= 109) orelse
+                                                                (Op =:= 110) orelse
+                                                                (Op =:= 113) orelse
+                                                                (Op =:= 123) orelse
+                                                                (Op =:= 124) orelse
+                                                                (Op =:= 125) orelse
+                                                                (Op =:= 129) orelse
+                                                                (Op =:= 130) orelse
+                                                                (Op =:= 131) orelse
+                                                                (Op =:= 161) orelse
+                                                                (Op =:= 162) orelse
+                                                                (Op =:= 172) orelse
+                                                                (Op =:= 174) orelse
+                                                                (Op =:= 175) orelse
+                                                                (Op =:= 176)) of
                                                                 true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
                                                                     al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso
-                                                                    is_number(al_nth(3, Ins))) of
+                                                                    al_truthy(xa_be_x64_chk_reg_p(al_nth(3, Ins)))) of
                                                                     true -> Errs;
-                                                                    false -> al_cons(("invalid vextractf128 operand at #" ++ al_str(Idx)), Errs)
+                                                                    false -> al_cons(("invalid 3-reg AVX operand at #" ++ al_str(Idx)), Errs)
                                                                 end;
-                                                                false -> case (Op =:= 76) of
-                                                                    true -> case (al_truthy(xa_be_x64_chk_cc_p(al_nth(1, Ins))) andalso
+                                                                false -> case (Op =:= 112) of
+                                                                    true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
                                                                         al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso
-                                                                        al_truthy(xa_be_x64_chk_reg_p(al_nth(3, Ins)))) of
+                                                                        is_number(al_nth(3, Ins))) of
                                                                         true -> Errs;
-                                                                        false -> al_cons(("invalid cmovcc at #" ++ al_str(Idx)), Errs)
+                                                                        false -> al_cons(("invalid vextractf128 operand at #" ++ al_str(Idx)), Errs)
                                                                     end;
-                                                                    false -> Errs
+                                                                    false -> case (Op =:= 76) of
+                                                                        true -> case (al_truthy(xa_be_x64_chk_cc_p(al_nth(1, Ins))) andalso
+                                                                            al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso
+                                                                            al_truthy(xa_be_x64_chk_reg_p(al_nth(3, Ins)))) of
+                                                                            true -> Errs;
+                                                                            false -> al_cons(("invalid cmovcc at #" ++ al_str(Idx)), Errs)
+                                                                        end;
+                                                                        false -> Errs
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -4885,12 +4910,12 @@ xa_be_x64_chk_neg_rbp_p(Ins) ->
                 AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14; AlCase_1 =:= 38; AlCase_1 =:= 81; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 106; AlCase_1 =:= 111; AlCase_1 =:= 114; AlCase_1 =:= 121; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 134; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 171 -> ((al_nth(2, Ins) =:= 5) andalso is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) < 0));
                 AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39; AlCase_2 =:= 72; AlCase_2 =:= 73; AlCase_2 =:= 74; AlCase_2 =:= 96; AlCase_2 =:= 98; AlCase_2 =:= 107; AlCase_2 =:= 115; AlCase_2 =:= 122; AlCase_2 =:= 128; AlCase_2 =:= 136; AlCase_2 =:= 142; AlCase_2 =:= 144; AlCase_2 =:= 151 -> ((al_nth(1, Ins) =:= 5) andalso is_number(al_nth(2, Ins)) andalso (al_nth(2, Ins) < 0));
                 148 -> ((al_nth(2, Ins) =:= 5) andalso is_number(al_nth(5, Ins)) andalso (al_nth(5, Ins) < 0));
-                AlCase_3 when AlCase_3 =:= 40; AlCase_3 =:= 42; AlCase_3 =:= 44; AlCase_3 =:= 187; AlCase_3 =:= 196; AlCase_3 =:= 197; AlCase_3 =:= 120 -> T4 = al_cdr(al_cdr(al_cdr(al_cdr(Ins)))),
+                AlCase_3 when AlCase_3 =:= 40; AlCase_3 =:= 42; AlCase_3 =:= 44; AlCase_3 =:= 187; AlCase_3 =:= 196; AlCase_3 =:= 197; AlCase_3 =:= 210; AlCase_3 =:= 120 -> T4 = al_cdr(al_cdr(al_cdr(al_cdr(Ins)))),
                 ((al_nth(2, Ins) =:= 5) andalso
                     (is_list(T4) andalso T4 =/= []) andalso
                     is_number(al_car(T4)) andalso
                     (al_car(T4) < 0));
-                AlCase_4 when AlCase_4 =:= 41; AlCase_4 =:= 43; AlCase_4 =:= 45; AlCase_4 =:= 188; AlCase_4 =:= 190 -> T4_1 = al_cdr(al_cdr(al_cdr(al_cdr(Ins)))),
+                AlCase_4 when AlCase_4 =:= 41; AlCase_4 =:= 43; AlCase_4 =:= 45; AlCase_4 =:= 188; AlCase_4 =:= 190; AlCase_4 =:= 211 -> T4_1 = al_cdr(al_cdr(al_cdr(al_cdr(Ins)))),
                 ((al_nth(1, Ins) =:= 5) andalso
                     (is_list(T4_1) andalso T4_1 =/= []) andalso
                     is_number(al_car(T4_1)) andalso

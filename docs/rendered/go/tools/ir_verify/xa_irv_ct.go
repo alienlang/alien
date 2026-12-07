@@ -1216,6 +1216,29 @@ func xcbStepMem(c XaiCfgMap, st any, ins any, idx int64) any {
 			func() any { if (op == 196) { return 8 }; return 4 }(),
 			nil,
 		)
+	} else if (op == 210) {
+		return xcbLd(
+			c,
+			st,
+			idx,
+			alWrap((16 + nth(1, ins))),
+			nth(2, ins),
+			nth(3, ins),
+			nth(4, ins),
+			xavVsibWidth(ins),
+			nil,
+		)
+	} else if (op == 211) {
+		return xcbSt(
+			c,
+			st,
+			idx,
+			nth(1, ins),
+			nth(2, ins),
+			nth(4, ins),
+			xavVsibWidth(ins),
+			xcbReg(st, alWrap((16 + nth(3, ins)))),
+		)
 	} else if alTruthy(xcbXmmLoadW(op)) {
 		return xcbLdX(c, st, ins, idx)
 	} else if (op == 3) {
@@ -2118,6 +2141,8 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 			190,
 			196,
 			197,
+			210,
+			211,
 			81,
 			95,
 			96,

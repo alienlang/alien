@@ -717,7 +717,7 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
 # Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 # Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 # minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
-# SSE SIB movsd/movss 196/197; rejects Win64
+# SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 # probe 182); label ops route to `xav-amir-check-inst-labels`.
 def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool):
     if (not pairp(ins)):
@@ -727,12 +727,12 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 209) or
+            (op > 211) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..209: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..211: " + str(op))
         else:
             __xar_case_k = op
             if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
@@ -789,6 +789,23 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     (nth(5, ins) <= 3))):
                     return (fn_name + "@" + str(idx) + ": invalid SSE SIB load operand in op " + str(op))
                 elif al_num_eq(xav_i3(ins), 4):
+                    return (fn_name + "@" + str(idx) + ": forbidden rsp (reg 4) as SIB index in op " + str(op))
+                else:
+                    return None
+            elif al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211):
+                if (not (al_num_eq(alen, 7) and
+                    al_truthy(xav_reg_ok_p(xav_i1(ins))) and
+                    al_truthy(xav_reg_ok_p(xav_i2(ins))) and
+                    al_truthy(xav_reg_ok_p(xav_i3(ins))) and
+                    al_truthy(xav_i32_ok_p(xav_i4(ins))) and
+                    al_truthy(fixnump(xav_i5(ins))) and
+                    (xav_i5(ins) >= 0) and
+                    (xav_i5(ins) <= 3) and
+                    al_truthy(fixnump(nth(6, ins))) and
+                    (nth(6, ins) >= 0) and
+                    (nth(6, ins) <= 3))):
+                    return (fn_name + "@" + str(idx) + ": invalid SIB vector move operand in op " + str(op))
+                elif al_num_eq((xav_i2(ins) if al_num_eq(op, 211) else xav_i3(ins)), 4):
                     return (fn_name + "@" + str(idx) + ": forbidden rsp (reg 4) as SIB index in op " + str(op))
                 else:
                     return None

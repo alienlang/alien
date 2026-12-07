@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 245 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -280,8 +280,10 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     }
     case 196n:
     case 197n:
+    case 210n:
+    case 211n:
     {
-      return al_wrap((xaXidxRexLen(ins) + al_wrap((3n + xaIdxDispTailLen(nth(2n, ins), nth(4n, ins))))));
+      return xaXidxSize(ins);
     }
     case 46n:
     case 47n:
@@ -1631,11 +1633,16 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     }
     case 196n:
     {
-      return xaEncPfxXidxRaw(242n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+      return xaEncPfxXidxRaw(242n, 16n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
     }
     case 197n:
     {
-      return xaEncPfxXidxRaw(243n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+      return xaEncPfxXidxRaw(243n, 16n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+    }
+    case 210n:
+    case 211n:
+    {
+      return xaEncVsibRaw(ins, acc);
     }
     case 189n:
     {
@@ -2430,42 +2437,91 @@ export function xaEncIdxopDispRaw(w: unknown, opc: unknown, r: unknown, base: un
 }
 
 /**
- * Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
- * register, the index or the base is an extended register (REX.R / REX.X / REX.B).
+ * Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
+ * store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
+ * a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
  */
-export function xaXidxRexLen(ins: unknown): unknown {
-  if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n) || (nth(3n, ins) >= 8n))) {
-    return 1n;
+export function xaXidxSize(ins: unknown): unknown {
+  return al_wrap(((
+    (((head(ins) >= 210n) && (nth(6n, ins) >= 2n)) ||
+      (nth(1n, ins) >= 8n) ||
+      (nth(2n, ins) >= 8n) ||
+      (nth(3n, ins) >= 8n))
+      ? 4n
+      : 3n
+  ) + xaIdxDispTailLen(((head(ins) === 211n) ? nth(1n, ins) : nth(2n, ins)), nth(4n, ins))));
+}
+
+/**
+ * Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
+ * 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
+ * rsp index is rejected and r12 is a legal index.
+ */
+export function xaEncPfxXidxRaw(pfx: unknown, opc2: unknown, xmm: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
+  const x = xaChkReg16(xmm, "pfx-xidx");
+  const b = xaChkReg16(base, "pfx-xidx");
+  const i = xaChkSibIdx(idx, sc);
+  const rex = xaRex(0n, xaRegHi(x), xaRegHi(i), xaRegHi(b));
+  return xaEncSibTailRaw(xaRegLo(x), b, i, sc, disp, ((rex === 64n) ? cons(xaPk3(pfx, 15n, opc2), acc) : cons(xaPk4(pfx, rex, 15n, opc2), acc)));
+}
+
+/** Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3. */
+export function xaChkSibIdx(idx: unknown, sc: unknown): unknown {
+  const i = xaChkReg16(idx, "sib-index");
+  if ((i === 4n)) {
+    throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
+  } else if (((sc >= 0n) && (sc <= 3n))) {
+    return i;
   } else {
-    return 0n;
+    throw new Error(("Invalid SIB scale log2: " + al_str(sc)));
   }
 }
 
 /**
- * Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
- * rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
+ * Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
+ * rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
  */
-export function xaEncPfxXidxRaw(pfx: unknown, xmm: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
-  const x = xaChkReg16(xmm, "pfx-xidx");
-  const b = xaChkReg16(base, "pfx-xidx");
-  const i = xaChkReg16(idx, "pfx-xidx");
-  const _i = ((i === 4n) ? (() => { throw new Error("x86-64 SIB index cannot be rsp (reg 4)"); })() : i);
-  const _sc = (
-    ((sc >= 0n) && (sc <= 3n))
-      ? sc
-      : (() => { throw new Error(("Invalid SIB scale log2: " + al_str(sc))); })()
-  );
-  const rex = xaRex(0n, xaRegHi(x), xaRegHi(i), xaRegHi(b));
-  const rl = xaRegLo(x);
+export function xaEncSibTailRaw(rl: unknown, b: unknown, i: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
   const bl = xaRegLo(b);
-  const sib = al_wrap((al_wrap((al_wrap((_sc * 64n)) + al_wrap((xaRegLo(i) * 8n)))) + bl));
-  const a1 = ((rex === 64n) ? cons(xaPk3(pfx, 15n, 16n), acc) : cons(xaPk4(pfx, rex, 15n, 16n), acc));
+  const sib = al_wrap((al_wrap((al_wrap((sc * 64n)) + al_wrap((xaRegLo(i) * 8n)))) + xaRegLo(b)));
   if (((disp === 0n) && (!(bl === 5n)))) {
-    return cons(xaPk2(xaModrm(0n, rl, 4n), sib), a1);
+    return cons(xaPk2(xaModrm(0n, rl, 4n), sib), acc);
   } else if (al_truthy(xaI8Fits(disp))) {
-    return cons(xaPk3(xaModrm(1n, rl, 4n), sib, disp), a1);
+    return cons(xaPk3(xaModrm(1n, rl, 4n), sib, disp), acc);
   } else {
-    return cons(xaPkU32(xaChkI32(disp, "xidx-disp32")), cons(xaPk2(xaModrm(2n, rl, 4n), sib), a1));
+    return cons(xaPkU32(xaChkI32(disp, "sib-disp32")), cons(xaPk2(xaModrm(2n, rl, 4n), sib), acc));
+  }
+}
+
+/**
+ * Encode a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`: kind 0
+ * movupd (66 0F 10/11), 1 movdqu (F3 0F 6F/7F), 2 vmovupd ymm and 3 vmovdqu ymm (3-byte VEX.256 66/F3 0F carrying
+ * ~R, ~X and ~B; vvvv unused).
+ */
+export function xaEncVsibRaw(ins: unknown, acc: unknown): unknown {
+  const stP = al_bool((head(ins) === 211n));
+  const x = (al_truthy(stP) ? nth(3n, ins) : nth(1n, ins));
+  const b = (al_truthy(stP) ? nth(1n, ins) : nth(2n, ins));
+  const i = (al_truthy(stP) ? nth(2n, ins) : nth(3n, ins));
+  const k = nth(6n, ins);
+  const opc = (((k & 1n) === 0n) ? (al_truthy(stP) ? 17n : 16n) : (al_truthy(stP) ? 127n : 111n));
+  if ((!((k >= 0n) && (k <= 3n)))) {
+    throw new Error(("Invalid SIB vector move kind (0..3): " + al_str(k)));
+  } else if ((k < 2n)) {
+    return xaEncPfxXidxRaw(((k === 0n) ? 102n : 243n), opc, x, b, i, nth(5n, ins), nth(4n, ins), acc);
+  } else {
+    const xc = xaChkReg16(x, "vsib");
+    const bc = xaChkReg16(b, "vsib");
+    const ic = xaChkSibIdx(i, nth(5n, ins));
+    return xaEncSibTailRaw(xaRegLo(xc), bc, ic, nth(5n, ins), nth(4n, ins), cons(
+      xaPk4(
+        196n,
+        (xaVexB1(xaRegHi(xc), xaRegHi(bc), 1n) ^ al_wrap((xaRegHi(ic) << 6n))),
+        xaVexB2Pp(0n, 0n, 1n, al_wrap((k - 1n))),
+        opc
+      ),
+      acc
+    ));
   }
 }
 

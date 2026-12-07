@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 106 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -897,7 +897,10 @@ export function xaBeX64VecInfo(vty: unknown): unknown {
   }
 }
 
-/** Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot. */
+/**
+ * Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot (a folded
+ * displacement, xa-be-x64-vsib-fold-fn, rides on the final load).
+ */
 export function xaBeX64EmitVLoad(d0Xloc: unknown, d0Ty: unknown, rem: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const vi = xaBeX64VecInfo(d0Ty);
   const tb = nth(3n, vi);
@@ -906,13 +909,14 @@ export function xaBeX64EmitVLoad(d0Xloc: unknown, d0Ty: unknown, rem: unknown, l
   const areg = xaBeX64PickGprTemp(null);
   const tmp0 = xaBeX64FrTmp0(fr);
   const tmp1 = xaBeX64FrTmp1(fr);
+  const d = xaBeX64VExtDisp(tail(tail(rem)));
   const s0 = ((dx < 0n) ? xaBeX64Emit([98n, 5n, tmp0, tx], st) : st);
   const s1 = (() => {
     const __th_1 = s0;
     const __th_2 = xaBeX64Emit([3n, 5n, tmp1, areg], __th_1);
     const __th_3 = xaBeX64EmitAddrAdd(areg, nth(0n, rem), nth(1n, rem), locMap, vmap, fr, dataMap, __th_2);
     const __th_4 = xaBeX64Emit(
-      ((tb <= 4n) ? [114n, tx, areg, 0n] : ((tb <= 8n) ? [95n, tx, areg, 0n] : [97n, tx, areg, 0n])),
+      ((tb <= 4n) ? [114n, tx, areg, d] : ((tb <= 8n) ? [95n, tx, areg, d] : [97n, tx, areg, d])),
       __th_3
     );
     const __th_5 = xaBeX64Emit([2n, areg, 5n, tmp1], __th_4);
@@ -925,7 +929,7 @@ export function xaBeX64EmitVLoad(d0Xloc: unknown, d0Ty: unknown, rem: unknown, l
   }
 }
 
-/** Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand. */
+/** Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand (with any folded displacement). */
 export function xaBeX64EmitVStore(vty: unknown, rem: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const vi = xaBeX64VecInfo(vty);
   const tb = nth(3n, vi);
@@ -933,13 +937,14 @@ export function xaBeX64EmitVStore(vty: unknown, rem: unknown, locMap: unknown, v
   const areg = xaBeX64PickGprTemp(null);
   const tmp0 = xaBeX64FrTmp0(fr);
   const tmp1 = xaBeX64FrTmp1(fr);
+  const d = xaBeX64VExtDisp(tail(tail(tail(rem))));
   const __th_1 = st;
   const __th_2 = xaBeX64Emit([98n, 5n, tmp0, tx], __th_1);
   const __th_3 = xaBeX64Emit([3n, 5n, tmp1, areg], __th_2);
   const __th_4 = xaBeX64EmitAddrAdd(areg, nth(0n, rem), nth(1n, rem), locMap, vmap, fr, dataMap, __th_3);
   const __th_5 = xaBeX64LoadOpXmm(nth(2n, rem), tx, locMap, vmap, fr, dataMap, __th_4);
   const __th_6 = xaBeX64Emit(
-    ((tb <= 4n) ? [115n, areg, 0n, tx] : ((tb <= 8n) ? [96n, areg, 0n, tx] : [98n, areg, 0n, tx])),
+    ((tb <= 4n) ? [115n, areg, d, tx] : ((tb <= 8n) ? [96n, areg, d, tx] : [98n, areg, d, tx])),
     __th_5
   );
   const __th_7 = xaBeX64Emit([2n, areg, 5n, tmp1], __th_6);
@@ -2081,27 +2086,6 @@ export function xaBeX64VBytes(vty: unknown): unknown {
 }
 
 /**
- * Resolve a register-resident SIMD address `base + off` (base in a GPR) to `(list base-reg disp st)`: an i32
- * immediate offset folds into the displacement, a GPR offset is summed into scratch r11 with one lea. Returns nil
- * when the base or offset is not register-resident, leaving the memory-staged lowering to handle it.
- */
-export function xaBeX64VAddr(opBase: unknown, opOff: unknown, locMap: unknown, vmap: unknown, fr: unknown, st: unknown): unknown {
-  const bg = xaBeX64SelOpGpr(opBase, locMap, vmap, fr);
-  if ((bg < 0n)) {
-    return null;
-  } else if ((al_eq(xaAirVOpTag(opOff), sym("imm-i")) && al_truthy(xaBeX64I32Fits(xaAirVOpArg1(opOff))))) {
-    return [bg, xaAirVOpArg1(opOff), st];
-  } else {
-    const og = xaBeX64SelOpGpr(opOff, locMap, vmap, fr);
-    if (((og < 0n) || (og === 4n))) {
-      return null;
-    } else {
-      return [11n, 0n, xaBeX64Emit([148n, 11n, bg, og, 0n, 0n], st)];
-    }
-  }
-}
-
-/**
  * Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
  * for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
  */
@@ -2333,15 +2317,11 @@ export function xaBeX64EmitVFast(opstr: unknown, args: unknown, d0Xloc: unknown,
     const tb = nth(3n, vi);
     const dx = xaBeX64OpXmmId(d0Xloc);
     const opc = ((tb === 32n) ? (al_truthy(fl) ? 106n : 127n) : ((tb === 16n) ? (al_truthy(fl) ? 97n : 81n) : null));
-    const ad = (
-      ((opc === null) || (dx < 0n))
-        ? null
-        : xaBeX64VAddr(nth(0n, rem), nth(1n, rem), locMap, vmap, fr, st)
-    );
-    if ((ad === null)) {
+    if (((opc === null) || (dx < 0n))) {
       return null;
     } else {
-      return xaBeX64Emit([opc, dx, nth(0n, ad), nth(1n, ad)], nth(2n, ad));
+      const ad = xaBeX64VMemAddr(nth(0n, rem), nth(1n, rem), tail(tail(rem)), locMap, vmap, fr, st);
+      return xaBeX64VMemEmit(ad, opc, dx, xaBeX64VKind(tb, fl), null);
     }
   } else if (al_equal(opstr, "v.store")) {
     const vty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : xaAirVOpType(nth(2n, rem), valtbl));
@@ -2350,15 +2330,11 @@ export function xaBeX64EmitVFast(opstr: unknown, args: unknown, d0Xloc: unknown,
     const tb = xaBeX64VBytes(vty);
     const sx = xaBeX64VOpXid(nth(2n, rem), locMap, vmap, fr);
     const opc = ((tb === 32n) ? (al_truthy(fl) ? 107n : 128n) : ((tb === 16n) ? (al_truthy(fl) ? 98n : 151n) : null));
-    const ad = (
-      ((opc === null) || (sx < 0n))
-        ? null
-        : xaBeX64VAddr(nth(0n, rem), nth(1n, rem), locMap, vmap, fr, st)
-    );
-    if ((ad === null)) {
+    if (((opc === null) || (sx < 0n))) {
       return null;
     } else {
-      return xaBeX64Emit([opc, nth(0n, ad), nth(1n, ad), sx], nth(2n, ad));
+      const ad = xaBeX64VMemAddr(nth(0n, rem), nth(1n, rem), tail(tail(tail(rem))), locMap, vmap, fr, st);
+      return xaBeX64VMemEmit(ad, opc, sx, xaBeX64VKind(tb, fl), true);
     }
   } else if ((al_equal(opstr, "v.add") ||
     al_equal(opstr, "v.sub") ||

@@ -10966,7 +10966,8 @@ export function xavAirNegativeTests(): unknown {
       xavAirNegGroup47(),
       xavAirNegativeTestsR67Tc216(),
       xavAirNegGroup48(),
-      xavAirNegGroup49()
+      xavAirNegGroup49(),
+      xavAirNegGroup50()
     ],
     null
   );

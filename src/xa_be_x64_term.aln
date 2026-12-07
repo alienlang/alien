@@ -2220,7 +2220,7 @@
                (fr (at ctx 4))
                (opc (if (equal (nth 0 (xa-be-x64-vec-info (xa-air-v-dst-type (car d1s)))) "f64") 134 171))
                (dx (xa-be-x64-op-xmm-id (xa-be-x64-vreg-loc (xa-air-v-dst-name (car d1s)) loc-map vmap fr)))
-               (ad (if (fx< dx 0) nil (xa-be-x64-v-addr (nth 0 rem0) (nth 1 rem0) loc-map vmap fr st))))
+               (ad (if (fx< dx 0) nil (xa-be-x64-v-addr (nth 0 rem0) (nth 1 rem0) (cdr (cdr rem0)) loc-map vmap fr st))))
           (if (null ad) nil (xa-be-x64-emit (list opc dx (nth 0 ad) (nth 1 ad)) (nth 2 ad))))))))
 
 ;; Detect pure boolean-join trampoline blocks J(p) -> (br p T F) [with optional 1-insn b1-normalize/eq0/ne0]
@@ -2538,8 +2538,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 209) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..209 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 211) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..211 at #" (str idx)) errs))
         ((fx= op 191)
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2708,6 +2708,15 @@
         (cons (cat "invalid SSE SIB load operand at #" (str idx)) errs))
        ((fx= (nth 3 ins) 4) (cons (cat "illegal rsp SIB index at #" (str idx)) errs))
        (t errs)))
+    ((or (fx= op 210) (fx= op 211))
+     (cond
+       ((not (and (fx= (xa-list-len ins) 7) (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
+                  (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (xa-be-x64-i32-fits (nth 4 ins))
+                  (numberp (nth 5 ins)) (not (f64p (nth 5 ins))) (>= (nth 5 ins) 0) (<= (nth 5 ins) 3)
+                  (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 3)))
+        (cons (cat "invalid SIB vector move operand at #" (str idx)) errs))
+       ((fx= (nth (if (fx= op 211) 2 3) ins) 4) (cons (cat "illegal rsp SIB index at #" (str idx)) errs))
+       (t errs)))
     ((fx= op 190)
      (cond
        ((not (and (fx= (xa-list-len ins) 6) (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
@@ -2744,10 +2753,10 @@
        (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0)))
       (148
        (and (equal (nth 2 ins) 5) (numberp (nth 5 ins)) (fx< (nth 5 ins) 0)))
-      ((40 42 44 187 196 197 120)
+      ((40 42 44 187 196 197 210 120)
        (let ((t4 (cdr (cdr (cdr (cdr ins))))))
          (and (equal (nth 2 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) 0))))
-      ((41 43 45 188 190)
+      ((41 43 45 188 190 211)
        (let ((t4 (cdr (cdr (cdr (cdr ins))))))
          (and (equal (nth 1 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) 0))))
       (else nil))))

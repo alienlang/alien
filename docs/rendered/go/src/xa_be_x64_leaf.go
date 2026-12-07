@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 94 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2496,6 +2496,99 @@ func xaBeX64EmitVSqrtMem(d0Xloc any, srcOp any, locMap any, vmap any, fr any, da
 	}
 }
 
+// Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
+// xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)`: an immediate offset folds into disp (idx -1, a
+// base+disp access), a GPR offset is the SIB index (an rsp index trades places with the base), and one spilled base
+// or offset loads into scratch r11 first. nil when neither form applies (the memory-staged lowering takes over).
+func xaBeX64VMemAddr(opBase any, opOff any, ext any, locMap any, vmap any, fr any, st any) any {
+	d0 := xaBeX64VExtDisp(ext)
+	bVar := alEq(xaAirVOpTag(opBase), alSym("var"))
+	bg := xaBeX64SelOpGpr(opBase, locMap, vmap, fr)
+	og := xaBeX64SelOpGpr(opOff, locMap, vmap, fr)
+	oimm := func() any { if alEq(xaAirVOpTag(opOff), alSym("imm-i")) { return (d0 + xaAirVOpArg1(opOff)) }; return nil }()
+	if (!(oimm == nil)) {
+		if (!alTruthy(xaBeX64I32Fits(oimm))) {
+			return nil
+		} else if (bg >= 0) {
+			return []any{bg, -1, oimm, 0, st}
+		} else if alTruthy(bVar) {
+			return []any{11, -1, oimm, 0, xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, nil, st)}
+		} else {
+			return nil
+		}
+	} else if (!(alEq(xaAirVOpTag(opOff), alSym("var")) && alTruthy(xaBeX64I32Fits(d0)))) {
+		return nil
+	} else if ((bg >= 0) && (og >= 0)) {
+		if (!(og == 4)) {
+			return []any{bg, og, d0, 0, st}
+		} else if (!(bg == 4)) {
+			return []any{og, bg, d0, 0, st}
+		} else {
+			return nil
+		}
+	} else if ((og >= 0) && alTruthy(bVar)) {
+		st1 := xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, nil, st)
+		if (og == 4) {
+			return []any{og, 11, d0, 0, st1}
+		} else {
+			return []any{11, og, d0, 0, st1}
+		}
+	} else if (bg >= 0) {
+		return []any{bg, 11, d0, 0, xaBeX64LoadOpGpr(opOff, 11, locMap, vmap, fr, nil, nil, st)}
+	} else {
+		return nil
+	}
+}
+
+// SIB vector move kind (xa-enc-vsib-raw) of a `tb`-byte vector with float lanes `fl`: 0 movupd, 1 movdqu, 2 vmovupd,
+// 3 vmovdqu.
+func xaBeX64VKind(tb any, fl any) any {
+	return alWrap((func() any { if (tb == 32) { return 2 }; return 0 }() + func() any { if alTruthy(fl) { return 0 }; return 1 }()))
+}
+
+// Displacement of a folded vector address tail (nil or `((imm-i disp))`, see xa-be-x64-vsib-fold-fn), else 0.
+func xaBeX64VExtDisp(ext any) any {
+	if pairp(ext) {
+		return xaAirVOpArg1(alHead(ext))
+	} else {
+		return 0
+	}
+}
+
+// Emit a vector move of XMM/YMM register `x` for address `ad` (xa-be-x64-v-mem-addr): the base+disp opcode `opc`, or
+// the SIB form of kind `k` (210 load, or 211 store when `st-p`; xa-enc-vsib-raw). nil when there is no address.
+func xaBeX64VMemEmit(ad any, opc any, x any, k any, stP any) any {
+	if (ad == nil) {
+		return nil
+	} else if (nth(1, ad) < 0) {
+		return xaBeX64Emit(
+			func() any { if alTruthy(stP) { return []any{opc, nth(0, ad), nth(2, ad), x} }; return []any{opc, x, nth(0, ad), nth(2, ad)} }(),
+			nth(4, ad),
+		)
+	} else if alTruthy(stP) {
+		return xaBeX64Emit([]any{211, nth(0, ad), nth(1, ad), x, nth(2, ad), nth(3, ad), k}, nth(4, ad))
+	} else {
+		return xaBeX64Emit([]any{210, x, nth(0, ad), nth(1, ad), nth(2, ad), nth(3, ad), k}, nth(4, ad))
+	}
+}
+
+// Resolve a register-resident SIMD address (xa-be-x64-v-mem-addr) to `(list base-reg disp st)` for an op with only a
+// base+disp memory form (the widening loads): a SIB address is first summed into scratch r11 with one lea.
+func xaBeX64VAddr(opBase any, opOff any, ext any, locMap any, vmap any, fr any, st any) any {
+	ad := xaBeX64VMemAddr(opBase, opOff, ext, locMap, vmap, fr, st)
+	if (ad == nil) {
+		return nil
+	} else if (nth(1, ad) < 0) {
+		return []any{nth(0, ad), nth(2, ad), nth(4, ad)}
+	} else {
+		return []any{
+			11,
+			0,
+			xaBeX64Emit([]any{148, 11, nth(0, ad), nth(1, ad), nth(3, ad), nth(2, ad)}, nth(4, ad)),
+		}
+	}
+}
+
 // Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
 // Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
 func xaBeX64VFastI32Mul(dx any, ax any, bx any, fr any, st any) any {
@@ -2707,5 +2800,204 @@ func xaBeX64SimdFltLaneBinop(opc any, ety any, dA any, dB any, tx any, t2 any, s
 		[]any{func() any { if alTruthy(f32P) { return 115 }; return 96 }(), 5, dA, tx},
 		__th_4,
 	)
+}
+
+// Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
+// v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
+// `[base + x + c]` (operands `base x (i c)`, a store's value before the tail; xa-be-x64-v-mem-addr) and o's add is
+// gone. x is a raw word, never a GC root, and its live range only grows over o's, which disappears, so register
+// pressure never rises. Runs right before MIR construction; the rebuilt value table keeps later def positions exact.
+func xaBeX64VsibFoldFn(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blocks)
+	nbs := func() any {
+		if (nb == 0) {
+			return nil
+		} else {
+			return xaBeX64VsfBlks(
+				blocks,
+				0,
+				nb,
+				xaAirFnValtbl(fn),
+				xaBeX64CountFnUses(blocks, nb, nil, 0),
+				nil,
+				nil,
+			)
+		}
+	}()
+	if (nbs == nil) {
+		return fn
+	} else {
+		return xaAirOptRebuildFnBi(fn, nbs, xaAirFnBlkidx(fn))
+	}
+}
+
+// Blocks `blocks[b..)` with their vector addresses folded onto `acc`; nil when no block changed.
+func xaBeX64VsfBlks(blocks any, b any, nb any, valtbl any, ucm any, acc any, chg any) any {
+	if (b >= nb) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		blk := xaAirVBlkAt(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		n := xaAirVNinsts(insts)
+		fm := xaBeX64VsfPick(insts, 0, n, valtbl, ucm, map[any]any{}, map[any]any{})
+		ni := func() any { if (alLen(fm) == 0) { return nil }; return xaAirListToVec(xaBeX64VsfInsts(insts, 0, n, fm, nil)) }()
+		return xaBeX64VsfBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			valtbl,
+			ucm,
+			alCons(func() any {
+				if (ni == nil) {
+					return blk
+				} else {
+					return xaAirMkBlk(
+						xaAirBlkId(blk),
+						xaAirBlkName(blk),
+						xaAirBlkParams(blk),
+						ni,
+						xaAirBlkTerm(blk),
+						xaAirBlkAttrs(blk),
+					)
+				}
+			}(), acc),
+			alOr(chg, func() any { return (!(ni == nil)) }),
+		)
+	}
+}
+
+// Fold candidate of `ins` as `(o x . c)`: `o = l.add x (i c)` (either order) or `o = l.sub x (i c)` (c negated)
+// with o and x i64 and c within i32; nil for anything else.
+func xaBeX64VsfCand(ins any, valtbl any) any {
+	op := alStr(xaAirInstOp(ins))
+	dsts := xaAirInstDsts(ins)
+	a := xaAirInstArgs(ins)
+	if (!((alEqual(op, "l.add") || alEqual(op, "l.sub")) &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil) &&
+		alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") &&
+		pairp(a) &&
+		pairp(alTail(a)) &&
+		(alTail(alTail(a)) == nil))) {
+		return nil
+	} else {
+		swap := (alEqual(op, "l.add") && alEq(xaAirVOpTag(alHead(a)), alSym("imm-i")))
+		xo := func() any { if alTruthy(swap) { return nth(1, a) }; return alHead(a) }()
+		co := func() any { if alTruthy(swap) { return alHead(a) }; return nth(1, a) }()
+		c := func() any { if alEq(xaAirVOpTag(co), alSym("imm-i")) { return xaAirVOpArg1(co) }; return nil }()
+		d := func() any {
+			if (!numberp(c)) {
+				return nil
+			} else if alEqual(op, "l.sub") {
+				return (0 - c)
+			} else {
+				return c
+			}
+		}()
+		if ((!(d == nil)) &&
+			alEq(xaAirVOpTag(xo), alSym("var")) &&
+			alTruthy(xaBeX64I32Fits(d)) &&
+			alEqual(alStr(xaAirVValType(xaAirVOpArg1(xo), valtbl)), "i64")) {
+			return alCons(xaAirVDstName(alHead(dsts)), alCons(xaAirVOpArg1(xo), d))
+		} else {
+			return nil
+		}
+	}
+}
+
+// The offset variable of a v.load `((type T)) base off` or v.store `((type T)) base off val` with no folded
+// displacement yet, or nil.
+func xaBeX64VsfOffVar(ins any) any {
+	op := alStr(xaAirInstOp(ins))
+	a := xaAirInstArgs(ins)
+	rem := func() any { if (pairp(a) && alEq(xaAirVOpTag(alHead(a)), alSym("imm-type"))) { return alTail(a) }; return a }()
+	k := func() any {
+		if alEqual(op, "v.load") {
+			return 2
+		} else if alEqual(op, "v.store") {
+			return 3
+		} else {
+			return 0
+		}
+	}()
+	if ((k > 0) && (xaListLen(rem) == k) && alEq(xaAirVOpTag(nth(1, rem)), alSym("var"))) {
+		return xaAirVOpArg1(nth(1, rem))
+	} else {
+		return nil
+	}
+}
+
+// Scan insts[i..n) collecting fold candidates `cm` (o -> (x . c)) and their vector-offset use counts `km`, then keep
+// the candidates (map o -> (x . c)) whose every use (function-wide count `ucm`) is such an offset in this block.
+func xaBeX64VsfPick(insts any, i any, n any, valtbl any, ucm any, cm any, km any) any {
+	if (i >= n) {
+		return xaBeX64VsfKeep(mapKeys(cm), cm, km, ucm, map[any]any{})
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		cd := xaBeX64VsfCand(ins, valtbl)
+		ov := xaBeX64VsfOffVar(ins)
+		return xaBeX64VsfPick(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			ucm,
+			func() any { if (cd == nil) { return cm }; return alPut(cm, alHead(cd), alTail(cd)) }(),
+			func() any { if ((!(ov == nil)) && alHas(cm, ov)) { return alPut(km, ov, alWrap((1 + func() any { if alHas(km, ov) { return alGet(km, ov) }; return 0 }()))) }; return km }(),
+		)
+	}
+}
+
+// The candidates of `ks` whose vector-offset use count in `km` equals their whole use count in `ucm`.
+func xaBeX64VsfKeep(ks any, cm any, km any, ucm any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else if (alHas(km, alHead(ks)) && alEqual(alGet(km, alHead(ks)), xaBeX64UseCnt(ucm, alHead(ks)))) {
+		return xaBeX64VsfKeep(alTail(ks), cm, km, ucm, alPut(acc, alHead(ks), alGet(cm, alHead(ks))))
+	} else {
+		return xaBeX64VsfKeep(alTail(ks), cm, km, ucm, acc)
+	}
+}
+
+// insts[i..n) as a list with the folded offsets `fm` applied: their defs dropped, each vector use rewritten to
+// `base x ... (i c)`.
+func xaBeX64VsfInsts(insts any, i any, n any, fm any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		ds := xaAirInstDsts(ins)
+		ov := xaBeX64VsfOffVar(ins)
+		if (pairp(ds) && (alTail(ds) == nil) && alHas(fm, xaAirVDstName(alHead(ds)))) {
+			return xaBeX64VsfInsts(insts, alWrap((i + 1)), n, fm, acc)
+		} else if ((!(ov == nil)) && alHas(fm, ov)) {
+			xc := alGet(fm, ov)
+			a := xaAirInstArgs(ins)
+			tyP := alEq(xaAirVOpTag(alHead(a)), alSym("imm-type"))
+			rem := func() any { if alTruthy(tyP) { return alTail(a) }; return a }()
+			nrem := alCons(alHead(rem), alCons([]any{alSym("var"), alHead(xc)}, append(alTail(alTail(rem)), []any{[]any{alSym("imm-i"), alTail(xc)}})))
+			return xaBeX64VsfInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				fm,
+				alCons(xaAirMkInst(
+					ds,
+					xaAirInstOp(ins),
+					func() any { if alTruthy(tyP) { return alCons(alHead(a), nrem) }; return nrem }(),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				), acc),
+			)
+		} else {
+			return xaBeX64VsfInsts(insts, alWrap((i + 1)), n, fm, alCons(ins, acc))
+		}
+	}
 }
 

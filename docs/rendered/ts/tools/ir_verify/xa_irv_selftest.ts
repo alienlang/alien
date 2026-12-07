@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 85 fns, 0 structs | 23 effectful]
+// [Alien pure view (ts) | 86 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -510,7 +510,7 @@ function xavAirMirPosGroup02(): readonly unknown[] {
   ];
 }
 
-/** Positive MIR fixtures 03, entries 32-50 of xav-air-mir-positive-tests, in original suite order. */
+/** Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order. */
 // local
 function xavAirMirPosGroup03(): readonly unknown[] {
   return [
@@ -644,6 +644,7 @@ function xavAirMirPosGroup03(): readonly unknown[] {
     xavAmirPos("air-mir-pos-r16-ror64-op183", "xfn_r16r_pos_1", 0n, true, [0n, "xfn_r16r_pos_1"], [1n, 0n, 7n], [183n, 0n, 33n], [1n, 1n, 6n], [183n, 1n, 1n], [183n, 1n, 63n], [21n]),
     xavAmirPos("air-mir-pos-p1c-sib-tzcnt-rmw", "xfn_p1c_pos_1", 0n, true, [0n, "xfn_p1c_pos_1"], [187n, 0n, 7n, 6n], [188n, 7n, 6n, 0n, 8n], [189n, 1n, 0n], [190n, 7n, 6n, 1n, 16n, 26n], [190n, 7n, 6n, 2n, 0n, 23n], [1n, 0n, 1n], [21n]),
     xavAmirPos("air-mir-pos-t18f1-sse-sib", "xfn_t18f1_pos_1", 0n, true, [0n, "xfn_t18f1_pos_1"], [196n, 0n, 7n, 6n, 11n, 0n], [196n, 15n, 12n, 13n, 0n, 3n], [197n, 8n, 13n, 12n, -8n, 2n], [197n, 9n, 7n, 1n, 0n, 1n], [1n, 0n, 7n], [21n]),
+    xavAmirPos("air-mir-pos-sibvec", "xfn_sibvec_pos_1", 0n, true, [0n, "xfn_sibvec_pos_1"], [210n, 0n, 7n, 6n, 0n, 0n, 0n], [210n, 15n, 12n, 13n, 8n, 3n, 1n], [210n, 8n, 13n, 12n, -129n, 0n, 2n], [210n, 9n, 7n, 1n, 4096n, 3n, 3n], [211n, 7n, 6n, 15n, 0n, 0n, 0n], [211n, 7n, 6n, 8n, 127n, 3n, 1n], [211n, 6n, 7n, 0n, -128n, 0n, 2n], [211n, 6n, 7n, 9n, 128n, 3n, 3n], [1n, 0n, 7n], [21n]),
     xavAmirPos("air-mir-pos-s2-io-fence-op186", "xfn_s2_pos_1", 0n, true, [0n, "xfn_s2_pos_1"], [1n, 0n, 7n], [186n, 0n], [186n, 1n], [186n, 2n], [21n]),
     xavAmirPos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0n, true, [0n, "xfn_o2r37_pos_5"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_o2r37_pos_5"], [47n, "xstr_0"], [47n, "xfn_o2r37_pos_5"], [47n, "std_xclo:foo_xfn_1"], [0n, 30n], [1n, 4n, 5n], [19n, 5n], [21n]),
     cons(
@@ -3863,7 +3864,7 @@ function xavAirNegExpectedGroup06(): XaiStrPairList {
       "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     ),
     cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..209: 182"),
+    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..211: 182"),
     cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
     cons(
       "air-mir-neg-w10-nhr-wrong-slot",
@@ -5215,6 +5216,46 @@ function xavAirNegExpectedGroup16(): XaiStrPairList {
   ];
 }
 
+/** Expected rejection reasons of negative group 50 (the SIB vector moves 210 / 211). */
+// local
+function xavAirNegExpectedGroup17(): XaiStrPairList {
+  return [
+    cons(
+      "air-mir-neg-sibvec-rsp-index",
+      "xfn_sibvec_1021@2: forbidden rsp (reg 4) as SIB index in op 210"
+    ),
+    cons(
+      "air-mir-neg-sibvec-st-rsp-index",
+      "xfn_sibvec_1022@2: forbidden rsp (reg 4) as SIB index in op 211"
+    ),
+    cons("air-mir-neg-sibvec-kind", "xfn_sibvec_1023@2: invalid SIB vector move operand in op 210"),
+    cons("air-mir-neg-sibvec-scale", "xfn_sibvec_1024@2: invalid SIB vector move operand in op 211"),
+    cons("air-mir-neg-sibvec-arity", "xfn_sibvec_1025@2: invalid SIB vector move operand in op 210"),
+    cons(
+      "air-mir-neg-sibvec-float-kind",
+      "xfn_sibvec_1026@2: invalid SIB vector move operand in op 211"
+    ),
+    cons(
+      "air-mir-neg-sibvec-handler-xmm",
+      "xfn_sibvec_1027@25: frame, thread-context or code-label word escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-sibvec-frame-xmm",
+      "xfn_sibvec_1028@25: frame, thread-context or code-label word escapes into an XMM register"
+    ),
+    cons("air-mir-neg-sibvec-jtbl-xmm", "xfn_sibvec_1029@6: unscaled SIB load from a jump table"),
+    cons("air-mir-neg-sibvec-frame-base-store", "xfn_sibvec_1030@6: forbidden SIB store via rcx"),
+    cons(
+      "air-mir-neg-sibvec-frame-index-store",
+      "xfn_sibvec_1031@6: forbidden SIB store with frame-derived index"
+    ),
+    cons(
+      "air-mir-neg-sibvec-tc-store",
+      "xfn_sibvec_1032@6: forbidden SIB store into the thread context"
+    )
+  ];
+}
+
 /**
  * Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
  * case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
@@ -5237,7 +5278,8 @@ export function xavAirNegExpected(): XaiStrPairList {
       xavAirNegExpectedGroup13(),
       xavAirNegExpectedGroup14(),
       xavAirNegExpectedGroup15(),
-      xavAirNegExpectedGroup16()
+      xavAirNegExpectedGroup16(),
+      xavAirNegExpectedGroup17()
     ],
     null
   );
@@ -5506,7 +5548,7 @@ function xavStShapeErrors(rtTbls: readonly unknown[]): string | null {
  */
 // local
 function xavAirMirPosCount(): bigint {
-  return 121n;
+  return 122n;
 }
 
 /** First string of `xs` already in `seen` (a repeated fixture name), or nil. */

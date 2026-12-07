@@ -3167,6 +3167,20 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     {
       return xaLeanPushSib(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
     }
+    case 210n:
+    case 211n:
+    {
+      if ((!(numberp(nth(6n, ins)) &&
+        (!(f64p(nth(6n, ins)))) &&
+        (nth(6n, ins) >= 0n) &&
+        (nth(6n, ins) <= 3n)))) {
+        return xaLeanPushInvalid(op, acc);
+      } else if ((op === 210n)) {
+        return xaLeanPushSib(210n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+      } else {
+        return xaLeanPushSib(211n, nth(3n, ins), nth(1n, ins), nth(2n, ins), nth(5n, ins), nth(4n, ins), acc);
+      }
+    }
     case 190n:
     {
       if (al_truthy(xaBeX64RmwAluP(nth(5n, ins)))) {
@@ -3266,7 +3280,9 @@ export function xaLeanCollectRtVexLoop(insts: unknown, pos: unknown, vbase: unkn
       (op === 188n) ||
       (op === 190n) ||
       (op === 196n) ||
-      (op === 197n))) {
+      (op === 197n) ||
+      (op === 210n) ||
+      (op === 211n))) {
       const va = al_wrap((vbase + pos));
       const nacc = xaLeanInstChecks(ins, va, tbl, acc);
       return xaLeanCollectRtVexLoop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc);

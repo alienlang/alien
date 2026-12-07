@@ -646,7 +646,7 @@ xav_amir_rt_data_lbl_p(Lbl) ->
 %% Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 %% Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 %% minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
-%% SSE SIB movsd/movss 196/197; rejects Win64
+%% SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 %% probe 182); label ops route to `xav-amir-check-inst-labels`.
 % -spec xav_amir_check_inst_bounds(any(), string(), integer(), #{string() => V}, xai_str_set(), xai_str_set(), boolean()) -> any().
 xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP) ->
@@ -657,12 +657,12 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 209) orelse
+                (Op > 211) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
                 (Op =:= 182)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..209: " ++ al_str(Op));
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..211: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -718,7 +718,27 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                                 false -> nil
                             end
                         end;
-                        AlCase_7 when AlCase_7 =:= 41; AlCase_7 =:= 43; AlCase_7 =:= 45; AlCase_7 =:= 188 -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso
+                        AlCase_7 when AlCase_7 =:= 210; AlCase_7 =:= 211 -> case (not ((Alen =:= 7) andalso
+                            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+                            al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
+                            al_truthy(xav_reg_ok_p(xav_i3(Ins))) andalso
+                            al_truthy(xav_i32_ok_p(xav_i4(Ins))) andalso
+                            al_truthy(fixnump(xav_i5(Ins))) andalso
+                            (xav_i5(Ins) >= 0) andalso
+                            (xav_i5(Ins) =< 3) andalso
+                            al_truthy(fixnump(al_nth(6, Ins))) andalso
+                            (al_nth(6, Ins) >= 0) andalso
+                            (al_nth(6, Ins) =< 3))) of
+                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SIB vector move operand in op " ++ al_str(Op));
+                            false -> case (case (Op =:= 211) of
+                                true -> xav_i2(Ins);
+                                false -> xav_i3(Ins)
+                            end =:= 4) of
+                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden rsp (reg 4) as SIB index in op " ++ al_str(Op));
+                                false -> nil
+                            end
+                        end;
+                        AlCase_8 when AlCase_8 =:= 41; AlCase_8 =:= 43; AlCase_8 =:= 45; AlCase_8 =:= 188 -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i3(Ins))) andalso
@@ -795,13 +815,13 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-mx operand in op 151")
                         end;
-                        AlCase_8 when AlCase_8 =:= 152; AlCase_8 =:= 153; AlCase_8 =:= 154; AlCase_8 =:= 156; AlCase_8 =:= 158; AlCase_8 =:= 159; AlCase_8 =:= 160; AlCase_8 =:= 179; AlCase_8 =:= 181; AlCase_8 =:= 184; AlCase_8 =:= 185; AlCase_8 =:= 192; AlCase_8 =:= 193; AlCase_8 =:= 194; AlCase_8 =:= 195; AlCase_8 =:= 198; AlCase_8 =:= 199; AlCase_8 =:= 200; AlCase_8 =:= 201; AlCase_8 =:= 202; AlCase_8 =:= 203; AlCase_8 =:= 204; AlCase_8 =:= 205; AlCase_8 =:= 206; AlCase_8 =:= 208; AlCase_8 =:= 209 -> case ((Alen =:= 3) andalso
+                        AlCase_9 when AlCase_9 =:= 152; AlCase_9 =:= 153; AlCase_9 =:= 154; AlCase_9 =:= 156; AlCase_9 =:= 158; AlCase_9 =:= 159; AlCase_9 =:= 160; AlCase_9 =:= 179; AlCase_9 =:= 181; AlCase_9 =:= 184; AlCase_9 =:= 185; AlCase_9 =:= 192; AlCase_9 =:= 193; AlCase_9 =:= 194; AlCase_9 =:= 195; AlCase_9 =:= 198; AlCase_9 =:= 199; AlCase_9 =:= 200; AlCase_9 =:= 201; AlCase_9 =:= 202; AlCase_9 =:= 203; AlCase_9 =:= 204; AlCase_9 =:= 205; AlCase_9 =:= 206; AlCase_9 =:= 208; AlCase_9 =:= 209 -> case ((Alen =:= 3) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins)))) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SHA-NI reg-reg operand in op " ++ al_str(Op))
                         end;
-                        AlCase_9 when AlCase_9 =:= 155; AlCase_9 =:= 157 -> case ((Alen =:= 4) andalso
+                        AlCase_10 when AlCase_10 =:= 155; AlCase_10 =:= 157 -> case ((Alen =:= 4) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(fixnump(xav_i3(Ins))) andalso
@@ -810,7 +830,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SSSE3 xxi imm8 operand in op " ++ al_str(Op))
                         end;
-                        AlCase_10 when AlCase_10 =:= 161; AlCase_10 =:= 162 -> case ((Alen =:= 4) andalso
+                        AlCase_11 when AlCase_11 =:= 161; AlCase_11 =:= 162 -> case ((Alen =:= 4) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i3(Ins)))) of

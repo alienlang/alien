@@ -182,7 +182,7 @@ def xav_amir_step_fpm_fast(ins: list[Any], prev_ins, rsp: int, framed: bool, fpm
         else:
             return fpm0
 
-# True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+# True when a register of an XMM SIB load (196 / 197 / 210; base `b`, index `i`) carries a frame, thread-context or local
 # code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
 # no mark follows (op 95's XMM escape checks, for an unknown offset).
 def xav_amir_xidx_taint_p(fpm: XaiFpMap, rsp: int, framed: bool, b: int, i: int) -> bool:
@@ -330,7 +330,7 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
         (al_truthy(xav_amir_llbl_reg_p(fpm, base)) or
             al_truthy(xav_tc_handler_load_p(xav_fpm_tc_prov(fpm, base), disp, width)))):
         return (None, st, (fn_name + "@" + str(idx) + ": local code label escapes into an XMM register"))
-    elif ((al_num_eq(op, 196) or al_num_eq(op, 197)) and
+    elif ((al_num_eq(op, 196) or al_num_eq(op, 197) or al_num_eq(op, 210)) and
         al_truthy(xav_amir_xidx_taint_p(fpm, rsp, framed, xav_i2(ins), xav_i3(ins)))):
         return (None, st, (fn_name + "@" + str(idx) + ": frame, thread-context or code-label word escapes into an XMM register"))
     elif (al_truthy(is_sib_wr) and (not (be is None))):
@@ -2184,7 +2184,7 @@ def xav_amir_pre_step_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiInstV
                 return (fn_name + "@" + str(idx) + ": jump-table load " + tlbl + " missing jump-table metadata")
         else:
             return ""
-    elif ((al_num_eq(op, 187) or al_num_eq(op, 196) or al_num_eq(op, 197)) and
+    elif ((al_num_eq(op, 187) or al_num_eq(op, 196) or al_num_eq(op, 197) or al_num_eq(op, 210)) and
         (not (lrip is None)) and
         (al_truthy(xav_amir_jtbl_lrip_p(lrip, xav_i2(ins))) or
             al_truthy(xav_amir_jtbl_lrip_p(lrip, xav_i3(ins))))):
@@ -3023,7 +3023,7 @@ def xav_amir_verify_fns_loop(fents: list[Any], fn_entries: XaiStrSet, rt_tbls: l
 
 # Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
 # `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-# proper list headed by a fixnum opcode in 0..209, checked before any later pass reads an operand, so a malformed dump
+# proper list headed by a fixnum opcode in 0..211, checked before any later pass reads an operand, so a malformed dump
 # (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
 # crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
 # numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
@@ -3038,8 +3038,8 @@ def xav_amir_pre_insts(insts, idx: int, fname: str, code_lbls: XaiStrSet, owners
     else:
         ins = head(insts)
         alen = (xav_list_len(ins) if pairp(ins) else -1)
-        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 209))):
-            return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..209): " + str(ins)), code_lbls, owners, dup_err, ll)
+        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 211))):
+            return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..211): " + str(ins)), code_lbls, owners, dup_err, ll)
         elif ((not al_eq(head(ins), 0)) or (alen < 2)):
             return xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         else:

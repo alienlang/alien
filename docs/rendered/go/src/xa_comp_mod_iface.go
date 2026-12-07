@@ -3206,6 +3206,14 @@ func xaLeanInstChecks(ins any, va any, tbl any, acc any) any {
 		return xaLeanPushSib(188, nth(3, ins), nth(1, ins), nth(2, ins), 0, xaIdxDisp(ins), acc)
 	case 196, 197:
 		return xaLeanPushSib(op, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+	case 210, 211:
+		if (!(numberp(nth(6, ins)) && (!(f64p(nth(6, ins)))) && (nth(6, ins) >= 0) && (nth(6, ins) <= 3))) {
+			return xaLeanPushInvalid(op, acc)
+		} else if (op == 210) {
+			return xaLeanPushSib(210, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+		} else {
+			return xaLeanPushSib(211, nth(3, ins), nth(1, ins), nth(2, ins), nth(5, ins), nth(4, ins), acc)
+		}
 	case 190:
 		if alTruthy(xaBeX64RmwAluP(nth(5, ins))) {
 			return xaLeanPushSib(190, nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
@@ -3267,7 +3275,9 @@ func xaLeanCollectRtVexLoop(insts any, pos any, vbase any, tbl any, acc any) any
 			(op == 188) ||
 			(op == 190) ||
 			(op == 196) ||
-			(op == 197)) {
+			(op == 197) ||
+			(op == 210) ||
+			(op == 211)) {
 			va := alWrap((vbase + pos))
 			nacc := xaLeanInstChecks(ins, va, tbl, acc)
 			return xaLeanCollectRtVexLoop(alTail(insts), alWrap((pos + sz)), vbase, tbl, nacc)

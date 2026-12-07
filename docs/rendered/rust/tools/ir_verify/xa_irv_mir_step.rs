@@ -290,7 +290,7 @@ fn xav_amir_step_fpm_fast(ins: Vec<Val>, prev_ins: Val, rsp: i64, framed: bool, 
     }
 }
 
-/// True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+/// True when a register of an XMM SIB load (196 / 197 / 210; base `b`, index `i`) carries a frame, thread-context or local
 /// code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
 /// no mark follows (op 95's XMM escape checks, for an unknown offset).
 pub fn xav_amir_xidx_taint_p(fpm: XaiFpMap, rsp: i64, framed: bool, b: i64, i: i64) -> bool {
@@ -434,7 +434,7 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
         (al_truthy(&(xav_amir_llbl_reg_p(fpm, base))) ||
             al_truthy(&(xav_tc_handler_load_p(xav_fpm_tc_prov(fpm, base), disp, width))))) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": local code label escapes into an XMM register"))
-    } else if (((op == 196) || (op == 197)) &&
+    } else if (((op == 196) || (op == 197) || (op == 210)) &&
         al_truthy(&(xav_amir_xidx_taint_p(fpm, rsp, framed, xav_i2(ins), xav_i3(ins))))) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": frame, thread-context or code-label word escapes into an XMM register"))
     } else if (al_truthy(&(is_sib_wr)) && (!be.is_none())) {
@@ -2396,7 +2396,7 @@ fn xav_amir_pre_step_err(ins: Vec<Val>, op: i64, st: XaiAmirSt, imap: XaiInstVec
         } else {
             ""
         }
-    } else if (((op == 187) || (op == 196) || (op == 197)) &&
+    } else if (((op == 187) || (op == 196) || (op == 197) || (op == 210)) &&
         (!lrip.is_none()) &&
         (al_truthy(&(xav_amir_jtbl_lrip_p(lrip, xav_i2(ins)))) ||
             al_truthy(&(xav_amir_jtbl_lrip_p(lrip, xav_i3(ins)))))) {
@@ -3314,7 +3314,7 @@ pub fn xav_amir_verify_fns_loop(fents: Vec<Val>, fn_entries: XaiStrSet, rt_tbls:
 
 /// Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
 /// `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-/// proper list headed by a fixnum opcode in 0..209, checked before any later pass reads an operand, so a malformed dump
+/// proper list headed by a fixnum opcode in 0..211, checked before any later pass reads an operand, so a malformed dump
 /// (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
 /// crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
 /// numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
@@ -3329,8 +3329,8 @@ fn xav_amir_pre_insts(insts: Val, idx: i64, fname: String, code_lbls: XaiStrSet,
     } else {
         let ins = head(insts);
         let alen = (if pairp(ins) { xav_list_len(ins) } else { -1 });
-        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 209))) {
-            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..209): ", ins.to_string()), code_lbls, owners, dup_err, ll)
+        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 211))) {
+            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..211): ", ins.to_string()), code_lbls, owners, dup_err, ll)
         } else if ((!(al_eq(head(ins), 0))) || (alen < 2)) {
             xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         } else {

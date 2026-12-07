@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 245 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -178,8 +178,8 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         42 | 44 | 187 => {
             al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
         }
-        196 | 197 => {
-            al_wrap((xa_xidx_rex_len(ins) + al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), nth(4, ins))))))
+        196 | 197 | 210 | 211 => {
+            xa_xidx_size(ins)
         }
         46 | 47 => {
             8
@@ -1180,10 +1180,13 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
         }
         196 => {
-            xa_enc_pfx_xidx_raw(242, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+            xa_enc_pfx_xidx_raw(242, 16, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
         }
         197 => {
-            xa_enc_pfx_xidx_raw(243, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+            xa_enc_pfx_xidx_raw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+        }
+        210 | 211 => {
+            xa_enc_vsib_raw(ins, acc)
         }
         189 => {
             xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
@@ -1967,39 +1970,88 @@ pub fn xa_enc_idxop_disp_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: 
     }
 }
 
-/// Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
-/// register, the index or the base is an extended register (REX.R / REX.X / REX.B).
-pub fn xa_xidx_rex_len(ins: Val) -> Val {
-    if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8) || (nth(3, ins) >= 8)) {
-        1
+/// Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
+/// store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
+/// a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
+pub fn xa_xidx_size(ins: Val) -> Val {
+    al_wrap((if (((head(ins) >= 210) && (nth(6, ins) >= 2)) ||
+            (nth(1, ins) >= 8) ||
+            (nth(2, ins) >= 8) ||
+            (nth(3, ins) >= 8)) {
+        4
     } else {
-        0
+        3
+    } + xa_idx_disp_tail_len((if (head(ins) == 211) { nth(1, ins) } else { nth(2, ins) }), nth(4, ins))))
+}
+
+/// Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
+/// 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
+/// rsp index is rejected and r12 is a legal index.
+pub fn xa_enc_pfx_xidx_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
+    let x = xa_chk_reg16(xmm, "pfx-xidx");
+    let b = xa_chk_reg16(base, "pfx-xidx");
+    let i = xa_chk_sib_idx(idx, sc);
+    let rex = xa_rex(0, xa_reg_hi(x), xa_reg_hi(i), xa_reg_hi(b));
+    xa_enc_sib_tail_raw(xa_reg_lo(x), b, i, sc, disp, if (rex == 64) {
+        cons(xa_pk3(pfx, 15, opc2), acc)
+    } else {
+        cons(xa_pk4(pfx, rex, 15, opc2), acc)
+    })
+}
+
+/// Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
+pub fn xa_chk_sib_idx(idx: Val, sc: Val) -> Val {
+    let i = xa_chk_reg16(idx, "sib-index");
+    if (i == 4) {
+        panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
+    } else if ((sc >= 0) && (sc <= 3)) {
+        i
+    } else {
+        panic!("{}", concat("Invalid SIB scale log2: ", sc.to_string()));
     }
 }
 
-/// Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
-/// rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
-pub fn xa_enc_pfx_xidx_raw(pfx: Val, xmm: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
-    let x = xa_chk_reg16(xmm, "pfx-xidx");
-    let b = xa_chk_reg16(base, "pfx-xidx");
-    let i = xa_chk_reg16(idx, "pfx-xidx");
-    let _i = (if (i == 4) { panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)") } else { i });
-    let _sc = if ((sc >= 0) && (sc <= 3)) {
-        sc
-    } else {
-        panic!("{}", concat("Invalid SIB scale log2: ", sc.to_string()))
-    };
-    let rex = xa_rex(0, xa_reg_hi(x), xa_reg_hi(i), xa_reg_hi(b));
-    let rl = xa_reg_lo(x);
+/// Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
+/// rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
+pub fn xa_enc_sib_tail_raw(rl: Val, b: Val, i: Val, sc: Val, disp: Val, acc: Val) -> Val {
     let bl = xa_reg_lo(b);
-    let sib = al_wrap((al_wrap((al_wrap((_sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + bl));
-    let a1 = (if (rex == 64) { cons(xa_pk3(pfx, 15, 16), acc) } else { cons(xa_pk4(pfx, rex, 15, 16), acc) });
+    let sib = al_wrap((al_wrap((al_wrap((sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + xa_reg_lo(b)));
     if ((disp == 0) && (!(bl == 5))) {
-        cons(xa_pk2(xa_modrm(0, rl, 4), sib), a1)
+        cons(xa_pk2(xa_modrm(0, rl, 4), sib), acc)
     } else if al_truthy(&(xa_i8_fits(disp))) {
-        cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), a1)
+        cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), acc)
     } else {
-        cons(xa_pk_u32(xa_chk_i32(disp, "xidx-disp32")), cons(xa_pk2(xa_modrm(2, rl, 4), sib), a1))
+        cons(xa_pk_u32(xa_chk_i32(disp, "sib-disp32")), cons(xa_pk2(xa_modrm(2, rl, 4), sib), acc))
+    }
+}
+
+/// Encode a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`: kind 0
+/// movupd (66 0F 10/11), 1 movdqu (F3 0F 6F/7F), 2 vmovupd ymm and 3 vmovdqu ymm (3-byte VEX.256 66/F3 0F carrying
+/// ~R, ~X and ~B; vvvv unused).
+pub fn xa_enc_vsib_raw(ins: Val, acc: Val) -> Val {
+    let st_p = (head(ins) == 211);
+    let x = (if al_truthy(&(st_p)) { nth(3, ins) } else { nth(1, ins) });
+    let b = (if al_truthy(&(st_p)) { nth(1, ins) } else { nth(2, ins) });
+    let i = (if al_truthy(&(st_p)) { nth(2, ins) } else { nth(3, ins) });
+    let k = nth(6, ins);
+    let opc = (if ((k & 1) == 0) { (if al_truthy(&(st_p)) { 17 } else { 16 }) } else { (if al_truthy(&(st_p)) { 127 } else { 111 }) });
+    if (!((k >= 0) && (k <= 3))) {
+        panic!("{}", concat("Invalid SIB vector move kind (0..3): ", k.to_string()));
+    } else if (k < 2) {
+        xa_enc_pfx_xidx_raw((if (k == 0) { 102 } else { 243 }), opc, x, b, i, nth(5, ins), nth(4, ins), acc)
+    } else {
+        let xc = xa_chk_reg16(x, "vsib");
+        let bc = xa_chk_reg16(b, "vsib");
+        let ic = xa_chk_sib_idx(i, nth(5, ins));
+        xa_enc_sib_tail_raw(xa_reg_lo(xc), bc, ic, nth(5, ins), nth(4, ins), cons(
+            xa_pk4(
+                196,
+                (xa_vex_b1(xa_reg_hi(xc), xa_reg_hi(bc), 1) ^ al_wrap((xa_reg_hi(ic) << 6))),
+                xa_vex_b2_pp(0, 0, 1, al_wrap((k - 1))),
+                opc
+            ),
+            acc
+        ))
     }
 }
 

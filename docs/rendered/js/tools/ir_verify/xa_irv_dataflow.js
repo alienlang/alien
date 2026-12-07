@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 91 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 92 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1183,8 +1183,13 @@ function xavInstRwMasks(ins) {
     }
     case 196n:
     case 197n:
+    case 210n:
     {
       return [(xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), 0n, 0n, xavBitm(xavI1(ins))];
+    }
+    case 211n:
+    {
+      return [(xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), 0n, xavBitm(xavI3(ins)), 0n];
     }
     case 180n:
     {
@@ -1513,6 +1518,17 @@ function xavHiSet(flags, h) {
   return ((flags & 65535n) | al_wrap((h << 16n)));
 }
 
+/** Access width of a SIB vector move (210 / 211): 32 bytes for the ymm kinds 2 / 3, else 16. */
+/** @param {readonly unknown[]} ins @returns {bigint} */
+function xavVsibWidth(ins) {
+  const k = nth(6n, ins);
+  if ((al_truthy(fixnump(k)) && (k >= 2n))) {
+    return 32n;
+  } else {
+    return 16n;
+  }
+}
+
 /**
  * Classify memory access via [base+disp] or SIB, returning (values mkind base disp width):
  *   mkind: 0=none, 1=int-load, 2=flt-load, 3=int-store8 (mov-mr), 4=partial/atomic-store,
@@ -1651,6 +1667,10 @@ function xavMemAccessInfo(ins) {
     {
       return [6n, xavI2(ins), 0n, 4n];
     }
+    case 210n:
+    {
+      return [6n, xavI2(ins), 0n, xavVsibWidth(ins)];
+    }
     case 120n:
     {
       return [6n, xavI2(ins), 0n, 4n];
@@ -1674,6 +1694,10 @@ function xavMemAccessInfo(ins) {
     case 190n:
     {
       return [7n, xavI1(ins), 0n, 8n];
+    }
+    case 211n:
+    {
+      return [7n, xavI1(ins), 0n, xavVsibWidth(ins)];
     }
     default:
     {
@@ -2476,6 +2500,8 @@ function xavGprWriteSuperset(ins) {
     case 206n:
     case 208n:
     case 209n:
+    case 210n:
+    case 211n:
     {
       return 0n;
     }
