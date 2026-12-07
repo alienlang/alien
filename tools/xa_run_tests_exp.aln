@@ -11,6 +11,7 @@
   ;; Formatter manifest for benchmark sources, in the runner's original order.
   (def xrt-fmt-check-bench-files () -> (list str)
     (list
+      "bench/mat_constit/alien_arm.aln" "bench/mat_constit/run.aln"
       "bench/vib_rotor/alien_arm.aln" "bench/vib_rotor/run.aln"
     "bench/optics_ray/alien_arm.aln"
     "bench/optics_ray/run.aln" "bench/plasma_mhd/alien_arm.aln"
@@ -131,6 +132,7 @@
   ;; Test sources and existing check descriptors formatter manifest, part 1.
   (def- xrt-fmt-check-test-files-a () -> (list any)
     (list
+      "tests/exp_mat_constit_test.aln" "tests/exp_mat_constit_edge_test.aln"
       "tests/exp_vib_rotor_test.aln" "tests/exp_vib_rotor_edge_test.aln"
       "tests/exp_vib_rotor_review_test.aln"
     "tests/exp_optics_ray_test.aln"
@@ -429,6 +431,7 @@
       (pkg-job "exp-sharm-optics-test" (list "sharm_optics"))
       (pkg-job "exp-mvg-test" (list "mvg"))
       (pkg-job "exp-mplan-test" (list "mplan"))
+      (pkg-job "exp-mat-constit-test" (list "mat_constit"))
       (pkg-job "exp-manifold-test" (list "manifold"))
       (pkg-job "exp-bvp-colloc-test" (list "bvp_colloc"))
       (pkg-job "exp-specfn-test" (list "specfn"))
