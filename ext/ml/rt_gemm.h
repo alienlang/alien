@@ -645,6 +645,22 @@ static void rt_wpack_release_state(const RtState *st) {
     pthread_mutex_unlock(&rt_wpack_mu);
 }
 
+/* Retires any weight-pack entry in st whose source, pack, or scale pointer matches an overwritten CPU slot. */
+static void rt_wpack_invalidate_slot(const RtState *st, uint64_t h, const void *ptr) {
+    if (!st || st->is_cuda || atomic_load_explicit(&rt_wpack_live, memory_order_relaxed) == 0) return;
+    pthread_mutex_lock(&rt_wpack_mu);
+    for (int i = 0; i < RT_WPACK_CAP; ++i) {
+        RtWPackEnt *e = &rt_wpack_tab[i];
+        if (e->state == 1 && e->st == st &&
+            (e->src_h == h || e->pack_h == h || (ptr && e->aux_ptr == ptr))) {
+            e->state = 2;
+            atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
+        }
+    }
+    if (atomic_load_explicit(&rt_wpack_live, memory_order_relaxed) == 0) memset(rt_wpack_tab, 0, sizeof(rt_wpack_tab));
+    pthread_mutex_unlock(&rt_wpack_mu);
+}
+
 /* Returns the packed bytes registered for source slot src (validated against its pointer, shape,
  * format and auxiliary scale buffer), or NULL. A dead pack handle drops its entry. */
 static const uint8_t *rt_wpack_lookup(RtState *st, const RtSlot *src, int fmt, int64_t n, int64_t k,

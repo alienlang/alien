@@ -195,9 +195,10 @@
   (def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
     (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
 
-  ;; Exact Wilcoxon-Mann-Whitney ROC-AUC with average-rank tie handling.
+  ;; Exact Wilcoxon-Mann-Whitney ROC-AUC with average-rank tie handling (returns 0.0 on empty/mismatched/non-finite inputs).
   (def roc-auc-f64 ((scores (list f64)) (labels (list f64))) -> f64
-    (if (or (null scores) (not (fx= (len scores) (len labels))))
+    (if (or (null scores) (not (fx= (len scores) (len labels)))
+            (not (all-finite-f64-p scores)) (not (all-finite-f64-p labels)))
       0.0
       (let* ((pairs (zip-score-label scores labels nil))
              (sorted (merge-sort-pairs pairs)))
@@ -249,9 +250,9 @@
                          (f64+ pos-rank-sum (f64* avg-r (f64 gp)))
                          (fx+ n-pos gp) (fx+ n-neg (fx- cnt gp))))))
 
-  ;; Consumes a contiguous group of equal scores, returning (count pos-count rest).
+  ;; Consumes a contiguous group of equal scores, returning (count pos-count rest); always makes progress on non-empty xs.
   (def- consume-tie-group ((xs (list (pair f64 f64))) (s0 f64) (cnt i64) (gp i64)) -> (list any)
-    (if (or (null xs) (not (f64= (car (car xs)) s0)))
+    (if (or (null xs) (and (fx> cnt 0) (not (f64= (car (car xs)) s0))))
       (list cnt gp xs)
       (consume-tie-group (cdr xs) s0 (fx+ cnt 1)
                          (if (f64> (cdr (car xs)) 0.5) (fx+ gp 1) gp))))
