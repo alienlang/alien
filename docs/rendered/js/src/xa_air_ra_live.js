@@ -2261,7 +2261,8 @@ function xaAirRaIvWalkInstFull(minsts, i, n, blkStart, bid, idMap, astk, stP, sp
 
 /**
  * Fused single-dispatch hint classification for a single-def instruction: 4 for pure re-typing copies (when 1 use),
- * 1 for x86-64 unary in-place ops, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
+ * 1 for `l.fix.word` (a move or an in-place tag mask on both targets) and x86-64 unary in-place ops, the AArch64
+ * preferences of xa-air-ra-a64-hint-kind, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
  */
 function xaAirRaOpHintKind(op, x64P, oneUseP) {
   const n = al_len(op);
@@ -2275,8 +2276,10 @@ function xaAirRaOpHintKind(op, x64P, oneUseP) {
         ((c === 105n) && al_equal(op, "l.i64.to.ptr")) ||
         ((c === 112n) && al_equal(op, "l.ptr.to.i64"))))) {
       return 4n;
+    } else if ((al_truthy(oneUseP) && (c === 102n) && al_equal(op, "l.fix.word"))) {
+      return 1n;
     } else if ((!al_truthy(x64P))) {
-      return 0n;
+      return xaAirRaA64HintKind(op, c);
     } else if ((c === 97n)) {
       if ((al_equal(op, "l.add") || al_equal(op, "l.and"))) {
         return 2n;

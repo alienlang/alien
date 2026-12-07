@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 255 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1663,107 +1663,6 @@ pub fn xa_air_ra_prefer_entry_params(ivs: Val, mfn: Val, target: Val) -> Val {
     }
 }
 
-/// Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
-/// into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
-/// partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
-/// never meets the parameter's ranges); -1 when none qualifies.
-pub fn xa_air_ra_lx_partner(iv: Val, cmask: Val, active: Val, rs: Val, s: Val, cm: Val, loc_map: Val, idx_m: Val) -> Val {
-    let ein = xa_air_ra_iv_ein(iv);
-    let eout = xa_air_ra_iv_eout(iv);
-    if (ein.is_none() && eout.is_none()) {
-        -1
-    } else {
-        let locs = if eout.is_none() {
-            xa_air_ra_lx_partner_idxs(ein, loc_map, idx_m, None)
-        } else {
-            xa_air_ra_lx_partner_idxs(eout, loc_map, idx_m, (if ein.is_none() { None } else { xa_air_ra_lx_partner_idxs(ein, loc_map, idx_m, None) }))
-        };
-        if locs.is_none() {
-            -1
-        } else {
-            let eligible = xa_air_ra_bm_andnot(cmask, cm);
-            if (eligible == 0) {
-                -1
-            } else if tail(locs).is_none() {
-                let i = head(locs);
-                if ((!((eligible & al_wrap((1 << (i & 63)))) == 0)) &&
-                    al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s)))) {
-                    i
-                } else {
-                    -1
-                }
-            } else {
-                let counts = if (nth(8, locs)).is_none() {
-                    locs
-                } else {
-                    {
-                        let a: Vec<i64> = vec![0; (active.len()) as usize]; // !unique
-                        xa_air_ra_lx_partner_hist(locs, a)
-                    }
-                };
-                xa_air_ra_lx_partner_best(reverse(locs), counts, eligible, active, rs, s, -1, 0)
-            }
-        }
-    }
-}
-
-/// Prepends the register indices of the partners `ps` held in registers to `acc`.
-pub fn xa_air_ra_lx_partner_idxs(ps: Val, loc_map: Val, idx_m: Val, acc: Val) -> Val {
-    if ps.is_none() {
-        acc
-    } else {
-        let l = loc_map.get(head(ps));
-        let i = (if stringp(l) { idx_m.get(l) } else { None });
-        xa_air_ra_lx_partner_idxs(tail(ps), loc_map, idx_m, (if i.is_none() { acc } else { cons(i, acc) }))
-    }
-}
-
-/// Number of occurrences of register index `x` in a short partner list.
-pub fn xa_air_ra_lx_count_eq(x: Val, xs: Val, k: Val) -> Val {
-    if xs.is_none() {
-        k
-    } else if (x == head(xs)) {
-        xa_air_ra_lx_count_eq(x, tail(xs), al_wrap((k + 1)))
-    } else {
-        xa_air_ra_lx_count_eq(x, tail(xs), k)
-    }
-}
-
-/// Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
-// local
-// !unique: counts: !i64-vec, -> !i64-vec
-fn xa_air_ra_lx_partner_hist(ps: Val, counts: Vec<i64>) -> Vec<i64> {
-    if ps.is_none() {
-        counts
-    } else {
-        let i = head(ps);
-        let n = al_vec_ref(counts, i);
-        xa_air_ra_lx_partner_hist(tail(ps), i64_vec_set(counts, i, al_wrap((n + 1))))
-    }
-}
-
-/// Visit only the first occurrence of each eligible register. A strict count comparison preserves
-/// the original edge order as the tie breaker, including when some candidate registers do not fit.
-pub fn xa_air_ra_lx_partner_best(ps: Val, all: Val, eligible: Val, active: Val, rs: Val, s: Val, best: Val, best_k: Val) -> Val {
-    if (ps.is_none() || (eligible == 0)) {
-        best
-    } else {
-        let i = head(ps);
-        let bit = al_wrap((1 << (i & 63)));
-        if ((eligible & bit) == 0) {
-            xa_air_ra_lx_partner_best(tail(ps), all, eligible, active, rs, s, best, best_k)
-        } else {
-            let k = (if pairp(all) { xa_air_ra_lx_count_eq(i, all, 0) } else { al_vec_ref(all, i) });
-            let rest_mask = al_wrap((eligible - bit));
-            if ((k > best_k) && al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s)))) {
-                xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, i, k)
-            } else {
-                xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, best, best_k)
-            }
-        }
-    }
-}
-
 /// Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
 /// caller-mask softv rp raw-copied)`: the register numbering of `target`, the clobber structure's call/default-safepoint
 /// vector, its explicit clobbers as position -> register mask (nil when none, or when `masks-p`: every record carries its
@@ -2223,7 +2122,8 @@ pub fn xa_air_ra_lx_step_hints(iv: Val, s: Val, rs: Val, cm: Val, cands: Val, cm
     let idx_m = cx[5];
     let tied = iv[7];
     let tloc = (if tied.is_none() { None } else { loc_map.get(tied) });
-    let ti = (if stringp(tloc) { xa_air_ra_lx_cand_idx(tloc, idx_m, cmask) } else { -1 });
+    let pf = xa_air_ra_lx_partner_pre(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx);
+    let ti = (if ((pf < 0) && stringp(tloc)) { xa_air_ra_lx_cand_idx(tloc, idx_m, cmask) } else { -1 });
     if ((ti >= 0) &&
         ((cm & al_wrap((1 << (ti & 63)))) == 0) &&
         al_truthy(&({
@@ -2232,7 +2132,7 @@ pub fn xa_air_ra_lx_step_hints(iv: Val, s: Val, rs: Val, cm: Val, cands: Val, cm
         }))) {
         xa_air_ra_lx_assign(iv, rs, ti, al_vec_ref(names, ti), st)
     } else {
-        let t2 = xa_air_ra_iv_tied2(iv);
+        let t2 = (if (pf >= 0) { None } else { xa_air_ra_iv_tied2(iv) });
         let t2loc = (if t2.is_none() { None } else { loc_map.get(t2) });
         let t2i = (if stringp(t2loc) { xa_air_ra_lx_cand_idx(t2loc, idx_m, cmask) } else { -1 });
         if ((t2i >= 0) &&
@@ -2251,17 +2151,18 @@ pub fn xa_air_ra_lx_step_rest(iv: Val, s: Val, rs: Val, cm: Val, cands: Val, cma
     let active = st[1];
     let names = cx[4];
     let idx_m = cx[5];
-    let pp = xa_air_ra_lx_partner(iv, cmask, active, rs, s, cm, st[0], idx_m);
+    let pp = xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, st[0], idx_m, cx);
     if (pp >= 0) {
         xa_air_ra_lx_assign(iv, rs, pp, al_vec_ref(names, pp), st)
     } else {
-        let pf = xa_air_ra_lx_cand_idx(iv[10], idx_m, cmask);
+        let cp = xa_air_ra_lx_chain_partner(iv, cmask, active, rs, s, cm, st[0], idx_m, cx);
+        let pf = (if (cp >= 0) { cp } else { xa_air_ra_lx_cand_idx(iv[10], idx_m, cmask) });
         if ((pf >= 0) &&
             ((cm & al_wrap((1 << (pf & 63)))) == 0) &&
             al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, pf), rs, s)))) {
             xa_air_ra_lx_assign(iv, rs, pf, al_vec_ref(names, pf), st)
         } else {
-            let r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0]);
+            let r = xa_air_ra_lx_pick_free_cs(cands, active, rs, s, cm, cx, st, iv[0]);
             let rl = (if (r >= 0) { None } else { xa_air_ra_lx_relocate(iv, rs, s, cm, cands, cx, st) });
             if (r >= 0) {
                 xa_air_ra_lx_assign(iv, rs, r, al_vec_ref(names, r), st)
@@ -3744,7 +3645,14 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
                 )
             );
             let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
-            let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs), xa_air_ra_lx_init_st(target, vec![sym("lazy"), order, mfn[3], mfn[2]]));
+            let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_loop_cx(
+                xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs),
+                target,
+                order,
+                mfn[3],
+                mfn[2].len(),
+                sorted_ivs
+            ), xa_air_ra_lx_init_st(target, vec![sym("lazy"), order, mfn[3], mfn[2]]));
             let homes = xa_air_ra_lx_spill_homes(st, allow_gc_p);
             xa_air_ra_finalize_frame_and_res_live(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4], live_in)
         }
@@ -3787,12 +3695,16 @@ pub fn xa_air_ra_remat_scan_insts(insts: Val, i: i64, n: i64, tname: Val, defs: 
         let args = xa_air_inst_args(ins);
         let pinned = (op == "h.refine");
         let bad1 = xa_air_ra_remat_mark_bad(xa_air_ra_remat_fact_vars(xa_air_inst_facts(ins), None), (if al_truthy(&(pinned)) { xa_air_ra_remat_arg_vars(args, None) } else { None }), bad);
-        let cand = if (op == "h.const") {
-            if pairp(dsts) {
-                if tail(dsts).is_none() {
-                    if ((nth(1, head(dsts))).to_string() == "val") {
-                        if pairp(args) {
-                            (if tail(args).is_none() { xa_air_ra_remat_imm_p(head(args), tname) } else { None })
+        let cand = al_or(
+            if (op == "h.const") {
+                if pairp(dsts) {
+                    if tail(dsts).is_none() {
+                        if ((nth(1, head(dsts))).to_string() == "val") {
+                            if pairp(args) {
+                                (if tail(args).is_none() { xa_air_ra_remat_imm_p(head(args), tname) } else { None })
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -3804,10 +3716,9 @@ pub fn xa_air_ra_remat_scan_insts(insts: Val, i: i64, n: i64, tname: Val, defs: 
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            },
+            || xa_air_ra_remat_f64_p(op, dsts, args, tname)
+        );
         let dn = (if al_truthy(&(cand)) { nth(0, head(dsts)) } else { None });
         xa_air_ra_remat_scan_insts(insts, al_wrap((i + 1)), n, tname, (if (al_truthy(&(cand)) && (!defs.contains_key(dn))) { map_put(defs, dn, ins) } else { defs }), (if (al_truthy(&(cand)) && defs.contains_key(dn)) { map_put(bad1, dn, true) } else { bad1 }))
     }
@@ -3922,8 +3833,8 @@ pub fn xa_air_ra_remat_clones(vns: Val, split: Val, defs: Val, valtbl: Val, take
         let ci = defs.get(vn);
         let nn = xa_air_ra_remat_fresh(vn, 0, valtbl, taken);
         let clone = xa_air_mk_inst(
-            vec![vec![nn, "val"]],
-            "h.const",
+            vec![vec![nn, nth(1, head(xa_air_inst_dsts(ci)))]],
+            xa_air_inst_op(ci),
             xa_air_inst_args(ci),
             xa_air_inst_facts(ci),
             xa_air_inst_src(ci),
@@ -4066,11 +3977,11 @@ pub fn xa_air_ra_remat_vregs_per_slot() -> i64 {
     48
 }
 
-/// True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be).
+/// True when some `val` or `f64` vreg was given a stack slot (the only kinds a rematerializable constant can be).
 pub fn xa_air_ra_remat_any_val_slot_p(vregs: Val, i: i64, n: i64, loc_map: Val) -> Val {
     if (i >= n) {
         None
-    } else if (((al_vec_ref(vregs, i))[2] == "val") &&
+    } else if ((((al_vec_ref(vregs, i))[2] == "val") || ((al_vec_ref(vregs, i))[2] == "f64")) &&
         al_truthy(&(xa_air_ra_any_slot_p(loc_map.get((al_vec_ref(vregs, i))[0]))))) {
         true
     } else {
@@ -4183,7 +4094,8 @@ pub fn xa_air_ra_remat_sp_split(blocks: Val, b: i64, nb: i64, defpos: Val, total
 }
 
 /// Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
-/// its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+/// its uses (where it would otherwise occupy a root register or a GC slot; for an `f64` constant only on x86-64, which
+/// has no callee-saved FP register, xa-air-ra-remat-presplit-keep), so the common case needs no second
 /// allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
 /// unchanged when neither applies.
 pub fn xa_air_ra_remat_presplit(air_fn0: Val, target: Val) -> Val {
@@ -4195,7 +4107,11 @@ pub fn xa_air_ra_remat_presplit(air_fn0: Val, target: Val) -> Val {
         air_fn
     } else {
         let p1 = xa_air_ra_remat_sp_scan(blocks, 0, nb, nth(0, sc), HashMap::new(), HashMap::new());
-        let split = xa_air_ra_remat_sp_split(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), HashMap::new());
+        let split = xa_air_ra_remat_presplit_keep(
+            xa_air_ra_remat_sp_split(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), HashMap::new()),
+            nth(0, sc),
+            target
+        );
         if (split.len() == 0) {
             air_fn
         } else {
