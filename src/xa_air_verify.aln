@@ -2133,6 +2133,85 @@
       ((and (fx>= (len cname) 5) (equal (sub cname 0 5) "rt_b_")) t)
       (t nil))))
 
+;; Checks a tail call's `(attr ret-guard K)`: `rt_tail_guard` checks and returns one tagged value, so K must be a known
+;; guard kind and the caller must return exactly one `val` (not var-results).
+(def xa-air-v-check-tailcall-rg (rk opstr fn-map fn-rets fn-name blk-name src errs)
+  (let* ((cur-fn (xa-sb-get-val fn-name fn-map))
+         (vr-p (if (null cur-fn) nil (xa-air-v-has-attr-p (xa-air-fn-attrs cur-fn) "var-results"))))
+    (cond
+      ((not (xa-air-v-ret-guard-kind-valid-p rk))
+       (xa-air-v-push-err errs fn-name blk-name src (cat "Invalid ret-guard kind on " opstr)))
+      ((or vr-p (not (and (pairp fn-rets) (null (cdr fn-rets)) (xa-air-v-type-is-p (car fn-rets) "val"))))
+       (xa-air-v-push-err errs fn-name blk-name src (cat opstr " ret-guard requires single val return signature")))
+      (t errs))))
+
+;; Checks that the results `cre-ts` of an unguarded tail callee `cname` (a module function) are results the caller can
+;; hand back unchanged: identical types, or no more `val`s than an all-`val` caller returns.
+(def xa-air-v-check-tailcall-rets (cname cre-ts fn-rets fn-name blk-name src opstr errs)
+  (if (and (xa-air-v-all-val-types-p cre-ts) (xa-air-v-all-val-types-p fn-rets) (fx<= (xa-list-len cre-ts) (xa-list-len fn-rets)))
+    errs
+    (xa-air-v-check-type-lists-match cre-ts fn-rets 0 cname fn-name blk-name src opstr errs)))
+
+;; Checks a direct `tailcall`/`tailcall.u` to module function `callee`: its parameter types, and results the caller can
+;; hand back unchanged (xa-air-v-check-tailcall-rets; all `val` behind a `ret-guard`).
+(def xa-air-v-check-tailcall-direct (cname callee args rg-a valtbl fn-rets fn-name blk-name src opstr errs)
+  (let ((eb (xa-air-v-check-call-sig-args (cdr args) (xa-air-fn-params callee) 0
+              cname valtbl fn-name blk-name src opstr errs))
+        (cre-ts (xa-air-fn-rets callee)))
+    (cond
+      ((not (null rg-a))
+       (if (xa-air-v-all-val-types-p cre-ts)
+         eb
+         (xa-air-v-push-err eb fn-name blk-name src (xa-cat4 opstr " to " cname " ret-guard callee must return val results"))))
+      (t (xa-air-v-check-tailcall-rets cname cre-ts fn-rets fn-name blk-name src opstr eb)))))
+
+;; True when the `tailcall.rt` target `cname` outside the module is a runtime routine returning tagged values: a closure
+;; dispatcher or an `rt_b_*` builtin other than `rt_b_error`, which never returns.
+(def xa-air-v-rt-tagged-val-name-p (cname)
+  (and (stringp cname) (not (equal cname "rt_b_error"))
+       (or (equal cname "rt_call_clo") (equal cname "rt_call_clo_vec")
+           (and (fx>= (len cname) 5) (equal (sub cname 0 5) "rt_b_")))))
+
+;; Error text for a closure or tagged-`val` runtime tail call from a caller whose results are not one or more `val`s.
+(def xa-air-v-tailcall-val-ret-msg (head fn-rets)
+  (cat head (if (null fn-rets) " requires an all-val caller return signature (the caller returns no values)"
+                " requires an all-val caller return signature")))
+
+;; Verifies a tail-call terminator: its TC extra arguments, its `ret-guard`, a direct or module-defined `tailcall.rt`
+;; callee's signature, and the caller's results for a closure or tagged-`val` runtime target: the caller hands them back
+;; unchanged, so its results must be one or more `val`s (not an unboxed `f64`, not none).
+(def xa-air-v-check-tailcall-term (term opstr args valtbl fn-map fn-rets fn-name blk-name src errs)
+  (let* ((xargs (cond
+                  ((equal opstr "tailcall.rt")
+                   (if (and (equal (xa-air-v-callee-name args) "rt_b_funcall") (pairp args) (pairp (cdr args)))
+                     (cdr (cdr args))
+                     nil))
+                  ((pairp args) (cdr args))
+                  (t nil)))
+         (exqw (if (null xargs) 0 (xa-air-v-extra-qwords-ops xargs valtbl 0 0 0)))
+         (ea0 (xa-air-v-check-extra-args exqw opstr fn-name blk-name src errs))
+         (rg-a (xa-air-v-get-attr (xa-air-term-attrs term) "ret-guard"))
+         (ea (if (null rg-a) ea0 (xa-air-v-check-tailcall-rg (cdr rg-a) opstr fn-map fn-rets fn-name blk-name src ea0)))
+         (cname (xa-air-v-callee-name args))
+         (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
+    (cond
+      ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+       (if (null callee)
+         ea
+         (xa-air-v-check-tailcall-direct cname callee args rg-a valtbl fn-rets fn-name blk-name src opstr ea)))
+      ((and (equal opstr "tailcall.rt") (not (null rg-a)))
+       (if (xa-air-v-rt-returns-val-p cname fn-map)
+         ea
+         (xa-air-v-push-err ea fn-name blk-name src (cat "tailcall.rt ret-guard target must return tagged val: " (str cname)))))
+      ((and (equal opstr "tailcall.rt") (not (null callee)))
+       (xa-air-v-check-tailcall-rets cname (xa-air-fn-rets callee) fn-rets fn-name blk-name src opstr ea))
+      ((or (not (null rg-a)) (and (pairp fn-rets) (xa-air-v-all-val-types-p fn-rets))) ea)
+      ((equal opstr "tailcall.clo")
+       (xa-air-v-push-err ea fn-name blk-name src (xa-air-v-tailcall-val-ret-msg "tailcall.clo" fn-rets)))
+      ((and (equal opstr "tailcall.rt") (xa-air-v-rt-tagged-val-name-p cname))
+       (xa-air-v-push-err ea fn-name blk-name src (xa-air-v-tailcall-val-ret-msg (cat "tailcall.rt to " cname) fn-rets)))
+      (t ea))))
+
 ;; Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
 (def xa-air-v-check-term-struct (term blocks blkidx valtbl data-map fn-map fn-rets fn-name blk-name errs)
   (if (null term)
@@ -2214,58 +2293,7 @@
                  ((equal opstr "trap")
                   (xa-air-v-check-trap-term args fn-name blk-name src e2))
                  ((xa-air-v-tailcall-op-p opstr)
-                  (let* ((xargs (cond
-                                  ((equal opstr "tailcall.rt")
-                                   (if (and (equal (xa-air-v-callee-name args) "rt_b_funcall")
-                                            (pairp args) (pairp (cdr args)))
-                                     (cdr (cdr args))
-                                     nil))
-                                  ((pairp args) (cdr args))
-                                  (t nil)))
-                         (exqw (if (null xargs) 0 (xa-air-v-extra-qwords-ops xargs valtbl 0 0 0)))
-                         (ea0 (xa-air-v-check-extra-args exqw opstr fn-name blk-name src e2))
-                         (rg-a (xa-air-v-get-attr (xa-air-term-attrs term) "ret-guard"))
-                         (ea (if (null rg-a)
-                               ea0
-                               (let* ((rk (cdr rg-a))
-                                      (cur-fn (xa-sb-get-val fn-name fn-map))
-                                      (vr-p (if (null cur-fn) nil (xa-air-v-has-attr-p (xa-air-fn-attrs cur-fn) "var-results"))))
-                                 (cond
-                                   ((not (xa-air-v-ret-guard-kind-valid-p rk))
-                                    (xa-air-v-push-err ea0 fn-name blk-name src
-                                      (cat "Invalid ret-guard kind on " opstr)))
-                                   ((or vr-p (not (and (pairp fn-rets) (null (cdr fn-rets))
-                                                       (xa-air-v-type-is-p (car fn-rets) "val"))))
-                                    (xa-air-v-push-err ea0 fn-name blk-name src
-                                      (cat opstr " ret-guard requires single val return signature")))
-                                   (t ea0))))))
-                    (cond
-                      ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
-                       (let* ((cname (xa-air-v-callee-name args))
-                              (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
-                         (if (null callee)
-                           ea
-                           (let ((eb (xa-air-v-check-call-sig-args (cdr args) (xa-air-fn-params callee) 0
-                                       cname valtbl fn-name blk-name src opstr ea)))
-                             (if (not (null rg-a))
-                               (if (xa-air-v-all-val-types-p (xa-air-fn-rets callee))
-                                 eb
-                                 (xa-air-v-push-err eb fn-name blk-name src
-                                   (xa-cat4 opstr " to " cname " ret-guard callee must return val results")))
-                               (let ((cre-ts (xa-air-fn-rets callee)))
-                                 (if (and (xa-air-v-all-val-types-p cre-ts)
-                                          (xa-air-v-all-val-types-p fn-rets)
-                                          (fx<= (xa-list-len cre-ts) (xa-list-len fn-rets)))
-                                   eb
-                                   (xa-air-v-check-type-lists-match cre-ts fn-rets 0
-                                     cname fn-name blk-name src opstr eb))))))))
-                      ((and (equal opstr "tailcall.rt") (not (null rg-a)))
-                       (let ((cname (xa-air-v-callee-name args)))
-                         (if (xa-air-v-rt-returns-val-p cname fn-map)
-                           ea
-                           (xa-air-v-push-err ea fn-name blk-name src
-                             (cat "tailcall.rt ret-guard target must return tagged val: " (str cname))))))
-                      (t ea))))
+                  (xa-air-v-check-tailcall-term term opstr args valtbl fn-map fn-rets fn-name blk-name src e2))
                  (t e2))))
       e3)))
 

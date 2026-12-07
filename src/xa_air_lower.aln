@@ -2707,12 +2707,15 @@
 
 ;; Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
 ;; `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation, which `(pid M)` normalizes into),
-;; or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard).
+;; or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard, and
+;; any raw `f64` return, whose caller reads an FP register that no tagged-`val` tail callee writes).
 (def xa-air-l-tail-retguard-kind (st)
   (let ((rcnt (xa-air-l-st-retcnt st))
         (rguards (xa-air-l-st-retguards st)))
     (cond
       ((and (fx< rcnt 0) (null rguards)) nil)
+      ;; Closure, `funcall` and `apply` targets return a tagged `val`: call them, check, unbox, then `ret`.
+      ((equal (xa-air-l-rcc-cur-rty st) "f64") 'unsupported)
       ((fx= rcnt 1)
        (cond
          ((null rguards) "any")

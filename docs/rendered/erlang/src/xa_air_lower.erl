@@ -4824,34 +4824,38 @@ xa_air_l_apply_retguards_loop(Rvars, Rguards, St, Acc) ->
 
 %% Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
 %% `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation, which `(pid M)` normalizes into),
-%% or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard).
+%% or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard, and
+%% any raw `f64` return, whose caller reads an FP register that no tagged-`val` tail callee writes).
 xa_air_l_tail_retguard_kind(St) ->
     Rcnt = xa_air_l_st_retcnt(St),
     Rguards = xa_air_l_st_retguards(St),
     case ((Rcnt < 0) andalso (Rguards =:= nil orelse Rguards =:= [])) of
         true -> nil;
-        false -> case (Rcnt =:= 1) of
-            true -> case (Rguards =:= nil orelse Rguards =:= []) of
-                true -> "any";
-                false -> case al_null(al_cdr(Rguards)) of
-                    true -> G0 = al_car(Rguards),
-                    case (G0 =:= nil orelse G0 =:= []) of
-                        true -> "any";
-                        false -> case (G0 =:= "strbuf") of
-                            true -> unsupported;
-                            false -> case al_truthy(xa_air_l_gk_int_p(G0)) of
+        false -> case (xa_air_l_rcc_cur_rty(St) =:= "f64") of
+            true -> unsupported;
+            false -> case (Rcnt =:= 1) of
+                true -> case (Rguards =:= nil orelse Rguards =:= []) of
+                    true -> "any";
+                    false -> case al_null(al_cdr(Rguards)) of
+                        true -> G0 = al_car(Rguards),
+                        case (G0 =:= nil orelse G0 =:= []) of
+                            true -> "any";
+                            false -> case (G0 =:= "strbuf") of
                                 true -> unsupported;
-                                false -> case is_list(G0) of
-                                    true -> G0;
-                                    false -> unsupported
+                                false -> case al_truthy(xa_air_l_gk_int_p(G0)) of
+                                    true -> unsupported;
+                                    false -> case is_list(G0) of
+                                        true -> G0;
+                                        false -> unsupported
+                                    end
                                 end
                             end
-                        end
-                    end;
-                    false -> unsupported
-                end
-            end;
-            false -> unsupported
+                        end;
+                        false -> unsupported
+                    end
+                end;
+                false -> unsupported
+            end
         end
     end.
 

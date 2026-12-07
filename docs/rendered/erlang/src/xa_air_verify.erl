@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 106 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_v_check_facts_list/6, xa_air_v_check_fn_params/4, xa_air_v_check_fn_rets/4, xa_air_v_fact_set_eq_loop/2, xa_air_v_facts_eq_p/2, xa_air_v_check_entry_params_loop/6, xa_air_v_check_valtbl_entries/5, xa_air_v_check_edge_args/11, xa_air_v_all_val_params_p/1, xa_air_v_check_blkref/10, xa_air_v_check_op_list/10, xa_air_v_unique_alloc_op_p/1, xa_air_v_unique_alloc_rt_p/1, xa_air_v_fbip_rt_p/1, xa_air_v_reuse_attr_p/1, xa_air_v_unique_alloc_inst_p/3, xa_air_v_unique_def_ok_p/2, xa_air_v_check_unique_const_valtbl_blks/5, xa_air_v_check_unique_const_valtbl/4, xa_air_v_mem_op_p/1, xa_air_v_mem_operands/1, xa_air_v_offset_window/3, xa_air_v_check_const_offset/8, xa_air_v_tc_slot_name/1, xa_air_v_check_tc_idx/10, xa_air_v_ptr_mem_load_op_p/1, xa_air_v_ptr_mem_store_op_p/1, xa_air_v_last_arg/1, xa_air_v_any_ptr_dst_p/1, xa_air_v_check_ptr_mem/9, xa_air_v_check_tc_op/9, xa_air_v_atomic_ord_bad_p/2, xa_air_v_atomic_off_op/2, xa_air_v_atomic_needs_ord_p/1, xa_air_v_val_tag_num/3, xa_air_v_explicit_ord/3, xa_air_v_io_fence_ord/2, xa_air_v_ord_attr_count/1, xa_air_v_check_atomic/10, xa_air_v_check_all_args_type/8, xa_air_v_check_all_args_raw_int/7, xa_air_v_check_all_args_int_or_ptr/7, xa_air_v_check_call_sig_args/10, xa_air_v_check_call_sig_rets/9, xa_air_v_check_type_lists_match/9, xa_air_v_check_all_args_i64_or_ptr/7, xa_air_v_known_sys_p/1, xa_air_v_op_immutable_p/3, xa_air_v_typing_mem_op_p/1, xa_air_v_check_inst_typing_mem/9, xa_air_v_typing_conv_op_p/1, xa_air_v_check_inst_typing_conv/9, xa_air_v_typing_cmp_op_p/1, xa_air_v_check_inst_typing_cmp/9, xa_air_v_typing_h_op_p/1, xa_air_v_check_inst_typing_h/9, xa_air_v_typing_vec_a_op_p/1, xa_air_v_check_inst_typing_vec_a/9, xa_air_v_typing_vec_b_op_p/1, xa_air_v_check_inst_typing_vec_b/9, xa_air_v_typing_misc_op_p/1, xa_air_v_check_inst_typing_misc/9, xa_air_v_typing_sys_op_p/1, xa_air_v_check_inst_typing_sys/9, xa_air_v_check_inst_typing/9, xa_air_v_check_ext_args/9, xa_air_v_check_ext_call/8, xa_air_v_check_inst_types_call_ext_hook/8, xa_air_v_check_ret_types/9, xa_air_v_check_trap_term/5, xa_air_v_check_switch_arms/6, xa_air_v_params_feat_mask/3, xa_air_v_reg_check_blk_params/8, xa_air_v_reg_check_dsts/10, xa_air_v_check_unique_const_dsts/6, xa_air_v_check_unique_nonalloc_dsts/7, xa_air_v_check_insts_struct/16, xa_air_v_all_val_types_p/1, xa_air_v_ret_guard_kind_valid_p/1, xa_air_v_rt_returns_val_p/2, xa_air_v_check_term_struct/10, xa_air_v_check_blks_struct/13, xa_air_v_caps_to_mask/6, xa_air_v_check_req_cap_list/7, xa_air_v_check_cap_allowed/7, xa_air_v_check_attr_caps/8, xa_air_v_check_op_caps_eff/11, xa_air_v_caps_eff_insts/10, xa_air_v_caps_eff_blks/9, xa_air_v_has_back_edge_succs/3, xa_air_v_has_back_edge_p/3, xa_air_v_check_caps_and_effects/8, xa_air_v_verify_fn_opts/5, xa_air_verify_fn/3, xa_air_v_build_data_map_opts/4, xa_air_v_build_data_map/3, xa_air_v_build_fn_map/3, xa_air_v_reserved_entry_lbl_p/1, xa_air_v_check_entry_names_loop/5, xa_air_v_check_fn_entry_aliases/5, xa_air_v_check_all_entry_aliases/4, xa_air_v_verify_funcs_loop/6, xa_air_verify_mod_opts/2, xa_air_verify_mod/1, xa_air_verify_str/1, xa_air_verify_str_priv/1]).
+-export([xa_air_v_check_facts_list/6, xa_air_v_check_fn_params/4, xa_air_v_check_fn_rets/4, xa_air_v_fact_set_eq_loop/2, xa_air_v_facts_eq_p/2, xa_air_v_check_entry_params_loop/6, xa_air_v_check_valtbl_entries/5, xa_air_v_check_edge_args/11, xa_air_v_all_val_params_p/1, xa_air_v_check_blkref/10, xa_air_v_check_op_list/10, xa_air_v_unique_alloc_op_p/1, xa_air_v_unique_alloc_rt_p/1, xa_air_v_fbip_rt_p/1, xa_air_v_reuse_attr_p/1, xa_air_v_unique_alloc_inst_p/3, xa_air_v_unique_def_ok_p/2, xa_air_v_check_unique_const_valtbl_blks/5, xa_air_v_check_unique_const_valtbl/4, xa_air_v_mem_op_p/1, xa_air_v_mem_operands/1, xa_air_v_offset_window/3, xa_air_v_check_const_offset/8, xa_air_v_tc_slot_name/1, xa_air_v_check_tc_idx/10, xa_air_v_ptr_mem_load_op_p/1, xa_air_v_ptr_mem_store_op_p/1, xa_air_v_last_arg/1, xa_air_v_any_ptr_dst_p/1, xa_air_v_check_ptr_mem/9, xa_air_v_check_tc_op/9, xa_air_v_atomic_ord_bad_p/2, xa_air_v_atomic_off_op/2, xa_air_v_atomic_needs_ord_p/1, xa_air_v_val_tag_num/3, xa_air_v_explicit_ord/3, xa_air_v_io_fence_ord/2, xa_air_v_ord_attr_count/1, xa_air_v_check_atomic/10, xa_air_v_check_all_args_type/8, xa_air_v_check_all_args_raw_int/7, xa_air_v_check_all_args_int_or_ptr/7, xa_air_v_check_call_sig_args/10, xa_air_v_check_call_sig_rets/9, xa_air_v_check_type_lists_match/9, xa_air_v_check_all_args_i64_or_ptr/7, xa_air_v_known_sys_p/1, xa_air_v_op_immutable_p/3, xa_air_v_typing_mem_op_p/1, xa_air_v_check_inst_typing_mem/9, xa_air_v_typing_conv_op_p/1, xa_air_v_check_inst_typing_conv/9, xa_air_v_typing_cmp_op_p/1, xa_air_v_check_inst_typing_cmp/9, xa_air_v_typing_h_op_p/1, xa_air_v_check_inst_typing_h/9, xa_air_v_typing_vec_a_op_p/1, xa_air_v_check_inst_typing_vec_a/9, xa_air_v_typing_vec_b_op_p/1, xa_air_v_check_inst_typing_vec_b/9, xa_air_v_typing_misc_op_p/1, xa_air_v_check_inst_typing_misc/9, xa_air_v_typing_sys_op_p/1, xa_air_v_check_inst_typing_sys/9, xa_air_v_check_inst_typing/9, xa_air_v_check_ext_args/9, xa_air_v_check_ext_call/8, xa_air_v_check_inst_types_call_ext_hook/8, xa_air_v_check_ret_types/9, xa_air_v_check_trap_term/5, xa_air_v_check_switch_arms/6, xa_air_v_params_feat_mask/3, xa_air_v_reg_check_blk_params/8, xa_air_v_reg_check_dsts/10, xa_air_v_check_unique_const_dsts/6, xa_air_v_check_unique_nonalloc_dsts/7, xa_air_v_check_insts_struct/16, xa_air_v_all_val_types_p/1, xa_air_v_ret_guard_kind_valid_p/1, xa_air_v_rt_returns_val_p/2, xa_air_v_check_tailcall_rg/8, xa_air_v_check_tailcall_rets/8, xa_air_v_check_tailcall_direct/11, xa_air_v_rt_tagged_val_name_p/1, xa_air_v_tailcall_val_ret_msg/2, xa_air_v_check_tailcall_term/10, xa_air_v_check_term_struct/10, xa_air_v_check_blks_struct/13, xa_air_v_caps_to_mask/6, xa_air_v_check_req_cap_list/7, xa_air_v_check_cap_allowed/7, xa_air_v_check_attr_caps/8, xa_air_v_check_op_caps_eff/11, xa_air_v_caps_eff_insts/10, xa_air_v_caps_eff_blks/9, xa_air_v_has_back_edge_succs/3, xa_air_v_has_back_edge_p/3, xa_air_v_check_caps_and_effects/8, xa_air_v_verify_fn_opts/5, xa_air_verify_fn/3, xa_air_v_build_data_map_opts/4, xa_air_v_build_data_map/3, xa_air_v_build_fn_map/3, xa_air_v_reserved_entry_lbl_p/1, xa_air_v_check_entry_names_loop/5, xa_air_v_check_fn_entry_aliases/5, xa_air_v_check_all_entry_aliases/4, xa_air_v_verify_funcs_loop/6, xa_air_verify_mod_opts/2, xa_air_verify_mod/1, xa_air_verify_str/1, xa_air_verify_str_priv/1]).
 
 %% Validates every refinement fact in a list against xa-air-fact-valid-p, recording verifier errors.
 xa_air_v_check_facts_list(Facts, FnName, BlkName, Src, Ctx, Errs) ->
@@ -4374,6 +4374,172 @@ xa_air_v_rt_returns_val_p(Cname, FnMap) ->
         end
     end.
 
+%% Checks a tail call's `(attr ret-guard K)`: `rt_tail_guard` checks and returns one tagged value, so K must be a known
+%% guard kind and the caller must return exactly one `val` (not var-results).
+xa_air_v_check_tailcall_rg(Rk, Opstr, FnMap, FnRets, FnName, BlkName, Src, Errs) ->
+    CurFn = xa_sb_get_val(FnName, FnMap),
+    VrP = case (CurFn =:= nil orelse CurFn =:= []) of
+        true -> nil;
+        false -> xa_air_v_has_attr_p(xa_air_fn_attrs(CurFn), "var-results")
+    end,
+    case (not al_truthy(xa_air_v_ret_guard_kind_valid_p(Rk))) of
+        true -> xa_air_v_push_err(Errs, FnName, BlkName, Src, ("Invalid ret-guard kind on " ++ Opstr));
+        false -> case (al_truthy(VrP) orelse
+            (not ((is_list(FnRets) andalso FnRets =/= []) andalso
+                al_null(al_cdr(FnRets)) andalso
+                al_truthy(xa_air_v_type_is_p(al_car(FnRets), "val"))))) of
+            true -> xa_air_v_push_err(
+                Errs,
+                FnName,
+                BlkName,
+                Src,
+                (Opstr ++ " ret-guard requires single val return signature")
+            );
+            false -> Errs
+        end
+    end.
+
+%% Checks that the results `cre-ts` of an unguarded tail callee `cname` (a module function) are results the caller can
+%% hand back unchanged: identical types, or no more `val`s than an all-`val` caller returns.
+xa_air_v_check_tailcall_rets(Cname, CreTs, FnRets, FnName, BlkName, Src, Opstr, Errs) ->
+    case (al_truthy(xa_air_v_all_val_types_p(CreTs)) andalso
+        al_truthy(xa_air_v_all_val_types_p(FnRets)) andalso
+        (xa_list_len(CreTs) =< xa_list_len(FnRets))) of
+        true -> Errs;
+        false -> xa_air_v_check_type_lists_match(CreTs, FnRets, 0, Cname, FnName, BlkName, Src, Opstr, Errs)
+    end.
+
+%% Checks a direct `tailcall`/`tailcall.u` to module function `callee`: its parameter types, and results the caller can
+%% hand back unchanged (xa-air-v-check-tailcall-rets; all `val` behind a `ret-guard`).
+xa_air_v_check_tailcall_direct(Cname, Callee, Args, RgA, Valtbl, FnRets, FnName, BlkName, Src, Opstr, Errs) ->
+    Eb = xa_air_v_check_call_sig_args(
+        al_cdr(Args),
+        xa_air_fn_params(Callee),
+        0,
+        Cname,
+        Valtbl,
+        FnName,
+        BlkName,
+        Src,
+        Opstr,
+        Errs
+    ),
+    CreTs = xa_air_fn_rets(Callee),
+    case (not (RgA =:= nil orelse RgA =:= [])) of
+        true -> case al_truthy(xa_air_v_all_val_types_p(CreTs)) of
+            true -> Eb;
+            false ->
+                xa_air_v_push_err(
+                    Eb,
+                    FnName,
+                    BlkName,
+                    Src,
+                    xa_cat4(Opstr, " to ", Cname, " ret-guard callee must return val results")
+                )
+        end;
+        false -> xa_air_v_check_tailcall_rets(Cname, CreTs, FnRets, FnName, BlkName, Src, Opstr, Eb)
+    end.
+
+%% True when the `tailcall.rt` target `cname` outside the module is a runtime routine returning tagged values: a closure
+%% dispatcher or an `rt_b_*` builtin other than `rt_b_error`, which never returns.
+xa_air_v_rt_tagged_val_name_p(Cname) ->
+    (is_list(Cname) andalso
+        (not (Cname =:= "rt_b_error")) andalso
+        ((Cname =:= "rt_call_clo") orelse
+            (Cname =:= "rt_call_clo_vec") orelse
+            ((al_len(Cname) >= 5) andalso (al_sub(Cname, 0, 5) =:= "rt_b_")))).
+
+%% Error text for a closure or tagged-`val` runtime tail call from a caller whose results are not one or more `val`s.
+xa_air_v_tailcall_val_ret_msg(Head, FnRets) ->
+    (Head ++ case (FnRets =:= nil orelse FnRets =:= []) of
+    true -> " requires an all-val caller return signature (the caller returns no values)";
+    false -> " requires an all-val caller return signature"
+end).
+
+%% Verifies a tail-call terminator: its TC extra arguments, its `ret-guard`, a direct or module-defined `tailcall.rt`
+%% callee's signature, and the caller's results for a closure or tagged-`val` runtime target: the caller hands them back
+%% unchanged, so its results must be one or more `val`s (not an unboxed `f64`, not none).
+xa_air_v_check_tailcall_term(Term, Opstr, Args, Valtbl, FnMap, FnRets, FnName, BlkName, Src, Errs) ->
+    Xargs = case (Opstr =:= "tailcall.rt") of
+        true -> case ((xa_air_v_callee_name(Args) =:= "rt_b_funcall") andalso
+            (is_list(Args) andalso Args =/= []) andalso
+            al_pairp(al_cdr(Args))) of
+            true -> al_cdr(al_cdr(Args));
+            false -> nil
+        end;
+        false -> case (is_list(Args) andalso Args =/= []) of
+            true -> al_cdr(Args);
+            false -> nil
+        end
+    end,
+    Exqw = case (Xargs =:= nil orelse Xargs =:= []) of
+        true -> 0;
+        false -> xa_air_v_extra_qwords_ops(Xargs, Valtbl, 0, 0, 0)
+    end,
+    Ea0 = xa_air_v_check_extra_args(Exqw, Opstr, FnName, BlkName, Src, Errs),
+    RgA = xa_air_v_get_attr(xa_air_term_attrs(Term), "ret-guard"),
+    Ea = case (RgA =:= nil orelse RgA =:= []) of
+        true -> Ea0;
+        false -> xa_air_v_check_tailcall_rg(al_cdr(RgA), Opstr, FnMap, FnRets, FnName, BlkName, Src, Ea0)
+    end,
+    Cname = xa_air_v_callee_name(Args),
+    Callee = case (Cname =:= nil orelse Cname =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(Cname, FnMap)
+    end,
+    case ((Opstr =:= "tailcall") orelse (Opstr =:= "tailcall.u")) of
+        true -> case (Callee =:= nil orelse Callee =:= []) of
+            true -> Ea;
+            false ->
+                xa_air_v_check_tailcall_direct(
+                    Cname,
+                    Callee,
+                    Args,
+                    RgA,
+                    Valtbl,
+                    FnRets,
+                    FnName,
+                    BlkName,
+                    Src,
+                    Opstr,
+                    Ea
+                )
+        end;
+        false -> case ((Opstr =:= "tailcall.rt") andalso (not (RgA =:= nil orelse RgA =:= []))) of
+            true -> case al_truthy(xa_air_v_rt_returns_val_p(Cname, FnMap)) of
+                true -> Ea;
+                false ->
+                    xa_air_v_push_err(
+                        Ea,
+                        FnName,
+                        BlkName,
+                        Src,
+                        ("tailcall.rt ret-guard target must return tagged val: " ++ al_str(Cname))
+                    )
+            end;
+            false -> case ((Opstr =:= "tailcall.rt") andalso (not (Callee =:= nil orelse Callee =:= []))) of
+                true -> xa_air_v_check_tailcall_rets(Cname, xa_air_fn_rets(Callee), FnRets, FnName, BlkName, Src, Opstr, Ea);
+                false -> case ((not (RgA =:= nil orelse RgA =:= [])) orelse
+                    ((is_list(FnRets) andalso FnRets =/= []) andalso al_truthy(xa_air_v_all_val_types_p(FnRets)))) of
+                    true -> Ea;
+                    false -> case (Opstr =:= "tailcall.clo") of
+                        true -> xa_air_v_push_err(Ea, FnName, BlkName, Src, xa_air_v_tailcall_val_ret_msg("tailcall.clo", FnRets));
+                        false -> case ((Opstr =:= "tailcall.rt") andalso al_truthy(xa_air_v_rt_tagged_val_name_p(Cname))) of
+                            true -> xa_air_v_push_err(
+                                Ea,
+                                FnName,
+                                BlkName,
+                                Src,
+                                xa_air_v_tailcall_val_ret_msg(("tailcall.rt to " ++ Cname), FnRets)
+                            );
+                            false -> Ea
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
 xa_air_v_check_term_struct(Term, Blocks, Blkidx, Valtbl, DataMap, FnMap, FnRets, FnName, BlkName, Errs) ->
     case (Term =:= nil orelse Term =:= []) of
@@ -4511,110 +4677,7 @@ xa_air_v_check_term_struct(Term, Blocks, Blkidx, Valtbl, DataMap, FnMap, FnRets,
                                 false -> case (Opstr =:= "trap") of
                                     true -> xa_air_v_check_trap_term(Args, FnName, BlkName, Src, E2);
                                     false -> case al_truthy(xa_air_v_tailcall_op_p(Opstr)) of
-                                        true -> Xargs = case (Opstr =:= "tailcall.rt") of
-                                            true -> case ((xa_air_v_callee_name(Args) =:= "rt_b_funcall") andalso
-                                                (is_list(Args) andalso Args =/= []) andalso
-                                                al_pairp(al_cdr(Args))) of
-                                                true -> al_cdr(al_cdr(Args));
-                                                false -> nil
-                                            end;
-                                            false -> case (is_list(Args) andalso Args =/= []) of
-                                                true -> al_cdr(Args);
-                                                false -> nil
-                                            end
-                                        end,
-                                        Exqw = case (Xargs =:= nil orelse Xargs =:= []) of
-                                            true -> 0;
-                                            false -> xa_air_v_extra_qwords_ops(Xargs, Valtbl, 0, 0, 0)
-                                        end,
-                                        Ea0 = xa_air_v_check_extra_args(Exqw, Opstr, FnName, BlkName, Src, E2),
-                                        RgA = xa_air_v_get_attr(xa_air_term_attrs(Term), "ret-guard"),
-                                        Ea_5 = case (RgA =:= nil orelse RgA =:= []) of
-                                            true -> Ea0;
-                                            false ->
-                                                Rk = al_cdr(RgA),
-                                                CurFn = xa_sb_get_val(FnName, FnMap),
-                                                VrP = case (CurFn =:= nil orelse CurFn =:= []) of
-                                                    true -> nil;
-                                                    false -> xa_air_v_has_attr_p(xa_air_fn_attrs(CurFn), "var-results")
-                                                end,
-                                                case (not al_truthy(xa_air_v_ret_guard_kind_valid_p(Rk))) of
-                                                    true -> xa_air_v_push_err(Ea0, FnName, BlkName, Src, ("Invalid ret-guard kind on " ++ Opstr));
-                                                    false -> case (al_truthy(VrP) orelse
-                                                        (not ((is_list(FnRets) andalso FnRets =/= []) andalso
-                                                            al_null(al_cdr(FnRets)) andalso
-                                                            al_truthy(xa_air_v_type_is_p(al_car(FnRets), "val"))))) of
-                                                        true -> xa_air_v_push_err(
-                                                            Ea0,
-                                                            FnName,
-                                                            BlkName,
-                                                            Src,
-                                                            (Opstr ++ " ret-guard requires single val return signature")
-                                                        );
-                                                        false -> Ea0
-                                                    end
-                                                end
-                                        end,
-                                        case ((Opstr =:= "tailcall") orelse (Opstr =:= "tailcall.u")) of
-                                            true -> Cname = xa_air_v_callee_name(Args),
-                                            Callee = case (Cname =:= nil orelse Cname =:= []) of
-                                                true -> nil;
-                                                false -> xa_sb_get_val(Cname, FnMap)
-                                            end,
-                                            case (Callee =:= nil orelse Callee =:= []) of
-                                                true -> Ea_5;
-                                                false ->
-                                                    Eb_1 = xa_air_v_check_call_sig_args(
-                                                        al_cdr(Args),
-                                                        xa_air_fn_params(Callee),
-                                                        0,
-                                                        Cname,
-                                                        Valtbl,
-                                                        FnName,
-                                                        BlkName,
-                                                        Src,
-                                                        Opstr,
-                                                        Ea_5
-                                                    ),
-                                                    case (not (RgA =:= nil orelse RgA =:= [])) of
-                                                        true ->
-                                                            case al_truthy(xa_air_v_all_val_types_p(xa_air_fn_rets(Callee))) of
-                                                                true -> Eb_1;
-                                                                false ->
-                                                                    xa_air_v_push_err(
-                                                                        Eb_1,
-                                                                        FnName,
-                                                                        BlkName,
-                                                                        Src,
-                                                                        xa_cat4(Opstr, " to ", Cname, " ret-guard callee must return val results")
-                                                                    )
-                                                            end;
-                                                        false ->
-                                                            CreTs = xa_air_fn_rets(Callee),
-                                                            case (al_truthy(xa_air_v_all_val_types_p(CreTs)) andalso
-                                                                al_truthy(xa_air_v_all_val_types_p(FnRets)) andalso
-                                                                (xa_list_len(CreTs) =< xa_list_len(FnRets))) of
-                                                                true -> Eb_1;
-                                                                false -> xa_air_v_check_type_lists_match(CreTs, FnRets, 0, Cname, FnName, BlkName, Src, Opstr, Eb_1)
-                                                            end
-                                                    end
-                                            end;
-                                            false -> case ((Opstr =:= "tailcall.rt") andalso (not (RgA =:= nil orelse RgA =:= []))) of
-                                                true -> Cname_1 = xa_air_v_callee_name(Args),
-                                                case al_truthy(xa_air_v_rt_returns_val_p(Cname_1, FnMap)) of
-                                                    true -> Ea_5;
-                                                    false ->
-                                                        xa_air_v_push_err(
-                                                            Ea_5,
-                                                            FnName,
-                                                            BlkName,
-                                                            Src,
-                                                            ("tailcall.rt ret-guard target must return tagged val: " ++ al_str(Cname_1))
-                                                        )
-                                                end;
-                                                false -> Ea_5
-                                            end
-                                        end;
+                                        true -> xa_air_v_check_tailcall_term(Term, Opstr, Args, Valtbl, FnMap, FnRets, FnName, BlkName, Src, E2);
                                         false -> E2
                                     end
                                 end

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 69 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 72 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -921,6 +921,140 @@ function xavAirMirPosGroup06() {
 }
 
 /**
+ * Positive group 07: AIR tail calls the result-typing rules keep accepting (paired with negatives 756-766): a guarded or
+ * tagged-val tail call from a val caller, a module-defined tailcall.rt callee returning the caller's raw type or fewer
+ * vals, and the never-returning rt_b_error from a function with no results.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavAirMirPosGroup07() {
+  return [
+    cons(
+      "air-pos-tcclo-guard-val-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [
+              sym("tailcall.clo"),
+              sym("c"),
+              sym("x"),
+              [sym("attr"), sym("ret-guard"), "f64"],
+              [sym("attr"), sym("pure"), true]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-pos-tcrt-funcall-val-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("rt_b_funcall")], sym("c"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-pos-tcrt-module-raw-f64-callee-raw-f64-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("rt_raw_f64"),
+          [[sym("y"), sym("f64")]],
+          sym("->"),
+          [sym("f64")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("f64")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("f64")]],
+          sym("->"),
+          [sym("f64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("f64")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("rt_raw_f64")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-pos-tcrt-module-val-callee-val2-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("g"),
+          [[sym("y"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val"), sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("g")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-pos-tcrt-error-void-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          null,
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("rt_b_error")], sym("c"), sym("x")]
+          ]
+        ]
+      ]
+    )
+  ];
+}
+
+/**
  * Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
  * --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
  */
@@ -932,7 +1066,8 @@ function xavAirMirPositiveTests() {
       xavAirMirPosGroup03(),
       xavAirMirPosGroup04(),
       xavAirMirPosGroup05(),
-      xavAirMirPosGroup06()
+      xavAirMirPosGroup06(),
+      xavAirMirPosGroup07()
     ],
     null
   );
@@ -4380,6 +4515,58 @@ function xavAirNegExpectedGroup12() {
   ];
 }
 
+/** Expected rejection reasons of negative group 45 (tail-call result typing). */
+// local
+/** @returns {XaiStrPairList} */
+function xavAirNegExpectedGroup13() {
+  return [
+    cons(
+      "air-neg-tcclo-guard-raw-f64-ret",
+      "f/entry: tailcall.clo ret-guard requires single val return signature"
+    ),
+    cons(
+      "air-neg-tcclo-raw-f64-ret",
+      "f/entry: tailcall.clo requires an all-val caller return signature"
+    ),
+    cons(
+      "air-neg-tcrt-funcall-raw-f64-ret",
+      "f/entry: tailcall.rt to rt_b_funcall requires an all-val caller return signature"
+    ),
+    cons(
+      "air-neg-tcrt-apply-guard-raw-f64-ret",
+      "f/entry: tailcall.rt ret-guard requires single val return signature"
+    ),
+    cons(
+      "air-neg-tc-val-callee-raw-f64-ret",
+      "f/entry: tailcall to g return types do not match the caller's result types"
+    ),
+    cons(
+      "air-neg-tc-raw-f64-callee-val-ret",
+      "f/entry: tailcall to g return types do not match the caller's result types"
+    ),
+    cons(
+      "air-neg-tcrt-module-raw-f64-callee-val-ret",
+      "f/entry: tailcall.rt to rt_raw_f64 return types do not match the caller's result types"
+    ),
+    cons(
+      "air-neg-tcrt-module-raw-i64-callee-f64-ret",
+      "f/entry: tailcall.rt to rt_raw_i64 return types do not match the caller's result types"
+    ),
+    cons(
+      "air-neg-tcrt-module-val2-callee-val-ret",
+      "f/entry: tailcall.rt to rt_val2 return types do not match the caller's result types"
+    ),
+    cons(
+      "air-neg-tcclo-void-ret",
+      "f/entry: tailcall.clo requires an all-val caller return signature (the caller returns no values)"
+    ),
+    cons(
+      "air-neg-tcrt-funcall-void-ret",
+      "f/entry: tailcall.rt to rt_b_funcall requires an all-val caller return signature (the caller returns no values)"
+    )
+  ];
+}
+
 /**
  * Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
  * case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
@@ -4399,7 +4586,8 @@ function xavAirNegExpected() {
       xavAirNegExpectedGroup09(),
       xavAirNegExpectedGroup10(),
       xavAirNegExpectedGroup11(),
-      xavAirNegExpectedGroup12()
+      xavAirNegExpectedGroup12(),
+      xavAirNegExpectedGroup13()
     ],
     null
   );
@@ -4563,6 +4751,15 @@ function xavAirCrLoopPath() {
 /** @returns {string} */
 function xavAirArenaHndPath() {
   return "tests/regress/w9_arena_handler_def_gc64k.aln";
+}
+
+/**
+ * Regression source shared with the runtime corpus: `def-` helpers returning a raw `f64` that end in closure,
+ * `funcall`, `apply` and `dyn` calls (each a call, a return check and an unbox before `ret`, never a tail jump).
+ */
+/** @returns {string} */
+function xavAirTccloPath() {
+  return "tests/regress/r16_air_tailcall_unboxed_clo.aln";
 }
 
 /** Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression. */
@@ -5054,7 +5251,8 @@ function xavAirReg3Tags() {
     "reg_tri",
     "reg_bits",
     "reg_cr_loop",
-    "reg_arena_hnd"
+    "reg_arena_hnd",
+    "reg_tcclo"
   ];
 }
 
@@ -5514,9 +5712,9 @@ function xavRunShUnitsRtLoop(cases, comp, rtTbls, cnt, verbose, logsRev) {
 }
 
 /**
- * Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tailfall
- * regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the
- * encoder cross-check in parallel LPT order.
+ * Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
+ * tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
+ * and the encoder cross-check in parallel LPT order.
  */
 /** @param {string} comp @param {string} td @param {bigint} jobs @caps (!io !fs !exec !actors !try) */
 function xavRunSelfTest(comp, td, verbose, jobs) {
@@ -5584,6 +5782,9 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
     [sym("air"), "air:reg_arena_hnd:air", xavAirArenaHndPath(), "reg_arena_hnd_air", null],
     [sym("air"), "air:reg_arena_hnd:m4b", xavAirArenaHndPath(), "reg_arena_hnd_m4b", true],
     [sym("air-o2"), "air:reg_arena_hnd:o2", xavAirArenaHndPath(), "reg_arena_hnd_air_o2"],
+    [sym("air"), "air:reg_tcclo:air", xavAirTccloPath(), "reg_tcclo_air", null],
+    [sym("air"), "air:reg_tcclo:m4b", xavAirTccloPath(), "reg_tcclo_m4b", true],
+    [sym("air-o2"), "air:reg_tcclo:o2", xavAirTccloPath(), "reg_tcclo_air_o2"],
     [sym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", null],
     [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
     [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
