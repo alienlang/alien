@@ -325,9 +325,42 @@
         "Invalid ->> step"
         env))))
 
+;; Part 4: trait impls of erased newtypes: an impl the erased value selects unambiguously dispatches (direct, generic,
+;; `pack-dyn`); one competing with the base impl fails closed instead of silently running the base impl.
+(def- xae-test-t21a-impls () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env)))
+    (and
+      (xae-assert-run "t21a-impl-newtype-only"
+        "(newtype UserId i64)
+         (trait (Describe a) (describe ((x a)) -> str))
+         (impl (Describe UserId) (def describe ((x UserId)) -> str (cat \"user-\" (str (userid-val x)))))
+         (def (show-it a :where (Describe a)) ((x a)) -> str (describe x))
+         (def- run ((d (dyn Describe))) -> str (describe d))
+         (list (describe (make-userid 3)) (show-it (make-userid 4)) (run (pack-dyn Describe (make-userid 5))))"
+        (list "user-3" "user-4" "user-5")
+        env)
+      (xae-assert-err-msg "t21a-impl-newtype-and-base-ambiguous"
+        "(newtype Name str)
+         (trait (Describe a) (describe ((x a)) -> str))
+         (impl (Describe Name) (def describe ((x Name)) -> str (cat \"name:\" (name-val x))))
+         (impl (Describe str) (def describe ((x str)) -> str (cat \"str:\" x)))
+         (describe (make-name \"bob\"))"
+        "alien-eval cannot dispatch trait describe on a value of erased type str: the impls for str, name all accept it"
+        env)
+      (xae-assert-err-msg "t21a-impl-pack-dyn-ambiguous"
+        "(newtype UserId i64)
+         (trait (Describe a) (describe ((x a)) -> str))
+         (impl (Describe UserId) (def describe ((x UserId)) -> str \"user\"))
+         (impl (Describe i64) (def describe ((x i64)) -> str \"int\"))
+         (def- run ((d (dyn Describe))) -> str (describe d))
+         (run (pack-dyn Describe (make-userid 7)))"
+        "alien-eval cannot dispatch trait describe"
+        env))))
+
 ;; Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
 (def xae-test-t21a () (!io !fs !net !exec !actors !jit !try)
   (and
     (xae-test-t21a-core)
     (xae-test-t21a-guards-and-contracts)
-    (xae-test-t21a-diagnostics)))
+    (xae-test-t21a-diagnostics)
+    (xae-test-t21a-impls)))
