@@ -3092,6 +3092,48 @@ func xaAirRtPalWinSocketOptions() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_pal_getpeername",
+			[]any{
+				[]any{alSym("fd"), alSym("i64")},
+				[]any{alSym("addr"), alSym("i64")},
+				[]any{alSym("addrlen_ptr"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("s"), alSym("i64"), []any{alSym("call"), "rt_win_sock_of", alSym("fd")}}},
+				[]any{alSym("if"), []any{alSym("=="), alSym("s"), -1}, []any{alSym("ret"), -88}},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("rc"),
+							alSym("i64"),
+							[]any{
+								alSym("sext"),
+								alSym("i64"),
+								[]any{
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "getpeername", 0, alSym("s"), alSym("addr"), alSym("addrlen_ptr")},
+								},
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("<"), alSym("rc"), 0},
+						[]any{alSym("ret"), []any{alSym("call"), "rt_win_wsa_neg_errno"}},
+					},
+					[]any{alSym("call-void"), "rt_win_sa_out", alSym("addr")},
+					[]any{alSym("ret"), 0},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_pal_shutdown",
 			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("how"), alSym("i64")}},
 			alSym("->"),

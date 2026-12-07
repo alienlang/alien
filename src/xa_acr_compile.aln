@@ -330,7 +330,7 @@
                     (xa-append-fast (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))
                       (xa-acr-c-legacy-epoll-wait-asm))))
          (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
-                      (xa-append-fast (xa-acr-reactor-asm-roots)
+                      (xa-append-fast (xa-acr-reactor-asm-roots t)
                         (list (list "rt_acr_sys_epoll_wait"
                                 (list "i64" "i64" "i64" "i64") (list "i64"))))))
          (all-data (xa-append-fast (xa-acr-rt-data-ir)

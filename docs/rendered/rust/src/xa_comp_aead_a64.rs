@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 57 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -225,26 +225,28 @@ fn xa_a64ae_hash4(acc: Val) -> Val {
     xa_a64ae_reduce(xa_a64ae_mul_acc(xa_a64ae_mul_acc(a1, 2, 12), 3, 11), 8)
 }
 
-/// Copy `cnt` (1..15) bytes from `[src]` into the zeroed `[sp + 240]` block and load it into v0 (advances `src`,
-/// consumes `cnt`, uses x16 and x17).
+/// Copy `cnt` (1..15) bytes from `[src]` into the zeroed `[sp + 240]` block and load it into v0. The up-counting
+/// frame index x16 = 240 + i < 240 + cnt bounds every stack store to the block (clobbers `src`, `cnt`, x16, x17).
 // local
 fn xa_a64ae_partial(acc: Val, lbl: Val, src: Val, cnt: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = cons(vec![sym("str-x"), 31, 31, 240], __th_1);
     let __th_3 = cons(vec![sym("str-x"), 31, 31, 248], __th_2);
-    let __th_4 = cons(vec![sym("add-i"), 16, 31, 240], __th_3);
-    let __th_5 = cons(vec![sym("lbl"), lbl], __th_4);
-    let __th_6 = cons(vec![sym("ldr-b"), 17, src, 0], __th_5);
-    let __th_7 = cons(vec![sym("str-b"), 17, 16, 0], __th_6);
-    let __th_8 = cons(vec![sym("add-i"), src, src, 1], __th_7);
-    let __th_9 = cons(vec![sym("add-i"), 16, 16, 1], __th_8);
-    let __th_10 = cons(vec![sym("sub-i"), cnt, cnt, 1], __th_9);
-    let __th_11 = cons(vec![sym("cbnz"), cnt, lbl], __th_10);
-    cons(vec![sym("ldr-q"), 0, 31, 240], __th_11)
+    let __th_4 = cons(vec![sym("movz"), 16, 240, 0], __th_3);
+    let __th_5 = cons(vec![sym("sub-i"), src, src, 240], __th_4);
+    let __th_6 = cons(vec![sym("add-i"), cnt, cnt, 240], __th_5);
+    let __th_7 = cons(vec![sym("lbl"), lbl], __th_6);
+    let __th_8 = cons(vec![sym("ldr-rb"), 17, src, 16, 0], __th_7);
+    let __th_9 = cons(vec![sym("str-rb"), 17, 31, 16, 0], __th_8);
+    let __th_10 = cons(vec![sym("add-i"), 16, 16, 1], __th_9);
+    let __th_11 = cons(vec![sym("cmp-r"), 16, cnt], __th_10);
+    let __th_12 = cons(vec![sym("bcond"), "lo", lbl], __th_11);
+    cons(vec![sym("ldr-q"), 0, 31, 240], __th_12)
 }
 
 /// GHASH `len` bytes at `[ptr]` (4-block aggregated, then 1-block, then zero-padded partial) into X; label prefix
-/// `p` must be unique per call site (advances `ptr`, consumes `len`).
+/// `p` must be unique per call site. Clobbers `ptr` and `len` (the partial-block copy leaves them biased, not at
+/// the buffer end), so callers reload them before reuse.
 // local
 fn xa_a64ae_hash_buf(acc: Val, p: Val, ptr: Val, len_2: Val) -> Val {
     let a0 = {
@@ -401,7 +403,8 @@ fn xa_a64ae_gcm_ctr_bulk(acc: Val, nr: Val, p: Val) -> Val {
     cons(vec![sym("b"), concat(p, "_b1")], xa_a64ae_hash1(a4))
 }
 
-/// Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal.
+/// Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal. The
+/// up-counting frame index x16 = 240 + i < 240 + x11 (x17 = x16 + 32) bounds every stack access to those blocks.
 // local
 fn xa_a64ae_gcm_ctr_tail(acc: Val, nr: Val, p: Val) -> Val {
     let a0 = {
@@ -413,20 +416,20 @@ fn xa_a64ae_gcm_ctr_tail(acc: Val, nr: Val, p: Val) -> Val {
         let __th_2 = cons(vec![sym("str-q"), 0, 31, 240], __th_1);
         let __th_3 = cons(vec![sym("str-x"), 31, 31, 272], __th_2);
         let __th_4 = cons(vec![sym("str-x"), 31, 31, 280], __th_3);
-        let __th_5 = cons(vec![sym("add-i"), 16, 31, 240], __th_4);
-        let __th_6 = cons(vec![sym("add-i"), 17, 31, 272], __th_5);
-        let __th_7 = cons(vec![sym("lbl"), concat(p, "_rlp")], __th_6);
-        let __th_8 = cons(vec![sym("ldr-b"), 13, 10, 0], __th_7);
-        let __th_9 = cons(vec![sym("ldr-b"), 14, 16, 0], __th_8);
-        let __th_10 = cons(vec![sym("eor-r"), 13, 13, 14], __th_9);
-        let __th_11 = cons(vec![sym("str-b"), 13, 12, 0], __th_10);
-        let __th_12 = cons(vec![sym("str-b"), 13, 17, 0], __th_11);
-        let __th_13 = cons(vec![sym("add-i"), 10, 10, 1], __th_12);
-        let __th_14 = cons(vec![sym("add-i"), 12, 12, 1], __th_13);
-        let __th_15 = cons(vec![sym("add-i"), 16, 16, 1], __th_14);
-        let __th_16 = cons(vec![sym("add-i"), 17, 17, 1], __th_15);
-        let __th_17 = cons(vec![sym("sub-i"), 11, 11, 1], __th_16);
-        let __th_18 = cons(vec![sym("cbnz"), 11, concat(p, "_rlp")], __th_17);
+        let __th_5 = cons(vec![sym("movz"), 16, 240, 0], __th_4);
+        let __th_6 = cons(vec![sym("sub-i"), 10, 10, 240], __th_5);
+        let __th_7 = cons(vec![sym("sub-i"), 12, 12, 240], __th_6);
+        let __th_8 = cons(vec![sym("add-i"), 11, 11, 240], __th_7);
+        let __th_9 = cons(vec![sym("lbl"), concat(p, "_rlp")], __th_8);
+        let __th_10 = cons(vec![sym("ldr-rb"), 13, 10, 16, 0], __th_9);
+        let __th_11 = cons(vec![sym("ldr-rb"), 14, 31, 16, 0], __th_10);
+        let __th_12 = cons(vec![sym("eor-r"), 13, 13, 14], __th_11);
+        let __th_13 = cons(vec![sym("str-rb"), 13, 12, 16, 0], __th_12);
+        let __th_14 = cons(vec![sym("add-i"), 17, 16, 32], __th_13);
+        let __th_15 = cons(vec![sym("str-rb"), 13, 31, 17, 0], __th_14);
+        let __th_16 = cons(vec![sym("add-i"), 16, 16, 1], __th_15);
+        let __th_17 = cons(vec![sym("cmp-r"), 16, 11], __th_16);
+        let __th_18 = cons(vec![sym("bcond"), "lo", concat(p, "_rlp")], __th_17);
         let __th_19 = cons(vec![sym("cbnz"), 9, concat(p, "_ok")], __th_18);
         cons(vec![sym("ldr-q"), 0, 31, 272], __th_19)
     };
@@ -435,7 +438,8 @@ fn xa_a64ae_gcm_ctr_tail(acc: Val, nr: Val, p: Val) -> Val {
     cons(vec![sym("cbnz"), 9, concat(p, "_ok")], __th_2)
 }
 
-/// Emit the length block, tag computation, seal store / open constant-time compare, and the common epilogue.
+/// Emit the length block, tag computation, seal store / open constant-time compare, and the common epilogue, which
+/// restores d8..d15 and then zeroes v0..v7, v16..v31 and the key schedule / scratch frame [sp + 0, 288).
 // local
 fn xa_a64ae_gcm_final(acc: Val, p: Val) -> Val {
     let a0 = {
@@ -473,9 +477,10 @@ fn xa_a64ae_gcm_final(acc: Val, p: Val) -> Val {
     let __th_20 = cons(vec![sym("ldp-d-off"), 10, 11, 31, 38], __th_19);
     let __th_21 = cons(vec![sym("ldp-d-off"), 12, 13, 31, 40], __th_20);
     let __th_22 = cons(vec![sym("ldp-d-off"), 14, 15, 31, 42], __th_21);
-    let __th_23 = cons(vec![sym("add-i"), 31, 31, 352], __th_22);
-    let __th_24 = cons(vec![sym("str-x"), 31, 28, 224], __th_23);
-    cons(vec![sym("ret")], __th_24)
+    let __th_23 = xa_a64ae_wipe_tail(288, __th_22);
+    let __th_24 = cons(vec![sym("add-i"), 31, 31, 352], __th_23);
+    let __th_25 = cons(vec![sym("str-x"), 31, 28, 224], __th_24);
+    cons(vec![sym("ret")], __th_25)
 }
 
 /// Emit a complete AES-GCM leaf at label `lbl` for `nr` rounds with local label prefix `p`.
@@ -494,7 +499,25 @@ fn xa_a64ae_gcm_ir(lbl: Val, nr: Val, p: Val) -> Val {
     reverse(xa_a64ae_gcm_final(a4, p))
 }
 
-/// Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0` at label `lbl` (uses v0, v6, v7, v16..v26 only).
+/// Zero v0..v7 and v16..v31, then store v0 over the frame `[sp + 0, n)` (round keys and scratch blocks), so no key
+/// schedule, keystream or GHASH state survives a leaf's return.
+// local
+fn xa_a64ae_wipe_tail(n: Val, acc: Val) -> Val {
+    xa_a64ae_wipe_frame(xa_a64ae_zero_vregs(acc, vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]), 0, n)
+}
+
+/// Emit zero stores of v0 over `[sp + off, n)` in 16-byte steps.
+// local
+fn xa_a64ae_wipe_frame(acc: Val, off: Val, n: Val) -> Val {
+    if (off >= n) {
+        acc
+    } else {
+        xa_a64ae_wipe_frame(cons(vec![sym("str-q"), 0, 31, off], acc), (off + 16), n)
+    }
+}
+
+/// Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0` at label `lbl` (uses v0, v6, v7, v16..v26 only; the
+/// registers and the 176-byte key schedule frame are zeroed before return).
 // local
 fn xa_a64ae_ecb_ir(lbl: Val) -> Val {
     let a0 = xa_a64ae_expand({
@@ -511,10 +534,11 @@ fn xa_a64ae_ecb_ir(lbl: Val) -> Val {
             }, 0, 10);
             let __th_2 = cons(vec![sym("ldr-x"), 13, 0, 16], __th_1);
             let __th_3 = cons(vec![sym("str-q"), 0, 13, 0], __th_2);
-            let __th_4 = cons(vec![sym("add-i"), 31, 31, 176], __th_3);
-            let __th_5 = cons(vec![sym("movz"), 0, 0, 0], __th_4);
-            let __th_6 = cons(vec![sym("str-x"), 31, 28, 224], __th_5);
-            cons(vec![sym("ret")], __th_6)
+            let __th_4 = xa_a64ae_wipe_tail(176, __th_3);
+            let __th_5 = cons(vec![sym("add-i"), 31, 31, 176], __th_4);
+            let __th_6 = cons(vec![sym("movz"), 0, 0, 0], __th_5);
+            let __th_7 = cons(vec![sym("str-x"), 31, 28, 224], __th_6);
+            cons(vec![sym("ret")], __th_7)
         }
     )
 }

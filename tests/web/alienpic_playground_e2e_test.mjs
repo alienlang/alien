@@ -487,9 +487,13 @@ const { validateAgentToolCall } = await import(pathToFileURL(path.join(DIST, "pl
 const { renderFunnelChartSvg, renderMlCurveSvg } = await import(pathToFileURL(path.join(DIST, "playground_app.mjs")).href);
 
 async function makeWasmJsonCaller(wasmPath) {
-  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
-  const exp = instance.exports;
+  const wasmMod = await WebAssembly.compile(fs.readFileSync(wasmPath));
+  let exp = new WebAssembly.Instance(wasmMod, {}).exports;
+  const RECYCLE_BYTES = 24 * 1024 * 1024;
   return (fnName, inBytes, cap = 524288) => {
+    if (exp.memory.buffer.byteLength >= RECYCLE_BYTES || (inBytes.length >= 262144 && exp.memory.buffer.byteLength >= 8 * 1024 * 1024)) {
+      exp = new WebAssembly.Instance(wasmMod, {}).exports;
+    }
     const ip = exp.alien_wasm_alloc(Math.max(1, inBytes.length));
     new Uint8Array(exp.memory.buffer, ip, inBytes.length).set(inBytes);
     let op = exp.alien_wasm_alloc(cap);
@@ -506,6 +510,9 @@ async function makeWasmJsonCaller(wasmPath) {
     } finally {
       exp.alien_wasm_free(ip, Math.max(1, inBytes.length));
       exp.alien_wasm_free(op, cap);
+      if (exp.memory.buffer.byteLength >= RECYCLE_BYTES) {
+        exp = new WebAssembly.Instance(wasmMod, {}).exports;
+      }
     }
   };
 }
@@ -544,15 +551,17 @@ assert.equal(sum50k.account_rows, 10000);
 assert.equal(sum50k.engagement_rows, 40000);
 assert.equal(sum50k.funnel.length, 6);
 
-// Legal Wave 8 AlienQL queries (all 5 WAREHOUSE_PRESETS + render-sql export)
+// Legal Wave 9 AlienQL queries: verify ALL 5 WAREHOUSE_PRESETS on BOTH starter (2.2K) AND full (50.2K) packs!
 const { WAREHOUSE_PRESETS } = await import(pathToFileURL(path.join(DIST, "playground_editor.mjs")).href);
 for (const [k, aql] of Object.entries(WAREHOUSE_PRESETS)) {
-  const rp = whCall("wh_query_aql", TE2.encode(JSON.stringify({
-    users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64, aql,
-  })));
-  assert.equal(rp.ok, true, `Warehouse preset ${k} failed: ${rp.error}`);
-  assert.ok(rp.rows.length > 0 && typeof rp.rendered_sql === "string" && rp.rendered_sql.length > 0,
-    `Warehouse preset ${k} must return rows and export-only rendered_sql`);
+  for (const [packLabel, aPack, ePack] of [["starter-2.2K", a500B64, e1500B64], ["full-50.2K", a10kB64, e40kB64]]) {
+    const rp = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+      users_dim_b64: uB64, account_events_b64: aPack, engagement_events_b64: ePack, aql,
+    })));
+    assert.equal(rp.ok, true, `Warehouse preset ${k} (${packLabel}) failed: ${rp.error}`);
+    assert.ok(rp.rows.length > 0 && typeof rp.rendered_sql === "string" && rp.rendered_sql.length > 0,
+      `Warehouse preset ${k} (${packLabel}) must return rows and export-only rendered_sql`);
+  }
 }
 const qFunnel = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
@@ -841,7 +850,7 @@ await assert.rejects(() => whFailClient.queryAql("(tables)"), /timed out|deadlin
 assert(alwaysHangSpawns <= 3, `recoverySpawns cap violated: spawns=${alwaysHangSpawns}`);
 whClient.close();
 whFailClient.close();
-console.log("[PASS] 10. AlienDW 50K scan, Wave 8 AlienQL (CTE/Window/Distinct/SetOp) & DwPlan guards, render-only SQL export, delta capture, watchdog respawn & resetEpoch fencing");
+console.log("[PASS] 10. AlienDW 50K scan, Wave 9 AlienQL (CTE/Window/Distinct/SetOp) & DwPlan guards, render-only SQL export, delta capture, watchdog respawn & resetEpoch fencing");
 
 // 11. Alien-ML RecSys Wasm (DCNv2 + Virality MLP), Sealed Test AUC, Live Browser Training & Feature Parity.
 const mlCall = await makeWasmJsonCaller(path.join(DIST, "alienpic_ml.wasm"));

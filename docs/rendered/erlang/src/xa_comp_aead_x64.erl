@@ -1490,7 +1490,8 @@ xa_aead_poly_blk(Acc, Base, Disp, Bmi2) ->
     ).
 
 %% Emit a padded Poly1305 pass over `rsi` bytes at `rcx` (16-byte blocks, then a zero-padded final block built at
-%% `[rsp + 896]`); label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
+%% `[rsp + 896]` through the up-counting index rdi < rsi, so every stack store has a provable 16-byte bound);
+%% label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
 % local
 xa_aead_poly_buf(Acc, P) ->
     A0 = xa_asm(Acc, label((P ++ "_16")), cmp_ri(6, 16), jcc("b", (P ++ "_rem"))),
@@ -1506,15 +1507,17 @@ xa_aead_poly_buf(Acc, P) ->
     ),
     A2 = xa_asm(
         xa_aead_stq(xa_aead_stq(A1, 4, 896, 0), 4, 904, 0),
-        mov_rr(7, 4),
-        add_ri(7, 896),
+        xor_rr(7, 7),
         label((P ++ "_cp")),
         movzx_rm8(0, 1, 0),
-        mov_mr8(7, 0, 0),
+        mov_rr(8, 4),
+        add_ri(8, 896),
+        add_rr(8, 7),
+        mov_mr8(8, 0, 0),
         add_ri(1, 1),
         add_ri(7, 1),
-        sub_ri(6, 1),
-        jcc("ne", (P ++ "_cp"))
+        cmp_rr(7, 6),
+        jcc("b", (P ++ "_cp"))
     ),
     xa_asm(xa_aead_poly_blk(A2, 4, 896, nil), label((P ++ "_done"))).
 

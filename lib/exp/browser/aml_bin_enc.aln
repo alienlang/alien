@@ -4,7 +4,8 @@
 ;;; Specification: docs/ALIEN-BROWSER-DESIGN.md §3.4.
 
 (module exp.browser.aml_bin_enc
-  (export aml-encode-bin aml-style-to-bytes64 aml-u16-le-str aml-u32-le-str aml-i32-le-str aml-i16-le-str
+  (export aml-encode-bin aml-encode-bin-v2 aml-push-uvarint!
+          aml-style-to-bytes64 aml-u16-le-str aml-u32-le-str aml-i32-le-str aml-i16-le-str
           aml-i64-le-str aml-bytes-lt? aml-sort-uniq-strs)
 
   (import result :as res)
@@ -397,6 +398,141 @@
   (def- push-zero-pad! ((sb !strbuf) (cnt i64)) -> !strbuf
     (if (<= cnt 0) sb (push-zero-pad! (strbuf-push-byte! sb 0) (- cnt 1))))
 
+  ;; Push canonical unsigned LEB128 varint (1..5 bytes, value in 0..4294967295) into !strbuf.
+  (def aml-push-uvarint! ((sb !strbuf) (v0 i64)) -> !strbuf
+    (let ((v (fxand v0 4294967295)))
+      (if (fx< v 128)
+        (strbuf-push-byte! sb v)
+        (aml-push-uvarint! (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7)))))
+
+  ;; Encode STRS v2: uvarint(count) + [uvarint(len), raw UTF-8 bytes]* (no 4-byte u32 length overhead!).
+  (def- push-strs-v2! ((sb !strbuf) (xs (list str))) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((s (car xs))
+             ((sb1 !strbuf) (aml-push-uvarint! sb (len s)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 s)))
+        (push-strs-v2! sb2 (cdr xs)))))
+
+  (def- encode-strs-v2-sec ((strs (list str))) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 256))
+           ((sb1 !strbuf) (aml-push-uvarint! sb0 (len strs)))
+           ((sb2 !strbuf) (push-strs-v2! sb1 strs)))
+      (strbuf-to-str sb2)))
+
+  ;; Encode node properties inline in NODE v2: uvarint(pc) + [uvarint(kid), uvarint(vk), uvarint(va)]*.
+  (def- push-props-v2! ((sb !strbuf) (ps (list ast/AmlProp)) (smap (map str i64))) -> !strbuf
+    (if (null ps)
+      sb
+      (let* ((p (car ps))
+             (vk (ast/amlprop-val-kind p))
+             (va (if (fx= vk (ast/VK-STR-ID)) (get smap (ast/amlprop-val-s p)) (fxand (ast/amlprop-val-i p) 4294967295)))
+             ((sb1 !strbuf) (aml-push-uvarint! sb (ast/amlprop-key-id p)))
+             ((sb2 !strbuf) (aml-push-uvarint! sb1 vk))
+             ((sb3 !strbuf) (aml-push-uvarint! sb2 va)))
+        (push-props-v2! sb3 (cdr ps) smap))))
+
+  ;; Recursive pre-order DFS compact varint node encoder for .amlb v2 (3-4 bytes per typical node!).
+  ;; Tag byte: bits 0..5 = kind (0..50), bit 6 (64) = has_kids, bit 7 (128) = has_ext.
+  ;; Ext mask byte (when bit 7 set): bit0=flags, bit1=action_id, bit2=aux_a, bit3=aux_b, bit4=props, bit5=input_str.
+  (def- push-node-v2! ((sb !strbuf) (nd ast/AmlNode) (st-vec (vec ast/ComputedStyle))
+                       (stmap (map str i64)) (smap (map str i64))) -> !strbuf
+    (let* ((k (ast/amlnode-kind nd))
+           (fl (ast/amlnode-flags nd))
+           (sid (get stmap (aml-style-to-bytes64 (at st-vec (ast/amlnode-style-id nd)))))
+           (kids (ast/amlnode-children nd))
+           (cc (len kids))
+           (ps (ast/amlnode-props nd))
+           (pc (len ps))
+           (aid (if (ast/node-kind-is-interactive? k) (ast/amlnode-action-id nd) (ast/SENTINEL-ACTION-NONE)))
+           (has-aid (not (fx= aid (ast/SENTINEL-ACTION-NONE))))
+           (aa (ast/amlnode-aux-a nd))
+           (ab (ast/amlnode-aux-b nd))
+           (txt (ast/amlnode-text nd))
+           (mand-str? (and (ast/node-kind-uses-str? k) (not (fx= k (ast/NK-INPUT)))))
+           (inp-str? (and (fx= k (ast/NK-INPUT)) (fx> (len txt) 0)))
+           (ext-mask (fxor (if (not (fx= fl 0)) 1 0)
+                       (fxor (if has-aid 2 0)
+                         (fxor (if (not (fx= aa 0)) 4 0)
+                           (fxor (if (not (fx= ab 0)) 8 0)
+                             (fxor (if (fx> pc 0) 16 0) (if inp-str? 32 0)))))))
+           (tag (fxor k (fxor (if (fx> cc 0) 64 0) (if (not (fx= ext-mask 0)) 128 0))))
+           ((s1 !strbuf) (strbuf-push-byte! sb tag))
+           ((s2 !strbuf) (aml-push-uvarint! s1 sid))
+           ((s3 !strbuf) (if mand-str? (aml-push-uvarint! s2 (get smap txt)) s2))
+           ((s4 !strbuf) (if (fx= ext-mask 0)
+                           s3
+                           (let* (((e0 !strbuf) (strbuf-push-byte! s3 ext-mask))
+                                  ((e1 !strbuf) (if (not (fx= fl 0)) (strbuf-push-byte! e0 fl) e0))
+                                  ((e2 !strbuf) (if has-aid (aml-push-uvarint! e1 aid) e1))
+                                  ((e3 !strbuf) (if (not (fx= aa 0)) (aml-push-uvarint! e2 aa) e2))
+                                  ((e4 !strbuf) (if (not (fx= ab 0)) (aml-push-uvarint! e3 ab) e3))
+                                  ((e5 !strbuf) (if (fx> pc 0) (push-props-v2! (aml-push-uvarint! e4 pc) ps smap) e4)))
+                             (if inp-str? (aml-push-uvarint! e5 (get smap txt)) e5)))))
+      (if (fx= cc 0)
+        s4
+        (push-kids-v2! (aml-push-uvarint! s4 cc) kids st-vec stmap smap))))
+
+  (def- push-kids-v2! ((sb !strbuf) (kids (list ast/AmlNode)) (st-vec (vec ast/ComputedStyle))
+                       (stmap (map str i64)) (smap (map str i64))) -> !strbuf
+    (if (null kids)
+      sb
+      (push-kids-v2! (push-node-v2! sb (car kids) st-vec stmap smap) (cdr kids) st-vec stmap smap)))
+
+  (def- encode-node-v2-sec ((root ast/AmlNode) (nc i64) (st-vec (vec ast/ComputedStyle))
+                            (stmap (map str i64)) (smap (map str i64))) -> str
+    (let* (((sb0 !strbuf) (strbuf-new (+ 16 (* nc 4))))
+           ((sb1 !strbuf) (aml-push-uvarint! sb0 nc))
+           ((sb2 !strbuf) (push-node-v2! sb1 root st-vec stmap smap)))
+      (strbuf-to-str sb2)))
+
+  ;; Shared canonical AMLB container packager for both version=1 and version=2.
+  (def- package-amlb ((ver i64) (risk-tier i64) (has-actn bool)
+                      (b-caps str) (b-meta str) (b-strs str) (b-styl str) (b-node str) (b-actn str)) -> str
+    (let* ((scnt (if has-actn 6 5))
+           (off0 (+ 24 (* scnt 12)))
+           (off1 (+ off0 (align4 (len b-caps))))
+           (off2 (+ off1 (align4 (len b-meta))))
+           (off3 (+ off2 (align4 (len b-strs))))
+           (off4 (+ off3 (align4 (len b-styl))))
+           (off5 (+ off4 (align4 (len b-node))))
+           (total (if has-actn (+ off5 (align4 (len b-actn))) off5))
+           (flags (if has-actn 1 0))
+           ((hp0 !strbuf) (strbuf-new 16))
+           ((hp1 !strbuf) (strbuf-push-str! hp0 "AMLB"))
+           ((hp2 !strbuf) (vm/aml-vm-push-u16! hp1 ver))
+           ((hp3 !strbuf) (vm/aml-vm-push-u16! hp2 flags))
+           ((hp4 !strbuf) (vm/aml-vm-push-u32! hp3 total))
+           ((hp5 !strbuf) (vm/aml-vm-push-u16! hp4 scnt))
+           ((hp6 !strbuf) (strbuf-push-byte! hp5 risk-tier))
+           ((hp7 !strbuf) (strbuf-push-byte! hp6 0))
+           (hdr-pre (strbuf-to-str hp7))
+           ((tl0 !strbuf) (strbuf-new (- total 20)))
+           ((tl1 !strbuf) (vm/aml-vm-push-u32! tl0 0))
+           ((tl2 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl1 "CAPS") off0) (len b-caps)))
+           ((tl3 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl2 "META") off1) (len b-meta)))
+           ((tl4 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl3 "STRS") off2) (len b-strs)))
+           ((tl5 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl4 "STYL") off3) (len b-styl)))
+           ((tl6 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl5 "NODE") off4) (len b-node)))
+           ((tl7 !strbuf) (if has-actn
+                            (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl6 "ACTN") off5) (len b-actn))
+                            tl6))
+           ((tl8 !strbuf) (push-zero-pad! (strbuf-push-str! tl7 b-caps) (- (align4 (len b-caps)) (len b-caps))))
+           ((tl9 !strbuf) (push-zero-pad! (strbuf-push-str! tl8 b-meta) (- (align4 (len b-meta)) (len b-meta))))
+           ((tl10 !strbuf) (push-zero-pad! (strbuf-push-str! tl9 b-strs) (- (align4 (len b-strs)) (len b-strs))))
+           ((tl11 !strbuf) (push-zero-pad! (strbuf-push-str! tl10 b-styl) (- (align4 (len b-styl)) (len b-styl))))
+           ((tl12 !strbuf) (push-zero-pad! (strbuf-push-str! tl11 b-node) (- (align4 (len b-node)) (len b-node))))
+           ((tl13 !strbuf) (if has-actn
+                             (push-zero-pad! (strbuf-push-str! tl12 b-actn) (- (align4 (len b-actn)) (len b-actn)))
+                             tl12))
+           (tail (strbuf-to-str tl13))
+           (crc (z/crc32-update (z/crc32 hdr-pre) tail))
+           ((out0 !strbuf) (strbuf-new total))
+           ((out1 !strbuf) (strbuf-push-str! out0 hdr-pre))
+           ((out2 !strbuf) (vm/aml-vm-push-u32! out1 crc))
+           ((out3 !strbuf) (strbuf-push-str! out2 tail)))
+      (strbuf-to-str out3)))
+
   ;; Encode AmlDoc into exact canonical .amlb (AMLB v1) binary slab with IEEE CRC-32 header.
   (def aml-encode-bin ((doc ast/AmlDoc) (risk-tier i64)) -> (res/Result str str)
     (if (or (< risk-tier 0) (> risk-tier 3))
@@ -420,49 +556,77 @@
              (b-strs (encode-strs-sec strs-canon))
              (b-styl (encode-styl-sec styls-canon))
              (b-node (encode-node-sec nds (ast/amldoc-styles doc) stmap smap))
-             (b-actn (if (null actn) "" (encode-actn-sec actn smap)))
-             (scnt (if has-actn 6 5))
-             (off0 (+ 24 (* scnt 12)))
-             (off1 (+ off0 (align4 (len b-caps))))
-             (off2 (+ off1 (align4 (len b-meta))))
-             (off3 (+ off2 (align4 (len b-strs))))
-             (off4 (+ off3 (align4 (len b-styl))))
-             (off5 (+ off4 (align4 (len b-node))))
-             (total (if has-actn (+ off5 (align4 (len b-actn))) off5))
-             (flags (if has-actn 1 0))
-             ;; Build header prefix [0..16)
-             ((hp0 !strbuf) (strbuf-new 16))
-             ((hp1 !strbuf) (strbuf-push-str! hp0 "AMLB"))
-             ((hp2 !strbuf) (vm/aml-vm-push-u16! hp1 1))
-             ((hp3 !strbuf) (vm/aml-vm-push-u16! hp2 flags))
-             ((hp4 !strbuf) (vm/aml-vm-push-u32! hp3 total))
-             ((hp5 !strbuf) (vm/aml-vm-push-u16! hp4 scnt))
-             ((hp6 !strbuf) (strbuf-push-byte! hp5 risk-tier))
-             ((hp7 !strbuf) (strbuf-push-byte! hp6 0))
-             (hdr-pre (strbuf-to-str hp7))
-             ;; Build tail [20..total) = reserved2 (4 B) + directory + padded sections
-             ((tl0 !strbuf) (strbuf-new (- total 20)))
-             ((tl1 !strbuf) (vm/aml-vm-push-u32! tl0 0))
-             ((tl2 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl1 "CAPS") off0) (len b-caps)))
-             ((tl3 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl2 "META") off1) (len b-meta)))
-             ((tl4 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl3 "STRS") off2) (len b-strs)))
-             ((tl5 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl4 "STYL") off3) (len b-styl)))
-             ((tl6 !strbuf) (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl5 "NODE") off4) (len b-node)))
-             ((tl7 !strbuf) (if has-actn
-                              (vm/aml-vm-push-u32! (vm/aml-vm-push-u32! (strbuf-push-str! tl6 "ACTN") off5) (len b-actn))
-                              tl6))
-             ((tl8 !strbuf) (push-zero-pad! (strbuf-push-str! tl7 b-caps) (- (align4 (len b-caps)) (len b-caps))))
-             ((tl9 !strbuf) (push-zero-pad! (strbuf-push-str! tl8 b-meta) (- (align4 (len b-meta)) (len b-meta))))
-             ((tl10 !strbuf) (push-zero-pad! (strbuf-push-str! tl9 b-strs) (- (align4 (len b-strs)) (len b-strs))))
-             ((tl11 !strbuf) (push-zero-pad! (strbuf-push-str! tl10 b-styl) (- (align4 (len b-styl)) (len b-styl))))
-             ((tl12 !strbuf) (push-zero-pad! (strbuf-push-str! tl11 b-node) (- (align4 (len b-node)) (len b-node))))
-             ((tl13 !strbuf) (if has-actn
-                               (push-zero-pad! (strbuf-push-str! tl12 b-actn) (- (align4 (len b-actn)) (len b-actn)))
-                               tl12))
-             (tail (strbuf-to-str tl13))
-             (crc (z/crc32-update (z/crc32 hdr-pre) tail))
-             ((out0 !strbuf) (strbuf-new total))
-             ((out1 !strbuf) (strbuf-push-str! out0 hdr-pre))
-             ((out2 !strbuf) (vm/aml-vm-push-u32! out1 crc))
-             ((out3 !strbuf) (strbuf-push-str! out2 tail)))
-        (res/Ok (strbuf-to-str out3))))))
+             (b-actn (if (null actn) "" (encode-actn-sec actn smap))))
+        (res/Ok (package-amlb 1 risk-tier has-actn b-caps b-meta b-strs b-styl b-node b-actn)))))
+
+  ;; Validate a single prop value for fail-closed v2 encoding (rejects negative/out-of-range u32 & Q4 values).
+  (def- check-props-v2 ((ps (list ast/AmlProp))) -> (res/Result bool str)
+    (if (null ps)
+      (res/Ok t)
+      (let* ((p (car ps)) (kid (ast/amlprop-key-id p)) (vk (ast/amlprop-val-kind p)) (vi (ast/amlprop-val-i p)))
+        (cond
+          ((or (fx< kid 0) (fx> kid 14)) (res/Err "ERR_BINARY: prop key_id out of range"))
+          ((or (fx< vk 0) (fx> vk 4)) (res/Err "ERR_BINARY: prop val_kind out of range"))
+          ((and (fx= vk (ast/VK-I64-Q4)) (or (< vi -2147483648) (> vi 2147483647)))
+           (res/Err "ERR_BINARY: Q4 prop value out of signed 32-bit range"))
+          ((and (not (fx= vk (ast/VK-I64-Q4))) (not (fx= vk (ast/VK-STR-ID))) (or (< vi 0) (> vi 4294967295)))
+           (res/Err "ERR_BINARY: prop value out of unsigned 32-bit range"))
+          ((and (fx= vk (ast/VK-BOOL)) (or (< vi 0) (> vi 1)))
+           (res/Err "ERR_BINARY: bool prop value must be 0 or 1"))
+          (t (check-props-v2 (cdr ps)))))))
+
+  ;; Recursively validate every node in `root` before v2 encoding (strict depth <= 256, prop <= 32, exact u32 ranges).
+  (def- check-node-v2 ((nd ast/AmlNode) (depth i64)) -> (res/Result bool str)
+    (if (fx> depth 256)
+      (res/Err "ERR_LIMIT: AMLB v2 encoder depth exceeds 256")
+      (let* ((k (ast/amlnode-kind nd)) (fl (ast/amlnode-flags nd))
+             (aid (ast/amlnode-action-id nd)) (aa (ast/amlnode-aux-a nd)) (ab (ast/amlnode-aux-b nd))
+             (ps (ast/amlnode-props nd)))
+        (cond
+          ((or (fx< k 0) (fx>= k (ast/NK-COUNT))) (res/Err "ERR_BINARY: node kind out of range"))
+          ((or (fx< fl 0) (fx> fl 255)) (res/Err "ERR_BINARY: node flags out of byte range"))
+          ((or (fx< aid 0) (fx> aid (ast/SENTINEL-ACTION-NONE))) (res/Err "ERR_BINARY: action_id out of u16 range"))
+          ((or (< aa 0) (> aa 4294967295) (< ab 0) (> ab 4294967295))
+           (res/Err "ERR_BINARY: aux_a/aux_b out of unsigned 32-bit range"))
+          ((fx> (len ps) 32) (res/Err "ERR_BINARY: node exceeds 32 properties"))
+          (t
+           (match (check-props-v2 ps)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (check-kids-v2 (ast/amlnode-children nd) (fx+ depth 1)))))))))
+
+  ;; Recursively validate child nodes for fail-closed v2 encoding.
+  (def- check-kids-v2 ((ks (list ast/AmlNode)) (depth i64)) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (match (check-node-v2 (car ks) depth)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (check-kids-v2 (cdr ks) depth)))))
+
+  ;; Encode AmlDoc into compact canonical .amlb v2 (AMLB v2: varint STRS + DFS compact varint NODE).
+  (def aml-encode-bin-v2 ((doc ast/AmlDoc) (risk-tier i64)) -> (res/Result str str)
+    (if (or (< risk-tier 0) (> risk-tier 3))
+      (res/Err "ERR_BINARY: risk_tier must be 0..3")
+      (match (check-node-v2 (ast/amldoc-root doc) 1)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let* ((actn (ast/amldoc-actn doc))
+                (has-actn (not (null actn)))
+                (nds (bfs-loop (list (ast/amldoc-root doc)) nil nil))
+                (meta (ast/amldoc-meta doc))
+                (s0 (list (ast/amlmeta-title meta) (ast/amlmeta-lang meta) (ast/amlmeta-desc meta)))
+                (s1 (collect-node-strs nds s0))
+                (s2 (if (null actn)
+                      s1
+                      (append (vec-str-to-list (ast/amlactn-str-pool actn) 0 (len (ast/amlactn-str-pool actn)) nil)
+                              (collect-field-strs (ast/amlactn-fields actn) s1))))
+                (strs-canon (aml-sort-uniq-strs s2))
+                (smap (index-map-loop strs-canon 0 (map)))
+                (styls-canon (aml-sort-uniq-strs (collect-node-style-bytes nds (ast/amldoc-styles doc) nil)))
+                (stmap (index-map-loop styls-canon 0 (map)))
+                (b-caps (encode-caps-sec (ast/amldoc-caps doc)))
+                (b-meta (encode-meta-sec meta smap))
+                (b-strs (encode-strs-v2-sec strs-canon))
+                (b-styl (encode-styl-sec styls-canon))
+                (b-node (encode-node-v2-sec (ast/amldoc-root doc) (len nds) (ast/amldoc-styles doc) stmap smap))
+                (b-actn (if (null actn) "" (encode-actn-sec actn smap))))
+           (res/Ok (package-amlb 2 risk-tier has-actn b-caps b-meta b-strs b-styl b-node b-actn))))))))

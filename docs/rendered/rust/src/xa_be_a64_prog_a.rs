@@ -3093,7 +3093,8 @@ fn xa_be_a64_sha256_rounds_ir(g: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`.
+/// Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`;
+/// the state, message and scratch vector registers are zeroed before return.
 // local
 fn xa_be_a64_tramp_sha256_hw_ir() -> Val {
     xa_append_fast(
@@ -3126,6 +3127,17 @@ fn xa_be_a64_tramp_sha256_hw_ir() -> Val {
                 vec![sym("bcond"), "ne", ".La_sha256_blk"],
                 vec![sym("str-q"), 0, 0, 0],
                 vec![sym("str-q"), 1, 0, 16],
+                vec![sym("v-movi0"), 0],
+                vec![sym("v-movi0"), 1],
+                vec![sym("v-movi0"), 2],
+                vec![sym("v-movi0"), 3],
+                vec![sym("v-movi0"), 4],
+                vec![sym("v-movi0"), 5],
+                vec![sym("v-movi0"), 6],
+                vec![sym("v-movi0"), 7],
+                vec![sym("v-movi0"), 16],
+                vec![sym("v-movi0"), 17],
+                vec![sym("v-movi0"), 18],
                 vec![sym("lbl"), ".La_sha256_done"],
                 vec![sym("ret")]
             ]

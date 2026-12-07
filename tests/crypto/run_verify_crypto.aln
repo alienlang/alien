@@ -20,8 +20,9 @@
 ;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`, and the RFC 9180 HPKE /
 ;;;      X-Wing reference oracle `diff_hpke_xwing.py`) under python3; fails
 ;;;      closed if any required driver is missing, [SKIP] without python3.
-;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`,
-;;;      fail-closed).
+;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`)
+;;;      and the machine-code audit of every hand-emitted leaf (`alien-ir-verify --ct-leaf` via
+;;;      `tests/crypto/ct_leaf_audit_test.aln`), both fail-closed.
 ;;;   7. Post-quantum ACR TLS / QUIC suites (`tests/acr/t63_acr_tls_aes256_mldsa_pq.aln`,
 ;;;      `tests/acr/t64_acr_quic_pq_hw_aead.aln`) via `build/alien --acr --strict-types` at -O1 and -O2 on x86-64 and
 ;;;      at -O2 on AArch64 under qemu-aarch64 ([SKIP] without it).
@@ -71,7 +72,7 @@
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
         "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
-        "p256_fast_test.aln"))
+        "ct_leaf_audit_test.aln" "p256_fast_test.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
 (def- add-skip ((g Gate) (ln str)) -> Gate
@@ -325,17 +326,25 @@
       ((null py) (skip g "[SKIP] OpenSSL differential fuzzers: python3 not found"))
       (t (run-fuzzers g py names)))))
 
-;; Step 6: two-level constant-time taint suite (`alien-ir-verify --ct-check`), fail-closed.
+;; Step 6: two-level constant-time taint suite (`alien-ir-verify --ct-check`) and the machine-code leaf audit
+;; (`alien-ir-verify --ct-leaf`), fail-closed.
 (def- step-ct ((g Gate) (alien str) (irv str)) -> Gate (!io !fs-ro !exec)
   (let ((help (if (sh/exec-p irv) (cadr (sys-exec (list irv "--help") "")) "")))
     (cond
       ((not (s/contains help "--ct-check"))
        (verdict g nil "CT-taint check: build/alien-ir-verify does not support --ct-check"))
+      ((not (s/contains help "--ct-leaf"))
+       (verdict g nil "CT leaf audit: build/alien-ir-verify does not support --ct-leaf"))
       ((not (sh/file-p "tests/crypto/ct_taint_test.aln"))
        (verdict g nil "CT-taint check: tests/crypto/ct_taint_test.aln is missing"))
-      (t (step g "CT-taint suite tests/crypto/ct_taint_test.aln"
-           (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
-           "CT_TAINT_TESTS_PASSED")))))
+      ((not (sh/file-p "tests/crypto/ct_leaf_audit_test.aln"))
+       (verdict g nil "CT leaf audit: tests/crypto/ct_leaf_audit_test.aln is missing"))
+      (t (step (step g "CT-taint suite tests/crypto/ct_taint_test.aln"
+                 (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
+                 "CT_TAINT_TESTS_PASSED")
+           "Machine-code CT leaf audit tests/crypto/ct_leaf_audit_test.aln"
+           (list alien "--strict-types" "-O2" "--file" "tests/crypto/ct_leaf_audit_test.aln" "--run" "main")
+           "CT_LEAF_AUDIT_PASSED")))))
 
 ;; Post-quantum ACR TLS / QUIC fixtures run by step 7 (each prints "PASS <name>").
 (def- acr-pq-fixtures () -> (list str)

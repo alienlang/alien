@@ -1871,7 +1871,7 @@ function xacPrintHelp() {
   print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
   print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)");
   print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),");
-  print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),");
+  print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos, arm64-apple-macos),");
   print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),");
   print("                            aarch64-linux-android (arm64-android, android-arm64),");
   print("                            x86-64-linux-android (x86_64-linux-android, android-x64),");
@@ -2160,13 +2160,13 @@ function xacEffectiveLibP(opts) {
   );
 }
 
-/** Canonical --target triples paired with their accepted aliases (mirrors the compiler's xa-tgt-lookup table). */
+/** Normalize target aliases to canonical triples before invoking the compiler. */
 /** @returns {unknown} */
 function xacTargetTable() {
   return [
     ["x86-64-linux", "x86_64-linux", "x86-64"],
     ["aarch64-linux", "arm64-linux", "aarch64"],
-    ["aarch64-apple-darwin", "arm64-apple-darwin", "arm64-macos", "aarch64-darwin"],
+    ["aarch64-apple-darwin", "arm64-apple-darwin", "arm64-macos", "arm64-apple-macos", "aarch64-darwin"],
     ["aarch64-apple-ios", "arm64-ios"],
     ["aarch64-apple-ios-sim", "arm64-ios-sim"],
     ["aarch64-linux-android", "aarch64-android", "arm64-android", "android-arm64"],

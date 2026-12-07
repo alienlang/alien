@@ -112,19 +112,20 @@
         ((and (pairp (cdr r)) (eq (cdr (cdr r)) t)) (m4-tally (fx- n 1) (fx+ good 1)))
         (t (m4-tally (fx- n 1) good))))))
 
-;; n green TCP clients against a green echo server on an ephemeral 127.0.0.1 port; returns the matching echo count
-;; (the server's own completion reply is counted too, so a full pass returns n + 1).
+;; Check library signal opt-in fails closed, then count successful TCP echoes plus the server's reply.
 (def m4-tcp ((n i64)) -> i64 (!io !actors)
-  (let ((lp (acr_net/acr-tcp-listen 0)))
-    (if (not (pairp lp))
-      -1
-      (let* ((lfd (car lp))
-             (me (self))
-             (_s (spawn m4-tcp-server (list lfd n me)))
-             (_c (m4-spawn-tcp (cdr lp) 0 n me))
-             (good (m4-tally (fx+ n 1) 0)))
-        (acr_net/acr-tcp-close lfd)
-        good))))
+  (if (or (acr_net/acr-signal-arm) (not (null (acr_net/acr-signal-wait 0))))
+    -2
+    (let ((lp (acr_net/acr-tcp-listen 0)))
+      (if (not (pairp lp))
+        -1
+        (let* ((lfd (car lp))
+               (me (self))
+               (_s (spawn m4-tcp-server (list lfd n me)))
+               (_c (m4-spawn-tcp (cdr lp) 0 n me))
+               (good (m4-tally (fx+ n 1) 0)))
+          (acr_net/acr-tcp-close lfd)
+          good)))))
 
 ;; AF_UNIX echo handler for one accepted connection.
 (def- m4-ux-handler ((ch i64)) (!net !actors)

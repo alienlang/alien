@@ -7,13 +7,13 @@
   (import exp.columnar_wire :as w)
   (export Logical NoLogical Utf8 MapType ListType EnumType Decimal Date Time Timestamp Integer NullType Json Bson
           Uuid Float16 Interval Variant OtherLogical
-          Node node-name node-mode node-physical node-width node-logical node-converted node-field-id node-children
-          Leaf leaf-path leaf-index leaf-type leaf-width leaf-def leaf-rep leaf-logical leaf-converted leaf-empty-def
-          Stats stats-null-count stats-distinct stats-min stats-max stats-legacy no-stats
+          Node make-node node-name node-mode node-physical node-width node-logical node-converted node-field-id node-children
+          Leaf make-leaf leaf-path leaf-index leaf-type leaf-width leaf-def leaf-rep leaf-logical leaf-converted leaf-empty-def
+          Stats make-stats stats-null-count stats-distinct stats-min stats-max stats-legacy no-stats
           Chunk make-chunk chunk-leaf chunk-codec chunk-count chunk-start chunk-end chunk-data chunk-dict chunk-raw-size
           chunk-stats chunk-encodings chunk-dict-only
-          Group group-count group-chunks group-raw-size
-          File file-bytes file-version file-root file-leaves file-groups file-count file-created-by file-kv file-pow2
+          Group make-group group-count group-chunks group-raw-size
+          File make-file file-bytes file-version file-root file-leaves file-groups file-count file-created-by file-kv file-pow2
           open open-limited open-footer-bytes i32-field i64-field parse-stats pow2-table)
 
   ;; Logical annotations from the LogicalType union, or from ConvertedType when only the legacy annotation exists.
@@ -73,14 +73,18 @@
                     (or (not (null (t/binary-field v 2))) (not (null (t/binary-field v 1))))))))
 
   ;; Builds 2^(e - 1075) for e in [1, 2046] (index 0 repeats 2^-1074 for subnormals), then +inf at 2047 and the
-  ;; canonical NaN at 2048; one exact multiply turns a significand into its double.
+  ;; canonical NaN at 2048; constructed directly from IEEE-754 bit patterns (zero runtime string-to-f64 bignum parse!).
+  (def- min-subnormal-f64 () -> f64
+    (f64-vec-ref (bytes-to-f64-vec (bytes-from-tvec (u8-vec-set (u8-vec-make 8 0) 0 1) 0 8) 0 1) 0))
+
   (def pow2-table () -> f64-vec
-    (pow2-fill (f64-vec-make 2049 0.0) 1 (f64 "4.9406564584124654e-324")))
+    (let ((sub0 (min-subnormal-f64)))
+      (pow2-fill (f64-vec-make 2049 0.0) 1 sub0 sub0)))
 
   ;; Doubles exactly from the smallest subnormal upward.
-  (def- pow2-fill ((tb !f64-vec) (i i64) (x f64)) -> !f64-vec
-    (if (fx= i 2047) (put (put (put tb 0 (f64 "4.9406564584124654e-324")) 2047 (f64 "inf")) 2048 (f64 "nan"))
-      (pow2-fill (put tb i x) (fx+ i 1) (f64* x 2.0))))
+  (def- pow2-fill ((tb !f64-vec) (i i64) (x f64) (sub0 f64)) -> !f64-vec
+    (if (fx= i 2047) (put (put (put tb 0 sub0) 2047 (f64/ 1.0 0.0)) 2048 (f64/ 0.0 0.0))
+      (pow2-fill (put tb i x) (fx+ i 1) (f64* x 2.0) sub0)))
 
   ;; Reads a TimeUnit union (MILLIS 1, MICROS 2, NANOS 3), or 0 when absent or malformed.
   (def- time-unit ((v t/Compact)) -> i64

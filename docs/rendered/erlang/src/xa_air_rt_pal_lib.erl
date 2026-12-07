@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 12 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 18 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_pal_lib_routines/0]).
+-export([xa_air_rt_pal_lib_routines/0, xa_air_rt_pal_fs_routines/0]).
 
 %% Provide the C ABI version, lifecycle lock, error buffer, and slab cleanup.
 % local
@@ -2150,4 +2150,932 @@ xa_air_rt_pal_lib_routines() ->
     _Th9 = xa_append_fast(xa_air_rt_pal_lib_thread_contexts(), _Th8),
     _Th10 = xa_append_fast(xa_air_rt_pal_lib_messages_and_actors(), _Th9),
     xa_append_fast(xa_air_rt_pal_lib_lifecycle_state(), _Th10).
+
+%% Provide fd I/O and normalize path and fd stat results.
+% local
+xa_air_rt_pal_fs_file_io() ->
+    [
+        [
+            routine,
+            "rt_pal_open",
+            [[path, i64], [pal_flags, i64], [mode, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[os_fl, i64, [call, "rt_pal_map_open_flags", pal_flags]]],
+                [
+                    impl,
+                    [
+                        apple,
+                        [
+                            'let',
+                            [[fd, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "open", 2, path, os_fl, mode]]]]],
+                            ['if', ['<', fd, 0], [tailcall, "rt_pal_neg_errno"]],
+                            [ret, fd]
+                        ]
+                    ],
+                    [portable, [ret, [sys, openat, -100, path, os_fl, mode]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_close",
+            [[fd, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "close", 0, fd]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, [sys, close, fd]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_read",
+            [[fd, i64], [buf, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, ['call-ext-raw', "read", 0, fd, buf, n]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, rc]
+                    ]
+                ],
+                [portable, [ret, [sys, read, fd, buf, n]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_write",
+            [[fd, i64], [buf, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, ['call-ext-raw', "write", 0, fd, buf, n]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, rc]
+                    ]
+                ],
+                [portable, [ret, [sys, write, fd, buf, n]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_stat",
+            [[path, i64], [nofollow, i64], [out_i, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let*',
+                        [
+                            [sb_i, i64, ['ptr->i64', [alloca, 160]]],
+                            [
+                                rc,
+                                i64,
+                                [
+                                    'if',
+                                    ['!=', nofollow, 0],
+                                    [sext, i64, [trunc, i32, ['call-ext-raw', "lstat", 0, path, sb_i]]],
+                                    [sext, i64, [trunc, i32, ['call-ext-raw', "stat", 0, path, sb_i]]]
+                                ]
+                            ]
+                        ],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [
+                            'let*',
+                            [
+                                [sbp, ptr, ['i64->ptr', sb_i]],
+                                [out, ptr, ['i64->ptr', out_i]],
+                                [sdev, i64, [zext, i64, [load, i32, sbp, 0]]]
+                            ],
+                            [store, i32, out, 0, [zext, i32, [load, i16, sbp, 4]]],
+                            [store, i32, out, 4, [trunc, i32, 0]],
+                            [store, i64, out, 8, [load, i64, sbp, 96]],
+                            [store, i64, out, 16, [load, i64, sbp, 48]],
+                            [store, i64, out, 24, [load, i64, sbp, 56]],
+                            [store, i64, out, 32, [load, i64, sbp, 8]],
+                            [store, i64, out, 40, ['or', [shl, ['and', [shr, sdev, 24], 255], 32], ['and', sdev, 16777215]]],
+                            [ret, 0]
+                        ]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        'let*',
+                        [[tmp, ptr, [alloca, 48]], [rc, i64, [call, "rt_w1s_stat_path", path, nofollow, tmp]]],
+                        ['if', ['!=', rc, 0], [ret, rc]],
+                        [
+                            'let',
+                            [[out, ptr, ['i64->ptr', out_i]]],
+                            [store, i32, out, 0, [trunc, i32, [load, i64, tmp, 0]]],
+                            [store, i32, out, 4, [trunc, i32, 0]],
+                            [store, i64, out, 8, [load, i64, tmp, 8]],
+                            [store, i64, out, 16, [load, i64, tmp, 16]],
+                            [store, i64, out, 24, 0],
+                            [store, i64, out, 32, [load, i64, tmp, 24]],
+                            [store, i64, out, 40, [load, i64, tmp, 32]],
+                            [ret, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_fstat",
+            [[fd, i64], [out_i, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let*',
+                        [
+                            [sb_i, i64, ['ptr->i64', [alloca, 160]]],
+                            [rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fstat", 0, fd, sb_i]]]]
+                        ],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [
+                            'let*',
+                            [
+                                [sbp, ptr, ['i64->ptr', sb_i]],
+                                [out, ptr, ['i64->ptr', out_i]],
+                                [sdev, i64, [zext, i64, [load, i32, sbp, 0]]]
+                            ],
+                            [store, i32, out, 0, [zext, i32, [load, i16, sbp, 4]]],
+                            [store, i32, out, 4, [trunc, i32, 0]],
+                            [store, i64, out, 8, [load, i64, sbp, 96]],
+                            [store, i64, out, 16, [load, i64, sbp, 48]],
+                            [store, i64, out, 24, [load, i64, sbp, 56]],
+                            [store, i64, out, 32, [load, i64, sbp, 8]],
+                            [store, i64, out, 40, ['or', [shl, ['and', [shr, sdev, 24], 255], 32], ['and', sdev, 16777215]]],
+                            [ret, 0]
+                        ]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        'let*',
+                        [[tmp, ptr, [alloca, 48]], [rc, i64, [call, "rt_w1s_stat_fd", fd, tmp]]],
+                        ['if', ['!=', rc, 0], [ret, rc]],
+                        [
+                            'let',
+                            [[out, ptr, ['i64->ptr', out_i]]],
+                            [store, i32, out, 0, [trunc, i32, [load, i64, tmp, 0]]],
+                            [store, i32, out, 4, [trunc, i32, 0]],
+                            [store, i64, out, 8, [load, i64, tmp, 8]],
+                            [store, i64, out, 16, [load, i64, tmp, 16]],
+                            [store, i64, out, 24, 0],
+                            [store, i64, out, 32, [load, i64, tmp, 24]],
+                            [store, i64, out, 40, [load, i64, tmp, 32]],
+                            [ret, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Wrap path operations and descriptor flag changes in the PAL ABI.
+% local
+xa_air_rt_pal_fs_paths_and_flags() ->
+    [
+        [
+            routine,
+            "rt_pal_mkdir",
+            [[path, i64], [mode, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "mkdir", 0, path, mode]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, [sys, mkdirat, -100, path, mode]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_unlink",
+            [[path, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "unlink", 0, path]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, [sys, unlinkat, -100, path, 0]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_rename",
+            [[src, i64], [dst, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "rename", 0, src, dst]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, [sys, renameat, -100, src, -100, dst]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_readlink",
+            [[path, i64], [buf, i64], [buflen, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, ['call-ext-raw', "readlink", 0, path, buf, buflen]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, rc]
+                    ]
+                ],
+                [portable, [ret, [sys, readlinkat, -100, path, buf, buflen]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_getcwd",
+            [[buf, i64], [buflen, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[p, i64, ['call-ext-raw', "getcwd", 0, buf, buflen]]],
+                        ['if', ['==', p, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [
+                            'let',
+                            [[n, i64, 0]],
+                            [
+                                while,
+                                ['and', ['<', n, buflen], ['!=', [zext, i64, [load, i8, ['i64->ptr', ['+', buf, n]], 0]], 0]],
+                                ['set!', n, ['+', n, 1]]
+                            ],
+                            [ret, ['+', n, 1]]
+                        ]
+                    ]
+                ],
+                [portable, [ret, [sys, getcwd, buf, buflen]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_chmod",
+            [[path, i64], [mode, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "chmod", 0, path, mode]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, [sys, fchmodat, -100, path, mode, 0]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_fcntl_nonblock",
+            [[fd, i64], [on, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[fl, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, 3]]]]],
+                        ['if', ['<', fl, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [
+                            'let*',
+                            [
+                                [nfl, i64, ['if', ['!=', on, 0], ['or', fl, 4], ['and', fl, -5]]],
+                                [rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, 4, nfl]]]]
+                            ],
+                            ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                            [ret, 0]
+                        ]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[fl, i64, [sys, fcntl, fd, 3, 0]]],
+                        ['if', ['<', fl, 0], [ret, fl]],
+                        [
+                            'let',
+                            [[nfl, i64, ['if', ['!=', on, 0], ['or', fl, 2048], ['and', fl, -2049]]]],
+                            [ret, [sys, fcntl, fd, 4, nfl]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_fcntl_cloexec",
+            [[fd, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "fcntl", 2, fd, 2, 1]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, [sys, fcntl, fd, 2, 1]]]
+            ]
+        ]
+    ].
+
+%% Provide clocks, RNG, exit, pipes, and executable path lookup.
+% local
+xa_air_rt_pal_fs_process_basics() ->
+    [
+        [
+            routine,
+            "rt_pal_clock_ns",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let*',
+                        [
+                            [ts_i, i64, ['ptr->i64', [alloca, 16]]],
+                            [rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "clock_gettime", 0, 6, ts_i]]]]
+                        ],
+                        ['if', ['<', rc, 0], [ret, 0]],
+                        [
+                            'let',
+                            [[ts, ptr, ['i64->ptr', ts_i]]],
+                            [ret, ['+', ['*', [load, i64, ts, 0], 1000000000], [load, i64, ts, 8]]]
+                        ]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        'let*',
+                        [[ts, ptr, [alloca, 16]], ['_rc', i64, [sys, clock_gettime, 1, ['ptr->i64', ts]]]],
+                        [ret, ['+', ['*', [load, i64, ts, 0], 1000000000], [load, i64, ts, 8]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_nanosleep",
+            [[ns, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['<=', ns, 0], [ret, 0]],
+            [
+                'let*',
+                [[ts_i, i64, ['ptr->i64', [alloca, 16]]], [ts, ptr, ['i64->ptr', ts_i]]],
+                [store, i64, ts, 0, [sdiv, ns, 1000000000]],
+                [store, i64, ts, 8, [srem, ns, 1000000000]],
+                [
+                    impl,
+                    [
+                        apple,
+                        [
+                            'let',
+                            [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "nanosleep", 0, ts_i, 0]]]]],
+                            ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                            [ret, 0]
+                        ]
+                    ],
+                    [portable, [ret, [sys, nanosleep, ts_i, 0]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_getrandom",
+            [[buf, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [apple, ['call-ext-raw-void', "arc4random_buf", 0, buf, n], [ret, n]],
+                [portable, [ret, [sys, getrandom, buf, n, 0]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_exit",
+            [[code, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [impl, [apple, ['call-ext-raw-void', "_exit", 0, code]], [portable, ['sys-void', exit_group, code]]]
+        ],
+        [
+            routine,
+            "rt_pal_pipe",
+            [[fds_ptr, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pipe", 0, fds_ptr]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [
+                            'let',
+                            [
+                                [rfd, i64, [sext, i64, [load, i32, ['i64->ptr', fds_ptr], 0]]],
+                                [wfd, i64, [sext, i64, [load, i32, ['i64->ptr', fds_ptr], 4]]]
+                            ],
+                            ['call-void', "rt_pal_fcntl_cloexec", rfd],
+                            ['call-void', "rt_pal_fcntl_cloexec", wfd],
+                            [ret, 0]
+                        ]
+                    ]
+                ],
+                [portable, [ret, [sys, pipe2, fds_ptr, 524288]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_self_exe",
+            [[buf, i64], [buflen, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    darwin,
+                    [
+                        'let',
+                        [[sz_i, i64, ['ptr->i64', [alloca, 8]]]],
+                        [store, i32, ['i64->ptr', sz_i], 0, [trunc, i32, buflen]],
+                        [
+                            'let',
+                            [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "_NSGetExecutablePath", 0, buf, sz_i]]]]],
+                            ['if', ['!=', rc, 0], [ret, -34]],
+                            [
+                                'let',
+                                [[n, i64, 0]],
+                                [
+                                    while,
+                                    ['and', ['<', n, buflen], ['!=', [zext, i64, [load, i8, ['i64->ptr', ['+', buf, n]], 0]], 0]],
+                                    ['set!', n, ['+', n, 1]]
+                                ],
+                                [ret, n]
+                            ]
+                        ]
+                    ]
+                ],
+                [ios, [ret, -38]],
+                ['ios-sim', [ret, -38]],
+                [portable, [ret, -38]]
+            ]
+        ]
+    ].
+
+%% Enumerate directory entries through the native filesystem ABI.
+% local
+xa_air_rt_pal_fs_directory_list() ->
+    [
+        [
+            routine,
+            "rt_pal_dir_list",
+            [[path_cstr, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[dirp, i64, ['call-ext-raw', "opendir", 0, path_cstr]]],
+                        ['if', ['==', dirp, 0], [ret, [nil]]],
+                        [
+                            'let',
+                            [[buf, i64, [sys, mmap, 0, 65536, 3, 34, -1, 0]], [cap, i64, 65536], [used, i64, 0], [oom, i64, 0]],
+                            [
+                                'if',
+                                ['or', ['<=', buf, 0], ['u>', buf, -4096]],
+                                [progn, ['call-ext-raw-void', "closedir", 0, dirp], ['call-void', "rt_gc_oom"], [ret, [nil]]]
+                            ],
+                            [
+                                while,
+                                ['==', 1, 1],
+                                [
+                                    'let',
+                                    [[ent, i64, ['call-ext-raw', "readdir", 0, dirp]]],
+                                    ['if', ['==', ent, 0], [break]],
+                                    [
+                                        'let*',
+                                        [
+                                            [namlen, i64, [zext, i64, [load, i16, ['i64->ptr', ent], 18]]],
+                                            [name_p, i64, ['+', ent, 21]],
+                                            [skip, i64, 0]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', namlen, 1],
+                                            ['if', ['==', [zext, i64, [load, i8, ['i64->ptr', name_p], 0]], 46], ['set!', skip, 1]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', namlen, 2],
+                                            [
+                                                'if',
+                                                [
+                                                    'and',
+                                                    ['==', [zext, i64, [load, i8, ['i64->ptr', name_p], 0]], 46],
+                                                    ['==', [zext, i64, [load, i8, ['i64->ptr', name_p], 1]], 46]
+                                                ],
+                                                ['set!', skip, 1]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', skip, 0],
+                                            [
+                                                progn,
+                                                [
+                                                    'if',
+                                                    ['u>', ['+', ['+', used, namlen], 2], cap],
+                                                    [
+                                                        'let',
+                                                        [[nb, i64, [sys, mmap, 0, [shl, cap, 1], 3, 34, -1, 0]]],
+                                                        ['if', ['or', ['<=', nb, 0], ['u>', nb, -4096]], [progn, ['set!', oom, 1], [break]]],
+                                                        [memcpy, ['i64->ptr', nb], ['i64->ptr', buf], used],
+                                                        ['sys-void', munmap, buf, cap],
+                                                        ['set!', buf, nb],
+                                                        ['set!', cap, [shl, cap, 1]]
+                                                    ]
+                                                ],
+                                                [store, i16, ['i64->ptr', ['+', buf, used]], 0, [trunc, i16, namlen]],
+                                                [
+                                                    'if',
+                                                    ['>', namlen, 0],
+                                                    [memcpy, ['i64->ptr', ['+', ['+', buf, used], 2]], ['i64->ptr', name_p], namlen]
+                                                ],
+                                                ['set!', used, ['+', ['+', used, namlen], 2]]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ['call-ext-raw-void', "closedir", 0, dirp],
+                            [
+                                'if',
+                                ['!=', oom, 0],
+                                [progn, ['sys-void', munmap, buf, cap], ['call-void', "rt_gc_oom"], [ret, [nil]]]
+                            ],
+                            [
+                                'let',
+                                [[tc, i64, ['tc-load', base]], [acc, val, [nil]], [off, i64, 0]],
+                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, buf],
+                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, cap],
+                                [
+                                    while,
+                                    ['<', off, used],
+                                    [
+                                        'let*',
+                                        [
+                                            [nl, i64, [zext, i64, [load, i16, ['i64->ptr', ['+', buf, off]], 0]]],
+                                            [s, val, [call, "rt_str_alloc", nl]],
+                                            [dst, i64, ['+', ['-', ['val->i64', s], 2], 16]]
+                                        ],
+                                        ['if', ['>', nl, 0], [memcpy, ['i64->ptr', dst], ['i64->ptr', ['+', ['+', buf, off], 2]], nl]],
+                                        ['set!', acc, [call, "rt_b_cons", s, acc]],
+                                        ['set!', off, ['+', ['+', off, nl], 2]]
+                                    ]
+                                ],
+                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                ['sys-void', munmap, buf, cap],
+                                [ret, acc]
+                            ]
+                        ]
+                    ]
+                ],
+                [portable, [ret, [nil]]]
+            ]
+        ]
+    ].
+
+%% Provide process spawning and PATH-based executable lookup.
+% local
+xa_air_rt_pal_fs_spawn() ->
+    [
+        [
+            routine,
+            "rt_pal_posix_spawn",
+            [[pid_out, i64], [path, i64], [file_actions, i64], [attrp, i64], [argv, i64], [envp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    darwin,
+                    [
+                        'let',
+                        [
+                            [
+                                rc,
+                                i64,
+                                [
+                                    sext,
+                                    i64,
+                                    [trunc, i32, ['call-ext-raw', "posix_spawn", 0, pid_out, path, file_actions, attrp, argv, envp]]
+                                ]
+                            ]
+                        ],
+                        ['if', ['!=', rc, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc]]]],
+                        [ret, 0]
+                    ]
+                ],
+                [ios, [ret, -38]],
+                ['ios-sim', [ret, -38]],
+                [portable, [ret, -38]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_spawn_exec",
+            [[path, i64], [argv, i64], [envp, i64], [in_fd, i64], [out_fd, i64], [err_fd, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    darwin,
+                    [
+                        'let*',
+                        [
+                            [attr_i, i64, ['ptr->i64', [alloca, 8]]],
+                            [fa_i, i64, ['ptr->i64', [alloca, 8]]],
+                            [sigset_i, i64, ['ptr->i64', [alloca, 8]]],
+                            [pid_i, i64, ['ptr->i64', [alloca, 8]]],
+                            [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "posix_spawnattr_init", 0, attr_i]]]]
+                        ],
+                        ['if', ['!=', rc1, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc1]]]],
+                        ['call-ext-raw-void', "posix_spawnattr_setflags", 0, attr_i, 16388],
+                        [store, i32, ['i64->ptr', sigset_i], 0, [trunc, i32, 16781312]],
+                        ['call-ext-raw-void', "posix_spawnattr_setsigdefault", 0, attr_i, sigset_i],
+                        [
+                            'let',
+                            [[rc2, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "posix_spawn_file_actions_init", 0, fa_i]]]]],
+                            [
+                                'if',
+                                ['!=', rc2, 0],
+                                [
+                                    progn,
+                                    ['call-ext-raw-void', "posix_spawnattr_destroy", 0, attr_i],
+                                    [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc2]]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['and', ['>=', in_fd, 0], ['!=', in_fd, 0]],
+                                ['call-ext-raw-void', "posix_spawn_file_actions_adddup2", 0, fa_i, in_fd, 0],
+                                ['call-ext-raw-void', "posix_spawn_file_actions_addinherit_np", 0, fa_i, 0]
+                            ],
+                            [
+                                'if',
+                                ['and', ['>=', out_fd, 0], ['!=', out_fd, 1]],
+                                ['call-ext-raw-void', "posix_spawn_file_actions_adddup2", 0, fa_i, out_fd, 1],
+                                ['call-ext-raw-void', "posix_spawn_file_actions_addinherit_np", 0, fa_i, 1]
+                            ],
+                            [
+                                'if',
+                                ['and', ['>=', err_fd, 0], ['!=', err_fd, 2]],
+                                ['call-ext-raw-void', "posix_spawn_file_actions_adddup2", 0, fa_i, err_fd, 2],
+                                ['call-ext-raw-void', "posix_spawn_file_actions_addinherit_np", 0, fa_i, 2]
+                            ],
+                            [store, i32, ['i64->ptr', pid_i], 0, [trunc, i32, 0]],
+                            [
+                                'let',
+                                [
+                                    [
+                                        rc3,
+                                        i64,
+                                        [
+                                            sext,
+                                            i64,
+                                            [
+                                                trunc,
+                                                i32,
+                                                [
+                                                    'call-ext-raw',
+                                                    "posix_spawn",
+                                                    0,
+                                                    pid_i,
+                                                    path,
+                                                    fa_i,
+                                                    attr_i,
+                                                    argv,
+                                                    ['if', ['!=', envp, 0], envp, [load, i64, ['i64->ptr', ['call-ext-raw', "_NSGetEnviron", 0]], 0]]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                ['call-ext-raw-void', "posix_spawn_file_actions_destroy", 0, fa_i],
+                                ['call-ext-raw-void', "posix_spawnattr_destroy", 0, attr_i],
+                                ['if', ['!=', rc3, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc3]]]],
+                                [ret, [sext, i64, [load, i32, ['i64->ptr', pid_i], 0]]]
+                            ]
+                        ]
+                    ]
+                ],
+                [ios, [ret, -38]],
+                ['ios-sim', [ret, -38]],
+                [portable, [ret, -38]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_spawn_exec_search",
+            [[cmd, i64], [argv, i64], [envp, i64], [in_fd, i64], [out_fd, i64], [err_fd, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    darwin,
+                    [
+                        'let',
+                        [
+                            [clen, i64, 0],
+                            [has_slash, i64, 0],
+                            [pid, i64, -2],
+                            [k, i64, 0],
+                            [pbuf, i64, ['ptr->i64', [alloca, 512]]],
+                            [st_buf, i64, ['ptr->i64', [alloca, 160]]]
+                        ],
+                        [
+                            while,
+                            ['<', clen, 4096],
+                            [
+                                'let',
+                                [[c, i64, [zext, i64, [load, i8, ['i64->ptr', cmd], clen]]]],
+                                ['if', ['==', c, 0], [break]],
+                                ['if', ['==', c, 47], ['set!', has_slash, 1]]
+                            ],
+                            ['set!', clen, ['+', clen, 1]]
+                        ],
+                        ['if', ['==', clen, 0], [ret, -2]],
+                        [
+                            'if',
+                            ['!=', has_slash, 0],
+                            [tailcall, "rt_pal_spawn_exec", cmd, argv, envp, in_fd, out_fd, err_fd]
+                        ],
+                        ['if', ['>=', clen, 480], [ret, -36]],
+                        [
+                            while,
+                            ['<', k, 3],
+                            [
+                                'let*',
+                                [
+                                    [
+                                        pv,
+                                        val,
+                                        [
+                                            'if',
+                                            ['==', k, 0],
+                                            [data, "rt_d_w1s_usrbin"],
+                                            ['if', ['==', k, 1], [data, "rt_d_w1s_bin"], [data, "rt_d_w1s_usrlocbin"]]
+                                        ]
+                                    ],
+                                    [po, i64, ['-', ['val->i64', pv], 2]],
+                                    [pl, i64, [load, i64, ['i64->ptr', po], 8]]
+                                ],
+                                [memcpy, ['i64->ptr', pbuf], ['i64->ptr', ['+', po, 16]], pl],
+                                [memcpy, ['i64->ptr', ['+', pbuf, pl]], ['i64->ptr', cmd], ['+', clen, 1]],
+                                [
+                                    'if',
+                                    ['==', [sext, i64, [trunc, i32, ['call-ext-raw', "stat", 0, pbuf, st_buf]]], 0],
+                                    [
+                                        progn,
+                                        ['set!', pid, [call, "rt_pal_spawn_exec", pbuf, argv, envp, in_fd, out_fd, err_fd]],
+                                        [break]
+                                    ]
+                                ]
+                            ],
+                            ['set!', k, ['+', k, 1]]
+                        ],
+                        [ret, pid]
+                    ]
+                ],
+                [portable, [ret, -38]]
+            ]
+        ]
+    ].
+
+%% Return PAL file, filesystem, time, RNG, and process routines.
+xa_air_rt_pal_fs_routines() ->
+    _Th1 = xa_air_rt_pal_fs_spawn(),
+    _Th2 = xa_append_fast(xa_air_rt_pal_fs_directory_list(), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_pal_fs_process_basics(), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_pal_fs_paths_and_flags(), _Th3),
+    xa_append_fast(xa_air_rt_pal_fs_file_io(), _Th4).
 
