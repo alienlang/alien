@@ -751,6 +751,21 @@ typedef struct {
     /* Mamba-2 SSD serving kernels (rt_cuda_mamba2.h) */
     CUmodule m2_mod;
     CUfunction m2_fn[16];
+    /* Qwen3-VL multimodal Vision + MRoPE + DeepStack kernels (rt_cuda_vlm.h) */
+    CUmodule vlm_mod;
+    CUfunction vlm_fn[16];
+    /* FLUX.1 MMDiT / VAE kernels + cuBLASLt plans (rt_cuda_flux.h) */
+    void *flux;
+    void (*flux_teardown)(void *st);
+    /* Wan2.2 video DiT / causal 3D VAE kernels + cuBLASLt plans (rt_cuda_video_dit.h) */
+    void *vdit;
+    void (*vdit_teardown)(void *st);
+    /* Direct 1-D conv kernels (rt_cuda_conv1d_direct.h) */
+    CUmodule c1d_mod;
+    CUfunction c1d_fn[16];
+    int c1d_max_smem;
+    int c1d_sms;
+    int c1d_force_tile;
     /* Serving PTX modules have the same lifetime as the session's CUDA graphs. */
     CUmodule l3_mod, sv_mod;
     CUfunction l3_fn[16], sv_fn[13];
