@@ -86,17 +86,39 @@
       (let* ((x (f64- (f64-vec-ref xs (fx+ start k)) anchor)) (delta (f64- x mu)))
         (seed-mean xs start w (fx+ k 1) anchor (f64+ mu (f64/ delta (f64 (fx+ k 1))))))))
 
-  ;; Emits complete means with a linear slide and a fresh local anchor every block.
-  (def- roll-mean ((xs f64-vec) (i i64) (w i64) (step i64) (anchor f64) (mu f64) (out !f64-vec)) -> f64-vec
+  ;; seed-mean's recurrence for the four windows starting at s, s + w, s + 2w and s + 3w in lockstep: independent
+  ;; chains (anchored at each window's first sample, count c = k + 1 as an exact f64), so their divisions overlap.
+  ;; Stores the four seeds in lanes s, s + w, s + 2w and s + 3w of out and continues with the next blocks.
+  (def- seed4 ((xs f64-vec) (out !f64-vec) (s i64) (w i64) (nb i64) (k i64) (c f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
+               (m0 f64) (m1 f64) (m2 f64) (m3 f64)) -> !f64-vec
+    (if (fx>= k w)
+      (seeds xs (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out s m0) (fx+ s w) m1) (fx+ s (fx* 2 w)) m2)
+                  (fx+ s (fx* 3 w)) m3) w nb (fx+ (fx/ s w) 4))
+      (let* ((i (fx+ s k)) (d0 (f64- (f64- (f64-vec-ref xs i) a0) m0)) (d1 (f64- (f64- (f64-vec-ref xs (fx+ i w)) a1) m1))
+             (d2 (f64- (f64- (f64-vec-ref xs (fx+ i (fx* 2 w))) a2) m2)) (d3 (f64- (f64- (f64-vec-ref xs (fx+ i (fx* 3 w))) a3) m3)))
+        (seed4 xs out s w nb (fx+ k 1) (f64+ c 1.0) a0 a1 a2 a3 (f64+ m0 (f64/ d0 c)) (f64+ m1 (f64/ d1 c))
+          (f64+ m2 (f64/ d2 c)) (f64+ m3 (f64/ d3 c))))))
+
+  ;; Stores the seed-mean of every block window [bw, bw + w), b in [b, nb), in lane bw of out, four blocks at a time.
+  (def- seeds ((xs f64-vec) (out !f64-vec) (w i64) (nb i64) (b i64)) -> !f64-vec
+    (cond
+      ((fx>= b nb) out)
+      ((fx<= (fx+ b 4) nb)
+       (let ((s (fx* b w)))
+         (seed4 xs out s w nb 1 2.0 (f64-vec-ref xs s) (f64-vec-ref xs (fx+ s w)) (f64-vec-ref xs (fx+ s (fx* 2 w)))
+           (f64-vec-ref xs (fx+ s (fx* 3 w))) 0.0 0.0 0.0 0.0)))
+      (t (let ((s (fx* b w))) (seeds xs (f64-vec-set out s (seed-mean xs s w 1 (f64-vec-ref xs s) 0.0)) w nb (fx+ b 1))))))
+
+  ;; Emits complete means with a linear slide and a fresh local anchor every block: lane i of out holds the seeded
+  ;; mean of a block start (from seeds) and becomes mu + anchor.
+  (def- roll-mean ((xs f64-vec) (i i64) (w i64) (step i64) (anchor f64) (mu f64) (wf f64) (out !f64-vec)) -> f64-vec
     (let* (((next !f64-vec) (f64-vec-set out i (f64+ mu anchor))) (j (fx+ i 1)))
       (cond
         ((fx= j (f64-vec-len next)) next)
-        ((fx= step w)
-         (let ((a (f64-vec-ref xs j))) (roll-mean xs j w 1 a (seed-mean xs j w 1 a 0.0) next)))
+        ((fx= step w) (roll-mean xs j w 1 (f64-vec-ref xs j) (f64-vec-ref next j) wf next))
         (t
-         (let* ((old (f64- (f64-vec-ref xs i) anchor)) (x (f64- (f64-vec-ref xs (fx+ i w)) anchor))
-                (mu2 (f64+ mu (f64/ (f64- x old) (f64 w)))))
-           (roll-mean xs j w (fx+ step 1) anchor mu2 next))))))
+         (let* ((old (f64- (f64-vec-ref xs i) anchor)) (x (f64- (f64-vec-ref xs (fx+ i w)) anchor)))
+           (roll-mean xs j w (fx+ step 1) anchor (f64+ mu (f64/ (f64- x old) wf)) wf next))))))
 
   ;; Returns one mean for each complete window (first output ends at w-1).
   (def ts-rolling-mean ((xs f64-vec) (w i64) (lim TsLimits)) -> (res/Result f64-vec str)
@@ -105,18 +127,19 @@
         ((not (and (fx> w 0) (fx<= w n) (fx<= n (tslimits-max-work lim)) (series? xs lim)))
          (res/Err "rolling: invalid sample, window, or work limit"))
         ((fx= w 1) (res/Ok xs))
-        (t (let* ((a (f64-vec-ref xs 0)) (mu (seed-mean xs 0 w 1 a 0.0))
-                  (v (roll-mean xs 0 w 1 a mu (f64-vec-make (fx+ (fx- n w) 1) 0.0))))
+        (t (let* (((o !f64-vec) (seeds xs (f64-vec-make (fx+ (fx- n w) 1) 0.0) w (fx/ n w) 0))
+                  (v (roll-mean xs 0 w 1 (f64-vec-ref xs 0) (f64-vec-ref o 0) (f64 w) o)))
              (if (num/finite-vector? v) (res/Ok v) (res/Err "rolling: numerical overflow")))))))
 
   ;; Builds a right-to-left stack of anchored Welford moments for one full block.
-  (def- suffix-moments ((xs f64-vec) (base i64) (end i64) (i i64) (anchor f64) (mu f64) (m2 f64)
+  ;; n = end - i is carried as an exact f64, keeping an int-to-f64 conversion off the division chain.
+  (def- suffix-moments ((xs f64-vec) (base i64) (end i64) (i i64) (anchor f64) (mu f64) (m2 f64) (n f64)
                         (out !f64-vec)) -> !f64-vec
     (if (fx< i base) out
-      (let* ((n (f64 (fx- end i))) (d (f64- (f64- (f64-vec-ref xs i) anchor) mu))
+      (let* ((d (f64- (f64- (f64-vec-ref xs i) anchor) mu))
              (next (f64+ mu (f64/ d n))) (s (f64+ m2 (f64* d (f64* d (f64/ (f64- n 1.0) n)))))
              (j (fx* 2 (fx- i base))))
-        (suffix-moments xs base end (fx- i 1) anchor next s
+        (suffix-moments xs base end (fx- i 1) anchor next s (f64+ n 1.0)
           (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s)))))
 
   ;; Prepares the next full left block; every emitted window starts early enough that this block fits.
@@ -124,7 +147,7 @@
     (let* ((end (fx+ base w)) (last (fx- end 1)) (a (f64-vec-ref xs last))
            (b (if (fx< end (f64-vec-len xs)) (f64-vec-ref xs end) 0.0)))
       (std-range xs base end base w ddof a b 0.0 0.0
-        (suffix-moments xs base end last a 0.0 0.0 suffix) out)))
+        (suffix-moments xs base end last a 0.0 0.0 1.0 suffix) out)))
 
   ;; Slides by merging a left suffix and a growing right prefix with Chan's formula, never downdating M2.
   (def- std-range ((xs f64-vec) (base i64) (end i64) (i i64) (w i64) (ddof i64) (a f64) (b f64)
