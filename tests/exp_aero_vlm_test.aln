@@ -208,7 +208,29 @@
       ((r/Err e) nil)
       ((r/Ok s) (and (f64> (v/aerovlm-cdi s) 0.0) (f64= (v/aerovlm-efficiency s) 0.0))))))
 
-;; Keep the five review regressions independently observable on both old and new libraries.
+;; Odd span-panel counts straddle the root apex crease; reject them while even counts preserve lift.
+(def- review-odd-span ((lim p/AeroLimits)) -> bool
+  (let ((w (ok (v/aero-vlm-wing 8.0 1.0 1.0 0.5 0.0 0.2 'trapezoid))))
+    (and (r/err-p (v/aero-vlm-solve w 3 1 0.1 1e-7 lim))
+         (r/err-p (v/aero-vlm-solve w 5 1 0.1 1e-7 lim))
+         (match (v/aero-vlm-solve w 4 1 0.1 1e-7 lim)
+           ((r/Err _) nil)
+           ((r/Ok s) (and (f64> (v/aerovlm-cl s) 0.4) (f64< (v/aerovlm-cl s) 0.45)))))))
+
+;; Subsonic log-area must not underflow M^2 to zero when gamma > 3 (k > 0.5).
+(def- review-subsonic-area () -> bool
+  (match (g/aero-isentropic 1e-160 5.0)
+    ((r/Err _) nil)
+    ((r/Ok s) (f64< (rel (f64* 1e-160 (g/aeroisentropic-area s)) 0.4386913376508308) 1e-13))))
+
+;; Fanno friction must stay nonnegative and cancellation-free for large gamma and extreme Mach.
+(def- review-fanno () -> bool
+  (let ((a (g/aero-fanno 1.00249689 1e6)) (b (g/aero-fanno 1.0307765 1e6)) (c (g/aero-fanno 1e140 1e6)))
+    (and (match a ((r/Err _) nil) ((r/Ok f) (f64< (rel (g/aerofanno-friction f) 2.475198043935444e-17) 1e-12)))
+         (match b ((r/Err _) nil) ((r/Ok f) (f64< (rel (g/aerofanno-friction f) 3.4602245318416853e-15) 1e-12)))
+         (match c ((r/Err _) nil) ((r/Ok f) (f64< (rel (g/aerofanno-friction f) 1.0000003333336667e-12) 1e-12))))))
+
+;; Keep all review regressions independently observable on both old and new libraries.
 (def aero-review () -> (list bool)
   (let ((lim (p/aero-default-limits)))
     (list (and (review-elliptic-case 8.0 16 lim) (review-elliptic-case 8.0 64 lim) (review-elliptic-case 12.0 64 lim))
@@ -217,12 +239,15 @@
                (review-shock 1e150 1e-149 'weak))
           (and (review-rayleigh 1e-8 1e16 0.7500000000000001 1.4999999999999946)
                (review-rayleigh 1e-9 1e20 0.9999019703950593 1.00990099009901))
-          (review-wing-underflow lim))))
+          (review-wing-underflow lim)
+          (review-odd-span lim)
+          (review-subsonic-area)
+          (review-fanno))))
 
 ;; The digest covers raw vectors, not just quantized scalars used for the timed comparison.
 (def main () -> str
   (let* ((review (aero-review))
-         (_ (check (equal review (list t t t t t)) (cat "aerodynamics review regressions " (str review))))
+         (_ (check (equal review (list t t t t t t t t)) (cat "aerodynamics review regressions " (str review))))
          (lim (p/aero-default-limits)) (panel (panel-oracle lim))
          (e8 (wing-oracle 8.0 t lim)) (e12 (wing-oracle 12.0 t lim))
          (r8 (wing-oracle 8.0 nil lim)) (r12 (wing-oracle 12.0 nil lim))
