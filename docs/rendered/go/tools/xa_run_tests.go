@@ -2867,6 +2867,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/plasma_mhd/alien_arm.aln",
+		"bench/plasma_mhd/run.aln",
 		"bench/echem_battery/alien_arm.aln",
 		"bench/echem_battery/run.aln",
 		"bench/power_grid/alien_arm.aln",
@@ -3105,6 +3107,9 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_plasma_mhd_test.aln",
+		"tests/exp_plasma_mhd_edge_test.aln",
+		"tests/exp_plasma_mhd_review_test.aln",
 		"tests/exp_echem_battery_test.aln",
 		"tests/exp_echem_battery_edge_test.aln",
 		"tests/exp_echem_battery_review_test.aln",
@@ -4300,6 +4305,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-color-cie-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"color_cie"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-plasma-mhd-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"plasma_mhd"}),
 			envS,
 			wd,
 			nil,
