@@ -1,0 +1,180 @@
+;;; lib/exp/touch/aot_arm64_opt.aln -- Pure MIR-Mob optimization & analysis
+;;; passes for Direct Native ARM64 AOT Milestone 4.
+;;;
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module exp.touch.aot_arm64_opt
+  (import exp.touch.fe :as fe)
+  (export fold-expr expr-has-self-tail? expr-has-call? pow2-shift)
+
+  ;; Return shift k in 1..12 iff v == 2^k, else -1.
+  (def pow2-shift ((v i64)) -> i64
+    (cond
+      ((= v 2) 1) ((= v 4) 2) ((= v 8) 3) ((= v 16) 4)
+      ((= v 32) 5) ((= v 64) 6) ((= v 128) 7) ((= v 256) 8)
+      ((= v 512) 9) ((= v 1024) 10) ((= v 2048) 11) ((= v 4096) 12)
+      (t -1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Safe compile-time constant folding (preserves exact 59-bit overflow traps)
+  ;; ---------------------------------------------------------------------------
+
+  (def- expr-is-falsy-const? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MENil) t)
+      ((fe/MEBool b) (not b))
+      (_ nil)))
+
+  (def- expr-is-truthy-const? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MEBool b) b)
+      ((fe/MEInt _) t)
+      ((fe/MEStr _) t)
+      (_ nil)))
+
+  (def- small-const? ((v i64)) -> bool
+    (and (>= v -1073741823) (<= v 1073741823)))
+
+  (def- fold-binop ((op str) (l fe/MirExpr) (r fe/MirExpr)) -> fe/MirExpr
+    (match l
+      ((fe/MEInt a)
+       (match r
+         ((fe/MEInt b)
+          (cond
+            ((and (equal op "+") (small-const? a) (small-const? b)) (fe/MEInt (+ a b)))
+            ((and (equal op "-") (small-const? a) (small-const? b)) (fe/MEInt (- a b)))
+            ((and (equal op "*") (small-const? a) (small-const? b)) (fe/MEInt (* a b)))
+            ((equal op "<") (fe/MEBool (< a b)))
+            ((equal op "<=") (fe/MEBool (<= a b)))
+            ((equal op ">") (fe/MEBool (> a b)))
+            ((equal op ">=") (fe/MEBool (>= a b)))
+            ((equal op "=") (fe/MEBool (= a b)))
+            ((equal op "bit-and") (fe/MEInt (fxand a b)))
+            ((equal op "bit-or") (fe/MEInt (fxor a b)))
+            ((equal op "bit-xor") (fe/MEInt (fxxor a b)))
+            (t (fe/MEBinOp op l r))))
+         (_ (fe/MEBinOp op l r))))
+      (_ (fe/MEBinOp op l r))))
+
+  (def- fold-list ((es (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (null es) nil (cons (fold-expr (car es)) (fold-list (cdr es)))))
+
+  (def- fold-binds ((bs (list fe/MirBind))) -> (list fe/MirBind)
+    (if (null bs)
+      nil
+      (let ((b (car bs)))
+        (cons (fe/make-mirbind (fe/mirbind-name b) (fold-expr (fe/mirbind-val b)))
+              (fold-binds (cdr bs))))))
+
+  (def- fold-case-arms ((arms (list fe/MirCaseArm))) -> (list fe/MirCaseArm)
+    (if (null arms)
+      nil
+      (let ((a (car arms)))
+        (cons (fe/make-mircasearm (fe/mircasearm-keys a) (fold-expr (fe/mircasearm-body a)))
+              (fold-case-arms (cdr arms))))))
+
+  (def- fold-match-arms ((arms (list fe/MirMatchArm))) -> (list fe/MirMatchArm)
+    (if (null arms)
+      nil
+      (let ((a (car arms)))
+        (cons (fe/make-mirmatcharm (fe/mirmatcharm-ctor-name a)
+                                   (fe/mirmatcharm-type-idx a)
+                                   (fe/mirmatcharm-ctor-id a)
+                                   (fe/mirmatcharm-bind-vars a)
+                                   (fold-expr (fe/mirmatcharm-body a)))
+              (fold-match-arms (cdr arms))))))
+
+  (def fold-expr ((e fe/MirExpr)) -> fe/MirExpr
+    (match e
+      ((fe/MELet bs body) (fe/MELet (fold-binds bs) (fold-expr body)))
+      ((fe/MEIf c t-e e-e)
+       (let ((fc (fold-expr c)))
+         (cond
+           ((expr-is-truthy-const? fc) (fold-expr t-e))
+           ((expr-is-falsy-const? fc) (fold-expr e-e))
+           (t (fe/MEIf fc (fold-expr t-e) (fold-expr e-e))))))
+      ((fe/MECase sc arms def-e)
+       (fe/MECase (fold-expr sc) (fold-case-arms arms) (fold-expr def-e)))
+      ((fe/MEMatch sc arms)
+       (fe/MEMatch (fold-expr sc) (fold-match-arms arms)))
+      ((fe/MEAnd es) (fe/MEAnd (fold-list es)))
+      ((fe/MEOr es) (fe/MEOr (fold-list es)))
+      ((fe/MENot a)
+       (let ((fa (fold-expr a)))
+         (cond
+           ((expr-is-falsy-const? fa) (fe/MEBool t))
+           ((expr-is-truthy-const? fa) (fe/MEBool nil))
+           (t (fe/MENot fa)))))
+      ((fe/MEProgn es) (fe/MEProgn (fold-list es)))
+      ((fe/MEBinOp op l r) (fold-binop op (fold-expr l) (fold-expr r)))
+      ((fe/MEStrOp op args) (fe/MEStrOp op (fold-list args)))
+      ((fe/MEPrim op args) (fe/MEPrim op (fold-list args)))
+      ((fe/MEMkStruct tid cid args) (fe/MEMkStruct tid cid (fold-list args)))
+      ((fe/MEStructGet obj fi ty) (fe/MEStructGet (fold-expr obj) fi ty))
+      ((fe/MEStructPred obj tid cid) (fe/MEStructPred (fold-expr obj) tid cid))
+      ((fe/MEMkVNode k key pr bd ch sy ex)
+       (fe/MEMkVNode k (fold-expr key) (fold-expr pr) (fold-expr bd)
+                     (fold-expr ch) (fold-expr sy) (fold-expr ex)))
+      ((fe/MECall nm fi args it ist) (fe/MECall nm fi (fold-list args) it ist))
+      (_ e)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Call & self-tail-call analysis (enables leaf zero-write depth check)
+  ;; ---------------------------------------------------------------------------
+
+  (def expr-has-call? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MECall _ _ args _ ist) (or (not ist) (exprs-have-call? args)))
+      ((fe/MELet bs body) (or (binds-have-call? bs) (expr-has-call? body)))
+      ((fe/MEIf c t-e e-e) (or (expr-has-call? c) (expr-has-call? t-e) (expr-has-call? e-e)))
+      ((fe/MECase sc arms def-e) (or (expr-has-call? sc) (expr-has-call? def-e) (carms-have-call? arms)))
+      ((fe/MEMatch sc arms) (or (expr-has-call? sc) (marms-have-call? arms)))
+      ((fe/MEAnd es) (exprs-have-call? es))
+      ((fe/MEOr es) (exprs-have-call? es))
+      ((fe/MENot a) (expr-has-call? a))
+      ((fe/MEProgn es) (exprs-have-call? es))
+      ((fe/MEBinOp _ l r) (or (expr-has-call? l) (expr-has-call? r)))
+      ((fe/MEStrOp _ es) (exprs-have-call? es))
+      ((fe/MEPrim _ es) (exprs-have-call? es))
+      ((fe/MEMkStruct _ _ es) (exprs-have-call? es))
+      ((fe/MEStructGet o _ _) (expr-has-call? o))
+      ((fe/MEStructPred o _ _) (expr-has-call? o))
+      ((fe/MEMkVNode _ k p b ch sty ex) (exprs-have-call? (list k p b ch sty ex)))
+      (_ nil)))
+
+  (def- exprs-have-call? ((es (list fe/MirExpr))) -> bool
+    (cond ((null es) nil) ((expr-has-call? (car es)) t) (t (exprs-have-call? (cdr es)))))
+
+  (def- binds-have-call? ((bs (list fe/MirBind))) -> bool
+    (cond ((null bs) nil) ((expr-has-call? (fe/mirbind-val (car bs))) t) (t (binds-have-call? (cdr bs)))))
+
+  (def- carms-have-call? ((arms (list fe/MirCaseArm))) -> bool
+    (cond ((null arms) nil) ((expr-has-call? (fe/mircasearm-body (car arms))) t) (t (carms-have-call? (cdr arms)))))
+
+  (def- marms-have-call? ((arms (list fe/MirMatchArm))) -> bool
+    (cond ((null arms) nil) ((expr-has-call? (fe/mirmatcharm-body (car arms))) t) (t (marms-have-call? (cdr arms)))))
+
+  (def expr-has-self-tail? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MELet _ body) (expr-has-self-tail? body))
+      ((fe/MEIf _ t-e e-e) (or (expr-has-self-tail? t-e) (expr-has-self-tail? e-e)))
+      ((fe/MECase _ arms def-e) (or (expr-has-self-tail? def-e) (case-arms-tail? arms)))
+      ((fe/MEMatch _ arms) (match-arms-tail? arms))
+      ((fe/MEProgn es) (progn-tail? es))
+      ((fe/MECall _ _ _ _ ist) ist)
+      (_ nil)))
+
+  (def- case-arms-tail? ((arms (list fe/MirCaseArm))) -> bool
+    (cond ((null arms) nil)
+          ((expr-has-self-tail? (fe/mircasearm-body (car arms))) t)
+          (t (case-arms-tail? (cdr arms)))))
+
+  (def- match-arms-tail? ((arms (list fe/MirMatchArm))) -> bool
+    (cond ((null arms) nil)
+          ((expr-has-self-tail? (fe/mirmatcharm-body (car arms))) t)
+          (t (match-arms-tail? (cdr arms)))))
+
+  (def- progn-tail? ((es (list fe/MirExpr))) -> bool
+    (cond ((null es) nil)
+          ((null (cdr es)) (expr-has-self-tail? (car es)))
+          (t (progn-tail? (cdr es))))))
