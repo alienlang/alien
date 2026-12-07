@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 273 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 274 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3428,6 +3428,17 @@ func xat21ImpureHeadP(h any) bool {
 		alEqual(s, "push!"))
 }
 
+// Binding builtins outside the Section 5.5 predicate grammar: the renamer never freshens their binders, so a
+// substituted subject or a renamed `let` name could land inside one and read the wrong binding (R3).
+func xat21BinderHeadP(h any) bool {
+	s := xat21Lc(h)
+	return (alEqual(s, "if-some") ||
+		alEqual(s, "when-some") ||
+		alEqual(s, "if-match") ||
+		alEqual(s, "when-match") ||
+		alEqual(s, "recv-match"))
+}
+
 // Kind test of a typed lambda parameter (the compiler's parameter guard), or nil for an unsupported type (R2).
 func xat21KindTest(ty any, v any) any {
 	s := func() any { if alTruthy(xat21NameP(ty)) { return xat21Lc(ty) }; return "" }()
@@ -3485,7 +3496,8 @@ func xat21Rp(e any, ren any, rs any, ctx string) any {
 		alTruthy(xat21Is(alHead(e), "mv-let")) ||
 		alTruthy(xat21Is(alHead(e), "bind")) ||
 		alTruthy(xat21Is(alHead(e), "match")) ||
-		alTruthy(xat21Is(alHead(e), "case"))) {
+		alTruthy(xat21Is(alHead(e), "case")) ||
+		alTruthy(xat21BinderHeadP(alHead(e)))) {
 		return alCons(nil, xat21MsgR3(ctx, alHead(e)))
 	} else if alTruthy(xat21Is(alHead(e), "cond")) {
 		return xat21RpCond(alTail(e), ren, rs, ctx, nil)
@@ -4431,6 +4443,10 @@ func xat21StGood() any {
 			"(trait (Source s !e) (read-key ((x s) (k str)) -> i64 !e)) (struct Mem (v i64)) (struct Disk (v i64)) (impl (Source Mem) (def read-key ((x Mem) (k str)) -> i64 1)) (impl (Source Disk !fs) (def read-key ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0))) (def run ((d (dyn Source))) -> i64 (ensures (>= result 1)) (read-key d \"k\")) (def io-shell ((d Disk)) -> i64 !fs (progn (read-key (pack-dyn (Source !fs) d) \"k\") 0)) (def main () -> i64 (run (pack-dyn Source (make-Mem 1))))",
 		},
 		[]any{
+			"t21_eff_refined_ret",
+			"(trait (Source s !e) (read-key ((x s)) -> i64 !e)) (struct Mem (v i64)) (impl (Source Mem) (def read-key ((x Mem)) -> i64 2)) (def run ((d (dyn Source))) -> (i64 (>= result 1)) (read-key d)) (def main () -> i64 (run (pack-dyn Source (make-Mem 1))))",
+		},
+		[]any{
 			"t21_pos_assoc",
 			"(trait (Seq c) (:type Elem) (first ((x c)) -> (Elem c))) (struct Nums (n i64)) (struct Ones (n i64)) (impl (Seq Nums) (:type Elem i64) (def first ((x Nums)) -> i64 5)) (impl (Seq Ones) (:type Elem i64) (def first ((x Ones)) -> i64 1)) (def head2 ((d (dyn (Seq (= (Elem) i64))))) -> (i64 (>= result 1)) (first d)) (def main () -> i64 (+ (head2 (pack-dyn (Seq (= (Elem) i64)) (make-Nums 4))) (head2 (pack-dyn (Seq (= (Elem) i64)) (make-Ones 4)))))",
 		},
@@ -4534,6 +4550,12 @@ func xat21StRefuted() any {
 			"(trait (Get a) (get-val ((x a)) -> i64)) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def main () -> i64 (+ (run (pack-dyn Get (make-One 3))) (run (pack-dyn Get (make-Two 0)))))",
 			"run_spec",
 			"¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)",
+		},
+		[]any{
+			"t21_neg_eff_refined_ret",
+			"(trait (Source s !e) (read-key ((x s)) -> i64 !e)) (struct Mem (v i64)) (impl (Source Mem) (def read-key ((x Mem)) -> i64 2)) (def run ((d (dyn Source))) -> (i64 (>= result 3)) (read-key d)) (def main () -> i64 (run (pack-dyn Source (make-Mem 1))))",
+			"run_spec",
+			"¬ (run_typed (XaDynSource.__xa_dync_source__mem (Mem.mk 1)) ≥ 3)",
 		},
 		[]any{
 			"t21_neg_dyn_dead_pack",
@@ -4745,6 +4767,21 @@ func xat21StBad() any {
 			"t21_rf_r3",
 			"(def f ((x i64 (let ((y 1)) (setq y 2) (> x y)))) -> i64 x)",
 			"setq is not a pure modelled operation",
+		},
+		[]any{
+			"t21_rf_r3_if_some",
+			"(def f ((o (? i64)) (x (i64 b (if-some (x o) (< b x) t)))) -> (i64 (= result 0)) (if (null o) 0 1))",
+			"if-some is not a pure modelled operation",
+		},
+		[]any{
+			"t21_rf_r3_when_some_let",
+			"(def g ((o (? i64)) (x i64 (let ((y 100)) (or (null o) (when-some (y o) (< x y)))))) -> (i64 (< result 100)) (if (null o) 0 x))",
+			"when-some is not a pure modelled operation",
+		},
+		[]any{
+			"t21_rf_r3_if_match",
+			"(data Opt (Som (v i64)) (Non)) (def f ((o Opt) (x (i64 b (if-match (Som x) o (< b x) t)))) -> (i64 (= result 0)) (match o ((Som v) 1) (_ 0)))",
+			"if-match is not a pure modelled operation",
 		},
 		[]any{
 			"t21_rf_reserved",
