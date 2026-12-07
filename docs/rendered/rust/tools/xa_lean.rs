@@ -53,10 +53,14 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     let threads = xal_min2(3, al_wrap(al_div(xal_min2(24, cpus), njobs)));
     let all_ok = if al_truthy(&(xal_st_prelude_opaque())) {
         if al_truthy(&(xal_st_t18c_lean_erasure())) {
-            if (lean_bin.is_none() || (njobs <= 1)) {
-                xal_run_self_test_serial(lean_bin, tmp_dir)
+            if al_truthy(&(xal_st_mv_boxing())) {
+                if (lean_bin.is_none() || (njobs <= 1)) {
+                    xal_run_self_test_serial(lean_bin, tmp_dir)
+                } else {
+                    xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
+                }
             } else {
-                xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
+                None
             }
         } else {
             None

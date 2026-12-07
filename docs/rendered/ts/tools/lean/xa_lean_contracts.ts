@@ -2001,7 +2001,11 @@ export function xalTryEmitTypedDefun(d: unknown, tsigs: unknown, tenv: unknown, 
           return [true, "", tsigs];
         }
       } else {
-        const allowBig = (pairp(retK) ? xalnTagP(retK, sym("struct")) : null);
+        const allowBig = (
+          pairp(retK)
+            ? (al_truthy(xalnTagP(retK, sym("struct"))) ? al_bool((!al_truthy(xalMvAllI64P(ptypes)))) : null)
+            : null
+        );
         const vfacts = xalVlenParamFacts(params, ptypes, null);
         const rfacts = xalT18RecParamFacts(params, ptypes, xalTenvRmap(tenv1), null);
         const paramVlens = xalParamVlensList(ptypes, null);

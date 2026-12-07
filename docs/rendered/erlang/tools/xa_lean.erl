@@ -48,9 +48,13 @@ xal_run_self_test_in(Opts, TmpDir) ->
         true ->
             case al_truthy(xal_st_t18c_lean_erasure()) of
                 true ->
-                    case ((LeanBin =:= nil orelse LeanBin =:= []) orelse (Njobs =< 1)) of
-                        true -> xal_run_self_test_serial(LeanBin, TmpDir);
-                        false -> xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads)
+                    case al_truthy(xal_st_mv_boxing()) of
+                        true ->
+                            case ((LeanBin =:= nil orelse LeanBin =:= []) orelse (Njobs =< 1)) of
+                                true -> xal_run_self_test_serial(LeanBin, TmpDir);
+                                false -> xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads)
+                            end;
+                        false -> nil
                     end;
                 false -> nil
             end;

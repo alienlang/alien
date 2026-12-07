@@ -2132,7 +2132,15 @@ xal_try_emit_typed_defun(D, Tsigs, Tenv, Cg, Nf, IsRec, InMutual) ->
                                 false -> al_vec([true, "", Tsigs])
                             end;
                         false ->
-                            AllowBig = case (is_list(RetK) andalso RetK =/= []) of true -> xaln_tag_p(RetK, struct); false -> nil end,
+                            AllowBig = case (is_list(RetK) andalso RetK =/= []) of
+                                true ->
+                                    case al_truthy(xaln_tag_p(RetK, struct)) of
+                                        true ->
+                                            (not al_truthy(xal_mv_all_i64_p(Ptypes)));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end,
                             Vfacts = xal_vlen_param_facts(Params, Ptypes, nil),
                             Rfacts = xal_t18_rec_param_facts(Params, Ptypes, xal_tenv_rmap(Tenv1), nil),
                             ParamVlens = xal_param_vlens_list(Ptypes, nil),

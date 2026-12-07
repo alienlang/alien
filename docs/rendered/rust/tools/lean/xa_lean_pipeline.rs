@@ -1255,7 +1255,7 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
     xal_let_ok_or(
         xal_fail_mv4,
         (_internal((if al_truthy(&(xal_has_sym_loop(vec![forms0], sym("__xat_match_field")))) { cons(None, "Type error: reserved ADT field marker") } else { (if (!(xal_t15_find_sym(vec![forms0], "__xal_t18_")).is_none()) { cons(None, "Reserved extractor name is not allowed in source: __xal_t18_") } else { cons(true, None) }) })))(
-            t18f(xal_t18a_desugar(forms0)),
+            t18f(xal_t18a_desugar(xal_mv_box_forms(forms0))),
             nforms(
                 if al_truthy(&(xal_mnorm_needed_p(t18f, None))) {
                     xal_mnorm_eval(t18f, None)

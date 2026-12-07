@@ -1747,7 +1747,15 @@ def xal_try_emit_typed_defun(d, tsigs, tenv, cg, nf, is_rec, in_mutual):
                 else:
                     return [True, "", tsigs]
             else:
-                allow_big = (xaln_tag_p(ret_k, sym("struct")) if pairp(ret_k) else None)
+                allow_big = (
+                    (
+                        al_bool((not al_truthy(xal_mv_all_i64_p(ptypes))))
+                        if al_truthy(xaln_tag_p(ret_k, sym("struct")))
+                        else None
+                    )
+                    if pairp(ret_k)
+                    else None
+                )
                 vfacts = xal_vlen_param_facts(params, ptypes, None)
                 rfacts = xal_t18_rec_param_facts(params, ptypes, xal_tenv_rmap(tenv1), None)
                 param_vlens = xal_param_vlens_list(ptypes, None)

@@ -496,19 +496,19 @@ theorem freeze_typed_spec (a : Int) (ha : -2143289344 ≤ a ∧ a ≤ 2143289344
     rw [← Int.emod_eq_of_lt hc.2.1 hc.2.2, hcong]
   exact ⟨heq, hc.2.1, hc.2.2⟩
 
-/-- Extracted Cooley-Tukey butterfly high output over `montgomery_reduce_typed`. -/
+/-- Hand-written Cooley-Tukey butterfly high output composed over the extracted `montgomery_reduce_typed` (the live NTT is the `i64-vec-ntt` builtin). -/
 def ct_butterfly_hi (a b zeta : Int) : Int :=
   aFxAddInt a (montgomery_reduce_typed (aFxMulInt zeta b))
 
-/-- Extracted Cooley-Tukey butterfly low output over `montgomery_reduce_typed`. -/
+/-- Hand-written Cooley-Tukey butterfly low output composed over the extracted `montgomery_reduce_typed`. -/
 def ct_butterfly_lo (a b zeta : Int) : Int :=
   aFxSubInt a (montgomery_reduce_typed (aFxMulInt zeta b))
 
-/-- Extracted Gentleman-Sande butterfly high output. -/
+/-- Hand-written Gentleman-Sande butterfly high output over extracted fixnum addition (the live INTT is the `i64-vec-ntt` builtin). -/
 def gs_butterfly_hi (a b : Int) : Int :=
   aFxAddInt a b
 
-/-- Extracted Gentleman-Sande butterfly low output over `montgomery_reduce_typed`. -/
+/-- Hand-written Gentleman-Sande butterfly low output composed over the extracted `montgomery_reduce_typed`. -/
 def gs_butterfly_lo (a b zeta : Int) : Int :=
   montgomery_reduce_typed (aFxMulInt zeta (aFxSubInt a b))
 
