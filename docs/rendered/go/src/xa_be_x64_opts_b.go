@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5214,11 +5214,11 @@ func xaBeX64CompactRawFrame(ir any, airFn any, fr any, noguardP any, hasFpGetP a
 func xaBeX64XsClass(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 79, 80, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 105, 114, 115, 116, 117, 118, 119, 152, 161, 162, 168, 184, 185, 196, 197:
+	case 79, 80, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 105, 114, 115, 116, 117, 118, 119, 152, 161, 162, 168, 180, 184, 185, 196, 197:
 		return 1
 	case 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 50, 53, 59, 60:
 		return 2
-	case 81, 82, 83, 84, 85, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 151, 153, 154, 155, 156, 157, 158, 159, 160, 164, 165, 166, 167, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181:
+	case 81, 82, 83, 84, 85, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 151, 153, 154, 155, 156, 157, 158, 159, 160, 164, 165, 166, 167, 169, 170, 171, 172, 173, 174, 175, 176, 179, 181:
 		return 3
 	default:
 		if (op >= 192) {
@@ -5252,7 +5252,7 @@ func xaBeX64XsScalarIrP(xs any, seen any) any {
 func xaBeX64XsUd(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case 79, 92, 95, 114, 196, 197:
+	case 79, 92, 95, 114, 180, 196, 197:
 		return alWrap(alShl(1, alWrap((16 + nth(1, ins)))))
 	case 80, 93:
 		return alWrap(alShl(1, nth(2, ins)))
@@ -5293,7 +5293,7 @@ func xaBeX64XsLiveBefore(ins any, live any) any {
 func xaBeX64XsDst(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case 79, 86, 87, 88, 89, 90, 92, 94, 95, 114, 116, 117, 118, 119, 152, 161, 162, 168, 184, 185, 196, 197:
+	case 79, 86, 87, 88, 89, 90, 92, 94, 95, 114, 116, 117, 118, 119, 152, 161, 162, 168, 180, 184, 185, 196, 197:
 		return nth(1, ins)
 	default:
 		return -1
@@ -5301,11 +5301,11 @@ func xaBeX64XsDst(ins any) any {
 }
 
 // True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register
-// copy, a GPR move, a frame load or a zero idiom), so it can be deleted once that register is dead.
+// copy, a GPR move, a frame/pool load or a zero idiom), so it can be deleted once that register is dead.
 func xaBeX64XsPureDefP(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case 79, 94, 152:
+	case 79, 94, 152, 180:
 		return true
 	case 95, 114:
 		return (nth(2, ins) == 5)
@@ -5316,12 +5316,12 @@ func xaBeX64XsPureDefP(ins any) any {
 	}
 }
 
-// Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, GPR move, int conversion, copy, `sqrtsd`,
-// `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
+// Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, pool load, GPR move, int conversion, copy,
+// `sqrtsd`, `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
 func xaBeX64XsRetarget(ins any, b any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case 79, 92, 90, 94, 116, 152:
+	case 79, 92, 90, 94, 116, 152, 180:
 		return []any{alHead(ins), b, nth(2, ins)}
 	case 95, 114:
 		return []any{alHead(ins), b, nth(2, ins), nth(3, ins)}
@@ -5599,16 +5599,89 @@ func xaBeX64XsFwd(xs any, smin any, sm any, em any, acc any) any {
 	}
 }
 
+// Break partial-register false XMM dependencies before `cvtsi2sd d, r` and cross-register `sqrtsd`/`cvtss2sd`/
+// `cvtsd2ss` (`d != s`) by inserting a 0-latency `pxor d, d` (op 168, flag-preserving) unless `prev` already zeroed `d`.
+// local
+func xaBeX64XsDepBreak(xs any, prev any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		needP := ((op == 92) || (((op == 90) || (op == 116) || (op == 117)) && (!(nth(1, ins) == nth(2, ins)))))
+		if (alTruthy(needP) &&
+			(!(pairp(prev) &&
+				(alHead(prev) == 168) &&
+				(nth(1, prev) == nth(1, ins)) &&
+				(nth(2, prev) == nth(1, ins))))) {
+			d := nth(1, ins)
+			return xaBeX64XsDepBreak(alTail(xs), ins, alCons(ins, alCons([]any{168, d, d}, acc)))
+		} else {
+			return xaBeX64XsDepBreak(alTail(xs), ins, alCons(ins, acc))
+		}
+	}
+}
+
+// Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` so `<` and `>` share one
+// predictable `jne` and `jb` only fires on NaN (0% taken on finite floats), also dropping `jmp Lt` when `Lt` follows.
+// local
+func xaBeX64FcmpBrOpt(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		i0 := alHead(xs)
+		r1 := alTail(xs)
+		i1 := func() any { if pairp(r1) { return alHead(r1) }; return nil }()
+		r2 := func() any { if pairp(r1) { return alTail(r1) }; return nil }()
+		i2 := func() any { if pairp(r2) { return alHead(r2) }; return nil }()
+		if ((alHead(i0) == 5) &&
+			alEqual(nth(1, i0), "b") &&
+			pairp(i1) &&
+			(alHead(i1) == 5) &&
+			alEqual(nth(1, i1), "e") &&
+			(!(alEqual(nth(2, i0), nth(2, i1)))) &&
+			pairp(i2)) {
+			lf := nth(2, i0)
+			lt := nth(2, i1)
+			if ((alHead(i2) == 7) && alEqual(nth(1, i2), lf)) {
+				r3 := alTail(r2)
+				fallT := (pairp(r3) && (alHead(alHead(r3)) == 0) && alEqual(nth(1, alHead(r3)), lt))
+				a1 := alCons([]any{5, "b", lf}, alCons([]any{5, "ne", lf}, acc))
+				return xaBeX64FcmpBrOpt(
+					r3,
+					func() any { if alTruthy(fallT) { return a1 }; return alCons([]any{7, lt}, a1) }(),
+				)
+			} else if ((alHead(i2) == 0) && alEqual(nth(1, i2), lf)) {
+				return xaBeX64FcmpBrOpt(
+					r2,
+					alCons([]any{7, lt}, alCons([]any{5, "b", lf}, alCons([]any{5, "ne", lf}, acc))),
+				)
+			} else {
+				return xaBeX64FcmpBrOpt(r1, alCons(i0, acc))
+			}
+		} else {
+			return xaBeX64FcmpBrOpt(r1, alCons(i0, acc))
+		}
+	}
+}
+
 // Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
 // store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
-// liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`. Bits
-// 127:64 of an XMM register are unobservable in such a function, so only the low lanes must be preserved.
+// liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
+// low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).
 func xaBeX64XsPeep(ir any, fr any, hasFpGetP any, safeSlotMin any) any {
-	if ((ir == nil) || alTruthy(xaBeX64FrHasSimd(fr)) || (!(alTruthy(xaBeX64XsScalarIrP(ir, nil))))) {
+	if (ir == nil) {
 		return ir
 	} else {
-		f := func() any { if (alTruthy(hasFpGetP) || alTruthy(xaBeX64FrFramelessP(fr))) { return ir }; return xaBeX64XsFwd(ir, safeSlotMin, nil, nil, nil) }()
-		return xaBeX64XsBwd(reverse(f), 65535, nil, nil)
+		s1 := func() any {
+			if (alTruthy(xaBeX64FrHasSimd(fr)) || (!(alTruthy(xaBeX64XsScalarIrP(ir, nil))))) {
+				return ir
+			} else {
+				f := func() any { if (alTruthy(hasFpGetP) || alTruthy(xaBeX64FrFramelessP(fr))) { return ir }; return xaBeX64XsFwd(ir, safeSlotMin, nil, nil, nil) }()
+				return xaBeX64XsBwd(reverse(f), 65535, nil, nil)
+			}
+		}()
+		return xaBeX64XsDepBreak(xaBeX64FcmpBrOpt(s1, nil), nil, nil)
 	}
 }
 
