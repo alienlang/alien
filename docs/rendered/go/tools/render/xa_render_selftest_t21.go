@@ -1,8 +1,10 @@
-// [Alien pure view (go) | 12 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 13 fns, 0 structs | 6 effectful]
 // effects: sys-exec=4
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
@@ -308,6 +310,85 @@ func xarT21bChkCppNested(td any) bool {
 	return (alTruthy(shapeOk) && alTruthy(xarT21bRunCpp(td, cpp, "10")))
 }
 
+// Verify singleton symbol types and JSDoc docblocks containing `*/`, `/*`, `opt/*/bin`, `/*/*/`, and `/**/*/`
+// are sanitized across Rust, Go, C++20, JS, and TS and pass live toolchains (`rustc`, `gofmt`, `g++`, `node`).
+// local
+// !caps: (!io !fs !exec)
+func xarT21bChkSymCmt(td any) bool {
+	src := alCat(";; path opt/*/bin and a/*/ globalThis.pwned = 1; //\n", "(def sym-cmt ((a '|a*/b|) (b '|c/*d|) (c '|opt/*/bin|) (d '|/*/*/|) (e '|/**/*/|) (f '|/*/|) (g '|*/*|)) -> '|opt/*/bin| c)\n", "(def run-bor () -> i64 (if (equal (sym-cmt '|a*/b| '|c/*d| '|opt/*/bin| '|/*/*/| '|/**/*/| '|/*/| '|*/*|) '|opt/*/bin|) 10 0))\n")
+	forms := alTail(xarParseLisp(src))
+	rs := xarStMRs(src, forms, "rust", nil)
+	goS := xarStMRs(src, forms, "go", nil)
+	cpp := xarStMRs(src, forms, "cpp", nil)
+	js := xarStMRs(src, forms, "js", nil)
+	ts := xarStMRs(src, forms, "ts", nil)
+	txtOk := alAnd(
+		xarHasAll(
+			rs,
+			"Symbol /* 'a* /b */",
+			"Symbol /* 'c/ *d */",
+			"Symbol /* 'opt/ * /bin */",
+			"Symbol /* '/ * / * / */",
+			"Symbol /* '/ ** / * / */",
+			"Symbol /* '/ * / */",
+			"Symbol /* '* / * */",
+		),
+		func() any {
+			return alAnd(
+				xarHasAll(goS, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */"),
+				func() any {
+					return alAnd(
+						xarHasAll(cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */"),
+						func() any {
+							return alAnd(
+								xarHasAll(js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //"),
+								func() any {
+									return alAnd(
+										xarHasAll(ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //"),
+										func() any {
+											return ((!(alTruthy(xarStrContainsP(rs, "'a*/b")))) &&
+												(!(alTruthy(xarStrContainsP(rs, "'c/*d")))) &&
+												(!(alTruthy(xarStrContainsP(rs, "opt/ */bin")))) &&
+												(!(alTruthy(xarStrContainsP(js, "opt/ */bin")))) &&
+												(!(alTruthy(xarStrContainsP(js, "a/ */")))) &&
+												(!(alTruthy(xarStrContainsP(ts, "opt/ */bin")))))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	fJs := xarPathJoin(td, "t21b_symcmt.js")
+	_wj := writeFile(fJs, js)
+	jsOk := func() any {
+		ok, _ := xarValidateJs(fJs)
+		return ok
+	}()
+	_uj := xarSafeUnlink(fJs)
+	fGo := xarPathJoin(td, "t21b_symcmt.go")
+	_wg := writeFile(fGo, goS)
+	gfOk := func() any {
+		ok, _ := xarValidateGo(fGo)
+		return ok
+	}()
+	_ug := xarSafeUnlink(fGo)
+	cppOk := xarT21bRunCpp(td, cpp, "10")
+	rsPre := "type Symbol = &'static str;\nfn sym(s: &'static str) -> Symbol { s }\n"
+	rsOk := xarT18StRunRust(
+		td,
+		"t21b_symcmt",
+		rsPre,
+		rs,
+		"fn main() { println!(\"{}\", run_bor()); }\n",
+		"10",
+	)
+	return (alTruthy(txtOk) && alTruthy(jsOk) && alTruthy(gfOk) && alTruthy(cppOk) && alTruthy(rsOk))
+}
+
 // Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 // local
 // !caps: (!io !fs !exec)
@@ -475,16 +556,22 @@ func xarStT18cBorrows(td any) bool {
 		xarStMRs(sl, fl, "kotlin", nil),
 	)
 	nestOk := xarT21bChkCppNested(td)
+	scmtOk := xarT21bChkSymCmt(td)
 	ok := alAnd(
 		pOk,
 		func() any {
-			return alAnd(sOk, func() any { return alAnd(tcOk, func() any { return nestOk }) })
+			return alAnd(
+				sOk,
+				func() any {
+					return alAnd(tcOk, func() any { return alAnd(nestOk, func() any { return scmtOk }) })
+				},
+			)
 		},
 	)
 	return xarStReport(
 		"t21b-borrow-views (9 views + compact + live toolchains)",
 		ok,
-		func() any { if alTruthy(ok) { return "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK" }; return alCat("primary=", alStr(pOk), " secondary=", alStr(sOk), " toolchains=", alStr(tcOk), " cpp-nested=", alStr(nestOk)) }(),
+		func() any { if alTruthy(ok) { return "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt sanitize, and live toolchains OK" }; return alCat("primary=", alStr(pOk), " secondary=", alStr(sOk), " toolchains=", alStr(tcOk), " cpp-nested=", alStr(nestOk), " sym-cmt=", alStr(scmtOk)) }(),
 	)
 }
 
