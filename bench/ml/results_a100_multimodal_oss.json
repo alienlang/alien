@@ -1,0 +1,187 @@
+{
+  "schema_version": 7,
+  "suite": "a100_multimodal_oss_benchmark",
+  "provenance": {
+    "generated_by": "bench/ml/bench_a100_multimodal_oss.py merge",
+    "date_utc": "2026-12-07T19:15:53Z",
+    "host": "a100-80gb",
+    "script_sha256": {
+      "bench_a100_multimodal_oss.py": "7787fd954af61f46ea2ad788ba906218c9653c6f3d158b5575a2e014070c40a1",
+      "bench_a100_multimodal_oss.aln": "e75cc31f4bf56ea702cc0b310668add4ddad7885e052af23170fe586fd17b0d7"
+    },
+    "tie_rule": "winner=tie unless median gap > 3%",
+    "timing_protocol": {
+      "alien_ml": "CUDA Graph capture + VIT_GEMM autotuning + vlm_flash_fwd_bf16_d80; median of 5 replays",
+      "pytorch": "torch.compile(mode=reduce-overhead) with precomputed GPU-resident pos/rope + DeepStack mergers; torch 2.8.0+cu128, TF32 disabled; median of 5 iters"
+    }
+  },
+  "hardware": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "vram_gib": 80,
+    "compute_cap": "8.0",
+    "cuda_driver": "580.126.09"
+  },
+  "software": {
+    "alien_compiler": "HEAD 2026-12-07",
+    "torch_version": "2.8.0+cu128"
+  },
+  "scorecard": {
+    "alien_wins": 8,
+    "pt_wins": 1,
+    "ties": 0,
+    "total": 9
+  },
+  "cells": [
+    {
+      "model": "whisper_large_v3",
+      "config": "B1_tot",
+      "alien_ms": 195.96,
+      "pt_compile_ms": 1419.2,
+      "speedup": 7.24,
+      "winner": "alien",
+      "alien_reps_ms": [
+        195.96
+      ],
+      "pt_reps_ms": [
+        1419.2
+      ]
+    },
+    {
+      "model": "whisper_large_v3",
+      "config": "B4_tot",
+      "alien_ms": 318.01,
+      "pt_compile_ms": 1507.85,
+      "speedup": 4.74,
+      "winner": "alien",
+      "alien_reps_ms": [
+        318.01
+      ],
+      "pt_reps_ms": [
+        1507.85
+      ]
+    },
+    {
+      "model": "whisper_large_v3",
+      "config": "B8_tot",
+      "alien_ms": 422.99,
+      "pt_compile_ms": 1618.64,
+      "speedup": 3.83,
+      "winner": "alien",
+      "alien_reps_ms": [
+        422.99
+      ],
+      "pt_reps_ms": [
+        1618.64
+      ]
+    },
+    {
+      "model": "flux1_schnell",
+      "config": "512_e2e",
+      "alien_ms": 439.35,
+      "pt_compile_ms": 466.17,
+      "speedup": 1.06,
+      "winner": "alien",
+      "alien_reps_ms": [
+        439.35
+      ],
+      "pt_reps_ms": [
+        466.17
+      ]
+    },
+    {
+      "model": "flux1_schnell",
+      "config": "1024_e2e",
+      "alien_ms": 1647.7,
+      "pt_compile_ms": 1998.66,
+      "speedup": 1.21,
+      "winner": "alien",
+      "alien_reps_ms": [
+        1647.7
+      ],
+      "pt_reps_ms": [
+        1998.66
+      ]
+    },
+    {
+      "model": "qwen3_vl_8b_vit",
+      "config": "224x224",
+      "alien_ms": 4.5,
+      "pt_compile_ms": 7.64,
+      "speedup": 1.7,
+      "winner": "alien",
+      "alien_reps_ms": [
+        4.55,
+        4.5,
+        4.49
+      ],
+      "pt_reps_ms": [
+        7.7,
+        7.64,
+        7.08
+      ],
+      "note": "torch.compile(mode=reduce-overhead) + DeepStack"
+    },
+    {
+      "model": "qwen3_vl_8b_vit",
+      "config": "448x448",
+      "alien_ms": 9.38,
+      "pt_compile_ms": 12.92,
+      "speedup": 1.38,
+      "winner": "alien",
+      "alien_reps_ms": [
+        7.79,
+        9.4,
+        9.38
+      ],
+      "pt_reps_ms": [
+        13.47,
+        12.92,
+        12.92
+      ],
+      "note": "torch.compile(mode=reduce-overhead) + DeepStack"
+    },
+    {
+      "model": "qwen3_vl_8b_vit",
+      "config": "768x512",
+      "alien_ms": 13.32,
+      "pt_compile_ms": 18.74,
+      "speedup": 1.41,
+      "winner": "alien",
+      "alien_reps_ms": [
+        13.32,
+        13.27,
+        13.38
+      ],
+      "pt_reps_ms": [
+        18.74,
+        18.32,
+        18.99
+      ],
+      "note": "torch.compile(mode=reduce-overhead) + DeepStack"
+    },
+    {
+      "model": "qwen3_vl_8b_vit",
+      "config": "1024x1024",
+      "alien_ms": 47.19,
+      "pt_compile_ms": 45.07,
+      "speedup": 0.96,
+      "winner": "pt",
+      "alien_reps_ms": [
+        47.19,
+        47.16,
+        47.25
+      ],
+      "pt_reps_ms": [
+        45.07,
+        46.71,
+        44.9
+      ],
+      "note": "torch.compile(mode=reduce-overhead) + DeepStack"
+    }
+  ],
+  "active_handles_per_alien_run": [
+    0,
+    0,
+    0
+  ]
+}

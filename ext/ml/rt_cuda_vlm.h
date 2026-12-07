@@ -2095,6 +2095,15 @@ static const char RT_VLM_PTX[] =
     "  ret;\n"
     "}\n";
 
+/* ----------- D=80 BF16 non-causal flash attention forward (ViT D_h=72) ----------- */
+/* Compiled from the alien flash attention template: nvcc -ptx -arch=compute_80 -O3  */
+/* 0 B stack / 0 B spill on sm_80 and sm_90, 30720 bytes smem (vs 40960 for D=128).  */
+static const char RT_VLM_FLASH_D80_PTX[] =
+#include "rt_cuda_vlm_flash_d80.ptx.h"
+;
+
+
+
 enum {
     RT_VLM_FN_PATCHIFY = 0,
     RT_VLM_FN_ADD_POS = 1,
@@ -2148,6 +2157,26 @@ static bool rt_vlm_ensure_module(RtState *st, char *errcode, char *errbuf, size_
             RT_VLM_ERR("ERR_CUDA", "missing VLM kernel %s: %d", names[i], r);
             return false;
         }
+    }
+    /* Preload D=80 flash module BEFORE committing vlm_mod (atomic init). */
+    if (!st->cu.vlm_flash_d80_mod) {
+        CUmodule d80m = NULL;
+        r = st->cu.cuModuleLoadDataEx(&d80m, RT_VLM_FLASH_D80_PTX, 0, NULL, NULL);
+        if (r != CUDA_SUCCESS) {
+            st->cu.cuModuleUnload(mod);
+            RT_VLM_ERR("ERR_CUDA", "loading D80 flash PTX failed: %d", (int)r);
+            return false;
+        }
+        CUfunction d80f = NULL;
+        r = st->cu.cuModuleGetFunction(&d80f, d80m, "vlm_flash_fwd_bf16_d80");
+        if (r != CUDA_SUCCESS) {
+            st->cu.cuModuleUnload(d80m);
+            st->cu.cuModuleUnload(mod);
+            RT_VLM_ERR("ERR_CUDA", "missing vlm_flash_fwd_bf16_d80: %d", (int)r);
+            return false;
+        }
+        st->cu.vlm_flash_d80_mod = d80m;
+        st->cu.vlm_flash_d80_fn = d80f;
     }
     memcpy(st->cu.vlm_fn, fn, sizeof(fn));
     st->cu.vlm_mod = mod;
@@ -2548,6 +2577,105 @@ static int rt_vlm_prefill_qknorm_mrope_kv(RtState *st, char **a, char *errcode, 
     return rt_vlm_launch(st, RT_VLM_FN_PREFILL_QKNORM_MROPE_KV, gx, 1u, 128u, params, errcode, errbuf, errsz);
 }
 
+/* VLM_FLASH_FWD_D80 q k v o lse norm B Hq Hkv Sq Sk scale causal
+ * D=80 BF16 non-causal flash attention forward for ViT (D_h=72, padded to 80).
+ * Layout is BHSD: [B*H, S, 80]. */
+static int rt_vlm_flash_fwd_d80(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
+    if (!st->cu.vlm_flash_d80_fn) {
+        RT_VLM_ERR("ERR_UNSUPPORTED", "VLM_FLASH_FWD_D80: call VLM_PREPARE first");
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    RtSlot *sq = NULL, *sk = NULL, *sv = NULL, *so = NULL, *slse = NULL, *snorm = NULL;
+    int B = 0, Hq = 0, Hkv = 0, Sq = 0, Sk = 0, causal = 0;
+    float scale = 0.0f;
+    char *scale_end = NULL;
+    uint64_t h_q = 0, h_k = 0, h_v = 0, h_o = 0, h_lse = 0, h_norm = 0;
+    /* Parse scalar args first (before any overflow-prone arithmetic). */
+    if (!rt_parse_int(a[6], &B) || !rt_parse_int(a[7], &Hq) || !rt_parse_int(a[8], &Hkv) ||
+        !rt_parse_int(a[9], &Sq) || !rt_parse_int(a[10], &Sk) ||
+        (scale = strtof(a[11], &scale_end), scale_end == a[11] || *scale_end != '\0' || !isfinite(scale)) ||
+        !rt_parse_int(a[12], &causal) ||
+        B < 1 || Hq < 1 || Hkv < 1 || Sq < 1 || Sk < 1 ||
+        Sq > INT_MAX - 63 || (causal != 0 && causal != 1) || Hq < Hkv || (Hq % Hkv) != 0 ||
+        (int64_t)B * Hq > 65535) {
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80 expects q k v o lse norm B Hq Hkv Sq Sk scale causal");
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    /* Parse and resolve slot handles (all must be CUDA device slots). */
+    if (!rt_parse_u64(a[0], &h_q) || !rt_parse_u64(a[1], &h_k) ||
+        !rt_parse_u64(a[2], &h_v) || !rt_parse_u64(a[3], &h_o) ||
+        !rt_parse_u64(a[4], &h_lse) || !rt_parse_u64(a[5], &h_norm) ||
+        !rt_l3_slot(st, a[0], false, &sq) || !rt_l3_slot(st, a[1], false, &sk) ||
+        !rt_l3_slot(st, a[2], false, &sv) || !rt_l3_slot(st, a[3], false, &so) ||
+        !rt_l3_slot(st, a[4], false, &slse)) {
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: invalid or stale slot handle");
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    /* [C1] Resolve norm handle (0 = no normalizer, else must be valid CUDA f32 slot). */
+    if (h_norm != 0) {
+        if (!rt_l3_slot(st, a[5], false, &snorm) || !snorm) {
+            RT_VLM_ERR("ERR_STALE_HANDLE", "VLM_FLASH_FWD_D80: stale norm handle");
+            if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+            return -1;
+        }
+        if (snorm->dtype != DT_F32 || snorm->numel < (int64_t)2 * B * Hq * Sq) {
+            RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: norm must be f32 with >= 2*B*Hq*Sq elements");
+            if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+            return -1;
+        }
+    }
+    /* [C2] Overflow-safe bounds, then validate dtypes, shapes, and non-overlap. */
+    int64_t qn = (int64_t)B * Hq * Sq * 80, kn = (int64_t)B * Hkv * Sk * 80;
+    int64_t lsen = (int64_t)B * Hq * Sq;
+    if (sq->dtype != DT_BF16 || sk->dtype != DT_BF16 || sv->dtype != DT_BF16 || so->dtype != DT_BF16 ||
+        slse->dtype != DT_F32 || sq->numel < qn || sk->numel < kn || sv->numel < kn ||
+        so->numel < qn || slse->numel < lsen) {
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: dtype/shape mismatch (need bf16 q/k/v/o, f32 lse)");
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    if (rt_l3_overlap(so, sq) || rt_l3_overlap(so, sk) || rt_l3_overlap(so, sv) ||
+        rt_l3_overlap(slse, sq) || rt_l3_overlap(slse, sk) || rt_l3_overlap(slse, sv) ||
+        (snorm && (rt_l3_overlap(snorm, sq) || rt_l3_overlap(snorm, sk) || rt_l3_overlap(snorm, sv)))) {
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: output must not overlap input");
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    int64_t grid_y = (int64_t)B * Hq;
+    /* [C4] Pin handles for CUDA Graph capture. */
+    if (st->cu.is_capturing) {
+        uint64_t hs[6];
+        int nh = 0;
+        hs[nh++] = h_q; hs[nh++] = h_k; hs[nh++] = h_v;
+        hs[nh++] = h_o; hs[nh++] = h_lse;
+        if (snorm) hs[nh++] = h_norm;
+        if (!rt_cuda_flash_capture_slots(st, hs, nh, errcode, errbuf, errsz)) {
+            rt_cgraph_mark_failed(st);
+            return -1;
+        }
+    }
+    int groups = Hq / Hkv;
+    CUdeviceptr pq = sq->dev_ptr, pk = sk->dev_ptr, pv = sv->dev_ptr, po = so->dev_ptr;
+    CUdeviceptr plse = slse->dev_ptr;
+    CUdeviceptr pnorm = snorm ? snorm->dev_ptr : (CUdeviceptr)0;
+    int bshd = 0;
+    void *params[] = {&pq, &pk, &pv, &po, &plse, &Sq, &Sk, &Hq, &groups, &scale, &causal, &pnorm, &bshd};
+    unsigned gx = (unsigned)((Sq + 63) / 64);
+    unsigned gy = (unsigned)grid_y;
+    CUresult r = st->cu.cuLaunchKernel(st->cu.vlm_flash_d80_fn, gx, gy, 1u, 128u, 1u, 1u,
+                                        0u, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        RT_VLM_ERR("ERR_CUDA", "VLM_FLASH_FWD_D80 launch failed: %d", (int)r);
+        return -1;
+    }
+    st->cuda_launches++;
+    return 1;
+}
+
 /* Returns 1 handled OK, -1 handled error, 0 not a VLM_ verb. */
 static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
@@ -2566,6 +2694,7 @@ static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, 
         {"VLM_ROPE_GATHER_DELTA", 9},
         {"VLM_ADD_BF16", 4},
         {"VLM_PREFILL_QKNORM_MROPE_KV_BF16", 17},
+        {"VLM_FLASH_FWD_D80", 13},
     };
     int vi = -1;
     for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i) {
@@ -2599,7 +2728,9 @@ static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, 
         case 7: return rt_vlm_scatter_bf16(st, a, errcode, errbuf, errsz);
         case 8: return rt_vlm_rope_gather_delta(st, a, errcode, errbuf, errsz);
         case 9: return rt_vlm_add_bf16(st, a, errcode, errbuf, errsz);
-        default: return rt_vlm_prefill_qknorm_mrope_kv(st, a, errcode, errbuf, errsz);
+        case 10: return rt_vlm_prefill_qknorm_mrope_kv(st, a, errcode, errbuf, errsz);
+        case 11: return rt_vlm_flash_fwd_d80(st, a, errcode, errbuf, errsz);
+        default: return -1;
     }
 }
 

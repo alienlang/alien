@@ -782,6 +782,8 @@ typedef struct {
     /* Qwen3-VL multimodal Vision + MRoPE + DeepStack kernels (rt_cuda_vlm.h) */
     CUmodule vlm_mod;
     CUfunction vlm_fn[16];
+    CUmodule vlm_flash_d80_mod;
+    CUfunction vlm_flash_d80_fn;
     /* FLUX.1 MMDiT / VAE kernels + cuBLASLt plans (rt_cuda_flux.h) */
     void *flux;
     void (*flux_teardown)(void *st);
