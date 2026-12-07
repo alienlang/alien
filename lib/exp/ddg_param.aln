@@ -7,6 +7,9 @@
   (import exp.ddg_laplace :as lap)
   (export ddg-harmonic-uv ddg-mean-curvature-flow ddg-biharmonic-flow ddg-dirichlet-energy)
 
+  ;; Inline IEEE-754 finiteness check without a public call.
+  (defmacro finite-m (x) `(let ((_fx ,x)) (f64= (f64- _fx _fx) 0.0)))
+
   ;; Vertex at the far end of a boundary edge, excluding the previous vertex on the loop.
   (def- boundary-next ((b i32-vec) (current i64) (prev i64)) -> i64
     (let* ((o (fx* current 2)) (a (i32-vec-ref b o)))
@@ -48,10 +51,10 @@
         (uv-boundary b p start next (boundary-next b next curr) len (f64+ arc (distance p curr next)) u1 v1 p1))))
 
   ;; Packs the two independent harmonic coordinates in mesh UV order.
-  (def- pack-uv ((u f64-vec) (v f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i (f64-vec-len u)) out
+  (def- pack-uv ((u f64-vec) (v f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
       (let ((o (fx* 2 i)))
-        (pack-uv u v (fx+ i 1) (f64-vec-set (f64-vec-set out o (f64-vec-ref u i)) (fx+ o 1) (f64-vec-ref v i))))))
+        (pack-uv u v (fx+ i 1) n (f64-vec-set (f64-vec-set out o (f64-vec-ref u i)) (fx+ o 1) (f64-vec-ref v i))))))
 
   ;; Solves both components using symmetric elimination of the prescribed boundary values.
   (def- solve-uv ((l sp/CsrMatrix) (u f64-vec) (v f64-vec) (pins i32-vec) (lim lap/DdgLimits))
@@ -62,7 +65,7 @@
         ((res/Ok x)
          (match (lap/ddg-solve-dirichlet l zero pins v lim)
            ((res/Err err) (res/Err err))
-           ((res/Ok y) (res/Ok (pack-uv x y 0 (f64-vec-make (fx* 2 n) 0.0)))))))))
+           ((res/Ok y) (res/Ok (pack-uv x y 0 n (f64-vec-make (fx* 2 n) 0.0)))))))))
 
   ;; Classifies the already validated connected manifold by boundary and Euler characteristic.
   (def- disk-uv ((m mesh/Mesh) (ops lap/DdgOperators) (lim lap/DdgLimits)) -> (res/Result f64-vec str)
@@ -73,14 +76,14 @@
         (let* ((o (fx* 2 start)) (tr (mesh/mesh-tris m)) (p (mesh/mesh-positions m))
                (next (first-directed tr start (i32-vec-ref b o) (i32-vec-ref b (fx+ o 1)) 0))
                (arc (boundary-length b p start start next n 0.0)))
-          (if (not (and (mesh/f64-finite? arc) (f64> arc 0.0))) (res/Err "ddg: invalid boundary arc length")
+          (if (not (and (finite-m arc) (f64> arc 0.0))) (res/Err "ddg: invalid boundary arc length")
             (let ((uv (uv-boundary b p start start next arc 0.0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)
                                    (i32-vec-make n 0))))
               (solve-uv (lap/ddgoperators-stiffness ops) (vec-ref uv 0) (vec-ref uv 1) (vec-ref uv 2) lim)))))))
 
   ;; Rejects rounded degeneracies and inconsistent face winding in a positive-weight embedding.
-  (def- strictly-oriented? ((uv f64-vec) (tris i32-vec) (h i64)) -> bool
-    (if (fx>= h (i32-vec-len tris)) t
+  (def- strictly-oriented? ((uv f64-vec) (tris i32-vec) (h i64) (nt i64)) -> bool
+    (if (fx>= h nt) t
       (let* ((a (fx* 2 (i32-vec-ref tris h))) (b (fx* 2 (i32-vec-ref tris (fx+ h 1))))
              (c (fx* 2 (i32-vec-ref tris (fx+ h 2))))
              (ux (f64- (f64-vec-ref uv b) (f64-vec-ref uv a)))
@@ -88,7 +91,7 @@
              (vx (f64- (f64-vec-ref uv c) (f64-vec-ref uv a)))
              (vy (f64- (f64-vec-ref uv (fx+ c 1)) (f64-vec-ref uv (fx+ a 1)))))
         (and (f64> (f64- (f64* ux vy) (f64* uy vx)) 0.0)
-             (strictly-oriented? uv tris (fx+ h 3))))))
+             (strictly-oriented? uv tris (fx+ h 3) nt)))))
 
   ;; Parameterizes a disk; Tutte's exact convex embedding is additionally checked for orientation in f64.
   (def ddg-harmonic-uv ((m mesh/Mesh) (weights sym) (lim lap/DdgLimits)) -> (res/Result f64-vec str)
@@ -99,9 +102,10 @@
          (match (disk-uv m ops lim)
            ((res/Err err) (res/Err err))
            ((res/Ok uv)
-            (if (and (eq weights 'tutte) (not (strictly-oriented? uv (mesh/mesh-tris m) 0)))
-              (res/Err "ddg: Tutte UV has inconsistent winding or rounded degeneracy")
-              (res/Ok uv))))))))
+            (let ((tr (mesh/mesh-tris m)))
+              (if (and (eq weights 'tutte) (not (strictly-oriented? uv tr 0 (i32-vec-len tr))))
+                (res/Err "ddg: Tutte UV has inconsistent winding or rounded degeneracy")
+                (res/Ok uv)))))))))
 
   ;; Counts the square of each row degree to cap the Gram product before allocating its work buffers.
   (def- gram-fits? ((ptr i32-vec) (i i64) (n i64) (budget i64)) -> bool
@@ -110,20 +114,22 @@
         (and (fx<= (fx* d d) budget) (gram-fits? ptr (fx+ i 1) n (fx- budget (fx* d d)))))))
 
   ;; Scales row i by 1/sqrt(M_i) for the symmetric biharmonic Gram matrix.
-  (def- weighted-values ((ptr i32-vec) (v f64-vec) (mass f64-vec) (i i64) (j i64) (scale f64)
+  (def- weighted-values ((ptr i32-vec) (v f64-vec) (mass f64-vec) (i i64) (n i64) (j i64) (end i64) (scale f64)
                          (out !f64-vec)) -> !f64-vec
-    (cond ((fx>= i (f64-vec-len mass)) out)
-          ((fx>= j (i32-vec-ref ptr (fx+ i 1)))
+    (cond ((fx>= i n) out)
+          ((fx>= j end)
            (let ((k (fx+ i 1)))
-             (weighted-values ptr v mass k j (if (fx< k (f64-vec-len mass))
-                                               (f64/ 1.0 (f64sqrt (f64-vec-ref mass k))) 1.0) out)))
-          (t (weighted-values ptr v mass i (fx+ j 1) scale (f64-vec-set out j (f64* scale (f64-vec-ref v j)))))))
+             (if (fx>= k n) out
+               (weighted-values ptr v mass k n j (i32-vec-ref ptr (fx+ k 1))
+                                (f64/ 1.0 (f64sqrt (f64-vec-ref mass k))) out))))
+          (t (weighted-values ptr v mass i n (fx+ j 1) end scale (f64-vec-set out j (f64* scale (f64-vec-ref v j)))))))
 
   ;; Forms (M^-1/2 L)^T (M^-1/2 L) without assigning inconsistent rounding to transposed entries.
   (def- biharmonic ((l sp/CsrMatrix) (mass f64-vec)) -> (res/Result sp/CsrMatrix str)
     (let* ((ptr (sp/csrmatrix-indptr l)) (n (f64-vec-len mass)))
       (if (not (gram-fits? ptr 0 n 33554432)) (res/Err "ddg: biharmonic product exceeds work limit")
-        (let* ((data (weighted-values ptr (sp/csrmatrix-data l) mass 0 0 (f64/ 1.0 (f64sqrt (f64-vec-ref mass 0)))
+        (let* ((data (weighted-values ptr (sp/csrmatrix-data l) mass 0 n 0 (i32-vec-ref ptr 1)
+                                      (f64/ 1.0 (f64sqrt (f64-vec-ref mass 0)))
                                       (f64-vec-make (sp/csr-nnz l) 0.0)))
                (w (sp/make-csrmatrix n n ptr (sp/csrmatrix-indices l) data)))
           (match (sp/csr-transpose w)
@@ -131,69 +137,74 @@
             ((res/Ok wt) (sp/csr-spmm wt w)))))))
 
   ;; Normalizes the centroid weights so summing areas cannot overflow or underflow as a group.
-  (def- max-mass ((m f64-vec) (i i64) (best f64)) -> f64
-    (if (fx>= i (f64-vec-len m)) best
-      (let ((w (f64-vec-ref m i))) (max-mass m (fx+ i 1) (if (f64> w best) w best)))))
+  (def- max-mass ((m f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((w (f64-vec-ref m i))) (max-mass m (fx+ i 1) n (if (f64> w best) w best)))))
 
   ;; Computes the centroid relative to an input vertex, using compensated sums for weights and moments.
-  (def- centroid-offset ((p f64-vec) (m f64-vec) (axis i64) (anchor f64) (scale f64) (i i64)
+  (def- centroid-offset ((p f64-vec) (m f64-vec) (axis i64) (anchor f64) (scale f64) (i i64) (n i64)
                          (ws f64) (wc f64) (xs f64) (xc f64)) -> f64
-    (if (fx>= i (f64-vec-len m)) (f64/ xs ws)
+    (if (fx>= i n) (f64/ xs ws)
       (let* ((w (f64/ (f64-vec-ref m i) scale)) (dx (f64- (f64-vec-ref p (fx+ (fx* 3 i) axis)) anchor))
              (wd (f64- w wc)) (xd (f64- (f64* w dx) xc))
              (wn (f64+ ws wd)) (xn (f64+ xs xd)))
-        (centroid-offset p m axis anchor scale (fx+ i 1) wn (f64- (f64- wn ws) wd) xn (f64- (f64- xn xs) xd)))))
+        (centroid-offset p m axis anchor scale (fx+ i 1) n wn (f64- (f64- wn ws) wd) xn (f64- (f64- xn xs) xd)))))
 
   ;; Forms the centered load and, for a moderate time step, a centered warm start.
-  (def- flow-lanes ((p f64-vec) (m f64-vec) (axis i64) (i i64) (anchor f64) (center f64)
+  (def- flow-lanes ((p f64-vec) (m f64-vec) (axis i64) (i i64) (n i64) (anchor f64) (center f64)
                     (beta f64) (warm bool) (x !f64-vec) (b !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= i (f64-vec-len m)) (cons x b)
+    (if (fx>= i n) (cons x b)
       (let* ((q (f64- (f64- (f64-vec-ref p (fx+ (fx* 3 i) axis)) anchor) center))
              (rhs (f64* q (f64* beta (f64-vec-ref m i)))))
-        (flow-lanes p m axis (fx+ i 1) anchor center beta warm
+        (flow-lanes p m axis (fx+ i 1) n anchor center beta warm
                     (if warm (f64-vec-set x i q) x) (f64-vec-set b i rhs)))))
 
-  ;; Solves in centroid-relative coordinates. A zero start avoids cancellation when the exact update is tiny.
-  (def- flow-axis ((a sp/CsrMatrix) (p f64-vec) (m f64-vec) (axis i64) (scale f64) (beta f64) (lim lap/DdgLimits))
-      -> (res/Result f64-vec str)
-    (let* ((n (f64-vec-len m)) (anchor (f64-vec-ref p axis)) (warm (f64= beta 1.0))
-           (offset (centroid-offset p m axis anchor scale 0 0.0 0.0 0.0 0.0))
+  ;; Solves one coordinate axis using precomputed dinv and returns (solution . centroid) without extra translation copy.
+  (def- flow-axis ((a sp/CsrMatrix) (dinv f64-vec) (p f64-vec) (m f64-vec) (axis i64) (n i64)
+                   (scale f64) (beta f64) (lim lap/DdgLimits)) -> (res/Result (pair f64-vec f64) str)
+    (let* ((anchor (f64-vec-ref p axis)) (warm (f64= beta 1.0))
+           (offset (centroid-offset p m axis anchor scale 0 n 0.0 0.0 0.0 0.0))
            (center (f64+ anchor offset)))
-      (if (not (mesh/f64-finite? center)) (res/Err "ddg: non-finite flow centroid")
-        (let ((rhs (flow-lanes p m axis 0 anchor offset beta warm (f64-vec-make (if warm n 0) 0.0) (f64-vec-make n 0.0))))
-          (match (lap/ddg-solve a (cdr rhs) (car rhs) lim)
+      (if (not (finite-m center)) (res/Err "ddg: non-finite flow centroid")
+        (let ((rhs (flow-lanes p m axis 0 n anchor offset beta warm (f64-vec-make (if warm n 0) 0.0) (f64-vec-make n 0.0))))
+          (match (lap/ddg-solve-dinv a dinv (cdr rhs) (car rhs) lim)
             ((res/Err err) (res/Err err))
-            ((res/Ok x)
-             (if (f64= center 0.0) (res/Ok x)
-               (let ((translated (f64-vec-add x (f64-vec-make n center))))
-                 (if (mesh/f64-vec-all-finite? translated) (res/Ok translated)
-                   (res/Err "ddg: non-finite translated flow"))))))))))
+            ((res/Ok x) (res/Ok (cons x center))))))))
 
-  ;; Restores interleaved xyz coordinates after three scalar solves.
-  (def- pack-xyz ((x f64-vec) (y f64-vec) (z f64-vec) (i i64) (p !f64-vec)) -> !f64-vec
-    (if (fx>= i (f64-vec-len x)) p
-      (let ((o (fx* 3 i)))
-        (pack-xyz x y z (fx+ i 1) (f64-vec-set (f64-vec-set (f64-vec-set p o (f64-vec-ref x i))
-                             (fx+ o 1) (f64-vec-ref y i)) (fx+ o 2) (f64-vec-ref z i))))))
+  ;; Restores translated interleaved xyz coordinates in one pass while checking finiteness (zero temp add vectors).
+  (def- pack-xyz-shifted ((x f64-vec) (cx f64) (y f64-vec) (cy f64) (z f64-vec) (cz f64)
+                          (i i64) (n i64) (p !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx>= i n) (res/Ok p)
+      (let* ((xi (if (f64= cx 0.0) (f64-vec-ref x i) (f64+ (f64-vec-ref x i) cx)))
+             (yi (if (f64= cy 0.0) (f64-vec-ref y i) (f64+ (f64-vec-ref y i) cy)))
+             (zi (if (f64= cz 0.0) (f64-vec-ref z i) (f64+ (f64-vec-ref z i) cz))))
+        (if (and (finite-m xi) (finite-m yi) (finite-m zi))
+          (let ((o (fx* 3 i)))
+            (pack-xyz-shifted x cx y cy z cz (fx+ i 1) n
+                              (f64-vec-set (f64-vec-set (f64-vec-set p o xi) (fx+ o 1) yi) (fx+ o 2) zi)))
+          (res/Err "ddg: non-finite translated flow")))))
 
-  ;; Solves the three coordinate loads independently, retaining texture coordinates but dropping stale normals.
-  (def- smooth-xyz ((m mesh/Mesh) (mass f64-vec) (a sp/CsrMatrix) (beta f64) (lim lap/DdgLimits))
+  ;; Solves the three coordinate loads sharing one dinv vector, then packs translated positions in one pass.
+  (def- smooth-xyz ((m mesh/Mesh) (mass f64-vec) (a sp/CsrMatrix) (dinv f64-vec) (beta f64) (lim lap/DdgLimits))
       -> (res/Result mesh/Mesh str)
-    (let ((p (mesh/mesh-positions m)) (scale (max-mass mass 0 0.0)))
-      (match (flow-axis a p mass 0 scale beta lim)
+    (let* ((p (mesh/mesh-positions m)) (n (f64-vec-len mass)) (scale (max-mass mass 0 n 0.0)))
+      (match (flow-axis a dinv p mass 0 n scale beta lim)
         ((res/Err err) (res/Err err))
         ((res/Ok x)
-         (match (flow-axis a p mass 1 scale beta lim)
+         (match (flow-axis a dinv p mass 1 n scale beta lim)
            ((res/Err err) (res/Err err))
            ((res/Ok y)
-            (match (flow-axis a p mass 2 scale beta lim)
+            (match (flow-axis a dinv p mass 2 n scale beta lim)
               ((res/Err err) (res/Err err))
               ((res/Ok z)
-               (res/Ok (mesh/make-mesh (pack-xyz x y z 0 (f64-vec-make (f64-vec-len p) 0.0))
-                         (f64-vec-make 0 0.0) (mesh/mesh-uvs m) (mesh/mesh-tris m)
-                         (i32-vec-make 0 0) (mesh/mesh-tri-uvs m) (mesh/mesh-mats m)))))))))))
+               (match (pack-xyz-shifted (car x) (cdr x) (car y) (cdr y) (car z) (cdr z)
+                                        0 n (f64-vec-make (f64-vec-len p) 0.0))
+                 ((res/Err err) (res/Err err))
+                 ((res/Ok np)
+                  (res/Ok (mesh/make-mesh np (f64-vec-make 0 0.0) (mesh/mesh-uvs m) (mesh/mesh-tris m)
+                            (i32-vec-make 0 0) (mesh/mesh-tri-uvs m) (mesh/mesh-mats m)))))))))))))
 
-  ;; Rescales large time steps to avoid overflow in the shifted stiffness.
+  ;; Rescales large time steps to avoid overflow in the shifted stiffness and computes dinv once for all 3 axes.
   (def- smooth-step ((m mesh/Mesh) (ops lap/DdgOperators) (lambda-step f64) (bi bool) (lim lap/DdgLimits))
       -> (res/Result mesh/Mesh str)
     (let* ((a (lap/ddgoperators-stiffness ops)) (mass (lap/ddgoperators-mass ops))
@@ -202,24 +213,27 @@
       (match (if bi (biharmonic a mass) (res/Ok a))
         ((res/Err err) (res/Err err))
         ((res/Ok l)
-         (match (lap/ddg-mass-shift l mass alpha beta)
+         (match (if bi (lap/ddg-mass-shift-dinv l mass alpha beta) (lap/ddg-mass-shift-trusted l mass alpha beta))
            ((res/Err err) (res/Err err))
-           ((res/Ok s) (smooth-xyz m mass s beta lim)))))))
+           ((res/Ok sd) (smooth-xyz m mass (car sd) (cdr sd) beta lim)))))))
 
-  ;; Reassembles the metric after each step; each individual solve is fully implicit in the positions.
-  (def- flow-loop ((m mesh/Mesh) (step f64) (left i64) (bi bool) (lim lap/DdgLimits)) -> (res/Result mesh/Mesh str)
-    (match (lap/ddg-cotan-stiffness m lim)
+  ;; Reassembles the metric after each step using cached topology and CSR slots across all steps.
+  (def- flow-loop ((m mesh/Mesh) (cache lap/DdgMeshCache) (step f64) (left i64) (bi bool) (lim lap/DdgLimits))
+      -> (res/Result mesh/Mesh str)
+    (match (lap/ddg-assemble-cached m cache)
       ((res/Err err) (res/Err err))
       ((res/Ok ops)
        (match (smooth-step m ops step bi lim)
          ((res/Err err) (res/Err err))
-         ((res/Ok out) (if (fx= left 1) (res/Ok out) (flow-loop out step (fx- left 1) bi lim)))))))
+         ((res/Ok out) (if (fx= left 1) (res/Ok out) (flow-loop out cache step (fx- left 1) bi lim)))))))
 
-  ;; Rejects wide integer step counts before narrowing, and shares the operation budget with the solver.
+  ;; Rejects wide integer step counts before narrowing, builds topology cache once, and runs flow-loop.
   (def- flow-checked ((m mesh/Mesh) (step f64) (steps int) (bi bool) (lim lap/DdgLimits)) -> (res/Result mesh/Mesh str)
     (if (and (fixnump steps) (fx> steps 0) (lap/ddg-limits-valid? lim) (<= steps (lap/ddglimits-max-iterations lim))
-             (f64> step 0.0) (mesh/f64-finite? step))
-      (flow-loop m step steps bi lim)
+             (f64> step 0.0) (finite-m step))
+      (match (lap/ddg-build-cache m lim)
+        ((res/Err err) (res/Err err))
+        ((res/Ok cache) (flow-loop m cache step steps bi lim)))
       (res/Err "ddg: invalid flow step or limits")))
 
   ;; Advances unnormalized implicit mean-curvature flow. It dissipates the frozen Dirichlet energy, not volume.
