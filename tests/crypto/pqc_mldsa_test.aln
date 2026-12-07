@@ -80,6 +80,19 @@
       ((res/Ok v) (and (fx= (i64-vec-ref v 0) 1) (fx= (i64-vec-ref v 254) 0) (fx= (i64-vec-ref v 255) -1)))
       ((res/Err _) nil))))
 
+;; Check every coefficient across a packed-word boundary, a partial final lane, and sampler status.
+(def- ball-lane-check ((v i64-vec) (i i64)) -> bool
+  (or (fx= i 257)
+      (and (fx= (at v i) (cond ((fx= i 0) -1) ((and (fx>= i 251) (fx< i 256)) (fx- (fxshl (fxand i 1) 1) 1))
+                           (else 0)))
+           (ball-lane-check v (fx+ i 1)))))
+
+;; Six zero candidates move the first five signs to slots 251..255; the sixth stays in slot zero.
+(def- ball-lane-fixture () -> bool
+  (match (m/sample-in-ball (cat (bytes-byte 42) (repeat-byte 519 0)) 6)
+    ((res/Ok v) (ball-lane-check v 0))
+    ((res/Err _) nil)))
+
 ;; Check nibble acceptance and signed coefficients for both eta values.
 (def- small-fixture ((eta i64) (expected i64)) -> bool
   (match (m/expand-s-poly (repeat-byte 512 127) eta)
@@ -182,7 +195,7 @@
          (fx= (n/use-hint 1 523777 261888) 2)
          (check-ntt) (check-zetas 0 (fxmod 4294967296 8380417))
          (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
-         (ball-fixture) (small-fixture 2 0) (small-fixture 4 -3)
+         (ball-fixture) (ball-lane-fixture) (small-fixture 2 0) (small-fixture 4 -3)
          (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)
          (fx= (n/norm-mask (i64-vec-make 2 -6) 2 7) 0)
          (not (vec-error (n/hint-unpack (hx "00ff02") 1 2)))

@@ -2720,6 +2720,8 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/plasma_mhd/alien_arm.aln",
+    "bench/plasma_mhd/run.aln",
     "bench/echem_battery/alien_arm.aln",
     "bench/echem_battery/run.aln",
     "bench/power_grid/alien_arm.aln",
@@ -2958,6 +2960,9 @@ function xrtFmtCheckBenchFiles() {
 // local
 function xrtFmtCheckTestFiles() {
   return [
+    "tests/exp_plasma_mhd_test.aln",
+    "tests/exp_plasma_mhd_edge_test.aln",
+    "tests/exp_plasma_mhd_review_test.aln",
     "tests/exp_echem_battery_test.aln",
     "tests/exp_echem_battery_edge_test.aln",
     "tests/exp_echem_battery_review_test.aln",
@@ -3572,6 +3577,7 @@ function xrtWave1ExpJobsB(repo, envS, wd) {
     xrtCmdJob("exp-echem-battery-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["echem_battery"]), envS, wd, null),
     xrtCmdJob("exp-sph-xpbd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sph_xpbd"]), envS, wd, null),
     xrtCmdJob("exp-color-cie-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["color_cie"]), envS, wd, null),
+    xrtCmdJob("exp-plasma-mhd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["plasma_mhd"]), envS, wd, null),
     xrtCmdJob("exp-astro-ephem-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["astro_ephem"]), envS, wd, null),
     xrtCmdJob("exp-rf-network-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["rf_network"]), envS, wd, null),
     xrtCmdJob("exp-power-grid-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["power_grid"]), envS, wd, null),
