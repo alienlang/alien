@@ -1,0 +1,203 @@
+;;; Round-78 regressions for exp.tensor_decomp and exp.linalg_decomp: the round-76 bond balancing shifted every right
+;;; slice by its peak alone, so a lane far below the peak of its slice (a one-core train [1e-200, 1e200], or a last core
+;;; whose rows carry 1e-200 and 1e200) was flushed to zero in tt-to-dense, tt-eval and tt-dot; qr took the unscaled
+;;; path whenever the panel's overall peak was in range, so a 1e-270 or subnormal column beside an in-range one lost its
+;;; reflector; a CP warm start with factors near 1e85 overflowed or flushed the first Gram products; tt-scale accepted a
+;;; leading core whose small lanes underflowed; tt-round could not restore a representable near-overflow train; and
+;;; tt-to-dense multiplied a tiny first-core row into subnormals before renormalizing it. Each check prints PASS or FAIL.
+(import result :as r)
+(import macros :as m)
+(import exp.linalg_core :as l)
+(import exp.linalg_decomp :as d)
+(import exp.tensor_core :as c)
+(import exp.tensor_tucker :as tk)
+(import exp.tensor_tt :as tt)
+
+;; Relative difference in the units of the reference.
+(def- rel ((got f64) (want f64)) -> f64
+  (l/f64-abs (f64/ (f64- got want) want)))
+
+;; Largest lane-wise relative error, each lane against its own reference value (absolute for a zero reference).
+(def- lanes-rel ((a f64-vec) (b f64-vec) (i i64) (worst f64)) -> f64
+  (if (fx>= i (len a)) worst
+    (let ((e (if (f64= (at b i) 0.0) (l/f64-abs (at a i)) (rel (at a i) (at b i)))))
+      (lanes-rel a b (fx+ i 1) (if (f64> e worst) e worst)))))
+
+;; Builds a train from literal shapes, ranks and cores.
+(def- train ((sh (list i64)) (rs (list i64)) (cs (vec f64-vec)) (lim c/TensorLimits)) -> (r/Result tt/TT str)
+  (tt/tt-new (i64-vec-from-list sh) (i64-vec-from-list rs) cs lim))
+
+;; Literal lanes.
+(def- fv ((xs (list f64))) -> f64-vec (f64-vec-from-list xs))
+
+;; Renders one named check.
+(def- check ((name str) (ok (r/Result bool str))) -> str
+  (match ok
+    ((r/Ok v) (cat " " name (if v " PASS" " FAIL")))
+    ((r/Err e) (cat " " name " FAIL: " e))))
+
+;; Expands a train and compares every lane with an expected dense buffer.
+(def- dense-close? ((x tt/TT) (want f64-vec) (tol f64) (lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((dx (tt/tt-to-dense x lim)))
+    (r/Ok (and (fx= (len (c/tensor-data dx)) (len want)) (not (f64> (lanes-rel (c/tensor-data dx) want 0 0.0) tol))))))
+
+;; One-core trains are their own dense entries: [1e-200, 1e200] and [1e-300, 1e30] expand exactly, and the dot of
+;; [1e-200, 1e200] with [1e200, 1e-200] is 2 (the old balancing flushed the small lane: [0, 1e200] and dot 0).
+(def- one-core ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (train (list 2) (list 1 1) (vec (fv (list 1.0e-200 1.0e200))) lim))
+                             (y (train (list 2) (list 1 1) (vec (fv (list 1.0e200 1.0e-200))) lim))
+                             (z (train (list 2) (list 1 1) (vec (fv (list 1.0e-300 1.0e30))) lim))
+                             (a (dense-close? x (fv (list 1.0e-200 1.0e200)) 0.0 lim))
+                             (b (dense-close? z (fv (list 1.0e-300 1.0e30)) 0.0 lim)) (dot (tt/tt-dot x y lim))
+                             (e (tt/tt-eval z (i64-vec-from-list (list 0)) lim)))
+    (r/Ok (and a b (f64= dot 2.0) (f64= e 1.0e-300)))))
+
+;; Core 0 = I_2 and core 1 rows of 1e-200 and 1e200: the last core's one right slice spans 1330 binades, which the old
+;; peak shift flushed (dense [0, 0, 1e200, 2e200], tt-eval 0, dot 0); the slice now keeps its smallest lane normal.
+(def- mixed-slice ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((id (fv (list 1.0 0.0 0.0 1.0))))
+    (m/let-result (r/Ok r/Err) ((x (train (list 2 2) (list 1 2 1) (vec id (fv (list 1.0e-200 2.0e-200 1.0e200 2.0e200))) lim))
+                               (y (train (list 2 2) (list 1 2 1) (vec id (fv (list 1.0e200 2.0e200 1.0e-200 2.0e-200))) lim))
+                               (a (dense-close? x (fv (list 1.0e-200 2.0e-200 1.0e200 2.0e200)) 0.0 lim))
+                               (e (tt/tt-eval x (i64-vec-from-list (list 0 0)) lim)) (dot (tt/tt-dot x y lim))
+                               (n (tt/tt-norm y lim)))
+      (r/Ok (and a (f64= e 1.0e-200) (f64< (rel dot 10.0) 1.0e-15) (f64< (rel n (f64* (f64sqrt 5.0) 1.0e200)) 1.0e-15))))))
+
+;; A 1400-binade slice ([2^-1000, 2^400]) keeps its smallest lane normal, so its peak sits above 2^16; the self dot
+;; (2^800, representable) must not overflow, and the dot with the mirrored train (2^-599) must not flush.
+(def- wide-dot ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((lo (c/tensor-shift 1.0 -1000)) (hi (c/tensor-shift 1.0 400)))
+    (m/let-result (r/Ok r/Err) ((x (train (list 1 2) (list 1 1 1) (vec (fv (list 1.0)) (fv (list lo hi))) lim))
+                               (y (train (list 1 2) (list 1 1 1) (vec (fv (list 1.0)) (fv (list hi lo))) lim))
+                               (xx (tt/tt-dot x x lim)) (xy (tt/tt-dot x y lim))
+                               (a (dense-close? x (fv (list lo hi)) 0.0 lim)))
+      (r/Ok (and a (f64= xx (c/tensor-shift 1.0 800)) (f64= xy (c/tensor-shift 1.0 -599)))))))
+
+;; Row i of Q times column 1 of R, with R's column lifted by the exact factor 2^1000 so a tiny column is checked in
+;; normal arithmetic.
+(def- qr-entry ((q f64-vec) (rr f64-vec) (i i64)) -> f64
+  (f64+ (f64* (at q (fx* 2 i)) (c/tensor-shift (at rr 1) 1000)) (f64* (at q (fx+ (fx* 2 i) 1)) (c/tensor-shift (at rr 3) 1000))))
+
+;; A last core [16 * 2^-1074, 1e308] spans 2096 binades: both entries are doubles, so the slice keeps its peak at
+;; 2^1023 instead of flushing the subnormal lane (the old code expanded it to [0, 1e308]).
+(def- extreme-slice ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((v (fv (list (bits->f64 16) 1.0e308))))
+    (m/let-result (r/Ok r/Err) ((x (train (list 1 2) (list 1 1 1) (vec (fv (list 1.0)) v) lim)) (a (dense-close? x v 0.0 lim)))
+      (r/Ok a))))
+
+;; Every dense entry against tt-eval of the same coordinate.
+(def- eval-all ((x tt/TT) (d f64-vec) (i i64) (w i64) (worst f64) (lim c/TensorLimits)) -> (r/Result f64 str)
+  (if (fx>= i (len d)) (r/Ok worst)
+    (m/let-result (r/Ok r/Err) ((e (tt/tt-eval x (i64-vec-from-list (list (fx/ i w) (fxmod i w))) lim)))
+      (let ((err (if (f64= e 0.0) (l/f64-abs (at d i)) (rel (at d i) e))))
+        (eval-all x d (fx+ i 1) w (if (f64> err worst) err worst) lim)))))
+
+;; A random 3 x 3 rank-two train with lanes from 1e-169 to 1e165: core 1's slice spans 1214 binades, so its smallest
+;; lanes sit near 2^-1022, and a prefix row of peak 2^-258 (inside the old 2^-300 band, so never renormalized)
+;; multiplied them into zero (entry 8: 0.0 instead of 2.23e-101). Rows of a renormalized panel are now kept near 1.
+(def- prefix-headroom ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (train (list 3 3) (list 1 2 1)
+                                   (vec (fv (list 8.361693555901583e-106 9.252205426643e-164 -2.8395560221792824e+102
+                                                  1.2593920724379748e+134 9.259458938724853e-99 2.9355051997232096e+56))
+                                        (fv (list 2.3813064018709484e-169 -2.472259427550798e-73 1.7824933272636863e-27
+                                                  1.9813775895110587e+165 -9.518908399809824e-72 7.59767031607343e-158))) lim))
+                             (dx (tt/tt-to-dense x lim)) (w (eval-all x (c/tensor-data dx) 0 3 0.0 lim)))
+    (r/Ok (and (f64< w 1.0e-14) (f64> (l/f64-abs (at (c/tensor-data dx) 8)) 2.0e-101)))))
+
+;; Relative error of column 1 of Q*R against column 1 of a 3 x 2 panel, both lifted by 2^1000.
+(def- qr-col1 ((c0 f64-vec) (c1 f64-vec)) -> (r/Result f64 str)
+  (let ((a (l/make-matrix 3 2 (fv (list (at c0 0) (at c1 0) (at c0 1) (at c1 1) (at c0 2) (at c1 2))))))
+    (m/let-result (r/Ok r/Err) ((f (d/qr a)))
+      (let* ((q (l/matrix-data (d/qrfactor-q f))) (rr (l/matrix-data (d/qrfactor-r f))) (w (c/tensor-scale-pow2 c1 1000))
+             (e (fv (list (f64- (qr-entry q rr 0) (at w 0)) (f64- (qr-entry q rr 1) (at w 1)) (f64- (qr-entry q rr 2) (at w 2))))))
+        (r/Ok (f64sqrt (f64/ (f64-vec-dot e e) (f64-vec-dot w w))))))))
+
+;; Distance of R[k, 1] from the exact projection q_k . a_1, both lifted by 2^1000, in units of one subnormal step
+;; (2^-1074 before the lift): R stores a subnormal column, so half a step is the best any QR can do.
+(def- qr-proj-steps ((c0 f64-vec) (c1 f64-vec)) -> (r/Result f64 str)
+  (let ((a (l/make-matrix 3 2 (fv (list (at c0 0) (at c1 0) (at c0 1) (at c1 1) (at c0 2) (at c1 2))))))
+    (m/let-result (r/Ok r/Err) ((f (d/qr a)))
+      (let* ((q (l/matrix-data (d/qrfactor-q f))) (rr (l/matrix-data (d/qrfactor-r f))) (w (c/tensor-scale-pow2 c1 1000))
+             (p0 (f64+ (f64+ (f64* (at q 0) (at w 0)) (f64* (at q 2) (at w 1))) (f64* (at q 4) (at w 2))))
+             (p1 (f64+ (f64+ (f64* (at q 1) (at w 0)) (f64* (at q 3) (at w 1))) (f64* (at q 5) (at w 2))))
+             (unit (c/tensor-shift 1.0 -74))
+             (d0 (f64/ (l/f64-abs (f64- (c/tensor-shift (at rr 1) 1000) p0)) unit))
+             (d1 (f64/ (l/f64-abs (f64- (c/tensor-shift (at rr 3) 1000) p1)) unit)))
+        (r/Ok (if (f64> d0 d1) d0 d1))))))
+
+;; Column peaks 1e55, 1e-59 and 1 beside a 1e-270, 1e-315 or 5e-324 column: the old global-peak guard took the
+;; unscaled path (78.7% column error for 1e-270, a skipped reflector for 5e-324); the normal columns now reproduce to
+;; rounding, and the subnormal columns of R are correctly rounded (within 0.75 subnormal steps of the exact
+;; projections, where the old code was 1.5 steps off).
+(def- qr-mixed () -> (r/Result bool str)
+  (let ((t1 (fv (list 1.0e-270 2.0e-270 -1.0e-270))) (sub (fv (list 1.0e-315 2.0e-315 -1.0e-315)))
+        (den (fv (list 5.0e-324 1.0e-323 -5.0e-324))))
+    (m/let-result (r/Ok r/Err) ((a (qr-col1 (fv (list 1.0e55 2.0e55 3.0e55)) t1)) (b (qr-col1 (fv (list 1.0e-59 2.0e-59 3.0e-59)) t1))
+                               (c (qr-proj-steps (fv (list 1.0 2.0 3.0)) sub)) (e (qr-proj-steps (fv (list 1.0 2.0 3.0)) den)))
+      (r/Ok (and (f64< a 1.0e-14) (f64< b 1.0e-14) (f64< c 0.75) (f64< e 0.75))))))
+
+;; A column of n values v_i * s, as an n x 1 factor.
+(def- col ((vs (list f64)) (s f64)) -> l/Matrix
+  (let ((v (fv vs))) (l/make-matrix (len v) 1 (f64-vec-scale v s))))
+
+;; Fits an exact rank-one tensor (reconstructed from well-scaled factors) from a 10%-perturbed warm start of another
+;; scale split, and checks the reconstruction.
+(def- cp-fit ((exact (vec l/Matrix)) (warm (vec l/Matrix)) (lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (tk/tensor-cp-reconstruct exact lim)) (cp (tk/tensor-cp-als x 1 warm 60 1.0e-14 0.0 lim))
+                             (y (tk/tensor-cp-reconstruct (tk/cpresult-factors cp) lim)))
+    (let ((es (tk/cpresult-errors cp)))
+      (r/Ok (and (fx> (len es) 1) (f64< (lanes-rel (c/tensor-data y) (c/tensor-data x) 0 0.0) 1.0e-9))))))
+
+;; Warm starts of scale 1e120 x 1e85 x 1e85 (input 1e290), 1e-30 x 1e-85 x 1e-85 (input 1e-200) and 1e-40 x (1e85)^4
+;; (input 1e300): the old [2^-300, 2^300) band left the 1e85 factors alone, so the first Gram product overflowed
+;; (non-finite Err) or flushed to zero (no sweep accepted).
+(def- cp-warm-band ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let* ((u (list 1.0 2.0 3.0)) (v (list -1.0 0.5 2.0 -0.25)) (w (list 0.5 -1.5 1.0 2.0 -0.5))
+         (u1 (list 1.1 1.8 3.3)) (v1 (list -0.9 0.55 2.2 -0.225)) (w1 (list 0.45 -1.65 1.1 1.8 -0.55)))
+    (m/let-result (r/Ok r/Err) ((a (cp-fit (vec (col u 1.0e120) (col v 1.0e85) (col w 1.0e85))
+                                     (vec (col u1 1.0e120) (col v1 1.0e85) (col w1 1.0e85)) lim))
+                               (b (cp-fit (vec (col u 1.0e-30) (col v 1.0e-85) (col w 1.0e-85))
+                                    (vec (col u1 1.0e-30) (col v1 1.0e-85) (col w1 1.0e-85)) lim))
+                               (e (cp-fit (vec (col u 1.0e260) (col (list 1.0 -2.0) 1.0e10) (col (list 2.0 1.0) 1.0e10)
+                                            (col (list -1.0 1.5) 1.0e10) (col (list 1.0 0.5) 1.0e10))
+                                    (vec (col u1 1.0e-40) (col (list 1.1 -1.8) 1.0e85) (col (list 2.2 0.9) 1.0e85)
+                                         (col (list -0.9 1.65) 1.0e85) (col (list 1.1 0.45) 1.0e85)) lim)))
+      (r/Ok (and a b e)))))
+
+;; Core 0 = [[1, 0], [0, 1e-100]] and core 1 of about 1e250 (dense 1e250, 2e250, 3e150, 4e150) scaled by 1e-250:
+;; the old peak test kept the scaled leading core though its 1e-100 lane underflowed to zero.
+(def- scale-lanes ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((x (train (list 2 2) (list 1 2 1) (vec (fv (list 1.0 0.0 0.0 1.0e-100))
+                                                                   (fv (list 1.0e250 2.0e250 3.0e250 4.0e250))) lim))
+                             (s (tt/tt-scale x 1.0e-250 lim)) (a (dense-close? s (fv (list 1.0 2.0 3.0e-100 4.0e-100)) 1.0e-15 lim)))
+    (r/Ok a)))
+
+;; Cores [1.5e308, 1.5e308] and [1.5e308, 1.5e308] are valid, but the old restore after rounding put 2^1023 on a last
+;; core of peak 3.5 (overflow Err) though core 0 had headroom; scaled by 1e-310 the rounded train expands to 2.25e306.
+(def- round-huge ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((h (fv (list 1.5e308 1.5e308))))
+    (m/let-result (r/Ok r/Err) ((x (train (list 2 2) (list 1 1 1) (vec h h) lim)) (q (tt/tt-round x 1.0e-12 lim))
+                               (s (tt/tt-scale q 1.0e-310 lim)) (want (r/Ok (f64* (f64* 1.5e308 1.0e-310) 1.5e308)))
+                               (a (dense-close? s (fv (list want want want want)) 1.0e-13 lim)))
+      (r/Ok (and a (equal (tt/tt-ranks q) (i64-vec-from-list (list 1 1 1))))))))
+
+;; A first core [1, 3e-308] times 2^-16 and 65535: the old expansion formed 3e-308 * 2^-16 in subnormals before
+;; renormalizing the row (about 2e-11 relative error); the entries are now correctly rounded.
+(def- first-row ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((g (c/tensor-shift 1.0 -16)))
+    (m/let-result (r/Ok r/Err) ((x (train (list 2 1 1) (list 1 1 1 1) (vec (fv (list 1.0 3.0e-308)) (fv (list g)) (fv (list 65535.0))) lim))
+                               (y (train (list 2 1 1) (list 1 1 1 1) (vec (fv (list 1.0 1.0e-308)) (fv (list g)) (fv (list 65535.0))) lim))
+                               (dx (tt/tt-to-dense x lim)) (dy (tt/tt-to-dense y lim)))
+      (let ((f 0.9999847412109375))
+        (r/Ok (and (f64= (at (c/tensor-data dx) 0) f) (f64= (at (c/tensor-data dx) 1) (f64* 3.0e-308 f))
+                (f64= (at (c/tensor-data dy) 1) 9.999847412109375e-309)))))))
+
+;; Runs every check; the marker requires all of them.
+(def main () -> str
+  (let* ((lim (c/tensor-default-limits))
+         (out (cat (check "TT-one-core" (one-core lim)) (check "TT-mixed-slice" (mixed-slice lim))
+                (check "TT-wide-dot" (wide-dot lim)) (check "TT-extreme-slice" (extreme-slice lim))
+                (check "TT-prefix-headroom" (prefix-headroom lim)) (check "QR-mixed-columns" (qr-mixed))
+                (check "CP-warm-band" (cp-warm-band lim)) (check "TT-scale-lanes" (scale-lanes lim))
+                (check "TT-round-huge" (round-huge lim)) (check "TT-first-row" (first-row lim)))))
+    (cat "TENSOR_R78" out (if (fx< (string-find out "FAIL" 0) 0) " ALL_TESTS_PASSED" ""))))
