@@ -354,6 +354,7 @@
   (let* (((s0 !i64-vec) (pg/pager-nowal (pg/pager-open dir 1024 0) 1))
          ((s1 !i64-vec) (pg/pager-nowal (seq-load (put-run s0 0 100 1 5) 1000 60000) 0))
          (e (perr s1))
+         (fnd (i64-vec-ref s1 (pg/pager-ix-found)))
          (_c (pg/pager-crash-close s1))
          (m (put-model (put-model (map) 0 1000 3 7) 0 100 1 5))
          ((r0 !i64-vec) (pg/pager-open dir 1024 0))
@@ -363,8 +364,8 @@
          (cnt (i64-vec-ref r2 (pg/pager-ix-scan-n)))
          (rows (i64-vec-ref r2 (pg/pager-ix-rows)))
          (rc (pg/pager-close r2)))
-    (if (chk (cat "child: group replayed whole (err " (str e) ", bad " (str bad) ", scan " (str cnt) ", rows " (str rows) ")")
-             (and (fx= e (pg/PG-ERR-IO)) (fx= bad 0) (fx= cnt 59000) (fx= rows 60000) (fx= rc 0)))
+    (if (chk (cat "child: group replayed whole (err " (str e) ", fnd " (str fnd) ", bad " (str bad) ", scan " (str cnt) ", rows " (str rows) ")")
+             (and (fx= e (pg/PG-ERR-IO)) (fx= fnd 0) (fx= bad 0) (fx= cnt 59000) (fx= rows 60000) (fx= rc 0)))
       (progn (print "w13 child ok") 0)
       1)))
 
@@ -379,6 +380,7 @@
          (w0 (fsize (cat dir "/pager.wal")))
          ((s1 !i64-vec) (pg/pager-nowal (seq-load (put-run s0 0 100 1 5) 1000 60000) 0))
          (e (perr s1))
+         (fnd (i64-vec-ref s1 (pg/pager-ix-found)))
          (w1 (fsize (cat dir "/pager.wal")))
          (_c (pg/pager-crash-close s1))
          ((r0 !i64-vec) (pg/pager-open dir 1024 0))
@@ -388,9 +390,9 @@
          (cnt (i64-vec-ref r2 (pg/pager-ix-scan-n)))
          (rows (i64-vec-ref r2 (pg/pager-ix-rows)))
          (rc (pg/pager-close r2)))
-    (if (chk (cat "child: group not committed (err " (str e) ", wal " (str w0) "->" (str w1) ", bad " (str bad) ", scan "
+    (if (chk (cat "child: group not committed (err " (str e) ", fnd " (str fnd) ", wal " (str w0) "->" (str w1) ", bad " (str bad) ", scan "
                   (str cnt) ", rows " (str rows) ")")
-             (and (fx= e (pg/PG-ERR-IO)) (fx= w1 w0) (fx= bad 0) (fx= cnt 1000) (fx= rows 1000) (fx= rc 0)))
+             (and (fx= e (pg/PG-ERR-IO)) (fx= fnd 0) (fx= w1 w0) (fx= bad 0) (fx= cnt 1000) (fx= rows 1000) (fx= rc 0)))
       (progn (print "w13 child ok") 0)
       1)))
 
@@ -496,15 +498,104 @@
   (if (fx>= i n) v (fill-rows (if (fx= i 3) v (put v i (srow i))) (fx+ i 1) n)))
 
 ;; ---------------------------------------------------------------------------
-;; 6. Driver
+;; 6. Crafted mins record bounds, stage-scan EIO fail-closed, and capacity edge cases
 ;; ---------------------------------------------------------------------------
 
-;; Run every case in a fresh scratch directory (removed afterwards) and report; --w13-child / --w13-sync-child run a strace child.
+;; Build a valid CRC32C-framed APW1 WAL block containing one mins (type 17) record of sz=5 words claiming cnt=1 pair.
+(def- bad-mins-wal ((lsn i64) (pid i64)) -> str
+  (let* ((rec (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 40)
+                               (fx+ 17 (fx* 5 256))) lsn) pid) 1) 0)))
+         (hdr (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 24) 827806785) lsn) 5)))
+         (crc (crc32c-str (crc32c-str 0 hdr 0 24) rec 0 (len rec))))
+    (cat hdr (bytes-u64 crc) rec)))
+
+;; A crafted or truncated mins WAL record whose sz disagrees with cnt must fail closed with PG-ERR-WAL, never raise OOB.
+(def- mins-short-reject ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/minsoob"))
+         (_rc (pg/pager-close (pg/pager-open d 64 0)))
+         (wfd (fd-open (cat d "/pager.wal") 2 420))
+         (_w (fd-pwrite wfd (bad-mins-wal 1 2) 0))
+         (_c (fd-close wfd))
+         (r (xa-try (lambda ()
+                      (let* (((st !i64-vec) (pg/pager-open d 64 0))
+                             (e (perr st))
+                             (_x (pg/pager-crash-close st)))
+                        e)))))
+    (chk (cat "mins-short-reject " (str r)) (and (eq (at r 0) 'ok) (fx= (at r 1) (pg/PG-ERR-WAL))))))
+
+;; Exact write-buffer capacity boundaries (S-1, duplicate at S-1, S flush, S+1) plus extreme 61-bit fixnum keys.
+(def- wb-cap-bounds ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat dir "/wbcap"))
+         (fmin -1152921504606846976)
+         (fmax 1152921504606846975)
+         ((s0 !i64-vec) (put-run (pg/pager-open-wb d 64 0 1024) 0 511 1 1000))
+         (c1 (pg/pager-wb-count s0))
+         ((s1 !i64-vec) (put-run s0 0 64 1 2000))
+         (c2 (pg/pager-wb-count s1))
+         ((s2 !i64-vec) (pg/pager-put s1 511 1511))
+         (c3 (pg/pager-wb-count s2))
+         ((s3 !i64-vec) (pg/pager-commit (pg/pager-put (pg/pager-put (pg/pager-put (pg/pager-put s2 512 1512) fmin 77) fmax 88) fmin 99)))
+         (_cc (pg/pager-crash-close s3))
+         ((r0 !i64-vec) (pg/pager-open d 64 0))
+         (m (put-model (put-model (map) 0 513 1 1000) 0 64 1 2000))
+         ((r1 !i64-vec) (verify-range r0 m 0 513 0))
+         (bad (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         ((r2 !i64-vec) (pg/pager-get r1 fmin))
+         (ok-min (and (fx= (i64-vec-ref r2 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref r2 (pg/pager-ix-val)) 99)))
+         ((r3 !i64-vec) (pg/pager-get r2 fmax))
+         (ok-max (and (fx= (i64-vec-ref r3 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref r3 (pg/pager-ix-val)) 88)))
+         (rows (i64-vec-ref r3 (pg/pager-ix-rows)))
+         (rc (pg/pager-close r3)))
+    (chk (cat "wb-cap-bounds c=" (str c1) "/" (str c2) "/" (str c3) " bad=" (str bad) " rows=" (str rows))
+         (and (fx= c1 511) (fx= c2 511) (fx= c3 0) (fx= bad 0) ok-min ok-max (fx= rows 515) (fx= rc 0)))))
+
+;; Child (run under strace failing pread64 #5 during stage-scan): recovery must return PG-ERR-IO without truncating WAL.
+(def- stage-eio-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((r0 !i64-vec) (pg/pager-open dir 64 0))
+         (e (perr r0))
+         (_c (pg/pager-crash-close r0)))
+    (if (chk (cat "child: stage-scan EIO fails closed (err " (str e) ")") (fx= e (pg/PG-ERR-IO)))
+      (progn (print "w13 child ok") 0)
+      1)))
+
+;; Transient EIO during recovery's stage-scan must fail closed with PG-ERR-IO so a clean reopen keeps all buffered puts.
+(def- wb-stage-scan-eio ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((strace "/usr/bin/strace")
+         (self (car (sys-argv)))
+         (d (cat dir "/stgeio"))
+         ((s0 !i64-vec) (pg/pager-commit (put-run (pg/pager-open-wb d 64 0 512) 0 200 7 3)))
+         (_cc (pg/pager-crash-close s0))
+         (probe (if (and (not (null (sys-stat strace))) (not (null (sys-stat self))))
+                  (car (sys-exec (list strace "-f" "-qq" "-o" "/dev/null" "true") ""))
+                  1)))
+    (if (not (= probe 0))
+      (let ((_ (print "[SKIP] w13 wb-stage-scan-eio: strace not found or cannot trace"))) t)
+      (let* ((r (sys-exec (list strace "-f" "-qq" "-o" "/dev/null" "-e" "inject=pread64:error=EIO:when=5"
+                                self "--call" "main" "--" "--w13-stage-eio" d) ""))
+             (out (cat (nth 1 r) (nth 2 r)))
+             ((q0 !i64-vec) (pg/pager-open d 64 0))
+             ((q1 !i64-vec) (verify-range q0 (put-model (map) 0 200 7 3) 0 200 0))
+             (bad (i64-vec-ref q1 (pg/pager-ix-scan-n)))
+             (rows (i64-vec-ref q1 (pg/pager-ix-rows)))
+             (eq0 (perr q1))
+             (rc (pg/pager-close q1)))
+        (chk (cat "wb-stage-scan-eio-no-loss (rc " (str (car r)) ", bad " (str bad) ", rows " (str rows) "): " out)
+             (and (= (car r) 0) (fx>= (string-find out "w13 child ok" 0) 0) (fx= bad 0) (fx= rows 200) (fx= eq0 0)
+                  (fx= rc 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Driver
+;; ---------------------------------------------------------------------------
+
+;; Run every case in a fresh scratch directory (removed afterwards) and report; --w13-child / --w13-sync-child / --w13-stage-eio run a strace child.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((d (arg-after (sys-argv) "--w13-child")) (ds (arg-after (sys-argv) "--w13-sync-child")))
+  (let ((d (arg-after (sys-argv) "--w13-child"))
+        (ds (arg-after (sys-argv) "--w13-sync-child"))
+        (de (arg-after (sys-argv) "--w13-stage-eio")))
     (cond
       ((fx> (len d) 0) (group-child d))
       ((fx> (len ds) 0) (sync-child ds))
+      ((fx> (len de) 0) (stage-eio-child de))
       (t (run-all)))))
 
 ;; The argument after key in args, or "" when key is absent or last.
@@ -524,9 +615,10 @@
                       (c (and (wb-torn dir) (wb-overwrites dir)))
                       (d (builder-parity dir))
                       (e (and (nowal-crash dir) (nowal-group-crash dir)))
-                      (f (and (schema-boundary dir) (schema-type-reject dir))))
-                 (and a b c d e f))))
+                      (f (and (schema-boundary dir) (schema-type-reject dir)))
+                      (g (and (mins-short-reject dir) (wb-cap-bounds dir) (wb-stage-scan-eio dir))))
+                 (and a b c d e f g))))
          (_rm (if (fx> (len dir) 0) (sys-exec (list "rm" "-rf" "--" dir) "") nil)))
     (if ok
-      (let ((_ (print "[PASS] w13_pager_ceilings_test: write buffer (interleaved, bounded, crash, replay, markers, torn tail), streaming builder WAL / no-WAL, mmap parity, inline boundary"))) 0)
+      (let ((_ (print "[PASS] w13_pager_ceilings_test: write buffer (interleaved, bounded, crash, replay, markers, torn tail, stage-scan EIO), streaming builder WAL / no-WAL, mins bounds, mmap parity, inline boundary"))) 0)
       (error "w13_pager_ceilings_test failed"))))
