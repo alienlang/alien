@@ -1974,6 +1974,8 @@ func xaBeX64InstMayUseTmpP(ins any) any {
 		alEqual(op, "v.mul") ||
 		alEqual(op, "v.min") ||
 		alEqual(op, "v.max") ||
+		alEqual(op, "v.div") ||
+		alEqual(op, "v.sqrt") ||
 		alEqual(op, "v.fma") ||
 		alEqual(op, "v.cmpeq") ||
 		alEqual(op, "v.cmpgt") ||
@@ -3558,8 +3560,8 @@ func xaBeX64MirAddUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ucfg any
 }
 
 // Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
-// addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.cmpeq` are 2-address SSE (dst op= src), and a
-// `v.extract`/`v.widen` reusing its dying source register needs no copy.
+// addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.div`/`v.cmpeq` are 2-address SSE (dst op= src),
+// and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
 func xaBeX64MirVTieIdx(opstr any, rawArgs any, dsts any) any {
 	if alEqual(opstr, "v.fma") {
 		if ((xaListLen(rawArgs) == 3) &&
@@ -3579,7 +3581,8 @@ func xaBeX64MirVTieIdx(opstr any, rawArgs any, dsts any) any {
 		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.or") ||
 		alEqual(opstr, "v.and") ||
-		alEqual(opstr, "v.xor")) {
+		alEqual(opstr, "v.xor") ||
+		alEqual(opstr, "v.div")) {
 		if (pairp(rawArgs) &&
 			alEq(xaAirVOpTag(alHead(rawArgs)), alSym("var")) &&
 			pairp(dsts) &&
@@ -3588,7 +3591,7 @@ func xaBeX64MirVTieIdx(opstr any, rawArgs any, dsts any) any {
 		} else {
 			return nil
 		}
-	} else if (alEqual(opstr, "v.extract") || alEqual(opstr, "v.widen")) {
+	} else if (alEqual(opstr, "v.extract") || alEqual(opstr, "v.widen") || alEqual(opstr, "v.sqrt")) {
 		src := func() any { if (pairp(rawArgs) && alEq(xaAirVOpTag(alHead(rawArgs)), alSym("imm-type"))) { return alTail(rawArgs) }; return rawArgs }()
 		if (pairp(src) && alEq(xaAirVOpTag(alHead(src)), alSym("var"))) {
 			return 0

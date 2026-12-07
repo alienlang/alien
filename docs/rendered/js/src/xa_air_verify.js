@@ -2878,7 +2878,13 @@ function xaAirVTypingVecAOpP(opstr) {
                         al_equal(opstr, "v.or") ||
                         (
                           al_equal(opstr, "v.and") ||
-                          (al_equal(opstr, "v.xor") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+                          (
+                            al_equal(opstr, "v.xor") ||
+                            (
+                              al_equal(opstr, "v.broadcast") ||
+                              (al_equal(opstr, "v.widen") || (al_equal(opstr, "v.div") || al_equal(opstr, "v.sqrt")))
+                            )
+                          )
                         )
                       )
                     )
@@ -2967,6 +2973,16 @@ function xaAirVCheckInstTypingVecA(inst, valtbl, blocks, dataMap, fnMap, privP, 
       ((ndsts === 1n) && al_truthy(xaAirVVecTypeP(d0ty)))
         ? errs
         : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce vec dst"))
+    );
+    return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1);
+  } else if ((al_equal(opstr, "v.div") || al_equal(opstr, "v.sqrt"))) {
+    const e1 = (
+      ((ndsts === 1n) &&
+        al_truthy(xaAirVVecTypeP(d0ty)) &&
+        al_equal(al_str(nth(1n, d0ty)), "f64") &&
+        al_equal(nth(2n, d0ty), 2n))
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce one (vec f64 2) dst"))
     );
     return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1);
   } else if (al_equal(opstr, "v.broadcast")) {

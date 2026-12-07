@@ -1379,7 +1379,9 @@
       (equal opstr "v.and")
       (equal opstr "v.xor")
       (equal opstr "v.broadcast")
-      (equal opstr "v.widen")))
+      (equal opstr "v.widen")
+      (equal opstr "v.div")
+      (equal opstr "v.sqrt")))
 
 ;; SIMD loads, stores, arithmetic, broadcast, and widen ops.
 (def xa-air-v-check-inst-typing-vec-a (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1423,6 +1425,11 @@
            (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor"))
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
+         (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
+      ((or (equal opstr "v.div") (equal opstr "v.sqrt"))
+       ;; Lane-wise IEEE-754 quotient and square root: one `(vec f64 2)` result from operands of that type.
+       (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "f64") (equal (nth 2 d0ty) 2))
+                   errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec f64 2) dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
       ((equal opstr "v.broadcast")
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))

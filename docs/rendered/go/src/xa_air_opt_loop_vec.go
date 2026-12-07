@@ -1522,9 +1522,14 @@ func xaAirOptLvI64RedExit(veNm any, lp any, hvars any, evars any, dps any, iv an
 	}
 }
 
-// Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
+// Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
+// `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
 func xaAirOptLvMapVop(op any, ety any) any {
-	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
+	if (alEqual(ety, "f64") && alEqual(op, "l.fdiv")) {
+		return "v.div"
+	} else if (alEqual(ety, "f64") && alEqual(op, "l.fsqrt")) {
+		return "v.sqrt"
+	} else if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
 		if alEqual(op, "l.fadd") {
 			return "v.add"
 		} else if alEqual(op, "l.fsub") {

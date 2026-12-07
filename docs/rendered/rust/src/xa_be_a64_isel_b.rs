@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 90 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1629,8 +1629,8 @@ pub fn xa_be_a64_v_wide_ops_p(ops: Val, valtbl: Val) -> Val {
     }
 }
 
-/// NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil where
-/// NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
+/// NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.div`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil
+/// where NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
 pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
     let fl = ((ety == "f64") || (ety == "f32"));
     if (opstr == "v.add") {
@@ -1652,6 +1652,12 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
             None
         } else {
             sym("v-mul")
+        }
+    } else if (opstr == "v.div") {
+        if al_truthy(&(fl)) {
+            sym("v-fdiv")
+        } else {
+            None
         }
     } else if (opstr == "v.min") {
         if (al_truthy(&(fl)) || (ety == "i64")) {
@@ -1766,6 +1772,14 @@ pub fn xa_be_a64_emit_v_neon_bin(mn: Val, arr: Val, d0_xloc: Val, op_a: Val, op_
     let pb = xa_be_a64_v_src(op_b, 31, loc_map, vmap, fr, data_map, tail(pa));
     let rd = xa_be_a64_v_dst_reg(d0_xloc, 30);
     xa_be_a64_v_put(d0_xloc, rd, fr, xa_be_a64_emit(vec![mn, arr, rd, head(pa), head(pb)], tail(pb)))
+}
+
+/// Lower `v.sqrt` as one NEON FSQRT vD = sqrt(vA) (the result register is write-only, so any aliasing is exact); a
+/// spilled operand stages in v30.
+pub fn xa_be_a64_emit_v_neon_un(mn: Val, arr: Val, d0_xloc: Val, op_a: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let pa = xa_be_a64_v_src(op_a, 30, loc_map, vmap, fr, data_map, st);
+    let rd = xa_be_a64_v_dst_reg(d0_xloc, 30);
+    xa_be_a64_v_put(d0_xloc, rd, fr, xa_be_a64_emit(vec![mn, arr, rd, head(pa)], tail(pa)))
 }
 
 /// Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
@@ -2658,7 +2672,8 @@ pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: V
             (opstr == "v.cmpgt") ||
             (opstr == "v.or") ||
             (opstr == "v.and") ||
-            (opstr == "v.xor")) {
+            (opstr == "v.xor") ||
+            (opstr == "v.div")) {
             let op_a = nth(0, args);
             let op_b = nth(1, args);
             let vty = xa_air_v_op_type(op_a, valtbl);
@@ -2670,6 +2685,8 @@ pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: V
             } else {
                 xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
             }
+        } else if (opstr == "v.sqrt") {
+            xa_be_a64_emit_v_neon_un(sym("v-fsqrt"), xa_be_a64_v_arr_of(d0_ty), d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
         } else if (opstr == "v.fma") {
             let op_a = nth(0, args);
             let op_b = nth(1, args);

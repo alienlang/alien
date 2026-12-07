@@ -4021,6 +4021,7 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -4057,6 +4058,7 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("v-sminv"):
     case sym("v-smaxv"):
     case sym("v-dup-gpr"):
+    case sym("v-fsqrt"):
     {
       if ((al_truthy(xaBeA64ChkVArrP(op, nth(1n, ins))) &&
         al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
@@ -4167,6 +4169,8 @@ export function xaBeA64ChkVArrP(op: unknown, arr: unknown): unknown {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):

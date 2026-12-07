@@ -1816,6 +1816,8 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -2813,6 +2815,8 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):

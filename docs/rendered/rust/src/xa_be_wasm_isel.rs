@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 223 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2682,7 +2682,8 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
             }
         ),
         "h.arena.exit"(xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc)),
-        ("v.add"("v.sub", "v.mul", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xa_be_wasm_emit_vbin(ins, op, fx, mc, acc)),
+        ("v.add"("v.sub", "v.mul", "v.div", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xa_be_wasm_emit_vbin(ins, op, fx, mc, acc)),
+        "v.sqrt"(xa_be_wasm_emit_vsqrt(ins, fx, mc, acc)),
         "v.fma"(xa_be_wasm_emit_vfma(ins, fx, mc, acc)),
         "v.broadcast"(xa_be_wasm_emit_vbcast(ins, fx, mc, acc)),
         "v.extract"(xa_be_wasm_emit_vextract(ins, fx, mc, acc)),
@@ -4091,6 +4092,7 @@ pub fn xa_be_wasm_vbin_code(op: Val, ety: Val) -> Val {
         "v.add"(nth(k, vec![110, 142, 174, 206, 228, 240])),
         "v.sub"(nth(k, vec![113, 145, 177, 209, 229, 241])),
         "v.mul"(nth(k, vec![None, 149, 181, 213, 230, 242])),
+        "v.div"(nth(k, vec![None, None, None, None, None, 243])),
         "v.cmpeq"(nth(k, vec![35, 45, 55, 214, 65, 71])),
         "v.cmpgt"(nth(k, vec![39, 49, 59, 217, 68, 74])),
         "v.min"(nth(k, vec![118, 150, 182, None, None, None])),
@@ -4151,7 +4153,7 @@ pub fn xa_be_wasm_emit_v_i8mul(a: Val, b: Val, fx: Val, mc: Val, acc: Val) -> Va
     )
 }
 
-/// Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+/// Lower a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) into its v128 destination, keeping
 /// the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
 pub fn xa_be_wasm_emit_vbin(ins: Val, op: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
@@ -4163,6 +4165,13 @@ pub fn xa_be_wasm_emit_vbin(ins: Val, op: Val, fx: Val, mc: Val, acc: Val) -> Va
     let mm = ((op == "v.min") || (op == "v.max"));
     let r = (if (!code.is_none()) { xa_be_wasm_vpush2(a, b, code, fx, mc, acc) } else { (if (al_truthy(&(mm)) && al_truthy(&(xa_be_wasm_vfl_p(ety)))) { xa_be_wasm_vpush2(b, a, xa_be_wasm_vfmm_code((op == "v.min"), ety), fx, mc, acc) } else { (if (al_truthy(&(mm)) && (ety == "i64")) { xa_be_wasm_emit_v_i64mm((op == "v.min"), a, b, fx, mc, acc) } else { (if ((op == "v.mul") && (ety == "i8")) { xa_be_wasm_emit_v_i8mul(a, b, fx, mc, acc) } else { panic!("{}", concat("unsupported on wasm32: ", concat(op, concat(" on ", ety)))) }) }) }) });
     cons(xa_be_wasm_set(d0, 123, fx, head(r)), tail(r))
+}
+
+/// Lower `v.sqrt` of a `(vec f64 2)` as `f64x2.sqrt` (sub-opcode 239), lane-wise IEEE-754 exactly like `l.fsqrt`.
+pub fn xa_be_wasm_emit_vsqrt(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    let r = xa_be_wasm_op(head(xa_air_inst_args(ins)), 123, None, fx, mc, acc);
+    cons(xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(239, head(r))), tail(r))
 }
 
 /// Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
@@ -4518,7 +4527,13 @@ pub fn xa_be_wasm_simd_op_p(op: Val) -> Val {
                                                 (op == "v.fma") ||
                                                 (
                                                     (op == "v.broadcast") ||
-                                                    ((op == "v.extract") || ((op == "v.movemask") || ((op == "v.widen") || (op == "v.reduce"))))
+                                                    (
+                                                        (op == "v.extract") ||
+                                                        (
+                                                            (op == "v.movemask") ||
+                                                            ((op == "v.widen") || ((op == "v.reduce") || ((op == "v.div") || (op == "v.sqrt"))))
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )

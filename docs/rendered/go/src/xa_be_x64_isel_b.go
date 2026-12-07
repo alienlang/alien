@@ -2647,8 +2647,11 @@ func xaBeX64EmitVFast(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, loc
 		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.or") ||
 		alEqual(opstr, "v.and") ||
-		alEqual(opstr, "v.xor")) {
+		alEqual(opstr, "v.xor") ||
+		alEqual(opstr, "v.div")) {
 		return xaBeX64VFastBinop(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, st)
+	} else if alEqual(opstr, "v.sqrt") {
+		return xaBeX64VFastSqrt(alHead(rem), d0Xloc, d0Ty, locMap, vmap, fr, st)
 	} else if alEqual(opstr, "v.fma") {
 		return xaBeX64VFastFma(args, d0Xloc, d0Ty, locMap, vmap, fr, st)
 	} else if alEqual(opstr, "v.broadcast") {
@@ -4913,8 +4916,11 @@ func xaBeX64LowerInstOpV(ins any, ipos any, airFn any, ctx any, st any, opstr an
 		alEqual(opstr, "v.min") ||
 		alEqual(opstr, "v.max") ||
 		alEqual(opstr, "v.cmpeq") ||
-		alEqual(opstr, "v.cmpgt")) {
+		alEqual(opstr, "v.cmpgt") ||
+		alEqual(opstr, "v.div")) {
 		return xaBeX64EmitVBinop(opstr, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+	} else if alEqual(opstr, "v.sqrt") {
+		return xaBeX64EmitVSqrtMem(d0Xloc, alHead(args), locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "v.fma") {
 		return xaBeX64EmitVFma(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "v.movemask") {

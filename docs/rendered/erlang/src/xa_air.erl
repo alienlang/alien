@@ -2226,7 +2226,8 @@ xa_air_op_info_l(Op) ->
 
 %% Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 %% double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-%% `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+%% `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
+%% `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 xa_air_op_info_v(Op) ->
     case (Op =:= "v.load") of
         true -> ["l", "op", 3, 3, 1, 16];
@@ -2238,35 +2239,41 @@ xa_air_op_info_v(Op) ->
                     true -> ["l", "op", 2, 2, 0, 0];
                     false -> case (Op =:= "v.mul") of
                         true -> ["l", "op", 2, 2, 0, 0];
-                        false -> case (Op =:= "v.min") of
+                        false -> case (Op =:= "v.div") of
                             true -> ["l", "op", 2, 2, 0, 0];
-                            false -> case (Op =:= "v.max") of
-                                true -> ["l", "op", 2, 2, 0, 0];
-                                false -> case (Op =:= "v.or") of
+                            false -> case (Op =:= "v.sqrt") of
+                                true -> ["l", "op", 1, 1, 0, 0];
+                                false -> case (Op =:= "v.min") of
                                     true -> ["l", "op", 2, 2, 0, 0];
-                                    false -> case (Op =:= "v.and") of
+                                    false -> case (Op =:= "v.max") of
                                         true -> ["l", "op", 2, 2, 0, 0];
-                                        false -> case (Op =:= "v.xor") of
+                                        false -> case (Op =:= "v.or") of
                                             true -> ["l", "op", 2, 2, 0, 0];
-                                            false -> case (Op =:= "v.fma") of
-                                                true -> ["l", "op", 3, 3, 0, 0];
-                                                false -> case (Op =:= "v.broadcast") of
-                                                    true -> ["l", "op", 1, 2, 0, 0];
-                                                    false -> case (Op =:= "v.cmpeq") of
-                                                        true -> ["l", "op", 2, 2, 0, 0];
-                                                        false -> case (Op =:= "v.cmpgt") of
-                                                            true -> ["l", "op", 2, 2, 0, 0];
-                                                            false -> case (Op =:= "v.movemask") of
-                                                                true -> ["l", "op", 1, 2, 0, 0];
-                                                                false -> case (Op =:= "v.reduce") of
-                                                                    true -> ["l", "op", 1, 3, 0, 0];
-                                                                    false -> case (Op =:= "v.widen") of
+                                            false -> case (Op =:= "v.and") of
+                                                true -> ["l", "op", 2, 2, 0, 0];
+                                                false -> case (Op =:= "v.xor") of
+                                                    true -> ["l", "op", 2, 2, 0, 0];
+                                                    false -> case (Op =:= "v.fma") of
+                                                        true -> ["l", "op", 3, 3, 0, 0];
+                                                        false -> case (Op =:= "v.broadcast") of
+                                                            true -> ["l", "op", 1, 2, 0, 0];
+                                                            false -> case (Op =:= "v.cmpeq") of
+                                                                true -> ["l", "op", 2, 2, 0, 0];
+                                                                false -> case (Op =:= "v.cmpgt") of
+                                                                    true -> ["l", "op", 2, 2, 0, 0];
+                                                                    false -> case (Op =:= "v.movemask") of
                                                                         true -> ["l", "op", 1, 2, 0, 0];
-                                                                        false -> case (Op =:= "v.extract") of
-                                                                            true -> ["l", "op", 3, 3, 0, 0];
-                                                                            false -> case (Op =:= "v.zeroupper") of
-                                                                                true -> ["l", "op", 0, 0, 128, 0];
-                                                                                false -> nil
+                                                                        false -> case (Op =:= "v.reduce") of
+                                                                            true -> ["l", "op", 1, 3, 0, 0];
+                                                                            false -> case (Op =:= "v.widen") of
+                                                                                true -> ["l", "op", 1, 2, 0, 0];
+                                                                                false -> case (Op =:= "v.extract") of
+                                                                                    true -> ["l", "op", 3, 3, 0, 0];
+                                                                                    false -> case (Op =:= "v.zeroupper") of
+                                                                                        true -> ["l", "op", 0, 0, 128, 0];
+                                                                                        false -> nil
+                                                                                    end
+                                                                                end
                                                                             end
                                                                         end
                                                                     end

@@ -1704,7 +1704,8 @@ def xa_air_op_info_l(op):
 
 # Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 # double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-# `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+# `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
+# `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 def xa_air_op_info_v(op):
     if al_equal(op, "v.load"):
         return ["l", "op", 3, 3, 1, 16]
@@ -1716,6 +1717,10 @@ def xa_air_op_info_v(op):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.mul"):
         return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.div"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.sqrt"):
+        return ["l", "op", 1, 1, 0, 0]
     elif al_equal(op, "v.min"):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.max"):

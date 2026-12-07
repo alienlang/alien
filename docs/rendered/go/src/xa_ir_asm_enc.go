@@ -412,7 +412,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return alWrap((3 + tl))
 		}
-	case 152, 153, 154, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195, 199, 201, 203, 204, 205, 206:
+	case 152, 153, 154, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195, 199, 201, 203, 204, 205, 206, 208, 209:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 5
 		} else {
@@ -1053,6 +1053,10 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncXxRaw(102, 244, nth(1, ins), nth(2, ins), acc)
 	case 206:
 		return xaEncXxRaw(102, 98, nth(1, ins), nth(2, ins), acc)
+	case 208:
+		return xaEncXxRaw(102, 94, nth(1, ins), nth(2, ins), acc)
+	case 209:
+		return xaEncXxRaw(102, 81, nth(1, ins), nth(2, ins), acc)
 	case 186:
 		return xaEncFenceRaw(nth(1, ins), acc)
 	case 187:
