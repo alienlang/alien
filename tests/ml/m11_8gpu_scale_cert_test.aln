@@ -19,6 +19,7 @@
 ;;; Prints M11_8GPU_SCALE_CERT_PASSED on full certification.
 
 (import exp.str :as s)
+(import exp.sh :as sh)
 (import exp.ml.runtime :as rt)
 (import exp.ml.cuda_graph :as cg)
 (import exp.ml.cuda_flash_attn :as fa)
