@@ -66,55 +66,172 @@ type endpoint struct {
 	replies  chan pingReply
 }
 
-func servePing(id int, ep endpoint, ready chan<- int, wg *sync.WaitGroup) {
+func servePing(id int, ep endpoint, ready chan<- int, handoff bool, wg *sync.WaitGroup) {
 	defer wg.Done()
-	ready <- id
+	if !handoff {
+		ready <- id
+		for token := range ep.requests {
+			ep.replies <- pingReply{id, token}
+		}
+		return
+	}
+	if gen := <-ep.requests; gen != 1 {
+		fail("density worker %d: wrong grant generation %d", id, gen)
+	}
+	grant := 1025 + id
+	ready <- grant
+	expected := grant + 4096
 	for token := range ep.requests {
+		if token != expected {
+			fail("density worker %d: wrong request token %d", id, token)
+		}
 		ep.replies <- pingReply{id, token}
+		expected += 4096
 	}
 }
 
-func pingSweep(endpoints []endpoint, token int) {
+func checkedReply(ep endpoint, id, expected int) int {
+	got := <-ep.replies
+	if got != (pingReply{id, expected}) {
+		fail("density worker %d: wrong response %+v", id, got)
+	}
+	return got.token
+}
+
+func pingSweep(endpoints []endpoint, first, phase int, handoff bool) (sum int) {
+	base := (phase << 12) + 1025 + first
+	if handoff {
+		for i, ep := range endpoints {
+			ep.requests <- base + i
+			sum += checkedReply(ep, first+i, base+i)
+		}
+		return sum
+	}
 	for _, ep := range endpoints {
-		ep.requests <- token
+		ep.requests <- phase
 	}
-	for id, ep := range endpoints {
-		if got := <-ep.replies; got != (pingReply{id, token}) {
-			fail("density worker %d: wrong response %+v", id, got)
-		}
+	for i, ep := range endpoints {
+		checkedReply(ep, first+i, phase)
 	}
+	return 0
 }
 
-func density() {
-	start := time.Now()
-	endpoints := make([]endpoint, workers)
-	ready := make(chan int)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for id := range endpoints {
+func launchEndpoints(first, n int, handoff, paced bool, wg *sync.WaitGroup) []endpoint {
+	endpoints := make([]endpoint, n)
+	readyCapacity := 0
+	if handoff {
+		// Let an endpoint park on its mailbox, not on the readiness channel.
+		readyCapacity = n
+	}
+	ready := make(chan int, readyCapacity)
+	for i := range endpoints {
 		ep := endpoint{make(chan int), make(chan pingReply)}
-		endpoints[id] = ep
-		go servePing(id, ep, ready, &wg)
-	}
-	seen := [workers]bool{}
-	for range endpoints {
-		id := <-ready
-		if id < 0 || id >= workers || seen[id] {
-			fail("invalid or duplicate ready ID: %d", id)
+		endpoints[i] = ep
+		go servePing(first+i, ep, ready, handoff, wg)
+		if handoff {
+			ep.requests <- 1
 		}
-		seen[id] = true
+		if paced {
+			if got := <-ready; got != 1025+first+i {
+				fail("wrong shard readiness token %d", got)
+			}
+		}
 	}
-	launch := time.Since(start).Nanoseconds()
-	pss, rss := selfFootprint()
-	pingSweep(endpoints, 1)
-	start = time.Now()
-	pingSweep(endpoints, 2)
-	ping := time.Since(start).Nanoseconds()
+	if !paced {
+		seen := make([]bool, n)
+		for range endpoints {
+			id := <-ready - first
+			if handoff {
+				id -= 1025
+			}
+			if id < 0 || id >= n || seen[id] {
+				fail("invalid or duplicate ready ID: %d", id)
+			}
+			seen[id] = true
+		}
+	}
+	return endpoints
+}
+
+func stopEndpoints(endpoints []endpoint) {
 	for _, ep := range endpoints {
 		close(ep.requests)
 	}
+}
+
+func densityOne(handoff bool) {
+	start := time.Now()
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	endpoints := launchEndpoints(0, workers, handoff, false, &wg)
+	launch := time.Since(start).Nanoseconds()
+	pss, rss := selfFootprint()
+	pingSweep(endpoints, 0, 1, handoff)
+	start = time.Now()
+	sum := pingSweep(endpoints, 0, 2, handoff)
+	ping := time.Since(start).Nanoseconds()
+	stopEndpoints(endpoints)
 	wg.Wait()
-	fmt.Printf("%d %d %d %d %d %d 0\n", launch, ping, pss, rss, pss, rss)
+	if handoff {
+		fmt.Printf("%d %d %d %d %d %d 0 %d\n", launch, ping, pss, rss, pss, rss, sum)
+	} else {
+		fmt.Printf("%d %d %d %d %d %d 0\n", launch, ping, pss, rss, pss, rss)
+	}
+}
+
+// Keep each shard's dispatcher alive across both waves, like the ACR control.
+func densityFour() {
+	const shards = 4
+	const width = workers / shards
+	start := time.Now()
+	type result struct{ shard, sum int }
+	done := make(chan result, shards)
+	var commands [shards]chan int
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for shard := range commands {
+		commands[shard] = make(chan int, 1)
+		go func(shard int, command <-chan int) {
+			first := shard * width
+			endpoints := launchEndpoints(first, width, true, true, &wg)
+			done <- result{shard, (1025+first)*width + width*(width-1)/2}
+			for phase := range command {
+				done <- result{shard, pingSweep(endpoints, first, phase, true)}
+			}
+			stopEndpoints(endpoints)
+		}(shard, commands[shard])
+	}
+	barrier := func(phase int) (sum int) {
+		seen := [shards]bool{}
+		for range commands {
+			r := <-done
+			if r.shard < 0 || r.shard >= shards || seen[r.shard] ||
+				r.sum != ((phase<<12)+1025+r.shard*width)*width+width*(width-1)/2 {
+				fail("invalid shard barrier phase %d: %+v", phase, r)
+			}
+			seen[r.shard] = true
+			sum += r.sum
+		}
+		return sum
+	}
+	barrier(0)
+	launch := time.Since(start).Nanoseconds()
+	pss, rss := selfFootprint()
+	for _, command := range commands {
+		command <- 1
+	}
+	barrier(1)
+	start = time.Now()
+	for _, command := range commands {
+		command <- 2
+	}
+	sum := barrier(2)
+	ping := time.Since(start).Nanoseconds()
+	for _, command := range commands {
+		close(command)
+	}
+	wg.Wait()
+	fmt.Printf("%d %d %d %d %d %d 0 %d\n", launch, ping, pss, rss, pss, rss, sum)
 }
 
 type request struct {
@@ -217,18 +334,27 @@ func rpcPipeline() {
 }
 
 func main() {
-	// Keep the scheduler width fixed even when invoked outside the benchmark runner.
-	runtime.GOMAXPROCS(4)
+	// Honor the benchmark's explicit scheduler width, even on Go versions
+	// whose default does not account for the process affinity mask.
+	if os.Getenv("GOMAXPROCS") == "" {
+		runtime.GOMAXPROCS(4)
+	}
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
 		case "density_1000":
-			density()
+			densityOne(false)
+			return
+		case "density_matched_1":
+			densityOne(true)
+			return
+		case "density_matched_4":
+			densityFour()
 			return
 		case "rpc_pipeline":
 			rpcPipeline()
 			return
 		}
 	}
-	fmt.Fprintf(os.Stderr, "usage: %s density_1000|rpc_pipeline\n", os.Args[0])
+	fmt.Fprintf(os.Stderr, "usage: %s density_1000|density_matched_1|density_matched_4|rpc_pipeline\n", os.Args[0])
 	os.Exit(2)
 }

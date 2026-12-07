@@ -13,11 +13,9 @@
   (import exp.os_ref :as r)
   (import exp.os_ref_index :as ci)
 
-  ;; Numeric part of an `f<n>` frame id, or -1.
+  ;; Numeric part of a canonical `f<n>` frame id, or -1.
   (def- frame-num ((fid str)) -> i64
-    (if (and (fx>= (len fid) 2) (fx= (byte fid 0) 102))
-      (let ((n (string-to-number (sub fid 1 (len fid))))) (if (y/os-ctr-p n) n -1))
-      -1))
+    (r/ref-frame-num fid))
 
   ;; Resolve a handle id to its frame for the caller: `#(ok frame-or-error)` (section 6.3).
   (def ipc-handle-check ((st (map str any)) (p y/Principal) (h str)) -> (vec any)
@@ -118,7 +116,8 @@
   ;; dma_alloc_pinned slot n (W on a dma object).
   (def ipc-dma-alloc ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
     (let* ((n (r/ref-arg-int args 1))
-           (g (if (r/ref-arity-p args 2) (r/ref-kind-gate st p (r/ref-arg-str args 0) 2 "dma") (vec nil (y/os-err "ERR_ARG" "dma_alloc_pinned slot n")))))
+           (g (if (and (r/ref-arity-p args 2) (stringp (at args 0)))
+                (r/ref-kind-gate st p (at args 0) 2 "dma") (vec nil (y/os-err "ERR_ARG" "dma_alloc_pinned slot n")))))
       (cond ((not (at g 0)) (vec st nil (at g 1)))
             ((or (fx< n 1) (fx> n 16)) (y/os-fail st "ERR_ARG" "page count must be 1..16"))
             (t (let ((a (alloc-loop st p n "dma" "" t nil)))
@@ -126,13 +125,15 @@
 
   ;; mem_unmap / ipc_release_frame handle: free a frame the caller currently owns.
   (def ipc-unmap ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((chk (if (r/ref-arity-p args 1) (ipc-handle-check st p (r/ref-arg-str args 0)) (vec nil (y/os-err "ERR_ARG" "release handle")))))
+    (let ((chk (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+                 (ipc-handle-check st p (at args 0)) (vec nil (y/os-err "ERR_ARG" "release handle")))))
       (if (not (at chk 0)) (vec st nil (at chk 1))
         (vec (evq-add (put-frame st (put (put (at chk 1) "state" "free") "data" "")) (get (at chk 1) "id")) t t))))
 
   ;; frame_read handle.
   (def ipc-frame-read ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((chk (if (r/ref-arity-p args 1) (ipc-handle-check st p (r/ref-arg-str args 0)) (vec nil (y/os-err "ERR_ARG" "frame_read handle")))))
+    (let ((chk (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+                 (ipc-handle-check st p (at args 0)) (vec nil (y/os-err "ERR_ARG" "frame_read handle")))))
       (if (not (at chk 0)) (vec st nil (at chk 1)) (y/os-ok st (get (at chk 1) "data")))))
 
   ;; Count queue entries plus reservations on channel `oid`.
@@ -163,14 +164,16 @@
 
   ;; Shared send checks for direct and staged moves: `#(ok #(slot frame chan)-or-error)`.
   (def- send-gate ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let* ((cid (r/ref-arg-str args 0)) (h (r/ref-arg-str args 1)) (dst (r/ref-arg-str args 2))
-           (chk (if (r/ref-arity-p args 3) (r/ref-slot-check st p cid 8) (vec nil (y/os-err "ERR_ARG" "send slot handle dst")))))
-      (if (not (at chk 0)) chk
-        (let* ((c (at chk 1)) (o (r/ref-obj st (get c "obj"))) (fc (ipc-handle-check st p h)))
-          (cond ((not (equal (get o "kind") "ipc-chan")) (vec nil (y/os-err "ERR_KIND" "slot is not a channel slot")))
-                ((not (at fc 0)) fc)
-                (t (let ((e (send-err st p c o (at fc 1) h dst)))
-                     (if (equal e "") (vec t (vec c (at fc 1) o)) (vec nil e)))))))))
+    (if (not (and (r/ref-arity-p args 3) (stringp (at args 0)) (stringp (at args 1)) (stringp (at args 2))))
+      (vec nil (y/os-err "ERR_ARG" "send slot handle dst"))
+      (let* ((cid (at args 0)) (h (at args 1)) (dst (at args 2))
+             (chk (r/ref-slot-check st p cid 8)))
+        (if (not (at chk 0)) chk
+          (let* ((c (at chk 1)) (o (r/ref-obj st (get c "obj"))) (fc (ipc-handle-check st p h)))
+            (cond ((not (equal (get o "kind") "ipc-chan")) (vec nil (y/os-err "ERR_KIND" "slot is not a channel slot")))
+                  ((not (at fc 0)) fc)
+                  (t (let ((e (send-err st p c o (at fc 1) h dst)))
+                       (if (equal e "") (vec t (vec c (at fc 1) o)) (vec nil e))))))))))
 
   ;; Destination, size, queue and counter checks for a send; "" when allowed.
   (def- send-err ((st (map str any)) (p y/Principal) (c (map str any)) (o (map str any)) (fr (map str any)) (h str) (dst str)) -> str
@@ -211,7 +214,8 @@
 
   ;; ipc_recv slot: pop the caller's oldest queued frame, issuing a fresh handle (or nil).
   (def ipc-recv ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (if (r/ref-arity-p args 1) (r/ref-kind-gate st p (r/ref-arg-str args 0) 16 "ipc-chan") (vec nil (y/os-err "ERR_ARG" "ipc_recv slot")))))
+    (let ((g (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+               (r/ref-kind-gate st p (at args 0) 16 "ipc-chan") (vec nil (y/os-err "ERR_ARG" "ipc_recv slot")))))
       (if (not (at g 0)) (vec st nil (at g 1))
         (let* ((oid (get (at g 1) "obj")) (pr (pop-first (y/os-vec-list (get-or (get st "queues") oid (vec))) (y/principal-dom p) nil)))
           (if (null (at pr 0)) (y/os-ok st nil)
@@ -223,7 +227,8 @@
 
   ;; ipc_wait slot: number of frames queued for the caller.
   (def ipc-wait ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (if (r/ref-arity-p args 1) (r/ref-kind-gate st p (r/ref-arg-str args 0) 16 "ipc-chan") (vec nil (y/os-err "ERR_ARG" "ipc_wait slot")))))
+    (let ((g (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+               (r/ref-kind-gate st p (at args 0) 16 "ipc-chan") (vec nil (y/os-err "ERR_ARG" "ipc_wait slot")))))
       (if (not (at g 0)) (vec st nil (at g 1))
         (y/os-ok st (count-dst (y/os-vec-list (get-or (get st "queues") (get (at g 1) "obj") (vec))) (y/principal-dom p) 0)))))
 
@@ -246,17 +251,22 @@
 
   ;; Look up a reservation owned by the calling instance: `#(ok xfer-or-error)`.
   (def- xfer-check ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((x (if (r/ref-arity-p args 1) (get-or (get st "xfers") (r/ref-arg-str args 0) nil) nil)))
-      (cond ((not (r/ref-arity-p args 1)) (vec nil (y/os-err "ERR_ARG" "transfer id expected")))
-            ((null x) (vec nil (y/os-err "ERR_STATE" "no such staged transfer")))
-            ((or (not (equal (get x "src") (y/principal-dom p))) (not (fx= (get x "src_gen") (y/principal-gen p))))
-             (vec nil (y/os-err "ERR_PERM" "transfer belongs to another instance")))
-            (t (vec t x)))))
+    (if (not (and (r/ref-arity-p args 1) (stringp (at args 0))))
+      (vec nil (y/os-err "ERR_ARG" "transfer id expected"))
+      (let ((x (get-or (get st "xfers") (at args 0) nil)))
+        (cond ((null x) (vec nil (y/os-err "ERR_STATE" "no such staged transfer")))
+              ((or (not (equal (get x "src") (y/principal-dom p))) (not (fx= (get x "src_gen") (y/principal-gen p))))
+               (vec nil (y/os-err "ERR_PERM" "transfer belongs to another instance")))
+              (t (vec t x))))))
 
-  ;; Re-validate a reservation at commit; a one-shot slot consumed by this reservation still counts.
+  ;; Re-validate a reservation at commit; a one-shot slot consumed by this reservation still counts
+  ;; unless explicitly revoked or retired at the counter ceiling.
   (def- commit-err ((st (map str any)) (x (map str any))) -> str
     (let* ((c0 (get-or (get st "caps") (get x "slot") nil))
-           (c (if (and (mapp c0) (not (fx= (get c0 "flags") 0)) (fx= (get c0 "slot_epoch") (get x "slot_epoch"))) (put c0 "active" t) c0))
+           (c (if (and (mapp c0) (not (fx= (get c0 "flags") 0))
+                       (not (eq (get-or c0 "slot_retired" nil) t))
+                       (fx= (get c0 "slot_epoch") (get x "slot_epoch")))
+                (put c0 "active" t) c0))
            (o (r/ref-obj st (get x "chan"))) (d (r/ref-dom st (get x "dst"))))
       (cond ((null c) (y/os-err "ERR_REVOKED" "sender slot evicted"))
             ((not (equal (r/ref-chain-err st c 9) "")) (r/ref-chain-err st c 9))
