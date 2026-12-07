@@ -62,7 +62,7 @@
     (cond
       ((fx> (len cli) 0) cli)
       ((and (stringp env-v) (fx> (len env-v) 0)) env-v)
-      (t "build/alien-ml-rt"))))
+      (t (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))))
 
 ;; Computes max absolute error and relative L2 error between two f32-vecs.
 (def vec-errors ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64) (sd f64) (sr f64)) -> (pair f64 f64)

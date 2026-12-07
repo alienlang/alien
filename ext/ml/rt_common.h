@@ -530,6 +530,7 @@ typedef struct {
     CUresult (*cuDeviceGetCount)(int *);
     CUresult (*cuDeviceGetName)(char *, int, CUdevice);
     CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
+    CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
     CUresult (*cuEventElapsedTime)(float *, CUevent, CUevent);
     CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
     CUresult (*cuMemsetD16Async)(CUdeviceptr, unsigned short, size_t, CUstream);
@@ -766,6 +767,20 @@ typedef struct {
     int c1d_max_smem;
     int c1d_sms;
     int c1d_force_tile;
+    /* Fused MoE PTX and grouped expert state (rt_cuda_moe.h). */
+    void *moe;
+    /* 4-GPU LLM pretraining support verbs (rt_cuda_pretrain.h) */
+    void *pretrain;
+    void (*pretrain_teardown)(void *st);
+    /* Fused DCNv2 / DIN / multi-task ranking kernels (rt_cuda_dcn_prod.h) */
+    void *dcn_prod;
+    void (*dcn_prod_teardown)(void *st);
+    /* Batched dot-interaction BMM kernels (rt_cuda_interact_bmm.h) */
+    void *interact_bmm;
+    void (*interact_bmm_teardown)(void *st);
+    /* Fused RL post-training (DPO/GRPO) & batched W4 decode kernels (rt_cuda_rl.h) */
+    void *rl_ctx;
+    void (*rl_teardown)(void *st);
     /* Serving PTX modules have the same lifetime as the session's CUDA graphs. */
     CUmodule l3_mod, sv_mod;
     CUfunction l3_fn[16], sv_fn[13];

@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; bench/ml/bench_flux.aln -- FLUX.1-schnell 12B text-to-image benchmark: Alien-ML vs PyTorch (Wave 5)
 ;;;
 ;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_flux.aln --run main -- --ckpt-dir DIR --cond C1[,C2,...]

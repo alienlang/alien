@@ -552,7 +552,12 @@
 ;; Main entrypoint: runs pure checks, checks GPU count, coordinates 8 ranks.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (rt-bin (arg-or args "--rt" "build/alien-ml-rt"))
+         (rt-bin (let ((c0 (arg-or args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
          (rank (req-int "rank" (arg-or args "--rank" "-1") -1 7))
          (port (req-int "port" (arg-or args "--port" (str (fx+ 25000 (fxmod (sys-time-ns) 20000)))) 1024 65535))
          (dir (arg-or args "--dir" ""))

@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; bench/ml/bench_openai_server.aln -- Pure-Alien OpenAI HTTP/SSE Server Benchmark Orchestrator
 ;;;
 ;;; Compiles build/alien-serve (--acr -O2), boots a live Pure-Alien OpenAI-compatible HTTP/SSE

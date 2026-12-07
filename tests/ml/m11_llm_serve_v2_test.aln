@@ -502,7 +502,7 @@
          (require-gpu (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
          (dir (cat "/tmp/m11_serve_v2_" (str (fxand (sys-time-ns) 1073741823))))
          (_d (sh/exec-in-dir "/" nil (list "/bin/mkdir" "-p" dir) ""))
-         (g (rt/rt-start "build/alien-ml-rt" "cuda")))
+         (g (rt/rt-start (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))) "cuda")))
     (if (eq (car g) 'err)
       (if require-gpu (error (cat "FAILED: --require-gpu but CUDA daemon failed: " (str (cdr g))))
           (print "[SKIP] m11 serve v2: no CUDA device"))

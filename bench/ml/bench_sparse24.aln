@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; bench/ml/bench_sparse24.aln -- A100/H100 Hardware 2:4 Sparse Tensor Core Benchmark (mma.sp)
 ;;;
 ;;; Measures:
