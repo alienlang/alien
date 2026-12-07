@@ -6,9 +6,6 @@
   (export EchemLimits echem-limits echem-default-limits echem-budget echem-size?
     echem-nernst echem-butler-volmer echem-bv-overpotential echem-tafel echem-tafel-current echem-cottrell echem-cyclic-voltammetry)
 
-  ;; Builds the small fixed-width public output and coefficient vectors.
-  (defmacro packed (&rest xs) `(f64-vec-from-list (list ,@xs)))
-
   ;; Treats unordered values as outside closed domains.
   (defmacro f64<= (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
 
@@ -201,48 +198,71 @@
         (cv-factor (fx+ i 1) n scale dt up
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out k a) (fx+ k 1) b) (fx+ k 2) d) (fx+ k 3) up)))))
 
-  ;; RHS assembly plus forward elimination, including both old and new electrode Dirichlet data.
-  (def- cv-forward ((i i64) (n i64) (v &f64-vec) (mat f64-vec) (surface f64) (far f64) (prev f64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i n) (f64-vec-set out n far)
-      (let* ((k (fx* 4 i)) (a (f64-vec-ref mat k)) (b (f64-vec-ref mat (fx+ k 1)))
-             (x (f64-vec-ref v i)) (u (f64-vec-ref v (fx- i 1))) (w (f64-vec-ref v (fx+ i 1)))
-             (rhs (f64+ x (f64+ (f64* a (f64- u x)) (f64* b (f64- w x)))))
-             (z (f64* (f64-vec-ref mat (fx+ k 2)) (f64+ rhs (f64* a (if (fx= i 1) surface prev)))))
-             (y (if (fx= i (fx- n 1)) (f64+ z (f64* far (f64-vec-ref mat (fx+ k 3)))) z)))
-        (cv-forward (fx+ i 1) n v mat surface far y (f64-vec-set out i y)))))
+  ;; Reverses the upper Thomas factors into a contiguous unit-stride buffer for upward back-substitution.
+  (def- cv-rev-up ((t0 i64) (nm1 i64) (mat f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx>= t0 nm1) out
+      (cv-rev-up (fx+ t0 1) nm1 mat (f64-vec-set out t0 (f64-vec-ref mat (fx+ (fx* 4 (fx- nm1 t0)) 3))))))
 
-  ;; Recovers the concentration field and pins the electrode lane for the next step.
-  (def- cv-back ((i i64) (next f64) (surface f64) (mat f64-vec) (v !f64-vec)) -> !f64-vec
-    (if (fx= i 0) (f64-vec-set v 0 surface)
-      (let ((x (f64+ (f64-vec-ref v i) (f64* next (f64-vec-ref mat (fx+ (fx* 4 i) 3))))))
-        (cv-back (fx- i 1) x surface mat (f64-vec-set v i x)))))
+  ;; Interior Crank-Nicolson forward sweep for nodes 1..n-2 with register-carried neighbors, plus node n-1.
+  (def- cv-forward ((i i64) (nm1 i64) (v &f64-vec) (mat f64-vec) (u f64) (x f64) (prev f64)
+                    (out !f64-vec)) -> !f64-vec
+    (if (fx>= i nm1)
+      (let* ((k (fx* 4 nm1)) (a (f64-vec-ref mat k)) (b (f64-vec-ref mat (fx+ k 1)))
+             (w (f64-vec-ref v (fx+ nm1 1)))
+             (rhs (f64+ x (f64+ (f64* a (f64- u x)) (f64* b (f64- w x)))))
+             (z (f64* (f64-vec-ref mat (fx+ k 2)) (f64+ rhs (f64* a prev))))
+             (y (f64+ z (f64* w (f64-vec-ref mat (fx+ k 3))))))
+        (f64-vec-set out nm1 y))
+      (let* ((k (fx* 4 i)) (a (f64-vec-ref mat k)) (b (f64-vec-ref mat (fx+ k 1)))
+             (w (f64-vec-ref v (fx+ i 1)))
+             (rhs (f64+ x (f64+ (f64* a (f64- u x)) (f64* b (f64- w x)))))
+             (y (f64* (f64-vec-ref mat (fx+ k 2)) (f64+ rhs (f64* a prev)))))
+        (cv-forward (fx+ i 1) nm1 v mat x w y (f64-vec-set out i y)))))
+
+  ;; Upward-indexed back-substitution recovering the concentration field and pinning the electrode lane.
+  (def- cv-back ((t0 i64) (nm1 i64) (next f64) (surface f64) (up-rev f64-vec) (v !f64-vec)) -> !f64-vec
+    (if (fx>= t0 nm1) (f64-vec-set v 0 surface)
+      (let* ((i (fx- nm1 t0)) (x (f64+ (f64-vec-ref v i) (f64* next (f64-vec-ref up-rev t0)))))
+        (cv-back (fx+ t0 1) nm1 x surface up-rev (f64-vec-set v i x)))))
 
   ;; Nernst boundary fraction for initially reduced material and anodic-first scan.
   (def- logistic ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (m/exp (f64- 0.0 x)))))
 
+  ;; Precomputes the symmetric leg boundary values (potential, surface fraction) once for both scan legs.
+  (def- cv-surface-table ((u i64) (half i64) (span f64) (vt f64) (out !f64-vec)) -> f64-vec
+    (if (fx> u half) out
+      (let* ((e (f64* span (f64- (f64/ (f64 (fx* 2 u)) (f64 half)) 1.0)))
+             (k (fx* 2 u)))
+        (cv-surface-table (fx+ u 1) half span vt
+          (f64-vec-set (f64-vec-set out k (f64* e vt)) (fx+ k 1) (logistic e))))))
+
   ;; Solves one full triangular waveform, returning interleaved potential and signed current.
-  (def- cv-loop ((j i64) (half i64) (n i64) (span f64) (scales f64-vec) (mat f64-vec)
-                  (v !f64-vec) (scratch !f64-vec) (far f64) (out !f64-vec)) -> f64-vec
-    (if (fx> j (fx* 2 half)) out
-      (let* ((u (if (fx<= j half) j (fx- (fx* 2 half) j)))
-             (e (f64* span (f64- (f64/ (f64 (fx* 2 u)) (f64 half)) 1.0)))
-             (s (logistic e)) ((p !f64-vec) (cv-forward 1 n v mat s far 0.0 scratch))
-             ((w !f64-vec) (cv-back (fx- n 1) 0.0 s mat p))
-             (d0 (f64* (f64- s (f64-vec-ref w 1)) (f64-vec-ref scales 2)))
-             (d1 (f64* (f64- s (f64-vec-ref w 2)) (f64-vec-ref scales 3)))
+  (def- cv-loop ((j i64) (half i64) (two-half i64) (nm1 i64) (amps f64) (sc2 f64) (sc3 f64)
+                 (surf f64-vec) (mat f64-vec) (up-rev f64-vec)
+                 (v !f64-vec) (scratch !f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx> j two-half) out
+      (let* ((u (if (fx<= j half) j (fx- two-half j)))
+             (su (fx* 2 u)) (ev (f64-vec-ref surf su)) (s (f64-vec-ref surf (fx+ su 1)))
+             ((p !f64-vec) (cv-forward 1 nm1 v mat (f64-vec-ref v 0) (f64-vec-ref v 1) s scratch))
+             ((w !f64-vec) (cv-back 0 nm1 0.0 s up-rev p))
+             (d0 (f64* (f64- s (f64-vec-ref w 1)) sc2))
+             (d1 (f64* (f64- s (f64-vec-ref w 2)) sc3))
              (k (fx* 2 j)))
-        (cv-loop (fx+ j 1) half n span scales mat w v far
-          (f64-vec-set (f64-vec-set out k (f64* e (f64-vec-ref scales 0))) (fx+ k 1)
-            (f64* (f64- d0 d1) (f64-vec-ref scales 1)))))))
+        (cv-loop (fx+ j 1) half two-half nm1 amps sc2 sc3 surf mat up-rev w v
+          (f64-vec-set (f64-vec-set out k ev) (fx+ k 1) (f64* (f64- d0 d1) amps))))))
 
   ;; Converts the dimensionless mesh and flux to SI and builds a bounded sweep.
   (def- cv-run ((n i64) (half i64) (span f64) (vt f64) (amps f64)) -> (r/Result f64-vec str)
     (let* ((dt (f64/ (f64* 2.0 span) (f64 half))) (end (f64* 18.0 (f64sqrt span)))
            (h (mesh 1 n end)) (x (mesh 2 n end)) (gap (f64- x h)) (far (logistic (f64- 0.0 span)))
-           (scales (packed vt amps (f64/ x (f64* h gap)) (f64/ h (f64* x gap))))
+           (sc2 (f64/ x (f64* h gap))) (sc3 (f64/ h (f64* x gap))) (nm1 (fx- n 1))
            (mat (cv-factor 1 n end dt 0.0 (num/fresh-f64 (fx* 4 n))))
+           (up-rev (cv-rev-up 0 nm1 mat (num/fresh-f64 nm1)))
+           (surf (cv-surface-table 0 half span vt (num/fresh-f64 (fx+ 2 (fx* 2 half)))))
            ((rows !f64-vec) (num/fresh-f64 (fx+ 2 (fx* 4 half))))
-           (v (cv-loop 1 half n span scales mat (f64-vec-make (fx+ n 1) far) (num/fresh-f64 (fx+ n 1)) far
+           ((scratch !f64-vec) (f64-vec-set (num/fresh-f64 (fx+ n 1)) n far))
+           (v (cv-loop 1 half (fx* 2 half) nm1 amps sc2 sc3 surf mat up-rev
+                (f64-vec-make (fx+ n 1) far) scratch
                 (f64-vec-set rows 0 (f64* vt (f64- 0.0 span))))))
       (if (num/finite-vector? v) (r/Ok v) (r/Err "echem: unrepresentable CV trace"))))
 
