@@ -1,0 +1,89 @@
+;;; examples/alien_browser/touch_browser_demo.aln -- End-to-End AML <-> AlienTouch (exp.touch.ui) Bridge Demo
+;;; Build & run: build/alien --lib-dir lib -O2 --file examples/alien_browser/touch_browser_demo.aln --bin /tmp/ab_touch && /tmp/ab_touch --call main
+;;; Exercises live:
+;;;   1. Parses & security-audits a reactive Tier-1 `.aml` document with zero ambient authority.
+;;;   2. Compiles the verified AmlDoc into a native AlienTouch `exp.touch.ui/VNode` tree via `touch_bridge`.
+;;;   3. Fires a verified AMLV1 click action, verifies reactive state transition (`0 -> 1`), re-lowers
+;;;      the updated AML view into a fresh AlienTouch `VNode` tree, and verifies structural summary,
+;;;      monotonic unique keys, and strict depth/node budget enforcement.
+
+(import result :as res)
+(import exp.touch.ui :as tui)
+(import exp.browser.verify_sec :as vs)
+(import exp.browser.limits :as lim)
+(import exp.browser.sec_url :as u)
+(import exp.browser.aml_ast :as ast)
+(import exp.browser.aml_parse :as ap)
+(import exp.browser.aml_vm :as vm)
+(import exp.browser.sec_validate :as sv)
+(import exp.browser.touch_bridge :as tb)
+(import exp.browser.a11y :as a11y)
+(import exp.browser.layout :as lay)
+
+(def- sample-touch-aml () -> str
+  "(aml 1
+     (head
+       (title \"AlienTouch + AlienBrowser\")
+       (caps none)
+       (theme
+         (style root (bg #0e1116) (fg #e6edf3) (pad 16px) (gap 10px))
+         (style card (bg #161b22) (fg #e6edf3) (pad 12px) (radius 8px))))
+     (state (count i64 0))
+     (update (on (Tap) (set count (+ count 1))))
+     (view
+       (page :style root
+         (h1 \"Shared AML -> AlienTouch Bridge\")
+         (box :style card
+           (p \"One verified S-expression view lowers to both AlienBrowser and AlienTouch!\")
+           (p (bind-text (cat \"Taps: \" (int->str count))))
+           (btn :on-tap (Tap) :bg #238636 :fg #ffffff \"Increment\")))))")
+
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print (cat "[FAIL] touch_browser_demo: " msg "\n")) 1)))
+
+(def main () -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "touch.alien.dev" 443 nil)))
+    (match (ap/aml-parse-opts (sample-touch-aml) lims)
+      ((res/Err e) (progn (print (cat "[FAIL] parse: " e "\n")) 1))
+      ((res/Ok doc)
+       (let* ((rep (sv/aml-sec-audit doc orig (sv/audit-default-policy)))
+              (f0 (check (and (sv/secreport-ok rep) (sv/secreport-no-auto-fetch rep)) "AML audit clean & zero auto-fetch"))
+              (sum (tb/aml-doc-touch-summary doc lims))
+              (f1 (+ f0 (check (and (tb/touchbridgesummary-zero-ambient sum)
+                                    (>= (tb/touchbridgesummary-vnodes sum) 6)
+                                    (= (tb/touchbridgesummary-buttons sum) 1))
+                          "TouchBridgeSummary counts & zero-ambient-authority")))
+              (vn-res (tb/aml-doc-to-touch-vnode doc lims))
+              (f2 (+ f1 (check (match vn-res ((res/Ok vn) (tui/vnode-p vn)) ((res/Err _) nil))
+                          "Lowered valid exp.touch.ui/VNode root")))
+              ;; Fire verified AMLV1 Tap handler (count: 0 -> 1)
+              (actn (ast/amldoc-actn doc))
+              (f3 (+ f2 (if (null actn)
+                          (check nil "expected AMLV1 ACTN section")
+                          (let ((st0 (vm/aml-vm-init-state actn)))
+                            (match (vm/aml-vm-run-handler actn st0 0 (vm/VI64 0) nil lims)
+                              ((res/Err e) (progn (print (cat "[FAIL] AMLV1: " e "\n")) 1))
+                              ((res/Ok ro)
+                               (let ((st1 (vm/vmrunok-state ro)))
+                                 (match (vm/aml-vm-eval-expr actn st1 0 lims)
+                                   ((res/Err e) (progn (print (cat "[FAIL] bind-text: " e "\n")) 1))
+                                   ((res/Ok v)
+                                    (check (match v ((vm/VStr s) (equal s "Taps: 1")) (_ nil))
+                                      "AMLV1 reactive Tap updates bind-text -> Taps: 1"))))))))))
+              ;; Verify keyboard A11y focus reaches the Increment button cleanly!
+              (lb (lay/layout-aml-doc doc (lay/make-layoutenv (* 390 16) (* 844 16) t 0 nil nil lims)))
+              (atree (a11y/a11y-build-tree doc lb lims))
+              (fs0 (a11y/a11y-focus-init atree))
+              (f4 (+ f3 (match (a11y/a11y-focus-step atree fs0 "Tab")
+                          ((a11y/FocusMoved fs1)
+                           (match (a11y/a11y-focus-step atree fs1 "Enter")
+                             ((a11y/FocusActivated _ _ role) (check (= role (a11y/ROLE-BUTTON)) "Tab+Enter activates button"))
+                             (_ (check nil "Enter did not activate focused button"))))
+                          (_ (check nil "Tab did not move focus"))))))
+         (if (= f4 0)
+           (progn (print (cat "[PASS] touch_browser_demo: AML -> AlienTouch VNode ("
+                              (str (tb/touchbridgesummary-vnodes sum))
+                              " VNodes, 1 button, AMLV1 Tap=1, A11y Tab+Enter verified)!\n"))
+                  0)
+           f4))))))

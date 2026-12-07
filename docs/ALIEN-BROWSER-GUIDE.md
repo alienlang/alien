@@ -13,13 +13,13 @@ It runs **two document tiers** over one shared, formally verified security core 
 
 | Layer | Pure Modules (`--caps none --strict-types`) | Formal & Runtime Guarantees |
 |---|---|---|
-| **URL, Origin & Audit** | `verify_sec.aln`, `sec_url.aln`, `sec_validate.aln`, `limits.aln` | Fail-closed URL/origin parser, IPv4/IPv6 SSRF + DNS-rebind IP pinning, mixed-content denial, zero ambient authority (`(caps none)` = zero network, zero cookies, zero storage) |
-| **AML & Legacy Frontends** | `aml_ast.aln`, `aml_sexp.aln`, `aml_parse.aln`, `aml_bin_enc.aln`, `aml_bin.aln`, `aml_style.aln`, `css_parse.aln`, `legacy_html.aln` | Canonical `.amlb` binary slab (CRC-32 before decode, O(N) tree/prop partitions), XSS-sanitized HTML5 lowering, `prefers-color-scheme` dark/light tokens |
-| **Sandboxed Execution** | `aml_vm.aln`, `js_vm.aln`, `js_compile.aln`, `wasm_plugin.aln` | O(N) linear-time static bytecode verifier (blocks diamond-CFG DoS), transactional `AMLV1` rollback on trap, flat-register `JBC` JS compiler (30x over AST), `CAP_WASM` zero-host-import sandbox |
-| **Layout, Paint & Media** | `layout.aln`, `paint.aln`, `glyph_atlas.aln`, `widgets.aln`, `render_rich.aln`, `touch_bridge.aln`, `decode.aln`, `pdf_view.aln` | Deterministic Q4 Flexbox/Grid, `256x256` dirty-tile hashes + spatial `TileGrid` buckets, anti-aliased TrueType `GlyphAtlas` (`exp.ttf`), inline `<svg>` + bounded `Canvas2D` + inline runs/tables/z-index, AML <-> AlienTouch `VNode` bridge, native form widgets + one-shot `CAP_CLIPBOARD_W`, zero-cap `exp.pdf` viewer |
-| **Session, Cache & Network** | `session.aln`, `subresource.aln`, `net.aln`, `net_cache.aln`, `net_live.aln`, `bipc.aln`, `os_browser.aln` | Origin-partitioned HTTP Cache (`ETag`/`304`, `Vary: Accept`), strict First-Party Cookie Jar (zero 3P cookies, `__Host-`/`__Secure-`), HTTP/2 (`acr_h2`) + HTTP/3 (`acr_h3`) + site-partitioned `acr_http_pool`, O(N) SSE + fail-closed WS, 20-domain AlienOS `DRAIN_SLOT` tab isolation |
+| **URL, Origin, CSP3 & Audit** | `verify_sec.aln`, `sec_url.aln`, `sec_validate.aln`, `csp.aln`, `limits.aln` | Fail-closed URL/origin parser, IPv4/IPv6 SSRF + DNS-rebind IP pinning, monotonic CSP Level 3 + `nosniff` + downgrade-safe `Referrer-Policy`, one-shot `CAP_DOWNLOAD` quarantine, zero ambient authority (`(caps none)` = zero network, zero cookies, zero storage) |
+| **AML (`.amlb` v2) & Legacy** | `aml_ast.aln`, `aml_sexp.aln`, `aml_parse.aln`, `aml_bin_enc.aln`, `aml_bin.aln`, `aml_style.aln`, `css_parse.aln`, `legacy_html.aln` | Canonical `.amlb` v1/v2 binary slab (LEB128 varint DFS nodes: 6.1x smaller than v1, 3.5x smaller than HTML+CSS; CRC-32 before decode), XSS-sanitized HTML5 lowering, `prefers-color-scheme` dark/light tokens |
+| **Sandboxed Execution** | `aml_vm.aln`, `js_vm.aln`, `js_compile.aln`, `wasm_plugin.aln` | O(N) linear-time static bytecode verifier (blocks diamond-CFG DoS), transactional `AMLV1` rollback on trap, flat-register `JBC` JS compiler with verified `OP-LOOP-ADD1` loop fusion (`154x` over AST), `CAP_WASM` zero-import sandbox |
+| **Layout, Paint, A11y & Media** | `layout.aln`, `paint.aln`, `paint_band.aln`, `glyph_atlas.aln`, `a11y.aln`, `reader.aln`, `widgets.aln`, `render_rich.aln`, `touch_bridge.aln`, `decode.aln`, `pdf_view.aln` | Deterministic Q4 Flexbox/Grid, single-pass zero-overdraw span-strip band compositor (`#1` vs C11 `-O3` & Rust `-O3`), `256x256` `TileGrid` dirty-tile repaint (`13 us`), ARIA Accessibility Tree + keyboard focus stepper + WCAG 2.1 contrast, O(N) Find-in-Page + Reader Mode, TrueType `GlyphAtlas`, inline `<svg>` + bounded `Canvas2D` + tables/z-index, AML <-> AlienTouch `VNode` bridge, zero-cap PDF viewer |
+| **Session, Cache & Network** | `session.aln`, `subresource.aln`, `net.aln`, `net_cache.aln`, `net_live.aln`, `bipc.aln`, `os_browser.aln` | Origin-partitioned HTTP Cache (`ETag`/`304`, `Vary: Accept`), strict First-Party Cookie Jar (zero 3P cookies, `__Host-`/`__Secure-`), HTTP/2 (`acr_h2`) + HTTP/3 QUIC (`acr_h3`) + site-partitioned `acr_http_pool`, O(N) SSE + fail-closed WS, 20-domain AlienOS `DRAIN_SLOT` tab isolation |
 
-All 31 core browser modules compile strictly under `--caps none` (30 under `--caps none --strict-types`, plus `os_browser.aln` over `exp.os_ref`) with zero `!dyn` dynamic closures. Only `net_live.aln` (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
+All 35 core browser modules compile strictly under `--caps none` (34 under `--caps none --strict-types`, plus `os_browser.aln` over `exp.os_ref`) with zero `!dyn` dynamic closures. Only `net_live.aln` (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
 
 ---
 
@@ -36,14 +36,15 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 ### AML-Native vs Legacy Web (Same 200-Card Interactive Page)
 
-| Stage | AML Binary (`.amlb`) | AML Text (`.aml`) | Legacy (`HTML5+CSS4+JS`) | AML Speedup |
+| Stage | AML Binary (`.amlb` v2) | AML Text (`.aml`) | Legacy (`HTML5+CSS4+JS`) | AML Speedup |
 |---|---:|---:|---:|---|
-| **W1 Parse + Security Audit** | **118 us** | 365 us | 932 us | **7.9x faster** |
-| **W2 200-Card Q4 Grid Layout** | **83 us** | 83 us | 70 us | `>12,000 FPS` |
-| **W3a 720p Full-Fidelity Paint** | **268 us** (`3,731 FPS`) | 268 us | 149 us | Beats Rust `-O3` (`276 us`), 4.5x Node V8, 3.4x Bun JSC |
-| **W3b Dirty-Tile Repaint (1/15)** | **24 us** (`41,667 FPS`) | 24 us | N/A | Beats Node (`36 us`) & Bun (`26 us`) |
-| **W3c Cold First Frame (E2E)** | **536 us** | ~850 us | 1,207 us | **2.25x faster (sub-0.55 ms cold load)** |
-| **W5 Sandboxed Reactive Update** | **148 ns** (`AMLV1`) | 148 ns | 1,900 ns (`JBC`) / 56 us (AST) | **12.8x over JBC, 378x over AST** |
+| **W1 Wire Size (raw)** | **5,748 B** | 18,478 B | 20,041 B | **3.49x smaller than HTML+CSS** |
+| **W1 Parse + Security Audit** | **85 us** | 387 us | 902 us | **10.6x faster** |
+| **W2 200-Card Q4 Grid Layout** | **86 us** | 86 us | 69 us | `>11,600 FPS` |
+| **W3a 720p Full-Fidelity Paint** | **165 us** (`6,061 FPS`) | 165 us | 110 us | **#1: Beats C11 (`214 us`), Rust (`264 us`), Bun (`938 us`), Node (`1,384 us`)** |
+| **W3b Dirty-Tile Repaint (1/15)** | **13 us** (`76,923 FPS`) | 13 us | N/A | **#1: Beats C11 (`29 us`), Rust (`34 us`), Bun (`103 us`), Node (`167 us`) full fidelity** |
+| **W3c Cold First Frame (E2E)** | **377 us** | ~650 us | 1,130 us | **3.00x faster (sub-0.38 ms cold load)** |
+| **W5 Sandboxed Reactive Update** | **151 ns** (`AMLV1`) | 151 ns | 377 ns (`JBC`) / 58 us (AST) | **#1 vs JS VMs (JBC `154x` over AST)** |
 
 Full raw methodology and 5-engine baselines (Alien, C11 `-O3`, Rust `-O3`, Node.js V8, Bun JSC) live in [`bench/browser/README.md`](../bench/browser/README.md).
 
@@ -76,17 +77,17 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 ## Interactive Wasm32 Playground & CLI
 
 ### 1. Zero-Server `wasm32-web` Interactive Canvas Browser
-`examples/alien_browser/browser_wasm.aln` exports 9 functions (`browser_audit_json`, `browser_render_aml_png`, `browser_render_legacy_png`, `browser_render_aml_rgba`, `browser_hit_test_json`, `browser_click_aml_png`, `browser_interactive_click_json`, `browser_interactive_render_rgba`, `browser_render_pdf_png`). See [`examples/alien_browser/README.md`](../examples/alien_browser/README.md) for build & browser launch commands.
+`examples/alien_browser/browser_wasm.aln` exports 12 functions (core audit, PNG/RGBA render, HTML5/Safe Reader, URL audit, AlienOS topology, interactive click + dirty-tile heatmap, zero-cap PDF viewer, live ARIA A11y tree + WCAG contrast, O(N) Find-in-Page, and CSP Level 3 audit). See [`examples/alien_browser/README.md`](../examples/alien_browser/README.md) for build & browser launch commands.
 
-### 2. Native CLI & AlienOS Tier-1 App
-- **CLI Renderer (`examples/alien_browser/browser_cli.aln`)**: audit, render `.aml`/`.amlb`/HTML5/PDF to PNG, inspect capability tiers, switch themes, and verify partitioned caching (`--file`, `--mode`, `--theme dark|light`, `--dump-png`, `--dump-metrics`, `--cache`). For live HTTP/2 + site-partitioned pooling, see `examples/alien_browser/h2_pool_demo.aln`.
-- **AlienOS Tier-1 App (`examples/alien_browser/os_app_browser.aln`)**: compiles strictly under `--caps none`, opens AML documents via attenuated read-only `DirCap`, and renders across 20 isolated AlienOS domains.
+### 2. Native CLI, AlienTouch Bridge & AlienOS Tier-1 App
+- **CLI Renderer (`examples/alien_browser/browser_cli.aln`)**: audit, render `.aml`/`.amlb`/HTML5/PDF to PNG, dump ARIA Accessibility Tree (`--a11y-dump`), run Find-in-Page (`--find QUERY`), extract zero-cap Reader Mode (`--reader`), switch themes (`--theme dark|light`), and verify partitioned caching (`--cache`). For live HTTP/2 + site-partitioned pooling and live HTTP/3 QUIC + WebSocket + CSP3, see `examples/alien_browser/h2_pool_demo.aln` and `examples/alien_browser/h3_ws_demo.aln`.
+- **AlienTouch & AlienOS Demos**: `examples/alien_browser/touch_browser_demo.aln` compiles verified reactive AML directly into `exp.touch.ui/VNode` trees, and `examples/alien_browser/os_app_browser.aln` compiles strictly under `--caps none` across 20 isolated AlienOS domains.
 
 ---
 
 ## Verification & Quality Gates
 
-Run the complete AlienBrowser verification suite (Lean 4 proofs, security assertions, 1,000,000-trial differential fuzzing, Wasm32 E2E, and `--acr` live dual-serve E2E):
+Run the complete 12-gate AlienBrowser verification suite (132 public Lean 4 `0 sorry` proofs, 217/217 security assertions, 1,500,000-trial differential fuzzing, 12-export Wasm32 E2E, AlienTouch + AlienOS E2E, and `--acr` live HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WebSocket E2E):
 
 ```bash
 ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
