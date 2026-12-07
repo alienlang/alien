@@ -266,8 +266,6 @@ func xaAcrA64ScanAsmLbls(insts any, seen any, acc any) any {
 func xaAcrA64StripSvcApple(ir any, acc any) any {
 	if (ir == nil) {
 		return reverse(acc)
-	} else if alEqual(alHead(ir), []any{alSym("lbl"), "rt_acr_sys_epoll_wait"}) {
-		return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(alTail(ir)), acc)
 	} else if alEqual(alHead(ir), []any{alSym("lbl"), "rt_acr_madvise"}) {
 		return xaAcrA64StripSvcApple(
 			xaAcrA64SkipToRet(alTail(ir)),
@@ -355,27 +353,13 @@ func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 			panic(alTail(lsr))
 		} else {
 			linuxK := alOr((td == nil), func() any { return xaTgtLinuxKernelP(td) })
-			dioForms := xaAcrCDropDioEpollForms(xaAcrDioForms(), nil)
-			dioSigs := xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), nil)
-			asmRoots := func() any {
-				if alTruthy(linuxK) {
-					return xaAppendFast(
-						xaAcrRtAsmRoots(),
-						xaAppendFast(
-							xaAcrReactorAsmRoots(nil),
-							[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
-						),
-					)
-				} else {
-					return xaAcrRtAsmRoots()
-				}
-			}()
+			asmRoots := func() any { if alTruthy(linuxK) { return xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(nil)) }; return xaAcrRtAsmRoots() }()
 			return xaAcrMkManifest(
 				"xa_acr_runtime_dio_reactor_par_a64",
 				xaAppendFast(
 					xaAcrRtForms(),
 					xaAppendFast(
-						dioForms,
+						xaAcrDioForms(),
 						xaAppendFast(
 							xaAcrReactorForms(),
 							xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAppendFast(xaAcrParForms(), xaAcrLibForms())),
@@ -385,7 +369,7 @@ func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 				xaAppendFast(
 					xaAcrRtExpectedSigs(),
 					xaAppendFast(
-						dioSigs,
+						xaAcrDioExpectedSigs(),
 						xaAppendFast(
 							xaAcrReactorExpectedSigs(),
 							xaAppendFast(
