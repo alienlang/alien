@@ -1413,6 +1413,7 @@ def xrt_compiler_modules():
         "src/xa_air_lower_plan.aln",
         "src/xa_air_lower_expr.aln",
         "src/xa_air_lower_mod.aln",
+        "src/xa_air_lower_dual.aln",
         "src/xa_air_lower_h2l.aln",
         "src/xa_air_lower_h2l_ops.aln",
         "src/xa_air_lower_h2l_flow.aln",

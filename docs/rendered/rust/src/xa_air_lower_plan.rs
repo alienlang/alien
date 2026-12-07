@@ -2270,19 +2270,21 @@ pub fn xa_air_l_plan_call_opts(fn_name: Val, argc: Val, args: Val, env: Val, fn_
         } else if (argc > 1030) {
             xa_air_err("Too many call arguments (max 1030)")
         } else {
+            let wn = xa_air_l_dual_target(sig);
+            let s = (if wn.is_none() { sig } else { xa_sb_get_val(wn, fn_sigs) });
             xa_air_ok(
                 vec![
                     sym("call-fn"),
                     vec![
-                        fn_name,
+                        (if wn.is_none() { fn_name } else { wn }),
                         retcnt,
                         fcaps,
                         in_tail,
                         want_mv,
-                        nth(3, sig),
-                        nth(4, sig),
-                        (if (xa_list_len(sig) > 5) { nth(5, sig) } else { None }),
-                        (if ((xa_list_len(sig) > 7) && al_eq(nth(6, sig), sym("sacc"))) { nth(7, sig) } else { None })
+                        nth(3, s),
+                        nth(4, s),
+                        (if (xa_list_len(s) > 5) { nth(5, s) } else { None }),
+                        (if ((xa_list_len(s) > 7) && al_eq(nth(6, s), sym("sacc"))) { nth(7, s) } else { None })
                     ]
                 ]
             )

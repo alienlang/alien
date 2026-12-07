@@ -2055,6 +2055,7 @@ function xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps) {
     new Map(),
     new Map(),
     eh,
+    new Map(),
     new Map()
   ];
   const fx_2 = xaAirLCwFix(
@@ -2078,6 +2079,7 @@ function xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps) {
     al_vec_ref(ctx1, 8n),
     al_vec_ref(ctx1, 9n),
     eh,
+    new Map(),
     new Map()
   ];
   if ((tail(fx_2) === null)) {

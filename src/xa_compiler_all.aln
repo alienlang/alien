@@ -25562,9 +25562,12 @@
          ((fx> argc 1030)
           (xa-air-err "Too many call arguments (max 1030)"))
          (t
-          (xa-air-ok (list 'call-fn (list fn-name retcnt fcaps in-tail want-mv (nth 3 sig) (nth 4 sig)
-                                          (if (fx> (xa-list-len sig) 5) (nth 5 sig) nil)
-                                          (if (and (fx> (xa-list-len sig) 7) (eq (nth 6 sig) 'sacc)) (nth 7 sig) nil))))))))
+          ;; A dual-entry function (xa-air-l-dual-target) is called through its raw worker.
+          (let* ((wn (xa-air-l-dual-target sig))
+                 (s (if (null wn) sig (xa-sb-get-val wn fn-sigs))))
+            (xa-air-ok (list 'call-fn (list (if (null wn) fn-name wn) retcnt fcaps in-tail want-mv (nth 3 s) (nth 4 s)
+                                            (if (fx> (xa-list-len s) 5) (nth 5 s) nil)
+                                            (if (and (fx> (xa-list-len s) 7) (eq (nth 6 s) 'sacc)) (nth 7 s) nil)))))))))
     ;; 2b. Unshadowed boolean/nil constants evaluate as values and trap at runtime with "Not callable"
     ((or (equal fn-name "t") (equal fn-name "nil"))
      (if (fx> argc 1030)
@@ -29349,11 +29352,12 @@
               (use-body0 (or has-pguards raw-p (xa-air-l-params-have-facts-p params)))
               (self-tgt (if use-body0 "body_0" "entry"))
               (sq (xa-air-l-scan-setq-names body))
-              (s1 (xa-air-l-s1-plan fname body params raw-pnames ptys sq is-main))
+              (root (xa-air-l-dual-root fname (xa-air-l-st-fnsigs st)))
+              (s1 (xa-air-l-s1-plan root body params raw-pnames ptys sq is-main))
               (eu0 (xa-air-l-seed-param-env params (map) (map)))
               (used0 (cdr eu0))
               (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt (if has-pguards pguards nil)))
-              (st0b (xa-air-l-st-set-opts st0 (xa-air-l-st-pureclop st0) is-main sq fname))
+              (st0b (xa-air-l-st-set-opts st0 (xa-air-l-st-pureclop st0) is-main sq root))
               (st0a (if (fx> (xa-list-len def-item) 13) (xa-air-l-st-set-dbg st0b (nth 13 def-item)) st0b))
               (st-ent (xa-air-l-open-blk "entry" eparams nil st0a))
               (prep (if (not use-body0)
@@ -31184,15 +31188,16 @@
       (t rk))))
 
 ;; Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
-;; rec-fields hyps hyp-track)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
-;; `hyp-track` are the parameter kind hypotheses of xa-cwh-solve),
-;; where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
-;; `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
+;; rec-fields hyps hyp-track called)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
+;; `hyp-track` are the parameter kind hypotheses of xa-cwh-solve, `called` holds the candidates with a recorded direct
+;; call), where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`,
+;; and `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 (def xa-air-l-cw-ctx-set (ctx i v)
   (vec (if (fx= i 0) v (vec-ref ctx 0)) (if (fx= i 1) v (vec-ref ctx 1)) (if (fx= i 2) v (vec-ref ctx 2))
        (if (fx= i 3) v (vec-ref ctx 3)) (if (fx= i 4) v (vec-ref ctx 4)) (if (fx= i 5) v (vec-ref ctx 5))
        (if (fx= i 6) v (vec-ref ctx 6)) (if (fx= i 7) v (vec-ref ctx 7)) (if (fx= i 8) v (vec-ref ctx 8))
-       (if (fx= i 9) v (vec-ref ctx 9)) (if (fx= i 10) v (vec-ref ctx 10)) (if (fx= i 11) v (vec-ref ctx 11))))
+       (if (fx= i 9) v (vec-ref ctx 9)) (if (fx= i 10) v (vec-ref ctx 10)) (if (fx= i 11) v (vec-ref ctx 11))
+       (if (fx= i 12) v (vec-ref ctx 12))))
 
 ;; Replace slot `i` (2 or 3) of the closed-world context with `v`, appending event `ev` to its event log when one is
 ;; being recorded.
@@ -31200,7 +31205,7 @@
   (let ((lg (vec-ref ctx 7)))
     (vec (vec-ref ctx 0) (vec-ref ctx 1) (if (fx= i 2) v (vec-ref ctx 2)) (if (fx= i 3) v (vec-ref ctx 3)) (vec-ref ctx 4)
          (vec-ref ctx 5) (vec-ref ctx 6) (if (null lg) nil (cons 'log (cons ev (cdr lg)))) (vec-ref ctx 8) (vec-ref ctx 9)
-         (vec-ref ctx 10) (vec-ref ctx 11))))
+         (vec-ref ctx 10) (vec-ref ctx 11) (vec-ref ctx 12))))
 
 ;; Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 ;; mismatched arity).
@@ -31719,18 +31724,21 @@
       (xa-air-l-cw-and-proofs (cdr pg) (if (pairp kinds) (cdr kinds) nil) (if (pairp old) (cdr old) nil)
         (cons (if ok t nil) acc)))))
 
-;; Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs and hypotheses.
+;; Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
+;; guard proofs, marking a candidate called (slot 12).
 (def xa-air-l-cw-record (nm kinds ctx0)
-  (let* ((ctx (xa-cwh-note nm kinds ctx0))
-         (pg (xa-sb-get-val nm (vec-ref ctx 0))))
+  (let* ((ctx1 (xa-cwh-note nm kinds ctx0))
+         (cs (vec-ref ctx1 12))
+         (cand-p (xa-sb-has-p nm (vec-ref ctx1 0)))
+         (ctx (if (or (not cand-p) (xa-sb-has-p nm cs)) ctx1 (xa-air-l-cw-ctx-set ctx1 12 (xa-sb-put nm t cs))))
+         (pg (xa-sb-get-val nm (vec-ref ctx 0)))
+         (ev (cons 'rec (cons nm kinds))))
     (cond
-      ((null pg) (if (xa-cwh-elig-p nm ctx) (xa-air-l-cw-ctx-set-logged ctx 2 (vec-ref ctx 2) (cons 'rec (cons nm kinds))) ctx))
-      ((xa-sb-has-p nm (vec-ref ctx 3))
-       (if (null (vec-ref ctx 7)) ctx (xa-air-l-cw-ctx-set-logged ctx 2 (vec-ref ctx 2) (cons 'rec (cons nm kinds)))))
-      (t
+      ((not (null pg))
        (xa-air-l-cw-ctx-set-logged ctx 2
-         (xa-sb-put nm (xa-air-l-cw-and-proofs pg kinds (xa-sb-get-val nm (vec-ref ctx 2)) nil) (vec-ref ctx 2))
-         (cons 'rec (cons nm kinds)))))))
+         (xa-sb-put nm (xa-air-l-cw-and-proofs pg kinds (xa-sb-get-val nm (vec-ref ctx 2)) nil) (vec-ref ctx 2)) ev))
+      ((or cand-p (xa-cwh-elig-p nm ctx)) (xa-air-l-cw-ctx-set-logged ctx 2 (vec-ref ctx 2) ev))
+      (t ctx))))
 
 ;; Single-value views of a kind list (builtin arguments).
 (def xa-air-l-cw-k1-all (ks acc)
@@ -32355,16 +32363,17 @@
          (if (and (symbolp (car e)) (equal (symbol-to-string (car e)) "lambda")) (cons e acc) acc))))))
 
 ;; Tail-call map `callee -> (caller-set)` over all definitions; lambda bodies count as the caller "" (never raw).
-(def xa-air-l-rcc-tail-map (defs fn-sigs acc)
+;; A definition in set `skip` is only entered from outside (no tail-call cycle), so its own tail calls are left out.
+(def xa-air-l-rcc-tail-map (defs fn-sigs skip acc)
   (if (null defs)
     acc
     (let* ((d (car defs))
            (nm (nth 0 d))
            (body (nth 4 d))
-           (t1 (xa-air-l-rcc-tails (xa-air-l-rcc-push-last body nil) fn-sigs (map)))
+           (t1 (if (xa-sb-has-p nm skip) nil (xa-air-l-rcc-tails (xa-air-l-rcc-push-last body nil) fn-sigs (map))))
            (acc1 (xa-air-l-rcc-add-callers (if (null t1) nil (map-keys t1)) (if (stringp nm) nm "") acc))
            (lams (xa-air-l-rcc-lambdas (list body) nil)))
-      (xa-air-l-rcc-tail-map (cdr defs) fn-sigs (xa-air-l-rcc-lam-tails lams fn-sigs acc1)))))
+      (xa-air-l-rcc-tail-map (cdr defs) fn-sigs skip (xa-air-l-rcc-lam-tails lams fn-sigs acc1)))))
 
 ;; Record each lambda body's tail callees with caller "".
 (def xa-air-l-rcc-lam-tails (lams fn-sigs acc)
@@ -32465,7 +32474,7 @@
                    nil))
            (rg (nth 7 d))
            (rraw (and live (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64")
-                      (not (xa-air-l-rcc-body-bad-p (nth 4 d))))))
+                      (not (xa-air-l-dual-noraw-p nm ctx)) (not (xa-air-l-rcc-body-bad-p (nth 4 d))))))
       (xa-air-l-rcc-seed (cdr defs) ctx (if (and live (xa-air-l-rcc-any-f64-p ptys)) (xa-sb-put nm ptys pm) pm)
         (if rraw (xa-sb-put nm t rset) rset)))))
 
@@ -32770,7 +32779,7 @@
          (rset0 (cdr sr))
          (rset (if (fx= (map-len rset0) 0)
                  rset0
-                 (xa-air-l-rcc-ret-fix (xa-air-l-rcc-tail-map defs fn-sigs (map)) rset0 (fx+ (map-len rset0) 2))))
+                 (xa-air-l-rcc-ret-fix (xa-air-l-rcc-tail-map defs fn-sigs (xa-air-l-dual-skip ctx) (map)) rset0 (fx+ (map-len rset0) 2))))
          (pm (if (fx= (map-len pm0) 0)
                pm0
                (xa-air-l-rcc-param-fix defs pm0 rset (xa-air-l-rcc-fpars defs pmu fn-sigs (map)) fn-sigs (fx+ (map-len pm0) 8))))
@@ -32809,23 +32818,26 @@
      t)
     (t (xa-air-l-cw-any-retguard-p (cdr defs) tfn))))
 
-;; Closed-world guard elision over resolved `(fn-sigs defs)`: disabled under `--trace` and `--no-typecheck`.
+;; Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 (def xa-air-l-cw-apply (sd cmod tfn)
   (let ((fn-sigs (nth 0 sd))
         (defs (nth 1 sd)))
     (if (or (not (null (xa-cmod-trace-fn cmod))) (xa-cmod-no-typecheck-p cmod))
       (list fn-sigs (xa-air-l-cw-strip-defs defs nil))
-      (let ((cands (xa-air-l-cw-cands defs (xa-cmod-xcmlocals cmod) (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map))
-                     tfn (map))))
+      (let* ((locals (xa-cmod-xcmlocals cmod))
+             (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
+             (cands0 (xa-air-l-cw-cands defs locals exports tfn (map)))
+             (dset (if (xa-air-l-dual-on-p cmod) (xa-air-l-dual-cands defs locals exports fn-sigs cmod tfn cands0 (map)) (map)))
+             (cands (xa-air-l-dual-merge (map-keys dset) dset cands0)))
         (if (and (fx= (map-len cands) 0) (not (xa-air-l-cw-any-retguard-p defs tfn)))
           (list fn-sigs (xa-air-l-cw-strip-defs defs nil))
           (let* ((sqs (xa-air-l-cw-setq-sets defs nil))
-                 (sr (xa-cwh-solve defs sqs cands fn-sigs
-                       (xa-cwh-elig defs (xa-cmod-xcmlocals cmod) (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map))
-                         tfn (map)))))
-            (list (xa-air-l-rcc-apply defs (car sr) (xa-air-l-rcc-fp-cap cmod) fn-sigs)
-              (xa-cwh-apply-defs (xa-air-l-cw-rewrite-defs defs (car sr) (cdr sr) cmod tfn nil) sqs
-                (vec-ref (car sr) 10) nil))))))))
+                 (sr (xa-cwh-solve defs sqs cands fn-sigs (xa-cwh-elig defs locals exports tfn (map)))))
+            (if (fx> (map-len dset) 0)
+              (xa-air-l-dual-finish defs sqs sr dset fn-sigs cmod tfn)
+              (list (xa-air-l-rcc-apply defs (car sr) (xa-air-l-rcc-fp-cap cmod) fn-sigs)
+                (xa-cwh-apply-defs (xa-air-l-cw-rewrite-defs defs (car sr) (cdr sr) cmod tfn nil) sqs
+                  (vec-ref (car sr) 10) nil)))))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 7c. -O2 Boxed Struct Field Accessor Inlining (xa-air-l-sacc-*)
@@ -33121,6 +33133,707 @@
         (if (null (car vr))
           (xa-air-err (xa-air-l-join-errs (nth 1 vr) ""))
           (xa-air-ok (xa-air-print-mod mod)))))))
+
+;;; xa_air_lower_dual.aln
+;;; Dual-entry unboxed f64 calling convention for exported functions: a raw worker for direct calls behind a guarded
+;;; boxed wrapper for every other entry.
+
+;;; ============================================================================
+;;; Dual-Entry Unboxed f64 Calling Convention (xa-air-l-dual-*)
+;;; ============================================================================
+;;; A function visible outside its module (a public `def`, or a `def-` named by `(export ...)`) can be entered with any
+;;; arguments (`--call`, `--lib` exports, JIT host calls, closures), so the closed-world analysis (7a in
+;;; xa_air_lower_mod.aln) never makes it a candidate. With an `f64` parameter guard or a single `f64` return guard it
+;;; joins that analysis as a dual-entry candidate, its direct calls recorded like a `def-` candidate's, and when the
+;;; unboxed f64 convention (7b) gives it a raw parameter or return it is split in two: the worker
+;;; `__air_lam_<name>_f64` takes the body under that representation without its proven guards, and every direct call
+;;; goes to it (xa-air-l-plan-call-opts); the function's own name becomes a boxed wrapper that runs all of the original
+;;; guards (scalar ones on entry, struct ones around the call), calls the worker and boxes a raw result, so every
+;;; external or first-class entry raises exactly the errors it did. Only a candidate whose every result is a fresh float
+;;; (xa-air-l-dual-shared-set) and that is never used as a value may return raw, so results keep their `eq` identity,
+;;; and a definition it reaches through tail calls whose result may be shared keeps the boxed return it has without
+;;; dual entries.
+;;; The worker follows its wrapper and is named like a lambda lifted from it, so it gets a lambda label whose
+;;; backtrace entry names the wrapper (xa-air-add-def-lbls-loop for the parallel lowering). A candidate with no direct
+;;; call that is never a value is only entered from outside: it stays boxed, and when its results are fresh its own tail
+;;; calls do not keep a callee from returning raw. A thin one the x86-64 -O2 inliner takes stays boxed unless its
+;;; worker would take every `f64` argument and return its `f64` result raw, as inlining removes any box the worker would
+;;; still need and saves the call.
+
+;; True when dual entries may be built: not for an `.xao` unit (other units call its names directly), the sandbox (its
+;; step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
+(def xa-air-l-dual-on-p (cmod)
+  (let ((op (xa-cmod-xcmobjpfx cmod)))
+    (and (or (null op) (equal (len op) 0)) (null (xa-cmod-xcmprof cmod)) (not (xa-cmod-sandbox-p cmod))
+         (not (xa-cmod-contracts-p cmod)))))
+
+;; Name of the raw worker of dual-entry function `nm`.
+(def xa-air-l-dual-wname (nm)
+  (cat "__air_lam_" (cat nm "_f64")))
+
+;; Worker the signature `sig` of a dual-entry function sends direct calls to (slots 6..7 `'dual W`), else nil.
+(def xa-air-l-dual-target (sig)
+  (if (eq (xa-air-l-nth-or-nil sig 6) 'dual) (xa-air-l-nth-or-nil sig 7) nil))
+
+;; Lambda-lifting root of definition `fname`: a dual-entry worker lifts its lambdas as its wrapper's own, so they get
+;; the wrapper's labels and backtrace name.
+(def xa-air-l-dual-root (fname fn-sigs)
+  (let ((o (if (stringp fname) (xa-air-lam-owner fname) nil)))
+    (if (and (stringp o) (equal (xa-air-l-dual-target (xa-sb-get-val o fn-sigs)) fname)) o fname)))
+
+;; True when definition `d` is a dual-entry candidate: visible outside its module, neither the entry, a main
+;; definition nor a runtime hook, with an `f64` parameter guard or a single `f64` return guard, string parameter names,
+;; a worker name free both as a definition and as a parameter (the wrapper's call of the worker would reach the
+;; parameter), no local binding of an f64 builtin name (xa-air-l-dual-shadow-p), and not an -O2 inlinable struct field
+;; accessor (7c inlines those instead).
+(def xa-air-l-dual-cand-p (d locals exports fn-sigs cmod tfn)
+  (let ((nm (nth 0 d))
+        (rg (nth 7 d)))
+    (and (stringp nm) (null (nth 5 d)) (not (equal nm tfn))
+         (or (not (xa-sb-get-val nm locals)) (xa-sb-has-p nm exports))
+         (not (xa-air-l-cw-hook-name-p nm))
+         (or (xa-air-l-dual-f64-p (nth 6 d)) (and (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64")))
+         (xa-air-l-dual-names-p (nth 9 d) (xa-list-len (nth 1 d)))
+         (not (xa-sb-has-p (xa-air-l-dual-wname nm) fn-sigs))
+         (not (xa-sb-has-p (xa-air-l-dual-wname nm)
+                (xa-air-l-dual-bind-names (nth 9 d) (xa-air-l-dual-bind-names (nth 1 d) (map)))))
+         (not (xa-air-l-dual-shadow-p d))
+         (not (and (xa-cmod-o2-p cmod) (not (null (xa-cmod-typtbl cmod))) (not (null (xa-air-l-sacc-entry d fn-sigs cmod))))))))
+
+;; True when `d` binds the name of an f64 builtin the unboxed convention reads as an unboxed use
+;; (xa-air-l-rcc-f64-op-class) as a parameter, a `let`/`let*`/`bind`/`mv-let`/`lambda` binder or a `match` pattern
+;; variable: a call of that local would get a raw parameter re-boxed, a new object in place of the caller's.
+(def xa-air-l-dual-shadow-p (d)
+  (or (xa-air-l-dual-binders-op-p (nth 9 d)) (xa-air-l-dual-binders-op-p (nth 1 d))
+      (xa-air-l-dual-shadow-scan (if (pairp (nth 4 d)) (nth 4 d) nil))))
+
+;; True when a symbol or string anywhere in the worklist `stk` (a `match` pattern, deep) names an f64 builtin.
+(def xa-air-l-dual-op-names-p (stk)
+  (cond
+    ((null stk) nil)
+    ((pairp (car stk)) (xa-air-l-dual-op-names-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    ((xa-air-l-dual-op-name-p (car stk)) t)
+    (t (xa-air-l-dual-op-names-p (cdr stk)))))
+
+;; True when binder `b` (a string or symbol) names an f64 builtin the unboxed convention reads as an unboxed use.
+(def xa-air-l-dual-op-name-p (b)
+  (let ((h (cond
+             ((stringp b) (xa-bi-name b))
+             ((and (symbolp b) (not (null b))) (xa-bi-name (symbol-to-string b)))
+             (t nil))))
+    (and (stringp h)
+         (or (fx> (xa-air-l-rcc-f64-op-class h nil) 0) (equal h "f64-vec-set") (equal h "f32-vec-set")))))
+
+;; True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p).
+(def xa-air-l-dual-shadow-scan (stk)
+  (cond
+    ((null stk) nil)
+    ((not (pairp (car stk))) (xa-air-l-dual-shadow-scan (cdr stk)))
+    (t
+     (let* ((e (car stk))
+            (h (if (and (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) "")))
+       (cond
+         ((and (or (equal h "let") (equal h "let*") (equal h "bind") (equal h "mv-let") (equal h "lambda"))
+               (pairp (cdr e)) (xa-air-l-dual-binders-op-p (nth 1 e)))
+          t)
+         ((and (equal h "match") (xa-air-l-dual-patterns-op-p (if (pairp (cdr e)) (cdr (cdr e)) nil))) t)
+         (t (xa-air-l-dual-shadow-scan (xa-air-l-dual-push-all e (cdr stk)))))))))
+
+;; True when a binder list `bs` (names, `(name init)` or `((name type) init)` forms) names an f64 builtin.
+(def xa-air-l-dual-binders-op-p (bs)
+  (cond
+    ((not (pairp bs)) (xa-air-l-dual-op-name-p bs))
+    ((xa-air-l-dual-op-name-p
+       (cond ((not (pairp (car bs))) (car bs)) ((pairp (car (car bs))) (car (car (car bs)))) (t (car (car bs)))))
+     t)
+    (t (xa-air-l-dual-binders-op-p (cdr bs)))))
+
+;; True when the pattern of a `match` clause of `cls` holds an f64 builtin name (a pattern variable).
+(def xa-air-l-dual-patterns-op-p (cls)
+  (cond
+    ((not (pairp cls)) nil)
+    ((and (pairp (car cls)) (xa-air-l-dual-op-names-p (list (car (car cls))))) t)
+    (t (xa-air-l-dual-patterns-op-p (cdr cls)))))
+
+;; Worklist `stk` plus the elements of the (possibly improper) list `xs`.
+(def xa-air-l-dual-push-all (xs stk)
+  (if (pairp xs) (xa-air-l-dual-push-all (cdr xs) (cons (car xs) stk)) stk))
+
+;; True when a guard list holds an `f64` scalar guard.
+(def xa-air-l-dual-f64-p (gs)
+  (cond
+    ((not (pairp gs)) nil)
+    ((equal (car gs) "f64") t)
+    (t (xa-air-l-dual-f64-p (cdr gs)))))
+
+;; True when `names` is a list of exactly `n` strings.
+(def xa-air-l-dual-names-p (names n)
+  (cond
+    ((null names) (fx= n 0))
+    ((or (not (pairp names)) (not (stringp (car names)))) nil)
+    (t (xa-air-l-dual-names-p (cdr names) (fx- n 1)))))
+
+;; Dual-entry candidates of `defs` (none in `cands`, the closed-world candidates), each mapped to its guard kinds as
+;; xa-air-l-cw-cands maps a candidate.
+(def xa-air-l-dual-cands (defs locals exports fn-sigs cmod tfn cands acc)
+  (if (null defs)
+    acc
+    (let ((d (car defs)))
+      (xa-air-l-dual-cands (cdr defs) locals exports fn-sigs cmod tfn cands
+        (if (and (stringp (nth 0 d)) (not (xa-sb-has-p (nth 0 d) cands)) (not (xa-sb-has-p (nth 0 d) acc))
+                 (xa-air-l-dual-cand-p d locals exports fn-sigs cmod tfn))
+          (xa-sb-put (nth 0 d) (xa-air-l-cw-guards d) acc)
+          acc)))))
+
+;; The functions the M4b inliner may inline into their callers (xa-air-m4b-inline-plan) when this compile runs it, at
+;; -O2 on x86-64 without `--caps`; else an empty map (an AArch64 build names its target, xa-be-a64-cmod-with-tgt).
+(def xa-air-l-dual-thin (cmod)
+  (if (and (xa-cmod-o2-p cmod) (null (xa-cmod-caps cmod)) (xa-tgt-x64-p (xa-cmod-target-desc cmod)))
+    (xa-air-m4b-inline-plan cmod)
+    (map)))
+
+;; Map `m` with the entries of `src` named by `ks` added.
+(def xa-air-l-dual-merge (ks src m)
+  (if (null ks) m (xa-air-l-dual-merge (cdr ks) src (xa-sb-put (car ks) (xa-sb-get-val (car ks) src) m))))
+
+;; Set `acc` plus each key of `ks` that set `b` holds (`in-p` true) or lacks (`in-p` nil).
+(def xa-air-l-dual-filter (ks b in-p acc)
+  (if (null ks)
+    acc
+    (xa-air-l-dual-filter (cdr ks) b in-p
+      (if (eq (not (xa-sb-has-p (car ks) b)) (not in-p)) (xa-sb-put (car ks) t acc) acc))))
+
+;; Closed-world context `ctx` with escaped set (slot 3) `esc`, boxed-return set (slot 13) `noraw` and set (slot 14)
+;; `skip` of the functions only ever entered from outside (xa-air-l-rcc-tail-map).
+(def xa-air-l-dual-ctx (ctx esc noraw skip)
+  (vec (vec-ref ctx 0) (vec-ref ctx 1) (vec-ref ctx 2) esc (vec-ref ctx 4) (vec-ref ctx 5) (vec-ref ctx 6)
+       (vec-ref ctx 7) (vec-ref ctx 8) (vec-ref ctx 9) (vec-ref ctx 10) (vec-ref ctx 11) (vec-ref ctx 12) noraw skip))
+
+;; True when context `ctx` keeps dual-entry candidate `nm` boxed-return (used as a value, or not always fresh).
+(def xa-air-l-dual-noraw-p (nm ctx)
+  (and (fx> (vec-len ctx) 13) (xa-sb-has-p nm (vec-ref ctx 13))))
+
+;; The set of functions only ever entered from outside that context `ctx` carries (slot 14), else nil.
+(def xa-air-l-dual-skip (ctx)
+  (if (fx> (vec-len ctx) 14) (vec-ref ctx 14) nil))
+
+;; Representations and rewritten definitions for the closed-world scan result `sr` (`(ctx . body-kinds)`) with the
+;; dual-entry candidates of `dset` that have a direct call live (one only ever entered from outside gains nothing and,
+;; when fresh, constrains no raw return, xa-air-l-rcc-tail-map), each one given a raw position split into its wrapper
+;; and worker. A possibly shared definition that a candidate reaches through tail calls (`tr`) keeps a boxed return, as
+;; the boxed candidate's tail call forces without dual entries. `sqs` are the definitions' setq sets
+;; (xa-cwh-apply-defs). Returns `(fn-sigs defs)`.
+(def xa-air-l-dual-finish (defs sqs sr dset fn-sigs cmod tfn)
+  (let* ((ctx (car sr))
+         (esc (vec-ref ctx 3))
+         (rel (xa-air-l-dual-relevant defs (map-keys dset)))
+         (sh (xa-air-l-dual-shared-set rel))
+         (tr (xa-air-l-dual-tail-reach (map-keys dset) (xa-air-l-dual-tail-callees rel fn-sigs (map)) (map)))
+         (eu (xa-air-l-dual-filter (map-keys dset) esc nil esc))
+         (live (xa-air-l-dual-live (map-keys dset) (vec-ref ctx 12) (xa-air-l-dual-thin cmod) (vec-ref ctx 2) dset
+                 (xa-air-l-dual-merge (map-keys esc) esc sh) defs (map)))
+         (outer (xa-air-l-dual-filter (map-keys (xa-air-l-dual-filter (map-keys dset) (vec-ref ctx 12) nil (map))) esc nil
+                  (map)))
+         (fs (xa-air-l-rcc-apply defs
+               (xa-air-l-dual-ctx ctx (xa-air-l-dual-filter (map-keys eu) live nil (map))
+                 (xa-air-l-dual-filter (map-keys tr) sh t
+                   (xa-air-l-dual-filter (map-keys live) sh t (xa-air-l-dual-filter (map-keys esc) live t (map))))
+                 (xa-air-l-dual-filter (map-keys outer) sh nil (map)))
+               (xa-air-l-rcc-fp-cap cmod) fn-sigs))
+         (duals (xa-air-l-dual-chosen (map-keys live) fs (map)))
+         (wctx (xa-air-l-dual-ctx ctx (xa-air-l-dual-filter (map-keys eu) duals nil (map)) (map) (map)))
+         (rdefs (xa-cwh-apply-defs (xa-air-l-cw-rewrite-defs defs wctx (cdr sr) cmod tfn nil) sqs (vec-ref ctx 10) nil)))
+    (if (fx= (map-len duals) 0)
+      (list fs rdefs)
+      (list (xa-air-l-dual-sigs (map-keys duals) fs) (xa-air-l-dual-split defs rdefs duals cmod nil)))))
+
+;; Map of each string definition name of `defs` to the set of definitions its body tail-calls (xa-air-l-rcc-tails).
+(def xa-air-l-dual-tail-callees (defs fn-sigs acc)
+  (if (null defs)
+    acc
+    (let ((nm (nth 0 (car defs))))
+      (xa-air-l-dual-tail-callees (cdr defs) fn-sigs
+        (if (stringp nm)
+          (xa-sb-put nm (xa-air-l-rcc-tails (xa-air-l-rcc-push-last (nth 4 (car defs)) nil) fn-sigs (map)) acc)
+          acc)))))
+
+;; Set `seen` plus the names of worklist `ks` and, transitively, the definitions they tail-call (`tm`,
+;; xa-air-l-dual-tail-callees).
+(def xa-air-l-dual-tail-reach (ks tm seen)
+  (cond
+    ((null ks) seen)
+    ((xa-sb-has-p (car ks) seen) (xa-air-l-dual-tail-reach (cdr ks) tm seen))
+    (t
+     (let ((cs (xa-sb-get-val (car ks) tm)))
+       (xa-air-l-dual-tail-reach (if (null cs) (cdr ks) (xa-append-fast (map-keys cs) (cdr ks))) tm
+         (xa-sb-put (car ks) t seen))))))
+
+;; The candidates among `ks` with a recorded direct call (set `called`), as a set. One the thin inliner takes (`thin`,
+;; xa-air-l-dual-thin) is left to it unless its worker would take every `f64` argument raw (each guard proven at every
+;; direct call, per `proofs`) and return a raw `f64` (a single `f64` return guard, not in `boxed`, the escaped or
+;; possibly shared ones): inlining removes the boxes its worker would keep, and a call costs more than an inlined body.
+(def xa-air-l-dual-live (ks called thin proofs dset boxed defs acc)
+  (if (null ks)
+    acc
+    (let ((nm (car ks)))
+      (xa-air-l-dual-live (cdr ks) called thin proofs dset boxed defs
+        (if (and (xa-sb-has-p nm called)
+                 (or (not (xa-sb-has-p nm thin))
+                     (and (xa-air-l-dual-proven-p (xa-sb-get-val nm dset) (xa-sb-get-val nm proofs))
+                          (not (xa-sb-has-p nm boxed)) (xa-air-l-dual-ret-f64-p nm defs))))
+          (xa-sb-put nm t acc)
+          acc)))))
+
+;; True when the definition named `nm` in `defs` has a single `f64` return guard.
+(def xa-air-l-dual-ret-f64-p (nm defs)
+  (cond
+    ((null defs) nil)
+    ((equal (nth 0 (car defs)) nm)
+     (let ((rg (nth 7 (car defs)))) (and (equal (nth 2 (car defs)) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
+    (t (xa-air-l-dual-ret-f64-p nm (cdr defs)))))
+
+;; True when every `f64` guard of `gs` has a `t` proof in the aligned list `pf`.
+(def xa-air-l-dual-proven-p (gs pf)
+  (cond
+    ((not (pairp gs)) t)
+    ((and (equal (car gs) "f64") (not (and (pairp pf) (car pf)))) nil)
+    (t (xa-air-l-dual-proven-p (cdr gs) (if (pairp pf) (cdr pf) nil)))))
+
+;; The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
+(def xa-air-l-dual-chosen (ks fs acc)
+  (if (null ks)
+    acc
+    (xa-air-l-dual-chosen (cdr ks) fs (if (null (xa-air-l-rcc-of (car ks) fs)) acc (xa-sb-put (car ks) t acc)))))
+
+;; Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
+;; to the worker `W`, which carries `nm`'s representation.
+(def xa-air-l-dual-sigs (ks fs)
+  (if (null ks)
+    fs
+    (let* ((nm (car ks))
+           (sig (xa-sb-get-val nm fs))
+           (w (xa-air-l-dual-wname nm)))
+      (xa-air-l-dual-sigs (cdr ks)
+        (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig) nil 'dual w) (xa-sb-put w sig fs))))))
+
+;; Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
+;; its worker, so the worker's code directly follows the wrapper's.
+(def xa-air-l-dual-split (defs rdefs duals cmod acc)
+  (if (null defs)
+    (reverse acc)
+    (let ((d (car defs))
+          (nd (car rdefs)))
+      (xa-air-l-dual-split (cdr defs) (cdr rdefs) duals cmod
+        (if (and (stringp (nth 0 d)) (xa-sb-has-p (nth 0 d) duals))
+          (cons (cons (xa-air-l-dual-wname (nth 0 d)) (cdr nd)) (cons (xa-air-l-dual-wrapper d cmod) acc))
+          (cons nd acc))))))
+
+;; Boxed wrapper of dual-entry definition `d`: its parameters and scalar guards, its struct guards (field 12) around one
+;; call of the worker, and no return guard (the worker's result is checked or proven; a raw one is boxed here).
+(def xa-air-l-dual-wrapper (d cmod)
+  (let* ((call (list (cons (string-to-symbol (xa-air-l-dual-wname (nth 0 d))) (xa-air-l-dual-syms (nth 9 d) nil))))
+         (sgi (if (fx> (xa-list-len d) 12) (nth 12 d) nil))
+         (body (if (null sgi) call (xa-air-l-cw-rewrap-body (list call (nth 1 sgi) (nth 2 sgi) (nth 3 sgi)) nil cmod))))
+    (xa-dws-def-keep d (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) body nil (nth 6 d) nil (nth 8 d) (nth 9 d) nil nil))))
+
+;; Symbols of parameter names, in order.
+(def xa-air-l-dual-syms (names acc)
+  (if (null names) (reverse acc) (xa-air-l-dual-syms (cdr names) (cons (string-to-symbol (car names)) acc))))
+
+;;; ----------------------------------------------------------------------------
+;;; Fresh results (xa-air-l-dual-shared-set)
+;;; ----------------------------------------------------------------------------
+;;; A boxed return hands back whatever object the body yields, a raw one boxes a new float, so a raw return keeps `eq`
+;;; identity only when every result is a float no caller can hold yet: a builtin that always boxes a new float, a call
+;;; that raises, or a call of a definition whose results are fresh given the arguments it may hand back. Each
+;;; definition is classed by the parameters it may return unchanged, or `'all` when it may return any other existing
+;;; object (a literal, which stays one shared constant, a container read, any form the walk does not follow, a locally
+;;; bound call head or user definition named like a builtin, a local used in any other way), when it has effects, or
+;;; when it may return a parameter it also uses otherwise (it could have stored it). The walk follows tail positions (`if`,
+;;; `cond`, `case`, `when`, `unless`, `progn`, `let`, `let*`, `mv-let`, `bind`, `and`, `or`, `->>`), the arguments a
+;;; callee may hand back and the initial form of a `let` local that is used only as a result or an unboxed f64 operand
+;;; (as `-O2` inlining binds arguments), so `-O1` and `-O2` agree.
+
+;; Set of the definitions of `defs` whose result may be an existing object (class not empty): the least fixpoint of the
+;; classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
+(def xa-air-l-dual-shared-set (defs)
+  (let* ((dn (xa-air-l-dual-def-set defs (map)))
+         (lk (xa-air-l-dual-leak-map defs dn (map)))
+         (cls (xa-air-l-dual-class-fix defs dn lk (map) (fx+ (fx* 2 (xa-list-len defs)) 4))))
+    (xa-air-l-dual-filter (map-keys cls) cls t (map))))
+
+;; The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
+;; every definition whose name occurs in their bodies.
+(def xa-air-l-dual-relevant (defs ks)
+  (let ((dm (xa-air-l-dual-body-map defs (map))))
+    (xa-air-l-dual-keep-defs defs (xa-air-l-dual-reach ks dm (map)) nil)))
+
+;; Map of each string definition name of `defs` to the list of its bodies (a name may be defined twice).
+(def xa-air-l-dual-body-map (defs acc)
+  (cond
+    ((null defs) acc)
+    ((stringp (nth 0 (car defs)))
+     (xa-air-l-dual-body-map (cdr defs)
+       (xa-sb-put (nth 0 (car defs)) (cons (nth 4 (car defs)) (xa-sb-get-val (nth 0 (car defs)) acc)) acc)))
+    (t (xa-air-l-dual-body-map (cdr defs) acc))))
+
+;; Set `seen` plus the names of worklist `ks` and, transitively, every definition name of `dm` in their bodies.
+(def xa-air-l-dual-reach (ks dm seen)
+  (cond
+    ((null ks) seen)
+    ((or (xa-sb-has-p (car ks) seen) (not (xa-sb-has-p (car ks) dm))) (xa-air-l-dual-reach (cdr ks) dm seen))
+    (t
+     (xa-air-l-dual-reach (xa-air-l-dual-names-in (xa-sb-get-val (car ks) dm) dm seen (cdr ks)) dm
+       (xa-sb-put (car ks) t seen)))))
+
+;; Worklist `ks` plus each definition name of `dm` not yet `seen` that occurs anywhere in the forms of worklist `stk`.
+(def xa-air-l-dual-names-in (stk dm seen ks)
+  (cond
+    ((null stk) ks)
+    ((pairp (car stk)) (xa-air-l-dual-names-in (xa-air-l-dual-push-all (car stk) (cdr stk)) dm seen ks))
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (let ((n (symbol-to-string (car stk))))
+       (xa-air-l-dual-names-in (cdr stk) dm seen
+         (if (and (xa-sb-has-p n dm) (not (xa-sb-has-p n seen))) (cons n ks) ks))))
+    (t (xa-air-l-dual-names-in (cdr stk) dm seen ks))))
+
+;; The definitions of `defs` named in set `keep`, in order.
+(def xa-air-l-dual-keep-defs (defs keep acc)
+  (cond
+    ((null defs) (reverse acc))
+    ((and (stringp (nth 0 (car defs))) (xa-sb-has-p (nth 0 (car defs)) keep))
+     (xa-air-l-dual-keep-defs (cdr defs) keep (cons (car defs) acc)))
+    (t (xa-air-l-dual-keep-defs (cdr defs) keep acc))))
+
+;; Set of the string names of `defs`.
+(def xa-air-l-dual-def-set (defs acc)
+  (cond
+    ((null defs) acc)
+    ((stringp (nth 0 (car defs))) (xa-air-l-dual-def-set (cdr defs) (xa-sb-put (nth 0 (car defs)) t acc)))
+    (t (xa-air-l-dual-def-set (cdr defs) acc))))
+
+;; Iterate xa-air-l-dual-class-round over `defs` (names `dn`, leaky parameters `lk`) until no class `cls` (name ->
+;; non-empty index list or `'all`) grows.
+(def xa-air-l-dual-class-fix (defs dn lk cls fuel)
+  (let ((r (xa-air-l-dual-class-round defs dn lk cls nil)))
+    (cond
+      ((null (cdr r)) (car r))
+      ((fx<= fuel 0) (xa-air-l-dual-all-map (map-keys dn) (map)))
+      (t (xa-air-l-dual-class-fix defs dn lk (car r) (fx- fuel 1))))))
+
+;; Map of every name of `ks` to `'all`.
+(def xa-air-l-dual-all-map (ks acc)
+  (if (null ks) acc (xa-air-l-dual-all-map (cdr ks) (xa-sb-put (car ks) 'all acc))))
+
+;; One round: reclass each definition of `defs` from the classes `cls` (`'all` for one that binds an f64 builtin name,
+;; which the use counts of xa-air-l-dual-clear-p would misread). Returns `(cls . changed)`.
+(def xa-air-l-dual-class-round (defs dn lk cls changed)
+  (if (null defs)
+    (cons cls changed)
+    (let* ((d (car defs))
+           (nm (nth 0 d))
+           (old (if (stringp nm) (xa-sb-get-val nm cls) nil))
+           (new (cond
+                  ((or (not (stringp nm)) (eq old 'all)) old)
+                  ((or (not (equal (nth 3 d) 0)) (xa-air-l-dual-shadow-p d)) 'all)
+                  (t (xa-air-l-dual-unleaked (xa-air-l-dual-class-p (xa-air-l-dual-tail-items d) dn cls old)
+                       (xa-sb-get-val nm lk)))))
+           (grew (not (equal new old))))
+      (xa-air-l-dual-class-round (cdr defs) dn lk (if grew (xa-sb-put nm new cls) cls) (or changed grew)))))
+
+;; Class `c`, or `'all` when it may hand back a parameter of `leaky` (indices, xa-air-l-dual-leak-map).
+(def xa-air-l-dual-unleaked (c leaky)
+  (if (and (pairp c) (xa-air-l-dual-any-ix-p c leaky)) 'all c))
+
+;; True when an index of list `xs` is in list `ys`.
+(def xa-air-l-dual-any-ix-p (xs ys)
+  (cond ((null xs) nil) ((xa-air-l-dual-has-ix-p (car xs) ys) t) (t (xa-air-l-dual-any-ix-p (cdr xs) ys))))
+
+;; Map of each string definition name of `defs` to the indices of the parameters its body may keep or pass on (a use
+;; that is neither a tail result, an unboxed f64 operand nor an argument of a tail call of a definition of `dn`).
+(def xa-air-l-dual-leak-map (defs dn acc)
+  (if (null defs)
+    acc
+    (let* ((d (car defs))
+           (nm (nth 0 d)))
+      (xa-air-l-dual-leak-map (cdr defs) dn
+        (if (stringp nm)
+          (xa-sb-put nm (xa-air-l-dual-leaky (nth 9 d) (if (pairp (nth 4 d)) (nth 4 d) nil) dn 0 (xa-sb-get-val nm acc))
+            acc)
+          acc)))))
+
+;; Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
+(def xa-air-l-dual-leaky (names body dn i acc)
+  (if (not (pairp names))
+    acc
+    (xa-air-l-dual-leaky (cdr names) body dn (fx+ i 1)
+      (if (and (stringp (car names))
+               (not (fx= (xa-air-l-dual-occ body (car names) 0)
+                         (fx+ (xa-air-l-dual-safe body (car names) dn 0)
+                              (fx+ (xa-air-l-dual-tailc (xa-air-l-dual-push-last body nil) (car names) 0)
+                                   (xa-air-l-dual-tailargs (xa-air-l-dual-push-last body nil) (car names) dn 0))))))
+        (cons i acc)
+        acc))))
+
+;; Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
+;; that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
+;; the argument back only as its callee's class says.
+(def xa-air-l-dual-tailargs (stk n dn acc)
+  (if (null stk)
+    acc
+    (let* ((e (car stk))
+           (rem (cdr stk))
+           (h (if (and (pairp e) (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) ""))
+           (args (if (pairp e) (cdr e) nil)))
+      (cond
+        ((not (pairp e)) (xa-air-l-dual-tailargs rem n dn acc))
+        ((equal h "if") (xa-air-l-dual-tailargs (xa-air-l-dual-push-all (if (pairp args) (cdr args) nil) rem) n dn acc))
+        ((equal h "cond") (xa-air-l-dual-tailargs (xa-air-l-dual-body-lasts args rem) n dn acc))
+        ((equal h "case")
+         (xa-air-l-dual-tailargs (xa-air-l-dual-body-lasts (if (pairp args) (cdr args) nil) rem) n dn acc))
+        ((or (equal h "progn") (equal h "and") (equal h "or"))
+         (xa-air-l-dual-tailargs (xa-air-l-dual-push-last args rem) n dn acc))
+        ((or (equal h "when") (equal h "unless") (equal h "let") (equal h "let*"))
+         (xa-air-l-dual-tailargs (xa-air-l-dual-push-last (if (pairp args) (cdr args) nil) rem) n dn acc))
+        ((or (equal h "mv-let") (equal h "bind"))
+         (xa-air-l-dual-tailargs
+           (xa-air-l-dual-push-last (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) rem) n dn acc))
+        ((xa-sb-has-p h dn) (xa-air-l-dual-tailargs rem n dn (xa-air-l-dual-occ-args args n acc)))
+        (t (xa-air-l-dual-tailargs rem n dn acc))))))
+
+;; Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none).
+(def xa-air-l-dual-body-lasts (cls stk)
+  (cond
+    ((not (pairp cls)) stk)
+    ((and (pairp (car cls)) (pairp (cdr (car cls))))
+     (xa-air-l-dual-body-lasts (cdr cls) (cons (car (reverse (car cls))) stk)))
+    (t (xa-air-l-dual-body-lasts (cdr cls) stk))))
+
+;; Worklist `((form . bound))` of definition `d`: its last body form, with each parameter bound to `(index . guard)`.
+(def xa-air-l-dual-tail-items (d)
+  (if (pairp (nth 4 d))
+    (list (cons (car (reverse (nth 4 d)))
+                (xa-air-l-dual-param-guards (nth 9 d) (nth 6 d) 0 (xa-air-l-dual-bind-names (nth 1 d) (map)))))
+    nil))
+
+;; Map `acc` plus each parameter name of `names` (from index `i`) bound to `(i . guard)` (guard `t` when it has none).
+(def xa-air-l-dual-param-guards (names gs i acc)
+  (if (not (pairp names))
+    acc
+    (xa-air-l-dual-param-guards (cdr names) (if (pairp gs) (cdr gs) nil) (fx+ i 1)
+      (if (stringp (car names))
+        (xa-sb-put (car names) (cons i (if (and (pairp gs) (stringp (car gs))) (car gs) t)) acc)
+        acc))))
+
+;; Map `acc` plus the binder names of `xs` (strings, symbols, `(name init)` or `((name type) init)` forms) bound to `t`.
+(def xa-air-l-dual-bind-names (xs acc)
+  (if (not (pairp xs)) acc (xa-air-l-dual-bind-names (cdr xs) (xa-air-l-dual-bind-one (car xs) acc))))
+
+;; Map `acc` plus the name binder `b` introduces.
+(def xa-air-l-dual-bind-one (b acc)
+  (cond
+    ((stringp b) (xa-sb-put b t acc))
+    ((and (symbolp b) (not (null b))) (xa-sb-put (symbol-to-string b) t acc))
+    ((pairp b) (xa-air-l-dual-bind-one (car b) acc))
+    (t acc)))
+
+;; Class of the values the worklist `stk` of `(form . bound)` items may return, joined onto `acc` (an index list, or
+;; `'all`), given the definition names `dn` and the classes `cls`; `bound` maps the names in scope (a parameter to
+;; `(index . guard)`, a clear `let` local to `('let init . bound)` (xa-air-l-dual-let-binds), any other binder to `t`),
+;; which also shadow call heads.
+(def xa-air-l-dual-class-p (stk dn cls acc)
+  (if (or (null stk) (eq acc 'all))
+    acc
+    (let* ((e (car (car stk)))
+           (bd (cdr (car stk)))
+           (hd (if (and (pairp e) (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) nil))
+           (bn (if (null hd) nil (xa-bi-name hd))))
+      (cond
+        ((or (numberp e) (f64p e)) 'all)
+        ((symbolp e)
+         (let ((v (if (null e) nil (xa-sb-get-val (symbol-to-string e) bd))))
+           (cond
+             ((and (pairp v) (numberp (car v))) (xa-air-l-dual-class-p (cdr stk) dn cls (xa-air-l-dual-add-ix (car v) acc)))
+             ((and (pairp v) (eq (car v) 'let)) (xa-air-l-dual-class-p (cons (cdr v) (cdr stk)) dn cls acc))
+             (t 'all))))
+        ((or (null hd) (xa-sb-has-p hd bd)) 'all)
+        ((xa-sb-has-p hd dn)
+         (let ((c (xa-sb-get-val hd cls)))
+           (if (eq c 'all) 'all (xa-air-l-dual-class-p (xa-air-l-dual-arg-items c (cdr e) bd (cdr stk)) dn cls acc))))
+        ((xa-air-l-dual-fresh-op-p bn) (xa-air-l-dual-class-p (cdr stk) dn cls acc))
+        ((equal bn "f64")
+         (xa-air-l-dual-class-p (if (xa-air-l-dual-int-p (xa-air-l-nth-or-nil e 1) bd dn) (cdr stk)
+                                  (cons (cons (xa-air-l-nth-or-nil e 1) bd) (cdr stk)))
+           dn cls acc))
+        (t (let ((ks (xa-air-l-dual-tails e bn bd dn)))
+             (if (eq ks 'bad) 'all (xa-air-l-dual-class-p (xa-append-fast ks (cdr stk)) dn cls acc))))))))
+
+;; Index list `acc` with `i` added.
+(def xa-air-l-dual-add-ix (i acc)
+  (if (xa-air-l-dual-has-ix-p i acc) acc (cons i acc)))
+
+;; True when index `i` is in list `xs`.
+(def xa-air-l-dual-has-ix-p (i xs)
+  (cond ((null xs) nil) ((fx= (car xs) i) t) (t (xa-air-l-dual-has-ix-p i (cdr xs)))))
+
+;; Worklist `stk` plus an item for each argument of `args` at an index of `ix` (a callee may hand those back).
+(def xa-air-l-dual-arg-items (ix args bd stk)
+  (if (null ix) stk (xa-air-l-dual-arg-items (cdr ix) args bd (cons (cons (xa-air-l-nth-or-nil args (car ix)) bd) stk))))
+
+;; True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
+(def xa-air-l-dual-fresh-op-p (bn)
+  (and (stringp bn)
+       (or (equal bn "f64+") (equal bn "f64-") (equal bn "f64*") (equal bn "f64/") (equal bn "f64sqrt")
+           (equal bn "f64-vec-ref") (equal bn "f32-vec-ref") (equal bn "f64-vec-dot") (equal bn "f32-vec-dot")
+           (equal bn "f32-vec-dot-at") (equal bn "f64-vec-sum") (equal bn "f32-vec-sum")
+           (equal bn "__xa_raw_f64_ref") (equal bn "bits->f64") (equal bn "bytes-f64-at") (equal bn "error"))))
+
+;; True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
+;; parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).
+(def xa-air-l-dual-int-p (x bd dn)
+  (cond
+    ((numberp x) t)
+    ((symbolp x)
+     (let ((v (if (null x) nil (xa-sb-get-val (symbol-to-string x) bd))))
+       (and (pairp v) (numberp (car v)) (or (equal (cdr v) "i64") (equal (cdr v) "fix") (equal (cdr v) "int")))))
+    ((and (pairp x) (symbolp (car x)) (not (null (car x))) (not (xa-sb-has-p (symbol-to-string (car x)) bd))
+          (or (xa-bi-alias-p (symbol-to-string (car x))) (not (xa-sb-has-p (symbol-to-string (car x)) dn))))
+     (let ((h (xa-bi-name (symbol-to-string (car x)))))
+       (or (equal h "fx+") (equal h "fx-") (equal h "fx*") (equal h "fx/") (equal h "fxmod") (equal h "len"))))
+    (t nil)))
+
+;; Worklist items for the values form `e` (builtin head name `bn`, bound names `bd`, definition names `dn`) may return,
+;; or `'bad` for a form this walk does not follow.
+(def xa-air-l-dual-tails (e bn bd dn)
+  (cond
+    ((equal bn "if") (if (fx= (xa-list-len e) 4) (list (cons (nth 2 e) bd) (cons (nth 3 e) bd)) 'bad))
+    ((equal bn "cond") (xa-air-l-dual-clause-tails (cdr e) bd t nil))
+    ((equal bn "case") (xa-air-l-dual-clause-tails (if (pairp (cdr e)) (cdr (cdr e)) nil) bd nil nil))
+    ((equal bn "progn") (xa-air-l-dual-last (cdr e) bd))
+    ((or (equal bn "when") (equal bn "unless")) (xa-air-l-dual-last (if (pairp (cdr e)) (cdr (cdr e)) nil) bd))
+    ((or (equal bn "let") (equal bn "let*"))
+     (let ((body (if (pairp (cdr e)) (cdr (cdr e)) nil)))
+       (xa-air-l-dual-last body (xa-air-l-dual-let-binds (nth 1 e) body (equal bn "let*") bd bd dn))))
+    ((or (equal bn "mv-let") (equal bn "bind"))
+     (xa-air-l-dual-last (if (fx>= (xa-list-len e) 3) (cdr (cdr (cdr e))) nil) (xa-air-l-dual-bind-names (nth 1 e) bd)))
+    ((or (equal bn "and") (equal bn "or")) (xa-air-l-dual-items (cdr e) bd nil))
+    ((equal bn "->>")
+     (cond
+       ((not (pairp (cdr e))) 'bad)
+       ((null (cdr (cdr e))) (list (cons (nth 1 e) bd)))
+       (t (let ((s (car (reverse e)))) (list (cons (if (symbolp s) (list s) s) bd))))))
+    (t 'bad)))
+
+;; Items for the last forms of `cond` (`test-p`: a clause without a body yields its test) or `case` clauses `cls`.
+(def xa-air-l-dual-clause-tails (cls bd test-p acc)
+  (cond
+    ((null cls) acc)
+    ((or (not (pairp (car cls))) (and (not test-p) (not (pairp (cdr (car cls)))))) 'bad)
+    (t (xa-air-l-dual-clause-tails (cdr cls) bd test-p (cons (cons (car (reverse (car cls))) bd) acc)))))
+
+;; One item for the last form of body `forms`, or `'bad` when it is empty.
+(def xa-air-l-dual-last (forms bd)
+  (if (pairp forms) (list (cons (car (reverse forms)) bd)) 'bad))
+
+;; Items for every form of `xs` (each operand of `and`/`or` may be its value).
+(def xa-air-l-dual-items (xs bd acc)
+  (if (pairp xs) (xa-air-l-dual-items (cdr xs) bd (cons (cons (car xs) bd) acc)) acc))
+
+;; Bound map for the body `body` of a `let` (or, with `star`, a `let*`) with binders `bs`, extending `bd` (`bd0` is the
+;; map outside the form): a binder clear in its scope (xa-air-l-dual-clear-p) maps to `('let init . bound)`, so a
+;; result through it is its initial form's, any other to `t`.
+(def xa-air-l-dual-let-binds (bs body star bd0 bd dn)
+  (if (not (pairp bs))
+    bd
+    (let* ((b (car bs))
+           (n (xa-air-l-dual-binder-name b))
+           (v (if (and (stringp n) (pairp b) (pairp (cdr b)) (null (cdr (cdr b)))
+                       (xa-air-l-dual-clear-p n (xa-append-fast (cdr bs) body) body dn))
+                (cons 'let (cons (nth 1 b) (if star bd bd0)))
+                t)))
+      (xa-air-l-dual-let-binds (cdr bs) body star bd0 (if (stringp n) (xa-sb-put n v bd) bd) dn))))
+
+;; Name a binder (`name`, `(name init)` or `((name type) init)`) introduces, or nil.
+(def xa-air-l-dual-binder-name (b)
+  (cond
+    ((stringp b) b)
+    ((and (symbolp b) (not (null b))) (symbol-to-string b))
+    ((pairp b) (xa-air-l-dual-binder-name (car b)))
+    (t nil)))
+
+;; True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
+;; tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
+;; other use, a rebinding included, counts against it.
+(def xa-air-l-dual-clear-p (n scope body dn)
+  (fx= (xa-air-l-dual-occ scope n 0)
+       (fx+ (xa-air-l-dual-safe scope n dn 0) (xa-air-l-dual-tailc (xa-air-l-dual-push-last body nil) n 0))))
+
+;; Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
+(def xa-air-l-dual-occ (stk n acc)
+  (cond
+    ((null stk) acc)
+    ((pairp (car stk)) (xa-air-l-dual-occ (xa-air-l-dual-push-all (car stk) (cdr stk)) n acc))
+    ((xa-air-l-dual-sym-is-p (car stk) n) (xa-air-l-dual-occ (cdr stk) n (fx+ acc 1)))
+    (t (xa-air-l-dual-occ (cdr stk) n acc))))
+
+;; Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
+;; unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
+(def xa-air-l-dual-safe (stk n dn acc)
+  (cond
+    ((null stk) acc)
+    ((not (pairp (car stk))) (xa-air-l-dual-safe (cdr stk) n dn acc))
+    (t
+     (let* ((e (car stk))
+            (hd (if (and (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) nil))
+            (k (if (and (stringp hd) (not (xa-sb-has-p hd dn)) (fx> (xa-air-l-rcc-f64-op-class (xa-bi-name hd) nil) 0))
+                 (xa-air-l-dual-occ-args (cdr e) n 0)
+                 0)))
+       (xa-air-l-dual-safe (xa-air-l-dual-push-all e (cdr stk)) n dn (fx+ acc k))))))
+
+;; Elements of `xs` that are the symbol named `n`, onto `acc`.
+(def xa-air-l-dual-occ-args (xs n acc)
+  (if (not (pairp xs))
+    acc
+    (xa-air-l-dual-occ-args (cdr xs) n (if (xa-air-l-dual-sym-is-p (car xs) n) (fx+ acc 1) acc))))
+
+;; True when `x` is the symbol named `n`.
+(def xa-air-l-dual-sym-is-p (x n)
+  (and (symbolp x) (not (null x)) (equal (symbol-to-string x) n)))
+
+;; Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
+;; xa-air-l-dual-tails).
+(def xa-air-l-dual-tailc (stk n acc)
+  (if (null stk)
+    acc
+    (let* ((e (car stk))
+           (rem (cdr stk))
+           (h (if (and (pairp e) (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) ""))
+           (args (if (pairp e) (cdr e) nil)))
+      (cond
+        ((not (pairp e)) (xa-air-l-dual-tailc rem n (if (xa-air-l-dual-sym-is-p e n) (fx+ acc 1) acc)))
+        ((equal h "if") (xa-air-l-dual-tailc (xa-air-l-dual-push-all (if (pairp args) (cdr args) nil) rem) n acc))
+        ((equal h "cond") (xa-air-l-dual-tailc (xa-air-l-dual-clause-lasts args rem) n acc))
+        ((equal h "case") (xa-air-l-dual-tailc (xa-air-l-dual-clause-lasts (if (pairp args) (cdr args) nil) rem) n acc))
+        ((equal h "progn") (xa-air-l-dual-tailc (xa-air-l-dual-push-last args rem) n acc))
+        ((or (equal h "when") (equal h "unless") (equal h "let") (equal h "let*"))
+         (xa-air-l-dual-tailc (xa-air-l-dual-push-last (if (pairp args) (cdr args) nil) rem) n acc))
+        ((or (equal h "mv-let") (equal h "bind"))
+         (xa-air-l-dual-tailc (xa-air-l-dual-push-last (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) rem)
+           n acc))
+        ((or (equal h "and") (equal h "or")) (xa-air-l-dual-tailc (xa-air-l-dual-push-all args rem) n acc))
+        ((and (equal h "->>") (pairp args) (null (cdr args))) (xa-air-l-dual-tailc (cons (car args) rem) n acc))
+        (t (xa-air-l-dual-tailc rem n acc))))))
+
+;; Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body).
+(def xa-air-l-dual-clause-lasts (cls stk)
+  (cond
+    ((not (pairp cls)) stk)
+    ((pairp (car cls)) (xa-air-l-dual-clause-lasts (cdr cls) (cons (car (reverse (car cls))) stk)))
+    (t (xa-air-l-dual-clause-lasts (cdr cls) stk))))
+
+;; Worklist `stk` plus the last form of `forms`.
+(def xa-air-l-dual-push-last (forms stk)
+  (if (pairp forms) (cons (car (reverse forms)) stk) stk))
 
 ;;; xa_air_lower_h2l.aln
 ;;; Maintain AIR-L emission state and legalize fixnum and generic arithmetic.
@@ -198463,9 +199176,23 @@ lF U2 ^ !lF0 xA8w
       (xa-be-a64-cli-lse-p))
     prof))
 
-;; Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+;; Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
 ;; fused parallel pipeline for >=64 definitions.
-(def xa-be-a64-build-elf-from-cmod (cmod0 prof) (!jit !io !try)
+(def xa-be-a64-build-elf-from-cmod (cmod prof) (!jit !io !try)
+  (xa-be-a64-build-elf-from-cmod-tgt (xa-be-a64-cmod-with-tgt cmod) prof))
+
+;; `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
+;; xa-air-l-dual-thin, which expects the x86-64 -O2 inliner only on x86-64) see the ISA being compiled.
+(def xa-be-a64-cmod-with-tgt (cmod)
+  (let ((mo (xa-cmod-mt-opts cmod)))
+    (if (and (pairp mo) (not (null (nth 0 mo))))
+      cmod
+      (xa-cmod-set-cflags cmod
+        (xa-cflags-with-mt (xa-cmod-cflags cmod)
+          (cons (xa-tgt-lookup "aarch64-linux") (if (pairp mo) (cdr mo) (list nil nil "" 0 0))))))))
+
+;; Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
+(def xa-be-a64-build-elf-from-cmod-tgt (cmod0 prof) (!jit !io !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
@@ -270644,11 +271371,11 @@ lF U2 ^ !lF0 xA8w
   (let* ((names (cdr ir))
          (bottoms (xa-air-l-cw-bot-kinds names (map)))
          (eh (cons elig hyps))
-         (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil (map) (map) eh (map)))
+         (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil (map) (map) eh (map) (map)))
          (fx (xa-air-l-cw-fix names bottoms (car ir) ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) (map)))
          (ctx1 (car fx))
          (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx1 4)
-                    (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9) eh (map))))
+                    (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9) eh (map) (map))))
     (if (null (cdr fx))
       (xa-air-l-cw-scan-defs defs sqs sctx (map))
       (xa-air-l-cw-scan-logged defs sqs (car ir) (cdr fx) sctx (map)))))
@@ -281877,20 +282604,30 @@ lF U2 ^ !lF0 xA8w
       (xa-sb-put top-fn (list (cat "xfn_" top-fn) (cat "xclo_" top-fn) 0 nil) m0))))
 
 ;; Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
-;; `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+;; `__xa_recg_*` the scan synthesizes, the dual-entry workers) a global label, so a parallel fused chunk never
 ;; mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
 (def xa-air-add-scan-def-lbls (sr lbl-map)
-  (if (xa-air-err-p sr) lbl-map (xa-air-add-def-lbls-loop (nth 1 (cdr sr)) lbl-map)))
+  (if (xa-air-err-p sr) lbl-map (xa-air-add-def-lbls-loop (nth 1 (cdr sr)) (nth 0 (cdr sr)) lbl-map)))
 
-;; Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions.
-(def xa-air-add-def-lbls-loop (defs m)
+;; Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions (signatures `sigs`): `xfn_<name>` /
+;; `xclo_<name>`, but a dual-entry worker of an owner with function id `f` gets the lambda pair `xfn_lam_<f>` /
+;; `xclo_lam_f<f>_<f>`, whose closure record (xa-air-emit-lam-clos-loop) gives backtraces and `-g` symbols the owner's
+;; name wherever the chunks place it.
+(def xa-air-add-def-lbls-loop (defs sigs m)
   (cond
     ((null defs) m)
-    ((xa-sb-has-p (nth 0 (car defs)) m) (xa-air-add-def-lbls-loop (cdr defs) m))
+    ((xa-sb-has-p (nth 0 (car defs)) m) (xa-air-add-def-lbls-loop (cdr defs) sigs m))
     (t
-     (let ((n (nth 0 (car defs))))
-       (xa-air-add-def-lbls-loop (cdr defs)
-         (xa-sb-put n (list (cat "xfn_" n) (cat "xclo_" n) (xa-list-len (nth 1 (car defs))) nil) m))))))
+     (let* ((n (nth 0 (car defs)))
+            (o (if (stringp n) (xa-air-lam-owner n) nil))
+            (oe (if (and (stringp o) (equal (xa-air-l-dual-target (xa-sb-get-val o sigs)) n)) (xa-sb-get-val o m) nil))
+            (f (if (pairp oe) (xa-air-l-nth-or-nil oe 3) nil))
+            (k (if (numberp f) (str f) nil)))
+       (xa-air-add-def-lbls-loop (cdr defs) sigs
+         (xa-sb-put n (list (if (null k) (cat "xfn_" n) (cat "xfn_lam_" k))
+                            (if (null k) (cat "xclo_" n) (xa-cat4 "xclo_lam_f" k "_" k))
+                            (xa-list-len (nth 1 (car defs))) nil)
+           m))))))
 
 ;; Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
 (def xa-air-build-data-map-loop (items acc)
@@ -282345,13 +283082,15 @@ lF U2 ^ !lF0 xA8w
 (def xa-air-reg-lifted-lams-loop (funcs fn-lbl-map idx)
   (xa-air-reg-lifted-lams-pfx-loop funcs fn-lbl-map "" idx))
 
-;; Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions.
+;; Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions, and for the functions of
+;; `funs` given a global lambda pair (the dual-entry workers of xa-air-add-def-lbls-loop).
 (def xa-air-emit-lam-clos-loop (funcs fn-lbl-map top-fn funs dacc)
   (if (null funcs)
     dacc
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn)))
-      (if (and (null (xa-sb-get fname funs)) (not (equal fname top-fn)))
+      (if (and (or (null (xa-sb-get fname funs)) (xa-air-lam-pair-p (xa-sb-get-val fname fn-lbl-map)))
+               (not (equal fname top-fn)))
         (let ((hit (xa-sb-get fname fn-lbl-map)))
           (if (null hit)
             (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs dacc)
@@ -282362,6 +283101,10 @@ lF U2 ^ !lF0 xA8w
               (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs
                 (xa-rt-data-bclo clbl flbl arity dacc)))))
         (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs dacc)))))
+
+;; True when label entry `e` (`(fn-label clo-label arity ...)`) carries an unprefixed lambda closure label.
+(def xa-air-lam-pair-p (e)
+  (and (pairp e) (pairp (cdr e)) (stringp (nth 1 e)) (fx> (len (nth 1 e)) 10) (string-eq-at (nth 1 e) 0 "xclo_lam_f")))
 
 ;; Append static closure records for all lifted AIR lambdas onto `cmod`'s data section.
 (def xa-air-emit-lam-clos (funcs fn-lbl-map top-fn cmod)

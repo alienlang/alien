@@ -3482,7 +3482,8 @@ xa_air_l_lower_def(DefItem, St) ->
                 false -> "entry"
             end,
             Sq = xa_air_l_scan_setq_names(Body),
-            S1 = xa_air_l_s1_plan(Fname, Body, Params, RawPnames, Ptys, Sq, IsMain),
+            Root = xa_air_l_dual_root(Fname, xa_air_l_st_fnsigs(St)),
+            S1 = xa_air_l_s1_plan(Root, Body, Params, RawPnames, Ptys, Sq, IsMain),
             Eu0 = xa_air_l_seed_param_env(Params, #{}, #{}),
             Used0 = al_cdr(Eu0),
             St0 = xa_air_l_st_reset_fn(
@@ -3499,7 +3500,7 @@ xa_air_l_lower_def(DefItem, St) ->
                     false -> nil
                 end
             ),
-            St0b = xa_air_l_st_set_opts(St0, xa_air_l_st_pureclop(St0), IsMain, Sq, Fname),
+            St0b = xa_air_l_st_set_opts(St0, xa_air_l_st_pureclop(St0), IsMain, Sq, Root),
             St0a = case (xa_list_len(DefItem) > 13) of
                 true -> xa_air_l_st_set_dbg(St0b, al_nth(13, DefItem));
                 false -> St0b

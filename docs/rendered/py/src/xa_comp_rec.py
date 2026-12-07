@@ -1647,7 +1647,7 @@ def xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps):
     names = tail(ir)
     bottoms = xa_air_l_cw_bot_kinds(names, {})
     eh = cons(elig, hyps)
-    ctx0 = [cands, fn_sigs, {}, {}, bottoms, {}, None, None, {}, {}, eh, {}]
+    ctx0 = [cands, fn_sigs, {}, {}, bottoms, {}, None, None, {}, {}, eh, {}, {}]
     fx = xa_air_l_cw_fix(
         names,
         bottoms,
@@ -1669,6 +1669,7 @@ def xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps):
         ctx1[8],
         ctx1[9],
         eh,
+        {},
         {}
     ]
     if (tail(fx) is None):

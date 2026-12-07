@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; `(f64 e)` returns `e` itself when it is already a float, so it counts as a fresh result only when `e` is surely an
+;; integer: a call of a top-level user definition named like a fixnum builtin (`len`, `fx+`) is not one.
+;; Returns its argument (shadows the builtin `len`).
+(def len (x) x)
+;; Returns its first argument (shadows the builtin `fx+`).
+(def fx+ (a b) a)
+;; `(f64 x)` through the user `len`: x itself.
+(def f-len ((x f64)) -> f64 (f64 (len x)))
+;; `(f64 x)` through the user `fx+`: x itself.
+(def f-fx ((x f64)) -> f64 (f64 (fx+ x 1)))
+;; Squares x (a fresh float).
+(def- sq ((x f64)) -> f64 (f64* x x))
+;; Whether each result is `eq` to its argument, then the values.
+(def main ()
+  (let ((a (sq 1.5)))
+    (list (eq (f-len a) a) (eq (f-fx a) a) (f-len a) (f-fx a))))

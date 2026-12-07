@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 0 structs | 7 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1037,10 +1037,36 @@ pub fn xa_be_a64_build_elf_from_air_opts(forms: Val, caps_str: Val, shk: Val, pr
     ), prof)
 }
 
-/// Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+/// Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
 /// fused parallel pipeline for >=64 definitions.
 // !caps: (!jit !io !try)
-pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
+pub fn xa_be_a64_build_elf_from_cmod(cmod: Val, prof: Val) -> Val {
+    xa_be_a64_build_elf_from_cmod_tgt(xa_be_a64_cmod_with_tgt(cmod), prof)
+}
+
+/// `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
+/// xa-air-l-dual-thin, which expects the x86-64 -O2 inliner only on x86-64) see the ISA being compiled.
+pub fn xa_be_a64_cmod_with_tgt(cmod: Val) -> Val {
+    let mo = xa_cmod_mt_opts(cmod);
+    if (pairp(mo) && (!(nth(0, mo)).is_none())) {
+        cmod
+    } else {
+        xa_cmod_set_cflags(
+            cmod,
+            xa_cflags_with_mt(
+                xa_cmod_cflags(cmod),
+                cons(
+                    xa_tgt_lookup("aarch64-linux"),
+                    (if pairp(mo) { tail(mo) } else { vec![None, None, "", 0, 0] })
+                )
+            )
+        )
+    }
+}
+
+/// Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
+// !caps: (!jit !io !try)
+pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);

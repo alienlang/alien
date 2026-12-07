@@ -3053,7 +3053,8 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
     const useBody0 = (al_truthy(hasPguards) ? hasPguards : (al_truthy(rawP) ? rawP : xaAirLParamsHaveFactsP(params)));
     const selfTgt = (al_truthy(useBody0) ? "body_0" : "entry");
     const sq = xaAirLScanSetqNames(body);
-    const s1 = xaAirLS1Plan(fname, body, params, rawPnames, ptys, sq, isMain);
+    const root = xaAirLDualRoot(fname, xaAirLStFnsigs(st));
+    const s1 = xaAirLS1Plan(root, body, params, rawPnames, ptys, sq, isMain);
     const eu0 = xaAirLSeedParamEnv(params, new Map(), new Map());
     const used0 = tail(eu0);
     const st0 = xaAirLStResetFn(
@@ -3067,7 +3068,7 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
       selfTgt,
       (al_truthy(hasPguards) ? pguards : null)
     );
-    const st0b = xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname);
+    const st0b = xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, root);
     const st0a = ((xaListLen(defItem) > 13n) ? xaAirLStSetDbg(st0b, nth(13n, defItem)) : st0b);
     const stEnt = xaAirLOpenBlk("entry", eparams, null, st0a);
     const prep = (

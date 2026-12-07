@@ -1243,9 +1243,12 @@
          ((fx> argc 1030)
           (xa-air-err "Too many call arguments (max 1030)"))
          (t
-          (xa-air-ok (list 'call-fn (list fn-name retcnt fcaps in-tail want-mv (nth 3 sig) (nth 4 sig)
-                                          (if (fx> (xa-list-len sig) 5) (nth 5 sig) nil)
-                                          (if (and (fx> (xa-list-len sig) 7) (eq (nth 6 sig) 'sacc)) (nth 7 sig) nil))))))))
+          ;; A dual-entry function (xa-air-l-dual-target) is called through its raw worker.
+          (let* ((wn (xa-air-l-dual-target sig))
+                 (s (if (null wn) sig (xa-sb-get-val wn fn-sigs))))
+            (xa-air-ok (list 'call-fn (list (if (null wn) fn-name wn) retcnt fcaps in-tail want-mv (nth 3 s) (nth 4 s)
+                                            (if (fx> (xa-list-len s) 5) (nth 5 s) nil)
+                                            (if (and (fx> (xa-list-len s) 7) (eq (nth 6 s) 'sacc)) (nth 7 s) nil)))))))))
     ;; 2b. Unshadowed boolean/nil constants evaluate as values and trap at runtime with "Not callable"
     ((or (equal fn-name "t") (equal fn-name "nil"))
      (if (fx> argc 1030)

@@ -1882,10 +1882,10 @@ func xaAirLCwRetKindRk(sig any, rk any) any {
 }
 
 // Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
-// rec-fields hyps hyp-track)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
-// `hyp-track` are the parameter kind hypotheses of xa-cwh-solve),
-// where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
-// `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
+// rec-fields hyps hyp-track called)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
+// `hyp-track` are the parameter kind hypotheses of xa-cwh-solve, `called` holds the candidates with a recorded direct
+// call), where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`,
+// and `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 func xaAirLCwCtxSet(ctx any, i any, v any) any {
 	return []any{
 		func() any { if (i == 0) { return v }; return alVecRef(ctx, 0) }(),
@@ -1900,6 +1900,7 @@ func xaAirLCwCtxSet(ctx any, i any, v any) any {
 		func() any { if (i == 9) { return v }; return alVecRef(ctx, 9) }(),
 		func() any { if (i == 10) { return v }; return alVecRef(ctx, 10) }(),
 		func() any { if (i == 11) { return v }; return alVecRef(ctx, 11) }(),
+		func() any { if (i == 12) { return v }; return alVecRef(ctx, 12) }(),
 	}
 }
 
@@ -1920,6 +1921,7 @@ func xaAirLCwCtxSetLogged(ctx any, i any, v any, ev any) any {
 		alVecRef(ctx, 9),
 		alVecRef(ctx, 10),
 		alVecRef(ctx, 11),
+		alVecRef(ctx, 12),
 	}
 }
 
@@ -2856,23 +2858,16 @@ func xaAirLCwAndProofs(pg any, kinds any, old any, acc any) any {
 	}
 }
 
-// Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs and hypotheses.
+// Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
+// guard proofs, marking a candidate called (slot 12).
 func xaAirLCwRecord(nm any, kinds any, ctx0 any) any {
-	ctx := xaCwhNote(nm, kinds, ctx0)
+	ctx1 := xaCwhNote(nm, kinds, ctx0)
+	cs := alVecRef(ctx1, 12)
+	candP := xaSbHasP(nm, alVecRef(ctx1, 0))
+	ctx := func() any { if ((!alTruthy(candP)) || alTruthy(xaSbHasP(nm, cs))) { return ctx1 }; return xaAirLCwCtxSet(ctx1, 12, xaSbPut(nm, true, cs)) }()
 	pg := xaSbGetVal(nm, alVecRef(ctx, 0))
-	if (pg == nil) {
-		if alTruthy(xaCwhEligP(nm, ctx)) {
-			return xaAirLCwCtxSetLogged(ctx, 2, alVecRef(ctx, 2), alCons(alSym("rec"), alCons(nm, kinds)))
-		} else {
-			return ctx
-		}
-	} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 3))) {
-		if (alVecRef(ctx, 7) == nil) {
-			return ctx
-		} else {
-			return xaAirLCwCtxSetLogged(ctx, 2, alVecRef(ctx, 2), alCons(alSym("rec"), alCons(nm, kinds)))
-		}
-	} else {
+	ev := alCons(alSym("rec"), alCons(nm, kinds))
+	if (!(pg == nil)) {
 		return xaAirLCwCtxSetLogged(
 			ctx,
 			2,
@@ -2881,8 +2876,12 @@ func xaAirLCwRecord(nm any, kinds any, ctx0 any) any {
 				xaAirLCwAndProofs(pg, kinds, xaSbGetVal(nm, alVecRef(ctx, 2)), nil),
 				alVecRef(ctx, 2),
 			),
-			alCons(alSym("rec"), alCons(nm, kinds)),
+			ev,
 		)
+	} else if (alTruthy(candP) || alTruthy(xaCwhEligP(nm, ctx))) {
+		return xaAirLCwCtxSetLogged(ctx, 2, alVecRef(ctx, 2), ev)
+	} else {
+		return ctx
 	}
 }
 
@@ -3953,21 +3952,22 @@ func xaAirLRccLambdas(stk any, acc any) any {
 }
 
 // Tail-call map `callee -> (caller-set)` over all definitions; lambda bodies count as the caller "" (never raw).
-func xaAirLRccTailMap(defs any, fnSigs any, acc any) any {
+// A definition in set `skip` is only entered from outside (no tail-call cycle), so its own tail calls are left out.
+func xaAirLRccTailMap(defs any, fnSigs any, skip any, acc any) any {
 	if (defs == nil) {
 		return acc
 	} else {
 		d := alHead(defs)
 		nm := nth(0, d)
 		body := nth(4, d)
-		t1 := xaAirLRccTails(xaAirLRccPushLast(body, nil), fnSigs, map[any]any{})
+		t1 := func() any { if alTruthy(xaSbHasP(nm, skip)) { return nil }; return xaAirLRccTails(xaAirLRccPushLast(body, nil), fnSigs, map[any]any{}) }()
 		acc1 := xaAirLRccAddCallers(
 			func() any { if (t1 == nil) { return nil }; return mapKeys(t1) }(),
 			func() any { if stringp(nm) { return nm }; return "" }(),
 			acc,
 		)
 		lams := xaAirLRccLambdas([]any{body}, nil)
-		return xaAirLRccTailMap(alTail(defs), fnSigs, xaAirLRccLamTails(lams, fnSigs, acc1))
+		return xaAirLRccTailMap(alTail(defs), fnSigs, skip, xaAirLRccLamTails(lams, fnSigs, acc1))
 	}
 }
 
@@ -4175,6 +4175,7 @@ func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 					pairp(rg) &&
 					(alTail(rg) == nil) &&
 					alEqual(alHead(rg), "f64") &&
+					(!(alTruthy(xaAirLDualNorawP(nm, ctx)))) &&
 					(!(alTruthy(xaAirLRccBodyBadP(nth(4, d))))))
 			},
 		)
@@ -4757,7 +4758,7 @@ func xaAirLRccApply(defs any, ctx any, fcap any, fnSigs any) any {
 			return rset0
 		} else {
 			return xaAirLRccRetFix(
-				xaAirLRccTailMap(defs, fnSigs, map[any]any{}),
+				xaAirLRccTailMap(defs, fnSigs, xaAirLDualSkip(ctx), map[any]any{}),
 				rset0,
 				alWrap((alLen(rset0) + 2)),
 			)
@@ -4838,45 +4839,35 @@ func xaAirLCwAnyRetguardP(defs any, tfn any) any {
 	}
 }
 
-// Closed-world guard elision over resolved `(fn-sigs defs)`: disabled under `--trace` and `--no-typecheck`.
+// Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 func xaAirLCwApply(sd any, cmod any, tfn any) any {
 	fnSigs := nth(0, sd)
 	defs := nth(1, sd)
 	if ((!(xaCmodTraceFn(cmod) == nil)) || alTruthy(xaCmodNoTypecheckP(cmod))) {
 		return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
 	} else {
-		cands := xaAirLCwCands(
-			defs,
-			xaCmodXcmlocals(cmod),
-			xaAirLCwExportSet(xaCmodXcmexports(cmod), map[any]any{}),
-			tfn,
-			map[any]any{},
-		)
+		locals := xaCmodXcmlocals(cmod)
+		exports := xaAirLCwExportSet(xaCmodXcmexports(cmod), map[any]any{})
+		cands0 := xaAirLCwCands(defs, locals, exports, tfn, map[any]any{})
+		dset := func() any { if alTruthy(xaAirLDualOnP(cmod)) { return xaAirLDualCands(defs, locals, exports, fnSigs, cmod, tfn, cands0, map[any]any{}) }; return map[any]any{} }()
+		cands := xaAirLDualMerge(mapKeys(dset), dset, cands0)
 		if ((alLen(cands) == 0) && (!(alTruthy(xaAirLCwAnyRetguardP(defs, tfn))))) {
 			return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
 		} else {
 			sqs := xaAirLCwSetqSets(defs, nil)
-			sr := xaCwhSolve(
-				defs,
-				sqs,
-				cands,
-				fnSigs,
-				xaCwhElig(
-					defs,
-					xaCmodXcmlocals(cmod),
-					xaAirLCwExportSet(xaCmodXcmexports(cmod), map[any]any{}),
-					tfn,
-					map[any]any{},
-				),
-			)
-			return []any{
-				xaAirLRccApply(defs, alHead(sr), xaAirLRccFpCap(cmod), fnSigs),
-				xaCwhApplyDefs(
-					xaAirLCwRewriteDefs(defs, alHead(sr), alTail(sr), cmod, tfn, nil),
-					sqs,
-					alVecRef(alHead(sr), 10),
-					nil,
-				),
+			sr := xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, map[any]any{}))
+			if (alLen(dset) > 0) {
+				return xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn)
+			} else {
+				return []any{
+					xaAirLRccApply(defs, alHead(sr), xaAirLRccFpCap(cmod), fnSigs),
+					xaCwhApplyDefs(
+						xaAirLCwRewriteDefs(defs, alHead(sr), alTail(sr), cmod, tfn, nil),
+						sqs,
+						alVecRef(alHead(sr), 10),
+						nil,
+					),
+				}
 			}
 		}
 	}

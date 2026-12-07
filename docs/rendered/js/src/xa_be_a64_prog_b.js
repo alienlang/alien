@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 125 fns, 0 structs | 7 effectful]
+// [Alien pure view (js) | 127 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1089,11 +1089,36 @@ function xaBeA64BuildElfFromAirOpts(forms, capsStr, shk, prof, pure, o2, contrac
 }
 
 /**
- * Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+ * Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
  * fused parallel pipeline for >=64 definitions.
  */
 /** @caps (!jit !io !try) */
-function xaBeA64BuildElfFromCmod(cmod0, prof) {
+function xaBeA64BuildElfFromCmod(cmod, prof) {
+  return xaBeA64BuildElfFromCmodTgt(xaBeA64CmodWithTgt(cmod), prof);
+}
+
+/**
+ * `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
+ * xa-air-l-dual-thin, which expects the x86-64 -O2 inliner only on x86-64) see the ISA being compiled.
+ */
+function xaBeA64CmodWithTgt(cmod) {
+  const mo = xaCmodMtOpts(cmod);
+  if ((pairp(mo) && (!(nth(0n, mo) === null)))) {
+    return cmod;
+  } else {
+    return xaCmodSetCflags(
+      cmod,
+      xaCflagsWithMt(
+        xaCmodCflags(cmod),
+        cons(xaTgtLookup("aarch64-linux"), (pairp(mo) ? tail(mo) : [null, null, "", 0n, 0n]))
+      )
+    );
+  }
+}
+
+/** Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target. */
+/** @caps (!jit !io !try) */
+function xaBeA64BuildElfFromCmodTgt(cmod0, prof) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);

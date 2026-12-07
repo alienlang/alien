@@ -2839,7 +2839,8 @@ def xa_air_l_lower_def(def_item, st):
         )
         self_tgt = ("body_0" if al_truthy(use_body0) else "entry")
         sq = xa_air_l_scan_setq_names(body)
-        s1 = xa_air_l_s1_plan(fname, body, params, raw_pnames, ptys, sq, is_main)
+        root = xa_air_l_dual_root(fname, xa_air_l_st_fnsigs(st))
+        s1 = xa_air_l_s1_plan(root, body, params, raw_pnames, ptys, sq, is_main)
         eu0 = xa_air_l_seed_param_env(params, {}, {})
         used0 = tail(eu0)
         st0 = xa_air_l_st_reset_fn(
@@ -2853,7 +2854,7 @@ def xa_air_l_lower_def(def_item, st):
             self_tgt,
             (pguards if al_truthy(has_pguards) else None)
         )
-        st0b = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, fname)
+        st0b = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, root)
         st0a = (xa_air_l_st_set_dbg(st0b, nth(13, def_item)) if (xa_list_len(def_item) > 13) else st0b)
         st_ent = xa_air_l_open_blk("entry", eparams, None, st0a)
         prep = (
