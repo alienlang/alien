@@ -6,29 +6,29 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#f0f6fc">MVC M3: Form POST Create (req/s)</text>
   <text x="16.0" y="39.0" font-size="10" fill="#94a3b8">AEAD + CSRF + DB commit · Higher is better</text>
   <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#f0f6fc">AlienMVC</text>
-  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">9.1k/s</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">6.1k/s</text>
   <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="63.5" width="53.4" height="9.5" rx="3" fill="#2dd4bf"/>
+  <rect x="16.0" y="63.5" width="45.1" height="9.5" rx="3" fill="#2dd4bf"/>
   <text x="16.0" y="86.0" font-size="10.6" font-weight="700" fill="#f0f6fc">Raw AlienWeb</text>
-  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">21.1k/s</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">16.5k/s</text>
   <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="91.5" width="123.6" height="9.5" rx="3" fill="#5eead4"/>
+  <rect x="16.0" y="91.5" width="121.4" height="9.5" rx="3" fill="#5eead4"/>
   <text x="16.0" y="114.0" font-size="10.6" font-weight="600" fill="#94a3b8">Go 1.27</text>
-  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">60.3k/s</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">48.1k/s</text>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#38bdf8"/>
   <text x="16.0" y="142.0" font-size="10.6" font-weight="600" fill="#94a3b8">Bun 1.3</text>
-  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">14.5k/s</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">10.4k/s</text>
   <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="147.5" width="85.1" height="9.5" rx="3" fill="#f59e0b"/>
+  <rect x="16.0" y="147.5" width="76.6" height="9.5" rx="3" fill="#f59e0b"/>
   <text x="16.0" y="170.0" font-size="10.6" font-weight="600" fill="#94a3b8">Node.js v24</text>
-  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">11.1k/s</text>
+  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">10.9k/s</text>
   <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="175.5" width="65.2" height="9.5" rx="3" fill="#4ade80"/>
+  <rect x="16.0" y="175.5" width="80.3" height="9.5" rx="3" fill="#4ade80"/>
   <text x="16.0" y="198.0" font-size="10.6" font-weight="600" fill="#94a3b8">Python 3.9</text>
-  <text x="370.0" y="198.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">10.8k/s</text>
+  <text x="370.0" y="198.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">10.2k/s</text>
   <rect x="16.0" y="203.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="203.5" width="63.3" height="9.5" rx="3" fill="#818cf8"/>
+  <rect x="16.0" y="203.5" width="75.2" height="9.5" rx="3" fill="#818cf8"/>
   <rect x="16.0" y="228.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
-  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">AlienMVC 9.1k/s · Raw 21.1k/s · Go 60.3k/s</text>
+  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">AlienMVC 6.1k/s · Raw 16.5k/s · Go 48.1k/s</text>
 </svg>
