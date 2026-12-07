@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 14 structs | 85 effectful]
+// [Alien pure view (go) | 154 fns, 14 structs | 86 effectful]
 // effects: spawn=11
 package acr_raft
 
@@ -1435,26 +1435,51 @@ func proxyShutdown(store AlPid[rs.Raftstoremsg], back AlPid[RaftRouterMsg], tok 
 	return alSym("done")
 }
 
+// Discard stale NodeTick messages queued while a replica was blocked on synchronous disk I/O
+// so a slow fsync cannot trigger an immediate burst of election ticks right after returning.
+// local
+// !caps: !actors
+func drainStaleTicks(rem int64) bool {
+	if (rem <= 0) {
+		return true
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return true
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if _, ok := __xar_m.(NodeTick); ok {
+				return drainStaleTicks(alWrap((rem - 1)))
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
 // Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages.
 // local
 // !caps: !actors
 func awaitNodeStore(tok int64) rs.Raftstorereply {
-	__xar_msg := alRecvTimeout(10000) // recv-match
-	if __xar_msg == nil {
-		return rs.storeack(nil, "store reply timeout")
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(NodeStoreDone); ok {
-			t0 := __xar_v.Tok
-			_ = t0
-			rep := __xar_v.Rep
-			_ = rep
-			if (t0 == tok) {
-				return rep
+	rep := func() any {
+		__xar_msg := alRecvTimeout(10000) // recv-match
+		if __xar_msg == nil {
+			return rs.storeack(nil, "store reply timeout")
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(NodeStoreDone); ok {
+				t0 := __xar_v.Tok
+				_ = t0
+				rep := __xar_v.Rep
+				_ = rep
+				if (t0 == tok) {
+					return rep
+				}
 			}
+			return nil
 		}
-		panic("non-exhaustive")
-	}
+	}()
+	drainStaleTicks(256)
+	return rep
 }
 
 // Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout).

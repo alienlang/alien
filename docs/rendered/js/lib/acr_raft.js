@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 153 fns, 14 structs | 85 effectful]
+// [Alien pure view (js) | 154 fns, 14 structs | 86 effectful]
 // effects: spawn=11
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1080,24 +1080,51 @@ function acr_raft__proxyShutdown(store, back, tok) {
   return sym("done");
 }
 
+/**
+ * Discard stale NodeTick messages queued while a replica was blocked on synchronous disk I/O
+ * so a slow fsync cannot trigger an immediate burst of election ticks right after returning.
+ */
+// local
+/** @param {bigint} rem @caps !actors @returns {boolean} */
+function acr_raft__drainStaleTicks(rem) {
+  if ((rem <= 0n)) {
+    return true;
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return true;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__NodeTick")) {
+        return acr_raft__drainStaleTicks(al_wrap((rem - 1n)));
+      }
+      return null;
+    }
+  }
+}
+
 /** Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages. */
 // local
 /** @param {bigint} tok @caps !actors @returns {rs.Raftstorereply} */
 function acr_raft__awaitNodeStore(tok) {
-  const __xar_msg = recvTimeout(10000n); // recv-match
-  if (__xar_msg === null) {
-    return rs.storeack(null, "store reply timeout");
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__NodeStoreDone")) {
-      const t0 = __xar_m.tok;
-      const rep = __xar_m.rep;
-      if ((t0 === tok)) {
-        return rep;
+  const rep = (() => {
+    const __xar_msg = recvTimeout(10000n); // recv-match
+    if (__xar_msg === null) {
+      return rs.storeack(null, "store reply timeout");
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__NodeStoreDone")) {
+        const t0 = __xar_m.tok;
+        const rep = __xar_m.rep;
+        if ((t0 === tok)) {
+          return rep;
+        }
       }
+      return null;
     }
-    return null;
-  }
+  })();
+  acr_raft__drainStaleTicks(256n);
+  return rep;
 }
 
 /** Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout). */
