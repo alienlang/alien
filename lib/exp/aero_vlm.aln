@@ -122,83 +122,86 @@
         (lattice (panel g (fx* 12 i) w lo hi (strip-center s ns) (f64* inv (f64+ j 0.25)) (f64* inv (f64+ j 0.75)) sweep dih)
           w ns nc (fx+ i 1) n sweep dih))))
 
-  ;; Semi-infinite leg extending downstream in +x. Guard both the core and the endpoint norm.
-  (def- leg ((rx f64) (ry f64) (rz f64) (core2 f64) (rl f64)) -> f64
-    (f64/ (f64+ 1.0 (f64/ rx (if (f64> (sq rl) core2) rl (f64sqrt core2))))
-      (f64+ core2 (f64+ (sq ry) (sq rz)))))
+  ;; Semi-infinite leg extending downstream in +x, inline to eliminate call overhead in horseshoe assembly.
+  (defmacro leg-m (rx ry rz core2 core-r rl)
+    `(f64/ (f64+ 1.0 (f64/ ,rx (if (f64> (sq ,rl) ,core2) ,rl ,core-r)))
+       (f64+ ,core2 (f64+ (sq ,ry) (sq ,rz)))))
 
-  ;; Unit-circulation finite bound segment plus its two semi-infinite trailing legs (B downstream, A upstream).
-  (def- horseshoe ((g f64-vec) (j i64) (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64) (core2 f64)) -> f64
-    (let* ((ax (v g j)) (ay (v g (fx+ j 1))) (az (v g (fx+ j 2))) (bx (v g (fx+ j 3))) (by (v g (fx+ j 4))) (bz (v g (fx+ j 5)))
-           (ux (f64- px ax)) (uy (f64- py ay)) (uz (f64- pz az)) (vx (f64- px bx)) (vy (f64- py by)) (vz (f64- pz bz))
-           (dx (f64- bx ax)) (dy (f64- by ay)) (dz (f64- bz az))
-           (x (cross uy uz vy vz)) (y (cross uz ux vz vx)) (z (cross ux uy vx vy))
-           (l1 (norm ux uy uz)) (l2 (norm vx vy vz))
-           (a (if (f64> (sq l1) core2) l1 (f64sqrt core2))) (b (if (f64> (sq l2) core2) l2 (f64sqrt core2)))
-           (den (f64+ (dot x y z x y z) (f64* core2 (dot dx dy dz dx dy dz))))
-           (bound (f64/ (f64- (f64/ (dot dx dy dz ux uy uz) a) (f64/ (dot dx dy dz vx vy vz) b)) den))
-           (la (leg ux uy uz core2 l1)) (lb (leg vx vy vz core2 l2)))
-      (f64* 0.07957747154594767 (f64+ (f64* (dot x y z nx ny nz) bound)
-        (f64- (f64* lb (cross nz ny vz vy)) (f64* la (cross nz ny uz uy)))))))
-
-  ;; Assemble one row of the force-normal AIC matrix and both RHS columns.
-  (def- aic-row ((g f64-vec) (a !f64-vec) (j i64) (n i64) (row i64) (x f64) (y f64) (z f64)
-                 (nx f64) (ny f64) (nz f64) (ca f64) (sa f64) (core2 f64)) -> !f64-vec
-    (if (fx= j n)
-      (let (((b !f64-vec) (f64-vec-set a (fx+ row n) (f64- 0.0 (f64+ (f64* ca nx) (f64* sa nz))))))
-        (f64-vec-set b (fx+ row (fx+ n 1)) (f64- (f64* sa nx) (f64* ca nz))))
-      (aic-row g (f64-vec-set a (fx+ row j) (horseshoe g (fx* j 12) x y z nx ny nz core2))
-        (fx+ j 1) n row x y z nx ny nz ca sa core2)))
+  ;; Fill one AIC row using 6 int/ptr + 6 f64 register args (zero float boxing, RHS written once in aic).
+  (def- aic-row ((g f64-vec) (a !f64-vec) (cc f64-vec) (j i64) (n i64) (row i64)
+                 (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> !f64-vec
+    (if (fx>= j n) a
+      (let* ((core2 (v cc 0)) (core-r (v cc 1))
+             (k (fx* j 12)) (ax (v g k)) (ay (v g (fx+ k 1))) (az (v g (fx+ k 2)))
+             (bx (v g (fx+ k 3))) (by (v g (fx+ k 4))) (bz (v g (fx+ k 5)))
+             (ux (f64- px ax)) (uy (f64- py ay)) (uz (f64- pz az))
+             (vx (f64- px bx)) (vy (f64- py by)) (vz (f64- pz bz))
+             (dx (f64- bx ax)) (dy (f64- by ay)) (dz (f64- bz az))
+             (x (cross uy uz vy vz)) (y (cross uz ux vz vx)) (z (cross ux uy vx vy))
+             (l1 (norm ux uy uz)) (l2 (norm vx vy vz))
+             (aa (if (f64> (sq l1) core2) l1 core-r)) (bb (if (f64> (sq l2) core2) l2 core-r))
+             (den (f64+ (dot x y z x y z) (f64* core2 (dot dx dy dz dx dy dz))))
+             (bound (f64/ (f64- (f64/ (dot dx dy dz ux uy uz) aa) (f64/ (dot dx dy dz vx vy vz) bb)) den))
+             (la (leg-m ux uy uz core2 core-r l1)) (lb (leg-m vx vy vz core2 core-r l2))
+             (val (f64* 0.07957747154594767 (f64+ (f64* (dot x y z nx ny nz) bound)
+                    (f64- (f64* lb (cross nz ny vz vy)) (f64* la (cross nz ny uz uy)))))))
+        (aic-row g (f64-vec-set a (fx+ row j) val) cc (fx+ j 1) n row px py pz nx ny nz))))
 
   ;; Build the square system once so the incidence derivative uses the same factorization as circulation.
-  (def- aic ((g f64-vec) (a !f64-vec) (i i64) (n i64) (ca f64) (sa f64) (core2 f64)) -> !f64-vec
-    (if (fx= i n) a
-      (let* ((k (fx* i 12)) (row (fx* i (fx+ n 2))))
-        (aic g (aic-row g a 0 n row (v g (fx+ k 6)) (v g (fx+ k 7)) (v g (fx+ k 8))
-                 (v g (fx+ k 9)) (v g (fx+ k 10)) (v g (fx+ k 11)) ca sa core2)
-          (fx+ i 1) n ca sa core2))))
+  (def- aic ((g f64-vec) (a !f64-vec) (cc f64-vec) (i i64) (n i64) (ca f64) (sa f64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((k (fx* i 12)) (row (fx* i (fx+ n 2)))
+             (nx (v g (fx+ k 9))) (ny (v g (fx+ k 10))) (nz (v g (fx+ k 11)))
+             ((a1 !f64-vec) (aic-row g a cc 0 n row (v g (fx+ k 6)) (v g (fx+ k 7)) (v g (fx+ k 8)) nx ny nz))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ row n) (f64- 0.0 (f64+ (f64* ca nx) (f64* sa nz)))))
+             ((a3 !f64-vec) (f64-vec-set a2 (fx+ row (fx+ n 1)) (f64- (f64* sa nx) (f64* ca nz)))))
+        (aic g a3 cc (fx+ i 1) n ca sa))))
 
-  ;; Velocity on the Trefftz plane from the pair of trailing filaments of each horseshoe.
-  (def- wake ((g f64-vec) (s f64-vec) (i i64) (n i64) (y f64) (z f64) (core2 f64) (wy f64) (wz f64))
-    -> (values f64 f64)
-    (if (fx= i n) (values (f64* 0.15915494309189535 wy) (f64* 0.15915494309189535 wz))
+  ;; Velocity on the Trefftz plane written into a reused 4-lane buffer (zero boxed values tuples).
+  (def- wake! ((g f64-vec) (s f64-vec) (out !f64-vec) (i i64) (n i64)
+               (y f64) (z f64) (core2 f64) (wy f64) (wz f64)) -> !f64-vec
+    (if (fx>= i n)
+      (f64-vec-set (f64-vec-set out 0 (f64* 0.15915494309189535 wy)) 1 (f64* 0.15915494309189535 wz))
       (let* ((k (fx* i 12)) (ay (f64- y (v g (fx+ k 1)))) (az (f64- z (v g (fx+ k 2))))
-             (by (f64- y (v g (fx+ k 4)))) (bz (f64- z (v g (fx+ k 5)))) (gamma (v s (fx* i 2)))
+             (by (f64- y (v g (fx+ k 4)))) (bz (f64- z (v g (fx+ k 5)))) (gamma (v s (fxshl i 1)))
              (a (f64/ gamma (f64+ core2 (f64+ (sq ay) (sq az))))) (b (f64/ gamma (f64+ core2 (f64+ (sq by) (sq bz))))))
-        (wake g s (fx+ i 1) n y z core2 (f64+ wy (cross a b bz az)) (f64+ wz (cross b a ay by))))))
+        (wake! g s out (fx+ i 1) n y z core2 (f64+ wy (cross a b bz az)) (f64+ wz (cross b a ay by))))))
 
   ;; Sum the two circulation right-hand sides over all chordwise panels in a strip.
   (def- strip-gamma ((s f64-vec) (i i64) (end i64) (sum f64)) -> f64
-    (if (fx= i end) sum (strip-gamma s (fx+ i 1) end (f64+ sum (v s (fx* i 2))))))
+    (if (fx>= i end) sum (strip-gamma s (fx+ i 1) end (f64+ sum (v s (fxshl i 1))))))
 
-  ;; Interpolate the straight bound segment at the cosine-angle center for the Trefftz force integral.
-  (def- trefftz-strip ((g f64-vec) (s f64-vec) (i i64) (end i64) (n i64) (tau f64) (core2 f64) (drag f64) (ws f64)) -> (values f64 f64)
-    (if (fx= i end) (values drag ws)
+  ;; Interpolate the straight bound segment at the cosine-angle center, reusing out[0..1] for wake and [2..3] for sums.
+  (def- trefftz-strip! ((g f64-vec) (s f64-vec) (out !f64-vec) (i i64) (end i64) (n i64)
+                        (tau f64) (core2 f64) (drag f64) (ws f64)) -> !f64-vec
+    (if (fx>= i end) (f64-vec-set (f64-vec-set out 2 drag) 3 ws)
       (let* ((k (fx* i 12)) (ay (v g (fx+ k 1))) (az (v g (fx+ k 2))) (by (v g (fx+ k 4))) (bz (v g (fx+ k 5)))
-             (dy (f64- by ay)) (dz (f64- bz az)) (gamma (v s (fx* i 2))))
-        (bind (wy wz) (wake g s 0 n (f64+ ay (f64* tau dy)) (f64+ az (f64* tau dz)) core2 0.0 0.0)
-          (trefftz-strip g s (fx+ i 1) end n tau core2 (f64+ drag (f64* gamma (cross wy wz dy dz))) (f64+ ws wz))))))
+             (dy (f64- by ay)) (dz (f64- bz az)) (gamma (v s (fxshl i 1)))
+             ((o1 !f64-vec) (wake! g s out 0 n (f64+ ay (f64* tau dy)) (f64+ az (f64* tau dz)) core2 0.0 0.0))
+             (wy (v o1 0)) (wz (v o1 1)))
+        (trefftz-strip! g s o1 (fx+ i 1) end n tau core2 (f64+ drag (f64* gamma (cross wy wz dy dz))) (f64+ ws wz)))))
 
   ;; Reduce span strips and expose sectional lift and mean Trefftz downwash for independent checks.
   (def- strips ((g f64-vec) (s f64-vec) (w AeroWing) (nc i64) (ns i64) (i i64) (core2 f64) (d f64)
-                (cl !f64-vec) (wash !f64-vec)) -> (values f64 f64-vec f64-vec)
-    (if (fx= i ns) (values d cl wash)
+                (cl !f64-vec) (wash !f64-vec) (tmp !f64-vec)) -> (values f64 f64-vec f64-vec)
+    (if (fx>= i ns) (values d cl wash)
       (let* ((y (strip-center i ns)) (c (chord w y)) (a (station i ns)) (b (station (fx+ i 1) ns))
-             (tau (f64/ (f64- y a) (f64- b a))) (lo (fx* i nc)) (hi (fx+ lo nc)) (sum (strip-gamma s lo hi 0.0)))
-        (bind (drag ws) (trefftz-strip g s lo hi (fx* ns nc) tau core2 0.0 0.0)
-          (strips g s w nc ns (fx+ i 1) core2 (f64+ d drag) (f64-vec-set cl i (f64/ (f64* 2.0 sum) c))
-            (f64-vec-set wash i (f64/ ws (f64 nc))))))))
+             (tau (f64/ (f64- y a) (f64- b a))) (lo (fx* i nc)) (hi (fx+ lo nc)) (sum (strip-gamma s lo hi 0.0))
+             ((t1 !f64-vec) (trefftz-strip! g s tmp lo hi (fx* ns nc) tau core2 0.0 0.0))
+             (drag (v t1 2)) (ws (v t1 3)))
+        (strips g s w nc ns (fx+ i 1) core2 (f64+ d drag) (f64-vec-set cl i (f64/ (f64* 2.0 sum) c))
+          (f64-vec-set wash i (f64/ ws (f64 nc))) t1))))
 
   ;; Kutta-Joukowski force and moments of the bound segments, plus their analytic incidence derivatives.
   (def- forces ((g f64-vec) (s f64-vec) (i i64) (n i64) (rootref f64) (ca f64) (sa f64)
                 (cl f64) (cm f64) (roll f64) (cla f64) (cma f64) (circ !f64-vec))
     -> (values f64 f64 f64 f64 f64 f64-vec)
-    (if (fx= i n) (values cl cm roll cla cma circ)
+    (if (fx>= i n) (values cl cm roll cla cma circ)
       (let* ((k (fx* i 12)) (ax (v g k)) (ay (v g (fx+ k 1))) (az (v g (fx+ k 2)))
              (bx (v g (fx+ k 3))) (by (v g (fx+ k 4))) (bz (v g (fx+ k 5)))
              (dy (f64- by ay)) (dx (f64- bx ax)) (dz (f64- bz az))
              (x (f64- (f64* 0.5 (f64+ ax bx)) rootref)) (y (f64* 0.5 (f64+ ay by))) (z (f64* 0.5 (f64+ az bz)))
-             (gamma (v s (fx* i 2))) (da (v s (fx+ (fx* i 2) 1)))
+             (gamma (v s (fxshl i 1))) (da (v s (fx+ (fxshl i 1) 1)))
              (m0 (f64* (f64- 0.0 dy) (f64+ (f64* z sa) (f64* x ca))))
              (m1 (f64* dy (f64- (f64* x sa) (f64* z ca))))
              (r0 (f64- (f64* y (f64* ca dy)) (f64* z (f64- (f64* sa dx) (f64* ca dz))))))
@@ -210,7 +213,7 @@
   (def- reduce-wing ((w AeroWing) (g f64-vec) (s f64-vec) (ns i64) (nc i64) (ca f64) (sa f64) (core2 f64))
     -> (r/Result AeroVlm str)
     (bind (area mac) (reference w)
-      (bind (d lift ws) (strips g s w nc ns 0 core2 0.0 (f64-vec-make ns 0.0) (f64-vec-make ns 0.0))
+      (bind (d lift ws) (strips g s w nc ns 0 core2 0.0 (f64-vec-make ns 0.0) (f64-vec-make ns 0.0) (f64-vec-make 4 0.0))
         (let* ((b (aerowing-span w)) (ar (f64/ (sq b) area)) (scale (f64/ 2.0 area)) (n (fx* ns nc)))
           (bind (l cm roll la ma circ) (forces g s 0 n (f64* 0.25 (aerowing-root w)) ca sa
                                          0.0 0.0 0.0 0.0 0.0 (f64-vec-make n 0.0))
@@ -236,8 +239,10 @@
                  (sweep (f64/ (m/sin (aerowing-sweep w)) (m/cos (aerowing-sweep w))))
                  (dih (f64/ (m/sin (aerowing-dihedral w)) (m/cos (aerowing-dihedral w))))
                  (g (lattice (f64-vec-make (fx* n 12) 0.0) w ns nc 0 n sweep dih))
-                 (ca (m/cos alpha)) (sa (m/sin alpha)) (core2 (sq (f64* core (aerowing-root w))))
-                 ((a0 !f64-vec) (aic g (f64-vec-make (fx* n (fx+ n 2)) 0.0) 0 n ca sa core2)))
+                 (ca (f64* 1.0 (m/cos alpha))) (sa (f64* 1.0 (m/sin alpha)))
+                 (core2 (sq (f64* core (aerowing-root w)))) (core-r (f64sqrt core2))
+                 (cc (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 core2) 1 core-r))
+                 ((a0 !f64-vec) (aic g (f64-vec-make (fx* n (fx+ n 2)) 0.0) cc 0 n ca sa)))
             (match (p/aero-dense-solve a0 n 2 lim)
               ((r/Err why) (r/Err why)) ((r/Ok x) (reduce-wing w g x ns nc ca sa core2))))))))
 
