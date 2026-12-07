@@ -2737,6 +2737,10 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/echem_battery/alien_arm.aln",
+        "bench/echem_battery/run.aln",
+        "bench/power_grid/alien_arm.aln",
+        "bench/power_grid/run.aln",
         "bench/astro_ephem/alien_arm.aln",
         "bench/astro_ephem/run.aln",
         "bench/rf_network/alien_arm.aln",
@@ -2769,6 +2773,8 @@ xrt_fmt_check_bench_files() ->
         "bench/sat/maxsat_alien.aln",
         "bench/specfn/alien_arm.aln",
         "bench/specfn/run.aln",
+        "bench/seis_ray/alien_arm.aln",
+        "bench/seis_ray/run.aln",
         "bench/quad_nd/alien_arm.aln",
         "bench/quad_nd/run.aln",
         "bench/pcloud/alien_arm.aln",
@@ -2932,6 +2938,8 @@ xrt_fmt_check_bench_files() ->
         "bench/nbody/run.aln",
         "bench/md_thermo/alien_arm.aln",
         "bench/md_thermo/run.aln",
+        "bench/chem_kinetics/alien_arm.aln",
+        "bench/chem_kinetics/run.aln",
         "bench/cheb/alien_arm.aln",
         "bench/cheb/run.aln",
         "bench/ann/alien_arm.aln",
@@ -2964,6 +2972,12 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_echem_battery_test.aln",
+        "tests/exp_echem_battery_edge_test.aln",
+        "tests/exp_echem_battery_review_test.aln",
+        "tests/exp_power_grid_test.aln",
+        "tests/exp_power_grid_edge_test.aln",
+        "tests/exp_power_grid_review_test.aln",
         "tests/exp_astro_ephem_test.aln",
         "tests/exp_astro_ephem_edge_test.aln",
         "tests/exp_rf_network_test.aln",
@@ -2998,6 +3012,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_tomo_radon_review_test.aln",
         "tests/exp_specfn_test.aln",
         "tests/exp_specfn_edge_test.aln",
+        "tests/exp_seis_ray_test.aln",
+        "tests/exp_seis_ray_edge_test.aln",
         "tests/exp_pcloud_icp_test.aln",
         "tests/exp_pcloud_icp_edge_test.aln",
         "tests/exp_pcloud_scaling_test.aln",
@@ -3273,6 +3289,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_md_thermo_test.aln",
         "tests/exp_md_thermo_edge_test.aln",
         "tests/exp_md_thermo_review_test.aln",
+        "tests/exp_chem_kinetics_test.aln",
+        "tests/exp_chem_kinetics_edge_test.aln",
+        "tests/exp_chem_kinetics_review_test.aln",
         "tests/exp_ann_test.aln",
         "tests/exp_ann_edge_test.aln",
         "tests/exp_binfmt_test.aln",
@@ -4113,6 +4132,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
         xrt_cmd_job(
+            "exp-echem-battery-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["echem_battery"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-sph-xpbd-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sph_xpbd"]),
@@ -4140,6 +4167,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-rf-network-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["rf_network"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-power-grid-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["power_grid"]),
             EnvS,
             Wd,
             nil
@@ -4481,9 +4516,9 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
-            "exp-struct-frame-test",
+            "exp-struct-frame-seis-ray-test",
             "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["struct_frame"]),
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["struct_frame", "seis_ray"]),
             EnvS,
             Wd,
             nil
@@ -4532,6 +4567,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-md-thermo-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["md_thermo"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-chem-kinetics-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["chem_kinetics"]),
             EnvS,
             Wd,
             nil

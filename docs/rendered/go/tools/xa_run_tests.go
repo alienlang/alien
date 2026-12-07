@@ -2867,6 +2867,10 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/echem_battery/alien_arm.aln",
+		"bench/echem_battery/run.aln",
+		"bench/power_grid/alien_arm.aln",
+		"bench/power_grid/run.aln",
 		"bench/astro_ephem/alien_arm.aln",
 		"bench/astro_ephem/run.aln",
 		"bench/rf_network/alien_arm.aln",
@@ -2899,6 +2903,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/sat/maxsat_alien.aln",
 		"bench/specfn/alien_arm.aln",
 		"bench/specfn/run.aln",
+		"bench/seis_ray/alien_arm.aln",
+		"bench/seis_ray/run.aln",
 		"bench/quad_nd/alien_arm.aln",
 		"bench/quad_nd/run.aln",
 		"bench/pcloud/alien_arm.aln",
@@ -3062,6 +3068,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/nbody/run.aln",
 		"bench/md_thermo/alien_arm.aln",
 		"bench/md_thermo/run.aln",
+		"bench/chem_kinetics/alien_arm.aln",
+		"bench/chem_kinetics/run.aln",
 		"bench/cheb/alien_arm.aln",
 		"bench/cheb/run.aln",
 		"bench/ann/alien_arm.aln",
@@ -3095,6 +3103,12 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_echem_battery_test.aln",
+		"tests/exp_echem_battery_edge_test.aln",
+		"tests/exp_echem_battery_review_test.aln",
+		"tests/exp_power_grid_test.aln",
+		"tests/exp_power_grid_edge_test.aln",
+		"tests/exp_power_grid_review_test.aln",
 		"tests/exp_astro_ephem_test.aln",
 		"tests/exp_astro_ephem_edge_test.aln",
 		"tests/exp_rf_network_test.aln",
@@ -3129,6 +3143,8 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_tomo_radon_review_test.aln",
 		"tests/exp_specfn_test.aln",
 		"tests/exp_specfn_edge_test.aln",
+		"tests/exp_seis_ray_test.aln",
+		"tests/exp_seis_ray_edge_test.aln",
 		"tests/exp_pcloud_icp_test.aln",
 		"tests/exp_pcloud_icp_edge_test.aln",
 		"tests/exp_pcloud_scaling_test.aln",
@@ -3404,6 +3420,9 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_md_thermo_test.aln",
 		"tests/exp_md_thermo_edge_test.aln",
 		"tests/exp_md_thermo_review_test.aln",
+		"tests/exp_chem_kinetics_test.aln",
+		"tests/exp_chem_kinetics_edge_test.aln",
+		"tests/exp_chem_kinetics_review_test.aln",
 		"tests/exp_ann_test.aln",
 		"tests/exp_ann_edge_test.aln",
 		"tests/exp_binfmt_test.aln",
@@ -4256,6 +4275,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
 		xrtCmdJob(
+			"exp-echem-battery-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"echem_battery"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-sph-xpbd-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"sph_xpbd"}),
@@ -4283,6 +4310,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-rf-network-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"rf_network"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-power-grid-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"power_grid"}),
 			envS,
 			wd,
 			nil,
@@ -4624,9 +4659,9 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
-			"exp-struct-frame-test",
+			"exp-struct-frame-seis-ray-test",
 			"",
-			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"struct_frame"}),
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"struct_frame", "seis_ray"}),
 			envS,
 			wd,
 			nil,
@@ -4675,6 +4710,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-md-thermo-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"md_thermo"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-chem-kinetics-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"chem_kinetics"}),
 			envS,
 			wd,
 			nil,

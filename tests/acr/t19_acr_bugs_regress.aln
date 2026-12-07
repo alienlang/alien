@@ -217,11 +217,11 @@
   (recv))
 
 ;; Test 7: Linked parent crash tears down nested supervisor and all its children (no orphan leak).
-(def test-sup-parent-exit-cascade () (!io !actors !dyn)
+(def test-sup-parent-exit-cascade () (!io !actors)
   (let* ((me (self))
          (outer (spawn (lambda ()
-                         (let* ((s2 (sup/start-supervisor-opts 'one-for-one
-                                      (list (list 'w1 nested-sup-worker (list me)))
+                         (let* ((s2 (sup/start-supervisor-typed-opts 'one-for-one
+                                      (list (sup/acr-child-spec 'w1 (lambda () (nested-sup-worker me))))
                                       3 10))
                                 (_lnk (sup/link s2))
                                 (_rdy (recv-timeout 2000)))
@@ -289,7 +289,7 @@
   t)
 
 ;; Run all ACR regression checks.
-(def xa-cli-main () (!io !net !fs !actors !dyn)
+(def xa-cli-main () (!io !net !fs !actors)
   (test-close-wakes-accept)
   (test-close-wakes-read)
   (test-udp-close-wakes-recv)

@@ -1108,6 +1108,10 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
   - Keeps `RMSNorm`, `Softmax`, residual accumulations, `CrossEntropy`, and optimizer master weights in `f32`.
   - Dynamic loss scaling (`grad-scaler-init`, `grad-scaler-scale-loss`, `grad-scaler-unscale-grads`, `grad-scaler-has-nonfinite-p`, `grad-scaler-update`) and `mp-adamw-step` handle underflow/overflow purely without global state.
   - On CUDA, mixed-precision GEMMs dispatch through `cublasGemmEx` (`CUDA_R_16BF` / `CUDA_R_16F` inputs with `CUBLAS_COMPUTE_32F` accumulation).
+- **Native 16-bit `CAST` and full-model BF16 RecSys graphs (`ext/ml/rt_cuda_cast.h`, `lib/exp/ml/bf16_lower.aln`)**:
+  - `CAST` between `f32`, `bf16` and `f16` runs vectorized 128-bit PTX kernels on CUDA in eager batches, `PLAN_RUN` and CUDA Graph replays, bit-identical to the CPU runtime (round to nearest even, subnormals, overflow to Inf, NaN quieted with its payload kept). `ALIEN_ML_CUDA_CAST=0` restores the older kernels for A/B checks.
+  - `ml-plan-compile!` and `ml-compile-fast` lower graph casts (`t-to-bf16`, `t-to-f16`, `t-to-f32`) to that verb, fold 16-bit transposes into cuBLAS GEMM / BMM flags, and differentiate every cast (`d cast(x) = cast(dy)`).
+  - `dlrm-forward` (16-bit TBE table), `mtml-forward` (MMoE) and `session-forward` (self-attention session ranker) take a precision switch: `'f32`, or `'bf16` / `'f16` with the autocast op policy, for inference and training. `tests/ml/m13_cr9_bf16_fullmodel_test.aln` checks them against the FP32 graphs and `bench/ml/bench_cr9_bf16_fullmodel.aln` times BF16 against FP32.
 - **FlashAttention-2 and Tensor Core `mma.sync` / `cp.async` (`lib/exp/ml/flash_attn.aln`)**:
   - `flash-attn-fwd-kernel` emits a tiled online-softmax FlashAttention-2 forward kernel (`O` and log-sum-exp `L` in `O(N)` memory, supporting causal and non-causal masks).
   - `flash-attn-bwd-kernel` emits the matching tiled recomputation backward kernel (`dQ`, `dK`, `dV` in `O(N)` memory).
