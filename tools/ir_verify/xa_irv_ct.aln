@@ -43,8 +43,11 @@
 ;; Known right operand value recorded by the last compare, or nil.
 (def xcb-flags-k (fl) (if (fx> (len fl) 3) (at fl 3) nil))
 
-;; Value of b when it is a known public scalar constant below 2^16, else nil.
-(def xcb-small-k (b) (if (and (xct-known-p b) (not (xct-s b)) (null (xct-rs b))) (xct-ko b) nil))
+;; Value of b when it is a public scalar known to lie in [0, 2^16), else nil.
+(def xcb-small-k (b)
+  (if (and (or (xct-known-p b) (xct-hz b)) (not (xct-s b)) (null (xct-rs b)))
+    (if (xct-known-p b) (xct-ko b) 65535)
+    nil))
 
 ;; Signed upper-bound refinement for an edge on which the last compare x < K or x <= K holds (K below 2^16): every
 ;; register holding x's value number with a non-negative scalar value lies in [0, 2^16), so bits 16..63 are zero.
@@ -373,14 +376,17 @@
 (def xcb-step-cmp ((c xai-cfg-map) st ins (idx i64))
   (let* ((op (nth 0 ins))
          (ri (or (fx= op 10) (fx= op 13)))
+         (cmp-p (or (fx= op 10) (fx= op 22)))
          (a (xcb-reg st (nth 1 ins)))
          (b (if ri (xct-const (nth 2 ins)) (xcb-reg st (nth 2 ins))))
-         (va (xcb-vn st (nth 1 ins)))
+         (va0 (xcb-vn st (nth 1 ins)))
          (vb (if ri nil (xcb-vn st (nth 2 ins))))
-         (same (or (and (not ri) (fx= (nth 1 ins) (nth 2 ins))) (and (not (null va)) (equal va vb))))
-         (s (or (xct-s a) (xct-s b))))
-    (if (or (fx= op 10) (fx= op 22))
-      (values c (xcb-set-flags-xk st s (xcb-cmp-src a b same) (if (null va) nil (cons va (xct-nn b))) (xcb-small-k b)) 0 nil)
+         (same (or (and (not ri) (fx= (nth 1 ins) (nth 2 ins))) (and (not (null va0)) (equal va0 vb))))
+         (s (or (xct-s a) (xct-s b)))
+         (va (if (and cmp-p (null va0)) (xcb-fresh idx) va0))
+         (st1 (if (and cmp-p (null va0)) (xcb-set-vn st (nth 1 ins) a va) st)))
+    (if cmp-p
+      (values c (xcb-set-flags-xk st1 s (xcb-cmp-src a b same) (cons va (xct-nn b)) (xcb-small-k b)) 0 nil)
       (values c (xcb-set-flags st s (xcb-logic-src (if same a (xct-and a b)))) 0 nil))))
 
 ;; Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags).
@@ -475,7 +481,7 @@
               (res (if (fx= imm 8) (xct-shl-k a 3) (xct-mul a (xct-const imm)))))
          (values c (xcb-set-flags (xcb-set st (nth 1 ins) res)
                                   (or (at (xcb-flags st) 0) (xct-s a))
-                                  (if no-ovf (list "no-ovf") nil))
+                                  (cond (no-ovf (list "no-ovf")) ((not (xct-s a)) (list "pub-o")) (t nil)))
                  0 nil)))
       ((fx= op 69)
        (let ((a (xcb-reg st (nth 2 ins))))
@@ -825,10 +831,12 @@
          (tgt (nth 2 ins))
          (local (and (numberp tgt) (has (get c "lmap") tgt)))
          (sel (and local (xct-declass-p c (get c "fnname")) (xcb-pure-tail-p c (get (get c "lmap") tgt) 0) (xcb-pure-tail-p c (fx+ idx 1) 0)))
-         (c1 (if (and (fx< dec 0) (at fl 0) (not sel))
+         (cc (xcb-cc (nth 1 ins)))
+         (pub-o (and (pairp (at fl 1)) (equal (car (at fl 1)) "pub-o") (or (equal cc "o") (equal cc "no"))))
+         (c1 (if (and (fx< dec 0) (at fl 0) (not pub-o) (not sel))
                (xct-viol c (cat (xcb-where c idx) ": jcc " (str (nth 1 ins)) " on secret RFLAGS (secret branch)"))
                c)))
-    (xcb-jcc-out c c1 (xcb-edge-states st (xcb-cc (nth 1 ins)) fl) ins idx dec tgt local)))
+    (xcb-jcc-out c c1 (xcb-edge-states st cc fl) ins idx dec tgt local)))
 
 ;; (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
 ;; fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.

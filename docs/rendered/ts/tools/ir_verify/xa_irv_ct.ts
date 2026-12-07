@@ -116,10 +116,16 @@ export function xcbFlagsK(fl: unknown): unknown {
   }
 }
 
-/** Value of b when it is a known public scalar constant below 2^16, else nil. */
+/** Value of b when it is a public scalar known to lie in [0, 2^16), else nil. */
 export function xcbSmallK(b: unknown): unknown {
-  if ((al_truthy(xctKnownP(b)) && (!al_truthy(xctS(b))) && (xctRs(b) === null))) {
-    return xctKo(b);
+  if (((al_truthy(xctKnownP(b)) || al_truthy(xctHz(b))) &&
+    (!al_truthy(xctS(b))) &&
+    (xctRs(b) === null))) {
+    if (al_truthy(xctKnownP(b))) {
+      return xctKo(b);
+    } else {
+      return 65535n;
+    }
   } else {
     return null;
   }
@@ -711,17 +717,20 @@ export function xcbStepShiftCl(c: XaiCfgMap, st: unknown, ins: unknown, idx: big
 export function xcbStepCmp(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
   const op = nth(0n, ins);
   const ri = (al_bool((op === 10n)) || al_bool((op === 13n)));
+  const cmpP = (al_bool((op === 10n)) || al_bool((op === 22n)));
   const a = xcbReg(st, nth(1n, ins));
   const b = (al_truthy(ri) ? xctConst(nth(2n, ins)) : xcbReg(st, nth(2n, ins)));
-  const va = xcbVn(st, nth(1n, ins));
+  const va0 = xcbVn(st, nth(1n, ins));
   const vb = (al_truthy(ri) ? null : xcbVn(st, nth(2n, ins)));
   const same = (
     (al_bool((!al_truthy(ri))) && al_bool((nth(1n, ins) === nth(2n, ins)))) ||
-    (al_bool((!(va === null))) && al_equal(va, vb))
+    (al_bool((!(va0 === null))) && al_equal(va0, vb))
   );
   const s = al_or(xctS(a), () => xctS(b));
-  if (((op === 10n) || (op === 22n))) {
-    return [c, xcbSetFlagsXk(st, s, xcbCmpSrc(a, b, same), ((va === null) ? null : cons(va, xctNn(b))), xcbSmallK(b)), 0n, null];
+  const va = ((al_truthy(cmpP) && (va0 === null)) ? xcbFresh(idx) : va0);
+  const st1 = ((al_truthy(cmpP) && (va0 === null)) ? xcbSetVn(st, nth(1n, ins), a, va) : st);
+  if (al_truthy(cmpP)) {
+    return [c, xcbSetFlagsXk(st1, s, xcbCmpSrc(a, b, same), cons(va, xctNn(b)), xcbSmallK(b)), 0n, null];
   } else {
     return [c, xcbSetFlags(st, s, xcbLogicSrc((al_truthy(same) ? a : xctAnd(a, b)))), 0n, null];
   }
@@ -860,7 +869,7 @@ export function xcbStepUnary(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigin
     const imm = nth(3n, ins);
     const noOvf = (al_truthy(xctFx(a)) ? (al_bool((imm >= 0n)) && al_bool((imm <= 8n))) : null);
     const res = ((imm === 8n) ? xctShlK(a, 3n) : xctMul(a, xctConst(imm)));
-    return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), res), al_or(al_at(xcbFlags(st), 0n), () => xctS(a)), (al_truthy(noOvf) ? ["no-ovf"] : null)), 0n, null];
+    return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), res), al_or(al_at(xcbFlags(st), 0n), () => xctS(a)), (al_truthy(noOvf) ? ["no-ovf"] : ((!al_truthy(xctS(a))) ? ["pub-o"] : null))), 0n, null];
   } else if ((op === 69n)) {
     const a = xcbReg(st, nth(2n, ins));
     return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctMk(xctS(a), 65408n, 0n, true, true, null, null)), xctS(a), null), 0n, null];
@@ -1529,15 +1538,20 @@ export function xcbStepJcc(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
       )
       : null
   );
+  const cc = xcbCc(nth(1n, ins));
+  const pubO = (
+    pairp(al_at(fl, 1n)) &&
+    (al_equal(head(al_at(fl, 1n)), "pub-o") && (al_equal(cc, "o") || al_equal(cc, "no")))
+  );
   const c1 = (
-    ((dec < 0n) && al_truthy(al_at(fl, 0n)) && (!al_truthy(sel)))
+    ((dec < 0n) && al_truthy(al_at(fl, 0n)) && (!al_truthy(pubO)) && (!al_truthy(sel)))
       ? xctViol(
         c,
         (xcbWhere(c, idx) + ": jcc " + al_str(nth(1n, ins)) + " on secret RFLAGS (secret branch)")
       )
       : c
   );
-  return xcbJccOut(c, c1, xcbEdgeStates(st, xcbCc(nth(1n, ins)), fl), ins, idx, dec, tgt, local);
+  return xcbJccOut(c, c1, xcbEdgeStates(st, cc, fl), ins, idx, dec, tgt, local);
 }
 
 /**
