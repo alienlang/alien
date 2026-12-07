@@ -428,8 +428,8 @@ function xavCtTokEnd(s, i) {
 /**
  * Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
  * follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
- * "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
- * at is the line of the newest pending annotation.
+ * "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
+ * empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
  */
 // local
 /** @param {XaiStrList} lines @param {bigint} no @param {bigint} at @param {string} pend @param {boolean} dc @param {XaiStrList} specs @param {XaiStrList} decl @param {bigint} orph */
@@ -441,8 +441,13 @@ function xavCtAnnots(lines, no, at, pend, dc, specs, decl, orph) {
     const ln = xavTrim(head(lines));
     const n1 = al_wrap((no + 1n));
     if (al_truthy(xavStrStartsWithP(ln, ";; ct-check:"))) {
-      return xavCtAnnots(tail(lines), n1, n1, xavTrim(al_sub(ln, 12n, al_len(ln))), dc, specs, decl, orph);
-    } else if (al_truthy(xavStrStartsWithP(ln, ";; ct-declassify"))) {
+      const p = xavTrim(al_sub(ln, 12n, al_len(ln)));
+      if (((al_len(p) === 0n) || (al_len(pend) > 0n))) {
+        return [null, null, al_wrap((0n - n1))];
+      } else {
+        return xavCtAnnots(tail(lines), n1, n1, p, dc, specs, decl, orph);
+      }
+    } else if (al_equal(ln, ";; ct-declassify")) {
       return xavCtAnnots(tail(lines), n1, n1, pend, true, specs, decl, orph);
     } else if (al_truthy(xavStrStartsWithP(ln, ";"))) {
       return xavCtAnnots(tail(lines), n1, at, pend, dc, specs, decl, orph);
@@ -464,7 +469,12 @@ function xavCtAddAnnots(cfg) {
     return cons(null, "--ct-check-all requires an existing --file <aln>");
   } else {
     const [specs, decl, orph] = xavCtAnnots(xavSplitLines(readFile(f)), 0n, 0n, "", null, null, null, 0n);
-    if ((orph > 0n)) {
+    if ((orph < 0n)) {
+      return cons(
+        null,
+        ("--ct-check-all: " + f + ":" + al_str(al_wrap((0n - orph))) + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
+      );
+    } else if ((orph > 0n)) {
       return cons(
         null,
         ("--ct-check-all: " + f + ":" + al_str(orph) + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")

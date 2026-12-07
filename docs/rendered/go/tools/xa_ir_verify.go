@@ -553,8 +553,8 @@ func xavCtTokEnd(s string, i int64) int64 {
 
 // Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
 // follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-// "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
-// at is the line of the newest pending annotation.
+// "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
+// empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
 // local
 func xavCtAnnots(lines XaiStrList, no int64, at int64, pend string, dc bool, specs XaiStrList, decl XaiStrList, orph int64) (any, any, any) {
 	openP := alOr(dc, func() any { return (alLen(pend) > 0) })
@@ -564,8 +564,13 @@ func xavCtAnnots(lines XaiStrList, no int64, at int64, pend string, dc bool, spe
 		ln := xavTrim(alHead(lines))
 		n1 := alWrap((no + 1))
 		if alTruthy(xavStrStartsWithP(ln, ";; ct-check:")) {
-			return xavCtAnnots(alTail(lines), n1, n1, xavTrim(alSub(ln, 12, alLen(ln))), dc, specs, decl, orph)
-		} else if alTruthy(xavStrStartsWithP(ln, ";; ct-declassify")) {
+			p := xavTrim(alSub(ln, 12, alLen(ln)))
+			if ((alLen(p) == 0) || (alLen(pend) > 0)) {
+				return nil, nil, alWrap((0 - n1))
+			} else {
+				return xavCtAnnots(alTail(lines), n1, n1, p, dc, specs, decl, orph)
+			}
+		} else if alEqual(ln, ";; ct-declassify") {
 			return xavCtAnnots(alTail(lines), n1, n1, pend, true, specs, decl, orph)
 		} else if alTruthy(xavStrStartsWithP(ln, ";")) {
 			return xavCtAnnots(alTail(lines), n1, at, pend, dc, specs, decl, orph)
@@ -596,7 +601,9 @@ func xavCtAddAnnots(cfg XaiCfgMap) struct{ Head bool; Tail any } {
 		return struct{ Head bool; Tail any }{Head: nil, Tail: "--ct-check-all requires an existing --file <aln>"}
 	} else {
 		specs, decl, orph := xavCtAnnots(xavSplitLines(readFile(f)), 0, 0, "", nil, nil, nil, 0)
-		if (orph > 0) {
+		if (orph < 0) {
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: ", f, ":", alStr(alWrap((0 - orph))), ": empty ';; ct-check:' annotation or a second ", "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")}
+		} else if (orph > 0) {
 			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: ", f, ":", alStr(orph), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")}
 		} else if (specs == nil) {
 			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f)}
