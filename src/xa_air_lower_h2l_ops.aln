@@ -1489,8 +1489,12 @@
            ((and (equal op "call") (not (null (xa-air-h2l-getor-callee args dsts (nth 2 meta) valtbl blocks st0))))
             (xa-air-h2l-lower-get-or (xa-air-h2l-getor-callee args dsts (nth 2 meta) valtbl blocks st0) dsts args (nth 2 meta) st0))
            ((or (string-eq-at op 0 "l.") (equal op "call") (equal op "call.clo"))
-            (xa-air-h2l-emit-inst
-              (if (eq args orig-args) ins (xa-air-mk-inst dsts op0 args (car meta) src (nth 2 meta))) st0))
+            (let* ((a0 (nth 2 meta))
+                   (a1 (if (and (equal op "call") (not (null (xa-air-v-get-attr a0 "bmask"))))
+                         (xa-air-h2l-drop-attr a0 "bmask")
+                         a0)))
+              (xa-air-h2l-emit-inst
+                (if (and (eq args orig-args) (eq a1 a0)) ins (xa-air-mk-inst dsts op0 args (car meta) src a1)) st0)))
            (t (xa-air-h2l-inst-h ins op0 op dsts orig-args args (car meta) src (nth 2 meta) subst valtbl blocks st0))))))))
 
 ;; After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the

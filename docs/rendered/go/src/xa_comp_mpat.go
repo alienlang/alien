@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1134,45 +1134,337 @@ func xaMpatPcNominal(p any, v any, sdx any, rem any, steps any, gid any, ctx any
 	}
 }
 
+// True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+func xaMpatNomInStblP(nm any, stbl any) any {
+	shit := xaAvlGet(nm, stbl)
+	return (pairp(xaSbGetVal(alCat("__data_type:", nm), stbl)) ||
+		((!(shit == nil)) &&
+			pairp(alTail(shit)) &&
+			symbolp(alHead(alTail(shit))) &&
+			numberp(alTail(alTail(shit)))))
+}
+
+// Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
+// (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+func xaMpatRawtNonnilLoop(stk any, stbl any, tps any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		rt := alHead(stk)
+		rem := alTail(stk)
+		if (rt == nil) {
+			return nil
+		} else if symbolp(rt) {
+			nm := stringDowncase(alStr(rt))
+			if (((tps == nil) || (xaSbHasP(nm, tps) == nil)) &&
+				(alTruthy(xaStrIn(
+						nm,
+						"i64",
+						"fixnum",
+						"int",
+						"integer",
+						"num",
+						"number",
+						"f64",
+						"float",
+						"str",
+						"string",
+						"pair",
+						"vec",
+						"vector",
+						"tuple",
+						"pvec",
+						"map",
+						"fn",
+						"function",
+						"slice",
+						"strbuf",
+						"pid",
+						"future",
+						"i64-vec",
+						"f64-vec",
+						"f32-vec",
+						"i32-vec",
+						"u8-vec",
+					)) ||
+					alTruthy(xaMpatNomInStblP(nm, stbl)))) {
+				return xaMpatRawtNonnilLoop(rem, stbl, tps)
+			} else {
+				return nil
+			}
+		} else if (pairp(rt) && alTruthy(xaProperListP(rt)) && symbolp(alHead(rt)) && (!(alHead(rt) == nil))) {
+			hs := stringDowncase(alStr(alHead(rt)))
+			if ((!(tps == nil)) && (!(xaSbHasP(hs, tps) == nil))) {
+				return nil
+			} else if alTruthy(xaRecTypeP(rt)) {
+				return xaMpatRawtNonnilLoop(rem, stbl, tps)
+			} else if alEqual(hs, "__xa_refined") {
+				if pairp(alTail(rt)) {
+					return xaMpatRawtNonnilLoop(alCons(nth(1, rt), rem), stbl, tps)
+				} else {
+					return nil
+				}
+			} else if alEqual(hs, "struct") {
+				if (pairp(alTail(rt)) && symbolp(nth(1, rt))) {
+					return xaMpatRawtNonnilLoop(alCons(nth(1, rt), rem), stbl, tps)
+				} else {
+					return nil
+				}
+			} else if alEqual(hs, "or") {
+				if pairp(alTail(rt)) {
+					return xaMpatRawtNonnilLoop(xaAppendFast(alTail(rt), rem), stbl, tps)
+				} else {
+					return nil
+				}
+			} else if alTruthy(xaStrIn(
+				hs,
+				"vec",
+				"vector",
+				"map",
+				"pvec",
+				"pair",
+				"tuple",
+				"pid",
+				"future",
+				"fn",
+				"function",
+				"i64-vec",
+				"f64-vec",
+				"f32-vec",
+				"i32-vec",
+				"u8-vec",
+				"!vec",
+				"!map",
+				"!i64-vec",
+				"!f64-vec",
+				"!f32-vec",
+				"!i32-vec",
+				"!u8-vec",
+				"&vec",
+				"&map",
+				"&i64-vec",
+				"&f64-vec",
+				"&f32-vec",
+				"&i32-vec",
+				"&u8-vec",
+			)) {
+				return xaMpatRawtNonnilLoop(rem, stbl, tps)
+			} else if alTruthy(xaMpatRefineFormP(rt)) {
+				return xaMpatRawtNonnilLoop(alCons(alHead(rt), rem), stbl, tps)
+			} else if alTruthy(xaMpatNomInStblP(hs, stbl)) {
+				return xaMpatRawtNonnilLoop(rem, stbl, tps)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+func xaMpatRawtNonnilP(rt any, stbl any) any {
+	return xaMpatRawtNonnilLoop([]any{rt}, stbl, xaSbGetVal("__fn_tparams", stbl))
+}
+
+// True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
+// `map-has` presence test without changing absent vs present-`nil` behavior.
+func xaMpatRejectsNilP(p any, allowAdt any, stbl any) any {
+	if (p == nil) {
+		return nil
+	} else if (alEq(p, true) || stringp(p) || numberp(p) || f64p(p)) {
+		return true
+	} else if symbolp(p) {
+		s := stringDowncase(alStr(p))
+		return alOr(
+			alEqual(s, "t"),
+			func() any {
+				return alAnd(
+					allowAdt,
+					func() any {
+						return ((!(alTruthy(xaStrIn(s, "nil", "_")))) && pairp(xaSbGetVal(alCat("__data_var:", s), stbl)))
+					},
+				)
+			},
+		)
+	} else if pairp(p) {
+		hn := xaMpatHn(p)
+		if alEqual(hn, "quote") {
+			return (pairp(alTail(p)) && (!(nth(1, p) == nil)))
+		} else if (alEqual(hn, "__xa_vec_lit") || alTruthy(xaStrIn(hn, "cons", "vec", "record"))) {
+			return true
+		} else if alEqual(hn, "list") {
+			return pairp(alTail(p))
+		} else if alEqual(hn, ":") {
+			if (alTruthy(xaProperListP(p)) && alEqual(xaListLen(p), 3)) {
+				if alTruthy(xaMpatRawtNonnilP(nth(2, p), stbl)) {
+					return true
+				} else {
+					return xaMpatRejectsNilP(nth(1, p), allowAdt, stbl)
+				}
+			} else {
+				return nil
+			}
+		} else {
+			return xaMpatNomInStblP(hn, stbl)
+		}
+	} else {
+		return nil
+	}
+}
+
+// Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
+// non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+func xaMpatSrtFieldsLoop(items any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else if (!pairp(items)) {
+		return nil
+	} else if alTruthy(xaRecSymIsP(alHead(items), "&open")) {
+		if ((alTail(items) == nil) || ((alTail(alTail(items)) == nil) && symbolp(nth(1, items)))) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		it := alHead(items)
+		if (pairp(it) && alTruthy(xaProperListP(it))) {
+			kstr := xaRecKwName(alHead(it))
+			n := xaListLen(it)
+			if (kstr == nil) {
+				return nil
+			} else if alEqual(n, 2) {
+				return xaMpatSrtFieldsLoop(alTail(items), alCons([]any{kstr, true, nth(1, it)}, acc))
+			} else if (alEqual(n, 3) && alTruthy(xaRecSymIsP(nth(1, it), ":opt"))) {
+				return xaMpatSrtFieldsLoop(alTail(items), alCons([]any{kstr, nil, nth(2, it)}, acc))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+func xaMpatSrtRec(srt any) any {
+	if (alTruthy(xaRecTypeP(srt)) && alTruthy(xaProperListP(srt))) {
+		fs := xaMpatSrtFieldsLoop(alTail(srt), nil)
+		if ((!(fs == nil)) || (alTail(srt) == nil) || alTruthy(xaRecSymIsP(alHead(alTail(srt)), "&open"))) {
+			return alCons(true, fs)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
+// `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+func xaMpatFieldHkind(f any, closed any, top any, ctx any) any {
+	kstr := alHead(f)
+	mode := nth(1, f)
+	rinfo := func() any { if alTruthy(top) { return nth(4, ctx) }; return nil }()
+	rf := func() any { if (pairp(rinfo) && (!(alTail(rinfo) == nil))) { return xaRecFieldOf(alTail(rinfo), kstr) }; return nil }()
+	fnn := alAnd((!(rf == nil)), func() any { return xaMpatRawtNonnilP(nth(2, rf), nth(3, ctx)) })
+	freq := alAnd(fnn, func() any { return nth(1, rf) })
+	if alEqual(mode, "req") {
+		if alTruthy(freq) {
+			return alSym("always")
+		} else if alTruthy(xaMpatRejectsNilP(nth(2, f), nth(2, ctx), nth(3, ctx))) {
+			return alSym("skip")
+		} else if alTruthy(fnn) {
+			return alSym("rk")
+		} else {
+			return alSym("has")
+		}
+	} else if alEqual(mode, "opt") {
+		if (!alTruthy(closed)) {
+			return alSym("none")
+		} else if alTruthy(freq) {
+			return alSym("always")
+		} else if alTruthy(fnn) {
+			return alSym("rk")
+		} else {
+			return alSym("has")
+		}
+	} else {
+		if alTruthy(fnn) {
+			return alSym("rk")
+		} else {
+			return alSym("has")
+		}
+	}
+}
+
 // Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-func xaMpatPcFields(fs any, m any, msdx any, top any, closed any, items any, hks any, nreq any, gid any) any {
+func xaMpatPcFields(fs any, m any, msdx any, top any, closed any, ctx any, items any, hks any, nreq any, gid any) any {
 	if (fs == nil) {
 		return []any{reverse(items), hks, nreq, gid}
 	} else {
 		f := alHead(fs)
+		kstr := alHead(f)
 		mode := nth(1, f)
-		g1 := xaMacGensym(gid)
-		needh := alOr(closed, func() any { return (!(alEqual(mode, "opt"))) })
-		g2 := func() any { if alTruthy(needh) { return xaMacGensym(alTail(g1)) }; return alCons(nil, alTail(g1)) }()
+		fcache := func() any { if alTruthy(top) { return nth(5, ctx) }; return nil }()
+		cached := func() any { if (fcache == nil) { return nil }; return xaSbGetVal(kstr, fcache) }()
+		g1 := func() any { if (cached == nil) { return xaMacGensym(gid) }; return alCons(cached, gid) }()
+		rk := alHead(g1)
+		hkd := xaMpatFieldHkind(f, closed, top, ctx)
+		g2 := func() any { if alEq(hkd, alSym("has")) { return xaMacGensym(alTail(g1)) }; return alCons(nil, alTail(g1)) }()
 		h := alHead(g2)
+		deferP := ((!alTruthy(closed)) && alEqual(mode, "dflt") && (cached == nil))
+		hks1 := func() any {
+			if (alTruthy(closed) && (!(alEqual(mode, "req")))) {
+				if alEq(hkd, alSym("has")) {
+					return alCons(h, hks)
+				} else if alEq(hkd, alSym("rk")) {
+					return alCons(rk, hks)
+				} else {
+					return hks
+				}
+			} else {
+				return hks
+			}
+		}()
+		nreq1 := func() any { if (alEqual(mode, "req") || (alTruthy(closed) && alEq(hkd, alSym("always")))) { return (nreq + 1) }; return nreq }()
 		return xaMpatPcFields(
 			alTail(fs),
 			m,
 			msdx,
 			top,
 			closed,
-			alCons([]any{1, f, m, msdx, alHead(g1), h, top}, items),
-			func() any { if (alTruthy(h) && (!(alEqual(mode, "req")))) { return alCons(h, hks) }; return hks }(),
-			func() any { if alEqual(mode, "req") { return (nreq + 1) }; return nreq }(),
+			ctx,
+			alCons([]any{1, f, m, msdx, rk, h, top, cached, hkd, deferP}, items),
+			hks1,
+			nreq1,
 			alTail(g2),
 		)
 	}
 }
 
-// Compiles a record pattern over temporary `v`: `mapp`, then per-field probe items and the closed count test.
-func xaMpatPcRecord(p any, v any, sdx any, top any, rem any, steps any, gid any) any {
+// Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
+// per-field probe items and the closed count test.
+func xaMpatPcRecord(p any, v any, sdx any, top any, rem any, steps any, gid any, ctx any) any {
 	pr := xaMpatParseRec(p)
 	closed := (!(alTruthy(nth(1, pr))))
-	fr := xaMpatPcFields(nth(0, pr), v, sdx, top, closed, nil, nil, 0, gid)
+	sm := func() any { if alTruthy(top) { return nth(6, ctx) }; return nil }()
+	steps1 := func() any {
+		if alEq(sm, true) {
+			return steps
+		} else if (symbolp(sm) && (!(sm == nil))) {
+			return alCons([]any{true, sm}, steps)
+		} else {
+			return alCons([]any{true, []any{alSym("__xa_b_mapp"), v}}, steps)
+		}
+	}()
+	fr := xaMpatPcFields(nth(0, pr), v, sdx, top, closed, ctx, nil, nil, 0, gid)
 	tail := func() any { if alTruthy(closed) { return alCons([]any{2, v, nth(2, fr), reverse(nth(1, fr))}, rem) }; return rem }()
-	return []any{
-		xaMpatRevItems(reverse(nth(0, fr)), tail),
-		alCons([]any{true, []any{alSym("__xa_b_mapp"), v}}, steps),
-		nth(3, fr),
-	}
+	return []any{xaMpatRevItems(reverse(nth(0, fr)), tail), steps1, nth(3, fr)}
 }
 
-// Compiles one record field probe: one `map-get`, a `map-has` only for a `nil` value, then its sub-pattern.
+// Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
+// defaulted field probes to Phase 2 so failing arms never touch them.
 func xaMpatPcField(it any, rem any, steps any, dflts any, gid any, ctx any) any {
 	f := nth(1, it)
 	m := nth(2, it)
@@ -1180,41 +1472,86 @@ func xaMpatPcField(it any, rem any, steps any, dflts any, gid any, ctx any) any 
 	rk := nth(4, it)
 	hk := nth(5, it)
 	pri := func() any { if alTruthy(nth(6, it)) { return nth(1, ctx) }; return nil }()
+	cached := nth(7, it)
+	hkd := nth(8, it)
+	deferP := nth(9, it)
 	kstr := alHead(f)
 	mode := nth(1, f)
 	qk := []any{alSym("quote"), alSym(kstr)}
-	s1 := alCons([]any{alSym("b"), rk, xaMpatMany([]any{alSym("__xa_b_map-get"), m, qk})}, steps)
-	s2 := func() any {
-		if (hk == nil) {
-			return s1
-		} else {
-			return alCons([]any{
-				alSym("b"),
+	if alTruthy(deferP) {
+		return []any{
+			rem,
+			steps,
+			alCons([]any{
+				nth(2, f),
+				rk,
 				hk,
-				[]any{alSym("if"), rk, true, xaMpatMany([]any{alSym("__xa_b_map-has"), m, qk})},
-			}, s1)
-		}
-	}()
-	if alEqual(mode, "req") {
-		return []any{
-			alCons([]any{0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, alSym("req"), pri), nil}, rem),
-			alCons([]any{true, hk}, s2),
-			dflts,
-			gid,
-		}
-	} else if alEqual(mode, "opt") {
-		return []any{
-			alCons([]any{0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, alSym("opt"), pri), nil}, rem),
-			s2,
-			dflts,
+				nth(3, f),
+				xaMpatFsdx(msdx, kstr, alSym("dflt"), pri),
+				msdx,
+				kstr,
+				pri,
+				m,
+				qk,
+				hkd,
+			}, dflts),
 			gid,
 		}
 	} else {
-		return []any{
-			rem,
-			s2,
-			alCons([]any{nth(2, f), rk, hk, nth(3, f), xaMpatFsdx(msdx, kstr, alSym("dflt"), pri), msdx, kstr, pri}, dflts),
-			gid,
+		s1 := func() any { if (!(cached == nil)) { return steps }; return alCons([]any{alSym("b"), rk, xaMpatMany([]any{alSym("__xa_b_map-get"), m, qk})}, steps) }()
+		s2 := func() any {
+			if alEq(hkd, alSym("has")) {
+				return alCons([]any{
+					alSym("b"),
+					hk,
+					[]any{alSym("if"), rk, true, xaMpatMany([]any{alSym("__xa_b_map-has"), m, qk})},
+				}, s1)
+			} else {
+				return s1
+			}
+		}()
+		pres := func() any {
+			if alEq(hkd, alSym("has")) {
+				return hk
+			} else if alEq(hkd, alSym("rk")) {
+				return rk
+			} else {
+				return nil
+			}
+		}()
+		if alEqual(mode, "req") {
+			return []any{
+				alCons([]any{0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, alSym("req"), pri), nil}, rem),
+				func() any { if (pres == nil) { return s2 }; return alCons([]any{true, pres}, s2) }(),
+				dflts,
+				gid,
+			}
+		} else if alEqual(mode, "opt") {
+			return []any{
+				alCons([]any{0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, alSym("opt"), pri), nil}, rem),
+				s2,
+				dflts,
+				gid,
+			}
+		} else {
+			return []any{
+				rem,
+				s2,
+				alCons([]any{
+					nth(2, f),
+					rk,
+					pres,
+					nth(3, f),
+					xaMpatFsdx(msdx, kstr, alSym("dflt"), pri),
+					msdx,
+					kstr,
+					pri,
+					nil,
+					nil,
+					nil,
+				}, dflts),
+				gid,
+			}
 		}
 	}
 }
@@ -1279,7 +1616,7 @@ func xaMpatPcPat(it any, rem any, steps any, outs any, gid any, ctx any) any {
 		)
 		return []any{xaMpatRevItems(nth(0, r), rem), nth(1, r), outs, nth(2, r)}
 	} else if alEqual(hn, "record") {
-		r := xaMpatPcRecord(p, v, sdx, top, rem, steps, gid)
+		r := xaMpatPcRecord(p, v, sdx, top, rem, steps, gid, ctx)
 		return []any{nth(0, r), nth(1, r), outs, nth(2, r)}
 	} else if alEqual(hn, ":") {
 		pt := xaMpatParseTy(p)
@@ -1326,21 +1663,29 @@ func xaMpatPcLoop(stk any, steps any, dflts any, outs any, gid any, ctx any) any
 	}
 }
 
-// Phase 2: binds every defaulted field in written order (`(if present value default)`, the default expanded and
-// wrapped for the checker's default-type rule); returns `(binds outs gid)`.
+// Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
+// `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
 func xaMpatPcDflts(ds any, binds any, outs any, gid any, stbl any) any {
 	if (ds == nil) {
 		return []any{reverse(binds), outs, gid}
 	} else {
 		d := alHead(ds)
 		x := nth(0, d)
+		rk := nth(1, d)
+		pres0 := nth(2, d)
+		dm := nth(8, d)
+		dqk := nth(9, d)
+		dhkd := nth(10, d)
+		b1 := func() any { if (dm == nil) { return binds }; return alCons([]any{rk, xaMpatMany([]any{alSym("__xa_b_map-get"), dm, dqk})}, binds) }()
+		b2 := func() any { if ((!(dm == nil)) && alEq(dhkd, alSym("has"))) { return alCons([]any{pres0, []any{alSym("if"), rk, true, xaMpatMany([]any{alSym("__xa_b_map-has"), dm, dqk})}}, b1) }; return b1 }()
+		ptest := func() any { if ((!(dm == nil)) && alEq(dhkd, alSym("rk"))) { return rk }; return pres0 }()
 		rw := xaMacRwEval(nth(3, d), nil, stbl, gid)
 		wrapped := xaMpatMark(alHead(rw), []any{alSym("__xa_mdflt"), nth(5, d), alSym(nth(6, d)), nth(7, d)})
 		gp := xaMacGensym(alTail(rw))
 		tmp := alHead(gp)
 		return xaMpatPcDflts(
 			alTail(ds),
-			alCons([]any{tmp, []any{alSym("if"), nth(2, d), nth(1, d), wrapped}}, binds),
+			alCons([]any{tmp, []any{alSym("if"), ptest, rk, wrapped}}, b2),
 			func() any { if alTruthy(xaMpatWildP(x)) { return outs }; return alCons([]any{x, tmp, nth(4, d)}, outs) }(),
 			alTail(gp),
 			stbl,
@@ -1355,7 +1700,8 @@ func xaMpatProbe(pat any, g any, ctx any, gid any) any {
 	return []any{nth(0, r), nth(0, d), nth(1, d), nth(2, d)}
 }
 
-// Folds newest-first steps around `acc`: temporaries become `let`s, tests `(if e acc fail)`.
+// Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
+// (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
 func xaMpatFold(steps any, acc any, fail any) any {
 	if (steps == nil) {
 		return acc
@@ -1366,9 +1712,20 @@ func xaMpatFold(steps any, acc any, fail any) any {
 			fail,
 		)
 	} else {
+		e := nth(1, alHead(steps))
 		return xaMpatFold(
 			alTail(steps),
-			func() any { if alEq(nth(1, alHead(steps)), true) { return acc }; return []any{alSym("if"), nth(1, alHead(steps)), acc, fail} }(),
+			func() any {
+				if alEq(e, true) {
+					return acc
+				} else if ((fail == nil) && alEq(acc, true)) {
+					return e
+				} else if (fail == nil) {
+					return []any{alSym("and"), e, acc}
+				} else {
+					return []any{alSym("if"), e, acc, fail}
+				}
+			}(),
 			fail,
 		)
 	}
@@ -1598,7 +1955,90 @@ func xaMpatSimpleArm(alt any, vnames any, hasg any, guard any, body any, next an
 	}(), nth(3, pr))
 }
 
-// Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl)`.
+// True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+func xaMpatTrivialFailP(e any) any {
+	return ((!pairp(e)) || alEqual(e, []any{alSym("__xa_b_error"), "Match failure"}))
+}
+
+// Number of non-trivial `'t` test steps in `steps`.
+func xaMpatCountTests(steps any, acc any) any {
+	if (steps == nil) {
+		return acc
+	} else if (alEq(alHead(alHead(steps)), true) && (!(alEq(nth(1, alHead(steps)), true)))) {
+		return xaMpatCountTests(alTail(steps), (acc + 1))
+	} else {
+		return xaMpatCountTests(alTail(steps), acc)
+	}
+}
+
+// True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+func xaMpatSmallExprLoop(stk any, n any, lim any) any {
+	if (n > lim) {
+		return nil
+	} else if (stk == nil) {
+		return true
+	} else if pairp(alHead(stk)) {
+		return xaMpatSmallExprLoop(
+			alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))),
+			(n + 1),
+			lim,
+		)
+	} else {
+		return xaMpatSmallExprLoop(alTail(stk), (n + 1), lim)
+	}
+}
+
+// True when `e` fits within `lim` AST nodes.
+func xaMpatSmallExprP(e any, lim any) any {
+	return xaMpatSmallExprLoop([]any{e}, 0, lim)
+}
+
+// Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
+// defaults and binder bindings without `mv-let` / `values` scaffolding.
+func xaMpatDirectRecArm(alt any, vnames any, body any, next any, ctx any, gid any) any {
+	pr := xaMpatProbe(alt, nth(0, ctx), ctx, gid)
+	ts := xaMpatOutsFor(vnames, nth(2, pr), nil, nil)
+	if (xaMpatCountTests(nth(0, pr), 0) <= 4) {
+		sb := xaMpatSiteBinds(vnames, alHead(ts), []any{alTail(ts)}, 0, nil)
+		armBody := xaMpatLetStar(xaAppendFast(nth(1, pr), sb), body)
+		return alCons(xaMpatFold(nth(0, pr), armBody, next), nth(3, pr))
+	} else {
+		nv := xaListLen(vnames)
+		succ := xaMpatSucc(nv, alHead(ts))
+		pbody := func() any { if (nth(1, pr) == nil) { return succ }; return []any{alSym("let*"), nth(1, pr), succ} }()
+		code := xaMpatFold(nth(0, pr), pbody, xaMpatFail(nv))
+		sdxl := []any{alTail(ts)}
+		return xaMpatMvWrap(code, sdxl, vnames, nv, nil, nil, body, next, nth(3, pr))
+	}
+}
+
+// Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+func xaMpatMvWrap(code any, sdxl any, vnames any, nv any, hasg any, guard any, body any, next any, gid any) any {
+	if alEqual(nv, 0) {
+		return alCons([]any{
+			alSym("if"),
+			func() any { if alTruthy(hasg) { return []any{alSym("if"), code, guard, nil} }; return code }(),
+			body,
+			next,
+		}, gid)
+	} else if (nv <= 7) {
+		gs := xaMpatGensyms((nv + 1), gid, nil)
+		ok := alHead(alHead(gs))
+		binds := xaMpatSiteBinds(vnames, alTail(alHead(gs)), sdxl, 0, nil)
+		return alCons([]any{alSym("mv-let"), alHead(gs), code, xaMacOrSelectedArm(ok, binds, hasg, guard, body, next)}, alTail(gs))
+	} else {
+		gp := xaMacGensym(gid)
+		pk := alHead(gp)
+		binds := xaMpatSiteBinds(vnames, xaMpatPkSlots(nv, pk, 1, nil), sdxl, 0, nil)
+		return alCons([]any{
+			alSym("let"),
+			[]any{[]any{pk, code}},
+			xaMacOrSelectedArm(pk, binds, hasg, guard, body, next),
+		}, alTail(gp))
+	}
+}
+
+// Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
 func xaMpatRichArm(pat any, hasg any, guard any, body any, next any, ctx any, gid any) any {
 	allowAdt := nth(2, ctx)
 	stbl := nth(3, ctx)
@@ -1610,6 +2050,8 @@ func xaMpatRichArm(pat any, hasg any, guard any, body any, next any, ctx any, gi
 		return alCons(next, gid)
 	} else if ((alTail(alts) == nil) && (xaMpatHasRecP(pat) == nil)) {
 		return xaMpatSimpleArm(alHead(alts), vnames, hasg, guard, body, next, ctx, gid)
+	} else if ((alTail(alts) == nil) && (hasg == nil) && (nv > 0) && alTruthy(xaMpatTrivialFailP(next))) {
+		return xaMpatDirectRecArm(alHead(alts), vnames, body, next, ctx, gid)
 	} else {
 		return xaMpatMvArm(alts, vnames, nv, hasg, guard, body, next, ctx, gid)
 	}
@@ -1621,30 +2063,7 @@ func xaMpatMvArm(alts any, vnames any, nv any, hasg any, guard any, body any, ne
 	ac := xaMpatAltCodes(alts, vnames, nv, ctx, gid, nil, nil)
 	rc := reverse(nth(0, ac))
 	ch := xaMpatChainAlts(alTail(rc), nv, alHead(rc), nth(2, ac))
-	code := alHead(ch)
-	sdxl := nth(1, ac)
-	if alEqual(nv, 0) {
-		return alCons([]any{
-			alSym("if"),
-			func() any { if alTruthy(hasg) { return []any{alSym("if"), code, guard, nil} }; return code }(),
-			body,
-			next,
-		}, alTail(ch))
-	} else if (nv <= 7) {
-		gs := xaMpatGensyms((nv + 1), alTail(ch), nil)
-		ok := alHead(alHead(gs))
-		binds := xaMpatSiteBinds(vnames, alTail(alHead(gs)), sdxl, 0, nil)
-		return alCons([]any{alSym("mv-let"), alHead(gs), code, xaMacOrSelectedArm(ok, binds, hasg, guard, body, next)}, alTail(gs))
-	} else {
-		gp := xaMacGensym(alTail(ch))
-		pk := alHead(gp)
-		binds := xaMpatSiteBinds(vnames, xaMpatPkSlots(nv, pk, 1, nil), sdxl, 0, nil)
-		return alCons([]any{
-			alSym("let"),
-			[]any{[]any{pk, code}},
-			xaMacOrSelectedArm(pk, binds, hasg, guard, body, next),
-		}, alTail(gp))
-	}
+	return xaMpatMvWrap(alHead(ch), nth(1, ac), vnames, nv, hasg, guard, body, next, alTail(ch))
 }
 
 // True for an irrefutable sub-pattern: a binder or `_`.
@@ -2041,20 +2460,34 @@ func xaMpatDesynClauses(clauses any, acc any) any {
 }
 
 // Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
-func xaMpatRichLoop(rscls any, g any, allowAdt any, stbl any, gid any, acc any) any {
+func xaMpatRichLoop(rscls any, g any, allowAdt any, stbl any, rinfo any, fcache any, sm any, gid any, acc any) any {
 	if (rscls == nil) {
 		return alCons(acc, gid)
 	} else {
 		scl := alHead(rscls)
 		pat := nth(0, scl)
 		body := xaMacMkProgn(nth(3, scl))
-		mr := func() any { if alTruthy(xaMpatRichP(pat)) { return xaMpatRichArm(pat, nth(1, scl), nth(2, scl), body, acc, []any{g, nil, allowAdt, stbl}, gid) }; return xaMacMatchClauseOne(pat, nth(1, scl), nth(2, scl), body, g, allowAdt, stbl, gid, acc) }()
+		mr := func() any {
+			if alTruthy(xaMpatRichP(pat)) {
+				return xaMpatRichArm(
+					pat,
+					nth(1, scl),
+					nth(2, scl),
+					body,
+					acc,
+					[]any{g, nil, allowAdt, stbl, rinfo, fcache, sm},
+					gid,
+				)
+			} else {
+				return xaMacMatchClauseOne(pat, nth(1, scl), nth(2, scl), body, g, allowAdt, stbl, gid, acc)
+			}
+		}()
 		_chk := xaMacSbxChk(alHead(mr), stbl)
-		return xaMpatRichLoop(alTail(rscls), g, allowAdt, stbl, alTail(mr), alHead(mr))
+		return xaMpatRichLoop(alTail(rscls), g, allowAdt, stbl, rinfo, fcache, sm, alTail(mr), alHead(mr))
 	}
 }
 
-// Summaries of the unguarded arms before each arm (priors), per arm in order.
+// Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
 func xaMpatPriors(scls any, sums any, acc any, out any) any {
 	if (scls == nil) {
 		return reverse(out)
@@ -2062,7 +2495,7 @@ func xaMpatPriors(scls any, sums any, acc any, out any) any {
 		return xaMpatPriors(
 			alTail(scls),
 			alTail(sums),
-			func() any { if alTruthy(nth(1, alHead(scls))) { return acc }; return xaAppendFast(acc, []any{alHead(sums)}) }(),
+			func() any { if alTruthy(nth(1, alHead(scls))) { return acc }; return alCons(alHead(sums), acc) }(),
 			alCons(acc, out),
 		)
 	}
@@ -2070,14 +2503,22 @@ func xaMpatPriors(scls any, sums any, acc any, out any) any {
 
 // One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 // binder arm binds the residual; record and type arms go through the probe compiler.
-func xaMpatTypedArm(scl any, sum any, pri any, g any, allowAdt any, stbl any, gid any, next any) any {
+func xaMpatTypedArm(scl any, sum any, pri any, g any, allowAdt any, stbl any, rinfo any, fcache any, sm any, gid any, next any) any {
 	pat := nth(0, scl)
 	hasg := nth(1, scl)
 	guard := nth(2, scl)
 	body := xaMacMkProgn(nth(3, scl))
 	d := xaMpatSumData(sum)
 	if alTruthy(xaMpatRichP(pat)) {
-		return xaMpatRichArm(pat, hasg, guard, body, next, []any{g, pri, allowAdt, stbl}, gid)
+		return xaMpatRichArm(
+			pat,
+			hasg,
+			guard,
+			body,
+			next,
+			[]any{g, pri, allowAdt, stbl, rinfo, fcache, sm},
+			gid,
+		)
 	} else if (!(d == nil)) {
 		gp := xaMacGensym(gid)
 		vn := alHead(gp)
@@ -2096,11 +2537,23 @@ func xaMpatTypedArm(scl any, sum any, pri any, g any, allowAdt any, stbl any, gi
 }
 
 // Typed chain over reversed clauses with their summaries and priors (all reversed).
-func xaMpatTypedLoop(rscls any, rsums any, rpris any, g any, allowAdt any, stbl any, gid any, acc any) any {
+func xaMpatTypedLoop(rscls any, rsums any, rpris any, g any, allowAdt any, stbl any, rinfo any, fcache any, sm any, gid any, acc any) any {
 	if (rscls == nil) {
 		return alCons(acc, gid)
 	} else {
-		mr := xaMpatTypedArm(alHead(rscls), alHead(rsums), alHead(rpris), g, allowAdt, stbl, gid, acc)
+		mr := xaMpatTypedArm(
+			alHead(rscls),
+			alHead(rsums),
+			alHead(rpris),
+			g,
+			allowAdt,
+			stbl,
+			rinfo,
+			fcache,
+			sm,
+			gid,
+			acc,
+		)
 		_chk := xaMacSbxChk(alHead(mr), stbl)
 		return xaMpatTypedLoop(
 			alTail(rscls),
@@ -2109,9 +2562,200 @@ func xaMpatTypedLoop(rscls any, rsums any, rpris any, g any, allowAdt any, stbl 
 			g,
 			allowAdt,
 			stbl,
+			rinfo,
+			fcache,
+			sm,
 			alTail(mr),
 			alHead(mr),
 		)
+	}
+}
+
+// Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+func xaMpatCountRecFields(fs any, firstP any, fset any, cnts any, order any) any {
+	if (fs == nil) {
+		return []any{fset, cnts, order}
+	} else {
+		k := alHead(alHead(fs))
+		prev := xaSbGetVal(k, cnts)
+		nc := func() any { if (prev == nil) { return 1 }; return (prev + 1) }()
+		norder := func() any { if (prev == nil) { return alCons(k, order) }; return order }()
+		nfset := func() any { if alTruthy(firstP) { return xaAvlPut(k, true, fset) }; return fset }()
+		return xaMpatCountRecFields(alTail(fs), firstP, nfset, xaAvlPut(k, nc, cnts), norder)
+	}
+}
+
+// Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+func xaMpatRunKeyStats(scls any, firstP any, fset any, cnts any, order any) any {
+	if (scls == nil) {
+		return []any{fset, cnts, reverse(order)}
+	} else {
+		fs := alHead(xaMpatParseRec(nth(0, alHead(scls))))
+		st := xaMpatCountRecFields(fs, firstP, fset, cnts, order)
+		return xaMpatRunKeyStats(alTail(scls), nil, nth(0, st), nth(1, st), nth(2, st))
+	}
+}
+
+// Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+func xaMpatSelectHoist(order any, fset any, cnts any, lim any, acc any) any {
+	if ((order == nil) || (lim <= 0)) {
+		return reverse(acc)
+	} else {
+		k := alHead(order)
+		c := xaSbGetVal(k, cnts)
+		if ((c >= 2) && (alTruthy(xaSbHasP(k, fset)) || (c >= 3))) {
+			return xaMpatSelectHoist(alTail(order), fset, cnts, (lim - 1), alCons(k, acc))
+		} else {
+			return xaMpatSelectHoist(alTail(order), fset, cnts, lim, acc)
+		}
+	}
+}
+
+// Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+func xaMpatAllocFcache(keys any, g any, mok any, gid any, fcache any, binds any) any {
+	if (keys == nil) {
+		return []any{fcache, reverse(binds), gid}
+	} else {
+		k := alHead(keys)
+		gp := xaMacGensym(gid)
+		ck := alHead(gp)
+		rd := xaMpatMany([]any{alSym("__xa_b_map-get"), g, []any{alSym("quote"), alSym(k)}})
+		rhs := func() any { if (mok == nil) { return rd }; return []any{alSym("if"), mok, rd, nil} }()
+		return xaMpatAllocFcache(
+			alTail(keys),
+			g,
+			mok,
+			alTail(gp),
+			xaAvlPut(k, ck, fcache),
+			alCons([]any{ck, rhs}, binds),
+		)
+	}
+}
+
+// Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
+// top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+func xaMpatChunkArms(scls any, sums any, pris any, rScls any, rSums any, rPris any, acc any) any {
+	if (scls == nil) {
+		return xaMpatFlushRun(rScls, rSums, rPris, acc)
+	} else if alTruthy(xaMpatRecP(nth(0, alHead(scls)))) {
+		return xaMpatChunkArms(
+			alTail(scls),
+			func() any { if (sums == nil) { return nil }; return alTail(sums) }(),
+			func() any { if (pris == nil) { return nil }; return alTail(pris) }(),
+			alCons(alHead(scls), rScls),
+			func() any { if (sums == nil) { return nil }; return alCons(alHead(sums), rSums) }(),
+			func() any { if (pris == nil) { return nil }; return alCons(alHead(pris), rPris) }(),
+			acc,
+		)
+	} else {
+		acc1 := xaMpatFlushRun(rScls, rSums, rPris, acc)
+		return xaMpatChunkArms(
+			alTail(scls),
+			func() any { if (sums == nil) { return nil }; return alTail(sums) }(),
+			func() any { if (pris == nil) { return nil }; return alTail(pris) }(),
+			nil,
+			nil,
+			nil,
+			alCons([]any{
+				alSym("one"),
+				alHead(scls),
+				func() any { if (sums == nil) { return nil }; return alHead(sums) }(),
+				func() any { if (pris == nil) { return nil }; return alHead(pris) }(),
+			}, acc1),
+		)
+	}
+}
+
+// Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+func xaMpatFlushRun(rScls any, rSums any, rPris any, acc any) any {
+	if (rScls == nil) {
+		return acc
+	} else if (alTail(rScls) == nil) {
+		return alCons([]any{
+			alSym("one"),
+			alHead(rScls),
+			func() any { if (rSums == nil) { return nil }; return alHead(rSums) }(),
+			func() any { if (rPris == nil) { return nil }; return alHead(rPris) }(),
+		}, acc)
+	} else {
+		return alCons([]any{alSym("rec-run"), rScls, rSums, rPris, reverse(rScls)}, acc)
+	}
+}
+
+// Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+func xaMpatCompileRecRun(ch any, g any, allowAdt any, stbl any, rinfo any, typedP any, gid any, acc any) any {
+	rscls := nth(1, ch)
+	rsums := nth(2, ch)
+	rpris := nth(3, ch)
+	st := xaMpatRunKeyStats(nth(4, ch), true, nil, nil, nil)
+	hkeys := xaMpatSelectHoist(nth(2, st), nth(0, st), nth(1, st), 8, nil)
+	knownRec := (!(rinfo == nil))
+	smallAcc := alAnd((!alTruthy(knownRec)), func() any { return xaMpatSmallExprP(acc, 24) })
+	mgp := func() any { if (alTruthy(knownRec) || alTruthy(smallAcc)) { return alCons(nil, gid) }; return xaMacGensym(gid) }()
+	mok := alHead(mgp)
+	fc := xaMpatAllocFcache(hkeys, g, mok, alTail(mgp), nil, nil)
+	sm := func() any { if (mok == nil) { return true }; return mok }()
+	inner := func() any { if alTruthy(typedP) { return xaMpatTypedLoop(rscls, rsums, rpris, g, allowAdt, stbl, rinfo, nth(0, fc), sm, nth(2, fc), acc) }; return xaMpatRichLoop(rscls, g, allowAdt, stbl, rinfo, nth(0, fc), sm, nth(2, fc), acc) }()
+	wrapped := func() any {
+		if alTruthy(knownRec) {
+			return xaMpatLetStar(nth(1, fc), alHead(inner))
+		} else if alTruthy(smallAcc) {
+			return []any{
+				alSym("if"),
+				[]any{alSym("__xa_b_mapp"), g},
+				xaMpatLetStar(nth(1, fc), alHead(inner)),
+				acc,
+			}
+		} else {
+			return []any{
+				alSym("let*"),
+				alCons([]any{mok, []any{alSym("__xa_b_mapp"), g}}, nth(1, fc)),
+				alHead(inner),
+			}
+		}
+	}()
+	_chk := xaMacSbxChk(wrapped, stbl)
+	return alCons(wrapped, alTail(inner))
+}
+
+// Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+func xaMpatCompileChunks(rchunks any, g any, allowAdt any, stbl any, rinfo any, typedP any, gid any, acc any) any {
+	if (rchunks == nil) {
+		return alCons(acc, gid)
+	} else {
+		ch := alHead(rchunks)
+		sm := func() any { if (!(rinfo == nil)) { return true }; return nil }()
+		mr := func() any {
+			if alEq(alHead(ch), alSym("rec-run")) {
+				return xaMpatCompileRecRun(ch, g, allowAdt, stbl, rinfo, typedP, gid, acc)
+			} else {
+				r1 := func() any {
+					if alTruthy(typedP) {
+						return xaMpatTypedArm(nth(1, ch), nth(2, ch), nth(3, ch), g, allowAdt, stbl, rinfo, nil, sm, gid, acc)
+					} else {
+						scl := nth(1, ch)
+						pat := nth(0, scl)
+						body := xaMacMkProgn(nth(3, scl))
+						if alTruthy(xaMpatRichP(pat)) {
+							return xaMpatRichArm(
+								pat,
+								nth(1, scl),
+								nth(2, scl),
+								body,
+								acc,
+								[]any{g, nil, allowAdt, stbl, rinfo, nil, sm},
+								gid,
+							)
+						} else {
+							return xaMacMatchClauseOne(pat, nth(1, scl), nth(2, scl), body, g, allowAdt, stbl, gid, acc)
+						}
+					}
+				}()
+				_chk := xaMacSbxChk(alHead(r1), stbl)
+				return r1
+			}
+		}()
+		return xaMpatCompileChunks(alTail(rchunks), g, allowAdt, stbl, rinfo, typedP, alTail(mr), alHead(mr))
 	}
 }
 
@@ -2166,20 +2810,23 @@ func xaMpatExpandMatch(scrut any, scls0 any, stbl0 any, gid0 any, kind any) any 
 	gp := xaMacGensym(gid0)
 	g := alHead(gp)
 	srt := xaMacScrutRawt(scrut, stbl0)
+	rinfo := xaMpatSrtRec(srt)
 	stbl := func() any { if (srt == nil) { return stbl0 }; return xaAvlPut(alCat(" ?mvty:", alStr(g)), srt, stbl0) }()
 	if alEqual(kind, "rich") {
-		cr := xaMpatRichLoop(reverse(scls), g, allowAdt, stbl, alTail(gp), nil)
+		rchunks := xaMpatChunkArms(scls, nil, nil, nil, nil, nil, nil)
+		cr := xaMpatCompileChunks(rchunks, g, allowAdt, stbl, rinfo, nil, alTail(gp), nil)
 		return alCons([]any{alSym("let"), []any{[]any{g, scrut}}, alHead(cr)}, alTail(cr))
 	} else {
 		sums := xaMpatSummaries(scls, allowAdt, stbl, nil)
 		pris := xaMpatPriors(scls, sums, nil, nil)
-		cr := xaMpatTypedLoop(
-			reverse(scls),
-			reverse(sums),
-			reverse(pris),
+		rchunks := xaMpatChunkArms(scls, sums, pris, nil, nil, nil, nil)
+		cr := xaMpatCompileChunks(
+			rchunks,
 			g,
 			allowAdt,
 			stbl,
+			rinfo,
+			true,
 			alTail(gp),
 			[]any{alSym("__xa_b_error"), "Match failure"},
 		)

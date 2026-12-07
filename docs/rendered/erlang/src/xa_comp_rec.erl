@@ -1423,10 +1423,7 @@ xa_rec_ref_scan_loop(Stk, N) ->
                     (xa_list_len(X) =:= 2) andalso
                     al_truthy(xa_rec_sym_is_p(al_car(X), "?"))) of
                     true -> xa_rec_ref_scan_loop(al_cons(al_nth(1, X), al_cdr(Stk)), (N + 1));
-                    false -> case ((is_list(X) andalso X =/= []) andalso
-                        al_truthy(xa_proper_list_p(X)) andalso
-                        (xa_list_len(X) >= 3) andalso
-                        (N > 0)) of
+                    false -> case ((N > 0) andalso al_truthy(xa_ref_spec_maybe_p(X))) of
                         true -> true;
                         false -> xa_rec_ref_scan_loop(al_cdr(Stk), (N + 1))
                     end

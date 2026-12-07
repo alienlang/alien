@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -397,7 +397,7 @@ function xaBorBuildExt(ks, globs, funs, utbl0, utbl) {
     return utbl;
   } else {
     const k = head(ks);
-    if ((stringp(k) && (al_len(k) >= 6n) && al_equal(al_sub(k, 0n, 5n), " ?xb "))) {
+    if ((stringp(k) && (al_len(k) >= 6n) && al_truthy(stringEqAt(k, 0n, " ?xb ")))) {
       const nm = al_sub(k, 5n, al_len(k));
       const vhit = xaSbGet(k, globs);
       const bmask = ((vhit === null) ? 0n : tail(vhit));
@@ -540,7 +540,7 @@ function xaBorCollectBchk(ks, globs, acc) {
     return acc;
   } else {
     const k = head(ks);
-    if ((stringp(k) && (al_len(k) >= 6n) && al_equal(al_sub(k, 0n, 5n), " ?xb "))) {
+    if ((stringp(k) && (al_len(k) >= 6n) && al_truthy(stringEqAt(k, 0n, " ?xb ")))) {
       const vhit = xaSbGet(k, globs);
       const bm = ((vhit === null) ? 0n : tail(vhit));
       return xaBorCollectBchk(tail(ks), globs, ((numberp(bm) && (bm > 0n)) ? cons(cons(al_sub(k, 5n, al_len(k)), bm), acc) : acc));
@@ -622,6 +622,31 @@ function xaBorExpParamTys(ps, ctx, acc) {
   } else {
     const p = head(ps);
     return xaBorExpParamTys(tail(ps), ctx, (pairp(p) ? cons(xaTrExpTy(tail(p), null, ctx), acc) : acc));
+  }
+}
+
+/** 60-bit borrow mask of `fname` in uniqueness table `ut` (0 when `ut` is nil or `fname` has no `&` parameters). */
+function xaBorUtblBmask(fname, ut) {
+  if ((ut === null)) {
+    return 0n;
+  } else {
+    const uhit = xaUqUtblGet(fname, ut);
+    if ((pairp(uhit) && pairp(tail(uhit)) && pairp(head(tail(uhit))))) {
+      return xaBorMask(head(tail(uhit)), 0n, 0n);
+    } else {
+      return 0n;
+    }
+  }
+}
+
+/** Returns `cmod` with cross-unit ` ?xu`/` ?xb` masks merged into its uniqueness table (a no-op when absent). */
+function xaBorCmodWithExt(cmod) {
+  const ut0 = xaCmodUtbl(cmod);
+  const ut1 = xaUqBuildTbl(xaCmodXcmfuns(cmod), ut0, xaCmodXcmglobs(cmod));
+  if (al_eq(ut1, ut0)) {
+    return cmod;
+  } else {
+    return xaCmodSetUtbl(cmod, ut1);
   }
 }
 

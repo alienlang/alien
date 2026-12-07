@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 219 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -255,11 +255,20 @@ pub fn xa_air_h2l_mp_edges_arity_p(edges: Val, np: Val) -> Val {
     }
 }
 
-/// Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
-/// that no instruction operand names and whose recorded edges all pass one argument per param.
+/// Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing.
+pub fn xa_air_h2l_mp_edges_vecs(edges: Val, acc: Val) -> Val {
+    if edges.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_h2l_mp_edges_vecs(tail(edges), cons(xa_air_list_to_vec(tail(head(edges))), acc))
+    }
+}
+
+/// Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
+/// non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
 pub fn xa_air_h2l_mp_cands(blocks: Val, b: Val, nb: Val, emap: Val, irefs: Val, acc: Val) -> Val {
     if (b >= nb) {
-        acc
+        reverse(acc)
     } else {
         let blk = al_vec_ref(blocks, b);
         let bname = xa_air_blk_name(blk);
@@ -282,7 +291,11 @@ pub fn xa_air_h2l_mp_cands(blocks: Val, b: Val, nb: Val, emap: Val, irefs: Val, 
         } else {
             None
         };
-        xa_air_h2l_mp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, (if al_truthy(&(ok)) { cons(vec![bname, ps, edges], acc) } else { acc }))
+        xa_air_h2l_mp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, if al_truthy(&(ok)) {
+            cons(vec![bname, ps, xa_air_h2l_mp_edges_vecs(edges, None)], acc)
+        } else {
+            acc
+        })
     }
 }
 
@@ -374,12 +387,15 @@ pub fn xa_air_h2l_mp_arg_kind(a: Val, kind_map: Val, cset: Val, pk: Val) -> Val 
             } else {
                 ck
             }
-        } else if al_truthy(&(xa_sb_has_p(vn, pk))) {
-            xa_sb_get_val(vn, pk)
-        } else if al_truthy(&(xa_sb_has_p(vn, cset))) {
-            sym("top")
         } else {
-            sym("none")
+            let p = xa_sb_get_val(vn, pk);
+            if (!p.is_none()) {
+                p
+            } else if al_truthy(&(xa_sb_has_p(vn, cset))) {
+                sym("top")
+            } else {
+                sym("none")
+            }
         }
     } else {
         sym("none")
@@ -406,17 +422,17 @@ pub fn xa_air_h2l_mp_meet(acc: Val, k: Val) -> Val {
     }
 }
 
-/// Meet of argument j over every edge.
+/// Meet of argument j over every edge argument vector.
 pub fn xa_air_h2l_mp_edges_meet(edges: Val, j: Val, kind_map: Val, cset: Val, pk: Val, acc: Val) -> Val {
     if (edges.is_none() || al_eq(acc, sym("none"))) {
         acc
     } else {
-        xa_air_h2l_mp_edges_meet(tail(edges), j, kind_map, cset, pk, xa_air_h2l_mp_meet(acc, xa_air_h2l_mp_arg_kind(nth(j, tail(head(edges))), kind_map, cset, pk)))
+        xa_air_h2l_mp_edges_meet(tail(edges), j, kind_map, cset, pk, xa_air_h2l_mp_meet(acc, xa_air_h2l_mp_arg_kind(al_vec_ref(head(edges), j), kind_map, cset, pk)))
     }
 }
 
 /// Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
-/// kind -> none).
+/// kind -> none), so params already at `'none` are skipped immediately.
 pub fn xa_air_h2l_mp_update_params(ps: Val, j: Val, edges: Val, kind_map: Val, cset: Val, pk: Val, changed: Val) -> Val {
     if ps.is_none() {
         cons(pk, changed)
@@ -425,12 +441,17 @@ pub fn xa_air_h2l_mp_update_params(ps: Val, j: Val, edges: Val, kind_map: Val, c
         if (!(al_truthy(&(xa_sb_has_p(pnm, cset))))) {
             xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
         } else {
-            let cur = (if al_truthy(&(xa_sb_has_p(pnm, pk))) { xa_sb_get_val(pnm, pk) } else { sym("top") });
-            let nk = xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, sym("top"));
-            if (al_eq(nk, sym("top")) || (nk == cur)) {
+            let cur0 = xa_sb_get_val(pnm, pk);
+            if al_eq(cur0, sym("none")) {
                 xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
             } else {
-                xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, xa_sb_put(pnm, nk, pk), true)
+                let cur = (if cur0.is_none() { sym("top") } else { cur0 });
+                let nk = xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, sym("top"));
+                if (al_eq(nk, sym("top")) || (nk == cur)) {
+                    xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
+                } else {
+                    xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, xa_sb_put(pnm, nk, pk), true)
+                }
             }
         }
     }

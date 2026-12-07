@@ -435,7 +435,7 @@ def xa_mac_bnd_names_avl(bnds, acc):
         v = (b if symbolp(b) else (xa_mac_bnd_var(b) if pairp(b) else None))
         return xa_mac_bnd_names_avl(tail(bnds), (xa_avl_put(string_downcase(str(v)), True, acc) if (symbolp(v) and (not (v is None))) else acc))
 
-# Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set.
+# Adds every symbol of a pattern (any of them may be a pattern variable, including `:kw` puns) to an AVL set.
 def xa_mac_pat_syms_avl(stk, acc):
     if (stk is None):
         return acc
@@ -444,7 +444,14 @@ def xa_mac_pat_syms_avl(stk, acc):
         if pairp(p):
             return xa_mac_pat_syms_avl(cons(head(p), cons(tail(p), tail(stk))), acc)
         elif (symbolp(p) and (not (p is None))):
-            return xa_mac_pat_syms_avl(tail(stk), xa_avl_put(string_downcase(str(p)), True, acc))
+            s = string_downcase(str(p))
+            acc1 = xa_avl_put(s, True, acc)
+            acc2 = (
+                xa_avl_put(al_sub(s, 1, al_len(s)), True, acc1)
+                if ((al_len(s) >= 2) and al_equal(al_at(s, 0), 58))
+                else acc1
+            )
+            return xa_mac_pat_syms_avl(tail(stk), acc2)
         else:
             return xa_mac_pat_syms_avl(tail(stk), acc)
 
@@ -478,7 +485,13 @@ def xa_mac_body_binders(stk, acc):
                     al_equal(hn, "defun") or
                     al_equal(hn, "def-") or
                     al_equal(hn, "defun-local") or
-                    al_equal(hn, "defmacro")) else (xa_mac_param_names_avl([head(args)], acc) if (al_equal(hn, "setq") or al_equal(hn, "defvar")) else (xa_mac_cls_pat_syms_avl(tail(args), acc) if al_equal(hn, "match") else (xa_mac_cls_pat_syms_avl(args, acc) if al_equal(hn, "recv-match") else acc)))))))
+                    al_equal(hn, "defmacro")) else (xa_mac_param_names_avl([head(args)], acc) if (al_equal(hn, "setq") or al_equal(hn, "__xa_setq") or al_equal(hn, "defvar")) else (xa_mac_pat_syms_avl([head(args)], acc) if (al_equal(hn, "if-some") or
+                    al_equal(hn, "when-some") or
+                    al_equal(hn, "if-match") or
+                    al_equal(hn, "when-match") or
+                    al_equal(hn, "for") or
+                    al_equal(hn, "dotimes") or
+                    al_equal(hn, "dolist")) else (xa_mac_cls_pat_syms_avl(tail(args), acc) if al_equal(hn, "match") else (xa_mac_cls_pat_syms_avl(args, acc) if al_equal(hn, "recv-match") else acc))))))))
                 return xa_mac_body_binders(xa_mod_push_any(e, rem), nacc)
 
 # Collects `name -> raw type` for the typed parameters `(name T ...)` that the body never rebinds.

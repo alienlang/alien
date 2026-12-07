@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1957,6 +1957,8 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 	calleeRty := func() any { if (rcc == nil) { return "val" }; return alTail(rcc) }()
 	rtyOk := alEqual(calleeRty, xaAirLRccCurRty(st0))
 	tg := xaAirLTailRetguardKind(st0)
+	bm := xaBorUtblBmask(fname, xaAirLNthOrNil(xaAirLStFbip(st0), 5))
+	battrs := func() any { if (bm > 0) { return []any{[]any{"bmask", bm}} }; return nil }()
 	if (xaListLen(vnames) > 1030) {
 		return xaAirLCont([]any{alSym("err"), "Too many call arguments (max 1030)"}, kstk, st0)
 	} else if (retcnt > 8) {
@@ -2009,10 +2011,26 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 		)
 		return xaAirLCont([]any{alSym("term")}, kstk, st1)
 	} else if (retcnt == 0) {
-		st1 := xaAirLEmit0("call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0)
+		st1 := func() any {
+			if (battrs == nil) {
+				return xaAirLEmit0("call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0)
+			} else {
+				return xaAirLEmitInst(
+					xaAirMkInst(nil, "call", alCons([]any{alSym("imm-sym"), fname}, vargs), nil, nil, battrs),
+					st0,
+				)
+			}
+		}()
 		return xaAirLReturn([]any{alSym("mv"), nil}, inTail, wantMv, kstk, st1)
 	} else if ((retcnt == 1) && alEqual(calleeRty, "f64")) {
-		r := xaAirLEmit1("rf", "f64", "call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0)
+		r := xaAirLEmit1Attrs(
+			"rf",
+			"f64",
+			"call",
+			alCons([]any{alSym("imm-sym"), fname}, vargs),
+			battrs,
+			st0,
+		)
 		b := xaAirLEmit1Facts(
 			"r",
 			"val",
@@ -2024,7 +2042,7 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 		return xaAirLReturn([]any{alSym("ok"), alHead(b)}, inTail, wantMv, kstk, alTail(b))
 	} else if (retcnt == 1) {
 		rg0 := func() any { if (pairp(calleeRg) && (alTail(calleeRg) == nil)) { return alHead(calleeRg) }; return nil }()
-		r := xaAirLEmitCall1(fname, vargs, rg0, st0)
+		r := xaAirLEmitCall1Attrs(fname, vargs, rg0, battrs, st0)
 		return xaAirLReturn(
 			[]any{alSym("ok"), alHead(r)},
 			inTail,
@@ -2038,7 +2056,7 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 			xaAirLRetcntCapacity(retcnt),
 			"call",
 			alCons([]any{alSym("imm-sym"), fname}, vargs),
-			func() any { if (alTruthy(nth(6, data)) && (retcnt >= 2)) { return []any{[]any{"mv-exact", true}} }; return nil }(),
+			func() any { if (alTruthy(nth(6, data)) && (retcnt >= 2)) { return alCons([]any{"mv-exact", true}, battrs) }; return battrs }(),
 			st0,
 		)
 		return xaAirLReturn(
@@ -2093,21 +2111,29 @@ func xaAirLRetguardFact(rg0 any) any {
 	}
 }
 
+// Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves, plus `attrs`.
+func xaAirLEmitCall1Attrs(fname any, vargs any, rg0 any, attrs any, st any) any {
+	rfact := xaAirLRetguardFact(rg0)
+	cargs := alCons([]any{alSym("imm-sym"), fname}, vargs)
+	if (attrs == nil) {
+		if (rfact == nil) {
+			return xaAirLEmit1("r", "val", "call", cargs, st)
+		} else {
+			return xaAirLEmit1Facts("r", "val", "call", cargs, []any{rfact}, st)
+		}
+	} else if (rfact == nil) {
+		return xaAirLEmit1Attrs("r", "val", "call", cargs, attrs, st)
+	} else {
+		vr := xaAirLFreshValLoop("r", xaAirLStVid(st), xaAirLStUsed(st))
+		vn := alHead(vr)
+		ins := xaAirMkInst([]any{[]any{vn, "val"}}, "call", cargs, []any{rfact}, nil, attrs)
+		return alCons(vn, xaAirLStSetVidInst(st, alTail(vr), ins))
+	}
+}
+
 // Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
 func xaAirLEmitCall1(fname any, vargs any, rg0 any, st any) any {
-	rfact := xaAirLRetguardFact(rg0)
-	if (rfact == nil) {
-		return xaAirLEmit1("r", "val", "call", alCons([]any{alSym("imm-sym"), fname}, vargs), st)
-	} else {
-		return xaAirLEmit1Facts(
-			"r",
-			"val",
-			"call",
-			alCons([]any{alSym("imm-sym"), fname}, vargs),
-			[]any{rfact},
-			st,
-		)
-	}
+	return xaAirLEmitCall1Attrs(fname, vargs, rg0, nil, st)
 }
 
 // Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
