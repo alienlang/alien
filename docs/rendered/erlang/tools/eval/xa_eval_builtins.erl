@@ -1788,8 +1788,9 @@ xae_mod_add_data_var_defs(Vname, Fspecs, Defmap) ->
         xae_mod_add_data_var_defs(Vname, al_cdr(Fspecs), al_put(Defmap, (Vname ++ "-" ++ Fnm), true))
     end.
 
-%% Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
-%% improper variant list or field list is left to the expanded `data` validator, matching the compiler).
+%% Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl, rejecting a
+%% `/` in a variant or field name (an improper variant list or field list is left to the expanded `data` validator,
+%% matching the compiler).
 % -spec xae_mod_add_data_vars(string(), any(), xae_str_set(), #{string() => atom()}) -> {xae_str_set(), #{string() => atom()}}.
 xae_mod_add_data_vars(Tname, Vars, Defmap, Adtset) ->
     case (not (is_list(Vars) andalso Vars =/= [])) of
@@ -1807,6 +1808,7 @@ xae_mod_add_data_vars(Tname, Vars, Defmap, Adtset) ->
             true -> nil;
             false -> al_cdr(V)
         end,
+        _Fchk = xae_mod_chk_no_slash_names(Fspecs),
         D1 = al_put(al_put(Defmap, Vn, true), (Vn ++ "-p"), true),
         D2 = xae_mod_add_data_var_defs(Vn, Fspecs, D1),
         A1 = al_put(Adtset, Vn, case (Fspecs =:= nil orelse Fspecs =:= []) of
@@ -2081,7 +2083,8 @@ xae_mod_prescan_types(Forms, Acc) ->
             end
     end.
 
-%% Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested modules/defvar.
+%% Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested
+%% modules/defvar and a `/` in a definition, type, variant or field name.
 xae_mod_scan_body(FieldTypes, ModExptyps, Body, Mname, Exps, Defmap, Typmap, Adtset) ->
     case (Body =:= nil orelse Body =:= []) of
         true -> al_vec([lists:reverse(Exps), Defmap, Typmap, Adtset]);
@@ -2208,6 +2211,7 @@ xae_mod_scan_body(FieldTypes, ModExptyps, Body, Mname, Exps, Defmap, Typmap, Adt
                                                                     end,
                                                                     Tpset = xae_tparam_set(al_at(Hinfo_2, 2), #{}),
                                                                     Fields = xae_mod_raw_struct_fields(al_cdr(al_cdr(F)), Tpset, map_merge(FieldTypes, Typmap)),
+                                                                    _Fchk = xae_mod_chk_no_slash_names(Fields),
                                                                     D0 = al_put(al_put(al_put(Defmap, Sname, true), ("make-" ++ Sname), true), (Sname ++ "-p"), true),
                                                                     D1 = xae_mod_add_struct_defs(Sname, Fields, D0),
                                                                     xae_mod_scan_body(

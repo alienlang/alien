@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 52 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12,6 +12,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Set up the native thread/heap and find xa-cli-main in the finished export table.
 pub fn xa_air_m4b_tramp_start_prefix_ir(acc: Val) -> Val {
@@ -2324,6 +2325,19 @@ fn xa_rt_bmi2_bytes(bs: Val, acc: Val) -> Val {
     }
 }
 
+/// Environment key whose value `1` makes `rt_ffi_bmi2_probe` pick the portable LEB128/ZigZag path (14 bytes).
+pub fn xa_rt_bmi2_env_key() -> Val {
+    "ALIEN_NO_BMI2="
+}
+
+/// Little-endian 32-bit word of env-key bytes `i..i+3`, so the probe's stack copy of the key always spells it
+/// (hand-typed immediates once stored "ALIEN_NO?BMI2=" and silently ignored ALIEN_NO_BMI2=1).
+// local
+fn xa_rt_bmi2_key_le32(i: Val) -> Val {
+    let k = xa_rt_bmi2_env_key();
+    (al_at(k, i) | (al_wrap((al_at(k, al_wrap((i + 1))) << 8)) | (al_wrap((al_at(k, al_wrap((i + 2))) << 16)) | al_wrap((al_at(k, al_wrap((i + 3))) << 24)))))
+}
+
 /// Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback).
 // local
 fn xa_rt_ffi_bmi2_probe_onto(acc: Val) -> Val {
@@ -2334,15 +2348,15 @@ fn xa_rt_ffi_bmi2_probe_onto(acc: Val) -> Val {
         cmp_ri(8, 0),
         jcc("e", ".Lbmi2_cpuid"),
         sub_ri(4, 24),
-        mov_ri(0, 1162431553),
+        mov_ri(0, xa_rt_bmi2_key_le32(0)),
         mov_mr32(4, 0, 0),
-        mov_ri(0, 1330536270),
+        mov_ri(0, xa_rt_bmi2_key_le32(4)),
         mov_mr32(4, 4, 0),
-        mov_ri(0, 1229799999),
+        mov_ri(0, xa_rt_bmi2_key_le32(8)),
         mov_mr32(4, 8, 0),
-        mov_ri(0, 50),
+        mov_ri(0, al_at(xa_rt_bmi2_env_key(), 12)),
         mov_mr8(4, 12, 0),
-        mov_ri(0, 61),
+        mov_ri(0, al_at(xa_rt_bmi2_env_key(), 13)),
         mov_mr8(4, 13, 0),
         label(".Lbmi2_env_lp"),
         mov_rm(9, 8, 0),
@@ -2818,5 +2832,33 @@ pub fn xa_rt_ffi_bmi2_x64_ir() -> Val {
             xa_rt_ffi_bmi2_enc_one_onto(__th_5)
         }
     )
+}
+
+/// Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
+/// `mov-ri rax, imm` and the contiguous 4- or 1-byte rax store after it (self-test guard), or nil when not contiguous.
+pub fn xa_rt_bmi2_probe_key(ir: Val, imm: Val, acc: Val, n: Val) -> Val {
+    if ir.is_none() {
+        None
+    } else {
+        let ins = head(ir);
+        let op = head(ins);
+        if ((op == 0) && (nth(1, ins) == ".Lbmi2_env_lp")) {
+            bytes_concat(reverse(acc))
+        } else if ((op == 4) && (nth(1, ins) == 0)) {
+            xa_rt_bmi2_probe_key(tail(ir), nth(2, ins), acc, n)
+        } else if ((op == 136) && (nth(1, ins) == 4) && (nth(2, ins) == n) && (nth(3, ins) == 0)) {
+            xa_rt_bmi2_probe_key(tail(ir), imm, cons(
+                bytes_byte(((imm >> 24) & 255)),
+                cons(
+                    bytes_byte(((imm >> 16) & 255)),
+                    cons(bytes_byte(((imm >> 8) & 255)), cons(bytes_byte((imm & 255)), acc))
+                )
+            ), al_wrap((n + 4)))
+        } else if ((op == 39) && (nth(1, ins) == 4) && (nth(2, ins) == n) && (nth(3, ins) == 0)) {
+            xa_rt_bmi2_probe_key(tail(ir), imm, cons(bytes_byte((imm & 255)), acc), al_wrap((n + 1)))
+        } else {
+            xa_rt_bmi2_probe_key(tail(ir), imm, acc, n)
+        }
+    }
 }
 

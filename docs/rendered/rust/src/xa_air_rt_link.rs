@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2066,7 +2066,8 @@ pub fn xa_air_rt_jit_filter_keys(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
+/// Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
+/// every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
 pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
     let bclo = xa_air_rt_bclo_table();
     let tramps = vec![
@@ -2395,7 +2396,8 @@ pub fn xa_air_rt_m4b_str_in_p(s: Val, xs: Val) -> Val {
 }
 
 /// Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
-/// and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
+/// that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call, that the JIT
+/// symbol list exports no raw-memory, --lib or PAL symbol, and that the BMI2 probe matches its ALIEN_NO_BMI2 key.
 pub fn xa_air_rt_m4b_selftest() -> Val {
     let m_x64 = xa_air_rt_full_mod("x86-64");
     let m_a64 = xa_air_rt_full_mod("aarch64");
@@ -2454,11 +2456,83 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
     let stale = xa_air_rt_m4b_stale_pads(tramp_ir, pads, None);
     let e4 = (if (!(al_truthy(&(xa_air_rt_m4b_str_in_p("rt_sb_catch", pads))) &&
         al_truthy(&(xa_air_rt_m4b_str_in_p("rt_try_catch", pads))))) { cons(concat("m4b unwind landing pads not found: ", pads.to_string()), e3) } else { (if stale.is_none() { e3 } else { cons(concat("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: ", stale.to_string()), e3) }) });
-    if e4.is_none() {
+    let leaks = xa_air_rt_jit_raw_leaks(xa_air_rt_jit_syms_from(lmap), None);
+    let e5a = if leaks.is_none() {
+        e4
+    } else {
+        cons(concat("rt_jit_symtab exports raw-memory/--lib/PAL symbols: ", leaks.to_string()), e4)
+    };
+    let probe = vec![
+        "rt_b_sys_fd_pread_ptr",
+        "rt_clo_sys_fd_writev_ptr",
+        "rt_clo_pal_mmap",
+        "rt_fbip_lib_init",
+        "rt_w1x_ffi_peek",
+        "rt_b_sys_fd_read",
+        "rt_w1s_mmap_anon",
+        "rt_calibrate_ptr"
+    ];
+    let plk = xa_air_rt_jit_raw_leaks(probe, None);
+    let e5 = if (plk == vec![
+            "rt_b_sys_fd_pread_ptr",
+            "rt_clo_sys_fd_writev_ptr",
+            "rt_clo_pal_mmap",
+            "rt_fbip_lib_init",
+            "rt_w1x_ffi_peek"
+        ]) {
+        e5a
+    } else {
+        cons(concat("xa-air-rt-jit-raw-leaks misses Phase 23 raw-symbol shapes: ", plk.to_string()), e5a)
+    };
+    let bkey = xa_rt_bmi2_probe_key(xa_rt_ffi_bmi2_x64_ir(), 0, None, 0);
+    let e6 = if (bkey == "ALIEN_NO_BMI2=") {
+        e5
+    } else {
+        cons(concat("rt_ffi_bmi2_probe env key is not ALIEN_NO_BMI2=: ", bkey.to_string()), e5)
+    };
+    if e6.is_none() {
         vec![true, "xa-air-rt-m4b-selftest", xa_list_len(xa_air_mod_funcs(m_x64))]
     } else {
-        vec![None, "xa-air-rt-m4b-selftest", reverse(e4)]
+        vec![None, "xa-air-rt-m4b-selftest", reverse(e6)]
     }
+}
+
+/// JIT-exported names (in order) that `xa-air-rt-jit-raw-leak-p` flags; nil when `rt_jit_symtab` is clean.
+pub fn xa_air_rt_jit_raw_leaks(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let s = head(xs);
+        xa_air_rt_jit_raw_leaks(tail(xs), (if al_truthy(&(xa_air_rt_jit_raw_leak_p(s))) { cons(s, acc) } else { acc }))
+    }
+}
+
+/// Whether JIT-exported name `s` reaches raw-memory, --lib or PAL code: a skip-listed name, any name containing the
+/// `_ffi_`, `_pal_` or `_lib_` marker (escaped namespaces such as `rt_fbip_ffi_*` or `rt_clo_pal_*` carry them too), or
+/// any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 opus_r16 jit_symtab scan's pattern).
+pub fn xa_air_rt_jit_raw_leak_p(s: Val) -> Val {
+    al_or(
+        xa_air_rt_jit_skip_key_p(s),
+        || (
+            stringp(s) &&
+            (
+                (string_find(s, "_ffi_", 0) >= 0) ||
+                (
+                    (string_find(s, "_pal_", 0) >= 0) ||
+                    (
+                        (string_find(s, "_lib_", 0) >= 0) ||
+                        (
+                            ((string_find(s, "rt_b_sys_fd_", 0) == 0) || (string_find(s, "rt_clo_sys_fd_", 0) == 0)) &&
+                            (
+                                (s.len() >= 4) &&
+                                ((&s[al_wrap((s.len() - 4))..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "_ptr")
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot.

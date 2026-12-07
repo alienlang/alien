@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 86 fns, 0 structs | 40 effectful]
+% [Alien pure view (erlang) | 90 fns, 0 structs | 42 effectful]
 -module(alien_mod).
--export([xae_xat_depth_cap/0, xae_xat_expand_one/4, xae_xat_expand/4, xae_xat_bfs/4, xae_xat_roots/4, xae_xat_put/3, xae_xat_decl_head_p/1, xae_xat_param_preds/2, xae_xat_hdr_tpset_loop/2, xae_xat_prescan_def/2, xae_xat_prescan_defs/2, xae_xat_register_def/11, xae_xat_audit_top_def/2, xae_xat_audit_top_impl/2, xae_xat_audit_top_form/2, xae_xat_audit_program/2, xae_tcon_wrap_body/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_vec_to_list/4, xae_eval_case_clauses_d/5, xae_eval_qq_vec_loop/7, xae_eval_qq_veclit_loop/5, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_t18c_bor_head_p/1, xae_t18c_erase_type/1, xae_t18c_erase_params/2, xae_rev_append_tail/2, xae_t18c_erase_form/1, xae_t18c_erase_forms/2, xae_test_t18c/0]).
+-export([xae_xat_depth_cap/0, xae_xat_expand_one/4, xae_xat_expand/4, xae_xat_bfs/4, xae_xat_roots/4, xae_xat_put/3, xae_xat_decl_head_p/1, xae_xat_param_preds/2, xae_xat_hdr_tpset_loop/2, xae_xat_prescan_def/2, xae_xat_prescan_defs/2, xae_xat_register_def/11, xae_xat_audit_top_def/2, xae_xat_audit_top_impl/2, xae_xat_audit_top_form/2, xae_xat_audit_program/2, xae_tcon_wrap_body/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_ffi_param_types/2, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_vec_to_list/4, xae_eval_case_clauses_d/5, xae_eval_qq_vec_loop/7, xae_eval_qq_veclit_loop/5, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_raw/3, xae_eval_top_progn/3, xae_top_decl_head_p/1, xae_eval/2, xae_t18c_bor_head_p/1, xae_t18c_erase_type/1, xae_t18c_erase_params/2, xae_rev_append_tail/2, xae_t18c_erase_form/1, xae_t18c_erase_forms/2, xae_test_t18c/0]).
 
 %% The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 xae_xat_depth_cap() ->
@@ -1338,7 +1338,9 @@ xae_eval_catch_return_d(Args, Lenv, Genv, D) ->
     {values, V, Ng1} = xae_eval_catch(Args, Lenv, GSync),
     {values, V, xae_genv_with_caps(xae_unsync_depth(Genv, GSync, Ng1), xae_genv_caps(Genv))}.
 
-%% Declare an extern-c binding whose body reports unsupported foreign execution.
+%% Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
+%% name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
+%% under `__xae_ffi:<name>`.
 % local
 xae_eval_extern_c(Args, Genv) ->
     case (not ((is_list(Args) andalso Args =/= []) andalso
@@ -1351,10 +1353,47 @@ xae_eval_extern_c(Args, Genv) ->
             Csym = al_car(al_cdr(Args)),
             _Rsv = xae_chk_reserved_name(Aname),
             _Trm = xae_chk_not_trait_method(Aname, xae_genv_structs(Genv)),
+            Key = ("__xae_ffi:" ++ string:lowercase(al_str(Aname))),
+            Tl = al_cdr(al_cdr(Args)),
+            Sig = [
+                Csym,
+                case ((is_list(Tl) andalso Tl =/= []) andalso
+                    al_pairp(al_cdr(Tl)) andalso
+                    al_pairp(al_cdr(al_cdr(Tl)))) of
+                    true -> al_nth(2, Tl);
+                    false -> nil
+                end,
+                xae_ffi_param_types(
+                    case (is_list(Tl) andalso Tl =/= []) of
+                        true -> al_car(Tl);
+                        false -> nil
+                    end,
+                    nil
+                )
+            ],
+            Prev = al_map_get_or(xae_genv_structs(Genv), al_sym(Key), nil),
+            _Dup = case ((Prev =:= nil orelse Prev =:= []) orelse (Prev =:= Sig)) of
+                true -> true;
+                false -> xae_raise(("FFI error: duplicate extern-c binding " ++ al_str(Aname) ++ " with a different C symbol or signature"))
+            end,
             Msg = ("FFI error: cannot execute extern-c function '" ++ al_str(Aname) ++ "' (\"" ++ Csym ++ "\") in alien-eval interpreter (compile with --out-obj)"),
             Clo = xae_make_clo_tr(['_ffi_args'], [[error, Msg]], nil, Genv, al_str(Aname), nil, nil, nil, nil, nil, 0),
             Ng = xae_env_define_global(Aname, Clo, Genv),
-            {values, Aname, Ng}
+            {values, Aname, xae_genv_with_structs(Ng, xae_xat_put(xae_genv_structs(Ng), Key, Sig))}
+    end.
+
+%% The types of an extern-c parameter list `((p ty) ...)`, in order (names do not take part in a signature).
+xae_ffi_param_types(Ps, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_ffi_param_types(
+                al_cdr(Ps),
+                al_cons(case (al_pairp(al_car(Ps)) andalso al_pairp(al_cdr(al_car(Ps)))) of
+                    true -> al_car(al_cdr(al_car(Ps)));
+                    false -> al_car(Ps)
+                end, Acc)
+            )
     end.
 
 %% Validate the export-c shape without executing any foreign code.
@@ -1506,26 +1545,20 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
             true -> xae_raise("return-val outside catch-return");
             false -> throw({al_return, al_vec(['xae-ret-sentinel', V, Ng1])})
         end;
-        AlCase_5 when AlCase_5 =:= defun; AlCase_5 =:= 'defun-local'; AlCase_5 =:= def; AlCase_5 =:= 'def-' -> xae_eval_def_form(Args, Lenv, Genv);
         export -> xae_check_sym_list(Args, "export"),
         {values, nil, Genv};
-        'extern-c' -> xae_eval_extern_c(Args, Genv);
-        'export-c' -> xae_eval_export_c(Args, Genv);
-        AlCase_6 when AlCase_6 =:= defstruct; AlCase_6 =:= struct -> xae_eval_defstruct(Args, Genv);
-        data -> xae_eval_data(Args, Genv);
-        trait -> xae_eval_trait(Args, Genv);
-        impl -> xae_eval_impl(Args, Genv);
+        AlCase_5 when AlCase_5 =:= defun; AlCase_5 =:= 'defun-local'; AlCase_5 =:= def; AlCase_5 =:= 'def-'; AlCase_5 =:= 'extern-c'; AlCase_5 =:= 'export-c'; AlCase_5 =:= defstruct; AlCase_5 =:= struct; AlCase_5 =:= data; AlCase_5 =:= trait; AlCase_5 =:= impl -> xae_eval_nontop_decl_d(Hd, Args, Lenv, Genv, D);
         'pack-dyn' -> xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D);
         '__xae_b_tcon_chk' -> xae_eval_trait_check_form(Args, Lenv, Genv);
         match -> xae_eval_match_d(Args, Lenv, Genv, D);
         'recv-match' -> xae_eval_recv_match_d(Args, Lenv, Genv, D);
-        AlCase_7 when AlCase_7 =:= 'if-some'; AlCase_7 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
-        AlCase_8 when AlCase_8 =:= 'if-match'; AlCase_8 =:= 'when-match' -> xae_t18_eval_ifmatch_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
+        AlCase_6 when AlCase_6 =:= 'if-some'; AlCase_6 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
+        AlCase_7 when AlCase_7 =:= 'if-match'; AlCase_7 =:= 'when-match' -> xae_t18_eval_ifmatch_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
         module -> xae_raise("Module error: module must be at top level");
         import -> xae_raise("Module error: import must be at top level");
         '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
-        AlCase_9 when AlCase_9 =:= '__xae_b_vec'; AlCase_9 =:= '__xae_b_vecp'; AlCase_9 =:= '__xae_b_vec-len'; AlCase_9 =:= '__xae_b_vec-ref'; AlCase_9 =:= '__xae_b_vec-set'; AlCase_9 =:= '__xae_b_plain-vec-p'; AlCase_9 =:= '__xae_b_raw-f64-struct-p'; AlCase_9 =:= '__xae_b_raw-i64-struct-p'; AlCase_9 =:= '__xae_b_eq'; AlCase_9 =:= '__xae_b_fx='; AlCase_9 =:= '__xae_b_fx>='; AlCase_9 =:= '__xae_b_fx<'; AlCase_9 =:= '__xae_b_fx-'; AlCase_9 =:= '__xae_b_fx+'; AlCase_9 =:= '__xae_b_>='; AlCase_9 =:= '__xae_b_<'; AlCase_9 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
-        AlCase_10 when AlCase_10 =:= fxshl; AlCase_10 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);
+        AlCase_8 when AlCase_8 =:= '__xae_b_vec'; AlCase_8 =:= '__xae_b_vecp'; AlCase_8 =:= '__xae_b_vec-len'; AlCase_8 =:= '__xae_b_vec-ref'; AlCase_8 =:= '__xae_b_vec-set'; AlCase_8 =:= '__xae_b_plain-vec-p'; AlCase_8 =:= '__xae_b_raw-f64-struct-p'; AlCase_8 =:= '__xae_b_raw-i64-struct-p'; AlCase_8 =:= '__xae_b_eq'; AlCase_8 =:= '__xae_b_fx='; AlCase_8 =:= '__xae_b_fx>='; AlCase_8 =:= '__xae_b_fx<'; AlCase_8 =:= '__xae_b_fx-'; AlCase_8 =:= '__xae_b_fx+'; AlCase_8 =:= '__xae_b_>='; AlCase_8 =:= '__xae_b_<'; AlCase_8 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
+        AlCase_9 when AlCase_9 =:= fxshl; AlCase_9 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);
         _ -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
     end.
 
@@ -1904,7 +1937,40 @@ xae_eval_top_progn(Forms, Genv, Last) ->
             xae_eval_top_progn(al_cdr(Forms), Ng, V)
     end.
 
-%% Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
+%% Whether `hd` heads a definition, struct, data, trait, impl or FFI declaration, which only top level declares.
+% -spec xae_top_decl_head_p(any()) -> boolean().
+xae_top_decl_head_p(Hd) ->
+    case Hd of
+        AlCase_1 when AlCase_1 =:= defun; AlCase_1 =:= 'defun-local'; AlCase_1 =:= def; AlCase_1 =:= 'def-'; AlCase_1 =:= 'extern-c'; AlCase_1 =:= 'export-c'; AlCase_1 =:= defstruct; AlCase_1 =:= struct; AlCase_1 =:= data; AlCase_1 =:= trait; AlCase_1 =:= impl -> true;
+        _ -> nil
+    end.
+
+%% Runs a top-level declaration (`xae-top-decl-head-p`) with its handler.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_eval_top_decl(Hd, Args, Genv) ->
+    case Hd of
+        AlCase_1 when AlCase_1 =:= defun; AlCase_1 =:= 'defun-local'; AlCase_1 =:= def; AlCase_1 =:= 'def-' -> xae_eval_def_form(Args, nil, Genv);
+        'extern-c' -> xae_eval_extern_c(Args, Genv);
+        'export-c' -> xae_eval_export_c(Args, Genv);
+        AlCase_2 when AlCase_2 =:= defstruct; AlCase_2 =:= struct -> xae_eval_defstruct(Args, Genv);
+        data -> xae_eval_data(Args, Genv);
+        trait -> xae_eval_trait(Args, Genv);
+        _ -> xae_eval_impl(Args, Genv)
+    end.
+
+%% A declaration head below top level declares nothing: the compiler reads the form as a call, so a local or global
+%% function of that name is called and an unbound head raises the compiler's own diagnostic.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_nontop_decl_d(any(), any(), any(), any(), integer()) -> any().
+xae_eval_nontop_decl_d(Hd, Args, Lenv, Genv, D) ->
+    case (al_truthy(xae_lenv_find(Hd, Lenv)) orelse maps:is_key(Hd, xae_genv_bindings(Genv))) of
+        true -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D);
+        false -> xae_raise(("Unbound variable: " ++ al_str(Hd)))
+    end.
+
+%% Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level declarations.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_eval(Expr, Genv) ->
     case ((is_list(Expr) andalso Expr =/= []) andalso
@@ -1916,14 +1982,19 @@ xae_eval(Expr, Genv) ->
             (al_car(Expr) =:= progn) andalso
             al_truthy(xae_proper_list_p(Expr))) of
             true -> xae_eval_top_progn(al_cdr(Expr), Genv, nil);
-            false -> Smap = xae_genv_structs(Genv),
-            case ((not al_truthy(xae_xat_decl_head_p(Expr))) andalso
-                ((not al_null(maps:get('__xat_any_gen', Smap, nil))) orelse
-                    (not al_null(maps:get('__xat_any_trait', Smap, nil))))) of
-                true -> xae_xat_audit_form(Expr, #{}, Smap, nil);
-                false -> ""
-            end,
-            xae_eval_nt(Expr, nil, Genv)
+            false -> case ((is_list(Expr) andalso Expr =/= []) andalso
+                is_atom(al_car(Expr)) andalso
+                al_truthy(xae_top_decl_head_p(al_car(Expr)))) of
+                true -> xae_eval_top_decl(al_car(Expr), al_cdr(Expr), Genv);
+                false -> Smap = xae_genv_structs(Genv),
+                case ((not al_truthy(xae_xat_decl_head_p(Expr))) andalso
+                    ((not al_null(maps:get('__xat_any_gen', Smap, nil))) orelse
+                        (not al_null(maps:get('__xat_any_trait', Smap, nil))))) of
+                    true -> xae_xat_audit_form(Expr, #{}, Smap, nil);
+                    false -> ""
+                end,
+                xae_eval_nt(Expr, nil, Genv)
+            end
         end
     end.
 

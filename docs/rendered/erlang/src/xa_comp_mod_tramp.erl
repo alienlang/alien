@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 52 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0]).
+-export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0, xa_rt_bmi2_probe_key/4]).
 
 %% Set up the native thread/heap and find xa-cli-main in the finished export table.
 xa_air_m4b_tramp_start_prefix_ir(Acc) ->
@@ -2282,6 +2282,17 @@ xa_rt_bmi2_bytes(Bs, Acc) ->
         false -> xa_rt_bmi2_bytes(al_cdr(Bs), al_cons(bytes_byte(al_car(Bs)), Acc))
     end.
 
+%% Environment key whose value `1` makes `rt_ffi_bmi2_probe` pick the portable LEB128/ZigZag path (14 bytes).
+xa_rt_bmi2_env_key() ->
+    "ALIEN_NO_BMI2=".
+
+%% Little-endian 32-bit word of env-key bytes `i..i+3`, so the probe's stack copy of the key always spells it
+%% (hand-typed immediates once stored "ALIEN_NO?BMI2=" and silently ignored ALIEN_NO_BMI2=1).
+% local
+xa_rt_bmi2_key_le32(I) ->
+    K = xa_rt_bmi2_env_key(),
+    (al_at(K, I) bor (al_wrap((al_at(K, al_wrap((I + 1))) bsl 8)) bor (al_wrap((al_at(K, al_wrap((I + 2))) bsl 16)) bor al_wrap((al_at(K, al_wrap((I + 3))) bsl 24))))).
+
 %% Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback).
 % local
 xa_rt_ffi_bmi2_probe_onto(Acc) ->
@@ -2292,15 +2303,15 @@ xa_rt_ffi_bmi2_probe_onto(Acc) ->
         cmp_ri(8, 0),
         jcc("e", ".Lbmi2_cpuid"),
         sub_ri(4, 24),
-        mov_ri(0, 1162431553),
+        mov_ri(0, xa_rt_bmi2_key_le32(0)),
         mov_mr32(4, 0, 0),
-        mov_ri(0, 1330536270),
+        mov_ri(0, xa_rt_bmi2_key_le32(4)),
         mov_mr32(4, 4, 0),
-        mov_ri(0, 1229799999),
+        mov_ri(0, xa_rt_bmi2_key_le32(8)),
         mov_mr32(4, 8, 0),
-        mov_ri(0, 50),
+        mov_ri(0, al_at(xa_rt_bmi2_env_key(), 12)),
         mov_mr8(4, 12, 0),
-        mov_ri(0, 61),
+        mov_ri(0, al_at(xa_rt_bmi2_env_key(), 13)),
         mov_mr8(4, 13, 0),
         label(".Lbmi2_env_lp"),
         mov_rm(9, 8, 0),
@@ -2759,11 +2770,58 @@ xa_rt_ffi_bmi2_x64_ir() ->
     xa_rt_ffi_bmi2_enc_one_onto(_Th5)
 end).
 
+%% Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
+%% `mov-ri rax, imm` and the contiguous 4- or 1-byte rax store after it (self-test guard), or nil when not contiguous.
+xa_rt_bmi2_probe_key(Ir, Imm, Acc, N) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> nil;
+        false ->
+            Ins = al_car(Ir),
+            Op = al_car(Ins),
+            case ((Op =:= 0) andalso (al_nth(1, Ins) =:= ".Lbmi2_env_lp")) of
+                true -> bytes_concat(lists:reverse(Acc));
+                false -> case ((Op =:= 4) andalso (al_nth(1, Ins) =:= 0)) of
+                    true -> xa_rt_bmi2_probe_key(al_cdr(Ir), al_nth(2, Ins), Acc, N);
+                    false -> case ((Op =:= 136) andalso
+                        (al_nth(1, Ins) =:= 4) andalso
+                        (al_nth(2, Ins) =:= N) andalso
+                        (al_nth(3, Ins) =:= 0)) of
+                        true -> xa_rt_bmi2_probe_key(
+                            al_cdr(Ir),
+                            Imm,
+                            [bytes_byte(((Imm bsr 24) band 255)) | [bytes_byte(((Imm bsr 16) band 255)) | [bytes_byte(((Imm bsr 8) band 255)) | al_cons(bytes_byte((Imm band 255)), Acc)]]],
+                            al_wrap((N + 4))
+                        );
+                        false -> case ((Op =:= 39) andalso
+                            (al_nth(1, Ins) =:= 4) andalso
+                            (al_nth(2, Ins) =:= N) andalso
+                            (al_nth(3, Ins) =:= 0)) of
+                            true -> xa_rt_bmi2_probe_key(al_cdr(Ir), Imm, al_cons(bytes_byte((Imm band 255)), Acc), al_wrap((N + 1)));
+                            false -> xa_rt_bmi2_probe_key(al_cdr(Ir), Imm, Acc, N)
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

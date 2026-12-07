@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 86 fns, 0 structs | 40 effectful]
+// [Alien pure view (go) | 90 fns, 0 structs | 42 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1413,7 +1413,9 @@ func xaeEvalCatchReturnD(args any, lenv any, genv any, d int64) (any, any) {
 	return v, xaeGenvWithCaps(xaeUnsyncDepth(genv, gSync, ng1), xaeGenvCaps(genv))
 }
 
-// Declare an extern-c binding whose body reports unsupported foreign execution.
+// Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
+// name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
+// under `__xae_ffi:<name>`.
 // local
 func xaeEvalExternC(args any, genv any) (any, any) {
 	if (!(pairp(args) && symbolp(alHead(args)) && pairp(alTail(args)) && stringp(alHead(alTail(args))))) {
@@ -1423,6 +1425,15 @@ func xaeEvalExternC(args any, genv any) (any, any) {
 		csym := alHead(alTail(args))
 		_rsv := xaeChkReservedName(aname)
 		_trm := xaeChkNotTraitMethod(aname, xaeGenvStructs(genv))
+		key := alCat("__xae_ffi:", stringDowncase(alStr(aname)))
+		tl := alTail(alTail(args))
+		sig := []any{
+			csym,
+			func() any { if (pairp(tl) && pairp(alTail(tl)) && pairp(alTail(alTail(tl)))) { return nth(2, tl) }; return nil }(),
+			xaeFfiParamTypes(func() any { if pairp(tl) { return alHead(tl) }; return nil }(), nil),
+		}
+		prev := alMapGetOr(xaeGenvStructs(genv), alSym(key), nil)
+		_dup := func() any { if ((prev == nil) || alEqual(prev, sig)) { return true }; return xaeRaise(alCat("FFI error: duplicate extern-c binding ", alStr(aname), " with a different C symbol or signature")) }()
 		msg := alCat("FFI error: cannot execute extern-c function '", alStr(aname), "' (\"", csym, "\") in alien-eval interpreter (compile with --out-obj)")
 		clo := xaeMakeCloTr(
 			[]any{alSym("_ffi_args")},
@@ -1438,7 +1449,19 @@ func xaeEvalExternC(args any, genv any) (any, any) {
 			0,
 		)
 		ng := xaeEnvDefineGlobal(aname, clo, genv)
-		return aname, ng
+		return aname, xaeGenvWithStructs(ng, xaeXatPut(xaeGenvStructs(ng), key, sig))
+	}
+}
+
+// The types of an extern-c parameter list `((p ty) ...)`, in order (names do not take part in a signature).
+func xaeFfiParamTypes(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else {
+		return xaeFfiParamTypes(
+			alTail(ps),
+			alCons(func() any { if (pairp(alHead(ps)) && pairp(alTail(alHead(ps)))) { return alHead(alTail(alHead(ps))) }; return alHead(ps) }(), acc),
+		)
 	}
 }
 
@@ -1645,23 +1668,11 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		} else {
 			alReturnVal([]any{xaeRetSentinel, v, ng1})
 		}
-	case alSym("defun"), alSym("defun-local"), alSym("def"), alSym("def-"):
-		return xaeEvalDefForm(args, lenv, genv)
 	case alSym("export"):
 		xaeCheckSymList(args, "export")
 		return alValues(nil, genv)
-	case alSym("extern-c"):
-		return xaeEvalExternC(args, genv)
-	case alSym("export-c"):
-		return xaeEvalExportC(args, genv)
-	case alSym("defstruct"), alSym("struct"):
-		return xaeEvalDefstruct(args, genv)
-	case alSym("data"):
-		return xaeEvalData(args, genv)
-	case alSym("trait"):
-		return xaeEvalTrait(args, genv)
-	case alSym("impl"):
-		return xaeEvalImpl(args, genv)
+	case alSym("defun"), alSym("defun-local"), alSym("def"), alSym("def-"), alSym("extern-c"), alSym("export-c"), alSym("defstruct"), alSym("struct"), alSym("data"), alSym("trait"), alSym("impl"):
+		return xaeEvalNontopDeclD(hd, args, lenv, genv, d)
 	case alSym("pack-dyn"):
 		return xaeT18bEvalPackDynD(args, lenv, genv, d)
 	case alSym("__xae_b_tcon_chk"):
@@ -2063,7 +2074,53 @@ func xaeEvalTopProgn(forms any, genv any, last any) (any, any) {
 	}
 }
 
-// Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
+// Whether `hd` heads a definition, struct, data, trait, impl or FFI declaration, which only top level declares.
+func xaeTopDeclHeadP(hd any) bool {
+	__xar_case_k := hd
+	switch __xar_case_k {
+	case alSym("defun"), alSym("defun-local"), alSym("def"), alSym("def-"), alSym("extern-c"), alSym("export-c"), alSym("defstruct"), alSym("struct"), alSym("data"), alSym("trait"), alSym("impl"):
+		return true
+	default:
+		return nil
+	}
+}
+
+// Runs a top-level declaration (`xae-top-decl-head-p`) with its handler.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalTopDecl(hd any, args any, genv any) any {
+	__xar_case_k := hd
+	switch __xar_case_k {
+	case alSym("defun"), alSym("defun-local"), alSym("def"), alSym("def-"):
+		return xaeEvalDefForm(args, nil, genv)
+	case alSym("extern-c"):
+		return xaeEvalExternC(args, genv)
+	case alSym("export-c"):
+		return xaeEvalExportC(args, genv)
+	case alSym("defstruct"), alSym("struct"):
+		return xaeEvalDefstruct(args, genv)
+	case alSym("data"):
+		return xaeEvalData(args, genv)
+	case alSym("trait"):
+		return xaeEvalTrait(args, genv)
+	default:
+		return xaeEvalImpl(args, genv)
+	}
+}
+
+// A declaration head below top level declares nothing: the compiler reads the form as a call, so a local or global
+// function of that name is called and an unbound head raises the compiler's own diagnostic.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalNontopDeclD(hd any, args any, lenv any, genv any, d int64) any {
+	if (alTruthy(xaeLenvFind(hd, lenv)) || alHas(xaeGenvBindings(genv), hd)) {
+		return xaeEvalCallSlow(hd, args, lenv, genv, d)
+	} else {
+		return xaeRaise(alCat("Unbound variable: ", alStr(hd)))
+	}
+}
+
+// Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level declarations.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEval(expr any, genv any) any {
 	if (pairp(expr) && symbolp(alHead(expr)) && alEq(alHead(expr), alSym("type"))) {
@@ -2073,6 +2130,8 @@ func xaeEval(expr any, genv any) any {
 		alEq(alHead(expr), alSym("progn")) &&
 		alTruthy(xaeProperListP(expr))) {
 		return xaeEvalTopProgn(alTail(expr), genv, nil)
+	} else if (pairp(expr) && symbolp(alHead(expr)) && alTruthy(xaeTopDeclHeadP(alHead(expr)))) {
+		return xaeEvalTopDecl(alHead(expr), alTail(expr), genv)
 	} else {
 		smap := xaeGenvStructs(genv)
 		if ((!alTruthy(xaeXatDeclHeadP(expr))) &&
