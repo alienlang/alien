@@ -71,23 +71,29 @@ extern const char kmd_irq40_1[], kmd_irq41_1[], kmd_irq42_1[], kmd_spurious0[], 
 extern const char kmd_pollsrv1[], kmd_h_zero[], kmd_h_mmio_floor[];
 extern const char kmd_h_ipi_floor[], kmd_h_ipi_floor_ack[], kmd_h_shoot_floor[], kmd_h_shoot_floor_ack[];
 extern const char kmd_h_probe_pte[], kmd_h_poll_floor_srv[];
+extern const char kmd_h_bad_frame[], kmd_h_bad_respawn[], kmd_h_vio_evil[];
+extern int64_t kmd_publish_fault_page(uint8_t *ram, uint8_t *pte, uint64_t pa);
+extern int64_t kmd_publish_respawn(uint8_t *ram, uint8_t *pt);
 extern const char __start_guest_user[], __stop_guest_user[];
 extern const char ku_ipc[], ku_b_entry[], ku_pf[], ku_bp[], ku_crash[], ku_blk[], ku_mmio_floor[], ku_shoot[];
 extern const char ku_smp[], ku_spin[], ku_probe_secret[], ku_probe_kernel[], ku_probe_cr3[], ku_probe_caps[];
 extern const char ku_probe_tlb[], ku_probe_sse[], ku_probe_x87[];
+extern const char ku_probe_pf_zero[], ku_probe_ep_wrap[], ku_probe_smp[], ku_probe_respawn[], ku_probe_vio[];
 #define UVA(sym) (U_CODE + (uint64_t)((sym) - __start_guest_user))
 
 /* ---- Kernel implementations: handler addresses ---- */
 enum { H_SEND, H_RECV, H_PF, H_UNMAP, H_RESPAWN, H_BLK, H_BLK_INIT, H_SHOOT, H_TLB_ACK, H_SMP_CALL, H_SMP_SERVE,
-       H_POLL, H_COUNT };
+       H_POLL, H_PROBE_U32, H_COUNT };
 static const char *const aos_names[H_COUNT] = {
     "sys_ep_send", "sys_ep_recv", "pf_demand", "sys_unmap", "dom_respawn", "sys_blk",
-    "sys_blk_init", "sys_tlb_shootdown", "ipi_tlb_ack", "sys_smp_call", "ipi_smp_serve", "smp_poll_serve"};
+    "sys_blk_init", "sys_tlb_shootdown", "ipi_tlb_ack", "sys_smp_call", "ipi_smp_serve", "smp_poll_serve",
+    "kmd_probe_u32"};
 static const void *const c_fns[H_COUNT] = {
     (const void *)c_sys_ep_send, (const void *)c_sys_ep_recv,     (const void *)c_pf_demand,
     (const void *)c_sys_unmap,   (const void *)c_dom_respawn,     (const void *)c_sys_blk,
     (const void *)c_sys_blk_init, (const void *)c_sys_tlb_shootdown, (const void *)c_ipi_tlb_ack,
-    (const void *)c_sys_smp_call, (const void *)c_ipi_smp_serve,  (const void *)c_smp_poll_serve};
+    (const void *)c_sys_smp_call, (const void *)c_ipi_smp_serve,  (const void *)c_smp_poll_serve,
+    (const void *)c_kmd_probe_u32};
 enum { I_FLOOR, I_AOS, I_C };
 static const char *const impl_names[] = {"floor", "aos", "c"};
 
@@ -213,7 +219,7 @@ static void ks_init(uint8_t *m, int impl) {
     cap_put(m, ks + KS_CAPS_A, 1, 1, 5, CAP_RECV);
     cap_put(m, ks + KS_CAPS_A, 2, 1, 4, CAP_SEND); /* stale epoch */
     ep_init(m, ks + KS_EP_AB, 5, 1, 2);
-    ep_init(m, ks + KS_EP_BA, 7, 2, 1);
+    ep_init(m, ks + KS_EP_BA, 6, 2, 1); /* first domain build advances it to 7 */
     p64(m, ks + KS_MBOX + 8, UPTE(F_SHOOT_A));
     p64(m, ks + KS_MBOX + 16, UPTE(F_SHOOT_B));
     p64(m, ks + KS_MBOX + 24, 200000000);
@@ -230,13 +236,14 @@ static void ks_init(uint8_t *m, int impl) {
     uint64_t meta = G_META_B;
     p64(m, meta + 8, CODE_PTE(F_CODE0));
     p64(m, meta + 16, CODE_PTE(F_CODE1));
-    p64(m, meta + 24, 2);
-    p64(m, meta + 32, 7);
-    p64(m, meta + 40, CAP_SEND);
-    int64_t g = hcall(impl == I_FLOOR ? I_C : impl, H_RESPAWN, (int64_t)(uintptr_t)(m + ks + KS_CAPS_B), LEN_CAPS,
+    int64_t g = hcall(impl == I_FLOOR ? I_C : impl, H_RESPAWN, (int64_t)(uintptr_t)(m + ks + KS_CAPS_B), LEN_B_RESP_CTX,
                       (int64_t)(uintptr_t)(m + ks + KS_BM), LEN_BM, (int64_t)(uintptr_t)(m + PT_B), 8192);
     if (g != 1) {
         fprintf(stderr, "kvm_md_bench: initial domain B build failed (%" PRId64 ")\n", g);
+        exit(1);
+    }
+    if (kmd_publish_respawn(m, m + PT_B)) {
+        fprintf(stderr, "kvm_md_bench: initial domain B publication refused\n");
         exit(1);
     }
 }
@@ -288,15 +295,6 @@ static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd) {
     fprintf(stderr, "kvm_md_bench: KVM_GET_SUPPORTED_CPUID exceeds 4096 entries\n");
     exit(1);
 }
-
-typedef struct {
-    uint32_t status, dfsel, drvsel, qsel, qnum, ready, isr;
-    uint64_t desc, avail, used;
-    uint16_t last_avail, used_idx;
-    uint8_t disk[64 * 512];
-    uint64_t requests;
-} Virtio;
-static Virtio vio;
 
 static void set_gate(uint8_t *idt, int v, uint64_t h) {
     uint64_t lo = (h & 0xffff) | (UINT64_C(0x08) << 16) | (UINT64_C(0x8e) << 40) | (((h >> 16) & 0xffff) << 48);
@@ -492,121 +490,7 @@ skip:
     return -1;
 }
 
-/* ---- Virtio-mmio block device (version 2, one queue, 64 sectors of RAM disk) ---- */
-static uint8_t *gpa(uint64_t a, uint64_t n) {
-    if (a > G_MEM_SIZE || n > G_MEM_SIZE - a) {
-        fprintf(stderr, "kvm_md_bench: virtio descriptor outside guest RAM (%#" PRIx64 "+%" PRIu64 ")\n", a, n);
-        exit(1);
-    }
-    return vmg.mem + a;
-}
-
-static void vio_reset(void) {
-    uint8_t disk[sizeof vio.disk];
-    memcpy(disk, vio.disk, sizeof disk);
-    memset(&vio, 0, sizeof vio);
-    memcpy(vio.disk, disk, sizeof disk);
-}
-
-/* Completes every newly available request synchronously (the doorbell exit is the device latency). */
-static void vio_notify(void) {
-    if (!vio.ready || vio.qnum == 0 || vio.qnum > 8 || !(vio.status & 4)) {
-        fprintf(stderr, "kvm_md_bench: virtio notify before DRIVER_OK\n");
-        exit(1);
-    }
-    /* Ring placement is guest-controlled: check alignment and the full extent before any offset math. */
-    if ((vio.desc & 15) || (vio.avail & 1) || (vio.used & 3) || vio.desc > G_MEM_SIZE - 16 * vio.qnum ||
-        vio.avail > G_MEM_SIZE - (6 + 2 * vio.qnum) || vio.used > G_MEM_SIZE - (6 + 8 * vio.qnum)) {
-        fprintf(stderr, "kvm_md_bench: virtio rings misplaced\n");
-        exit(1);
-    }
-    uint16_t aidx = __atomic_load_n((uint16_t *)gpa(vio.avail + 2, 2), __ATOMIC_ACQUIRE);
-    while (vio.last_avail != aidx) {
-        uint16_t head;
-        memcpy(&head, gpa(vio.avail + 4 + 2 * (uint64_t)(vio.last_avail % vio.qnum), 2), 2);
-        uint64_t addr[3];
-        uint32_t len[3];
-        uint16_t flags[3], d = head;
-        for (int k = 0; k < 3; ++k) {
-            if (d >= vio.qnum) goto bad;
-            uint8_t *de = gpa(vio.desc + 16 * (uint64_t)d, 16);
-            memcpy(&addr[k], de, 8);
-            memcpy(&len[k], de + 8, 4);
-            memcpy(&flags[k], de + 12, 2);
-            memcpy(&d, de + 14, 2);
-            if ((k < 2) != ((flags[k] & 1) != 0)) goto bad;
-        }
-        if (len[0] < 16 || (flags[0] & 2) || len[1] != 512 || len[2] < 1 || !(flags[2] & 2)) goto bad;
-        uint32_t type;
-        uint64_t sector;
-        memcpy(&type, gpa(addr[0], 16), 4);
-        memcpy(&sector, gpa(addr[0] + 8, 8), 8);
-        uint8_t status = 0;
-        uint32_t used_len = 1;
-        if (sector >= 64 || type > 1 || (type == 1) == ((flags[1] & 2) != 0)) status = 1;
-        else if (type == 1) memcpy(vio.disk + 512 * sector, gpa(addr[1], 512), 512);
-        else memcpy(gpa(addr[1], 512), vio.disk + 512 * sector, 512), used_len = 513;
-        *gpa(addr[2], 1) = status;
-        uint8_t *ue = gpa(vio.used + 4 + 8 * (uint64_t)(vio.used_idx % vio.qnum), 8);
-        uint32_t id = head;
-        memcpy(ue, &id, 4);
-        memcpy(ue + 4, &used_len, 4);
-        ++vio.used_idx;
-        __atomic_store_n((uint16_t *)gpa(vio.used + 2, 2), vio.used_idx, __ATOMIC_RELEASE);
-        ++vio.last_avail;
-        vio.isr |= 1;
-        ++vio.requests;
-    }
-    return;
-bad:
-    fprintf(stderr, "kvm_md_bench: malformed virtio descriptor chain\n");
-    exit(1);
-}
-
-static void vio_mmio(struct kvm_run *run) {
-    uint64_t off = run->mmio.phys_addr - G_VIRTIO;
-    if (run->mmio.phys_addr < G_VIRTIO || off >= LEN_VIRTIO || run->mmio.len != 4) {
-        fprintf(stderr, "kvm_md_bench: unexpected MMIO %#llx len %u\n", (unsigned long long)run->mmio.phys_addr,
-                run->mmio.len);
-        exit(1);
-    }
-    uint32_t v = 0;
-    if (run->mmio.is_write) {
-        memcpy(&v, run->mmio.data, 4);
-        switch (off) {
-        case 0x14: vio.dfsel = v; break;
-        case 0x24: vio.drvsel = v; break;
-        case 0x30: vio.qsel = v; break;
-        case 0x38: vio.qnum = v; break;
-        case 0x44: vio.ready = v & 1; break;
-        case 0x50: vio_notify(); break;
-        case 0x64: vio.isr &= ~v; break;
-        case 0x70: if (v == 0) vio_reset(); else vio.status = v; break;
-        case 0x80: vio.desc = (vio.desc & ~UINT64_C(0xffffffff)) | v; break;
-        case 0x84: vio.desc = (vio.desc & 0xffffffff) | ((uint64_t)v << 32); break;
-        case 0x90: vio.avail = (vio.avail & ~UINT64_C(0xffffffff)) | v; break;
-        case 0x94: vio.avail = (vio.avail & 0xffffffff) | ((uint64_t)v << 32); break;
-        case 0xa0: vio.used = (vio.used & ~UINT64_C(0xffffffff)) | v; break;
-        case 0xa4: vio.used = (vio.used & 0xffffffff) | ((uint64_t)v << 32); break;
-        default: break; /* DriverFeatures, the floor register 0x1f0 and the rest are accepted and ignored */
-        }
-        return;
-    }
-    switch (off) {
-    case 0x00: v = 0x74726976; break;
-    case 0x04: v = 2; break;
-    case 0x08: v = 2; break;
-    case 0x0c: v = 0x4b4d4441; break;
-    case 0x10: v = vio.dfsel == 1 ? 1 : 0; break; /* VIRTIO_F_VERSION_1 */
-    case 0x34: v = 8; break;
-    case 0x44: v = vio.ready; break;
-    case 0x60: v = vio.isr; break;
-    case 0x70: v = vio.status; break;
-    case 0x100: v = 64; break;
-    default: v = 0;
-    }
-    memcpy(run->mmio.data, &v, 4);
-}
+#include "kvm_md_virtio.h"
 
 /* ---- Guest runs ---- */
 typedef struct { struct kvm_regs r; uint64_t exc[8]; int ok; } Exit;
@@ -621,6 +505,12 @@ static void vcpu_go(int c, Exit *x) {
         }
         struct kvm_run *run = g->run[c];
         if (run->exit_reason == KVM_EXIT_MMIO) {
+            /* Only vCPU 0 owns the benchmark device; the model is intentionally synchronous. */
+            if (c != 0 || run->mmio.phys_addr - G_VIRTIO >= LEN_VIRTIO) {
+                fprintf(stderr, "kvm_md_bench: unexpected MMIO on vCPU %d at %#llx\n", c,
+                        (unsigned long long)run->mmio.phys_addr);
+                exit(1);
+            }
             vio_mmio(run);
             continue;
         }
@@ -715,14 +605,56 @@ static const char *const wl_names[W_COUNT] = {"cr3_pcid_ipc",   "pf_demand_page"
 static const int wl_ops[W_COUNT] = {2, 2, 1, 2, 2, 1, 1, 1};
 #define XD(i) (G_XDESC + 64 * (uint64_t)(i))
 
-/* Trap probes (S1/S2 checks in Ring 0): P_SLICE truncates A's endpoint slice (the EpHdr read must trap),
- * P_U32 sets the ring tail to 2^32-1 (the u32 tail store must trap), P_MMIO misaligns the virtio slice. */
-enum { P_NONE, P_SLICE, P_U32, P_MMIO, P_NOINV };
+/* Untimed VMM-initialized fixtures for the legacy traps and the hardening invariants. */
+enum { P_NONE, P_SLICE, P_U32, P_MMIO, P_NOINV, P_PF_ZERO, P_RESP_HIGH, P_OOM1, P_OOM2, P_EP_WRAP, P_SMP_WRAP,
+       P_SMP_FULL, P_BAD_FRAME, P_BAD_ALIGN, P_BAD_RESPAWN, P_VIO };
 
 typedef struct {
     int w, impl, pcid, probe;
     uint64_t entry; /* Ring-3 entry of domain A (0 = the workload default) */
 } Run;
+
+/* Seed only untimed probes, before either vCPU can run. */
+static void seed_hardening_probe(uint8_t *m, int probe) {
+    uint64_t bm = G_KSTATE + KS_BM, ch = G_KSTATE + KS_CHAN;
+    switch (probe) {
+    case P_PF_ZERO:
+        memset(m + FRAME(11), 0xa5, 8192);
+        break;
+    case P_RESP_HIGH:
+        p64(m, PT_B + 4088, UPTE(11) | PTE_OWN);
+        m[bm + 1] |= 8; /* extra owned page outside the old 64-entry scan */
+        break;
+    case P_OOM1:
+    case P_OOM2:
+        memset(m + bm, 0xff, LEN_BM);
+        /* Pinned frames stay unavailable when B tears down its mappings. Leave one or two reclaimable. */
+        p64(m, PT_B + pt_slot(U_SECRET), UPTE(10));
+        if (probe == P_OOM1) p64(m, PT_B + pt_slot(U_DATA), UPTE(9));
+        break;
+    case P_EP_WRAP:
+        p64(m, G_KSTATE + KS_EP_AB, UINT64_MAX);
+        p64(m, G_KSTATE + KS_EP_BA, UINT64_MAX);
+        break;
+    case P_SMP_WRAP:
+        for (uint64_t ring = ch; ring <= ch + 512; ring += 512) {
+            p64(m, ring + 120, UINT64_MAX - 7); /* previous sequence of slot 7 */
+            p64(m, ring + 256, UINT64_MAX);
+            p64(m, ring + 320, UINT64_MAX);
+            p64(m, ring + 328, UINT64_MAX);
+        }
+        break;
+    case P_BAD_ALIGN:
+    case P_BAD_RESPAWN:
+        memset(m + FRAME(11), 0xa5, 8192);
+        break;
+    case P_SMP_FULL:
+        /* Full reply bookkeeping, with no ready reply tag: the main CPU must time out. */
+        p64(m, ch + 512 + 320, 8);
+        break;
+    default: break;
+    }
+}
 
 /* Per-run guest state: kernel objects, frames, descriptors, TCBs and per-CPU blocks. */
 static void guest_prepare(const Run *rn) {
@@ -733,9 +665,9 @@ static void guest_prepare(const Run *rn) {
     memset(m + FRAME(F_CODE0), 0, 8192);
     memcpy(m + FRAME(F_CODE0), __start_guest_user, ulen);
     for (int f = F_ASTACK; f <= F_QUIT; ++f) memset(m + FRAME(f), 0, 4096);
-    for (uint64_t k = 0; k < 3; ++k) memset(m + g64(m, G_META_B + 48 + 8 * k), 0, 4096);
     p64(m, FRAME(F_SHOOT_A), VAL_A);
     p64(m, FRAME(F_SHOOT_B), VAL_B);
+    seed_hardening_probe(m, rn->probe);
     if (rn->probe == P_NOINV) p64(m, G_KSTATE + KS_MBOX + 32, 0x4000 | IPI_TLB_NOINV);
     uint64_t ks = G_KSTATE;
     uint64_t send_a[6] = {0, 0, ks + KS_CAPS_A, LEN_CAPS, ks + KS_EP_AB, LEN_EP};
@@ -745,22 +677,25 @@ static void guest_prepare(const Run *rn) {
     uint64_t shoot[6] = {PT_A + pt_slot(U_SHOOT), 8, ks + KS_MBOX, LEN_MBOX, G_LAPIC, 4096};
     uint64_t smp[6] = {0, 0, ks + KS_CHAN, LEN_CHAN, G_LAPIC, 4096};
     uint64_t recv_a[6] = {0, 0, ks + KS_EP_BA, LEN_EP, 0, 0}, recv_b[6] = {0, 0, ks + KS_EP_AB, LEN_EP, 0, 0};
-    uint64_t resp[6] = {ks + KS_CAPS_B, LEN_CAPS, ks + KS_BM, LEN_BM, PT_B, 8192};
+    uint64_t resp[6] = {ks + KS_CAPS_B, LEN_B_RESP_CTX, ks + KS_BM, LEN_BM, PT_B, 8192};
     uint64_t ack[6] = {U_SHOOT, 8, ks + KS_MBOX, LEN_MBOX, G_LAPIC, 4096};
     uint64_t poll[6] = {0, 0, ks + KS_CHAN, LEN_CHAN, FRAME(F_QUIT), 8};
     if (rn->probe == P_SLICE) send_a[5] = 100;
-    if (rn->probe == P_U32) p64(m, ks + KS_EP_AB, UINT64_C(0xffffffffffffffff));
     for (int k = 0; k < 3; ++k)
         for (int s = 0; s < NSYS; ++s)
             desc_put(m, (k == 0 ? G_KTAB_A : k == 1 ? G_KTAB_B : G_KTAB_A2) + 64 * (uint64_t)s,
                      (uint64_t)(uintptr_t)kmd_h_zero, K_RET | KIND_USER, NULL);
     uint64_t U = KIND_USER;
     desc_put(m, G_KTAB_A + 64 * SYS_SEND, hand(impl, H_SEND, 1), K_SWITCH | U, send_a);
+    if (rn->probe == P_U32) {
+        uint64_t narrow[6] = {UINT64_MAX, 0, ks + KS_EP_AB, LEN_EP, 0, 0};
+        desc_put(m, G_KTAB_A + 64 * SYS_SEND, hand(impl, H_PROBE_U32, 1), K_RET, narrow);
+    }
     desc_put(m, G_KTAB_A + 64 * SYS_UNMAP, hand(impl, H_UNMAP, 1), K_INVLPG_ARG | U, mm);
     desc_put(m, G_KTAB_A + 64 * SYS_BLK, hand(impl, H_BLK, 1), K_RET | U, blk);
     desc_put(m, G_KTAB_A + 64 * SYS_BLK_INIT, hand(impl, H_BLK_INIT, 1), K_RET | U, blk);
     desc_put(m, G_KTAB_A + 64 * SYS_SHOOT, hand(impl, H_SHOOT, 1), K_INVLPG_FIX, shoot);
-    desc_put(m, G_KTAB_A + 64 * SYS_SMP_CALL, hand(impl, H_SMP_CALL, 1), K_RET | U, smp);
+    desc_put(m, G_KTAB_A + 64 * SYS_SMP_CALL, hand(impl, H_SMP_CALL, 1), (impl == I_FLOOR ? K_RET : K_SMP_REPLY) | U, smp);
     desc_put(m, G_KTAB_A + 64 * SYS_MMIO_FLOOR, (uint64_t)(uintptr_t)kmd_h_mmio_floor, K_RET | U, NULL);
     uint64_t probe[6] = {0, 0, PT_A + pt_slot(U_SHOOT), 8, UPTE(F_SHOOT_B), 0};
     desc_put(m, G_KTAB_A + 64 * SYS_PROBE_PTE, (uint64_t)(uintptr_t)kmd_h_probe_pte, K_RET | U, probe);
@@ -773,6 +708,12 @@ static void guest_prepare(const Run *rn) {
     if (impl == I_FLOOR && rn->w == W_PF) desc_put(m, XD(2), 0, K_BP_SKIP, NULL);
     else desc_put(m, XD(2), hand(impl, H_PF, 1), K_PF | U, mm);
     desc_put(m, XD(3), hand(impl, H_RESPAWN, 1), K_RESPAWN, resp);
+    if (rn->probe == P_BAD_FRAME || rn->probe == P_BAD_ALIGN) {
+        uint64_t bad[6] = {0, 0, ks + KS_BM, LEN_BM, PT_A, rn->probe == P_BAD_FRAME ? G_KSTATE : FRAME(11) + 8};
+        desc_put(m, XD(2), (uint64_t)(uintptr_t)kmd_h_bad_frame, K_PF | U, bad);
+    }
+    if (rn->probe == P_BAD_RESPAWN) desc_put(m, XD(3), (uint64_t)(uintptr_t)kmd_h_bad_respawn, K_RESPAWN, resp);
+    if (rn->probe == P_VIO) desc_put(m, G_KTAB_A + 64 * SYS_PROBE_VIO, (uint64_t)(uintptr_t)kmd_h_vio_evil, K_RET | U, blk);
     desc_put(m, XD(4), hand(impl, H_TLB_ACK, 1), K_RET, ack);
     desc_put(m, XD(5), hand(impl, H_SMP_SERVE, 1), K_RET, smp);
     desc_put(m, XD(6), hand(impl, H_TLB_ACK, 1), K_RET, ack);
@@ -809,7 +750,7 @@ static void guest_prepare(const Run *rn) {
     p64(m, B + T_PCID, rn->pcid ? 2 : 0);
     p64(m, B + T_ERIP, UVA(ku_b_entry));
     p64(m, B + T_ERSP, U_STACK + 0x1000);
-    p64(m, B + T_ZERO, G_META_B + 48);
+    p64(m, B + T_CAP0, (g64(m, ks + KS_CAPS_B + 16) >> 32) << 32);
     p64(m, B + T_RIP, UVA(ku_b_entry));
     p64(m, B + T_RSP, U_STACK + 0x1000);
     p64(m, B + T_RFL, 0x202);
@@ -832,6 +773,7 @@ static void guest_prepare(const Run *rn) {
     p64(m, G_VQ + VQ_PA, G_VQ);
     for (int i = 8; i < 512; ++i) m[G_VQ + VQ_WBUF + i] = (uint8_t)(i * 7 + 3);
     vio_reset();
+    vio_faults = 0;
 }
 
 static void exit_dump(const char *what, const Exit *x);
@@ -898,6 +840,11 @@ static Result guest_run(const Run *rn, int64_t n) {
         exit_dump(what, &x);
         exit(1);
     }
+    if (vio_faults) {
+        fprintf(stderr, "kvm_md_bench: %s/%s: the virtio device refused %" PRIu64 " driver actions\n", wl_names[rn->w],
+                impl_names[rn->impl], vio_faults);
+        exit(1);
+    }
     uint64_t sum = x.r.rsi;
     if (rn->w == W_SHOOT && rn->impl != I_FLOOR && x.r.rbx != 0) {
         fprintf(stderr, "kvm_md_bench: shootdown read %llu stale values with INVLPG\n", (unsigned long long)x.r.rbx);
@@ -907,12 +854,22 @@ static Result guest_run(const Run *rn, int64_t n) {
 }
 
 /* ---- Single-address-space (software-isolated) arms: the same handlers called directly ---- */
-static uint8_t *sip_mem, *sip_pool; /* kernel objects and a host twin of the frame pool */
+static uint8_t *sip_mem; /* host twin of guest RAM, including the frame pool */
 
-static void zero_page(void *p) {
-    void *d = p;
-    uint64_t c = 512;
-    __asm__ volatile("rep stosq" : "+D"(d), "+c"(c) : "a"(0) : "memory");
+static uint64_t boot_handle(const uint8_t *m) { return g64(m, G_KSTATE + KS_CAPS_B + 16) & ~UINT64_C(0xffffffff); }
+
+static int64_t sip_pf(int impl, uint8_t *m, int64_t va, int64_t event) {
+    int64_t pa = hcall(impl, H_PF, va, event, (int64_t)(uintptr_t)(m + G_KSTATE + KS_BM), LEN_BM,
+                       (int64_t)(uintptr_t)(m + PT_A), 4096);
+    if (pa >= 0 && kmd_publish_fault_page(m, m + PT_A + pt_slot((uint64_t)va), (uint64_t)pa)) abort();
+    return pa;
+}
+
+static int64_t sip_respawn(int impl, uint8_t *m) {
+    int64_t g = hcall(impl, H_RESPAWN, (int64_t)(uintptr_t)(m + G_KSTATE + KS_CAPS_B), LEN_B_RESP_CTX,
+                      (int64_t)(uintptr_t)(m + G_KSTATE + KS_BM), LEN_BM, (int64_t)(uintptr_t)(m + PT_B), 8192);
+    if (g >= 0 && kmd_publish_respawn(m, m + PT_B)) abort();
+    return g;
 }
 
 static Result sip_run(int w, int impl, int64_t n) {
@@ -921,28 +878,27 @@ static Result sip_run(int w, int impl, int64_t n) {
     int64_t caps_a = (int64_t)(uintptr_t)(m + G_KSTATE + KS_CAPS_A), caps_b = (int64_t)(uintptr_t)(m + G_KSTATE + KS_CAPS_B);
     int64_t ep_ab = (int64_t)(uintptr_t)(m + G_KSTATE + KS_EP_AB), ep_ba = (int64_t)(uintptr_t)(m + G_KSTATE + KS_EP_BA);
     int64_t bm = (int64_t)(uintptr_t)(m + G_KSTATE + KS_BM), pt_a = (int64_t)(uintptr_t)(m + PT_A);
-    int64_t dom_b = (int64_t)(uintptr_t)(m + PT_B);
+    const uint64_t cap_b = boot_handle(m);
     uint64_t sum = 0;
     int64_t t0 = now_ns();
     uint64_t c0 = rdtsc_begin();
     for (int64_t i = 0; i < n; ++i) {
         if (w == W_IPC) {
-            if (hcall(impl, H_SEND, i, 0, caps_a, LEN_CAPS, ep_ab, LEN_EP) < 0) abort();
-            int64_t q = hcall(impl, H_RECV, 0, 0, ep_ab, LEN_EP, 0, 0);
-            if (hcall(impl, H_SEND, 3 * q + 1, 0, caps_b, LEN_CAPS, ep_ba, LEN_EP) < 0) abort();
-            sum += (uint64_t)hcall(impl, H_RECV, 0, 0, ep_ba, LEN_EP, 0, 0);
+            if (hcall(impl, H_SEND, i, CAP0_A, caps_a, LEN_CAPS, ep_ab, LEN_EP) != 0 ||
+                hcall(impl, H_RECV, 0, 0, ep_ab, LEN_EP, 0, 0) != 0) abort();
+            uint64_t q = g64(m, G_KSTATE + KS_EP_AB + EP_RESULT);
+            if (hcall(impl, H_SEND, (int64_t)(3 * q + 1), (int64_t)cap_b, caps_b, LEN_CAPS, ep_ba, LEN_EP) != 0 ||
+                hcall(impl, H_RECV, 0, 0, ep_ba, LEN_EP, 0, 0) != 0) abort();
+            sum += g64(m, G_KSTATE + KS_EP_BA + EP_RESULT);
         } else if (w == W_PF) {
             int64_t va = U_DEMAND + (i & 63) * 4096;
-            int64_t pa = hcall(impl, H_PF, va, 6 | (INT64_C(14) << 32), bm, LEN_BM, pt_a, 4096);
-            if (pa <= 0) abort();
-            zero_page(sip_pool + ((uint64_t)pa - G_POOL));
+            if (sip_pf(impl, m, va, 6 | (INT64_C(14) << 32)) <= 0) abort();
             sum += (uint64_t)i + (uint64_t)hcall(impl, H_UNMAP, va, 0, bm, LEN_BM, pt_a, 4096);
         } else {
-            if (hcall(impl, H_SEND, (i & 1) | (int64_t)MSG_CRASH, 0, caps_a, LEN_CAPS, ep_ab, LEN_EP) < 0) abort();
-            if (hcall(impl, H_RECV, 0, 0, ep_ab, LEN_EP, 0, 0) < 0) abort();
-            int64_t g = hcall(impl, H_RESPAWN, caps_b, LEN_CAPS, bm, LEN_BM, dom_b, 8192);
+            if (hcall(impl, H_SEND, (i & 1) | (int64_t)MSG_CRASH, CAP0_A, caps_a, LEN_CAPS, ep_ab, LEN_EP) != 0 ||
+                hcall(impl, H_RECV, 0, 0, ep_ab, LEN_EP, 0, 0) != 0) abort();
+            int64_t g = sip_respawn(impl, m);
             if (g < 0) abort();
-            for (uint64_t k = 0; k < 3; ++k) zero_page(sip_pool + (g64(m, G_META_B + 48 + 8 * k) - G_POOL));
             sum += (uint64_t)g;
         }
     }
@@ -1030,6 +986,170 @@ static int trap_probes(void) {
     return 0;
 }
 
+/* Validate page preparation without publishing anything, then exercise both window endpoints on KVM. */
+static int paging_probes(int impl) {
+    uint8_t *m = sip_mem;
+    ks_init(m, impl);
+    int64_t bm = (int64_t)(uintptr_t)(m + G_KSTATE + KS_BM), pt = (int64_t)(uintptr_t)(m + PT_A);
+    const int64_t pf = INT64_C(14) << 32;
+    const int64_t errors[] = {0, 5, 7, 12, 20, 36, 68, 32772};
+    for (unsigned k = 0; k < sizeof errors / sizeof *errors; ++k)
+        if (hcall(impl, H_PF, U_DEMAND, pf | errors[k], bm, LEN_BM, pt, 4096) != -2)
+            return probe_fail("PF error classification");
+    if (hcall(impl, H_PF, U_DEMAND, (INT64_C(13) << 32) | 4, bm, LEN_BM, pt, 4096) != -1 ||
+        hcall(impl, H_PF, U_DEMAND - 1, pf | 4, bm, LEN_BM, pt, 4096) != -3 ||
+        hcall(impl, H_PF, U_DEMAND + U_DEMAND_PAGES * 4096, pf | 6, bm, LEN_BM, pt, 4096) != -3 ||
+        m[G_KSTATE + KS_BM + 1] != 7 || g64(m, PT_A + pt_slot(U_DEMAND)))
+        return probe_fail("PF reject without mutation");
+    uint8_t saved_bm[LEN_BM];
+    memcpy(saved_bm, m + G_KSTATE + KS_BM, LEN_BM);
+    memset(m + G_KSTATE + KS_BM, 0xff, LEN_BM);
+    int64_t full = hcall(impl, H_PF, U_DEMAND, pf | 6, bm, LEN_BM, pt, 4096);
+    for (int i = 0; i < LEN_BM; ++i)
+        if (m[G_KSTATE + KS_BM + (unsigned)i] != 0xff) full = 0;
+    if (full != -5 || g64(m, PT_A + pt_slot(U_DEMAND))) return probe_fail("PF with an exhausted pool");
+    memcpy(m + G_KSTATE + KS_BM, saved_bm, LEN_BM);
+    memset(m + FRAME(11), 0x6b, 4096);
+    int64_t pa = hcall(impl, H_PF, U_DEMAND, pf | 4, bm, LEN_BM, pt, 4096);
+    if (pa != (int64_t)FRAME(11) || g64(m, PT_A + pt_slot(U_DEMAND)) || m[pa] != 0x6b)
+        return probe_fail("PF reservation without publication");
+    if (kmd_publish_fault_page(m, m + PT_A + pt_slot(U_DEMAND), (uint64_t)pa) || m[pa] || g64(m, PT_A + pt_slot(U_DEMAND)) != (UPTE(11) | PTE_OWN) ||
+        hcall(impl, H_PF, U_DEMAND, pf | 4, bm, LEN_BM, pt, 4096) != -4)
+        return probe_fail("PF installed mapping");
+    Run rn = {W_PF, impl, vmg.pcid, P_PF_ZERO, UVA(ku_probe_pf_zero)};
+    uint64_t wall;
+    Exit x = guest_exec(&rn, 1, &wall);
+    if (x.r.rax != SYS_EXIT || x.r.r12 != 0) return probe_fail("dirty demand pages are zero on first load");
+    return 0;
+}
+
+/* Exercise complete teardown and both partial-reservation rollbacks on the real fault path. */
+static int respawn_probes(int impl) {
+    Run rn = {W_RESPAWN, impl, vmg.pcid, P_RESP_HIGH, UVA(ku_probe_respawn)};
+    uint64_t wall;
+    Exit x = guest_exec(&rn, 1, &wall);
+    uint8_t *m = vmg.mem;
+    uint64_t ks = G_KSTATE, bm = ks + KS_BM;
+    if (x.r.rax != SYS_EXIT || x.r.r12 != 2 || x.r.r13 != 0xb0b0 || x.r.r14 != 0 || g64(m, PT_B + 4088) ||
+        m[bm + 1] != 7 || boot_handle(m) != (UINT64_C(2) << 32) || g64(m, ks + KS_EP_BA + 208) != 8) {
+        exit_dump("respawn probe", &x);
+        return probe_fail("respawn reclaimed last PTE and re-established authorized service");
+    }
+    int64_t caps = (int64_t)(uintptr_t)(m + ks + KS_CAPS_B), ep = (int64_t)(uintptr_t)(m + ks + KS_EP_BA);
+    if (hcall(impl, H_SEND, 0, INT64_C(1) << 32, caps, LEN_CAPS, ep, LEN_EP) != -4)
+        return probe_fail("retired slot generation");
+    p64(m, ks + KS_CAPS_B + 8, 7); /* simulate an old capability object record, not a guest action */
+    if (hcall(impl, H_SEND, 0, INT64_C(2) << 32, caps, LEN_CAPS, ep, LEN_EP) != -4)
+        return probe_fail("retired endpoint generation");
+    for (int p = P_OOM1; p <= P_OOM2; ++p) {
+        rn.probe = p;
+        rn.entry = 0;
+        x = guest_exec(&rn, 1, &wall);
+        if (x.r.rax != X_FATAL || x.exc[0] != 13 || (int64_t)x.exc[7] != -3 || g64(m, G_META_B) != 1 ||
+            g64(m, ks + KS_EP_BA + 208) != 7 || g64(m, G_META_B + 48) || g64(m, G_META_B + 56) ||
+            g64(m, G_META_B + 64) || m[bm + 1] != (p == P_OOM1 ? 0xfe : 0xfc))
+            return probe_fail("respawn allocation rollback");
+        for (int i = 0; i < LEN_BM; ++i)
+            if (i != 1 && m[bm + (unsigned)i] != 0xff) return probe_fail("respawn bitmap rollback");
+        for (unsigned i = 0; i < 512; ++i)
+            if (g64(m, PT_B + 8 * i)) return probe_fail("respawn failure left a PTE");
+        for (unsigned i = 0; i < 8; ++i)
+            if (g64(m, ks + KS_CAPS_B + 24 + 32 * i) & UINT64_C(0xffff0000)) return probe_fail("respawn kept a live cap");
+    }
+    return 0;
+}
+
+/* Check signed payload delivery across wrapping counters and inspect LAPIC ISR after a failed reply. */
+static int ipc_hardening_probes(int impl) {
+    Run rn = {W_IPC, impl, vmg.pcid, P_EP_WRAP, UVA(ku_probe_ep_wrap)};
+    uint64_t wall, ch = G_KSTATE + KS_CHAN;
+    uint8_t *m = vmg.mem;
+    Exit x = guest_exec(&rn, 1, &wall);
+    if (x.r.rax != SYS_EXIT || x.r.r12 != UINT64_C(0xc000000000000001) || x.r.r13 ||
+        g64(m, G_KSTATE + KS_EP_AB) || g64(m, G_KSTATE + KS_EP_BA))
+        return probe_fail("endpoint wrap and negative reply");
+    rn.entry = UVA(ku_probe_smp);
+    rn.probe = P_SMP_WRAP;
+    for (int w = W_SMP_IPI; w <= W_SMP_POLL; ++w) {
+        rn.w = w;
+        x = guest_exec(&rn, 1, &wall);
+        if (x.r.rax != SYS_EXIT || (int64_t)x.r.r12 != -2 || x.r.r13 || g64(m, ch + 256) ||
+            g64(m, ch + 320) || g64(m, ch + 512 + 256) || g64(m, ch + 512 + 320))
+            return probe_fail("SMP wrap and negative reply");
+    }
+    rn.w = W_SMP_IPI;
+    rn.probe = P_SMP_FULL;
+    x = guest_exec(&rn, 1, &wall);
+    struct kvm_lapic_state lapic;
+    uint32_t isr;
+    if (ioctl(vmg.vcpu[1], KVM_GET_LAPIC, &lapic) < 0) die("KVM_GET_LAPIC");
+    memcpy(&isr, lapic.regs + 0x100 + 16 * (IPI_SMP / 32), sizeof isr);
+    if (x.r.rax != SYS_EXIT || (int64_t)x.r.r13 != -2 || g64(m, ch + 256) != 1 ||
+        g64(m, ch + 512 + 320) != 8 || (isr & (UINT32_C(1) << (IPI_SMP % 32))))
+        return probe_fail("EOI after a full reply ring");
+    return 0;
+}
+
+/* The shared fault continuations validate a handler's reserved frames before any store: a frame
+ * outside the pool or misaligned, and a respawn record with one bad frame, are fatal and change nothing. */
+static int frame_probes(void) {
+    uint8_t *m = vmg.mem;
+    for (int p = P_BAD_FRAME; p <= P_BAD_ALIGN; ++p) {
+        Run rn = {W_PF, I_C, vmg.pcid, p, UVA(ku_probe_pf_zero)};
+        uint64_t wall, want = p == P_BAD_FRAME ? G_KSTATE : FRAME(11) + 8;
+        Exit x = guest_exec(&rn, 1, &wall);
+        if (x.r.rax != X_FATAL || x.exc[0] != 14 || x.exc[7] != want || g64(m, G_KSTATE) != 1 ||
+            g64(m, PT_A + pt_slot(U_DEMAND)) || (p == P_BAD_ALIGN && m[FRAME(11) + 8] != 0xa5)) {
+            exit_dump("bad reserved frame", &x);
+            return probe_fail("bad reserved frame refused");
+        }
+    }
+    Run rn = {W_RESPAWN, I_C, vmg.pcid, P_BAD_RESPAWN, 0};
+    uint64_t wall;
+    Exit x = guest_exec(&rn, 1, &wall);
+    if (x.r.rax != X_FATAL || x.exc[0] != 13 || x.exc[7] != UINT64_MAX || g64(m, G_KSTATE) != 1 ||
+        m[FRAME(11)] != 0xa5 || m[FRAME(12)] != 0xa5 || g64(m, PT_B + pt_slot(U_STACK)) != (UPTE(8) | PTE_OWN)) {
+        exit_dump("bad respawn frame", &x);
+        return probe_fail("bad respawn record refused before publication");
+    }
+    printf("META hardening_frames pf_out_of_pool=refused pf_misaligned=refused respawn_bad_record=refused\n");
+    return 0;
+}
+
+/* A hostile Ring-0 driver submits 9 malformed requests through real doorbell exits; the device must
+ * refuse each one without DMA, and the arm's own driver must then re-initialize it and do real I/O. */
+static int virtio_probes(int impl) {
+    Run rn = {W_BLK_POLL, impl, vmg.pcid, P_VIO, UVA(ku_probe_vio)};
+    uint64_t wall;
+    Exit x = guest_exec(&rn, 1, &wall);
+    if (x.r.rax != SYS_EXIT || x.r.r12 != 0x1ff || x.r.r15 != 2 || x.r.r14 != 5 * UINT64_C(0x9E3779B97F4A7C15) ||
+        vio_faults != 9 || vio.requests != 2) {
+        exit_dump("virtio probe", &x);
+        fprintf(stderr, "kvm_md_bench: virtio probe r12=%#llx r14=%#llx r15=%llu faults=%" PRIu64 " requests=%" PRIu64 "\n",
+                (unsigned long long)x.r.r12, (unsigned long long)x.r.r14, (unsigned long long)x.r.r15, vio_faults,
+                vio.requests);
+        return probe_fail("virtio hostile driver");
+    }
+    return 0;
+}
+
+static int hardening_probes(void) {
+    int rc = vio_selfcheck();
+    if (rc != 0) {
+        fprintf(stderr, "kvm_md_bench: virtio defensive self-check failed (%d)\n", rc);
+        return -1;
+    }
+    printf("META hardening_virtio mmio_state dma_extents avail_bound_wrap completion\n");
+    if (frame_probes()) return -1;
+    for (int impl = I_AOS; impl <= I_C; ++impl) {
+        if (paging_probes(impl) || respawn_probes(impl) || ipc_hardening_probes(impl) || virtio_probes(impl)) return -1;
+        printf("META hardening_%s page_prepare_zero_bounds respawn_full_pt_rollback_epochs ipc_wrap_status_eoi "
+               "virtio_hostile_driver_9_refused\n",
+               impl_names[impl]);
+    }
+    return 0;
+}
+
 /* The TLB is real on one vCPU: after retargeting U_SHOOT's PTE without INVLPG the cached translation
  * still reads the old frame (counted over 1000 tries); after INVLPG it reads the new one (else the run
  * fails). A nested-virtualization exit in between flushes the TLB, so the count may be below 1000. */
@@ -1084,16 +1204,15 @@ static uint64_t fuzz(int impl, int64_t steps) {
         }
         int64_t r;
         switch ((uint64_t)v[2] % 9) {
-        case 0: r = hcall(impl, H_SEND, v[0], v[1], ks + KS_CAPS_A, LEN_CAPS, ks + KS_EP_AB, LEN_EP); break;
-        case 1: r = hcall(impl, H_SEND, v[0], v[1], ks + KS_CAPS_B, LEN_CAPS, ks + KS_EP_BA, LEN_EP); break;
+        case 0: r = hcall(impl, H_SEND, v[0], (v[0] & 1) ? CAP0_A : v[1], ks + KS_CAPS_A, LEN_CAPS, ks + KS_EP_AB, LEN_EP); break;
+        case 1: r = hcall(impl, H_SEND, v[0], (v[0] & 1) ? (int64_t)boot_handle(m) : v[1],
+                          ks + KS_CAPS_B, LEN_CAPS, ks + KS_EP_BA, LEN_EP); break;
         case 2: r = hcall(impl, H_RECV, 0, 0, ks + ((v[0] & 1) ? KS_EP_AB : KS_EP_BA), LEN_EP, 0, 0); break;
-        case 3: r = hcall(impl, H_PF, v[0], v[1], ks + KS_BM, LEN_BM, (int64_t)(uintptr_t)(m + PT_A), 4096); break;
-        case 4: r = hcall(impl, H_PF, U_DEMAND + (v[0] & 0x3ffff), 6 | (INT64_C(14) << 32), ks + KS_BM, LEN_BM,
-                          (int64_t)(uintptr_t)(m + PT_A), 4096); break;
+        case 3: r = sip_pf(impl, m, v[0], v[1]); break;
+        case 4: r = sip_pf(impl, m, U_DEMAND + (v[0] & 0x3ffff), 6 | (INT64_C(14) << 32)); break;
         case 5: r = hcall(impl, H_UNMAP, (v[0] & 1) ? v[1] : U_DEMAND + (v[1] & 0x3ffff), 0, ks + KS_BM, LEN_BM,
                           (int64_t)(uintptr_t)(m + PT_A), 4096); break;
-        case 6: r = hcall(impl, H_RESPAWN, ks + KS_CAPS_B, LEN_CAPS, ks + KS_BM, LEN_BM,
-                          (int64_t)(uintptr_t)(m + PT_B), 8192); break;
+        case 6: r = sip_respawn(impl, m); break;
         case 7: r = hcall(impl, H_BLK, v[0], v[1], rg, LEN_VIRTIO, vq, LEN_VQ); break;
         default: r = hcall(impl, H_BLK_INIT, 0, 0, rg, LEN_VIRTIO, vq, LEN_VQ); break;
         }
@@ -1242,9 +1361,8 @@ int main(int argc, char **argv) {
     pin_self(cpu0);
     setvbuf(stdout, NULL, _IOLBF, 0);
     load_aos(argv[1], argv[2]);
-    sip_mem = aligned_alloc(4096, 0x40000);
-    sip_pool = aligned_alloc(4096, (size_t)POOL_FRAMES * 4096);
-    if (!sip_mem || !sip_pool) die("aligned_alloc");
+    sip_mem = aligned_alloc(4096, G_MEM_SIZE);
+    if (!sip_mem) die("aligned_alloc");
     t1.cpu = cpu1;
     int kvm_ok = !no_kvm && guest_open(&vmg) == 0;
     if (no_kvm) kvm_skip_reason = "--no-kvm";
@@ -1256,7 +1374,8 @@ int main(int argc, char **argv) {
     printf("META host_tsc_khz %" PRIu64 "\n", host_khz);
     if (!kvm_ok) printf("SKIP %s\n", kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
     else if (!vmg.pcid) printf("SKIP guest CPUID lacks PCID (PCID arms)\n");
-    if (kvm_ok && (trap_probes() || isolation_probes(I_AOS) || isolation_probes(I_C) || tlb_probe())) return 1;
+    if (kvm_ok && (trap_probes() || isolation_probes(I_AOS) || isolation_probes(I_C) || tlb_probe() || hardening_probes()))
+        return 1;
     uint64_t fz = fuzz(I_C, 200000);
     if (fuzz(I_AOS, 200000) != fz) {
         fprintf(stderr, "kvm_md_bench: differential fuzz mismatch\n");
@@ -1332,7 +1451,6 @@ int main(int argc, char **argv) {
         guest_close(&vmg);
     }
     free(sip_mem);
-    free(sip_pool);
     munmap(aos.bytes, aos.size);
     return 0;
 }
