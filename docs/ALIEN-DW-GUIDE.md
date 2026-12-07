@@ -298,6 +298,8 @@ build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
 1. **50,000-row Zero-ETL handoff**: compares zero-copy `ColSegment` handoff (`db.dw_bridge/db-snap->dw-table-fast`) against row-by-row `dw.db_bridge/dw-db-ingest-snap`.
 2. **Concurrent `--acr -O2` HTAP**: runs a live OLTP writer (`2,000` mixed update/insert/delete transactions streaming CDC to an HTAP actor) concurrently with an OLAP reader executing `20` analytical `GROUP BY region SUM(amount)` rollups, asserting bit-exact final checksum parity.
 
+The current [pinned Parquet A/B sweep](../bench/dw/results.json) records **37.85 ms before and 33.51 ms after** for the 6M-row Snappy PQ4 group-by. Packing four price totals per group reduces the live accumulator state without changing the summation order. All five queries matched bit-for-bit, with identical row-group and column reads. The cross-engine runs below are historical comparisons on their original builds.
+
 ### Multi-Wave Scale-Out, AlienQL Core/ClickBench/TPC-H, Direct-on-Parquet `io_uring`, Streaming Spill & 8x A100 GPU Benchmarks (Waves 2-9)
 
 All Wave 2-9 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parquet `io_uring`, disk-spilling, WebAssembly edge, multimodal, and GPU suites are checked in and verified bit-exact against DuckDB 1.4.5/2.0.1, ClickHouse (`chdb` 4.5.1), Polars 1.36.1/2.2.0, and Apache DataFusion 50.1/55.0:
