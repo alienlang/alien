@@ -230,6 +230,24 @@
          (match b ((r/Err _) nil) ((r/Ok f) (f64< (rel (g/aerofanno-friction f) 3.4602245318416853e-15) 1e-12)))
          (match c ((r/Err _) nil) ((r/Ok f) (f64< (rel (g/aerofanno-friction f) 1.0000003333336667e-12) 1e-12))))))
 
+;; Weak-shock entropy and near-sonic oblique deflection peak must avoid cancellation against 80-digit references.
+(def- review-shock-near () -> bool
+  (and (match (g/aero-normal-shock 1.0025 1.4)
+         ((r/Err _) nil)
+         ((r/Ok s) (f64< (rel (g/aeroshock-entropy s) 2.0153753762788063e-8) 1e-12)))
+       (match (g/aero-normal-shock 1.003 1e8)
+         ((r/Err _) nil)
+         ((r/Ok s) (f64< (rel (g/aeroshock-entropy s) 1.420754509736227e-15) 1e-12)))
+       (match (g/aero-normal-shock 1.05 1.4)
+         ((r/Err _) nil)
+         ((r/Ok s) (f64< (rel (g/aeroshock-entropy s) 0.00014702071184235768) 1e-13)))
+       (match (g/aero-oblique-shock 1.0000000001 1.4 0.0 'weak)
+         ((r/Err _) nil)
+         ((r/Ok o) (f64< (rel (g/aerooblique-theta-max o) 9.072185357753332e-16) 1e-12)))
+       (match (g/aero-oblique-shock 1.000000000000001 1.4 0.0 'weak)
+         ((r/Err _) nil)
+         ((r/Ok o) (f64< (rel (g/aerooblique-theta-max o) 3.356040597231362e-23) 1e-12)))))
+
 ;; Keep all review regressions independently observable on both old and new libraries.
 (def aero-review () -> (list bool)
   (let ((lim (p/aero-default-limits)))
@@ -242,12 +260,13 @@
           (review-wing-underflow lim)
           (review-odd-span lim)
           (review-subsonic-area)
-          (review-fanno))))
+          (review-fanno)
+          (review-shock-near))))
 
 ;; The digest covers raw vectors, not just quantized scalars used for the timed comparison.
 (def main () -> str
   (let* ((review (aero-review))
-         (_ (check (equal review (list t t t t t t t t)) (cat "aerodynamics review regressions " (str review))))
+         (_ (check (equal review (list t t t t t t t t t)) (cat "aerodynamics review regressions " (str review))))
          (lim (p/aero-default-limits)) (panel (panel-oracle lim))
          (e8 (wing-oracle 8.0 t lim)) (e12 (wing-oracle 12.0 t lim))
          (r8 (wing-oracle 8.0 nil lim)) (r12 (wing-oracle 12.0 nil lim))
