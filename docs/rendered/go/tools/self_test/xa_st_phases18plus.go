@@ -5581,7 +5581,7 @@ func xatRunRegress(cfg any, td any) any {
 	}
 }
 
-// Construct the default test-runner configuration map (paths, jobs=6, all 24 phases).
+// Construct the default test-runner configuration map (paths, jobs=16, all 24 phases).
 func xatDefaultCfg() any {
 	m := map[any]any{}
 	m_2 := alPut(m, "dir", "src")
@@ -5591,12 +5591,13 @@ func xatDefaultCfg() any {
 	m_6 := alPut(m_5, "cli", "build/alien")
 	m_7 := alPut(m_6, "regress-dir", "tests/regress")
 	m_8 := alPut(m_7, "only", -1)
-	m_9 := alPut(m_8, "jobs", 6)
-	m_10 := alPut(m_9, "phases", nil)
-	m_11 := alPut(m_10, "worker", nil)
-	m_12 := alPut(m_11, "skip-out", "")
-	m_13 := alPut(m_12, "summary-out", "")
-	m_14 := alPut(m_13, "work-dir", "")
-	return m_14
+	m_9 := alPut(m_8, "jobs", 16)
+	m_10 := alPut(m_9, "skip-bootstrap", nil)
+	m_11 := alPut(m_10, "phases", nil)
+	m_12 := alPut(m_11, "worker", nil)
+	m_13 := alPut(m_12, "skip-out", "")
+	m_14 := alPut(m_13, "summary-out", "")
+	m_15 := alPut(m_14, "work-dir", "")
+	return m_15
 }
 
