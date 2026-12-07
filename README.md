@@ -32,13 +32,13 @@ For updates follow [@yarivs](http://x.com/yarivs).
   - **Highlights:** **53/7/0** (**0** PyTorch wins) on A100-80GB Llama-3 inference; **140/144 (97.2%)** on 192-vCPU Genoa CPU; **1.05x-3.70x** on 4xA100 TP2/TP4; **352** Lean proofs.
 - **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** ([Guide](docs/ALIEN-DW-GUIDE.md))
   - **Replaces:** DuckDB, ClickHouse, Polars, DataFusion
-  - **Highlights:** AlienQL-only lakehouse sweeping Core (**2.0x-56x**), ClickBench (up to **60x** ClickHouse) & **22/22** TPC-H SF1; **1B-row** 8xA100 Q6 in **1.86 ms** (**537B rows/s**), **10B-row (480 GB)** OOV in **1.98 s** (**5.06B rows/s**), **11.7x** GPU OLAP->ML, **86** public Lean proofs.
+  - **Highlights:** AlienQL-only lakehouse sweeping **5/5** direct `io_uring` Parquet & **22/22** TPC-H SF1 (**1,180 ms** vs DuckDB `1,258 ms`); **101.8 KiB** `AlienDW-Lite` Wasm (**344x** smaller than DuckDB-Wasm); **10B-row (480 GB)** 8xA100 OOV in **1.98 s** (**5.06B rows/s**); **112** Lean proofs.
 - **[7. Operating System (AlienOS)](#7-operating-system-alienos)** ([API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Formal](docs/ALIEN-OS-FORMAL.md) · [Design](docs/ALIEN-OS-DESIGN.md))
   - **Replaces:** C microkernels, Go/Node IPC glue, POSIX ambient authority
   - **Highlights:** **5/5** `/dev/kvm` Ring-0 workloads beat GCC `-O3` (**0.916x-0.998x**); CR3+PCID IPC **10.1x** Linux; **1,000** KVM domains ready in **24 ms** (**6.18x** Linux `146 ms`); **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`); **185** public Lean 4 proofs.
 - **[8. Browser (AlienBrowser)](#8-browser-alienbrowser)** ([Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
   - **Replaces:** Chromium/Blink, WebKit, ambient-authority JS runtimes
-  - **Highlights:** Capability-isolated AML + Legacy Web engine; **268 us** 720p paint (**3,731 FPS**, beats Rust `-O3`, **4.5x** V8, **3.4x** JSC), **34 us** tab recycle (**3.4x-15.4x** faster), **536 us** cold first frame (**2.25x** faster than HTML5+CSS4), **102** public Lean 4 proofs.
+  - **Highlights:** Capability-isolated AML + Legacy Web engine; **165 us** 720p paint (**6,061 FPS**, **1.30x** C11 `-O3`, **1.60x** Rust `-O3`, **8.39x** V8), **13 us** dirty-tile (**#1**), **377 us** cold first frame (**3.00x** faster than HTML5+CSS4), **132** public Lean 4 proofs.
 
 > **Try the Full Alien Stack in Your Browser (Zero Server):** Launch the **[AlienPic Wasm Playground](https://yariv.github.io/alien/playground/)** ([README](examples/alienpic/playground/README.md) · [Design](docs/ALIENPIC-PLAYGROUND-DESIGN.md)).
 > Runs real Alien-UI, AlienWeb, AlienDB, AlienDW, live Alien-ML training, and quantized Mini-GPT 100% client-side in WebAssembly.
@@ -635,7 +635,8 @@ def loss_and_grads(params, x, target):
 It integrates natively with **5/5 #1 direct-on-disk `io_uring` Parquet pushdown**, Arrow/Iceberg v2, live AlienDB HTAP delta-stripes, and zero-copy 8xA100 GPU VRAM feature-store handoff into Alien-ML DDP.
 
 - **Beats DuckDB, ClickHouse (`chdb`), Polars & DataFusion bit-exact across CPU, Direct-on-Disk Parquet, Disk Spill & GPU:**
-  - **CPU OLAP & Direct-on-Disk Parquet (`io_uring`, 5/5 #1 clean sweep):** **0.16-0.24 ms** Q1 1M (**2.0x-56x** across **8/8** Core OLAP), **0.003-6.32 ms** ClickBench 1M (up to **60x** ClickHouse), full **22/22 TPC-H SF1 Dynamic AQL** (`5.0x` Wave 9A speedup, beating DuckDB 1.4.5 full-suite wall time: `Q13=13.9 ms`, `Q18=24.9 ms`, `Q22=9.0 ms`), and **5/5 #1 direct-on-disk Parquet** (`0.227 ms` footer meta, `2.03 ms` pruned 5%, `3.93 ms` Q6, `24.4 ms` Q1 Snappy, `0.87 ms` ZSTD pruned; 100% pure zero-C Alien!).
+  - **CPU OLAP & TPC-H:** **0.16-0.24 ms** Q1 1M (**2.0x-56x** across **8/8** Core OLAP), **0.003-6.32 ms** ClickBench 1M (up to **60x** ClickHouse), and **22/22** TPC-H SF1 Dynamic AQL in **1,180 ms** (**5.0x** Wave 9A speedup, beating DuckDB 1.4.5 at `1,258 ms`).
+  - **Direct-on-disk `io_uring` Parquet (5/5 #1 clean sweep, pure zero-C Alien):** **0.227 ms** footer meta, **2.03 ms** pruned 5%, **3.93 ms** Q6, **24.4 ms** Q1 Snappy, and **0.87 ms** ZSTD pruned (beating DuckDB, Polars, DataFusion & ClickHouse).
   - **Streaming disk spill:** **850 ms @ 108 MB RSS** on 8M-row/3M-group spill (**1.09x** faster & **2.4x** less RAM than DuckDB 1.4.5, which OOMs at `48-128 MB`).
   - **8xA100 GPU & VRAM->ML:** **600M-row SF100** multi-table Star-Join/CASE-Ratio + **1B-row** Q6 in **1.86 ms** (**537B rows/s**), **10B-row (480 GB, 1.5x cluster VRAM)** OOV in **1.98 s** (**5.06B rows/s**), **6.88 ms** single-GPU VRAM OLAP->ML (**11.7x** faster than PCIe bounce), and 8xA100 zero-copy VRAM feature-store -> **64M-row DDP ReLU MLP**.
 - **Verified optimizer & lakehouse:** **112/112 public zero-sorry Lean 4.36.0 theorems** (`0 sorry`; [`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)) across zone maps, 3VL, pushdown, bitset/direct joins, zero-DOM Thrift, Iceberg v2, HTAP delta-stripes, spill, and GPU striping, plus **2,500/2,500** 4-oracle DuckDB fuzzing and **24/24** suites.
