@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 14 structs | 85 effectful]
+// [Alien pure view (rust) | 154 fns, 14 structs | 86 effectful]
 // effects: spawn=11
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -938,24 +938,52 @@ pub mod acr_raft {
         sym("done")
     }
 
+    /// Discard stale NodeTick messages queued while a replica was blocked on synchronous disk I/O
+    /// so a slow fsync cannot trigger an immediate burst of election ticks right after returning.
+    // local
+    // !caps: !actors
+    fn drain_stale_ticks(rem: i64) -> bool {
+        if (rem <= 0) {
+            true
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    true
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_raft::RaftNodeMsg::NodeTick => {
+                            drain_stale_ticks(al_wrap((rem - 1)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages.
     // local
     // !caps: !actors
     fn await_node_store(tok: i64) -> rs::Raftstorereply {
-        let __xar_msg = recv_timeout(10000); // recv-match
-        match __xar_msg {
-            None => {
-                rs::storeack(None, "store reply timeout")
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_raft::RaftNodeMsg::NodeStoreDone(t0, rep) if (t0 == tok) => {
-                        rep
+        let rep = {
+            let __xar_msg = recv_timeout(10000); // recv-match
+            match __xar_msg {
+                None => {
+                    rs::storeack(None, "store reply timeout")
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_raft::RaftNodeMsg::NodeStoreDone(t0, rep) if (t0 == tok) => {
+                            rep
+                        }
+                        _ => None
                     }
-                    _ => None
                 }
             }
-        }
+        };
+        drain_stale_ticks(256);
+        rep
     }
 
     /// Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout).
