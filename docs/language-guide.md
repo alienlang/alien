@@ -1318,7 +1318,8 @@ to its base type, and every binder annotated with it gains the predicate as a co
   refined alias resolves in the importer through the interface targets.
   An exported refined or record alias whose predicates or field specs call a helper the
   module keeps private is rejected at module load. Inside a module, a private helper a predicate calls names the
-  module's helper wherever the spec is written, behind `(? ...)`, in a `(values ...)` slot, in a `(record ...)` field
+  module's helper wherever the spec is written, behind `(? ...)`, in a `(values ...)` slot, in a `(record ...)` field,
+  in a container's element types (a `def` or `lambda` return `-> (vec E)`, `(list E)` or `(pvec E)` too)
   and in the head of a two-element `(T pred)` return included (a required trait method's return too, and every spec a
   module macro's template emits, beside an unquoted predicate as in `-> ((i64 p (pos-p p)) ,pred)` and under an
   unquoted parameter or binder name `(,v T)`), and a parameter, local or typed `let` binder of the same name stays that
@@ -1328,7 +1329,9 @@ to its base type, and every binder annotated with it gains the predicate as a co
   unquoted head, in a return, a parameter, a typed `let` or a record field, is read as a type, so the spec in
   `-> (,ty (i64 p (pos-p p)) i64)` names the module's helper once `,ty` makes it `(? spec)`, `(values ...)` or
   `(record ...)`. Beside a 0-arity type named `Result`, a compound-head `((? Port) result)` return is the invalid type
-  it spells in a module as at top level.
+  it spells in a module as at top level. Likewise a container return whose element types reach a spec reading
+  `result`, `-> (vec (i64 p (> p (len result))))`, is the container type it spells there, in both tools (its binder
+  `p` is never a module helper of that name), while `-> (vec (non-empty result))` stays a `(T pred)` return.
 
 ### Struct and ADT Field Invariants
 

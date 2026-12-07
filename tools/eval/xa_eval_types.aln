@@ -885,7 +885,8 @@
       t12)))
 
 ;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. A quoted
-;; datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it.
+;; datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it, and neither is
+;; an element type reaching a refinement spec (`xae-t12-ctr-spec-p`), even one reading `result`.
 (def xae-split-ret-refinement-tp (rawret smap tpset)
   (if (and (pairp rawret)
            (fx= (xae-proper-list-len-loop rawret 0) 2))
@@ -910,7 +911,8 @@
               (cons rawret nil))
              ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                   (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
-              (if (or has-res (and (xae-ret-pred-head-p p0) (not (xae-or-type-expr-p p0 smap tpset))))
+              (if (and (or has-res (and (xae-ret-pred-head-p p0) (not (xae-or-type-expr-p p0 smap tpset))))
+                       (not (xae-t12-ctr-spec-p rawret smap tpset)))
                 (cons t0 p0)
                 (cons rawret nil)))
              (t

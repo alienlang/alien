@@ -2708,6 +2708,39 @@
               (null (xae-mod-lookup-type-arity h (map-merge (vec-get-or env 12 (map)) (xae-mod-all-types-map env))
                       (at env 5) (at env 6)))))))
 
+;; True for a container annotation the module rewriter reads (`xae-t12-mod-ctr-p`) whose key or element types reach an
+;; inline refinement spec through `(? T)` wrappers, inline record fields and nested containers: `-> (vec (i64 p (> p (len
+;; result))))` is that container type, its spec reading `result`, while `-> (vec (non-empty result))` stays a `(T pred)`
+;; return. Mirrors the compiler's `xa-mod-ctr-spec-p`.
+(def xae-t12-mod-ctr-spec-p (texpr tpset env) -> bool
+  (and (xae-t12-mod-ctr-p texpr tpset env) (xae-t12-mod-spec-leaf-p (cdr texpr) tpset env 0)))
+
+;; Worklist worker of `xae-t12-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (false past it).
+(def xae-t12-mod-spec-leaf-p (stk tpset env (n i64)) -> bool
+  (if (or (not (pairp stk)) (fx> n 4096))
+    nil
+    (let ((u (xae-t12-unwrap-opt (car stk))))
+      (cond
+        ((and (xae-t12-refine-shape-p u) (xae-t12-mod-refine-base-p (car u) tpset env)) t)
+        ((xae-t15-record-form-p u) (xae-t12-mod-spec-leaf-p (xae-t12-rec-leaves (list u) (cdr stk)) tpset env (fx+ n 1)))
+        ((xae-t12-mod-ctr-p u tpset env) (xae-t12-mod-spec-leaf-p (append (cdr u) (cdr stk)) tpset env (fx+ n 1)))
+        (t (xae-t12-mod-spec-leaf-p (cdr stk) tpset env (fx+ n 1)))))))
+
+;; True for a container annotation (`xae-t12-ctr-elems`) whose key or element types reach an inline refinement spec
+;; (`xae-t12-spec-leaves`), so the two-element return `-> (vec (i64 p (> p (len result))))` is the container type the
+;; compiler's desugaring reads, not a `(T pred)` whose predicate `(i64 p ...)` failed `--check-contracts` with
+;; `Unbound symbol: i64`.
+(def xae-t12-ctr-spec-p (texpr smap tpset) -> bool
+  (let ((ks (xae-t12-ctr-elems texpr smap)))
+    (and (pairp ks) (xae-t12-any-refine-p (xae-t12-spec-leaves ks smap nil) smap tpset))))
+
+;; True when some type of `us` is a refinement spec in scope `smap` / `tpset` (`xae-t12-refine-p`).
+(def xae-t12-any-refine-p (us smap tpset) -> bool
+  (cond
+    ((not (pairp us)) nil)
+    ((xae-t12-refine-p (car us) smap tpset) t)
+    (t (xae-t12-any-refine-p (cdr us) smap tpset))))
+
 ;; True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, as proper lists.
 (def xae-t12-wrap-type-p (texpr) -> bool
   (and (pairp texpr) (xae-proper-list-p texpr) (pairp (cdr texpr))
