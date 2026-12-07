@@ -1,4 +1,3 @@
-
 ;; Strict --only parsing: decimal digits only, 1-2 chars, and < total phases (24).
 ;; Check that a CLI argument string consists solely of ASCII decimal digits.
 (def xat-all-digits (s idx n)
@@ -14,14 +13,14 @@
     (put cfg "only" (int v))
     (put cfg "bad-arg" (cat "--only expects a phase number 0..23, got '" (xat-trunc v 40) "'"))))
 
-;; Validate and store `--jobs N` (strictly 1..16).
+;; Validate and store `--jobs N` (strictly 1..64).
 (def xat-parse-jobs (cfg v)
   (if (and (fx> (len v) 0) (fx<= (len v) 2) (xat-all-digits v 0 (len v)))
     (let ((n (int v)))
-      (if (and (fx>= n 1) (fx<= n 16))
+      (if (and (fx>= n 1) (fx<= n 64))
         (put cfg "jobs" n)
-        (put cfg "bad-arg" (cat "--jobs expects an integer 1..16, got '" (xat-trunc v 40) "'"))))
-    (put cfg "bad-arg" (cat "--jobs expects an integer 1..16, got '" (xat-trunc v 40) "'"))))
+        (put cfg "bad-arg" (cat "--jobs expects an integer 1..64, got '" (xat-trunc v 40) "'"))))
+    (put cfg "bad-arg" (cat "--jobs expects an integer 1..64, got '" (xat-trunc v 40) "'"))))
 
 ;; Check integer membership in a phase-number list (for duplicate detection and Phase 6 cookie checks).
 (def xat-int-in-list (x xs)
@@ -83,6 +82,8 @@
          (xat-parse-args-loop (cdr rem) (xat-parse-phases cfg (car rem))))
         ((equal a "--worker")
          (xat-parse-args-loop rem (put cfg "worker" t)))
+        ((equal a "--skip-bootstrap")
+         (xat-parse-args-loop rem (put cfg "skip-bootstrap" t)))
         ((and (equal a "--skip-out") (pairp rem))
          (xat-parse-args-loop (cdr rem) (put cfg "skip-out" (car rem))))
         ((and (equal a "--summary-out") (pairp rem))
@@ -102,11 +103,13 @@
 ;; Parse CLI arguments into a config map and reject mutually exclusive `--only` + `--phases`.
 (def xat-parse-args (args)
   (let ((cfg (xat-parse-args-loop args (xat-default-cfg))))
-    (if (and (null (get cfg "bad-arg"))
-             (fx>= (get cfg "only") 0)
-             (not (null (get cfg "phases"))))
-      (put cfg "bad-arg" "--only and --phases cannot be combined")
-      cfg)))
+    (cond
+      ((not (null (get cfg "bad-arg"))) cfg)
+      ((and (fx>= (get cfg "only") 0) (not (null (get cfg "phases"))))
+       (put cfg "bad-arg" "--only and --phases cannot be combined"))
+      ((and (not (null (get cfg "skip-bootstrap"))) (fx= (get cfg "only") 2))
+       (put cfg "bad-arg" "--skip-bootstrap cannot be combined with --only 2"))
+      (t cfg))))
 
 ;; Create a private 0700 run directory under the requested parent or the system temp root.
 (def xat-mktemp-dir (parent) !exec
@@ -223,7 +226,11 @@
     (list npass (reverse fails) nws nps)
     (let* ((n (car phases))
            (sk0 (xat-skip-count td)))
-      (bind (e pe2) (xat-run-phase-n n cfg td pexp)
+      (bind (e pe2) (if (and (fx= n 2) (not (null (get cfg "skip-bootstrap"))))
+                      (progn
+                        (xat-skip "=" "Phase 2: omitted via --skip-bootstrap" td)
+                        (values (quote xat-skipped) pexp))
+                      (xat-run-phase-n n cfg td pexp))
         (let ((pexp2 (if (fx= n 1) pe2 pexp)))
           (cond
             ((null e)
@@ -360,12 +367,20 @@
 ;; Phase 23 (Regress) work units are scheduled in the SAME unified worker pool right behind them!
 ;; Dispatch queue is ordered LPT (longest-processing-time-first) to minimize tail latency.
 (def xat-lpt-phase-buckets ()
-  (list (vec 'phase 2 "2") (vec 'phase 16 "17") (vec 'phase 17 "18") (vec 'phase 4 "5")
-        (vec 'phase 20 "21") (vec 'phase 21 "22") (vec 'phase 13 "14") (vec 'phase 14 "15")
-        (vec 'phase 5 "6") (vec 'phase 9 "10") (vec 'phase 8 "9") (vec 'phase 11 "12")
-        (vec 'phase 18 "19") (vec 'phase 15 "16") (vec 'phase 10 "11") (vec 'phase 0 "0")
-        (vec 'phase 12 "13") (vec 'phase 3 "4") (vec 'phase 1 "1,3") (vec 'phase 19 "20")
-        (vec 'phase 7 "8") (vec 'phase 6 "7")))
+  (list (vec 'phase 5 "6") (vec 'phase 16 "17") (vec 'phase 17 "18") (vec 'phase 20 "21")
+        (vec 'phase 2 "2") (vec 'phase 21 "22") (vec 'phase 14 "15") (vec 'phase 12 "13")
+        (vec 'phase 4 "5") (vec 'phase 10 "11") (vec 'phase 11 "12") (vec 'phase 8 "9")
+        (vec 'phase 18 "19") (vec 'phase 9 "10") (vec 'phase 13 "14") (vec 'phase 0 "0")
+        (vec 'phase 15 "16") (vec 'phase 19 "20") (vec 'phase 3 "4") (vec 'phase 1 "1,3")
+        (vec 'phase 6 "7") (vec 'phase 7 "8")))
+
+;; Filter Phase 2 bucket out of LPT list when --skip-bootstrap is set.
+(def xat-filter-lpt-buckets (buckets skip-boot)
+  (cond
+    ((null buckets) nil)
+    ((and skip-boot (equal (at (car buckets) 2) "2"))
+     (xat-filter-lpt-buckets (cdr buckets) skip-boot))
+    (t (cons (car buckets) (xat-filter-lpt-buckets (cdr buckets) skip-boot)))))
 
 ;; Return the canonical ordered list of all 22 self-test phase specs (`"0"` through `"22"`, with `"1,3"` paired) for ordered output aggregation.
 (def xat-canonical-specs-22 ()
@@ -543,6 +558,20 @@
             (list (int l0) (int l1) (int l2) (xat-filter-nonempty rest nil))
             nil))))))
 
+;; Replay worker logs in canonical 0..23 order (honoring skip-boot for bucket 2), merge skip logs, and sum pass/skip/fail counts.
+(def xat-aggregate-buckets-sb (idx specs td res-map skip-boot npass fails-rev nws nps) (!io !fs)
+  (cond
+    ((and (pairp specs) skip-boot (equal (car specs) "2"))
+     (progn
+       (print "  [SKIP] Phase 2 omitted via --skip-bootstrap")
+       (xat-skip "=" "Phase 2: omitted via --skip-bootstrap" td)
+       (xat-aggregate-buckets-sb (fx+ idx 1) (cdr specs) td res-map skip-boot npass fails-rev nws (fx+ nps 1))))
+    ((null specs) (list npass (reverse fails-rev) nws nps))
+    (t
+     (let ((one (xat-aggregate-buckets idx (list (car specs)) td res-map npass fails-rev nws nps)))
+       (xat-aggregate-buckets-sb (fx+ idx 1) (cdr specs) td res-map skip-boot
+                                 (car one) (reverse (cadr one)) (nth 2 one) (nth 3 one))))))
+
 ;; Replay worker logs in canonical 0..23 order, merge skip logs, and sum pass/skip/fail counts across all buckets.
 (def xat-aggregate-buckets (idx specs td res-map npass fails-rev nws nps) (!io !fs)
   (if (null specs)
@@ -593,13 +622,14 @@
          (rg-ok (eq (at prep 0) 'ok))
          (rg-units (if rg-ok (at prep 2) nil))
          (rg-qemu (if rg-ok (at prep 3) ""))
-         (all-jobs (xat-append-list (xat-lpt-phase-buckets) rg-units))
+         (skip-boot (not (null (get cfg "skip-bootstrap"))))
+         (all-jobs (xat-append-list (xat-filter-lpt-buckets (xat-lpt-phase-buckets) skip-boot) rg-units))
          (nj (xat-list-len all-jobs))
          (nw (if (fx< jobs nj) jobs nj))
          (pids (xat-unified-spawn-workers (self) self-exe base-args comp eval-bin rg-qemu td nw nil)))
     (bind (rem pend active) (xat-rg-dispatch-init pids all-jobs 0 (map))
       (bind (ph-map rg-map) (xat-unified-pool-loop rem pend nw (map) (map) active)
-        (let* ((base-res (xat-aggregate-buckets 0 (xat-canonical-specs-22) td ph-map 0 nil 0 0))
+        (let* ((base-res (xat-aggregate-buckets-sb 0 (xat-canonical-specs-22) td ph-map skip-boot 0 nil 0 0))
                (npass0 (car base-res))
                (fails0 (cadr base-res))
                (nws0 (nth 2 base-res))
@@ -614,7 +644,7 @@
 
 ;; Return the CLI usage and environment help text for `alien-test`.
 (def xat-usage-line ()
-  "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
+  "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
 
 ;; Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish.
 (def xat-main-run (t0 cfg) (!io !fs !net !exec !actors !try)
