@@ -906,6 +906,8 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -1503,6 +1505,8 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -1935,6 +1939,8 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):

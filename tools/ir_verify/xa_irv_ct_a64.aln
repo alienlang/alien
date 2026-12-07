@@ -605,7 +605,7 @@
   (case op
     ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d scvtf-dx fcvtzs-xd
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fcvt-ds fcvt-sd
-      v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d) t)
+      v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d) t)
     (else nil)))
 
 ;; Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
@@ -614,10 +614,10 @@
   (let ((op (car ins)))
     (case op
       (v-eor (if (fx= (xav-list-len ins) 4) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))) (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins)))))
-      ((v-add v-sub v-mul v-smin v-smax v-cmeq v-cmgt v-orr v-and v-fadd v-fsub v-fmul v-fcmeq v-fcmgt)
+      ((v-add v-sub v-mul v-smin v-smax v-cmeq v-cmgt v-orr v-and v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt)
        (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((v-mla v-fmla v-bsl) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
-      ((v-ushr v-addv v-sminv v-smaxv v-dup-elt) (list (xca-v (nth 3 ins))))
+      ((v-ushr v-addv v-sminv v-smaxv v-dup-elt v-fsqrt) (list (xca-v (nth 3 ins))))
       (v-usra (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))
       (v-dup-gpr (list (nth 3 ins)))
       ((v-sha256h v-sha256h2 v-sha256su1) (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))
@@ -637,7 +637,7 @@
       ((fcmp-d fcmp-s) -1)
       ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s) (nth 1 ins))
       ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-orr v-and v-bsl v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-ushr v-usra v-addv v-sminv v-smaxv
-        v-dup-gpr v-dup-elt) (xca-v (nth 2 ins)))
+        v-dup-gpr v-dup-elt v-fdiv v-fsqrt) (xca-v (nth 2 ins)))
       (else (xca-v (nth 1 ins))))))
 
 ;; FP/SIMD transfer: integer SIMD and register moves are data flow (xzr reads as zero for fmov from a GPR);

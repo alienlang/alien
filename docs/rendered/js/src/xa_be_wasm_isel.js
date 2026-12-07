@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 223 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2655,7 +2655,8 @@ function xaBeWasmLowerInst(ins, bi, ii, fx, mc, acc) {
       })()
     ),
     "h.arena.exit"(xaBeWasmEmitArenaExit(ins, bi, ii, fx, mc, acc)),
-    ("v.add"("v.sub", "v.mul", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xaBeWasmEmitVbin(ins, op, fx, mc, acc)),
+    ("v.add"("v.sub", "v.mul", "v.div", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xaBeWasmEmitVbin(ins, op, fx, mc, acc)),
+    "v.sqrt"(xaBeWasmEmitVsqrt(ins, fx, mc, acc)),
     "v.fma"(xaBeWasmEmitVfma(ins, fx, mc, acc)),
     "v.broadcast"(xaBeWasmEmitVbcast(ins, fx, mc, acc)),
     "v.extract"(xaBeWasmEmitVextract(ins, fx, mc, acc)),
@@ -4067,6 +4068,7 @@ function xaBeWasmVbinCode(op, ety) {
     "v.add"(nth(k, [110n, 142n, 174n, 206n, 228n, 240n])),
     "v.sub"(nth(k, [113n, 145n, 177n, 209n, 229n, 241n])),
     "v.mul"(nth(k, [null, 149n, 181n, 213n, 230n, 242n])),
+    "v.div"(nth(k, [null, null, null, null, null, 243n])),
     "v.cmpeq"(nth(k, [35n, 45n, 55n, 214n, 65n, 71n])),
     "v.cmpgt"(nth(k, [39n, 49n, 59n, 217n, 68n, 74n])),
     "v.min"(nth(k, [118n, 150n, 182n, null, null, null])),
@@ -4130,7 +4132,7 @@ function xaBeWasmEmitVI8mul(a, b, fx, mc, acc) {
 }
 
 /**
- * Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+ * Lower a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) into its v128 destination, keeping
  * the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
  */
 function xaBeWasmEmitVbin(ins, op, fx, mc, acc) {
@@ -4143,6 +4145,13 @@ function xaBeWasmEmitVbin(ins, op, fx, mc, acc) {
   const mm = (al_equal(op, "v.min") || al_equal(op, "v.max"));
   const r = ((!(code === null)) ? xaBeWasmVpush2(a, b, code, fx, mc, acc) : ((al_truthy(mm) && al_truthy(xaBeWasmVflP(ety))) ? xaBeWasmVpush2(b, a, xaBeWasmVfmmCode(al_equal(op, "v.min"), ety), fx, mc, acc) : ((al_truthy(mm) && al_equal(ety, "i64")) ? xaBeWasmEmitVI64mm(al_equal(op, "v.min"), a, b, fx, mc, acc) : ((al_equal(op, "v.mul") && al_equal(ety, "i8")) ? xaBeWasmEmitVI8mul(a, b, fx, mc, acc) : (() => { throw new Error(("unsupported on wasm32: " + (op + (" on " + ety)))); })()))));
   return cons(xaBeWasmSet(d0, 123n, fx, head(r)), tail(r));
+}
+
+/** Lower `v.sqrt` of a `(vec f64 2)` as `f64x2.sqrt` (sub-opcode 239), lane-wise IEEE-754 exactly like `l.fsqrt`. */
+function xaBeWasmEmitVsqrt(ins, fx, mc, acc) {
+  const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
+  const r = xaBeWasmOp(head(xaAirInstArgs(ins)), 123n, null, fx, mc, acc);
+  return cons(xaBeWasmSet(d0, 123n, fx, xaObjWasmSimd(239n, head(r))), tail(r));
 }
 
 /** Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc). */
@@ -4499,7 +4508,13 @@ function xaBeWasmSimdOpP(op) {
                           al_equal(op, "v.broadcast") ||
                           (
                             al_equal(op, "v.extract") ||
-                            (al_equal(op, "v.movemask") || (al_equal(op, "v.widen") || al_equal(op, "v.reduce")))
+                            (
+                              al_equal(op, "v.movemask") ||
+                              (
+                                al_equal(op, "v.widen") ||
+                                (al_equal(op, "v.reduce") || (al_equal(op, "v.div") || al_equal(op, "v.sqrt")))
+                              )
+                            )
                           )
                         )
                       )
