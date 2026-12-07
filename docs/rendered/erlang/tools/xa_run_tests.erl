@@ -2737,6 +2737,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/plasma_mhd/alien_arm.aln",
+        "bench/plasma_mhd/run.aln",
         "bench/echem_battery/alien_arm.aln",
         "bench/echem_battery/run.aln",
         "bench/power_grid/alien_arm.aln",
@@ -2974,6 +2976,9 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_plasma_mhd_test.aln",
+        "tests/exp_plasma_mhd_edge_test.aln",
+        "tests/exp_plasma_mhd_review_test.aln",
         "tests/exp_echem_battery_test.aln",
         "tests/exp_echem_battery_edge_test.aln",
         "tests/exp_echem_battery_review_test.aln",
@@ -4157,6 +4162,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-color-cie-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["color_cie"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-plasma-mhd-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["plasma_mhd"]),
             EnvS,
             Wd,
             nil
