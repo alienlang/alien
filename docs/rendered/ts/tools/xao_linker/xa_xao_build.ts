@@ -2932,12 +2932,16 @@ export function xalDupSymFn(sym_2: string): string {
   return stringDowncase(al_sub(sym_2, (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) ? 4n : 5n), al_len(sym_2)));
 }
 
-/** Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it. */
+/** Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it. */
 export function xalComdatAgreeP(sym_2: string, a: readonly unknown[], b: readonly unknown[]): boolean {
   const fn = xalDupSymFn(sym_2);
   return (
-    al_equal(((xalUnpackU64Map(al_at(a, 18n))).get(fn) ?? null), ((xalUnpackU64Map(al_at(b, 18n))).get(fn) ?? null)) &&
-    al_equal(((xalUnpackU64Map(al_at(a, 16n))).get(fn) ?? null), ((xalUnpackU64Map(al_at(b, 16n))).get(fn) ?? null))
+    al_truthy(xalT18cComdatBorAgreeP(fn, a, b))
+      ? (
+        al_equal(((xalUnpackU64Map(al_at(a, 18n))).get(fn) ?? null), ((xalUnpackU64Map(al_at(b, 18n))).get(fn) ?? null)) &&
+        al_equal(((xalUnpackU64Map(al_at(a, 16n))).get(fn) ?? null), ((xalUnpackU64Map(al_at(b, 16n))).get(fn) ?? null))
+      )
+      : null
   );
 }
 

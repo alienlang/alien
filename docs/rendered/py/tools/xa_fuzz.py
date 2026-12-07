@@ -1877,7 +1877,7 @@ def xaf_run_curated_loop(cfg: XafzCfg, td: str, cases: XafzCuratedList, lean_cnt
             nlean, nir, nair = xaf_m_bump_counts(al_map_get_or(cfg, "lean-oracle", None), al_map_get_or(cfg, "ir-verify", None), mode, lean_cnt, ir_cnt, air_cnt)
             return xaf_run_curated_loop(cfg, td, tail(cases), nlean, nir, nair)
 
-# Dispatch a PRNG seed and generator mode (0..5) to the corresponding fuzz program synthesizer.
+# Dispatch a PRNG seed and generator mode (0..5 default, 6 opt-in t18a) to the corresponding fuzz program synthesizer.
 def xaf_gen_by_mode(seed: int, mode: int) -> tuple[int, str]:
     __xar_case_k = mode
     if al_equal(__xar_case_k, 0):
@@ -1890,6 +1890,8 @@ def xaf_gen_by_mode(seed: int, mode: int) -> tuple[int, str]:
         return xaf_gen_adv_prog(seed)
     elif al_equal(__xar_case_k, 4):
         return xaf_gen_jit_stress_prog(seed)
+    elif al_equal(__xar_case_k, 6):
+        return xaf_gen_t18a_prog(seed)
     else:
         return xaf_gen_wave2_prog(seed)
 
@@ -2776,6 +2778,7 @@ def xaf_print_help() -> int:
     print("")
     print("Usage: alien-fuzz [options]")
     print("  --seed <N>            PRNG seed (default: 1337)")
+    print("  --family <name>       Opt-in generator family (t18a; excluded from default; supports --parse-only)")
     print("  --count <K>           Full ELF/opt/eval/AIR/IR fuzz count (default: 15 self-test, 25 default)")
     print("  --jit-batch <N>       Fast batch JIT/GC64K/seccomp count (default: 40 self-test, 60 default; 0 disables)")
     print("  --jobs <N>            Parallel worker actors 1..16 (default: 6)")
@@ -3019,152 +3022,156 @@ def xaf_cleanup_and_exit(td: str | None, t0: Any, ok_p: Any, msg: str) -> int:
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main() -> int:
     t0 = sys_time_ns()
-    pres = xaf_parse_args_loop(tail(sys_argv()), xaf_default_cfg())
-    if (head(pres) is None):
-        print(("alien-fuzz: error: " + tail(pres)))
-        return 2
+    argv = tail(sys_argv())
+    if al_truthy(xaf_t18_cli_intercept_p(argv)):
+        return xaf_t18_cli_main(argv, t0)
     else:
-        raw_cfg = tail(pres)
-        exp_lean_tool = raw_cfg.get("lean")
-        exp_ir_ver = raw_cfg.get("ir-verifier")
-        cfg0 = xaf_fill_defaults(raw_cfg)
-        if al_truthy(cfg0.get("help")):
-            return xaf_print_help()
+        pres = xaf_parse_args_loop(argv, xaf_default_cfg())
+        if (head(pres) is None):
+            print(("alien-fuzz: error: " + tail(pres)))
+            return 2
         else:
-            self_test = cfg0.get("self-test")
-            raw_cnt = cfg0.get("count")
-            count = ((15 if al_truthy(self_test) else 25) if (raw_cnt is None) else raw_cnt)
-            raw_jb = cfg0.get("jit-batch")
-            jit_n = ((40 if al_truthy(self_test) else 60) if (raw_jb is None) else raw_jb)
-            exp_lean_bin = cfg0.get("lean-bin")
-            exp_lean_oracle = cfg0.get("lean-oracle")
-            lean_tool = cfg0.get("lean")
-            lean_tool_ok = xaf_executable_p(lean_tool)
-            exp_lean_bin_bad = (
-                al_bool((not (exp_lean_bin is None))) and
-                al_bool((not al_truthy(xaf_executable_p(exp_lean_bin))))
-            )
-            exp_lean_tool_bad = (
-                al_bool((not (exp_lean_tool is None))) and
-                al_bool((not al_truthy(xaf_executable_p(exp_lean_tool))))
-            )
-            exp_ir_ver_bad = (al_bool((not (exp_ir_ver is None))) and al_bool((not al_truthy(xaf_executable_p(exp_ir_ver)))))
-            lean_bin = (
-                None
-                if (al_truthy(exp_lean_bin_bad) or
-                    ((not al_truthy(self_test)) and (not al_truthy(exp_lean_oracle)) and (exp_lean_bin is None)))
-                else xaf_resolve_lean(exp_lean_bin)
-            )
-            ir_ver = cfg0.get("ir-verifier")
-            ir_mode0 = cfg0.get("ir-verify-mode")
-            ir_mode = (sym("on") if (al_truthy(self_test) and al_eq(ir_mode0, sym("auto"))) else ir_mode0)
-            ir_avail = xaf_executable_p(ir_ver)
-            want_ir = (True if al_eq(ir_mode, sym("on")) else (None if al_eq(ir_mode, sym("off")) else ir_avail))
-            comp = cfg0.get("compiler")
-            opt_bin = cfg0.get("opt")
-            eval_bin = cfg0.get("eval")
-            air_eval_bin = cfg0.get("air-eval")
-            jobs = cfg0.get("jobs")
-            if al_truthy(exp_lean_bin_bad):
-                print(("alien-fuzz: --lean-bin not executable: " + exp_lean_bin))
-                return 1
-            elif al_truthy(exp_lean_tool_bad):
-                print(("alien-fuzz: --lean not executable: " + exp_lean_tool))
-                return 1
-            elif al_truthy(exp_ir_ver_bad):
-                print(("alien-fuzz: --ir-verifier not executable: " + exp_ir_ver))
-                return 1
-            elif (al_truthy(exp_lean_oracle) and (lean_bin is None)):
-                print("alien-fuzz: --lean-oracle requested but lean binary not found")
-                return 1
-            elif (al_truthy(exp_lean_oracle) and (not al_truthy(lean_tool_ok))):
-                print(("alien-fuzz: --lean-oracle requested but alien-lean not executable: " + lean_tool))
-                return 1
-            elif (not al_truthy(xaf_executable_p(comp))):
-                print(("alien-fuzz: compiler not executable: " + comp))
-                return 1
-            elif (not al_truthy(xaf_executable_p(opt_bin))):
-                print(("alien-fuzz: optimizer not executable: " + opt_bin))
-                return 1
-            elif (not al_truthy(xaf_executable_p(eval_bin))):
-                print(("alien-fuzz: evaluator not executable: " + eval_bin))
-                return 1
-            elif (not al_truthy(xaf_executable_p(air_eval_bin))):
-                print(("alien-fuzz: AIR evaluator not executable: " + air_eval_bin))
-                return 1
-            elif (al_eq(ir_mode, sym("on")) and (not al_truthy(ir_avail))):
-                print(("alien-fuzz: --ir-verify enabled but verifier not executable: " + ir_ver))
-                return 1
-            elif (al_truthy(self_test) and (not al_truthy(xaf_ir_summary_self_test()))):
-                print("alien-fuzz: IR summary parser self-test failed")
-                return 1
-            elif (al_truthy(self_test) and (not al_truthy(xaf_lean_oracle_template_self_test()))):
-                print("alien-fuzz: Lean oracle template self-test failed")
-                return 1
+            raw_cfg = tail(pres)
+            exp_lean_tool = raw_cfg.get("lean")
+            exp_ir_ver = raw_cfg.get("ir-verifier")
+            cfg0 = xaf_fill_defaults(raw_cfg)
+            if al_truthy(cfg0.get("help")):
+                return xaf_print_help()
             else:
-                lean_skip = (
-                    (
-                        al_bool((not al_truthy(exp_lean_oracle))) and
-                        (al_bool((lean_bin is None)) or al_bool((not al_truthy(lean_tool_ok))))
-                    )
-                    if al_truthy(self_test)
-                    else None
+                self_test = cfg0.get("self-test")
+                raw_cnt = cfg0.get("count")
+                count = ((15 if al_truthy(self_test) else 25) if (raw_cnt is None) else raw_cnt)
+                raw_jb = cfg0.get("jit-batch")
+                jit_n = ((40 if al_truthy(self_test) else 60) if (raw_jb is None) else raw_jb)
+                exp_lean_bin = cfg0.get("lean-bin")
+                exp_lean_oracle = cfg0.get("lean-oracle")
+                lean_tool = cfg0.get("lean")
+                lean_tool_ok = xaf_executable_p(lean_tool)
+                exp_lean_bin_bad = (
+                    al_bool((not (exp_lean_bin is None))) and
+                    al_bool((not al_truthy(xaf_executable_p(exp_lean_bin))))
                 )
-                lean_skip_why = ("lean not found" if (lean_bin is None) else "alien-lean not found")
-                ir_skip = (al_eq(ir_mode, sym("auto")) and al_bool((not al_truthy(ir_avail))))
-                _lsk = (
-                    print(("[SKIP] Lean 4 differential oracle: " + lean_skip_why))
-                    if al_truthy(lean_skip)
-                    else None
+                exp_lean_tool_bad = (
+                    al_bool((not (exp_lean_tool is None))) and
+                    al_bool((not al_truthy(xaf_executable_p(exp_lean_tool))))
                 )
-                _isk = (
-                    print("[SKIP] Live IR CFG verifier: alien-ir-verify not found")
-                    if al_truthy(ir_skip)
-                    else None
+                exp_ir_ver_bad = (al_bool((not (exp_ir_ver is None))) and al_bool((not al_truthy(xaf_executable_p(exp_ir_ver)))))
+                lean_bin = (
+                    None
+                    if (al_truthy(exp_lean_bin_bad) or
+                        ((not al_truthy(self_test)) and (not al_truthy(exp_lean_oracle)) and (exp_lean_bin is None)))
+                    else xaf_resolve_lean(exp_lean_bin)
                 )
-                skip_banner = ((lean_skip_why + "; alien-ir-verify not found") if (al_truthy(lean_skip) and al_truthy(ir_skip)) else ((lean_skip_why + "; Lean oracle NOT verified") if al_truthy(lean_skip) else ("alien-ir-verify not found; IR verification NOT run" if al_truthy(ir_skip) else True)))
-                want_lean = (
-                    (
-                        (exp_lean_oracle if al_truthy(exp_lean_oracle) else self_test)
-                        if al_truthy(lean_tool_ok)
-                        else None
-                    )
-                    if (not (lean_bin is None))
-                    else None
-                )
-                cfg1 = map_put(cfg0, "lean-bin", lean_bin)
-                cfg2 = map_put(cfg1, "lean-oracle", want_lean)
-                cfg = map_put(cfg2, "ir-verify", want_ir)
-                td_res = xaf_mktemp_dir()
-                if (head(td_res) is None):
-                    print(("alien-fuzz: " + tail(td_res)))
+                ir_ver = cfg0.get("ir-verifier")
+                ir_mode0 = cfg0.get("ir-verify-mode")
+                ir_mode = (sym("on") if (al_truthy(self_test) and al_eq(ir_mode0, sym("auto"))) else ir_mode0)
+                ir_avail = xaf_executable_p(ir_ver)
+                want_ir = (True if al_eq(ir_mode, sym("on")) else (None if al_eq(ir_mode, sym("off")) else ir_avail))
+                comp = cfg0.get("compiler")
+                opt_bin = cfg0.get("opt")
+                eval_bin = cfg0.get("eval")
+                air_eval_bin = cfg0.get("air-eval")
+                jobs = cfg0.get("jobs")
+                if al_truthy(exp_lean_bin_bad):
+                    print(("alien-fuzz: --lean-bin not executable: " + exp_lean_bin))
+                    return 1
+                elif al_truthy(exp_lean_tool_bad):
+                    print(("alien-fuzz: --lean not executable: " + exp_lean_tool))
+                    return 1
+                elif al_truthy(exp_ir_ver_bad):
+                    print(("alien-fuzz: --ir-verifier not executable: " + exp_ir_ver))
+                    return 1
+                elif (al_truthy(exp_lean_oracle) and (lean_bin is None)):
+                    print("alien-fuzz: --lean-oracle requested but lean binary not found")
+                    return 1
+                elif (al_truthy(exp_lean_oracle) and (not al_truthy(lean_tool_ok))):
+                    print(("alien-fuzz: --lean-oracle requested but alien-lean not executable: " + lean_tool))
+                    return 1
+                elif (not al_truthy(xaf_executable_p(comp))):
+                    print(("alien-fuzz: compiler not executable: " + comp))
+                    return 1
+                elif (not al_truthy(xaf_executable_p(opt_bin))):
+                    print(("alien-fuzz: optimizer not executable: " + opt_bin))
+                    return 1
+                elif (not al_truthy(xaf_executable_p(eval_bin))):
+                    print(("alien-fuzz: evaluator not executable: " + eval_bin))
+                    return 1
+                elif (not al_truthy(xaf_executable_p(air_eval_bin))):
+                    print(("alien-fuzz: AIR evaluator not executable: " + air_eval_bin))
+                    return 1
+                elif (al_eq(ir_mode, sym("on")) and (not al_truthy(ir_avail))):
+                    print(("alien-fuzz: --ir-verify enabled but verifier not executable: " + ir_ver))
+                    return 1
+                elif (al_truthy(self_test) and (not al_truthy(xaf_ir_summary_self_test()))):
+                    print("alien-fuzz: IR summary parser self-test failed")
+                    return 1
+                elif (al_truthy(self_test) and (not al_truthy(xaf_lean_oracle_template_self_test()))):
+                    print("alien-fuzz: Lean oracle template self-test failed")
                     return 1
                 else:
-                    td = tail(td_res)
-                    tr = xa_try(
-                        (lambda : (
-                            lambda run_err, lean_c1, ir_c1, air_c1, t2_n, je_n:
-                                [run_err, lean_c1, ir_c1, air_c1, t2_n, je_n]
-                        )(*((
-                                xaf_run_serial(cfg, td, self_test, count, jit_n)
-                                if (jobs <= 1)
-                                else xaf_run_parallel(cfg, td, self_test, count, jit_n, jobs)
-                            ))))
+                    lean_skip = (
+                        (
+                            al_bool((not al_truthy(exp_lean_oracle))) and
+                            (al_bool((lean_bin is None)) or al_bool((not al_truthy(lean_tool_ok))))
+                        )
+                        if al_truthy(self_test)
+                        else None
                     )
-                    if (not (vecp(tr) and al_eq(al_at(tr, 0), sym("ok")))):
-                        return xaf_cleanup_and_exit(td, t0, None, ("fuzz runtime error: " + str(al_vec_get_or(tr, 1, None))))
+                    lean_skip_why = ("lean not found" if (lean_bin is None) else "alien-lean not found")
+                    ir_skip = (al_eq(ir_mode, sym("auto")) and al_bool((not al_truthy(ir_avail))))
+                    _lsk = (
+                        print(("[SKIP] Lean 4 differential oracle: " + lean_skip_why))
+                        if al_truthy(lean_skip)
+                        else None
+                    )
+                    _isk = (
+                        print("[SKIP] Live IR CFG verifier: alien-ir-verify not found")
+                        if al_truthy(ir_skip)
+                        else None
+                    )
+                    skip_banner = ((lean_skip_why + "; alien-ir-verify not found") if (al_truthy(lean_skip) and al_truthy(ir_skip)) else ((lean_skip_why + "; Lean oracle NOT verified") if al_truthy(lean_skip) else ("alien-ir-verify not found; IR verification NOT run" if al_truthy(ir_skip) else True)))
+                    want_lean = (
+                        (
+                            (exp_lean_oracle if al_truthy(exp_lean_oracle) else self_test)
+                            if al_truthy(lean_tool_ok)
+                            else None
+                        )
+                        if (not (lean_bin is None))
+                        else None
+                    )
+                    cfg1 = map_put(cfg0, "lean-bin", lean_bin)
+                    cfg2 = map_put(cfg1, "lean-oracle", want_lean)
+                    cfg = map_put(cfg2, "ir-verify", want_ir)
+                    td_res = xaf_mktemp_dir()
+                    if (head(td_res) is None):
+                        print(("alien-fuzz: " + tail(td_res)))
+                        return 1
                     else:
-                        rv = al_at(tr, 1)
-                        run_err = al_at(rv, 0)
-                        lean_c1 = al_at(rv, 1)
-                        ir_c1 = al_at(rv, 2)
-                        air_c1 = al_at(rv, 3)
-                        t2_n = al_at(rv, 4)
-                        je_n = al_at(rv, 5)
-                        if (not (run_err is None)):
-                            return xaf_cleanup_and_exit(td, t0, None, run_err)
+                        td = tail(td_res)
+                        tr = xa_try(
+                            (lambda : (
+                                lambda run_err, lean_c1, ir_c1, air_c1, t2_n, je_n:
+                                    [run_err, lean_c1, ir_c1, air_c1, t2_n, je_n]
+                            )(*((
+                                    xaf_run_serial(cfg, td, self_test, count, jit_n)
+                                    if (jobs <= 1)
+                                    else xaf_run_parallel(cfg, td, self_test, count, jit_n, jobs)
+                                ))))
+                        )
+                        if (not (vecp(tr) and al_eq(al_at(tr, 0), sym("ok")))):
+                            return xaf_cleanup_and_exit(td, t0, None, ("fuzz runtime error: " + str(al_vec_get_or(tr, 1, None))))
                         else:
-                            cur_n = (xaf_list_len(xaf_curated_cases()) if al_truthy(self_test) else 0)
-                            tot = al_wrap((al_wrap((cur_n + count)) + jit_n))
-                            return xaf_cleanup_and_exit(td, t0, skip_banner, ("cases=" + str(tot) + " curated=" + str(cur_n) + " random=" + str(count) + " seed=" + str(cfg.get("seed")) + " lean_oracles=" + str(lean_c1) + (("(SKIPPED: " + lean_skip_why + ")") if al_truthy(lean_skip) else "") + " air_eval=" + str(air_c1) + " ir_verified=" + str(ir_c1) + ("(SKIPPED: alien-ir-verify not found)" if al_truthy(ir_skip) else "") + " jit_batch=" + str(jit_n) + " tier2_seccomp=" + str(t2_n) + " jit_eval=" + str(je_n) + " mismatches=0 crashes=0"))
+                            rv = al_at(tr, 1)
+                            run_err = al_at(rv, 0)
+                            lean_c1 = al_at(rv, 1)
+                            ir_c1 = al_at(rv, 2)
+                            air_c1 = al_at(rv, 3)
+                            t2_n = al_at(rv, 4)
+                            je_n = al_at(rv, 5)
+                            if (not (run_err is None)):
+                                return xaf_cleanup_and_exit(td, t0, None, run_err)
+                            else:
+                                cur_n = (xaf_list_len(xaf_curated_cases()) if al_truthy(self_test) else 0)
+                                tot = al_wrap((al_wrap((cur_n + count)) + jit_n))
+                                return xaf_cleanup_and_exit(td, t0, skip_banner, ("cases=" + str(tot) + " curated=" + str(cur_n) + " random=" + str(count) + " seed=" + str(cfg.get("seed")) + " lean_oracles=" + str(lean_c1) + (("(SKIPPED: " + lean_skip_why + ")") if al_truthy(lean_skip) else "") + " air_eval=" + str(air_c1) + " ir_verified=" + str(ir_c1) + ("(SKIPPED: alien-ir-verify not found)" if al_truthy(ir_skip) else "") + " jit_batch=" + str(jit_n) + " tier2_seccomp=" + str(t2_n) + " jit_eval=" + str(je_n) + " mismatches=0 crashes=0"))
 

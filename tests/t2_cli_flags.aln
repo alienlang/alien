@@ -1456,7 +1456,7 @@
          ">4 KiB frame stack guard catches overflow cleanly under ulimit -s 64 (no SIGSEGV)" f5)))
 
 ;; Verify `--emit-air-l` passes AIR verification on statically disjoint-kind lowering and post-arena h.check lifetimes,
-;; and evaluates cleanly under `alien-air-eval --check-facts`.
+;; and evaluates cleanly under `alien-air-eval --check-facts`; then six regress cases (run-emit-air-l-cases).
 (def- run-emit-air-l-regress-group ((alien str) (comp str) (air-eval str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((src (sh/path-join tdir "r23_emit_air_l.aln"))
          (airl (sh/path-join tdir "r23_emit_air_l.l.air"))
@@ -1482,8 +1482,37 @@
          (ev (if (fx= (at em 0) 0)
                (sh/exec-env env-base (list air-eval "--check-facts" "--file" airl "--call" "main") "")
                (vec 1 "" ""))))
-    (chk (and (fx= (at ev 0) 0) (equal (s/rstrip-nl (at ev 1)) "(nil nil nil 1 nil (3.0 1.0))"))
-         "alien-air-eval --check-facts evaluates emitted AIR-L for disjoint-kind and arena-check regress" f1)))
+    (run-emit-air-l-cases alien comp air-eval tdir env-base
+      (list "case_empty_symbol_air_roundtrip" "case_mixed_int" "opus4_r61_case_const_tag_fold"
+            "sol3_r19_arena_bigint_evac" "sol_r5_compspeed_flow" "opus4_r61_arena_gvn_car_reuse")
+      (chk (and (fx= (at ev 0) 0) (equal (s/rstrip-nl (at ev 1)) "(nil nil nil 1 nil (3.0 1.0))"))
+           "alien-air-eval --check-facts evaluates emitted AIR-L for disjoint-kind and arena-check regress" f1))))
+
+;; Emits each named regress case with `--emit-air-l` at -O1 and -O2. The `case` cases inline a type dispatch on
+;; constants (a raw tag test the constant's facts contradict must fold away with its dead symbol-name loads) and the
+;; arena cases reuse an `h.car` past `h.arena.exit` (a killed value), so both used to fail AIR verification.
+(def- run-emit-air-l-cases ((alien str) (comp str) (air-eval str) (tdir str) (env-base (list any)) names (fail i64)) -> i64 (!io !fs !exec)
+  (if (null names)
+    fail
+    (let* ((nm (car names))
+           (src (cat "tests/regress/" nm ".aln"))
+           (want (car (s/split-lines (read-file (cat "tests/regress/" nm ".expected")))))
+           (f1 (run-emit-air-l-case alien comp air-eval tdir env-base nm src want nil fail)))
+      (run-emit-air-l-cases alien comp air-eval tdir env-base (cdr names)
+        (run-emit-air-l-case alien comp air-eval tdir env-base nm src want t f1)))))
+
+;; One `--emit-air-l` run (with `-O2` when `o2`): it must verify, and `alien-air-eval --check-facts` (every fact checked
+;; at its definition) must print the case's expected line from the emitted AIR-L.
+(def- run-emit-air-l-case ((alien str) (comp str) (air-eval str) (tdir str) (env-base (list any)) (nm str) (src str) (want str) o2 (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((airl (sh/path-join tdir (cat nm (if o2 ".o2" ".o1") ".l.air")))
+         (argv (append (list alien "--compiler" comp) (if o2 (list "-O2") nil)
+                 (list "--emit-air-l" "--file" src "--out" airl)))
+         (em (sh/exec-env env-base argv ""))
+         (ev (if (fx= (at em 0) 0)
+               (sh/exec-env env-base (list air-eval "--check-facts" "--file" airl "--call" "main") "")
+               (vec 1 "" ""))))
+    (chk (and (fx= (at em 0) 0) (fx= (at ev 0) 0) (equal (car (s/split-lines (at ev 1))) want))
+         (cat "--emit-air-l" (if o2 " -O2" "") " verifies and --check-facts evaluates regress " nm) fail)))
 
 ;; R18 --verify / --verify-native pruning must never drop a def whose return spec the compiler splits into a refinement:
 ;; user type arities are never trusted during pruning, so `(type ...)` aliases (local, top-level, shadowing a struct,

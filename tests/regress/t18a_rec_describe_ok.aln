@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: Section 2.1 describe: exhaustive over FIX, STR, NIL and the Req member.
+(type Req (record (:method str) (:path str) (:timeout :opt i64)))
+
+(def describe ((v (or i64 str (? Req)))) -> i64
+  (match v
+    (nil 0)
+    ((: n i64) n)
+    ((: s str) (len s))
+    ((record (:path p) &open) (len p))))
+(def main () (list (describe nil) (describe 7) (describe "abc") (describe (map ':method "G" ':path "xyz"))))

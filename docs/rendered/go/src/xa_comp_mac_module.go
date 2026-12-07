@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2011,7 +2011,7 @@ func xaModPushClauseBodies(cls any, stk any) any {
 		return stk
 	} else {
 		cl := alHead(cls)
-		ns := func() any { if pairp(cl) { return xaRevPrepend(alTail(cl), stk) }; return stk }()
+		ns := func() any { if pairp(cl) { return xaRevPrepend(alTail(cl), xaRevPrepend(xaMpatDfltExprs(alHead(cl)), stk)) }; return stk }()
 		return xaModPushClauseBodies(alTail(cls), ns)
 	}
 }
@@ -3297,9 +3297,71 @@ func xaTaRwExprClauses(cls any, isrecv any, submap any, sdmap any, tamap any, tl
 				sdmap,
 				tamap,
 				tlim,
-				alCons([]any{4, nil, alTail(cls), alHead(cl0), isrecv}, kstk),
+				alCons([]any{4, nil, alTail(cls), xaTaRwPat(alHead(cl0), submap, sdmap, tamap, tlim), isrecv}, kstk),
 			)
 		}
+	}
+}
+
+// Expands aliases in the typed binders and initializers of an `if-some` / `when-some` binding spec.
+func xaTaRwSomeSpec(spec any, submap any, sdmap any, tamap any, tlim any) any {
+	if (pairp(spec) && symbolp(alHead(spec))) {
+		return alCons(alHead(spec), xaTaRwSomeInits(alTail(spec), submap, sdmap, tamap, tlim, nil))
+	} else {
+		return xaTaRwSomeEnts(spec, submap, sdmap, tamap, tlim, nil)
+	}
+}
+
+// Rewrites initializer expressions of one binding entry.
+func xaTaRwSomeInits(es any, submap any, sdmap any, tamap any, tlim any, acc any) any {
+	if (pairp(es) == nil) {
+		return xaRevPrepend(acc, es)
+	} else {
+		return xaTaRwSomeInits(
+			alTail(es),
+			submap,
+			sdmap,
+			tamap,
+			tlim,
+			alCons(xaTaRwExprEval(alHead(es), submap, sdmap, tamap, tlim, nil), acc),
+		)
+	}
+}
+
+// Rewrites binding-list entries: typed binder types as types, initializers as expressions.
+func xaTaRwSomeEnts(bs any, submap any, sdmap any, tamap any, tlim any, acc any) any {
+	if (pairp(bs) == nil) {
+		return xaRevPrepend(acc, bs)
+	} else {
+		b := alHead(bs)
+		nb := func() any { if pairp(b) { return alCons(xaTaRwBndLhs(b, submap, sdmap, tamap, tlim), xaTaRwSomeInits(alTail(b), submap, sdmap, tamap, tlim, nil)) }; return b }()
+		return xaTaRwSomeEnts(alTail(bs), submap, sdmap, tamap, tlim, alCons(nb, acc))
+	}
+}
+
+// Expands aliases in the types of a clause pattern's type patterns and walks its record defaults as expressions.
+func xaTaRwPat(pat any, submap any, sdmap any, tamap any, tlim any) any {
+	if (xaMpatPslotsP(pat) == nil) {
+		return pat
+	} else {
+		return xaMpatPfill(pat, xaTaRwPslots(xaMpatPslots(pat), submap, sdmap, tamap, tlim, nil))
+	}
+}
+
+// Rewrites pattern slots: types through `xa-ta-rw-type`, defaults through `xa-ta-rw-expr-eval`.
+func xaTaRwPslots(slots any, submap any, sdmap any, tamap any, tlim any, acc any) any {
+	if (slots == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(slots)
+		return xaTaRwPslots(
+			alTail(slots),
+			submap,
+			sdmap,
+			tamap,
+			tlim,
+			alCons(func() any { if alEqual(alHead(s), "T") { return xaTaRwType(nth(1, s), submap, sdmap, tamap, tlim) }; return xaTaRwExprEval(nth(1, s), submap, sdmap, tamap, tlim, nil) }(), acc),
+		)
 	}
 }
 
@@ -3378,7 +3440,9 @@ func xaTaRwNeedExpr(x any, kind any, rest any, stk any) any {
 			return true
 		default:
 			hn := alStr(hd)
-			if alEqual(hn, "__xa_vec_lit") {
+			if alTruthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) {
+				return true
+			} else if alEqual(hn, "__xa_vec_lit") {
 				return xaRwNeedLoop(kind, rest, stk, 1)
 			} else if alEqual(hn, "__xa_setq") {
 				if pairp(args) {
@@ -3444,6 +3508,24 @@ func xaTaRwExprEval(expr any, submap any, sdmap any, tamap any, tlim any, kstk a
 				} else {
 					return xaTaRwExprCont(expr, submap, sdmap, tamap, tlim, kstk)
 				}
+			} else if (alTruthy(xaStrIn(hn, "if-some", "when-some")) && pairp(args)) {
+				return xaTaRwExprList(
+					alTail(args),
+					submap,
+					sdmap,
+					tamap,
+					tlim,
+					alCons([]any{1, []any{hd, xaTaRwSomeSpec(alHead(args), submap, sdmap, tamap, tlim)}}, kstk),
+				)
+			} else if (alTruthy(xaStrIn(hn, "if-match", "when-match")) && pairp(args)) {
+				return xaTaRwExprList(
+					alTail(args),
+					submap,
+					sdmap,
+					tamap,
+					tlim,
+					alCons([]any{1, []any{hd, xaTaRwPat(alHead(args), submap, sdmap, tamap, tlim)}}, kstk),
+				)
 			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 				if pairp(args) {
 					nps := xaTaRwParams(alHead(args), submap, sdmap, tamap, tlim, nil)
@@ -3593,7 +3675,7 @@ func xaTaRwExprCont(val any, submap any, sdmap any, tamap any, tlim any, kstk an
 						sdmap,
 						tamap,
 						tlim,
-						alCons([]any{4, ndone, alTail(todo), alHead(nxt), isrecv}, rem),
+						alCons([]any{4, ndone, alTail(todo), xaTaRwPat(alHead(nxt), submap, sdmap, tamap, tlim), isrecv}, rem),
 					)
 				}
 			}

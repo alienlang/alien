@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -932,6 +932,15 @@ def xa_typ_eval_let(isstar, args, env, kstk, state):
             fr = ([2, v0, tail(bnds), lastb, env] if al_truthy(isstar) else [1, v0, tail(bnds), lastb, env, env])
             return xa_typ_eval(nth(1, b0), env, cons(fr, kstk), state)
 
+# Legacy-pass view of a Wave-T18 pattern marker: a typed match chain (`__xa_mexh`) and a field default
+# (`__xa_mdflt`) are typed as their wrapped code; every binder, probe and narrowing marker is unknown (0), since
+# only the generic checker models narrowed pattern types.
+def xa_typ_eval_mty_marker(args, env, kstk, state):
+    if al_truthy(xa_mty_legacy_inner_p(args)):
+        return xa_typ_eval(nth(1, args), env, kstk, state)
+    else:
+        return xa_typ_cont(0, kstk, state)
+
 # Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
 # whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
 def xa_typ_mfld_call(args, env):
@@ -999,7 +1008,9 @@ def xa_typ_eval(expr, env, kstk, state):
                 else:
                     return xa_typ_eval(xa_typ_last_expr(args), env, kstk, state)
             elif al_equal(hn, "__xa_uniq"):
-                if al_truthy(xa_typ_mfld_hint(args, env, state)):
+                if al_truthy(xa_mty_marker_spec(args)):
+                    return xa_typ_eval_mty_marker(args, env, kstk, state)
+                elif al_truthy(xa_typ_mfld_hint(args, env, state)):
                     return xa_typ_cont(xa_typ_mfld_hint(args, env, state), kstk, state)
                 elif al_truthy(xa_typ_mfld_call(args, env)):
                     return xa_typ_eval(xa_typ_mfld_call(args, env), env, kstk, state)
@@ -2053,7 +2064,12 @@ def xa_typ_chk_loop(stk, state):
                         elif al_equal(hn, "__xa_contract_fail"):
                             return xa_typ_chk_loop(xa_typ_chk_push_all0(args, env, rem), state)
                         elif al_equal(hn, "__xa_uniq"):
-                            if (not (xa_gtyp_mfld_spec(args) is None)):
+                            if al_truthy(xa_mty_marker_spec(args)):
+                                if al_truthy(xa_mty_legacy_inner_p(args)):
+                                    return xa_typ_chk_loop(cons([nth(1, args), env, exp], rem), state)
+                                else:
+                                    return xa_typ_chk_loop(rem, state)
+                            elif (not (xa_gtyp_mfld_spec(args) is None)):
                                 if al_truthy(xa_typ_chk_ret(expr, env, exp, state)):
                                     return xa_typ_chk_loop(rem, state)
                                 else:
@@ -2547,6 +2563,8 @@ def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
             return xa_gtyp_raw_eval(nth(1, pr), tmap, st0, cons([10, vk, vn], kstk))
         else:
             return xa_gtyp_raw_cont(xa_gtyp_mk_vn(vk, xa_vecn_packed_elem(vk), vn), tmap, st0, kstk)
+    elif al_truthy(xa_bor_type_p(rawt)):
+        return xa_gtyp_raw_eval(xa_bor_erase(rawt), tmap, st0, kstk)
     elif al_truthy(xa_rec_type_p(rawt)):
         return xa_gtrec_raw_start(rawt, tmap, st0, kstk)
     elif al_truthy(xa_type_is_unique_p(rawt)):
@@ -2887,7 +2905,7 @@ def xa_gtyp_resolve_ev(tp, subst, kstk, n):
         return xa_gtyp_resolve_ev(head(args), subst, cons([0, head(d), nth(1, d), None, tail(args), lits], kstk), (n + 1))
     elif (pairp(d) and al_equal(head(d), "h") and pairp(xa_nth_safe(2, d))):
         lits = nth(2, d)
-        return xa_gtyp_resolve_ev(head(lits), subst, cons([8, nth(1, d), None, tail(lits)], kstk), (n + 1))
+        return xa_gtyp_resolve_ev(head(lits), subst, cons([8, nth(1, d), None, tail(lits), xa_gtyp_het_obl(d)], kstk), (n + 1))
     elif (pairp(d) and al_equal(head(d), "values") and pairp(nth(1, d))):
         ts = nth(1, d)
         expl = xa_nth_safe(2, d)
@@ -2978,9 +2996,9 @@ def xa_gtyp_resolve_cont(val, subst, kstk, n):
             ndone = cons(val, nth(2, fr))
             todo = nth(3, fr)
             if (todo is None):
-                return xa_gtyp_resolve_cont(["h", nth(1, fr), reverse(ndone)], subst, rem, n)
+                return xa_gtyp_resolve_cont(xa_gtyp_mk_h(nth(1, fr), reverse(ndone), nth(4, fr)), subst, rem, n)
             else:
-                return xa_gtyp_resolve_ev(head(todo), subst, cons([8, nth(1, fr), ndone, tail(todo)], rem), n)
+                return xa_gtyp_resolve_ev(head(todo), subst, cons([8, nth(1, fr), ndone, tail(todo), nth(4, fr)], rem), n)
 
 # Deeply resolves every type term in a list under `subst`.
 def xa_gtyp_resolve_list(xs, subst, acc):
@@ -3191,16 +3209,57 @@ def xa_gtyp_het_compat_g_p(h, g, subst):
         return None
 
 # Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
-# the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
-# element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+# the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays
+# element-less past `xa-gtyp-or-lim` distinct types or when an element type is not closed
 # (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
-# generalization, erasure and effect-binding walkers would have to rewrite.
+# generalization, erasure and effect-binding walkers would have to rewrite. An element-less literal still records
+# the resolved element types owing a negative effect claim as `("h" "list" nil obl)`, so the list owes them too.
 def xa_gtyp_mk_het_list(ts, subst):
     ds = xa_gtyp_het_distinct(ts, subst, None, 0)
     if (ds is None):
-        return ["h", "list"]
+        return xa_gtyp_mk_h("list", None, xa_gtyp_het_obl_collect(ts, subst, None))
     else:
         return ["h", "list", ds]
+
+# Heterogeneous container type `("h" ctor ds obl)` with recorded element types `ds` and obligated element types
+# `obl` (`xa-gtyp-mk-het-list`), dropping empty trailing slots so a list owing nothing keeps its old shape.
+def xa_gtyp_mk_h(ctor, ds, obl):
+    if pairp(obl):
+        return ["h", ctor, (ds if pairp(ds) else None), obl]
+    elif pairp(ds):
+        return ["h", ctor, ds]
+    else:
+        return ["h", ctor]
+
+# Obligation slot (slot 3) of a heterogeneous type: the element types owing a negative effect claim, else nil.
+def xa_gtyp_het_obl(h):
+    o = xa_nth_safe(3, h)
+    if pairp(o):
+        return o
+    else:
+        return None
+
+# Distinct resolved element types of `ts` that owe a negative effect claim at any depth (`xa-gtyp-eff-claim-neg-p`,
+# which reads a nested obligated list through its slot 3), appended to `acc`.
+def xa_gtyp_het_obl_collect(ts, subst, acc):
+    if (ts is None):
+        return reverse(acc)
+    else:
+        d = xa_gtyp_deref(head(ts), subst)
+        if al_truthy(xa_gtyp_eff_claim_neg_p(d, subst)):
+            r = xa_gtyp_resolve_eval(d, subst, None)
+            return xa_gtyp_het_obl_collect(tail(ts), subst, (acc if al_truthy(xa_gtyp_or_member_p(r, acc)) else cons(r, acc)))
+        else:
+            return xa_gtyp_het_obl_collect(tail(ts), subst, acc)
+
+# Union of two obligation slots (`xa-gtyp-het-obl`), keeping the order of `a` then the new members of `b`.
+def xa_gtyp_het_obl_union(a, b):
+    if (b is None):
+        return a
+    elif al_truthy(xa_gtyp_or_member_p(head(b), a)):
+        return xa_gtyp_het_obl_union(a, tail(b))
+    else:
+        return xa_gtyp_het_obl_union(xa_append_fast(a, [head(b)]), tail(b))
 
 # Collects the distinct (`equal`) dereferenced element types of a heterogeneous list literal, or `nil` once
 # more than `xa-gtyp-or-lim` of them turn up or one of them is not closed.
@@ -3242,6 +3301,8 @@ def xa_gtyp_het_closed_p(stk, subst, n):
             s1 = xa_rev_prepend(nth(2, t0), rem)
             lits = xa_nth_safe(3, t0)
             return xa_gtyp_het_closed_p((xa_rev_prepend(lits, s1) if pairp(lits) else s1), subst, (n + 1))
+        elif (al_equal(head(t0), "h") and pairp(xa_gtyp_het_obl(t0))):
+            return None
         elif al_equal(head(t0), "h"):
             lits = xa_nth_safe(2, t0)
             return xa_gtyp_het_closed_p((xa_rev_prepend(lits, rem) if pairp(lits) else rem), subst, (n + 1))
@@ -3289,12 +3350,17 @@ def xa_gtyp_het_or_elem_p(h, g, subst):
     )
 
 # Branch join of two heterogeneous list types: the result records the element types of both sides, or none
-# when either side records none.
+# when either side records none; then it owes the obligations of both sides (slot 3, or a side's own recorded
+# obligated element types).
 def xa_gtyp_het_list_join(h1, h2, subst):
     if (al_truthy(xa_gtyp_het_list_elems_p(h1)) and al_truthy(xa_gtyp_het_list_elems_p(h2))):
         return xa_gtyp_mk_het_list(xa_append_fast(nth(2, h1), nth(2, h2)), subst)
     else:
-        return ["h", "list"]
+        return xa_gtyp_mk_h("list", None, xa_gtyp_het_obl_union(xa_gtyp_het_own_obl(h1, subst), xa_gtyp_het_own_obl(h2, subst)))
+
+# Obligations a heterogeneous type owes: its slot 3, or the obligated members of its recorded element types.
+def xa_gtyp_het_own_obl(h, subst):
+    return xa_gtyp_het_obl_union(xa_gtyp_het_obl(h), xa_gtyp_het_obl_collect(xa_gtyp_het_elems(h), subst, None))
 
 # Element types a heterogeneous literal type `("h" ctor elems)` carries (one per literal slot or distinct closed
 # set from `xa-gtyp-mk-het-list`), or `nil` when it carries none (an `append` result or non-closed element).

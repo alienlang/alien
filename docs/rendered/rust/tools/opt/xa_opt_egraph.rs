@@ -332,6 +332,14 @@ pub fn xao_special_opaque_head_p(sym_2: Val) -> Val {
         true
     } else if __xar_case_k == sym("recv-match") {
         true
+    } else if __xar_case_k == sym("if-some") {
+        true
+    } else if __xar_case_k == sym("when-some") {
+        true
+    } else if __xar_case_k == sym("if-match") {
+        true
+    } else if __xar_case_k == sym("when-match") {
+        true
     } else if __xar_case_k == sym("with-arena") {
         true
     } else if __xar_case_k == sym("module") {

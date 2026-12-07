@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 63 fns, 0 structs | 17 effectful]
+// [Alien pure view (js) | 70 fns, 0 structs | 18 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -649,8 +649,8 @@ function xanVerifyOptEquiv(origSrc, optSrc) {
   return xanLetOk(
     pr1(xanParseLisp(origSrc))(
       pr2(xanParseLisp(optSrc)),
-      p1r(xanPrepareForms(pr1)),
-      p2r(xanPrepareForms(pr2))
+      p1r(xanPrepareForms(xanT18cEraseForms(pr1, null))),
+      p2r(xanPrepareForms(xanT18cEraseForms(pr2, null)))
     ),
     (() => {
       const p1 = p1r;
@@ -2128,5 +2128,137 @@ function xanStT7Types() {
   const eqM1 = xanVerifyOptEquiv("(def opt-inc ((x (? i64))) -> i64 (requires (not (null x)) (>= x 0) (< x 100)) (fx* x 2))", "(def opt-inc ((x (? i64))) -> i64 (requires (not (null x)) (>= x 0) (< x 100)) (fxshl x 1))");
   const ok = (al_truthy(head(okR)) ? (al_truthy(head(badR)) ? head(eqM1) : null) : null);
   return xanStReport("t7-types-values-nullable-tuple-lambda-eff", ok, (al_truthy(ok) ? (xanStVstats(tail(okR)) + " " + xanStRejCount(badR, badSrcs) + " equiv_m1=ok") : ((head(okR) === null) ? ("positive suite failed: " + tail(okR)) : ((head(eqM1) === null) ? ("M1 equiv failed: " + tail(eqM1)) : tail(badR)))));
+}
+
+/** True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows. */
+/** @returns {boolean} */
+function xanT18cBorHeadP(s) {
+  return (
+    stringp(s) &&
+    (
+      al_equal(s, "&vec") ||
+      (
+        al_equal(s, "&map") ||
+        (
+          al_equal(s, "&record") ||
+          (
+            al_equal(s, "&strbuf") ||
+            (
+              al_equal(s, "&i64-vec") ||
+              (
+                al_equal(s, "&f64-vec") ||
+                (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged. */
+function xanT18cEraseType(ty) {
+  if ((symbolp(ty) && (!(ty === null)) && al_truthy(xanT18cBorHeadP(stringDowncase(al_str(ty)))))) {
+    return stringToSymbol(al_sub(al_str(ty), 1n, al_len(al_str(ty))));
+  } else if ((pairp(ty) &&
+    symbolp(head(ty)) &&
+    (!(head(ty) === null)) &&
+    al_truthy(xanT18cBorHeadP(stringDowncase(al_str(head(ty))))))) {
+    return cons(stringToSymbol(al_sub(al_str(head(ty)), 1n, al_len(al_str(head(ty))))), tail(ty));
+  } else {
+    return ty;
+  }
+}
+
+/** Reverses `acc` in front of an (improper) tail. */
+function xanT18cRevTail(acc, tail_2) {
+  if ((acc === null)) {
+    return tail_2;
+  } else {
+    return xanT18cRevTail(tail(acc), cons(head(acc), tail_2));
+  }
+}
+
+/** A parameter list with the top-level type of every `(name Type ...)` parameter erased. */
+function xanT18cEraseParams(ps, acc) {
+  if ((!pairp(ps))) {
+    return xanT18cRevTail(acc, ps);
+  } else {
+    const p = head(ps);
+    return xanT18cEraseParams(tail(ps), cons(
+      (
+        (pairp(p) && pairp(tail(p)))
+          ? cons(head(p), cons(xanT18cEraseType(head(tail(p))), tail(tail(p))))
+          : p
+      ),
+      acc
+    ));
+  }
+}
+
+/** One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies). */
+function xanT18cEraseForm(f) {
+  if ((!(pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f))))) {
+    return f;
+  } else {
+    const h = stringDowncase(al_str(head(f)));
+    if (((al_equal(h, "def") ||
+        al_equal(h, "def-") ||
+        al_equal(h, "defun") ||
+        al_equal(h, "defun-local")) &&
+      pairp(tail(tail(f))))) {
+      return cons(
+        head(f),
+        cons(head(tail(f)), cons(xanT18cEraseParams(head(tail(tail(f))), null), tail(tail(tail(f)))))
+      );
+    } else if (al_equal(h, "module")) {
+      return cons(head(f), cons(head(tail(f)), xanT18cEraseForms(tail(tail(f)), null)));
+    } else {
+      return f;
+    }
+  }
+}
+
+/** Every top-level form with borrow parameter types erased. */
+function xanT18cEraseForms(forms, acc) {
+  if ((!pairp(forms))) {
+    return xanT18cRevTail(acc, forms);
+  } else {
+    return xanT18cEraseForms(tail(forms), cons(xanT18cEraseForm(head(forms)), acc));
+  }
+}
+
+/**
+ * Wave-T18 suite: a contract over `&` borrow parameters verifies with the same VC and certificate counts as its
+ * base-type twin, the two are certified equivalent, and a borrow type outside a parameter fails closed.
+ */
+/** @caps (!io !try) */
+function xanStT18cBorrows() {
+  const sb = "(def f ((v (&vec i64)) (m (&map str i64))) -> i64 (ensures (>= result 0)) (len v))";
+  const sp = "(def f ((v (vec i64)) (m (map str i64))) -> i64 (ensures (>= result 0)) (len v))";
+  const rb = xanVerifySource(sb);
+  const rp = xanVerifySource(sp);
+  const eq = xanVerifyOptEquiv(sb, sp);
+  const rf = xanVerifySource("(struct S (a (&vec i64)))\n(def g ((s S)) -> i64 1)");
+  const rl = xanVerifySource("(def h ((v (list (&vec i64)))) -> i64 1)");
+  const ok = (
+    al_truthy(head(rb))
+      ? (
+        al_truthy(head(rp))
+          ? (
+            al_equal(al_at(tail(rb), 3n), al_at(tail(rp), 3n))
+              ? (
+                al_equal(al_at(tail(rb), 4n), al_at(tail(rp), 4n))
+                  ? (al_truthy(head(eq)) ? (al_bool((head(rf) === null)) && al_bool((head(rl) === null))) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  return xanStReport("t18c-borrows", ok, ((!al_truthy(head(rb))) ? ("borrow positive failed: " + al_str(tail(rb))) : ((!al_truthy(head(rp))) ? ("base twin failed: " + al_str(tail(rp))) : ((!al_truthy(head(eq))) ? ("borrow erasure not certified equivalent: " + al_str(tail(eq))) : (al_truthy(head(rf)) ? "a borrow struct field was accepted" : (al_truthy(head(rl)) ? "a nested borrow type was accepted" : ((!al_truthy(ok)) ? "VC or certificate counts differ from the base-type twin" : ("vcs=" + al_str(al_at(tail(rb), 3n)) + " kernel_certs=" + al_str(al_at(tail(rb), 4n)) + " equiv=1/1 rejected=2/2"))))))));
 }
 

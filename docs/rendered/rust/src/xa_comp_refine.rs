@@ -125,36 +125,39 @@ pub fn xa_ref_preds_shape_p(ps: Val) -> Val {
 }
 
 /// Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
-/// `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+/// `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
 pub fn xa_ref_param_head_p(s: Val) -> Val {
-    xa_str_in(
-        s,
-        "fn",
-        "function",
-        "values",
-        "struct",
-        "data",
-        "type",
-        "module",
-        "import",
-        "?",
-        "tuple",
-        "or",
-        "opt",
-        "map",
-        "vec",
-        "vector",
-        "pvec",
-        "list",
-        "pair",
-        "future",
-        "pid",
-        "t",
-        "nil",
-        "_",
-        "any",
-        "record",
-        "!record"
+    al_or(
+        xa_bor_head_p(s),
+        || xa_str_in(
+            s,
+            "fn",
+            "function",
+            "values",
+            "struct",
+            "data",
+            "type",
+            "module",
+            "import",
+            "?",
+            "tuple",
+            "or",
+            "opt",
+            "map",
+            "vec",
+            "vector",
+            "pvec",
+            "list",
+            "pair",
+            "future",
+            "pid",
+            "t",
+            "nil",
+            "_",
+            "any",
+            "record",
+            "!record"
+        )
     )
 }
 
@@ -2926,7 +2929,10 @@ pub fn xa_ref_desugar_if(forms: Val, ifm: Val) -> Val {
     } else {
         let bt = xa_ref_build_tabs(forms, ft);
         let top = xa_ref_rw_top(forms, nth(0, bt), nth(1, bt), None);
-        xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None))
+        xa_mpat_ref_mark(
+            xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None)),
+            nth(0, bt)
+        )
     }
 }
 

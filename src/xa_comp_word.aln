@@ -44,6 +44,8 @@
     ((equal name "bytes-chacha20-poly1305-seal") (list 4 "rt_b_bytes_chacha20_poly1305_seal" "rt_clo_bytes_chacha20_poly1305_seal"))
     ((equal name "bytes-chacha20-poly1305-open") (list 4 "rt_b_bytes_chacha20_poly1305_open" "rt_clo_bytes_chacha20_poly1305_open"))
     ((equal name "bytes-keccak-f1600") (list 1 "rt_b_bytes_keccak_f1600" "rt_clo_bytes_keccak_f1600"))
+    ((equal name "bytes-sha512") (list 1 "rt_b_bytes_sha512" "rt_clo_bytes_sha512"))
+    ((equal name "bytes-sha384") (list 1 "rt_b_bytes_sha384" "rt_clo_bytes_sha384"))
     ((equal name "bytes-keccak-absorb") (list 3 "rt_b_bytes_keccak_absorb" "rt_clo_bytes_keccak_absorb"))
     ((equal name "bytes-keccak-sponge") (list 4 "rt_b_bytes_keccak_sponge" "rt_clo_bytes_keccak_sponge"))
     ((equal name "f64->bits") (list 1 "rt_b_f64_to_bits" "rt_clo_f64_to_bits"))
@@ -90,6 +92,10 @@
     ((equal hn "bytes-keccak-sponge") (equal argc 4))
     (t nil)))
 
+;; The one-argument SHA-2 builtins `(bytes-sha512 s)` and `(bytes-sha384 s)`.
+(def xa-word-sha512-p (hn)
+  (xa-str-in hn "bytes-sha512" "bytes-sha384"))
+
 ;; Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 ;; f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 ;; XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -107,6 +113,7 @@
     ((and (equal argc 1) (equal hn "f64->bits")) "int")
     ((and (equal argc 1) (equal hn "bits->f64")) "f64")
     ((xa-word-keccak-p hn argc) "str")
+    ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) "i64-vec")
     (t 0)))
 
@@ -124,6 +131,7 @@
     ((and (equal argc 4) (xa-word-aead4-p hn)) "str")
     ((and (equal argc 1) (equal hn "bits->f64")) "int")
     ((xa-word-keccak-p hn argc) (if (equal idx 0) "str" 1))
+    ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) (if (equal idx 0) "i64-vec" 1))
     (t 0)))
 
@@ -146,7 +154,8 @@
     ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase"
                     "rt_b_bytes_aes128_ecb_block" "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes256_gcm_seal"
                     "rt_b_bytes_chacha20_poly1305_seal" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str"
-                    "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge") "string")
+                    "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge"
+                    "rt_b_bytes_sha512" "rt_b_bytes_sha384") "string")
     ((xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low") "fix")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
@@ -189,12 +198,13 @@
 
 ;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
 ;; casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
-;; `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
+;; `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
 (def xa-word-rt-arity1-p (rtn)
   (or (xa-word-rt-bits-p rtn)
       (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_b_list_to_vec" "rt_w1d_strbuf_writable"
                  "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
-                 "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_b_bytes_keccak_f1600")))
+                 "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_b_bytes_keccak_f1600"
+                 "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_sha512_hw_probe")))
 
 ;; The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
 ;; i64-vec or raising.
@@ -205,13 +215,14 @@
 (def xa-word-rt-arity3-p (rtn)
   (equal rtn "rt_b_bytes_keccak_absorb"))
 
-;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
+;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
+;; Keccak sponge, the NTT and the SHA-512 hardware compressor.
 (def xa-word-rt-arity4-p (rtn)
   (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64" "rt_b_bytes_xxh64_low"
              "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes128_gcm_open"
              "rt_b_bytes_aes256_gcm_seal" "rt_b_bytes_aes256_gcm_open"
              "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open" "rt_b_bytes_keccak_sponge"
-             "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt"))
+             "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.
 (def xa-word-abi-arity-ok-p (rtn n)

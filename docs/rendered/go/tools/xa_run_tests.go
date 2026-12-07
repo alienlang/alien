@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 174 fns, 0 structs | 90 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -1844,6 +1844,7 @@ func xrtCompilerModules() any {
 		"src/xa_comp_mac.aln",
 		"src/xa_comp_mac_struct.aln",
 		"src/xa_comp_mac_match.aln",
+		"src/xa_comp_mpat.aln",
 		"src/xa_comp_mac_expand.aln",
 		"src/xa_comp_mac_hygiene.aln",
 		"src/xa_comp_mac_module.aln",
@@ -1865,12 +1866,14 @@ func xrtCompilerModules() any {
 		"src/xa_comp_o2_noalloc.aln",
 		"src/xa_comp_caps.aln",
 		"src/xa_comp_caps_check.aln",
+		"src/xa_comp_borrow.aln",
 		"src/xa_comp_effclaim.aln",
 		"src/xa_comp_sym.aln",
 		"src/xa_comp_vecn.aln",
 		"src/xa_comp_refine.aln",
 		"src/xa_comp_rec.aln",
 		"src/xa_comp_rec_ty.aln",
+		"src/xa_comp_mty.aln",
 		"src/xa_comp_mod.aln",
 		"src/xa_comp_mod_xao.aln",
 		"src/xa_comp_mod_iface.aln",
@@ -2876,6 +2879,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/linalg_fft/run_bench.aln",
 		"bench/graph_analytics/alien_arm.aln",
 		"bench/graph_analytics/run.aln",
+		"bench/econ/alien_arm.aln",
+		"bench/econ/run.aln",
 		"bench/tensor_decomp/alien_arm.aln",
 		"bench/tensor_decomp/run.aln",
 		"bench/sig_stats/alien_arm.aln",
@@ -2924,6 +2929,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/fem/alien.aln",
 		"bench/cfd/run.aln",
 		"bench/cfd/alien.aln",
+		"bench/fvm_euler/run.aln",
+		"bench/fvm_euler/alien.aln",
 		"bench/gp_bo/run.aln",
 		"bench/gp_bo/alien.aln",
 		"bench/spectral_pde/run.aln",
@@ -2942,6 +2949,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/dsp/alien_arm.aln",
 		"bench/prob/alien_arm.aln",
 		"bench/prob/run.aln",
+		"bench/bayes_nuts/alien_arm.aln",
+		"bench/bayes_nuts/run.aln",
 		"bench/spice/alien_arm.aln",
 		"bench/spice/run.aln",
 		"bench/quant/alien_arm.aln",
@@ -2958,6 +2967,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/geom3d/run.aln",
 		"bench/delaunay/alien_arm.aln",
 		"bench/delaunay/run.aln",
+		"bench/spatial/alien_arm.aln",
+		"bench/spatial/run.aln",
 		"bench/nbody/alien_arm.aln",
 		"bench/nbody/run.aln",
 		"bench/cheb/alien_arm.aln",
@@ -2987,6 +2998,8 @@ func xrtFmtCheckTestFiles() any {
 	return []any{
 		"tests/exp_prox_opt_test.aln",
 		"tests/exp_prox_opt_edge_test.aln",
+		"tests/multi_target/p10_a64_codegen_w2_test.aln",
+		"tests/multi_target/p10_mt_apple_android_ml_test.aln",
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
 		"tests/act2_oom_check.aln",
@@ -3026,6 +3039,8 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_spectral_pde_test.aln",
 		"tests/exp_spectral_pde_edge_test.aln",
 		"tests/exp_cfd_ns_regress_test.aln",
+		"tests/exp_fvm_euler_test.aln",
+		"tests/exp_fvm_euler_edge_test.aln",
 		"tests/exp_sparse_direct_test.aln",
 		"tests/exp_sparse_direct_edge_test.aln",
 		"tests/exp_multigrid_test.aln",
@@ -3141,6 +3156,9 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_survival_test.aln",
 		"tests/exp_survival_edge_test.aln",
 		"tests/exp_survival_review_test.aln",
+		"tests/exp_econ_causal_test.aln",
+		"tests/exp_econ_causal_edge_test.aln",
+		"tests/exp_econ_causal_review_test.aln",
 		"tests/exp_stats_test.aln",
 		"tests/exp_stats_numeric_review_test.aln",
 		"tests/exp_sig_stats_test.aln",
@@ -3190,6 +3208,9 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_delaunay_test.aln",
 		"tests/exp_delaunay_edge_test.aln",
 		"tests/exp_delaunay_review_test.aln",
+		"tests/exp_spatial_test.aln",
+		"tests/exp_spatial_edge_test.aln",
+		"tests/exp_spatial_review_test.aln",
 		"tests/exp_nbody_test.aln",
 		"tests/exp_nbody_edge_test.aln",
 		"tests/exp_ann_test.aln",
@@ -3269,6 +3290,8 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_dsp_oracle_test.aln",
 		"tests/exp_prob_test.aln",
 		"tests/exp_prob_edge_test.aln",
+		"tests/exp_bayes_nuts_test.aln",
+		"tests/exp_bayes_nuts_edge_test.aln",
 		"tests/exp_spice_test.aln",
 		"tests/exp_spice_edge_test.aln",
 		"tests/exp_spice_review_test.aln",
@@ -3342,6 +3365,23 @@ func xrtCompressionJobs(cfg any) any {
 			env,
 			wd,
 			nil,
+		),
+	}
+}
+
+// Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+func xrtMtMlJobs(cfg any) any {
+	repo := alGet(cfg, "repo")
+	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
+	env := []any{alCons("PATH", alGet(cfg, "script-path"))}
+	return []any{
+		xrtCmdJob(
+			"p10-mt-apple-android-ml",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", nil),
+			env,
+			wd,
+			300,
 		),
 	}
 }
@@ -3970,6 +4010,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-econ-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"econ"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-stats-trees-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"stats", "trees"}),
@@ -3997,6 +4045,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-cfd-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cfd"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-fvm-euler-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"fvm_euler"}),
 			envS,
 			wd,
 			nil,
@@ -4085,6 +4141,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-delaunay-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"delaunay"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-spatial-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"spatial"}),
 			envS,
 			wd,
 			nil,
@@ -4402,6 +4466,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-bayes-nuts-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"bayes_nuts"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-quant-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"quant"}),
@@ -4712,7 +4784,7 @@ func xrtDoLinuxTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any 
 	if (testConfig == nil) {
 		return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
 	} else {
-		w1 := append(xrtWave1Jobs(cfg, irvLog), xrtCompressionJobs(cfg))
+		w1 := append(xrtWave1Jobs(cfg, irvLog), append(xrtCompressionJobs(cfg), xrtMtMlJobs(cfg)))
 		st1 := func() any { if (jobs > 1) { return xrtRunWave(st, jobs, w1) }; return xrtRunSerialList(st, w1) }()
 		st2 := func() any {
 			if (jobs >= 6) {

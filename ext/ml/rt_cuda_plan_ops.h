@@ -6,6 +6,7 @@
 /* CR5-W3: fast TBE PTX body (appended to RT_CUDA_PLAN_RECSYS_PTX) and its per-session binding. */
 #include "rt_cuda_tbe_fast.h"
 #include "rt_cuda_hstu_fast.h" /* CR6-W2 */
+#include "rt_cuda_topk_fast.h" /* CR7-W2 */
 
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 GPU Plan Op Kernels (sm_80 / sm_86 / sm_90 / sm_100, 0 register spills)
@@ -4104,7 +4105,8 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "\n"
     /* CR3-W1: TOPK_F32 and the replay batch copy ride in this module so rt_cuda_shutdown owns
      * their lifetime. */
-    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC RT_CUDA_TBE_FAST_PTX_SRC RT_CUDA_HSTU_FAST_PTX_SRC; /* CR6-W2 */
+    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC RT_CUDA_TBE_FAST_PTX_SRC RT_CUDA_HSTU_FAST_PTX_SRC
+    RT_CUDA_TOPK_FAST_PTX_SRC; /* CR7-W2 */
 /* CR3-W1 begin */
 /* alien_topk_f32_radix handle of the most recently loaded plan_recsys module. RtState (rt_common.h)
  * has no slot for it; every module load goes through rt_cuda_ensure_plan_recsys_mod, which
@@ -4173,6 +4175,7 @@ static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *err
     g_rt_bcopy.ok = -1;
     (void)rt_tbe_fast_bind(st, mod, NULL); /* CR5-W3 */
     (void)rt_hstu_fast_bind(st, mod, NULL); /* CR6-W2 */
+    (void)rt_topk_fast_bind(st, mod, NULL); /* CR7-W2 */
     return true;
 }
 /* CR2-W3 end */
@@ -5535,7 +5538,13 @@ static bool rt_op_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N, i
     return true;
 }
 
-/* CUDA TOPK_F32: one stream-ordered launch (CUDA Graph capturable, no host sync, no scratch). */
+/* CR7-W2: 2-pass multi-CTA block-local TOPK_F32 host dispatch (rt_cuda_topk_fast.h Part 3). */
+#define RT_TOPK_FAST_HOST 1
+#include "rt_cuda_topk_fast.h"
+
+/* CUDA TOPK_F32: stream-ordered launch (CUDA Graph capturable, no host sync).
+ * Wide low-batch shapes (N >= 4096, 1 <= K <= 128, 1 <= B <= 64) use the 2-pass multi-CTA
+ * block-local kernels; all other shapes use the single-CTA radix kernel. */
 static bool rt_cuda_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N, int64_t K, RtSlot *idx,
                              uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_topk_check(st, x, B, N, K, idx, errcode, errbuf, errsz)) return false;
@@ -5547,6 +5556,8 @@ static bool rt_cuda_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N,
         return true;
     }
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
+    int fr = rt_topk_fast_run(st, x, B, N, K, 1, idx, out_h, errcode, errbuf, errsz);
+    if (fr != 0) return fr > 0;
     if (g_rt_topk_fn.mod != st->cu.plan_recsys_mod || !g_rt_topk_fn.fn) {
         CUfunction fn = NULL;
         if (st->cu.cuModuleGetFunction(&fn, st->cu.plan_recsys_mod, "alien_topk_f32_radix") != CUDA_SUCCESS || !fn)

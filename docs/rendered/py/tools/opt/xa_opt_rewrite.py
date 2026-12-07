@@ -458,20 +458,22 @@ def xao_opt_case_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow,
 # local
 def xao_opt_pattern_clause(cl, scrut, laws, max_iters: int, node_cap: int, impure_fns, shadow, int_vars, has_setq: bool, epset, scrut_k):
     pat, has_g, guard, body, wkw = xao_split_match_clause(cl)
+    opat, ok0, chg_p, pcerts = xao_t18_opt_pat(pat, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset)
+    iv_d = xao_drop_setq_iv_list(xao_t18_collect_pat_dflts(pat, None), has_setq, int_vars)
     pvars = xao_collect_match_pat_vars(pat, None)
     csh = xao_shadow_add_syms(pvars, shadow)
-    civ = xao_match_clause_iv(pat, scrut, scrut_k, shadow, int_vars, epset)
+    civ = xao_match_clause_iv(pat, scrut, scrut_k, shadow, iv_d, epset)
     if al_truthy(has_g):
         og, _gs, ok1, chg1, gpc = xao_optimize_expr_rec(guard, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset)
         civ1 = xao_drop_setq_iv(guard, has_setq, civ)
         obody, ok2, chg2, bcerts = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ1, has_setq, epset, None, None, True, None)
-        return (cons(pat, cons(wkw, cons(og, obody))), (ok2 if al_truthy(ok1) else None), (chg1 if al_truthy(chg1) else chg2), cons(gpc, bcerts))
+        return (cons(opat, cons(wkw, cons(og, obody))), ((ok2 if al_truthy(ok1) else None) if al_truthy(ok0) else None), (chg_p if al_truthy(chg_p) else (chg1 if al_truthy(chg1) else chg2)), xao_append_fast(pcerts, cons(gpc, bcerts)))
     else:
         obody0, ok, chg0, bcerts = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset, None, None, True, None)
         obody = xao_guardless_body_fix(body, obody0)
-        chg = ((al_eq(obody, obody0) or al_bool((not al_equal(obody, body)))) if al_truthy(chg0) else None)
+        chg_b = ((al_eq(obody, obody0) or al_bool((not al_equal(obody, body)))) if al_truthy(chg0) else None)
         bcerts1 = (bcerts if al_eq(obody, obody0) else cons(None, tail(bcerts)))
-        return (cons(pat, obody), ok, chg, bcerts1)
+        return (cons(opat, obody), (ok if al_truthy(ok0) else None), (chg_p if al_truthy(chg_p) else chg_b), xao_append_fast(pcerts, bcerts1))
 
 # Optimize a receive timeout before its body so assignments in the timeout invalidate body type facts.
 # local
@@ -608,6 +610,21 @@ def xao_optimize_expr_rec_k(expr, laws, max_iters, node_cap, impure_fns, shadow,
         elif (al_eq(hd, sym("recv-match")) and (xao_proper_list_len(expr) >= 1)):
             ocl, ok, chg, cpc = xao_opt_recv_clauses(tail(expr), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, None, True, None)
             return ((cons(sym("recv-match"), ocl) if al_truthy(chg) else expr), None, ok, chg, (cpc if al_truthy(chg) else None))
+        elif (al_eq(hd, sym("if-some")) or al_eq(hd, sym("when-some"))):
+            return xao_t18_opt_some(hd, expr, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset)
+        elif (al_eq(hd, sym("if-match")) or al_eq(hd, sym("when-match"))):
+            return xao_t18_opt_ifmatch(
+                hd,
+                expr,
+                laws,
+                max_iters,
+                node_cap,
+                impure_fns,
+                shadow,
+                int_vars,
+                has_setq,
+                epset
+            )
         elif (al_eq(hd, sym("module")) or al_eq(hd, sym("import"))):
             return (expr, None, True, None, None)
         elif al_eq(hd, sym("while")):

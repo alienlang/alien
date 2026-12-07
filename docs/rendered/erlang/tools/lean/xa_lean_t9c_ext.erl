@@ -1925,7 +1925,7 @@ xal_t9c_check_ret_match(Cls, Stags, Rkind, Tvenv, Cenv, Locs, Amaps, Tvmap, Ctx,
         true -> al_cons(true, true);
         false ->
             Sp = xal_split_match_clause(al_car(Cls)),
-            case al_null(al_at(Sp, 0)) of
+            case (al_null(al_at(Sp, 0)) orelse (al_at(Sp, 1) =:= '__xt18a_end')) of
                 true -> xal_t9c_check_ret_match(al_cdr(Cls), Stags, Rkind, Tvenv, Cenv, Locs, Amaps, Tvmap, Ctx, Gname);
                 false ->
                     Ntv = xal_t9c_raw_tag_pat(al_at(Sp, 1), Stags, Tvenv),

@@ -1219,7 +1219,8 @@ func xaScanRecordFntparams(fname any, fntparams any, mod any) any {
 	}
 }
 
-// Extracts per-parameter `!T` uniqueness base types from a `defun` parameter list for affine ownership checking.
+// Extracts per-parameter uniqueness slots from a `defun` parameter list for affine ownership checking: a base string
+// for `!T`, `(bor . base)` for a `&T` borrow (Wave-T18), else nil.
 func xaParseParamUniques(ps any, uacc any, hasu any) any {
 	if (ps == nil) {
 		return alCons(reverse(uacc), hasu)
@@ -1227,11 +1228,12 @@ func xaParseParamUniques(ps any, uacc any, hasu any) any {
 		p := alHead(ps)
 		if (pairp(p) && pairp(alTail(p))) {
 			rawt := nth(1, p)
-			if alTruthy(xaTypeIsUniqueP(rawt)) {
-				return xaParseParamUniques(alTail(ps), alCons(xaTypeUniqueBase(rawt), uacc), true)
-			} else {
-				return xaParseParamUniques(alTail(ps), alCons(nil, uacc), hasu)
-			}
+			slot := xaBorParamSlot(rawt)
+			return xaParseParamUniques(
+				alTail(ps),
+				alCons(slot, uacc),
+				alOr(hasu, func() any { return (!(slot == nil)) }),
+			)
 		} else {
 			return xaParseParamUniques(alTail(ps), alCons(nil, uacc), hasu)
 		}
@@ -1681,6 +1683,7 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 		}
 	}()
 	runiq := func() any { if (alTruthy(alHead(sig)) && alTruthy(xaTypeIsUniqueP(rawret))) { return xaTypeUniqueBase(rawret) }; return nil }()
+	_bret := func() any { if alTruthy(alHead(sig)) { return xaBorChkNotHere(rawret) }; return true }()
 	cres := func() any { if alTruthy(nth(2, sig)) { return xaParseFnCapSpecIn(nth(3, sig), fneffset) }; return nil }()
 	cspec := func() any { if (cres == nil) { return nil }; return nth(0, cres) }()
 	fneffdecl := func() any { if (cres == nil) { return nil }; return nth(1, cres) }()

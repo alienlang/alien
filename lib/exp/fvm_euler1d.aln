@@ -1,0 +1,213 @@
+;;; Conservative 1D ideal-gas Euler on uniformly spaced finite-volume cell averages.
+
+(module exp.fvm_euler1d
+  (export FvmEvolution1 fvmevolution1-cells fvmevolution1-time fvmevolution1-steps
+          fvm-euler1d-init fvm-euler1d-run fvm-tvd-slope)
+  (import result :as r)
+  (import exp.fvm_riemann :as f)
+
+  ;; Keep the actual time if the adaptive integrator reaches its step budget first.
+  (struct FvmEvolution1 (cells f64-vec) (time f64) (steps int))
+
+  ;; Compare two directional differences without multiplying them (which can underflow or overflow).
+  (def- minmod ((a f64) (b f64)) -> f64
+    (cond ((and (f64> a 0.0) (f64> b 0.0)) (f/fvm-min a b))
+      ((and (f64< a 0.0) (f64< b 0.0)) (f/fvm-max a b)) (t 0.0)))
+
+  ;; Evaluate the harmonic slope without multiplying two potentially large differences.
+  (def- van-leer ((a f64) (b f64)) -> f64
+    (let ((s (minmod a b)))
+      (if (f64= s 0.0) 0.0
+        (f64* s (f64/ 2.0 (f64+ 1.0 (f64/ s (if (f64= s a) b a))))))))
+
+  ;; Shared MUSCL slope from the two undivided cell differences; unknown controls give zero slope.
+  (def fvm-tvd-slope ((a f64) (b f64) (s sym)) -> f64
+    (if (not (and (f/fvm-finite? a) (f/fvm-finite? b))) 0.0
+      (let ((v (cond ((eq s 'van-leer) (van-leer a b))
+                 ((eq s 'mc) (minmod (f64+ (f64* 0.5 a) (f64* 0.5 b)) (f64* 2.0 (minmod a b))))
+                 ((eq s 'superbee)
+                  (let ((x (minmod (f64* 2.0 a) b)) (y (minmod a (f64* 2.0 b))))
+                    (if (f64> a 0.0) (f/fvm-max x y) (f/fvm-min x y))))
+                 ((eq s 'minmod) (minmod a b)) (t 0.0))))
+        (if (f/fvm-finite? v) v 0.0))))
+
+  ;; Map an internal, bounded stencil to a physical cell and a normal-momentum sign.
+  (def- ghost-index ((i i64) (n i64) (bc sym)) -> (values i64 bool)
+    (cond ((fx< i 0) (cond ((eq bc 'periodic) (values (fx+ i n) nil))
+                      ((eq bc 'reflective) (values (fx- -1 i) t)) (t (values 0 nil))))
+      ((fx>= i n) (cond ((eq bc 'periodic) (values (fx- i n) nil))
+                    ((eq bc 'reflective) (values (fx- (fx- (fx* 2 n) 1) i) t)) (t (values (fx- n 1) nil))))
+      (t (values i nil))))
+
+  ;; Store a three-lane state into an affine, contiguous cell-major buffer.
+  (def- put-cell ((v !f64-vec) (j i64) (d f64) (m f64) (e f64)) -> !f64-vec
+    (let* ((k (fx* 3 j)) ((a !f64-vec) (f64-vec-set v k d)) ((b !f64-vec) (f64-vec-set a (fx+ k 1) m)))
+      (f64-vec-set b (fx+ k 2) e)))
+
+  ;; Load conserved variables from the mirrored or wrapped stencil.
+  (def- lane ((q f64-vec) (n i64) (i i64) (k i64) (bc sym)) -> f64
+    (bind (j flip) (ghost-index i n bc)
+      (let ((v (f64-vec-ref q (fx+ (fx* 3 j) k))))
+        (if (and flip (fx= k 1)) (f64* -1.0 v) v))))
+
+  ;; Load the whole WENO stencil cell with only one boundary decision.
+  (def- cell ((q f64-vec) (n i64) (i i64) (bc sym)) -> (values f64 f64 f64)
+    (bind (j flip) (ghost-index i n bc)
+      (let* ((k (fx* 3 j)) (m (f64-vec-ref q (fx+ k 1))))
+        (values (f64-vec-ref q k) (if flip (f64* -1.0 m) m) (f64-vec-ref q (fx+ k 2))))))
+
+  ;; Decode primitive variables with controlled failure for nonpositive density or internal energy.
+  (def- primitive ((d f64) (m f64) (e f64) (g f64)) -> (values bool f64 f64)
+    (if (and (f/fvm-ge d 1e-101) (f/fvm-le d 1e101) (f/fvm-finite? m) (f/fvm-finite? e))
+      (let* ((u (f64/ m d)) (p (f64* (f64- g 1.0) (f64- e (f64* (f64* 0.5 u) m)))))
+        (values (f/fvm-gas? d u 0.0 p) u p)) (values nil 0.0 0.0)))
+
+  ;; Convert packed primitive averages after each is checked; reject if energy loses all internal pressure.
+  (def- from-primitive ((q f64-vec) (i i64) (n i64) (g f64) (a !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok a)
+      (let* ((k (fx* i 3)) (d (f64-vec-ref q k)) (u (f64-vec-ref q (fx+ k 1))) (p (f64-vec-ref q (fx+ k 2))))
+        (if (not (f/fvm-gas? d u 0.0 p)) (r/Err "fvm1: invalid primitive initial state")
+          (let* ((j (f64* d u)) (e (f64+ (f64/ p (f64- g 1.0)) (f64* (f64* 0.5 u) j))))
+            (bind (ok u0 p0) (primitive d j e g)
+              (if ok (from-primitive q (fx+ i 1) n g (put-cell a i d j e))
+                (r/Err "fvm1: initial state loses pressure in conserved variables"))))))))
+
+  ;; Load packed (density, velocity, pressure) into conservative storage.
+  (def (fvm-euler1d-init pol) ((q f64-vec) (nx int) (g f64) (lim pol)) -> (r/Result f64-vec str)
+    (if (and (fixnump nx) (f/fvm-shape? nx 1 3 lim) (f/fvm-gamma? g) (fx= (len q) (fx* 3 nx)))
+      (from-primitive q 0 nx g (f64-vec-make (len q) 0.0)) (r/Err "fvm1: invalid shape, limit or gamma")))
+
+  ;; Combine WENO substencils after nondimensionalizing the five values for scale-safe JS indicators.
+  (def- weno-normal ((a f64) (b f64) (c f64) (d f64) (e f64)) -> f64
+    (let* ((ab (f64- b a)) (bc (f64- c b)) (cd (f64- d c)) (de (f64- e d))
+           (p (f64- bc ab)) (q (f64- cd bc)) (r0 (f64- de cd))
+           (x (f64- (f64* 3.0 bc) ab)) (y (f64+ bc cd)) (z (f64- de (f64* 3.0 cd)))
+           (b0 (f64+ 1e-6 (f64+ (f64* 1.0833333333333333 (f64* p p)) (f64* 0.25 (f64* x x)))))
+           (b1 (f64+ 1e-6 (f64+ (f64* 1.0833333333333333 (f64* q q)) (f64* 0.25 (f64* y y)))))
+           (b2 (f64+ 1e-6 (f64+ (f64* 1.0833333333333333 (f64* r0 r0)) (f64* 0.25 (f64* z z)))))
+           (w0 (f64/ 0.1 (f64* b0 b0))) (w1 (f64/ 0.6 (f64* b1 b1))) (w2 (f64/ 0.3 (f64* b2 b2)))
+           (p0 (f64/ (f64- (f64* 5.0 bc) (f64* 2.0 ab)) 6.0))
+           (p1 (f64/ (f64+ bc (f64* 2.0 cd)) 6.0)) (p2 (f64/ (f64- (f64* 4.0 cd) de) 6.0)))
+      (f64+ c (f64/ (f64+ (f64+ (f64* w0 p0) (f64* w1 p1)) (f64* w2 p2)) (f64+ (f64+ w0 w1) w2)))))
+
+  ;; Scale by the actual stencil norm so the JS weights are independent of physical units.
+  (def- weno ((a f64) (b f64) (c f64) (d f64) (e f64)) -> f64
+    (let ((scale (f/fvm-max (f/fvm-max (f/fvm-abs a) (f/fvm-abs b))
+                            (f/fvm-max (f/fvm-abs c) (f/fvm-max (f/fvm-abs d) (f/fvm-abs e))))))
+      (cond ((f64= scale 0.0) 0.0)
+        ((f64= scale 1.0) (weno-normal a b c d e))
+        (t (f64* scale (weno-normal (f64/ a scale) (f64/ b scale) (f64/ c scale) (f64/ d scale) (f64/ e scale)))))))
+
+  ;; Reuse the offsets and reflection flags of the five cells across all three conserved variables.
+  (def- weno-trace ((q f64-vec) (n i64) (i i64) (dir i64) (bc sym) (d f64) (j f64) (e f64)) -> (values f64 f64 f64)
+    (bind (ad aj ae) (cell q n (fx- i (fx* 2 dir)) bc)
+      (bind (bd bj be) (cell q n (fx- i dir) bc)
+        (bind (cd cj ce) (cell q n (fx+ i dir) bc)
+          (bind (dd dj de) (cell q n (fx+ i (fx* 2 dir)) bc)
+            (values (weno ad bd d cd dd) (weno aj bj j cj dj) (weno ae be e ce de)))))))
+
+  ;; Compute a signed half-slope for each conserved component of the Hancock reconstruction.
+  (def- slope ((q f64-vec) (n i64) (i i64) (k i64) (bc sym) (method sym) (c f64)) -> f64
+    (f64* 0.5 (fvm-tvd-slope (f64- c (lane q n (fx- i 1) k bc))
+                          (f64- (lane q n (fx+ i 1) k bc) c) method)))
+
+  ;; Advance both MUSCL traces by half a step using the same within-cell flux derivative.
+  (def- predict ((d f64) (j f64) (e f64) (a f64) (b f64) (c f64) (g f64) (dt f64) (side f64)) -> (values f64 f64 f64)
+    (let* ((dl (f64- d a)) (jl (f64- j b)) (el (f64- e c)) (dr (f64+ d a)) (jr (f64+ j b)) (er (f64+ e c)))
+      (bind (okl ul pl) (primitive dl jl el g)
+        (bind (okr ur pr) (primitive dr jr er g)
+          (if (and okl okr)
+            (values (f64+ (f64+ d (f64* side a)) (f64* dt (f64- jl jr)))
+                    (f64+ (f64+ j (f64* side b)) (f64* dt (f64- (f64+ (f64* jl ul) pl) (f64+ (f64* jr ur) pr))))
+                    (f64+ (f64+ e (f64* side c)) (f64* dt (f64- (f64* ul (f64+ el pl)) (f64* ur (f64+ er pr))))))
+            (values d j e))))))
+
+  ;; Reconstruct from one cell and return primitive traces; fall back locally rather than clipping fluxes.
+  (def- trace ((q f64-vec) (n i64) (i i64) (dir i64) (g f64) (bc sym) (method sym) (dt f64)) -> (values f64 f64 f64)
+    (bind (d j e) (cell q n i bc)
+      (bind (rd rj re) (if (eq method 'weno5)
+                        (weno-trace q n i dir bc d j e)
+                        (predict d j e (slope q n i 0 bc method d) (slope q n i 1 bc method j)
+                          (slope q n i 2 bc method e) g (f64* 0.5 dt) (f64 dir)))
+        (bind (ok u p) (primitive rd rj re g)
+          (if ok (values rd u p) (bind (_ u0 p0) (primitive d j e g) (values d u0 p0)))))))
+
+  ;; Include the actual seam stencil in the reflective/outflow case; periodic faces wrap exactly once.
+  (def- face ((q f64-vec) (n i64) (i i64) (g f64) (bc sym) (method sym) (dt f64)) -> (values bool f64 f64 f64)
+    (bind (dl ul pl) (trace q n (fx- i 1) 1 g bc method dt)
+      (bind (dr ur pr) (trace q n i -1 g bc method dt)
+        (bind (ok a b _ c) (f/fvm-normal-flux dl ul 0.0 pl dr ur 0.0 pr g)
+          (values ok a b c)))))
+
+  ;; Interpolate RK stages in incremental form so constant states stay bit-exact.
+  (def- update ((base f64) (stage f64) (fl f64) (fr f64) (dt f64) (w f64)) -> f64
+    (let ((euler (f64+ stage (f64* dt (f64- fl fr)))))
+      (if (f64= w 1.0) euler (f64+ base (f64* w (f64- euler base))))))
+
+  ;; Carry each computed face forward into its neighboring cell, so conservation uses one shared flux.
+  (def- sweep ((base f64-vec) (q f64-vec) (n i64) (i i64) (g f64) (bc sym) (method sym) (dt f64) (w f64)
+               (a f64) (b f64) (c f64) (sa f64) (sb f64) (sc f64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (bind (ok fa fb fc) (if (and (fx= i (fx- n 1)) (eq bc 'periodic)) (values t sa sb sc)
+                           (face q n (fx+ i 1) g bc method dt))
+        (let* ((k (fx* i 3)) (kd (fx+ k 1)) (ke (fx+ k 2))
+               (d (update (f64-vec-ref base k) (f64-vec-ref q k) a fa dt w))
+               (j (update (f64-vec-ref base kd) (f64-vec-ref q kd) b fb dt w))
+               (e (update (f64-vec-ref base ke) (f64-vec-ref q ke) c fc dt w)))
+          (bind (good u0 p0) (primitive d j e g)
+            (if (and ok good) (sweep base q n (fx+ i 1) g bc method dt w fa fb fc sa sb sc (put-cell out i d j e))
+              (r/Err "fvm1: stage lost positivity or representable flux")))))))
+
+  ;; Advance one conservative stage with one fresh contiguous allocation.
+  (def- stage ((base f64-vec) (q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64) (w f64)) -> (r/Result f64-vec str)
+    (bind (ok a b c) (face q n 0 g bc method dt)
+      (if ok (sweep base q n 0 g bc method dt w a b c a b c (f64-vec-make (len q) 0.0))
+        (r/Err "fvm1: nonfinite boundary flux"))))
+
+  ;; SSP-RK3 applies WENO at every stage; the TVD path instead uses the Hancock predictor.
+  (def- step ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64)) -> (r/Result f64-vec str)
+    (match (stage q q n g bc method dt 1.0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok a) (if (not (eq method 'weno5)) (r/Ok a)
+                  (match (stage q a n g bc method dt 0.25)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok b) (stage q b n g bc method dt 0.6666666666666666)))))))
+
+  ;; Scan all cells for an admissible state and the maximum characteristic speed.
+  (def- waves ((q f64-vec) (i i64) (g f64) (hi f64)) -> f64
+    (if (fx= i (len q)) hi
+      (let ((d (f64-vec-ref q i)))
+        (bind (ok u p) (primitive d (f64-vec-ref q (fx+ i 1)) (f64-vec-ref q (fx+ i 2)) g)
+          (if ok (waves q (fx+ i 3) g (f/fvm-max hi (f64+ (f/fvm-abs u) (f64sqrt (f64* g (f64/ p d)))))) -1.0)))))
+
+  ;; A rejected stage is never committed. Retry with a globally smaller conservative timestep.
+  (def- retry ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64) (dx f64) (left i64))
+      -> (values (r/Result f64-vec str) f64)
+    (if (or (fx= left 0) (not (f64> dt 0.0))) (values (r/Err "fvm1: positivity retries exhausted") 0.0)
+      (match (step q n g bc method (f64/ dt dx))
+        ((r/Ok a) (values (r/Ok a) dt))
+        ((r/Err _) (retry q n g bc method (f64* 0.5 dt) dx (fx- left 1))))))
+
+  ;; Recompute the CFL restriction after every accepted step, never incrementing time on failure.
+  (def- march ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dx f64) (cfl f64)
+               (time f64) (end f64) (i i64) (max-steps i64)) -> (r/Result FvmEvolution1 str)
+    (let ((speed (waves q 0 g 0.0)))
+      (cond ((not (f64> speed 0.0)) (r/Err "fvm1: invalid conserved state"))
+        ((or (fx= i max-steps) (f/fvm-ge time end)) (r/Ok (make-fvmevolution1 q time i)))
+        (t (let* ((remain (f64- end time)) (dt (f/fvm-min remain (f64* dx (f64/ cfl speed)))))
+             (bind (out used) (retry q n g bc method dt dx 17)
+               (match out
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok a) (let ((next (if (f64= used remain) end (f64+ time used))))
+                             (if (f64> next time) (march a n g bc method dx cfl next end (fx+ i 1) max-steps)
+                               (r/Err "fvm1: timestep cannot advance time")))))))))))
+
+  ;; Advance packed (density, momentum, energy) with weno5 or a named MUSCL limiter.
+  (def (fvm-euler1d-run pol) ((q f64-vec) (nx int) (dx f64) (g f64) (cfl f64) (bc sym) (method sym)
+                        (steps int) (end f64) (lim pol)) -> (r/Result FvmEvolution1 str)
+    (cond ((not (and (fixnump nx) (fixnump steps) (f/fvm-shape? nx 1 3 lim) (f/fvm-steps? steps lim)
+                     (fx= (len q) (fx* 3 nx)))) (r/Err "fvm1: invalid shape or step limit"))
+      ((not (and (f/fvm-gamma? g) (f/fvm-boundary? bc) (or (eq method 'weno5) (f/fvm-limit? method))
+                 (f/fvm-ge dx 1e-101) (f/fvm-le dx 1e101) (f64> cfl 0.0) (f64< cfl 1.0)
+                 (f/fvm-finite? end) (f/fvm-ge end 0.0))) (r/Err "fvm1: invalid controls"))
+      (t (march q nx g bc method dx cfl 0.0 end 0 steps)))))

@@ -265,6 +265,7 @@ func xaAcrReactorCoreShardRoutines() any {
 				[]any{alSym("hp"), alSym("i64")},
 				[]any{alSym("cell"), alSym("i64")},
 				[]any{alSym("want"), alSym("i64")},
+				[]any{alSym("local_p"), alSym("i64")},
 			},
 			alSym("->"),
 			[]any{alSym("i64")},
@@ -514,7 +515,12 @@ func xaAcrReactorCoreShardRoutines() any {
 							},
 							[]any{
 								alSym("if"),
-								[]any{alSym("or"), []any{alSym("=="), alSym("want"), 0}, []any{alSym("<="), alSym("nws"), 1}},
+								[]any{
+									alSym("or"),
+									[]any{alSym("=="), alSym("want"), 0},
+									[]any{alSym("<="), alSym("nws"), 1},
+									[]any{alSym("!="), alSym("local_p"), 0},
+								},
 								[]any{
 									alSym("progn"),
 									[]any{
@@ -742,7 +748,7 @@ func xaAcrReactorCoreHeapRoutines() any {
 								alSym("i64"),
 								[]any{
 									alSym("if"),
-									[]any{alSym(">"), alSym("nws"), 1},
+									[]any{alSym("and"), []any{alSym(">"), alSym("nws"), 1}, []any{alSym("!="), alSym("persist"), 2}},
 									[]any{
 										alSym("+"),
 										[]any{
@@ -954,6 +960,7 @@ func xaAcrReactorCoreHeapRoutines() any {
 																alSym("hp"),
 																alSym("cell"),
 																0,
+																0,
 															},
 														},
 													},
@@ -1017,6 +1024,7 @@ func xaAcrReactorCoreHeapRoutines() any {
 														alSym("hp"),
 														alSym("cell"),
 														alSym("want"),
+														[]any{alSym("if"), []any{alSym("=="), alSym("persist"), 2}, 1, 0},
 													},
 												},
 											},

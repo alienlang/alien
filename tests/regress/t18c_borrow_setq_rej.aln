@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C1 rejection: assignment does not exist in user code (setq is rejected by the purity check before any borrow rule).
+(def- f ((v (&vec i64))) -> i64 (progn (setq v (vec 1)) (len v)))
+(def main () (f (vec 1 2)))

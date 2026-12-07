@@ -792,8 +792,8 @@
       ((not (null (get opts "link-shared")))
        (let ((head (cond
                      (apple (append (list tool "-dynamiclib") (xac-darwin-link-arch-args opts) (list obj-path)))
-                     (android (list tool "-shared" obj-path))
-                     (t (list tool "-shared" obj-path "-pthread")))))
+                     (android (append (list tool "-shared" obj-path) (xac-android-shared-args opts)))
+                     (t (append (list tool "-shared" obj-path "-pthread") (xac-soname-args opts))))))
          (append head dir-args lib-args (if android (list "-llog" "-o" out-path) (list "-o" out-path)))))
       (t
        (let ((head (cond
@@ -802,6 +802,56 @@
                      (t (list tool obj-path "-pthread")))))
          (append head dir-args lib-args (list "-o" out-path)
                  (if (xac-darwin-target-p opts) (list "-lpthread" "-lm") nil)))))))
+
+;; Return the final path component of a POSIX path (the whole path when it has no slash).
+(def- xac-path-basename ((path str)) -> str
+  (sub path (fx+ (xac-last-slash path (fx- (len path) 1)) 1) (len path)))
+
+;; Return t when every byte from i on is in the portable DT_SONAME set [A-Za-z0-9._+-] (no '/', ',', blanks or controls).
+(def- xac-soname-chars-ok-p ((s str) (i i64)) -> bool
+  (if (fx>= i (len s))
+    t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (fx= c 46) (fx= c 95) (fx= c 43) (fx= c 45))
+        (xac-soname-chars-ok-p s (fx+ i 1))
+        nil))))
+
+;; DT_SONAME of an ELF --link-shared output: --soname when given, else the --link-shared basename on Android
+;; (Bionic's loader and Gradle jniLibs resolve libraries by soname); nil when the link sets no soname.
+(def xac-link-soname ((opts xac-Opts)) -> any
+  (let ((explicit (get opts "soname"))
+        (dest (get opts "link-shared")))
+    (cond
+      ((not (null explicit)) explicit)
+      ((and (not (null dest)) (xac-android-target-p opts)) (xac-path-basename dest))
+      (t nil))))
+
+;; Diagnostic for an unusable --soname (or derived Android soname), or nil: it needs an ELF --link-shared output
+;; and 1..255 portable bytes other than "." and "..".
+(def xac-soname-err ((opts xac-Opts)) -> any
+  (let ((so (xac-link-soname opts))
+        (explicit (not (null (get opts "soname")))))
+    (cond
+      ((and explicit (null (get opts "link-shared"))) "--soname requires --link-shared")
+      ((and explicit (or (xac-apple-target-p opts) (xac-windows-target-p opts) (xac-wasm-target-p opts)))
+       "--soname applies only to ELF (Linux / Android) --link-shared outputs")
+      ((null so) nil)
+      ((or (fx= (len so) 0) (fx> (len so) 255) (equal so ".") (equal so "..") (not (xac-soname-chars-ok-p so 0)))
+       (cat "invalid " (if explicit "--soname" "Android soname derived from the --link-shared file name")
+            " value: '" so "' (expected 1..255 bytes of [A-Za-z0-9._+-]"
+            (if explicit ")" "; pass --soname <name>)")))
+      (t nil))))
+
+;; `-Xlinker -soname -Xlinker <name>` (the -Wl, form would split a name on commas), or nil without a soname.
+(def- xac-soname-args ((opts xac-Opts)) -> xac-StrList
+  (let ((so (xac-link-soname opts)))
+    (if (null so) nil (list "-Xlinker" "-soname" "-Xlinker" so))))
+
+;; Android .so hardening flags: DT_SONAME, a non-executable PT_GNU_STACK and a hard link error on any text
+;; relocation (DF_TEXTREL), which Android 6.0+ refuses to load for 64-bit libraries.
+(def- xac-android-shared-args ((opts xac-Opts)) -> xac-StrList
+  (append (xac-soname-args opts) (list "-Wl,-z,noexecstack" "-Wl,-z,text")))
 
 ;; clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
 ;; ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
@@ -1584,6 +1634,7 @@
          (e6 (if e5 e5 (xac-validate-out-path opts "--emit-modulemap" mm compiler))))
     (cond
       ((not (null e6)) e6)
+      ((not (null (xac-soname-err opts))) (xac-soname-err opts))
       ((and (not (null hdr)) (not (null primary))
             (or (equal hdr primary) (xac-output-alias-p hdr primary)))
        "--emit-header path aliases the primary build output")

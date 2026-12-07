@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2207,6 +2207,33 @@ def xar_fix_pascal_collisions(stbl):
 def xar_strip_bang(s):
     if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33)):
         return (True, al_sub(s, 1, al_len(s)))
+    elif al_truthy(xar_t18c_bor_head_p(s)):
+        return (None, al_sub(s, 1, al_len(s)))
     else:
         return (None, s)
+
+# True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow).
+def xar_t18c_bor_head_p(s) -> bool:
+    return (
+        stringp(s) and
+        (
+            al_equal(s, "&vec") or
+            (
+                al_equal(s, "&map") or
+                (
+                    al_equal(s, "&record") or
+                    (
+                        al_equal(s, "&strbuf") or
+                        (
+                            al_equal(s, "&i64-vec") or
+                            (
+                                al_equal(s, "&f64-vec") or
+                                (al_equal(s, "&f32-vec") or (al_equal(s, "&i32-vec") or al_equal(s, "&u8-vec")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 

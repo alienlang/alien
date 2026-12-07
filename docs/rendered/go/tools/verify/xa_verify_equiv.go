@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 63 fns, 0 structs | 17 effectful]
+// [Alien pure view (go) | 70 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -933,8 +933,8 @@ func xanVerifyOptEquiv(origSrc string, optSrc string) XanRespair {
 	return xanLetOk(
 		pr1(xanParseLisp(origSrc))(
 			pr2(xanParseLisp(optSrc)),
-			p1r(xanPrepareForms(pr1)),
-			p2r(xanPrepareForms(pr2)),
+			p1r(xanPrepareForms(xanT18cEraseForms(pr1, nil))),
+			p2r(xanPrepareForms(xanT18cEraseForms(pr2, nil))),
 		),
 		func() any {
 			p1 := p1r
@@ -2484,6 +2484,137 @@ func xanStT7Types() any {
 				return alCat("M1 equiv failed: ", alTail(eqM1))
 			} else {
 				return alTail(badR)
+			}
+		}(),
+	)
+}
+
+// True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+func xanT18cBorHeadP(s any) bool {
+	return (stringp(s) &&
+		(alEqual(s, "&vec") ||
+			alEqual(s, "&map") ||
+			alEqual(s, "&record") ||
+			alEqual(s, "&strbuf") ||
+			alEqual(s, "&i64-vec") ||
+			alEqual(s, "&f64-vec") ||
+			alEqual(s, "&f32-vec") ||
+			alEqual(s, "&i32-vec") ||
+			alEqual(s, "&u8-vec")))
+}
+
+// The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+func xanT18cEraseType(ty any) any {
+	if (symbolp(ty) && (!(ty == nil)) && alTruthy(xanT18cBorHeadP(stringDowncase(alStr(ty))))) {
+		return alSym(alSub(alStr(ty), 1, alLen(alStr(ty))))
+	} else if (pairp(ty) &&
+		symbolp(alHead(ty)) &&
+		(!(alHead(ty) == nil)) &&
+		alTruthy(xanT18cBorHeadP(stringDowncase(alStr(alHead(ty)))))) {
+		return alCons(alSym(alSub(alStr(alHead(ty)), 1, alLen(alStr(alHead(ty))))), alTail(ty))
+	} else {
+		return ty
+	}
+}
+
+// Reverses `acc` in front of an (improper) tail.
+func xanT18cRevTail(acc any, tail any) any {
+	if (acc == nil) {
+		return tail
+	} else {
+		return xanT18cRevTail(alTail(acc), alCons(alHead(acc), tail))
+	}
+}
+
+// A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+func xanT18cEraseParams(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return xanT18cRevTail(acc, ps)
+	} else {
+		p := alHead(ps)
+		return xanT18cEraseParams(
+			alTail(ps),
+			alCons(func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alHead(p), alCons(xanT18cEraseType(alHead(alTail(p))), alTail(alTail(p)))) }; return p }(), acc),
+		)
+	}
+}
+
+// One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+func xanT18cEraseForm(f any) any {
+	if (!(pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)) && pairp(alTail(f)))) {
+		return f
+	} else {
+		h := stringDowncase(alStr(alHead(f)))
+		if ((alEqual(h, "def") || alEqual(h, "def-") || alEqual(h, "defun") || alEqual(h, "defun-local")) &&
+			pairp(alTail(alTail(f)))) {
+			return alCons(alHead(f), alCons(alHead(alTail(f)), alCons(xanT18cEraseParams(alHead(alTail(alTail(f))), nil), alTail(alTail(alTail(f))))))
+		} else if alEqual(h, "module") {
+			return alCons(alHead(f), alCons(alHead(alTail(f)), xanT18cEraseForms(alTail(alTail(f)), nil)))
+		} else {
+			return f
+		}
+	}
+}
+
+// Every top-level form with borrow parameter types erased.
+func xanT18cEraseForms(forms any, acc any) any {
+	if (!pairp(forms)) {
+		return xanT18cRevTail(acc, forms)
+	} else {
+		return xanT18cEraseForms(alTail(forms), alCons(xanT18cEraseForm(alHead(forms)), acc))
+	}
+}
+
+// Wave-T18 suite: a contract over `&` borrow parameters verifies with the same VC and certificate counts as its
+// base-type twin, the two are certified equivalent, and a borrow type outside a parameter fails closed.
+// !caps: (!io !try)
+func xanStT18cBorrows() any {
+	sb := "(def f ((v (&vec i64)) (m (&map str i64))) -> i64 (ensures (>= result 0)) (len v))"
+	sp := "(def f ((v (vec i64)) (m (map str i64))) -> i64 (ensures (>= result 0)) (len v))"
+	rb := xanVerifySource(sb)
+	rp := xanVerifySource(sp)
+	eq := xanVerifyOptEquiv(sb, sp)
+	rf := xanVerifySource("(struct S (a (&vec i64)))\n(def g ((s S)) -> i64 1)")
+	rl := xanVerifySource("(def h ((v (list (&vec i64)))) -> i64 1)")
+	ok := alAnd(
+		alHead(rb),
+		func() any {
+			return alAnd(
+				alHead(rp),
+				func() any {
+					return alAnd(
+						alEqual(alAt(alTail(rb), 3), alAt(alTail(rp), 3)),
+						func() any {
+							return alAnd(
+								alEqual(alAt(alTail(rb), 4), alAt(alTail(rp), 4)),
+								func() any {
+									return alAnd(alHead(eq), func() any { return ((alHead(rf) == nil) && (alHead(rl) == nil)) })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	return xanStReport(
+		"t18c-borrows",
+		ok,
+		func() any {
+			if (!alTruthy(alHead(rb))) {
+				return alCat("borrow positive failed: ", alStr(alTail(rb)))
+			} else if (!alTruthy(alHead(rp))) {
+				return alCat("base twin failed: ", alStr(alTail(rp)))
+			} else if (!alTruthy(alHead(eq))) {
+				return alCat("borrow erasure not certified equivalent: ", alStr(alTail(eq)))
+			} else if alTruthy(alHead(rf)) {
+				return "a borrow struct field was accepted"
+			} else if alTruthy(alHead(rl)) {
+				return "a nested borrow type was accepted"
+			} else if (!alTruthy(ok)) {
+				return "VC or certificate counts differ from the base-type twin"
+			} else {
+				return alCat("vcs=", alStr(alAt(alTail(rb), 3)), " kernel_certs=", alStr(alAt(alTail(rb), 4)), " equiv=1/1 rejected=2/2")
 			}
 		}(),
 	)

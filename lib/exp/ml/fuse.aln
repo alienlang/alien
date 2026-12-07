@@ -2,7 +2,8 @@
 ;;;
 ;;; 100% pure (--caps none). Recognizes RMSNorm, Softmax, and maximal f32 pointwise+broadcast
 ;;; clusters on MlGraph, synthesizes Alien-S-GPU kernels, and verifies every kernel via
-;;; fe/parse-kernel and gv/verify-kernel. Also provides synth-fused-adamw-kernel.
+;;; fe/parse-kernel and gv/verify-kernel. Also provides synth-fused-adamw-kernel. CUDA plans
+;;; (fuse-graph-cuda-x) add the CR7 forward/backward cluster extensions of cuda_fuse_bwd.aln.
 
 (module exp.ml.fuse
   (import exp.str :as s)
@@ -15,6 +16,7 @@
   (import exp.ml.gpu_fe :as fe)
   (import exp.ml.gpu_verify :as gv)
   (import exp.ml.cuda_fuse_recsys :as cr)
+  (import exp.ml.cuda_fuse_bwd :as cfb)
   (export FusedStep
           make-fusedstep
           fusedstep-p
@@ -37,7 +39,7 @@
           fusedplan-unfused-ops
           fusedplan-fused-launches
           fusedplan-fused-kernels
-          fuse-graph fuse-graph-cuda
+          fuse-graph fuse-graph-cuda fuse-graph-cuda-x
           fuse-cpu-program
           synth-fused-adamw-kernel)
 
@@ -727,8 +729,12 @@
         (eq op 'exp) (eq op 'log) (eq op 'sqrt) (eq op 'rsqrt)
         (eq op 'tanh) (eq op 'sigmoid) (eq op 'silu) (eq op 'gelu)))
 
+  ;; Returns true when node is a fusible f32 pointwise op, or a CR7 comparison/cast under a CUDA context.
+  (def- fusible-pointwise-node-p ((ext any) (nmap vec) (n gr/MlNode)) -> bool
+    (or (fusible-f32-node-p nmap n) (cfb/ext-pw-node-p ext nmap n)))
+
   ;; Returns true when node is a fusible f32 pointwise op (with f32 inputs and i32-bounded numel).
-  (def- fusible-pointwise-node-p ((nmap vec) (n gr/MlNode)) -> bool
+  (def- fusible-f32-node-p ((nmap vec) (n gr/MlNode)) -> bool
     (if (and (eq (gr/mlnode-kind n) 'op)
              (eq (gr/mlnode-dtype n) 'f32)
              (pointwise-op-p (gr/mlnode-op n)))
@@ -744,9 +750,17 @@
           nil))
       nil))
 
+  ;; Classifies a cluster input, letting a CUDA context read strided views and exclusive sums in place.
+  (def- classify-pw-input ((ext any) (nmap vec) (in-idx i64) (target-sh (list i64))) -> any
+    (let* ((base (classify-pw-base nmap in-idx target-sh))
+           (x (if (and (cfb/ext-cuda-p ext) (or (eq (nth 1 base) 'same) (has ext in-idx)))
+                (cfb/ext-input-class ext nmap in-idx target-sh)
+                nil)))
+      (if (null x) base x)))
+
   ;; Classifies a cluster input node idx: returns (list real-idx mode-sym)
   ;; where mode-sym is 'same, 'scalar, or 'inner-1d.
-  (def- classify-pw-input ((nmap vec) (in-idx i64) (target-sh (list i64))) -> any
+  (def- classify-pw-base ((nmap vec) (in-idx i64) (target-sh (list i64))) -> any
     (let* ((n (n-get nmap in-idx))
            (n-sh (gr/mlnode-shape n)))
       (cond
@@ -841,7 +855,8 @@
 
   ;; Collects unique external inputs for a pointwise cluster.
   ;; Returns (list in-idxs in-modes in-dtypes).
-  (def- collect-cluster-inputs ((nmap vec)
+  (def- collect-cluster-inputs ((ext any)
+                                (nmap vec)
                                 (c-nodes (list i64))
                                 (c-set any)
                                 (target-sh (list i64))
@@ -852,13 +867,14 @@
     (if (null c-nodes)
       (list (rev-any acc-idxs nil) (rev-any acc-modes nil) (rev-any acc-dts nil))
       (let* ((n (n-get nmap (car c-nodes)))
-             (res (collect-node-inputs nmap (gr/mlnode-input-idxs n) c-set target-sh
+             (res (collect-node-inputs ext nmap (gr/mlnode-input-idxs n) c-set target-sh
                                        seen acc-idxs acc-modes acc-dts)))
-        (collect-cluster-inputs nmap (cdr c-nodes) c-set target-sh
+        (collect-cluster-inputs ext nmap (cdr c-nodes) c-set target-sh
                                 (nth 0 res) (nth 1 res) (nth 2 res) (nth 3 res)))))
 
-  ;; Helper processing inputs of a single node in a pointwise cluster.
-  (def- collect-node-inputs ((nmap vec)
+  ;; Helper processing inputs of a single node in a pointwise cluster (read-through views dedupe per view).
+  (def- collect-node-inputs ((ext any)
+                             (nmap vec)
                              (ins (list i64))
                              (c-set any)
                              (target-sh (list i64))
@@ -870,18 +886,26 @@
       (list seen acc-idxs acc-modes acc-dts)
       (let ((k (car ins)))
         (if (has c-set k)
-          (collect-node-inputs nmap (cdr ins) c-set target-sh seen acc-idxs acc-modes acc-dts)
-          (let* ((cls (classify-pw-input nmap k target-sh))
+          (collect-node-inputs ext nmap (cdr ins) c-set target-sh seen acc-idxs acc-modes acc-dts)
+          (let* ((cls (classify-pw-input ext nmap k target-sh))
                  (real-idx (car cls))
-                 (mode (nth 1 cls)))
-            (if (or (has c-set real-idx) (has seen real-idx))
-              (collect-node-inputs nmap (cdr ins) c-set target-sh seen acc-idxs acc-modes acc-dts)
-              (let ((dt (gr/mlnode-dtype (n-get nmap real-idx))))
-                (collect-node-inputs nmap (cdr ins) c-set target-sh
-                                     (put seen real-idx t)
-                                     (cons real-idx acc-idxs)
-                                     (cons mode acc-modes)
-                                     (cons dt acc-dts)))))))))
+                 (mode (nth 1 cls))
+                 (key (if (cfb/ext-mode-p mode) (cfb/ext-key mode) real-idx)))
+            (cond
+              ((or (has c-set key) (has seen key))
+               (collect-node-inputs ext nmap (cdr ins) c-set target-sh seen acc-idxs acc-modes acc-dts))
+              ((cfb/ext-mode-p mode)
+               (let ((es (cfb/ext-entries real-idx mode nmap)))
+                 (collect-node-inputs ext nmap (cdr ins) c-set target-sh (put seen key t)
+                                      (cfb/push-entries es 0 acc-idxs) (cfb/push-entries es 1 acc-modes)
+                                      (cfb/push-entries es 2 acc-dts))))
+              (t
+               (let ((dt (gr/mlnode-dtype (n-get nmap real-idx))))
+                 (collect-node-inputs ext nmap (cdr ins) c-set target-sh
+                                      (put seen key t)
+                                      (cons real-idx acc-idxs)
+                                      (cons mode acc-modes)
+                                      (cons dt acc-dts))))))))))
 
   ;; Builds Alien-S-GPU slice parameter declarations for cluster inputs.
   (def- build-in-params ((in-idxs (list i64)) (in-dts (list sym)) (i i64) (acc any)) -> any
@@ -893,13 +917,14 @@
         (build-in-params (cdr in-idxs) (cdr in-dts) (fx+ i 1)
                          (cons (list pname (list 'slice elem-ty 'global)) acc)))))
 
-  ;; Builds Alien-S-GPU slice parameter declarations for cluster outputs.
-  (def- build-out-params ((out-idxs (list i64)) (i i64) (acc any)) -> any
+  ;; Builds Alien-S-GPU slice parameter declarations for cluster outputs (bool for escaping comparisons).
+  (def- build-out-params ((nmap vec) (out-idxs (list i64)) (i i64) (acc any)) -> any
     (if (null out-idxs)
       (rev-any acc nil)
       (let ((pname (sym-idx "out" i)))
-        (build-out-params (cdr out-idxs) (fx+ i 1)
-                          (cons (list pname '(slice f32 global mut)) acc)))))
+        (build-out-params nmap (cdr out-idxs) (fx+ i 1)
+                          (cons (list pname (list 'slice (cfb/node-elem-ty (n-get nmap (car out-idxs))) 'global 'mut))
+                                acc)))))
 
   ;; Builds a map from external real input idx to its parameter symbol (in0, in1, ...).
   (def- build-in-sym-map ((in-idxs (list i64)) (i i64) (m any)) -> any
@@ -931,66 +956,85 @@
                  ((eq mode 'inner-1d) (list '% 'idx64 (list 'cast 'i64 d-dim)))
                  (t 'idx64))))
         (build-in-loads (cdr in-idxs) (cdr in-modes) (cdr in-dts) (fx+ i 1) d-dim pw-bx
-                        (cons (list vname elem-ty (list 'at pname idx-expr)) acc)))))
+                        (cond
+                          ((not (cfb/ext-mode-p mode)) (cons (list vname elem-ty (list 'at pname idx-expr)) acc))
+                          ((null (cfb/ext-bind mode i elem-ty)) acc)
+                          (t (cons (cfb/ext-bind mode i elem-ty) acc)))))))
 
   ;; Resolves operand symbol for a node input inside a pointwise cluster.
-  (def- resolve-pw-arg ((nmap vec) (in-idx i64) (c-set any) (target-sh (list i64))) -> sym
+  (def- resolve-pw-arg ((ext any) (nmap vec) (in-idx i64) (c-set any) (target-sh (list i64))) -> sym
     (if (has c-set in-idx)
       (sym-idx "v" in-idx)
-      (let ((cls (classify-pw-input nmap in-idx target-sh)))
-        (sym-idx "v" (car cls)))))
+      (let ((cls (classify-pw-input ext nmap in-idx target-sh)))
+        (if (cfb/ext-mode-p (nth 1 cls)) (cfb/ext-var (nth 1 cls)) (sym-idx "v" (car cls))))))
 
   ;; Tail-recursively maps resolve-pw-arg over a node's input idx list.
-  (def- resolve-pw-args-loop ((nmap vec) (ins (list i64)) (c-set any) (target-sh (list i64)) (acc (list any))) -> (list any)
+  (def- resolve-pw-args-loop ((ext any) (nmap vec) (ins (list i64)) (c-set any) (target-sh (list i64)) (acc (list any))) -> (list any)
     (if (null ins)
       (rev-any acc nil)
-      (resolve-pw-args-loop nmap (cdr ins) c-set target-sh
-                            (cons (resolve-pw-arg nmap (car ins) c-set target-sh) acc))))
+      (resolve-pw-args-loop ext nmap (cdr ins) c-set target-sh
+                            (cons (resolve-pw-arg ext nmap (car ins) c-set target-sh) acc))))
 
   ;; Builds let* compute bindings for all nodes in a pointwise cluster.
-  (def- build-pw-binds ((nmap vec) (c-nodes (list i64)) (c-set any) (target-sh (list i64)) (acc any)) -> any
-    (if (null c-nodes)
-      (rev-any acc nil)
-      (let* ((k (car c-nodes))
-             (n (n-get nmap k))
-             (op (gr/mlnode-op n))
-             (ins (gr/mlnode-input-idxs n))
-             (arg-syms (resolve-pw-args-loop nmap ins c-set target-sh nil))
-             (cond-is-bool
-               (and (eq op 'where)
-                    (let ((cdt (gr/mlnode-dtype (n-get nmap (car ins)))))
-                      (or (eq cdt 'bool) (eq cdt 'u8)))))
-             (expr (pw-op-expr op arg-syms cond-is-bool)))
-        (build-pw-binds nmap (cdr c-nodes) c-set target-sh
-                        (cons (list (sym-idx "v" k) 'f32 expr) acc)))))
+  (def- build-pw-binds ((ext any) (nmap vec) (c-nodes (list i64)) (c-set any) (target-sh (list i64)) (acc any)) -> any
+    (cond
+      ((null c-nodes) (rev-any acc nil))
+      ((cfb/store-member-p ext (car c-nodes)) (build-pw-binds ext nmap (cdr c-nodes) c-set target-sh acc))
+      (t (build-pw-binds ext nmap (cdr c-nodes) c-set target-sh
+                         (cons (pw-bind ext nmap (car c-nodes) c-set target-sh) acc)))))
+
+  ;; One cluster member's let* binding: CR7 comparison/cast ops, rt-op numerics for nodes the CR6
+  ;; plan did not fuse (cuda_fuse_bwd.aln), else the cluster expression.
+  (def- pw-bind ((ext any) (nmap vec) (k i64) (c-set any) (target-sh (list i64))) -> any
+    (let* ((n (n-get nmap k))
+           (op (gr/mlnode-op n))
+           (ins (gr/mlnode-input-idxs n))
+           (arg-syms (resolve-pw-args-loop ext nmap ins c-set target-sh nil))
+           (cond-is-bool
+             (and (eq op 'where)
+                  (let ((cdt (gr/mlnode-dtype (n-get nmap (car ins)))))
+                    (or (eq cdt 'bool) (eq cdt 'u8)))))
+           (rt-expr (cfb/ext-rt-expr ext k op arg-syms))
+           (expr (cond
+                   ((cfb/ext-op-p op)
+                    (cfb/ext-op-expr op arg-syms (gr/mlnode-dtype (n-get nmap (car ins))) (gr/mlnode-dtype n)))
+                   ((not (null rt-expr)) rt-expr)
+                   (t (pw-op-expr op arg-syms cond-is-bool)))))
+      (list (sym-idx "v" k) (cfb/node-elem-ty n) expr)))
 
   ;; Builds put! statements for all cluster outputs.
-  (def- build-pw-stores ((out-idxs (list i64)) (i i64) (acc any)) -> any
+  (def- build-pw-stores ((ext any) (nmap vec) (out-idxs (list i64)) (i i64) (acc any)) -> any
     (if (null out-idxs)
       (rev-any acc nil)
-      (build-pw-stores (cdr out-idxs) (fx+ i 1)
-                       (cons (list 'put! (sym-idx "out" i) 'idx64 (sym-idx "v" (car out-idxs))) acc))))
+      (let ((k (car out-idxs)))
+        (build-pw-stores ext nmap (cdr out-idxs) (fx+ i 1)
+                         (cons (if (cfb/store-member-p ext k)
+                                 (cfb/ext-store ext k (sym-idx "out" i)
+                                                (sym-idx "v" (car (gr/mlnode-input-idxs (n-get nmap k)))))
+                                 (list 'put! (sym-idx "out" i) 'idx64 (sym-idx "v" k)))
+                               acc)))))
 
   ;; Synthesizes a :block (pw-bx 1 1) Alien-S-GPU kernel AST for a pointwise cluster.
-  (def- make-pointwise-ast ((kname sym)
+  (def- make-pointwise-ast ((ext any)
+                            (kname sym)
                             (nmap vec)
                             (c-nodes (list i64))
                             (c-set any)
                             (out-idxs (list i64))
                             (target-sh (list i64))
                             (pw-bx i64)) -> any
-    (let* ((in-info (collect-cluster-inputs nmap c-nodes c-set target-sh (map) nil nil nil))
+    (let* ((in-info (collect-cluster-inputs ext nmap c-nodes c-set target-sh (map) nil nil nil))
            (in-idxs (nth 0 in-info))
            (in-modes (nth 1 in-info))
            (in-dts (nth 2 in-info))
            (d-dim (if (null target-sh) 1 (last-i64 target-sh)))
            (params (append-any
                      (build-in-params in-idxs in-dts 0 nil)
-                     (append-any (build-out-params out-idxs 0 nil) '((n i32)))))
+                     (append-any (build-out-params nmap out-idxs 0 nil) '((n i32)))))
            (load-binds (build-in-loads in-idxs in-modes in-dts 0 d-dim pw-bx nil))
-           (comp-binds (build-pw-binds nmap c-nodes c-set target-sh nil))
-           (stores (build-pw-stores out-idxs 0 nil))
-           (inner-body (cons 'let* (cons (append-any load-binds comp-binds) stores))))
+           (comp-binds (build-pw-binds ext nmap c-nodes c-set target-sh nil))
+           (stores (build-pw-stores ext nmap out-idxs 0 nil))
+           (inner-body (cfb/ext-wrap in-modes 0 (cons 'let* (cons (append-any load-binds comp-binds) stores)))))
       (list (list 'def-kernel kname
                   params
                   (list ':block (list pw-bx 1 1))
@@ -1042,23 +1086,23 @@
                   (match-patterns-loop (cdr rev-nodes) nmap counts out-set claimed pmap member->group)))))))))
 
   ;; Counts how many nodes in a cluster have an absorbed 'expand input.
-  (def- count-absorbed-expands ((nmap vec) (c-nodes (list i64)) (c-set any) (target-sh (list i64)) (acc i64)) -> i64
+  (def- count-absorbed-expands ((ext any) (nmap vec) (c-nodes (list i64)) (c-set any) (target-sh (list i64)) (acc i64)) -> i64
     (if (null c-nodes)
       acc
       (let* ((n (n-get nmap (car c-nodes)))
              (ins (gr/mlnode-input-idxs n))
-             (added (count-node-expands nmap ins c-set target-sh 0)))
-        (count-absorbed-expands nmap (cdr c-nodes) c-set target-sh (fx+ acc added)))))
+             (added (count-node-expands ext nmap ins c-set target-sh 0)))
+        (count-absorbed-expands ext nmap (cdr c-nodes) c-set target-sh (fx+ acc added)))))
 
   ;; Helper counting absorbed expands for one node's inputs.
-  (def- count-node-expands ((nmap vec) (ins (list i64)) (c-set any) (target-sh (list i64)) (acc i64)) -> i64
+  (def- count-node-expands ((ext any) (nmap vec) (ins (list i64)) (c-set any) (target-sh (list i64)) (acc i64)) -> i64
     (if (null ins)
       acc
       (let ((k (car ins)))
         (if (has c-set k)
-          (count-node-expands nmap (cdr ins) c-set target-sh acc)
-          (let ((cls (classify-pw-input nmap k target-sh)))
-            (count-node-expands nmap (cdr ins) c-set target-sh
+          (count-node-expands ext nmap (cdr ins) c-set target-sh acc)
+          (let ((cls (classify-pw-input ext nmap k target-sh)))
+            (count-node-expands ext nmap (cdr ins) c-set target-sh
                                 (if (not (eq (nth 1 cls) 'same)) (fx+ acc 1) acc)))))))
 
   ;; Records one edge from each input to its consumer in affine !map users.
@@ -1199,7 +1243,7 @@
               (quotient-search (cons ins rest) (put seen i t) c-set claimed adj nmap lo hi))))))))
 
   ;; Grows a convex cluster in raw topological order, visiting only direct consumers of accepted nodes.
-  (def- grow-pw-cluster ((frontier any) (nmap vec) (users (map i64 any)) (target-sh (list i64))
+  (def- grow-pw-cluster ((cx any) (frontier any) (nmap vec) (users (map i64 any)) (target-sh (list i64))
                          (claimed any) (adj any) (spans (list (pair i64 i64)))
                          (lo i64) (c-nodes (list i64)) (c-set any) (queued any) (safe any)) -> any
     (if (null frontier)
@@ -1208,7 +1252,7 @@
              (pending (frontier-pair (cdr frontier) nil))
              (n (n-get nmap idx))
              (cand-ok (and (not (has claimed idx))
-                           (fusible-pointwise-node-p nmap n)
+                           (fusible-pointwise-node-p cx nmap n)
                            (list-i64-eq (gr/mlnode-shape n) target-sh)))
              (ext (if cand-ok (outside-inputs (gr/mlnode-input-idxs n) c-set nil) nil))
              (window (if (null ext) spans (spans-from spans idx)))
@@ -1218,14 +1262,71 @@
              (check (if (null ext) (cons nil safe)
                       (quotient-search (list ext) safe c-set claimed adj nmap lo hi))))
         (if (and cand-ok (not (car check)))
-          (let ((next (frontier-add (users-get users idx) pending queued)))
-            (grow-pw-cluster (car next) nmap users target-sh claimed adj window lo
-                             (cons idx c-nodes) (put c-set idx t) (cdr next) (cdr check)))
-          (grow-pw-cluster pending nmap users target-sh claimed adj window lo
+          (let ((next (frontier-add (users-get users idx) pending queued))
+                (cs (add-stores cx (users-get users idx) (cons idx c-nodes) (put c-set idx t))))
+            (grow-pw-cluster cx (car next) nmap users target-sh claimed adj window lo
+                             (car cs) (cdr cs) (cdr next) (cdr check)))
+          (grow-pw-cluster cx pending nmap users target-sh claimed adj window lo
                            c-nodes c-set queued (if (car check) safe (cdr check)))))))
 
-  ;; Collects absorbed 'expand node idxs that are exclusive to a pointwise cluster.
-  (def- collect-absorbed-expands ((nmap vec)
+  ;; CR7: adds the stored slices among a new member's users; c-nodes may be in descending growth
+  ;; order here and is sorted by the caller.
+  (def- add-stores ((cx any) (us (list i64)) (c-nodes (list i64)) (c-set any)) -> (pair (list i64) any)
+    (cond
+      ((null us) (cons c-nodes c-set))
+      ((and (cfb/store-member-p cx (car us)) (not (has c-set (car us))))
+       (add-stores cx (cdr us) (cons (car us) c-nodes) (put c-set (car us) t)))
+      (t (add-stores cx (cdr us) c-nodes c-set))))
+
+  ;; CR7: slices of an f32 pointwise source that a non-pointwise consumer (or the graph output) needs
+  ;; materialized; the source's kernel writes them instead of a separate copy launch.
+  (def- stored-slices ((ext any) (nodes (list gr/MlNode)) (nmap vec) (users (map i64 any)) (out-set u8-vec)
+                       (claimed any) (acc any)) -> any
+    (if (null nodes) acc
+      (let* ((n (car nodes)) (idx (gr/mlnode-idx n)) (ins (gr/mlnode-input-idxs n))
+             (src (if (and (eq (gr/mlnode-kind n) 'op) (eq (gr/mlnode-op n) 'slice) (pairp ins)) (n-get nmap (car ins)) nil))
+             (info (if (and (not (null src)) (not (has claimed idx)) (not (has claimed (car ins)))
+                            (fusible-f32-node-p nmap src)
+                            (or (out-has out-set idx) (needs-buffer-p ext (users-get users idx) n nmap)))
+                     (cfb/slice-store-info n src) nil)))
+        (stored-slices ext (cdr nodes) nmap users out-set claimed (if (null info) acc (put acc idx info))))))
+
+  ;; True when some user cannot read v in place (it is not a same-shape pointwise op).
+  (def- needs-buffer-p ((ext any) (us (list i64)) (v gr/MlNode) (nmap vec)) -> bool
+    (and (pairp us)
+         (let ((u (n-get nmap (car us))))
+           (or (not (and (fusible-pointwise-node-p ext nmap u) (list-i64-eq (gr/mlnode-shape u) (gr/mlnode-shape v))))
+               (needs-buffer-p ext (cdr us) v nmap)))))
+
+  ;; True when every user of a node is already a cluster member.
+  (def- users-in-p ((us (list i64)) (c-set any)) -> bool
+    (or (null us) (and (has c-set (car us)) (users-in-p (cdr us) c-set))))
+
+  ;; CR7: pulls unclaimed same-shape pointwise producers whose every user is a member into the cluster.
+  ;; Such a producer has no path back into the cluster through an outside node, so the result stays convex.
+  (def- pull-producers ((cx any) (work (list i64)) (nmap vec) (users (map i64 any)) (target-sh (list i64))
+                        (claimed any) (c-nodes (list i64)) (c-set any)) -> any
+    (if (null work)
+      (list c-nodes c-set)
+      (let* ((ins (gr/mlnode-input-idxs (n-get nmap (car work))))
+             (p (pull-candidate cx ins nmap users target-sh claimed c-set)))
+        (if (fx< p 0)
+          (pull-producers cx (cdr work) nmap users target-sh claimed c-nodes c-set)
+          (pull-producers cx (cons p work) nmap users target-sh claimed (cfb/insert-asc p c-nodes nil) (put c-set p t))))))
+
+  ;; First input that pull-producers may absorb, or -1.
+  (def- pull-candidate ((cx any) (ins (list i64)) (nmap vec) (users (map i64 any)) (target-sh (list i64))
+                        (claimed any) (c-set any)) -> i64
+    (if (null ins) -1
+      (let* ((k (car ins)) (n (n-get nmap k)))
+        (if (and (not (has c-set k)) (not (has claimed k)) (fusible-pointwise-node-p cx nmap n)
+                 (list-i64-eq (gr/mlnode-shape n) target-sh) (users-in-p (users-get users k) c-set))
+          k
+          (pull-candidate cx (cdr ins) nmap users target-sh claimed c-set)))))
+
+  ;; Collects absorbed 'expand node idxs (and CUDA read-through views and sums) exclusive to a cluster.
+  (def- collect-absorbed-expands ((ext any)
+                                  (nmap vec)
                                   (claimed any)
                                   (c-nodes (list i64))
                                   (c-set any)
@@ -1236,11 +1337,12 @@
     (if (null c-nodes)
       acc
       (let* ((n (n-get nmap (car c-nodes)))
-             (acc2 (collect-node-absorbed-expands nmap claimed (gr/mlnode-input-idxs n) c-set target-sh counts out-set acc)))
-        (collect-absorbed-expands nmap claimed (cdr c-nodes) c-set target-sh counts out-set acc2))))
+             (acc2 (collect-node-absorbed-expands ext nmap claimed (gr/mlnode-input-idxs n) c-set target-sh counts out-set acc)))
+        (collect-absorbed-expands ext nmap claimed (cdr c-nodes) c-set target-sh counts out-set acc2))))
 
   ;; Helper collecting exclusive absorbed 'expand inputs for one node.
-  (def- collect-node-absorbed-expands ((nmap vec)
+  (def- collect-node-absorbed-expands ((ext any)
+                                       (nmap vec)
                                        (claimed any)
                                        (ins (list i64))
                                        (c-set any)
@@ -1252,19 +1354,20 @@
       acc
       (let ((k (car ins)))
         (if (or (has c-set k) (has claimed k))
-          (collect-node-absorbed-expands nmap claimed (cdr ins) c-set target-sh counts out-set acc)
+          (collect-node-absorbed-expands ext nmap claimed (cdr ins) c-set target-sh counts out-set acc)
           (let* ((n (n-get nmap k))
-                 (cls (classify-pw-input nmap k target-sh))
+                 (op (gr/mlnode-op n))
+                 (cls (classify-pw-input ext nmap k target-sh))
                  (is-exp (and (eq (gr/mlnode-kind n) 'op)
-                              (eq (gr/mlnode-op n) 'expand)
+                              (or (eq op 'expand) (cfb/ext-mode-p (nth 1 cls)))
                               (not (eq (nth 1 cls) 'same))
                               (not (out-has out-set k))
                               (fx<= (cnt-get counts k) 1))))
-            (collect-node-absorbed-expands nmap claimed (cdr ins) c-set target-sh counts out-set
+            (collect-node-absorbed-expands ext nmap claimed (cdr ins) c-set target-sh counts out-set
                                            (if is-exp (cons k acc) acc)))))))
 
   ;; Discovers pointwise clusters over unclaimed nodes, retaining only live quotient spans.
-  (def- find-pw-clusters-loop ((nodes (list gr/MlNode)) (users (map i64 any)) (nmap vec)
+  (def- find-pw-clusters-loop ((ext any) (nodes (list gr/MlNode)) (users (map i64 any)) (nmap vec)
                                (counts i64-vec) (out-set u8-vec) (claimed any) (pw-map any)
                                (adj any) (spans (list (pair i64 i64)))) -> any
     (if (null nodes)
@@ -1272,30 +1375,58 @@
       (let* ((n (car nodes))
              (idx (gr/mlnode-idx n))
              (window (spans-from spans idx)))
-        (if (or (has claimed idx) (not (fusible-pointwise-node-p nmap n)))
-          (find-pw-clusters-loop (cdr nodes) users nmap counts out-set claimed pw-map adj window)
+        (if (or (has claimed idx) (not (fusible-pointwise-node-p ext nmap n)))
+          (find-pw-clusters-loop ext (cdr nodes) users nmap counts out-set claimed pw-map adj window)
           (let* ((target-sh (gr/mlnode-shape n))
                  (lo (if (and (not (null window)) (fx<= (car (car window)) idx))
                        (car (car window))
                        (fx+ idx 1)))
-                 (frontier (frontier-add (users-get users idx) nil (map)))
-                 (grown (grow-pw-cluster (car frontier) nmap users target-sh claimed adj window lo
-                                         (list idx) (put (map) idx t) (cdr frontier) (map)))
+                 (g1 (form-cluster ext idx nmap users target-sh claimed adj window lo))
+                 ;; CR7: a cluster past the launch argument limit falls back to the CR6 rules.
+                 (cx (cond
+                       ((not (cfb/ext-cuda-p ext)) ext)
+                       ((fx<= (cluster-nparams ext nmap g1 users out-set target-sh) (max-kernel-args)) ext)
+                       ((fusible-f32-node-p nmap n) nil)
+                       (t 'skip)))
+                 (grown (cond ((eq cx ext) g1)
+                              ((null cx) (form-cluster nil idx nmap users target-sh claimed adj window lo))
+                              (t (list nil (map)))))
                  (c-nodes (nth 0 grown))
                  (c-set (nth 1 grown))
                  (n-ops (length c-nodes))
-                 (n-exp (count-absorbed-expands nmap c-nodes c-set target-sh 0)))
+                 (n-exp (count-absorbed-expands cx nmap c-nodes c-set target-sh 0)))
             (if (or (fx>= n-ops 2) (and (fx>= n-ops 1) (fx>= n-exp 1)))
               (let* ((out-idxs (find-cluster-outputs c-nodes c-set users out-set nil))
                      (anchor (last-i64 c-nodes))
-                     (abs-exps (collect-absorbed-expands nmap claimed c-nodes c-set target-sh counts out-set nil))
+                     (abs-exps (collect-absorbed-expands cx nmap claimed c-nodes c-set target-sh counts out-set nil))
                      (all-c (append-any c-nodes abs-exps))
                      (c2 (mark-idxs all-c anchor claimed))
-                     (p2 (put pw-map anchor (list c-nodes c-set out-idxs target-sh)))
+                     (p2 (put pw-map anchor (list c-nodes c-set out-idxs target-sh cx)))
                      (adj2 (put adj anchor (group-inputs all-c nmap nil)))
                      (spans2 (insert-span (group-span all-c anchor anchor) window nil)))
-                (find-pw-clusters-loop (cdr nodes) users nmap counts out-set c2 p2 adj2 spans2))
-              (find-pw-clusters-loop (cdr nodes) users nmap counts out-set claimed pw-map adj window)))))))
+                (find-pw-clusters-loop ext (cdr nodes) users nmap counts out-set c2 p2 adj2 spans2))
+              (find-pw-clusters-loop ext (cdr nodes) users nmap counts out-set claimed pw-map adj window)))))))
+
+  ;; Arguments a daemon KERNEL_LAUNCH accepts (RT_MAX_KERNEL_ARGS in ext/ml/rt_common.h).
+  (def- max-kernel-args () -> i64 64)
+
+  ;; Grows the cluster seeded at idx (plus CR7 slice stores and producer pulls); returns (c-nodes c-set)
+  ;; with c-nodes in ascending (topological) order.
+  (def- form-cluster ((cx any) (idx i64) (nmap vec) (users (map i64 any)) (target-sh (list i64))
+                      (claimed any) (adj any) (window (list (pair i64 i64))) (lo i64)) -> any
+    (let* ((frontier (frontier-add (users-get users idx) nil (map)))
+           (seed (add-stores cx (users-get users idx) (list idx) (put (map) idx t)))
+           (g (grow-pw-cluster cx (car frontier) nmap users target-sh claimed adj window lo
+                               (car seed) (cdr seed) (cdr frontier) (map))))
+      (if (cfb/ext-cuda-p cx)
+        (let ((p (pull-producers cx (nth 0 g) nmap users target-sh claimed (nth 0 g) (nth 1 g))))
+          (list (cfb/sort-idxs (nth 0 p) nil) (nth 1 p)))
+        g)))
+
+  ;; Kernel arguments of a cluster: input parameters, outputs and the element count.
+  (def- cluster-nparams ((cx any) (nmap vec) (g any) (users (map i64 any)) (out-set u8-vec) (target-sh (list i64))) -> i64
+    (fx+ (length (nth 0 (collect-cluster-inputs cx nmap (nth 0 g) (nth 1 g) target-sh (map) nil nil nil)))
+         (fx+ (length (find-cluster-outputs (nth 0 g) (nth 1 g) users out-set nil)) 1)))
 
   ;; Verifies a synthesized kernel AST, constructs its FusedStep, and continues emit-steps-loop.
   (def- emit-verified-kernel-step ((ast any) (grid (list i64)) (blk (list i64))
@@ -1374,7 +1505,7 @@
                   (numel (prod-i64 target-sh))
                   (d-dim (if (null target-sh) 1 (last-i64 target-sh)))
                   (pw-bx (if (and (fx>= numel 256) (fx> d-dim 0) (fx= (fxmod d-dim 256) 0)) 256 64))
-                  (pw-res (make-pointwise-ast (sym-idx "fused_pw_" k-idx) nmap
+                  (pw-res (make-pointwise-ast (nth 4 info) (sym-idx "fused_pw_" k-idx) nmap
                                               (nth 0 info) (nth 1 info) (nth 2 info) target-sh pw-bx)))
              (emit-verified-kernel-step (nth 0 pw-res) (list (div-ceil-i64 numel pw-bx) 1 1) (list pw-bx 1 1)
                                         (nth 1 pw-res) (nth 2 info) (list numel)
@@ -1747,8 +1878,41 @@
                                    (gr/mlgraph-fast-math g) (gr/mlgraph-cache-key g))))
       (list new-g dead-claimed live-nodes)))
 
+  ;; True when every user reads v through its source: a pointwise-cluster member's kernel, or a
+  ;; dropped concat that reads v as a broadcast scalar part.
+  (def- read-through-p ((us (list i64)) (v i64) (nmap vec) (claimed any) (pw-map any) (ext any)) -> bool
+    (or (null us)
+        (let* ((u (car us)) (a (get-or claimed u nil)) (info (if (null a) nil (get-or pw-map a nil))))
+          (and (or (and (not (null info)) (has (nth 1 info) u)
+                        (not (eq (nth 1 (classify-pw-input (nth 4 info) nmap v (nth 3 info))) 'same)))
+                   (and (not (null a)) (eq (gr/mlnode-op (n-get nmap u)) 'concat)
+                        (cfb/free-part-p nmap (n-get nmap v))))
+               (read-through-p (cdr us) v nmap claimed pw-map ext)))))
+
+  ;; CR7: drops views, broadcasts and concats every consumer kernel reads in place (no copy launch).
+  ;; Nodes arrive in reverse topological order, so a dropped concat is decided before its parts.
+  (def- claim-read-through ((nodes (list gr/MlNode)) (nmap vec) (users (map i64 any)) (out-set u8-vec)
+                            (pw-map any) (ext any) (claimed any)) -> any
+    (if (null nodes) claimed
+      (let* ((n (car nodes)) (idx (gr/mlnode-idx n)) (us (users-get users idx)))
+        (claim-read-through (cdr nodes) nmap users out-set pw-map ext
+          (if (and (eq (gr/mlnode-kind n) 'op) (not (has claimed idx))
+                   (or (cfb/read-through-op-p (gr/mlnode-op n)) (cfb/free-part-p nmap n))
+                   (not (out-has out-set idx)) (pairp us) (read-through-p us idx nmap claimed pw-map ext))
+            (put claimed idx -1)
+            claimed)))))
+
+  ;; Union of the member sets of every pointwise cluster in a pw-map.
+  (def- pw-members ((pw-map any)) -> any
+    (pw-members-loop (map-keys pw-map) pw-map (map)))
+
+  ;; Tail loop of pw-members.
+  (def- pw-members-loop ((anchors (list i64)) (pw-map any) (acc any)) -> any
+    (if (null anchors) acc
+      (pw-members-loop (cdr anchors) pw-map (mark-idxs (nth 0 (get pw-map (car anchors))) t acc))))
+
   ;; Fuses the optimized graph and retains the op count from before backend-specific rewrites.
-  (def- fuse-optimized-graph ((opt-g gr/MlGraph) (cuda-p bool) (unfused i64)) -> (pair sym any)
+  (def- fuse-optimized-graph ((opt-g gr/MlGraph) (cuda-p bool) (bwd-p bool) (unfused i64)) -> (pair sym any)
     (let* ((cc (fuse-concat-copy-graph opt-g cuda-p))
            (g1 (nth 0 cc))
            (claimed0 (nth 1 cc))
@@ -1764,9 +1928,17 @@
            (mg1 (nth 2 pat-res))
            (q1 (index-pattern-quotient (map-keys pmap) mg1 nmap (map) nil))
            (users (index-node-users live-nodes))
-           (pw-res (find-pw-clusters-loop nodes users nmap counts out-set claimed1 (map) (car q1) (cdr q1)))
-           (claimed2 (nth 0 pw-res))
+           (ext0 (if (and cuda-p bwd-p)
+                   (cfb/with-pw6 (cfb/make-ext live-nodes nmap counts out-set)
+                                 (pw-members (nth 1 (find-pw-clusters-loop nil nodes users nmap counts out-set claimed1
+                                                                           (map) (car q1) (cdr q1)))))
+                   nil))
+           (ext (if (null ext0) nil
+                  (cfb/with-stores ext0 (stored-slices ext0 live-nodes nmap users out-set claimed1 (map)))))
+           (pw-res (find-pw-clusters-loop ext nodes users nmap counts out-set claimed1 (map) (car q1) (cdr q1)))
            (pw-map (nth 1 pw-res))
+           (claimed2 (if (cfb/ext-cuda-p ext) (claim-read-through (rev-any live-nodes nil) nmap users out-set pw-map ext (nth 0 pw-res))
+                       (nth 0 pw-res)))
            (er (emit-steps-loop nodes nmap claimed2 pmap pw-map cuda-p 0 0 nil nil 0)))
       (if (not (ok-p er))
         er
@@ -1782,10 +1954,14 @@
   ;; Optimizes and fuses portable RMSNorm, Softmax and pointwise regions of a captured graph.
   (def fuse-graph ((g gr/MlGraph)) -> (pair sym any)
     (let ((opt-g (gr/graph-optimize g)))
-      (fuse-optimized-graph opt-g nil (gr/graph-op-count opt-g))))
+      (fuse-optimized-graph opt-g nil nil (gr/graph-op-count opt-g))))
 
   ;; CUDA adds native GEMM epilogues when cuBLAS is available and emits fused LayerNorm kernels.
   (def fuse-graph-cuda ((g gr/MlGraph) (has-cublas bool)) -> (pair sym any)
+    (fuse-graph-cuda-x g has-cublas t))
+
+  ;; CUDA fusion with the CR7 forward/backward pointwise extensions on (bwd-p) or off (the CR6 baseline).
+  (def fuse-graph-cuda-x ((g gr/MlGraph) (has-cublas bool) (bwd-p bool)) -> (pair sym any)
     (let* ((opt-g (gr/graph-optimize g))
            (fused-g (if has-cublas (cr/fuse-cuda-gemm-epilogues opt-g) opt-g)))
-      (fuse-optimized-graph fused-g t (gr/graph-op-count opt-g)))))
+      (fuse-optimized-graph fused-g t bwd-p (gr/graph-op-count opt-g)))))

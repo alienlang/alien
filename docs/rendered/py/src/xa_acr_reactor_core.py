@@ -206,7 +206,8 @@ def xa_acr_reactor_core_shard_routines():
                 [sym("fd"), sym("i64")],
                 [sym("hp"), sym("i64")],
                 [sym("cell"), sym("i64")],
-                [sym("want"), sym("i64")]
+                [sym("want"), sym("i64")],
+                [sym("local_p"), sym("i64")]
             ],
             sym("->"),
             [sym("i64")],
@@ -398,7 +399,7 @@ def xa_acr_reactor_core_shard_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("or"), [sym("=="), sym("want"), 0], [sym("<="), sym("nws"), 1]],
+                                [sym("or"), [sym("=="), sym("want"), 0], [sym("<="), sym("nws"), 1], [sym("!="), sym("local_p"), 0]],
                                 [
                                     sym("progn"),
                                     [
@@ -565,7 +566,7 @@ def xa_acr_reactor_core_heap_routines():
                                 sym("i64"),
                                 [
                                     sym("if"),
-                                    [sym(">"), sym("nws"), 1],
+                                    [sym("and"), [sym(">"), sym("nws"), 1], [sym("!="), sym("persist"), 2]],
                                     [
                                         sym("+"),
                                         [
@@ -708,7 +709,7 @@ def xa_acr_reactor_core_heap_routines():
                                                         [
                                                             sym("rh"),
                                                             sym("i64"),
-                                                            [sym("call"), "rt_acr_reactor_rehome", sym("sp"), sym("fd"), sym("hp"), sym("cell"), 0]
+                                                            [sym("call"), "rt_acr_reactor_rehome", sym("sp"), sym("fd"), sym("hp"), sym("cell"), 0, 0]
                                                         ]
                                                     ],
                                                     [
@@ -759,7 +760,16 @@ def xa_acr_reactor_core_heap_routines():
                                                 [
                                                     sym("rh"),
                                                     sym("i64"),
-                                                    [sym("call"), "rt_acr_reactor_rehome", sym("sp"), sym("fd"), sym("hp"), sym("cell"), sym("want")]
+                                                    [
+                                                        sym("call"),
+                                                        "rt_acr_reactor_rehome",
+                                                        sym("sp"),
+                                                        sym("fd"),
+                                                        sym("hp"),
+                                                        sym("cell"),
+                                                        sym("want"),
+                                                        [sym("if"), [sym("=="), sym("persist"), 2], 1, 0]
+                                                    ]
                                                 ]
                                             ],
                                             [sym("if"), [sym("=="), sym("rh"), 0], [sym("ret"), sym("sp")]],

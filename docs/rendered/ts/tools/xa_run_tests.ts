@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 174 fns, 0 structs | 90 effectful]
+// [Alien pure view (ts) | 175 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1740,6 +1740,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_comp_mac.aln",
     "src/xa_comp_mac_struct.aln",
     "src/xa_comp_mac_match.aln",
+    "src/xa_comp_mpat.aln",
     "src/xa_comp_mac_expand.aln",
     "src/xa_comp_mac_hygiene.aln",
     "src/xa_comp_mac_module.aln",
@@ -1761,12 +1762,14 @@ export function xrtCompilerModules(): unknown {
     "src/xa_comp_o2_noalloc.aln",
     "src/xa_comp_caps.aln",
     "src/xa_comp_caps_check.aln",
+    "src/xa_comp_borrow.aln",
     "src/xa_comp_effclaim.aln",
     "src/xa_comp_sym.aln",
     "src/xa_comp_vecn.aln",
     "src/xa_comp_refine.aln",
     "src/xa_comp_rec.aln",
     "src/xa_comp_rec_ty.aln",
+    "src/xa_comp_mty.aln",
     "src/xa_comp_mod.aln",
     "src/xa_comp_mod_xao.aln",
     "src/xa_comp_mod_iface.aln",
@@ -2692,6 +2695,8 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/linalg_fft/run_bench.aln",
     "bench/graph_analytics/alien_arm.aln",
     "bench/graph_analytics/run.aln",
+    "bench/econ/alien_arm.aln",
+    "bench/econ/run.aln",
     "bench/tensor_decomp/alien_arm.aln",
     "bench/tensor_decomp/run.aln",
     "bench/sig_stats/alien_arm.aln",
@@ -2740,6 +2745,8 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/fem/alien.aln",
     "bench/cfd/run.aln",
     "bench/cfd/alien.aln",
+    "bench/fvm_euler/run.aln",
+    "bench/fvm_euler/alien.aln",
     "bench/gp_bo/run.aln",
     "bench/gp_bo/alien.aln",
     "bench/spectral_pde/run.aln",
@@ -2758,6 +2765,8 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/dsp/alien_arm.aln",
     "bench/prob/alien_arm.aln",
     "bench/prob/run.aln",
+    "bench/bayes_nuts/alien_arm.aln",
+    "bench/bayes_nuts/run.aln",
     "bench/spice/alien_arm.aln",
     "bench/spice/run.aln",
     "bench/quant/alien_arm.aln",
@@ -2774,6 +2783,8 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/geom3d/run.aln",
     "bench/delaunay/alien_arm.aln",
     "bench/delaunay/run.aln",
+    "bench/spatial/alien_arm.aln",
+    "bench/spatial/run.aln",
     "bench/nbody/alien_arm.aln",
     "bench/nbody/run.aln",
     "bench/cheb/alien_arm.aln",
@@ -2803,6 +2814,8 @@ function xrtFmtCheckTestFiles(): unknown {
   return [
     "tests/exp_prox_opt_test.aln",
     "tests/exp_prox_opt_edge_test.aln",
+    "tests/multi_target/p10_a64_codegen_w2_test.aln",
+    "tests/multi_target/p10_mt_apple_android_ml_test.aln",
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
     "tests/act2_oom_check.aln",
@@ -2842,6 +2855,8 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_spectral_pde_test.aln",
     "tests/exp_spectral_pde_edge_test.aln",
     "tests/exp_cfd_ns_regress_test.aln",
+    "tests/exp_fvm_euler_test.aln",
+    "tests/exp_fvm_euler_edge_test.aln",
     "tests/exp_sparse_direct_test.aln",
     "tests/exp_sparse_direct_edge_test.aln",
     "tests/exp_multigrid_test.aln",
@@ -2957,6 +2972,9 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_survival_test.aln",
     "tests/exp_survival_edge_test.aln",
     "tests/exp_survival_review_test.aln",
+    "tests/exp_econ_causal_test.aln",
+    "tests/exp_econ_causal_edge_test.aln",
+    "tests/exp_econ_causal_review_test.aln",
     "tests/exp_stats_test.aln",
     "tests/exp_stats_numeric_review_test.aln",
     "tests/exp_sig_stats_test.aln",
@@ -3006,6 +3024,9 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_delaunay_test.aln",
     "tests/exp_delaunay_edge_test.aln",
     "tests/exp_delaunay_review_test.aln",
+    "tests/exp_spatial_test.aln",
+    "tests/exp_spatial_edge_test.aln",
+    "tests/exp_spatial_review_test.aln",
     "tests/exp_nbody_test.aln",
     "tests/exp_nbody_edge_test.aln",
     "tests/exp_ann_test.aln",
@@ -3085,6 +3106,8 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_dsp_oracle_test.aln",
     "tests/exp_prob_test.aln",
     "tests/exp_prob_edge_test.aln",
+    "tests/exp_bayes_nuts_test.aln",
+    "tests/exp_bayes_nuts_edge_test.aln",
     "tests/exp_spice_test.aln",
     "tests/exp_spice_edge_test.aln",
     "tests/exp_spice_review_test.aln",
@@ -3143,6 +3166,14 @@ export function xrtCompressionJobs(cfg: unknown): unknown {
     xrtCmdJob("exp-zstd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["zstd"]), env, wd, null),
     xrtCmdJob("exp-lz4-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, null)
   ];
+}
+
+/** Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite. */
+export function xrtMtMlJobs(cfg: unknown): unknown {
+  const repo = (cfg.get("repo") ?? null);
+  const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
+  const env = [cons("PATH", (cfg.get("script-path") ?? null))];
+  return [xrtCmdJob("p10-mt-apple-android-ml", "", xrtAlnScript(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", null), env, wd, 300n)];
 }
 
 /** Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order. */
@@ -3258,10 +3289,12 @@ function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
     xrtCmdJob("exp-prox-opt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prox_opt"]), envS, wd, null),
     xrtCmdJob("exp-survival-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["survival"]), envS, wd, null),
+    xrtCmdJob("exp-econ-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["econ"]), envS, wd, null),
     xrtCmdJob("exp-stats-trees-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]), envS, wd, null),
     xrtCmdJob("exp-sig-stats-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sig_stats"]), envS, wd, null),
     xrtCmdJob("exp-graph-analytics-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graph_comm"]), envS, wd, null),
     xrtCmdJob("exp-cfd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cfd"]), envS, wd, null),
+    xrtCmdJob("exp-fvm-euler-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fvm_euler"]), envS, wd, null),
     xrtCmdJob("exp-combopt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["combopt"]), envS, wd, null),
     xrtCmdJob("exp-arrow-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), envS, wd, null),
     xrtCmdJob("exp-pdf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pdf"]), envS, wd, null),
@@ -3273,6 +3306,7 @@ function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-autodiff-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["autodiff"]), envS, wd, null),
     xrtCmdJob("exp-geom3d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), envS, wd, null),
     xrtCmdJob("exp-delaunay-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["delaunay"]), envS, wd, null),
+    xrtCmdJob("exp-spatial-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["spatial"]), envS, wd, null),
     xrtCmdJob("exp-nbody-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["nbody"]), envS, wd, null),
     xrtCmdJob("exp-cone-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cone"]), envS, wd, null),
     xrtCmdJob("exp-ann-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ann"]), envS, wd, null),
@@ -3312,6 +3346,7 @@ function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-dsp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["dsp"]), envS, wd, null),
     xrtCmdJob("exp-spice-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["spice"]), envS, wd, null),
     xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
+    xrtCmdJob("exp-bayes-nuts-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bayes_nuts"]), envS, wd, null),
     xrtCmdJob("exp-quant-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quant"]), envS, wd, null),
     xrtCmdJob("exp-html5-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["html5"]), envS, wd, null),
     xrtCmdJob("exp-jsonschema-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), envS, wd, null),
@@ -3453,7 +3488,7 @@ export function xrtDoLinuxTestBody(st: unknown, cfg: unknown, jobs: unknown, lea
   if ((testConfig === null)) {
     return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1n, "", "");
   } else {
-    const w1 = append(xrtWave1Jobs(cfg, irvLog), xrtCompressionJobs(cfg));
+    const w1 = append(xrtWave1Jobs(cfg, irvLog), append(xrtCompressionJobs(cfg), xrtMtMlJobs(cfg)));
     const st1 = ((jobs > 1n) ? xrtRunWave(st, jobs, w1) : xrtRunSerialList(st, w1));
     const st2 = ((jobs >= 6n) ? (() => {
       const q = al_div(jobs, 4n);

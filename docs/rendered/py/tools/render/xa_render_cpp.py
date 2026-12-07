@@ -1876,7 +1876,9 @@ def xar_cpp_render_cond(expr, env, stbl):
     local = al_bool((not (xar_env_rmap(env).get(hn) is None)))
     args = (tail(expr) if pairp(expr) else None)
     n = xar_proper_list_len(args)
-    if (expr is None):
+    if al_truthy(xar_t18_predicate_p(expr)):
+        return xar_t18_expr(expr, env, stbl, "cpp")
+    elif (expr is None):
         return "false"
     elif ((not al_truthy(local)) and al_equal(hn, "not") and al_num_eq(n, 1)):
         return ("(!" + xar_cpp_wrap_recv(xar_cpp_render_cond(head(args), env, stbl)) + ")")
@@ -3296,7 +3298,9 @@ def xar_cpp_render_builtin_expr(expr, env, stbl):
 
 # Render any Alien expression in value position to a C++20 expression string.
 def xar_cpp_render_expr(expr, env, stbl):
-    if (expr is None):
+    if al_truthy(xar_t18_marker_p(expr)):
+        return xar_t18_expr(expr, env, stbl, "cpp")
+    elif (expr is None):
         return "nullptr"
     elif (al_eq(expr, True) and (xar_env_rmap(env).get("t") is None)):
         return "true"

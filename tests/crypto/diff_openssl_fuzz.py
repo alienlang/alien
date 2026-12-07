@@ -1022,6 +1022,7 @@ def verify_runtime_aead(tmpdir, modes, bin_o2):
     with open(manifest, "w", encoding="ascii") as f:
         f.write("\n".join(lines) + "\n")
     all_modes = [(*mode, dict(os.environ, ALIEN_NO_HW_AEAD="0")) for mode in modes]
+    all_modes.append(("-O2 narrow HW (4-block AES-NI, AVX2)", [bin_o2], dict(os.environ, ALIEN_NO_HW_AEAD="2")))
     all_modes.append(("-O2 forced portable", [bin_o2], dict(os.environ, ALIEN_NO_HW_AEAD="1")))
     mismatches = 0
     for name, cmd, env in all_modes:
@@ -1032,20 +1033,21 @@ def verify_runtime_aead(tmpdir, modes, bin_o2):
     return mismatches
 
 
-def verify_avx2_counter_leaf(tmpdir):
-    """Call the emitted leaf itself so near-wrap checks don't require 256 GiB AEAD input."""
+def verify_chacha_aead_leaf(tmpdir):
+    """Call the fused x86-64 ChaCha20-Poly1305 leaf directly on both of its code paths (AVX2 and AVX-512VL + BMI2)."""
     nm = shutil.which("nm")
     if not nm:
-        print("[SKIP] direct AVX2 counter gate: nm not found")
+        print("[SKIP] direct ChaCha20-Poly1305 leaf gate: nm not found")
         return
     if os.uname().machine != "x86_64" or not os.path.isfile("/proc/cpuinfo"):
-        print("[SKIP] direct AVX2 counter gate: requires native Linux x86-64")
+        print("[SKIP] direct ChaCha20-Poly1305 leaf gate: requires native Linux x86-64")
         return
     with open("/proc/cpuinfo", encoding="ascii") as cpuinfo:
         flags = [line.split()[2:] for line in cpuinfo if line.startswith("flags\t")]
     if not flags or not all("avx2" in cpu and "avx" in cpu for cpu in flags):
-        print("[SKIP] direct AVX2 counter gate: AVX2 unavailable")
+        print("[SKIP] direct ChaCha20-Poly1305 leaf gate: AVX2 unavailable")
         return
+    wide = all("avx512f" in cpu and "avx512vl" in cpu and "bmi2" in cpu for cpu in flags)
 
     path = os.path.join(tmpdir, "driver-with-symbols")
     compile_driver("-O2", ["-g"], path)
@@ -1062,8 +1064,10 @@ def verify_avx2_counter_leaf(tmpdir):
         if kind == 1 and perms & 1 and vaddr <= sym < vaddr + size:
             break
     else:
-        raise AssertionError("AVX2 leaf not in an executable LOAD segment")
-    # This leaf is self-contained, with RIP-relative constants in the same segment.
+        raise AssertionError("ChaCha20-Poly1305 leaf not in an executable LOAD segment")
+    # The leaf is self-contained: it reads only its ctx and the buffers it points to.
+    rng = random.Random(0xCC20)
+    cases = 0
     with mmap.mmap(-1, size, prot=mmap.PROT_READ | mmap.PROT_WRITE) as image:
         image.write(elf[file_off:file_off + size])
         base = ctypes.addressof(ctypes.c_char.from_buffer(image))
@@ -1072,21 +1076,33 @@ def verify_avx2_counter_leaf(tmpdir):
         if mprotect(base, size, mmap.PROT_READ | mmap.PROT_EXEC):
             raise OSError(ctypes.get_errno(), "mprotect of native test image failed")
         fn = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))(base + sym - vaddr)
-        key, nonce = bytes(range(32)), bytes(range(12))
-        data = bytes(range(256)) * 2
-        kbuf, nbuf, ibuf = map(ctypes.create_string_buffer, (key, nonce, data))
-        for ctr, n, done in (
-            (2**32 - 5, 257, 256), (2**32 - 4, 256, 256), (2**32 - 4, 257, 0),
-            (2**32 - 3, 256, 0), (2**32 - 2, 256, 0), (2**32 - 1, 256, 0), (2**32, 256, 0),
-        ):
-            obuf = ctypes.create_string_buffer(b"\xa5" * len(data), len(data))
-            ctx = (ctypes.c_uint64 * 6)(ctypes.addressof(kbuf), ctypes.addressof(nbuf), ctr,
-                                       ctypes.addressof(ibuf), n, ctypes.addressof(obuf))
-            assert fn(ctx) == done, (ctr, n, done)
-            assert obuf.raw[done:] == b"\xa5" * (len(data) - done), (ctr, n, "output modified")
-            if done:
-                assert obuf.raw[:done] == ossl_chacha20_xor(key, ctr, nonce, data[:done]), (ctr, n)
-    print("  [direct AVX2 counter leaf] 7 cases, 0 mismatches")
+        for hw in ((5, 21) if wide else (5,)):
+            for n in (0, 1, 15, 16, 63, 64, 255, 256, 511, 512, 513, 1023, 1024, 1536, 4095, 4096, 4097):
+                key, nonce = rand_bytes(rng, 32), rand_bytes(rng, 12)
+                aad, pt = rand_bytes(rng, n % 37), rand_bytes(rng, n)
+                want = ossl_aead_seal(libcrypto.EVP_chacha20_poly1305, key, nonce, aad, pt)
+                otk = ossl_chacha20_xor(key, 0, nonce, bytes(64))
+                bufs = [ctypes.create_string_buffer(x, max(1, len(x))) for x in (key, nonce, aad, pt, otk)]
+                kb, nb, ab, pb, ob = bufs
+                for is_dec, src, tag_ok in ((0, pt, True), (1, want[:n], True), (1, want[:n], False)):
+                    sb = ctypes.create_string_buffer(src, max(1, n))
+                    out = ctypes.create_string_buffer(b"\xa5" * max(1, n), max(1, n))
+                    tag = ctypes.create_string_buffer(want[n:] if is_dec else bytes(16), 16)
+                    if not tag_ok:
+                        tag.raw = bytes([want[n] ^ 1]) + want[n + 1:]
+                    ctx = (ctypes.c_uint64 * 11)(
+                        ctypes.addressof(kb), ctypes.addressof(nb), ctypes.addressof(ab), len(aad),
+                        ctypes.addressof(sb), n, ctypes.addressof(out), ctypes.addressof(tag), is_dec,
+                        ctypes.addressof(ob), hw)
+                    rc = fn(ctx)
+                    if is_dec == 0:
+                        assert rc == 1 and out.raw[:n] + tag.raw == want, (hw, n, "seal")
+                    elif tag_ok:
+                        assert rc == 1 and out.raw[:n] == pt, (hw, n, "open")
+                    else:
+                        assert rc == 0 and out.raw[:n] == bytes(n), (hw, n, "tampered open must wipe")
+                    cases += 1
+    print(f"  [direct ChaCha20-Poly1305 leaf] {cases} cases, 0 mismatches")
 
 
 def main():
@@ -1150,7 +1166,7 @@ def main():
             sys.exit(1)
         if verify_runtime_aead(tmpdir, modes, bin_o2):
             sys.exit(1)
-        verify_avx2_counter_leaf(tmpdir)
+        verify_chacha_aead_leaf(tmpdir)
         print(f"ALL_DIFF_FUZZ_PASSED: {total} cases x {len(modes)} modes = {total * len(modes)} executions, 0 mismatches! ({time.monotonic() - t0:.2f}s)")
 
 

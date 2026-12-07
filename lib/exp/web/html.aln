@@ -17,6 +17,7 @@
     html-sb-data html-sb-aria html-sb-bool html-sb-doctype html-sb-live-root-open html-sb-json-script
     html-sb-bootstrap html-sb-open-class html-sb-leaf html-sb-embed html-sb-embed-checked
     html-sb-run html-prog-tag-code html-prog-attr-code html-prog-char html-int-text
+    DxFrame html-dx-frame DxKid DxRep DxDoc html-dx-render
     SafeHtmlFragment safehtml-to-fragment safehtml-fragment-bytes
     ScriptManifest make-scriptmanifest scriptmanifest-entries
     html-tag-allowed-p html-void-tag-p html-rcdata-tag-p html-attr-allowed-p html-url-attr-p
@@ -397,9 +398,9 @@
       ((fx= sh 8) (strbuf-push-byte! sb acc))
       ((fx= sh 16) (strbuf-push-u16! sb acc))
       ((fx= sh 32) (strbuf-push-u32! sb acc))
-      ((fx= sh 24) (let (((sb1 !strbuf) (strbuf-push-u16! sb acc))) (strbuf-push-byte! sb1 (fxshr acc 16))))
-      ((fx= sh 40) (let (((sb1 !strbuf) (strbuf-push-u32! sb acc))) (strbuf-push-byte! sb1 (fxshr acc 32))))
-      (t (let (((sb1 !strbuf) (strbuf-push-u32! sb acc))) (strbuf-push-u16! sb1 (fxshr acc 32))))))
+      ((fx= sh 24) (strbuf-push-byte! (strbuf-push-u16! sb acc) (fxshr acc 16)))
+      ((fx= sh 40) (strbuf-push-byte! (strbuf-push-u32! sb acc) (fxshr acc 32)))
+      (t (strbuf-push-u16! (strbuf-push-u32! sb acc) (fxshr acc 32)))))
 
   ;; Shift the nb-bit little-endian byte string v (nb <= 56) into the output word acc at bit sh, appending the word
   ;; with one inline 7-byte store when it fills, and bind the new state to acc2 / sh2 / sb2 around body. fxshl
@@ -449,9 +450,7 @@
   (def- push-clean-words! ((s str) (i i64) (n i64) (acc i64) (sh i64) (w i64) (sb !strbuf)) -> !strbuf
     (let ((j (clean-words-end s (fx+ i 7) n)))
       (if (fx>= (fx- j i) 21)
-        (let* (((sb1 !strbuf) (flush-acc! sb acc sh))
-               ((sb2 !strbuf) (strbuf-push-slice! sb1 s i j)))
-          (push-escaped-loop s j n 0 0 sb2))
+        (push-escaped-loop s j n 0 0 (strbuf-push-slice! (flush-acc! sb acc sh) s i j))
         (acc-append acc sh sb w 56 a1 s1 b1 (push-escaped-loop s (fx+ i 7) n a1 s1 b1)))))
 
   ;; HTML text escaper into !strbuf through a 7-byte output word (see acc-append), so a string costs about one
@@ -498,22 +497,27 @@
   (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf
     (push-escaped-loop s 0 (len s) 0 0 sb))
 
+  ;; True iff the 7-byte word w needs no attribute escaping: no HTML special or "#" (swar-special), no C0 control
+  ;; (byte - 0x20 borrows) and no DEL (byte ^ 0x7f is zero); bytes >= 0x80 are clean.
+  (def- attr-clean-word-p ((w i64)) -> bool
+    (and (fx= (swar-special w) 0)
+         (fx= (fxand (fxand (fx- w 9042521604759584) (fxxor w 72057594037927935)) 36170086419038336) 0)
+         (fx= (swar-zero (fxxor w 35887507618889599)) 0)))
+
   ;; Stream double-quoted HTML attribute value (stripping C0/DEL controls and escaping &, <, >, ", ') into !strbuf,
-  ;; bulk-copying every clean run between dropped or escaped bytes.
+  ;; skipping clean 7-byte words with one SWAR test and bulk-copying every clean run between dropped or escaped bytes.
   (def- push-attr-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       (flush-run! s run-start n sb)
       (let ((b (byte s i)))
         (cond
+          ((and (fx<= (fx+ i 7) n) (attr-clean-word-p (bytes-u56-at s i))) (push-attr-loop s (fx+ i 7) n run-start sb))
           ((and (fx> b 62) (not (fx= b 127)))
            (push-attr-loop s (fx+ i 1) n run-start sb))
           ((or (fx<= b 31) (fx= b 127))
-           (let (((sb1 !strbuf) (flush-run! s run-start i sb)))
-             (push-attr-loop s (fx+ i 1) n (fx+ i 1) sb1)))
+           (push-attr-loop s (fx+ i 1) n (fx+ i 1) (flush-run! s run-start i sb)))
           ((html-special-p b)
-           (let* (((sb1 !strbuf) (flush-run! s run-start i sb))
-                  ((sb2 !strbuf) (strbuf-push-str! sb1 (html-entity b))))
-             (push-attr-loop s (fx+ i 1) n (fx+ i 1) sb2)))
+           (push-attr-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! (flush-run! s run-start i sb) (html-entity b))))
           (t (push-attr-loop s (fx+ i 1) n run-start sb))))))
 
   ;; Stream an escaped HTML attribute value into !strbuf.
@@ -598,19 +602,19 @@
       (let ((b (byte s i)))
         (cond
           ((fx= b 60)
-           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
-             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u003c"))))
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u003c")))
           ((fx= b 62)
-           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
-             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u003e"))))
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u003e")))
           ((fx= b 38)
-           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
-             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u0026"))))
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u0026")))
           ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128)
                 (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169)))
-           (let* (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb))
-                  (esc (if (fx= (byte s (fx+ i 2)) 168) "\\u2028" "\\u2029")))
-             (push-json-script-loop s (fx+ i 3) n (fx+ i 3) (strbuf-push-str! sb1 esc))))
+           (let ((esc (if (fx= (byte s (fx+ i 2)) 168) "\\u2028" "\\u2029")))
+             (push-json-script-loop s (fx+ i 3) n (fx+ i 3)
+               (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) esc))))
           (t (push-json-script-loop s (fx+ i 1) n run-start sb))))))
 
   ;; Validate strict RFC 8259 JSON and escape <, >, &, U+2028, U+2029 for script-data safety.
@@ -644,28 +648,21 @@
   ;; otherwise). Attribute escaping strips C0/DEL exactly like html-sanitize-user-id.
   (def- push-plain-attr! ((tag sym) (nm sym) (v str) (sb !strbuf)) -> !strbuf
     (if (and (html-attr-allowed-p nm) (tag-attr-ok-p tag nm v))
-      (let* (((sb1 !strbuf) (strbuf-push-str! sb (attr-lead nm)))
-             ((sb2 !strbuf) (if (uid-attr-p tag nm) (strbuf-push-str! sb1 "u-") sb1))
-             ((sb3 !strbuf) (strbuf-push-html-attr! sb2 v)))
-        (strbuf-push-byte! sb3 34))
+      (let (((sb1 !strbuf) (strbuf-push-str! sb (attr-lead nm))))
+        (strbuf-push-byte! (strbuf-push-html-attr! (if (uid-attr-p tag nm) (strbuf-push-str! sb1 "u-") sb1) v) 34))
       sb))
 
   ;; Emit an AUrl: URL attribute allowed on tag, html-safe-url validation, then attribute escaping (or nothing).
   (def- push-url-attr! ((tag sym) (nm sym) (u str) (sb !strbuf)) -> !strbuf
     (if (and (html-url-attr-p nm) (tag-attr-ok-p tag nm u))
-      (let* (((sb1 !strbuf) (strbuf-push-str! sb (attr-lead nm)))
-             ((sb2 !strbuf) (strbuf-push-safe-url! sb1 u)))
-        (strbuf-push-byte! sb2 34))
+      (strbuf-push-byte! (strbuf-push-safe-url! (strbuf-push-str! sb (attr-lead nm)) u) 34)
       sb))
 
   ;; Emit a data-/aria- attribute (prefix " data-" or " aria-") with a validated suffix, or nothing.
   (def- push-suffix-attr! ((prefix str) (suf str) (v str) (sb !strbuf)) -> !strbuf
     (if (html-safe-suffix-p suf)
-      (let* (((sb1 !strbuf) (strbuf-push-str! sb prefix))
-             ((sb2 !strbuf) (strbuf-push-str! sb1 suf))
-             ((sb3 !strbuf) (strbuf-push-str! sb2 "=\""))
-             ((sb4 !strbuf) (strbuf-push-html-attr! sb3 v)))
-        (strbuf-push-byte! sb4 34))
+      (let (((sb3 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb prefix) suf) "=\"")))
+        (strbuf-push-byte! (strbuf-push-html-attr! sb3 v) 34))
       sb))
 
   ;; Emit one validated HtmlAttr onto tag into !strbuf (failing closed by dropping disallowed attributes).
@@ -708,9 +705,8 @@
         ((HElem tag attrs kids)
          (if (not (html-tag-allowed-p tag))
            sb
-           (let* (((sb1 !strbuf) (strbuf-push-str! sb (tag-open-lit tag)))
-                  ((sb2 !strbuf) (render-attrs! tag attrs sb1))
-                  ((sb4 !strbuf) (strbuf-push-byte! sb2 62)))
+           (let (((sb4 !strbuf) (strbuf-push-byte! (render-attrs! tag attrs (strbuf-push-str! sb (tag-open-lit tag)))
+                                  62)))
              (cond
                ((html-void-tag-p tag) sb4)
                ((html-rcdata-tag-p tag) (strbuf-push-str! (render-rcdata-kids! kids sb4) (tag-close-lit tag)))
@@ -1602,6 +1598,287 @@
   ;; The finished bytes of a stream fragment.
   (def safehtml-fragment-bytes ((f SafeHtmlFragment)) -> str
     (safehtmlfragment-raw f))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6c. Direct Documents (html-dx-render: one !strbuf per document, compiled by exp.mvc.view)
+  ;; ---------------------------------------------------------------------------
+  ;; A direct program is a builder program (section 6b) extended with "!" doctype, "m" K embed kid K, "[" K body "]"
+  ;; repeating body once per frame of kid K, and inline literals: "x" L L text, "s" A L L plain attribute and "S" A L L
+  ;; URL attribute, each followed by its L (two codes, 91 * hi + lo) value bytes. Operands come from frames, never as
+  ;; markup: hole H names strs[H] of the current frame and K names kids[K]. html-dx-render first compiles the program
+  ;; once into a flat plan (validating it; adjacent static markup fused into single literals, attribute rules applied
+  ;; to literal values), then streams every repetition into one buffer. "[" seals a pending start tag; "m" leaves it to
+  ;; the embed, which seals it only when accepted (until the next seal its ">" and attributes are DxIf segments). The
+  ;; output is exactly the in-order fold of the builder operations from html-builder-new; a malformed program (an out
+  ;; of range operand, even of an ignored attribute), one the fold would drop (depth 128, an element inside RCDATA),
+  ;; 128 nested "[", or a "c" right after an embed on a pending void tag, seals the empty document.
+
+  ;; One repetition's operands: operand strings and nested kids.
+  (struct DxFrame (strs (vec str)) (kids (vec DxKid)))
+
+  ;; A kid: the frames of a repeated body (0 or 1 for conditionals) or a pre-sealed document to embed.
+  (data DxKid (DxRep (frames (list DxFrame))) (DxDoc (doc SafeHtml)))
+
+  ;; Construct a frame (operand data only, so constructing one never mints markup).
+  (def html-dx-frame ((strs (vec str)) (kids (vec DxKid))) -> DxFrame (make-dxframe strs kids))
+
+  ;; A plan segment; res is the static close reservation after it. DxRepeat skips skip segments when it has no frames
+  ;; and otherwise first merges its block's deepest nesting and flags (2 form, 4 interactive: read only when sealing);
+  ;; the doc root flag (1), which doctype and embeds read, is set in order by DxFlag. DxIf emits s only while no
+  ;; embed has sealed the pending start tag (flag 16, cleared by its seal: seal t); DxAttr op 0 only checks operands.
+  (data DxSeg
+    (DxLit (s str) (res i64))
+    (DxText (h i64) (res i64))
+    (DxAttr (op i64) (tag sym) (nm (? sym)) (x i64) (y i64) (res i64))
+    (DxRepeat (k i64) (skip i64) (maxd i64) (flags i64))
+    (DxEnd)
+    (DxEmbed (k i64) (pend bool) (st (list sym)) (d i64) (res i64))
+    (DxIf (s str) (res i64) (seal bool))
+    (DxDoctype (res i64))
+    (DxFlag (f i64)))
+
+  ;; Plan compiler state of one block: static stack, pending flag, depth and reservation, pending literal pieces and
+  ;; segments (both newest first), segment count, and the block's deepest nesting and flags (16: embed on pending tag).
+  (struct DxPc (st (list sym)) (pend bool) (d i64) (res i64) (lit (list str)) (segs (list DxSeg)) (n i64) (maxd i64)
+    (flags i64))
+
+  ;; Open repeat: resume index of its body, frames still to run and the enclosing frame.
+  (struct DxCtl (body i64) (rest (list DxFrame)) (outer DxFrame))
+
+  ;; The empty document sealed for an overflowed or malformed direct program.
+  (def- dx-empty () -> SafeHtml (make-safehtml "" nil 1 0 nil nil nil nil nil nil))
+
+  ;; c with literal markup piece s.
+  (def- pc-lit ((c DxPc) (s str)) -> DxPc (dxpc-with-lit c (cons s (dxpc-lit c))))
+
+  ;; c with its pending literal flushed into a segment.
+  (def- pc-flush ((c DxPc)) -> DxPc
+    (if (null (dxpc-lit c)) c
+      (make-dxpc (dxpc-st c) (dxpc-pend c) (dxpc-d c) (dxpc-res c) nil
+        (cons (DxLit (bytes-concat (reverse (dxpc-lit c))) (dxpc-res c)) (dxpc-segs c)) (fx+ (dxpc-n c) 1) (dxpc-maxd c)
+        (dxpc-flags c))))
+
+  ;; c with segment g appended after its flushed literal.
+  (def- pc-seg ((c DxPc) (g DxSeg)) -> DxPc
+    (let ((f (pc-flush c))) (dxpc-with-n (dxpc-with-segs f (cons g (dxpc-segs f))) (fx+ (dxpc-n f) 1))))
+
+  ;; Seal a pending start tag exactly like shb-seal (its ">" a DxIf after an embed planned on it).
+  (def- pc-seal ((c DxPc)) -> DxPc
+    (if (not (dxpc-pend c)) c
+      (let* ((st (dxpc-st c)) (void (html-void-tag-p (car st)))
+             (c1 (if (fx= (fxand (dxpc-flags c) 16) 0) (pc-lit c ">") (pc-seg c (DxIf ">" (fx- (dxpc-res c) 1) t)))))
+        (make-dxpc (if void (cdr st) st) nil (if void (fx- (dxpc-d c) 1) (dxpc-d c)) (fx- (dxpc-res c) 1) (dxpc-lit c1)
+          (dxpc-segs c1) (dxpc-n c1) (dxpc-maxd c) (fxand (dxpc-flags c) -17)))))
+
+  ;; Open tag code tc exactly like html-sb-open from a sealed state; nil where the fold would drop it.
+  (def- pc-open ((c DxPc) (tc i64)) -> (? DxPc)
+    (let ((tag (tag-of-code tc)) (d (fx+ (dxpc-d c) 1)))
+      (if (or (null tag) (rcdata-top-p (dxpc-st c)) (fx>= (dxpc-d c) 128)) nil
+        (let ((lit (tag-open-lit-code tc))
+              (f (cond ((eq tag 'form) 2) ((or (eq tag 'a) (eq tag 'button)) 4) (t 0))))
+          (make-dxpc (cons tag (dxpc-st c)) t d (fx+ (dxpc-res c) (fx+ (if (html-void-tag-p tag) 0 (fx+ 2 (len lit))) 1))
+            (cons lit (dxpc-lit c)) (dxpc-segs c) (dxpc-n c) (if (fx> d (dxpc-maxd c)) d (dxpc-maxd c))
+            (fxor (dxpc-flags c) f))))))
+
+  ;; Close the innermost element exactly like html-sb-close (only sealing a pending void tag).
+  (def- pc-close ((c DxPc)) -> DxPc
+    (if (and (dxpc-pend c) (html-void-tag-p (car (dxpc-st c)))) (pc-seal c)
+      (let ((c1 (pc-seal c)))
+        (if (null (dxpc-st c1)) c1
+          (let ((lit (tag-close-lit (car (dxpc-st c1)))))
+            (make-dxpc (cdr (dxpc-st c1)) nil (fx- (dxpc-d c1) 1) (fx- (dxpc-res c1) (len lit)) (cons lit (dxpc-lit c1))
+              (dxpc-segs c1) (dxpc-n c1) (dxpc-maxd c1) (dxpc-flags c1)))))))
+
+  ;; Length of the inline literal whose two length codes start at j (-1 when malformed or past the program).
+  (def- dx-lit-len ((prog str) (j i64)) -> i64
+    (let ((hi (code-at prog j)) (lo (code-at prog (fx+ j 1))))
+      (if (or (fx< hi 0) (fx< lo 0)) -1
+        (let ((n (fx+ (fx* 91 hi) lo))) (if (fx> (fx+ (fx+ j 2) n) (len prog)) -1 n)))))
+
+  ;; Plan an attribute (operands only checked without a pending tag); an inline value joins the literal (or a DxIf).
+  (def- pc-attr ((prog str) (i i64) (op i64) (c DxPc)) -> (? (pair DxPc i64))
+    (let* ((inl (or (fx= op 115) (fx= op 83))) (named (or inl (fx= op 97) (fx= op 117)))
+           (nm (if named (attr-of-code (code-at prog (fx+ i 1))) nil))
+           (x (if named -1 (code-at prog (fx+ i 1)))) (n (if inl (dx-lit-len prog (fx+ i 2)) 0))
+           (y (if inl 0 (code-at prog (fx+ i 2)))) (next (if inl (fx+ (fx+ i 4) n) (fx+ i 3))))
+      (cond
+        ((or (and named (null nm)) (and (not named) (fx< x 0)) (fx< y 0) (fx< n 0)) nil)
+        ((not (dxpc-pend c)) (cons (if inl c (pc-seg c (DxAttr 0 'html nil x y (dxpc-res c)))) next))
+        (inl (let* ((v (sub prog (fx+ i 4) next)) ((sb !strbuf) (strbuf-new (fx+ 16 (fx* 6 n))))
+                    (lit (strbuf-to-str (push-prog-attr! (if (fx= op 115) 97 117) (car (dxpc-st c)) nm "" v sb))))
+               (cons (if (fx= (fxand (dxpc-flags c) 16) 0) (pc-lit c lit) (pc-seg c (DxIf lit (dxpc-res c) nil))) next)))
+        (t (cons (pc-seg c (DxAttr op (car (dxpc-st c)) nm x y (dxpc-res c))) next)))))
+
+  ;; Plan one operation at i of block state c in rd nested repeats: (state . next offset), or nil when malformed.
+  (def- pc-op ((prog str) (i i64) (c DxPc) (rd i64)) -> (? (pair DxPc i64))
+    (let ((op (byte prog i)))
+      (cond
+        ((or (fx= op 97) (fx= op 117) (fx= op 100) (fx= op 114) (fx= op 115) (fx= op 83)) (pc-attr prog i op c))
+        ((fx= op 101) (cons (pc-seal c) (fx+ i 1)))
+        ((fx= op 99)
+         (if (and (dxpc-pend c) (fx> (fxand (dxpc-flags c) 16) 0) (html-void-tag-p (car (dxpc-st c)))) nil (cons (pc-close c) (fx+ i 1))))
+        ((fx= op 111)
+         (let* ((tag (tag-of-code (code-at prog (fx+ i 1)))) (c1 (pc-open (pc-seal c) (code-at prog (fx+ i 1)))))
+           (cond ((null c1) nil)
+                 ((or (eq tag 'html) (eq tag 'head) (eq tag 'body)) (cons (pc-seg c1 (DxFlag 1)) (fx+ i 2)))
+                 (t (cons c1 (fx+ i 2))))))
+        ((or (fx= op 116) (fx= op 120))
+         (let* ((c1 (pc-seal c)) (h (code-at prog (fx+ i 1))) (n (if (fx= op 120) (dx-lit-len prog (fx+ i 1)) 0)))
+           (cond
+             ((or (fx< h 0) (fx< n 0) (and (fx>= (dxpc-d c1) 128) (not (rcdata-top-p (dxpc-st c1))))) nil)
+             ((fx= op 116) (cons (pc-seg c1 (DxText h (dxpc-res c1))) (fx+ i 2)))
+             (t (cons (pc-lit c1 (html-escape-text (sub prog (fx+ i 3) (fx+ (fx+ i 3) n)))) (fx+ (fx+ i 3) n))))))
+        ((fx= op 33)
+         (cons (if (or (dxpc-pend c) (pairp (dxpc-st c))) c (pc-seg c (DxDoctype (dxpc-res c)))) (fx+ i 1)))
+        ((fx= op 109)
+         (let ((k (code-at prog (fx+ i 1))) (c1 (pc-seal c)) (p (dxpc-pend c)))
+           (if (fx< k 0) nil
+             (cons (pc-seg (if p (dxpc-with-flags c (fxor (dxpc-flags c) 16)) c1) (DxEmbed k p (dxpc-st c1) (dxpc-d c1) (dxpc-res c1))) (fx+ i 2)))))
+        ((fx= op 91) (pc-repeat prog i (pc-flush (pc-seal c)) rd))
+        (t nil))))
+
+  ;; Plan "[" K body "]" at i in rd nested repeats (at most 128): a balanced body becomes DxRepeat, segments and DxEnd.
+  (def- pc-repeat ((prog str) (i i64) (c DxPc) (rd i64)) -> (? (pair DxPc i64))
+    (let ((k (code-at prog (fx+ i 1)))
+          (b (if (fx>= rd 128) nil (pc-block prog (fx+ i 2) (make-dxpc (dxpc-st c) nil (dxpc-d c) (dxpc-res c) nil nil 0 0 0) (fx+ rd 1)))))
+      (if (or (fx< k 0) (null b)) nil
+        (let* ((bc (car b)) (bf (pc-seal bc)) (j (cdr b)))
+          (if (or (fx>= j (len prog)) (not (fx= (byte prog j) 93)) (dxpc-pend bc) (not (equal (dxpc-st bc) (dxpc-st c)))) nil
+            (let ((body (pc-flush bf)))
+              (cons (make-dxpc (dxpc-st c) nil (dxpc-d c) (dxpc-res c) nil
+                      (cons (DxEnd) (append (dxpc-segs body)
+                                      (list (DxRepeat k (fx+ (dxpc-n body) 2) (dxpc-maxd body) (dxpc-flags body)))
+                                      (dxpc-segs c)))
+                      (fx+ (dxpc-n c) (fx+ (dxpc-n body) 2)) (dxpc-maxd c) (dxpc-flags c))
+                (fx+ j 1))))))))
+
+  ;; Plan operations from i until "]" or the end: (state . offset of the "]" or end), or nil.
+  (def- pc-block ((prog str) (i i64) (c DxPc) (rd i64)) -> (? (pair DxPc i64))
+    (if (or (fx>= i (len prog)) (fx= (byte prog i) 93)) (cons c i)
+      (let ((r (pc-op prog i c rd))) (if (null r) nil (pc-block prog (cdr r) (car r) rd)))))
+
+  ;; Close every element still open at the end of a top-level plan (their close tags are reserved).
+  (def- pc-close-all ((c DxPc)) -> DxPc
+    (if (or (dxpc-pend c) (pairp (dxpc-st c))) (pc-close-all (pc-close c)) c))
+
+  ;; Operand string h of fr, or nil.
+  (def- dx-str ((fr DxFrame) (h i64)) -> (? str)
+    (let ((v (dxframe-strs fr))) (if (fx< h (len v)) (at v h) nil)))
+
+  ;; Kid k of fr, or nil.
+  (def- dx-kid ((fr DxFrame) (k i64)) -> (? DxKid)
+    (let ((v (dxframe-kids fr))) (if (fx< k (len v)) (at v k) nil)))
+
+  ;; Open <form> (2) and <a>/<button> (4) elements on st, as counts (form . interactive).
+  (def- dx-open-counts ((st (list sym)) (f i64) (a i64)) -> (pair i64 i64)
+    (cond ((null st) (cons f a)) ((eq (car st) 'form) (dx-open-counts (cdr st) (fx+ f 1) a))
+          ((or (eq (car st) 'a) (eq (car st) 'button)) (dx-open-counts (cdr st) f (fx+ a 1)))
+          (t (dx-open-counts (cdr st) f a))))
+
+  ;; The builder metadata equivalent to the execution state at static stack st.
+  (def- dx-meta ((st (list sym)) (maxd i64) (flags i64) (ids (list str))) -> ShbMeta
+    (let ((oc (dx-open-counts st 0 0)))
+      (make-shbmeta (HTML-MAX-BUILDER-BYTES) nil maxd (not (fx= (fxand flags 1) 0)) (car oc) (cdr oc)
+        (not (fx= (fxand flags 2) 0)) (not (fx= (fxand flags 4) 0)) ids (not (fx= (fxand flags 8) 0)) nil)))
+
+  ;; Execution flags of builder metadata m.
+  (def- dx-flags ((m ShbMeta)) -> i64
+    (fxor (fxor (if (shbmeta-has-doc-root m) 1 0) (if (shbmeta-contains-form m) 2 0))
+          (fxor (if (shbmeta-contains-interactive m) 4 0) (if (shbmeta-has-live-root m) 8 0))))
+
+  ;; Bytes a direct document buffer holds before it is flushed into a chunk, so every allocation stays small until the
+  ;; single exact-size concatenation that seals the document.
+  (def- DX-CHUNK-BYTES () -> i64 3072)
+
+  ;; Continue at i when total + reserved bytes stay within the cap (HTML-MAX-BUILDER-BYTES, inlined), else seal the
+  ;; empty document; a full buffer is flushed into the chunk list first.
+  (defmacro dx-next (res i fr2 ctl2 maxd2 flags2 ids2 sb2)
+    `(let* (((sb# !strbuf) ,sb2) (n# (strbuf-len sb#)))
+       (cond
+         ((fx> (fx+ (fx+ tot n#) ,res) 16777216) (dx-empty))
+         ((fx< n# (DX-CHUNK-BYTES)) (dx-exec plan ,i ,fr2 ,ctl2 ,maxd2 ,flags2 ,ids2 cs tot sb#))
+         (t (dx-exec plan ,i ,fr2 ,ctl2 ,maxd2 ,flags2 ,ids2 (cons (strbuf-to-str sb#) cs) (fx+ tot n#) (strbuf-new 4096))))))
+
+  ;; Append an embedded document's bytes: a small one is copied into the buffer, a large one becomes its own chunk
+  ;; (after the flushed buffer) with no copy.
+  (def- dx-push-doc ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
+                     (cs (list str)) (tot i64) (raw str) (sb !strbuf)) -> SafeHtml
+    (if (fx< (len raw) 1024) (dx-exec plan i fr ctl maxd flags ids cs tot (strbuf-push-str! sb raw))
+      (let ((n (strbuf-len sb)))
+        (dx-exec plan i fr ctl maxd flags ids (cons raw (cons (strbuf-to-str sb) cs)) (fx+ tot (fx+ n (len raw)))
+          (strbuf-new 4096)))))
+
+  ;; Embed kid doc with html-sb-embed's exact refusal and merge rules at the segment's post-seal static state; only an
+  ;; accepted embed seals a start tag still pending at run time (its ">" moving from the reservation into the output).
+  (def- dx-embed ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
+                  (cs (list str)) (tot i64) (doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64) (sb !strbuf)) -> SafeHtml
+    (let* ((pr (and pend (fx= (fxand flags 16) 0)))
+           (b (make-safehtmlbuilder nil st nil d 0 nil (fx+ (fx+ tot (strbuf-len sb)) (if pr 1 0)) res (dx-meta st maxd flags ids))))
+      (cond
+        ((not (equal (embed-refusal b doc) "")) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb))
+        ((not (shb-fits-p b (len (safehtml-raw doc)))) (dx-empty))
+        (t (let ((m (safehtmlbuilder-meta (shb-embed-apply b doc))))
+             (dx-push-doc plan (fx+ i 1) fr ctl (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) cs
+               tot (safehtml-raw doc) (if pr (strbuf-push-byte! sb 62) sb)))))))
+
+  ;; Enter a repeat at i: merge its block metadata and run its body once per frame (skipping it without frames).
+  (defmacro dx-repeat-step (k skip bmaxd bflags)
+    `(match (dx-kid fr ,k)
+       ((DxRep frames)
+        (if (null frames) (dx-exec plan (fx+ i ,skip) fr ctl maxd flags ids cs tot sb)
+          (dx-exec plan (fx+ i 1) (car frames) (cons (make-dxctl (fx+ i 1) (cdr frames) fr) ctl)
+            (if (fx> ,bmaxd maxd) ,bmaxd maxd) (fxor flags ,bflags) ids cs tot sb)))
+       (_ (dx-empty))))
+
+  ;; Leave a repeat body: the next frame reruns it, otherwise the enclosing frame resumes.
+  (defmacro dx-end-step ()
+    `(if (null ctl) (dx-empty)
+       (let* ((c (car ctl)) (rest (dxctl-rest c)))
+         (if (pairp rest)
+           (dx-exec plan (dxctl-body c) (car rest) (cons (make-dxctl (dxctl-body c) (cdr rest) (dxctl-outer c)) (cdr ctl))
+             maxd flags ids cs tot sb)
+           (dx-exec plan (fx+ i 1) (dxctl-outer c) (cdr ctl) maxd flags ids cs tot sb)))))
+
+  ;; Stream the plan from segment i (one self tail-recursive loop; repeats keep an explicit control stack) into sb
+  ;; after the flushed chunks cs (newest first, tot bytes).
+  (def- dx-exec ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
+                 (cs (list str)) (tot i64) (sb !strbuf)) -> SafeHtml
+    (if (fx>= i (len plan))
+      (if (pairp ctl) (dx-empty)
+        (make-safehtml (if (null cs) (strbuf-to-str sb) (bytes-concat (reverse (cons (strbuf-to-str sb) cs)))) nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
+          (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0))))
+      (match (at plan i)
+        ((DxLit s res) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s)))
+        ((DxText h res)
+         (let ((v (dx-str fr h)))
+           (if (null v) (dx-empty) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-html-text! sb v)))))
+        ((DxAttr op tag nm x y res)
+         (let ((xv (if (fx< x 0) "" (dx-str fr x))) (yv (dx-str fr y)))
+           (cond ((or (null xv) (null yv)) (dx-empty))
+                 ((or (fx= op 0) (fx> (fxand flags 16) 0)) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb))
+                 (t (dx-next res (fx+ i 1) fr ctl maxd flags ids (push-prog-attr! op tag nm xv yv sb))))))
+        ((DxIf s res seal)
+         (if (fx= (fxand flags 16) 0) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s))
+           (dx-exec plan (fx+ i 1) fr ctl maxd (if seal (fxand flags -17) flags) ids cs tot sb)))
+        ((DxRepeat k skip bmaxd bflags) (dx-repeat-step k skip bmaxd bflags))
+        ((DxEnd) (dx-end-step))
+        ((DxFlag f) (dx-exec plan (fx+ i 1) fr ctl maxd (fxor flags f) ids cs tot sb))
+        ((DxEmbed k pend st d res)
+         (match (dx-kid fr k)
+           ((DxDoc doc) (dx-embed plan i fr ctl maxd flags ids cs tot doc pend st d res sb))
+           (_ (dx-empty))))
+        ((DxDoctype res)
+         (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0))) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb)
+           (dx-next res (fx+ i 1) fr ctl maxd (fxor flags 1) ids (strbuf-push-str! sb "<!doctype html>")))))))
+
+  ;; Render direct program prog over root frame fr into a sealed document of at most HTML-MAX-BUILDER-BYTES bytes
+  ;; (see section 6c); cap-hint (at most 4096) pre-sizes the output buffer.
+  (def html-dx-render ((prog str) (fr DxFrame) (cap-hint i64)) -> SafeHtml
+    (let ((b (pc-block prog 0 (make-dxpc nil nil 0 0 nil nil 0 0 0) 0)))
+      (if (or (null b) (fx< (cdr b) (len prog))) (dx-empty)
+        (let ((c (pc-flush (pc-close-all (car b)))))
+          (dx-exec (apply vec (reverse (dxpc-segs c))) 0 fr nil (dxpc-maxd c) (dxpc-flags c) nil nil 0
+            (strbuf-new (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Direct-Streaming Auto-Escaped Table Page

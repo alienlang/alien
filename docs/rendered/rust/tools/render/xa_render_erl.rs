@@ -399,7 +399,7 @@ pub fn xar_erl_cap_atom(s: Val, max_len: Val) -> Val {
 /// Render an Alien symbol as a bare Erlang atom when valid, or a single-quoted Erlang atom otherwise,
 /// capping BEAM UTF-8 atom length safely below BEAM's 255-byte limit.
 pub fn xar_erl_atom_lit(raw: Val, kw: Val) -> Val {
-    let r = xar_erl_cap_atom(raw, 240);
+    let r = xar_erl_cap_atom(xar_t18_erl_symbol_spelling(raw), 240);
     if al_truthy(&(xar_erl_bare_atom_p(r, kw))) {
         r
     } else {
@@ -1820,7 +1820,9 @@ pub fn xar_erl_cond(expr: Val, env: Val, stbl: Val) -> Val {
     let local = (!xar_erl_env_rmap(env).get(hn).is_none());
     let args = (if pairp(expr) { tail(expr) } else { None });
     let n = xar_proper_list_len(args);
-    if ((!al_truthy(&(local))) && (hn == "not") && (n == 1)) {
+    if al_truthy(&(xar_t18_predicate_p(expr))) {
+        xar_erl_expr(expr, env, stbl, None, 0)
+    } else if ((!al_truthy(&(local))) && (hn == "not") && (n == 1)) {
         let (s, u1) = xar_erl_cond(head(args), env, stbl);
         (concat("(not ", s, ")"), u1)
     } else if ((!al_truthy(&(local))) && al_truthy(&(xar_str_eq2(hn, "and", "or"))) && (n >= 2)) {
@@ -2666,7 +2668,9 @@ pub fn xar_erl_render_spawn(args: Val, env: Val, stbl: Val) -> Val {
 pub fn xar_erl_expr(expr: Val, env: Val, stbl: Val, in_seq: Val, lvl: Val) -> Val {
     let kw = xar_erl_env_kw(env);
     let u = xar_erl_env_used(env);
-    if expr.is_none() {
+    if al_truthy(&(xar_t18_marker_p(expr))) {
+        (xar_t18_expr(expr, env, stbl, "erl"), u)
+    } else if expr.is_none() {
         ("nil", u)
     } else if (al_eq(expr, true) && xar_erl_env_rmap(env).get("t").is_none()) {
         ("true", u)

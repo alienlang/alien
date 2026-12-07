@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 160 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 161 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2837,8 +2837,37 @@ function xarFixPascalCollisions(stbl) {
 function xarStripBang(s) {
   if (((al_len(s) > 1n) && (al_at(s, 0n) === 33n))) {
     return [true, al_sub(s, 1n, al_len(s))];
+  } else if (al_truthy(xarT18cBorHeadP(s))) {
+    return [null, al_sub(s, 1n, al_len(s))];
   } else {
     return [null, s];
   }
+}
+
+/** True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow). */
+/** @returns {boolean} */
+function xarT18cBorHeadP(s) {
+  return (
+    stringp(s) &&
+    (
+      al_equal(s, "&vec") ||
+      (
+        al_equal(s, "&map") ||
+        (
+          al_equal(s, "&record") ||
+          (
+            al_equal(s, "&strbuf") ||
+            (
+              al_equal(s, "&i64-vec") ||
+              (
+                al_equal(s, "&f64-vec") ||
+                (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 

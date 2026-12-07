@@ -3374,12 +3374,12 @@ func xaeModPatEval(pat any, headp any, env any, pvars any) any {
 	if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
 		return alCons(pat, pvars)
 	} else {
-		return xaeModSubpatEval(pat, headp, env, pvars)
+		return xaeModSubpatEval(pat, headp, env, pvars, pvars)
 	}
 }
 
-// Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included).
-func xaeModSubpatEval(pat any, headp any, env any, pvars any) any {
+// Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included) while keeping enclosing `base-lex` for record defaults.
+func xaeModSubpatEval(pat any, headp any, env any, pvars any, baseLex any) any {
 	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
 		return alCons(pat, pvars)
 	} else if symbolp(pat) {
@@ -3405,9 +3405,16 @@ func xaeModSubpatEval(pat any, headp any, env any, pvars any) any {
 				return alCons(pat, pvars)
 			} else if (!alTruthy(xaeProperListP(alTail(pat)))) {
 				return xaeRaise(func() any { if alEqual(hn, "or") { return "match: invalid or pattern" }; return "match: invalid pattern list" }())
+			} else if (alEqual(hn, ":") && pairp(alTail(pat)) && pairp(alTail(alTail(pat)))) {
+				r1 := xaeModSubpatEval(alHead(alTail(pat)), nil, env, pvars, baseLex)
+				nt := xaeModRwType(nth(2, pat), xaeModEnvTpset(env), env)
+				return alCons(alCons(hd, alCons(alHead(r1), alCons(nt, alTail(alTail(alTail(pat)))))), alTail(r1))
+			} else if alEqual(hn, "record") {
+				res := xaeT18ModRwRecPat(alTail(pat), baseLex, env, pvars, nil)
+				return alCons(alCons(hd, alHead(res)), alTail(res))
 			} else {
 				nhd := func() any { if (alEqual(hn, "cons") || alEqual(hn, "vec") || alEqual(hn, "list") || alEqual(hn, "or")) { return hd }; return xaeModRwSym(hd, map[any]any{}, nil, env) }()
-				res := xaeModPatList(alTail(pat), env, pvars, nil)
+				res := xaeModPatList(alTail(pat), env, pvars, baseLex, nil)
 				return alCons(alCons(nhd, alHead(res)), alTail(res))
 			}
 		}
@@ -3415,12 +3422,12 @@ func xaeModSubpatEval(pat any, headp any, env any, pvars any) any {
 }
 
 // Rewrites a list of sub-patterns left-to-right, threading accumulated pattern variable bindings.
-func xaeModPatList(xs any, env any, pvars any, acc any) any {
+func xaeModPatList(xs any, env any, pvars any, baseLex any, acc any) any {
 	if (xs == nil) {
 		return alCons(reverse(acc), pvars)
 	} else {
-		r1 := xaeModSubpatEval(alHead(xs), nil, env, pvars)
-		return xaeModPatList(alTail(xs), env, alTail(r1), alCons(alHead(r1), acc))
+		r1 := xaeModSubpatEval(alHead(xs), nil, env, pvars, baseLex)
+		return xaeModPatList(alTail(xs), env, alTail(r1), baseLex, alCons(alHead(r1), acc))
 	}
 }
 

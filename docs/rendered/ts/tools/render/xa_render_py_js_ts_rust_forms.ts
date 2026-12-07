@@ -1696,11 +1696,7 @@ export function xarRenderDefunEnvEx(form: unknown, isLocal: unknown, isMacro: un
       ? xarStblWithBoundsIn(stblTp0, env0, allTps, allBounds, tpset)
       : stblTp0
   );
-  const stblTp2 = (
-    (al_equal(lang, "rust") && al_truthy(hasAllBounds))
-      ? xarStblWithParamTys(stblTp1, params)
-      : stblTp1
-  );
+  const stblTp2 = xarT18RustFnTypes(lang, rest, hasAllBounds, stblTp1, params);
   const tgenPy0 = xarPyTgen(tvars, bounds, env0, stbl, kw, null);
   const tgenTs0 = xarBrTgen(tvars, bounds, env0, stbl, kw, "ts", null);
   const tgenRs = xarBrTgen(tvars, bounds, env0, stbl, kw, "rust", null);
