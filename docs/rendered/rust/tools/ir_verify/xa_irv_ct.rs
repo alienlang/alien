@@ -400,13 +400,10 @@ pub fn xcb_load(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, signe
         (c1, xct_top())
     } else {
         let orel = xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w);
-        let (s, fx) = xct_rg_read_loop(c1, xct_base_ids(base), orel, None, true);
+        let (s, fx) = xct_rg_read_word(c1, xct_base_ids(base), orel, (if (ix < 0) { w } else { 0 }));
         let v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base));
-        (c1, if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, base, orel)))) {
-            xct_meta_av(v, orel)
-        } else {
-            v
-        })
+        let fv = (if (ix < 0) { xct_fld_load(c1, xct_base_ids(base), orel, w) } else { None });
+        (c1, (if (!fv.is_none()) { fv } else { (if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, base, orel)))) { xct_with_nn(v) } else { v }) }))
     }
 }
 
@@ -497,10 +494,12 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
             }),
             ids
         );
-        let c2 = xct_rg_write_loop(
+        let c2 = xct_heap_store(
             c1,
             ids,
             xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w),
+            (if (ix < 0) { w } else { 0 }),
+            v,
             xct_store_taint(c1, v),
             (if (w == 8) { xct_fx(v) } else { None })
         );
@@ -747,7 +746,10 @@ pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 /// mov/lea/movzx/movsx register forms.
 pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
-    if (op == 1) {
+    if ((op == 1) && (nth(2, ins) == 12) && al_truthy(&(xct_hp_reg_p(xcb_reg(st, 12))))) {
+        let (c2, av) = xct_hp_copy(c, idx);
+        (c2, xcb_set_vn(st, nth(1, ins), av, xcb_fresh(idx)), 0, None)
+    } else if (op == 1) {
         (c, xcb_set_vn(st, nth(1, ins), xcb_reg(st, nth(2, ins)), xcb_vn(st, nth(2, ins))), 0, None)
     } else if (op == 4) {
         (c, xcb_set_vn(st, nth(1, ins), xct_const(nth(2, ins)), xcb_fresh(idx)), 0, None)
@@ -1890,7 +1892,7 @@ pub fn xcb_rounds(c: XaiCfgMap, lbl: String, st: Val, n: i64) -> XaiCfgMap {
     if ((!al_truthy(&(c2.get("mchg")))) &&
         (sv == al_map_get_or(c2, "sver", 0)) &&
         (gs0 == xcb_ser_map(c2.get("gs")))) {
-        c2
+        xct_noret_check(c2, concat("[B] ", lbl), ex)
     } else if (n > 40) {
         map_put(c2, "viol", cons(
             concat("[B] ", lbl, ": interprocedural taint rounds did not converge (fail closed)"),

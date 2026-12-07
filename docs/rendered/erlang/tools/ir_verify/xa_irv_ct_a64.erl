@@ -595,11 +595,11 @@ xca_ubfx(A, W) ->
     xct_with_nn(R).
 
 %% Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
-%% than 60 bits is a fixnum.
+%% than 61 bits is a fixnum (a signed 61-bit field spans exactly the fixnum range).
 % -spec xca_sext(any(), integer(), integer()) -> any().
 xca_sext(A, Immr, Imms) ->
     W = al_wrap((al_wrap((Imms - Immr)) + 1)),
-    Fx = ((Imms >= Immr) andalso (W =< 60)),
+    Fx = ((Imms >= Immr) andalso (W =< 61)),
     case (Immr =:= 0) of
         true ->
             M = case (W >= 16) of
@@ -744,7 +744,11 @@ xca_step_mov(C, St, Ins, Idx) ->
     S = al_nth(2, Ins),
     case (D =:= 31) of
         true -> {values, C, xcb_set(St, 31, xcb_reg(St, S)), 0, nil};
-        false -> {values, C, xcb_set_vn(St, D, xcb_reg(St, S), xcb_vn(St, S)), 0, nil}
+        false -> case ((S =:= 27) andalso al_truthy(xct_hp_reg_p(xcb_reg(St, 27)))) of
+            true -> {values, C2, Av} = xct_hp_copy(C, Idx),
+            {values, C2, xcb_set_vn(St, D, Av, xcb_fresh(Idx)), 0, nil};
+            false -> {values, C, xcb_set_vn(St, D, xcb_reg(St, S), xcb_vn(St, S)), 0, nil}
+        end
     end.
 
 %% cmp/cmn/tst (register, shifted, immediate, sp, bitmask) and ccmp: flags only. The compare (asr (lsl x 3) 3)
