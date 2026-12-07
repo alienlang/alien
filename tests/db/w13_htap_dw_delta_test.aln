@@ -18,6 +18,8 @@
 (import dw.plan :as p)
 (import dw.db_bridge :as dwb)
 (import dw.aql :as da)
+(import dw.format :as fmt)
+(import dw.htap_delta :as dd)
 
 ;; Assert a boolean invariant with a case-specific diagnostic.
 (def- check ((ok bool) (label str)) -> bool
@@ -292,11 +294,75 @@
          (check (r/err-p (hd/htap-delta-apply-wal (hd/htapwalresult-session r-full) 1 wal1 wal-replay-adapter))
                 "stale WAL replay must fail closed"))))
 
+;; Verify every stripe of a DwTable snapshot passes ALNDW1 dw-stripe-validate.
+(def- validate-all-stripes ((sc s/DwSchema) (ss (pvec c/DwStripe)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (check (r/ok-p (fmt/dw-stripe-validate sc (pvec-ref ss i))) "ALNDW1 stripe validation")
+         (validate-all-stripes sc ss (fx+ i 1) n))))
+
+;; Generate n sequential insert ops with bounded or unique region strings and periodic NULL amounts.
+(def- make-bulk-inserts ((i i64) (end i64) (uniq bool) (acc (list st/TxnOp))) -> (list st/TxnOp)
+  (if (fx>= i end)
+    (reverse acc)
+    (let ((amt (if (fx= (fxmod i 19) 0) (dt/DbNull) (dt/DbInt i)))
+          (reg (if uniq (cat "uniq-" (str i)) (cat "reg-" (str (fxmod i 16))))))
+      (make-bulk-inserts (fx+ i 1) end uniq
+        (cons (st/TxnPut 1 i (order-row i reg (fxmod i 8) amt 1.0)) acc)))))
+
+;; Verify ALNDW1 stripe validity, pure-insert base-stripes preservation, and prefix chunk sharing across StrDict/StrView.
+(def- test-alndw1-suppression-validity () -> bool
+  (let* ((sc (orders-schema))
+         (e0 (db-ok (st/db-create-table (st/db-empty-snap "w13-alndw1-0001!") sc)))
+         (base (db-ok (st/db-snap-bulk-put-rows e0 1
+                        (vec (order-row 1 "alpha" 0 (dt/DbInt 10) 1.0)
+                             (order-row 2 "beta" 1 (dt/DbInt 20) 2.0)
+                             (order-row 3 "gamma" 2 (dt/DbInt 30) 3.0)
+                             (order-row 4 "delta" 3 (dt/DbInt 40) 4.0)))))
+         (s0 (dw-ok (hd/htap-delta-open-opts base sc 8 t)))
+         ;; Pure insert batch (including fresh PK and non-existent PK delete) must leave base-stripes eq to s0.
+         (bs0 (dd/dwdeltatable-base-stripes (hd/htap-delta-table s0)))
+         (s-ins (dw-ok (hd/htap-delta-apply-batch s0 1 5
+                         (list (st/TxnPut 1 5 (order-row 5 "eps" 4 (dt/DbInt 50) 5.0))
+                               (st/TxnDel 1 999999)))))
+         (bs-ins (dd/dwdeltatable-base-stripes (hd/htap-delta-table s-ins)))
+         ;; Delete 2 of 4 base rows so old dict len (4) > surviving rows (2): must compact dict for ALNDW1 validity.
+         (s1 (dw-ok (hd/htap-delta-apply-batch s-ins 2 10 (list (st/TxnDel 1 2) (st/TxnDel 1 3)))))
+         ;; Insert 4,200 bounded-dict rows (3 chunks: 2048 + 2048 + 104); deleting from chunk 1 keeps chunk 0 eq.
+         (s2 (dw-ok (hd/htap-delta-apply-batch s1 3 20 (make-bulk-inserts 100 4300 nil nil))))
+         (ds2 (dd/dwdeltatable-delta-stripes (hd/htap-delta-table s2)))
+         (ch0-before (pvec-ref (c/dwstripe-chunks (pvec-ref ds2 (fx- (pvec-len ds2) 1))) 0))
+         (s3 (dw-ok (hd/htap-delta-apply-batch s2 4 30 (list (st/TxnDel 1 2200)))))
+         (ds3 (dd/dwdeltatable-delta-stripes (hd/htap-delta-table s3)))
+         (ch0-after (pvec-ref (c/dwstripe-chunks (pvec-ref ds3 (fx- (pvec-len ds3) 1))) 0))
+         ;; Insert 2,100 unique-dict rows, then delete from chunk 0 (triggers combined dict compaction + grid rechunk).
+         (s4 (dw-ok (hd/htap-delta-apply-batch s3 5 40 (make-bulk-inserts 5000 7100 t nil))))
+         (s5 (dw-ok (hd/htap-delta-apply-batch s4 6 50 (list (st/TxnDel 1 5005)))))
+         ;; StrView multi-chunk suppression check (ensures bulk byte-slice rechunk preserves offsets and values).
+         (sv0 (dw-ok (hd/htap-delta-open-opts base sc 8 nil)))
+         (sv1 (dw-ok (hd/htap-delta-apply-batch sv0 1 10 (make-bulk-inserts 100 2300 t nil))))
+         (sv2 (dw-ok (hd/htap-delta-apply-batch sv1 2 20 (list (st/TxnDel 1 105) (st/TxnDel 1 150)))))
+         (t1 (hd/htap-delta-query-snapshot s1))
+         (t3 (hd/htap-delta-query-snapshot s3))
+         (t5 (hd/htap-delta-query-snapshot s5))
+         (tv2 (hd/htap-delta-query-snapshot sv2)))
+    (and (check (eq bs0 bs-ins) "pure insert batch must preserve base-stripes identity")
+         (check (eq ch0-before ch0-after) "chunk-1 suppression must preserve untouched chunk 0 by identity")
+         (validate-all-stripes (c/dwtable-schema t1) (c/dwtable-stripes t1) 0 (pvec-len (c/dwtable-stripes t1)))
+         (validate-all-stripes (c/dwtable-schema t3) (c/dwtable-stripes t3) 0 (pvec-len (c/dwtable-stripes t3)))
+         (validate-all-stripes (c/dwtable-schema t5) (c/dwtable-stripes t5) 0 (pvec-len (c/dwtable-stripes t5)))
+         (validate-all-stripes (c/dwtable-schema tv2) (c/dwtable-stripes tv2) 0 (pvec-len (c/dwtable-stripes tv2)))
+         (assert-parity s1 "after base StrDict shrink")
+         (assert-parity s3 "after chunk-1 delta suppression")
+         (assert-parity s5 "after chunk-0 delta dict+grid suppression")
+         (assert-parity sv2 "after StrView multi-chunk delta suppression"))))
+
 ;; Run all Wave 13-4 HTAP DwDeltaTable test suites.
 (def main () -> i64 !io
   (let* ((_ (test-lifecycle-and-parity))
          (_ (test-autocompact-and-strview))
          (_ (test-fencing-and-validation))
-         (_ (test-wal-replay)))
+         (_ (test-wal-replay))
+         (_ (test-alndw1-suppression-validity)))
     (print "PASS: w13_htap_dw_delta_test (lifecycle, parity, DwStrDict, compaction, fencing, ADBW WAL)\n")
     0))
