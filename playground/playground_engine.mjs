@@ -597,82 +597,64 @@ export async function createPlaygroundEngine({
   }
 
   /**
-   * Quote- and comment-aware single-statement read-only SQL classifier.
-   * Properly skips -- line comments, block comments, and single-quoted string literals ('' escapes)
-   * so semicolons inside literals like SELECT 'a;b' succeed while multi-statements and mutations fail closed.
+   * Quote- and comment-aware single-form read-only AlienQL (AQL) classifier.
+   * Skips `;` line comments and double-quoted string literals (with backslash escapes), verifies balanced
+   * parentheses for exactly ONE top-level S-expression, and allows ONLY read-only verbs
+   * (`query`, `tables`, `render-sql`, `render-ddl`). Multi-form inputs, raw SQL, malformed forms,
+   * and mutations (`insert`, `update`, `delete`) fail closed.
    */
-  function isReadOnlySql(sqlText) {
-    const raw = String(sqlText || "");
+  function isReadOnlyAql(aqlText) {
+    const raw = String(aqlText || "");
     const n = raw.length;
     let i = 0;
-    let firstWord = "";
-    let seenSemi = false;
-    while (i < n) {
-      const ch = raw[i];
-      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-        i++;
-        continue;
+    const skipWsComm = () => {
+      while (i < n) {
+        const ch = raw[i];
+        if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") { i++; continue; }
+        if (ch === ";") {
+          const nl = raw.indexOf("\n", i + 1);
+          i = nl < 0 ? n : nl + 1;
+          continue;
+        }
+        break;
       }
-      if (ch === "-" && raw[i + 1] === "-") {
-        const nl = raw.indexOf("\n", i + 2);
+    };
+    skipWsComm();
+    if (i >= n || raw[i] !== "(") return false;
+    i++; // consume opening '('
+    skipWsComm();
+    const headStart = i;
+    while (i < n && !/[\s()";]/.test(raw[i])) i++;
+    const head = raw.slice(headStart, i).toLowerCase();
+    if (head !== "query" && head !== "tables" && head !== "render-sql" && head !== "render-ddl") {
+      return false;
+    }
+    let depth = 1;
+    while (i < n && depth > 0) {
+      const ch = raw[i];
+      if (ch === ";") {
+        const nl = raw.indexOf("\n", i + 1);
         i = nl < 0 ? n : nl + 1;
         continue;
       }
-      if (ch === "/" && raw[i + 1] === "*") {
-        const end = raw.indexOf("*/", i + 2);
-        if (end < 0) return false; // Unterminated comment fails closed
-        i = end + 2;
-        continue;
-      }
-      if (seenSemi) return false; // Non-comment token after semicolon -> multi-statement rejected
-      if (ch === ";") {
-        seenSemi = true;
-        i++;
-        continue;
-      }
-      if (ch === "'") {
-        if (!firstWord) return false;
-        i++;
-        let closed = false;
-        while (i < n) {
-          if (raw[i] === "'") {
-            if (raw[i + 1] === "'") { i += 2; continue; }
-            closed = true;
-            i++;
-            break;
-          }
-          i++;
-        }
-        if (!closed) return false;
-        continue;
-      }
       if (ch === "\"") {
-        if (!firstWord) return false;
         i++;
         let closed = false;
         while (i < n) {
-          if (raw[i] === "\"") {
-            if (raw[i + 1] === "\"") { i += 2; continue; }
-            closed = true;
-            i++;
-            break;
-          }
+          if (raw[i] === "\\") { i += 2; continue; }
+          if (raw[i] === "\"") { closed = true; i++; break; }
           i++;
         }
         if (!closed) return false;
         continue;
       }
-      if (!firstWord) {
-        let j = i;
-        while (j < n && /[A-Za-z0-9_]/.test(raw[j])) j++;
-        firstWord = raw.slice(i, j).toUpperCase();
-        if (firstWord !== "SELECT" && firstWord !== "SHOW") return false;
-        i = j;
-        continue;
-      }
+      if (ch === "(") depth++;
+      else if (ch === ")") depth--;
       i++;
     }
-    return firstWord === "SELECT" || firstWord === "SHOW";
+    if (depth !== 0) return false;
+    skipWsComm();
+    return i >= n;
   }
 
   function emitDeltaForMutation(method, path, parsed, nowUnix) {
@@ -750,10 +732,10 @@ export async function createPlaygroundEngine({
       const isInternalSession = _internalToken === INTERNAL_SESSION_TOKEN && method === "POST" && path === "/api/auth/session";
       const isMutVerb = method !== "GET" && method !== "HEAD";
       const effectivePayload = bodyBytes ? TD.decode(bodyBytes) : body;
-      const isReadSql = method === "POST" && path === "/api/sql" && isReadOnlySql((() => {
-        try { return JSON.parse(effectivePayload).sql; } catch { return effectivePayload; }
+      const isReadAql = method === "POST" && path === "/api/aql" && isReadOnlyAql((() => {
+        try { return JSON.parse(effectivePayload).aql; } catch { return effectivePayload; }
       })());
-      const requiresWrite = isMutVerb && !isReadSql && !isInternalSession;
+      const requiresWrite = isMutVerb && !isReadAql && !isInternalSession;
 
       // Framed read-only lockout enforced inside dispatch (inspects exact body or bodyBytes payload!)
       if (framedReadOnly && requiresWrite) {
@@ -1086,7 +1068,7 @@ export async function createPlaygroundEngine({
     getFeedCandidates,
     saveMedia,
     getMediaUrl,
-    isReadOnlySql,
+    isReadOnlyAql,
     createPendingConfirmToken,
     consumeConfirmToken,
     executeConfirmedLike,
