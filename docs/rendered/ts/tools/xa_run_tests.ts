@@ -2686,6 +2686,8 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/sat/sat_alien.aln",
     "bench/sat/dlx_alien.aln",
     "bench/sat/maxsat_alien.aln",
+    "bench/specfn/alien_arm.aln",
+    "bench/specfn/run.aln",
     "bench/pcloud/alien_arm.aln",
     "bench/pcloud/run.aln",
     "bench/pgm/alien_arm.aln",
@@ -2858,6 +2860,8 @@ function xrtFmtCheckBenchFiles(): unknown {
 // local
 function xrtFmtCheckTestFiles(): unknown {
   return [
+    "tests/exp_specfn_test.aln",
+    "tests/exp_specfn_edge_test.aln",
     "tests/exp_pcloud_icp_test.aln",
     "tests/exp_pcloud_icp_edge_test.aln",
     "tests/exp_pcloud_scaling_test.aln",
@@ -3386,6 +3390,7 @@ function xrtWave1ExpJobsA(repo: unknown, envS: unknown, wd: unknown): unknown {
 // local
 function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
+    xrtCmdJob("exp-specfn-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["specfn"]), envS, wd, null),
     xrtCmdJob("exp-interp-rbf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]), envS, wd, null),
     xrtCmdJob("exp-tsa-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["tsa"]), envS, wd, null),
     xrtCmdJob("exp-sat-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sat"]), envS, wd, null),
