@@ -1,0 +1,113 @@
+;;; Regressions for lower-Gibbs phase selection and near-singular bonded geometry.
+(import result :as r)
+(import exp.md_potentials :as p)
+(import exp.thermo_eos :as te)
+(import exp.ml.math_pure :as m)
+(import exp.raster_math :as rm)
+
+;; Construct packed numeric fixtures without untyped vector literals.
+(defmacro fv (xs) `(f64-vec-from-list (list ,@xs)))
+
+;; A bad fixture fails loudly rather than making a rejection test pass.
+(def- (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Independent ideal-mixing plus residual chemical potential sum, in units of RT.
+(def- gibbs ((x f64-vec) (ph te/ThermoPhase) (i i64) (acc f64)) -> f64
+  (if (fx= i (len x)) acc
+    (let* ((xi (f64-vec-ref x i)) (lp (f64-vec-ref (te/thermophase-log-phi ph) i)))
+      (gibbs x ph (fx+ i 1) (if (f64> xi 0.0) (f64+ acc (f64* xi (f64+ (m/log xi) lp))) acc)))))
+
+;; A split must have lower G than the stable feed and use stable roots at both daughters.
+(def- physical? ((e te/ThermoEos) (temp f64) (pres f64) (z f64-vec) (f te/ThermoFlash)) -> bool
+  (let* ((x (te/thermoflash-x f)) (y (te/thermoflash-y f)) (beta (te/thermoflash-beta f))
+         (a (te/thermoflash-liquid f)) (b (te/thermoflash-vapor f))
+         (feed (ok (te/thermo-eos-solve e temp pres z 'stable)))
+         (ax (ok (te/thermo-eos-solve e temp pres x 'stable))) (by (ok (te/thermo-eos-solve e temp pres y 'stable)))
+         (g0 (gibbs z feed 0 0.0))
+         (g1 (f64+ (f64* (f64- 1.0 beta) (gibbs x a 0 0.0)) (f64* beta (gibbs y b 0 0.0)))))
+    (and (f64< (rm/f64-abs (f64- (te/thermophase-z a) (te/thermophase-z ax))) 1.0e-13)
+         (f64< (rm/f64-abs (f64- (te/thermophase-z b) (te/thermophase-z by))) 1.0e-13)
+         (if (eq (te/thermoflash-kind f) 'two-phase)
+           (and (f64< g1 g0) (f64> beta 0.0) (f64< beta 1.0) (not (f64> (te/thermophase-z a) (te/thermophase-z b))))
+           (and (eq (te/thermoflash-kind f) 'single) (equal x z) (equal y z) (f64= beta 0.0))))))
+
+;; The original solver converged to a metastable vapor at higher Gibbs energy than feed.
+(def metastable () -> bool
+  (let* ((e (ok (te/thermo-eos 'pr (fv (500.0 4000000.0 0.20 540.0 3500000.0 0.25)) (fv (0.0 0.35 0.35 0.0)))))
+         (z (fv (0.5 0.5))))
+    (match (te/thermo-flash-pt e 350.0 600000.0 z 400)
+      ((r/Err _) nil)
+      ((r/Ok f) (physical? e 350.0 600000.0 z f)))))
+
+;; Both Wilson probes must be considered instead of aborting on the first inconclusive one.
+(def second-probe () -> bool
+  (let* ((e (ok (te/thermo-eos 'pr (fv (190.564 4599200.0 0.01142 305.322 4872200.0 0.0995 425.125 3796000.0 0.2002))
+                 (f64-vec-make 9 0.0))))
+         (z (fv (0.85 0.10 0.05))))
+    (match (te/thermo-flash-pt e 240.0 9000000.0 z 1024)
+      ((r/Err _) nil)
+      ((r/Ok f) (and (eq (te/thermoflash-kind f) 'two-phase) (physical? e 240.0 9000000.0 z f))))))
+
+;; A separate near-critical feed exercises a bounded stability budget.
+(def near-critical-probe () -> bool
+  (let* ((e (ok (te/thermo-eos 'pr (fv (190.564 4599200.0 0.01142 305.322 4872200.0 0.0995
+                                       369.89 4251200.0 0.1521 425.125 3796000.0 0.2002)) (f64-vec-make 16 0.0))))
+         (z (f64-vec-make 4 0.25)))
+    (match (te/thermo-flash-pt e 330.0 4000000.0 z 390)
+      ((r/Err _) nil)
+      ((r/Ok f) (physical? e 330.0 4000000.0 z f)))))
+
+;; Use bonded-only rows to isolate torsion and angle behavior from the pair potential.
+(def- bonded-model ((rc f64) (row i32-vec)) -> p/MdModel
+  (ok (p/md-model rc 1.0 0.0 0.0 0.0 (f64-vec-make 0 0.0) row (fv (0.17 1.03)) (p/md-default-limits))))
+
+;; Non-axis-aligned collinear bonds used to round to a tiny nonzero plane normal.
+(def torsion-collinear () -> bool
+  (let* ((q (fv (0.0 0.0 0.0 0.1 0.2 0.3 0.4 0.8 1.2 0.9 0.7 1.9)))
+         (e (bonded-model 2.0 (i32-vec-from-list (list 0 1 2 3 3)))) (box (f64-vec-make 3 8.0)))
+    (r/err-p (p/md-cell-forces q box e (p/md-default-limits)))))
+
+;; Torsion energy and virial are invariant under scaling; force scales inversely.
+(def- scaled-payload? ((f f64-vec) (ref f64-vec) (s f64) (i i64)) -> bool
+  (or (fx= i (len f))
+      (let* ((x (f64-vec-ref f i)) (y (f64-vec-ref ref i)) (v (if (fx< i 12) (f64* x s) x)))
+        (and (f64< (rm/f64-abs (f64- v y)) 2.0e-14) (scaled-payload? f ref s (fx+ i 1))))))
+
+;; A fourth power of coordinate scale must not enter the plane-degeneracy test.
+(def- scaled-torsion ((q f64-vec) (ref f64-vec) (s f64)) -> bool
+  (let* ((e (bonded-model (f64* 2.0 s) (i32-vec-from-list (list 0 1 2 3 3))))
+         (box (f64-vec-make 3 (f64* 8.0 s))))
+    (match (p/md-cell-forces (f64-vec-scale q s) box e (p/md-default-limits))
+      ((r/Err _) nil)
+      ((r/Ok f) (and (fx= (len f) (len ref)) (scaled-payload? f ref s 0))))))
+
+;; Both supported extreme box scales exercise the same physical torsion.
+(def torsion-scale () -> bool
+  (let* ((q (fv (0.2 0.1 0.2 1.15 0.29 0.43 1.88 1.19 0.74 2.86 0.76 1.49)))
+         (e (bonded-model 2.0 (i32-vec-from-list (list 0 1 2 3 3))))
+         (ref (ok (p/md-cell-forces q (f64-vec-make 3 8.0) e (p/md-default-limits)))))
+    (and (scaled-torsion q ref 1.0e-80) (scaled-torsion q ref 1.0e80))))
+
+;; Reject undefined harmonic-angle directions without rejecting the cosine form.
+(def angle-collinear () -> bool
+  (let* ((q (fv (0.0 0.0 0.0 0.1 0.15 0.25 0.4 0.6 1.0))) (lim (p/md-default-limits))
+         (harm (bonded-model 2.0 (i32-vec-from-list (list 0 1 2 -1 0))))
+         (cosine (bonded-model 2.0 (i32-vec-from-list (list 0 1 2 -1 -1)))) (box (f64-vec-make 3 8.0)))
+    (and (r/err-p (p/md-cell-forces q box harm lim))
+         (r/ok-p (p/md-cell-forces q box cosine lim)))))
+
+;; A quotient rounded to negative zero must not leave an exactly L coordinate in a cell.
+(def wrap-seam () -> bool
+  (match (p/md-distance-squared (fv (-1.0e-320 0.0 0.0 1.0 0.0 0.0)) (f64-vec-make 3 1.0e70) 0 1)
+    ((r/Err _) nil) ((r/Ok d) (f64= d 1.0))))
+
+;; Report each check separately so the old failure is distinguishable from a crash or compile failure.
+(def evidence () -> (list bool)
+  (list (metastable) (second-probe) (near-critical-probe) (torsion-collinear) (torsion-scale) (angle-collinear) (wrap-seam)))
+
+;; The full verdict is hashed across all four compiler/GC/target combinations.
+(def main () -> str
+  (let ((x (evidence)))
+    (if (equal x (list t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
+      (error (cat "MD/thermo review regression: " (str x))))))
