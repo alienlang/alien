@@ -21,6 +21,7 @@ import hashlib
 import math
 import operator
 import os
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -28,6 +29,10 @@ import torch
 import torch.fx as fx
 from torch._decomp import core_aten_decompositions, get_decompositions
 from torch._functorch.aot_autograd import aot_module_simplified
+try:
+    from torch._functorch.partitioners import min_cut_rematerialization_partition
+except Exception:
+    min_cut_rematerialization_partition = None
 from functorch.compile import make_boxed_func
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
@@ -55,6 +60,7 @@ class AlienBackendConfig:
     min_partition_ops: int = 1
     enable_ew_fusion: bool = True
     enable_gemm_epilogue: bool = True
+    enable_min_cut_remat: bool = True
     verbose: bool = False
     debug_fallback_raise: bool = False
 
@@ -324,6 +330,17 @@ class AlienOperatorSupport(OperatorSupport):
                 _is_cuda_tensor_val(_meta_val(x)) and _meta_val(x).dtype == v.dtype
                 for x in tensors if isinstance(x, fx.Node)
             )
+        if t == aten.slice_scatter.default:
+            if not isinstance(v, torch.Tensor) or len(node.args) < 2:
+                return False
+            sv = _meta_val(node.args[0])
+            rv = _meta_val(node.args[1])
+            if not (_is_cuda_tensor_val(sv) and _is_cuda_tensor_val(rv)):
+                return False
+            if sv.dtype != rv.dtype or sv.dtype != v.dtype or len(v.shape) < 1:
+                return False
+            step = node.args[5] if len(node.args) > 5 else node.kwargs.get("step", 1)
+            return step is None or (isinstance(step, int) and step >= 1)
         if t in (aten.split.Tensor, aten.split_with_sizes.default):
             return True
         if t == aten.native_layer_norm.default:
@@ -452,6 +469,19 @@ class PlanBuilder:
         if t.is_contiguous and same_size:
             return t
         out = self.alloc(t.dtype, t.shape)
+        kname, kptx = ptx.emit_strided_copy_ptx(t.rt_dtype, t.shape, t.strides, t.offset)
+        kid = self.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+        gx = max(1, min(16384, (t.numel + 255) // 256))
+        self.launch(
+            kid, gx, 256,
+            [f"r:{t.rt_dtype}:{t.ref}", f"w:{out.rt_dtype}:{out.ref}", f"s:i64:{t.numel}"],
+        )
+        return out
+
+    def clone_tensor(self, t: PlanTensor) -> PlanTensor:
+        out = self.alloc(t.dtype, t.shape)
+        if t.numel == 0:
+            return out
         kname, kptx = ptx.emit_strided_copy_ptx(t.rt_dtype, t.shape, t.strides, t.offset)
         kid = self.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
         gx = max(1, min(16384, (t.numel + 255) // 256))
@@ -994,6 +1024,56 @@ def _lower_special_op(
         env[node] = cur[0]
         return
 
+    if t == aten.slice_scatter.default:
+        self_pt = pb.ensure_contiguous(env[node.args[0]])
+        src_pt = pb.ensure_contiguous(env[node.args[1]])
+        dim = int(_resolve_scalar(node.args[2], int_env)) if len(node.args) > 2 else int(node.kwargs.get("dim", 0))
+        start_arg = node.args[3] if len(node.args) > 3 else node.kwargs.get("start", None)
+        end_arg = node.args[4] if len(node.args) > 4 else node.kwargs.get("end", None)
+        step_arg = node.args[5] if len(node.args) > 5 else node.kwargs.get("step", 1)
+        out_shape = self_pt.shape
+        ndim = len(out_shape)
+        if dim < 0:
+            dim += ndim
+        d_dim = out_shape[dim]
+        step = 1 if step_arg is None else int(_resolve_scalar(step_arg, int_env))
+        if step <= 0:
+            raise ValueError(f"slice_scatter requires step >= 1, got {step}")
+        start = 0 if start_arg is None else int(_resolve_scalar(start_arg, int_env))
+        end = d_dim if end_arg is None else int(_resolve_scalar(end_arg, int_env))
+        if start < 0:
+            start += d_dim
+        if end < 0:
+            end += d_dim
+        start = max(0, min(d_dim, start))
+        end = max(0, min(d_dim, end))
+        if start >= end or src_pt.numel == 0 or self_pt.numel == 0:
+            env[node] = pb.clone_tensor(self_pt)
+            return
+        if start == 0 and end == d_dim and step == 1 and src_pt.shape == out_shape:
+            env[node] = pb.clone_tensor(src_pt)
+            return
+        inner = math.prod(out_shape[dim + 1:]) if dim + 1 < ndim else 1
+        out_pt = pb.alloc(self_pt.dtype, out_shape)
+        kname, kptx = ptx.emit_slice_scatter_ptx(
+            out_pt.rt_dtype, d_dim, inner, start, end, step, src_pt.shape[dim], out_pt.numel
+        )
+        kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+        gx = max(1, min(4096, (out_pt.numel + 255) // 256))
+        pb.launch(
+            kid,
+            gx,
+            256,
+            [
+                f"r:{self_pt.rt_dtype}:{self_pt.ref}",
+                f"r:{src_pt.rt_dtype}:{src_pt.ref}",
+                f"w:{out_pt.rt_dtype}:{out_pt.ref}",
+                f"s:i64:{out_pt.numel}",
+            ],
+        )
+        env[node] = out_pt
+        return
+
     if t in (aten.split.Tensor, aten.split_with_sizes.default):
         src = env[node.args[0]]
         dim = int(_resolve_scalar(node.args[2], int_env)) if len(node.args) > 2 else 0
@@ -1237,6 +1317,7 @@ class _CompiledBucket:
         in_shapes: List[Tuple[int, ...]],
         in_strides: List[Tuple[int, ...]],
         in_need_contig: List[bool],
+        in_is_param: List[bool],
         out_specs: List[Tuple],
         enable_cgraph: bool,
         dev_idx: int,
@@ -1264,7 +1345,6 @@ class _CompiledBucket:
         # Pre-compute 256B-aligned output slab layout grouped by dtype (1 as_strided per output, 0 slices!).
         plan_dts = {spec[3] for spec in out_specs if spec[0] == "plan"}
         self._single_dt = next(iter(plan_dts)) if len(plan_dts) == 1 else None
-        self._use_slab = self.n_plan_out >= 3 and self._single_dt is not None
         self._slab_views: List[Tuple[int, int, Tuple[int, ...], Tuple[int, ...]]] = []
         slab_elems = 0
         if self._single_dt is not None:
@@ -1287,12 +1367,26 @@ class _CompiledBucket:
                 slab_elems = ((slab_elems + numel + align_elems - 1) // align_elems) * align_elems
                 p_idx += 1
         self._slab_elems = slab_elems
-        # Skip CUDA Graph staging on giant dynamic-IO subgraphs where D2D copy cost dominates launch overhead.
-        cg_max_mb = int(os.environ.get("ALIEN_TORCH_CG_MAX_IO_MB", "64"))
-        use_cg = enable_cgraph and (cg_max_mb <= 0 or total_out_bytes <= (cg_max_mb << 20))
+        # Cap contiguous output slabs so giant backward graphs reuse PyTorch caching allocator blocks.
+        max_slab_mb = int(os.environ.get("ALIEN_TORCH_MAX_SLAB_MB", "128"))
+        self._use_slab = (
+            self.n_plan_out >= 3
+            and self._single_dt is not None
+            and (max_slab_mb <= 0 or total_out_bytes <= (max_slab_mb << 20))
+        )
+        # Skip CUDA Graph staging on large dynamic-IO subgraphs where D2D copy cost dominates launch overhead.
+        total_dyn_in_bytes = sum(
+            in_numels[i] * ptx.DTYPE_BYTES[TORCH_TO_RT_NAME[in_torch_dtypes[i]]]
+            for i in range(n_in)
+            if not in_is_param[i]
+        )
+        cg_max_mb = int(os.environ.get("ALIEN_TORCH_CG_MAX_IO_MB", "96"))
+        use_cg = enable_cgraph and (
+            cg_max_mb <= 0 or (total_dyn_in_bytes + total_out_bytes) <= (cg_max_mb << 20)
+        )
         self.run_flags = RT_DLPACK_RUN_ASYNC if use_cg else (RT_DLPACK_RUN_ASYNC | RT_DLPACK_RUN_NO_CGRAPH)
         self._prev_ptrs: List[int] = [0] * n_in
-        self._prev_objs: List[Any] = [None] * n_in
+        self._prev_refs: List[Optional[weakref.ReferenceType]] = [None] * n_in
         self._stable_hits: List[int] = [0] * n_in
         self._dyn_indices: List[int] = list(range(n_in))
         self._static_indices: List[int] = []
@@ -1311,7 +1405,7 @@ class _CompiledBucket:
         in_arr = self.in_args
         need_contig = self.in_need_contig
         prev_ptrs = self._prev_ptrs
-        prev_objs = self._prev_objs
+        prev_refs = self._prev_refs
         keep_alive: List[torch.Tensor] = []
 
         if self._calls < 3:
@@ -1325,8 +1419,10 @@ class _CompiledBucket:
                     keep_alive.append(t)
                 ptr = t.data_ptr()
                 in_arr[i].dev_ptr = ptr
-                if (ptr == prev_ptrs[i] and not need_contig[i]) or (self._calls == 1 and is_param and not need_contig[i]):
-                    if ptr == prev_ptrs[i]:
+                prev_obj = prev_refs[i]() if prev_refs[i] is not None else None
+                same_live = (prev_obj is t and ptr == prev_ptrs[i] and not need_contig[i])
+                if same_live or (self._calls == 1 and is_param and not need_contig[i]):
+                    if same_live:
                         stable_hits[i] += 1
                     else:
                         prev_ptrs[i] = ptr
@@ -1335,25 +1431,25 @@ class _CompiledBucket:
                     prev_ptrs[i] = ptr
                     stable_hits[i] = 0
                     in_arr[i].flags = 0
-                prev_objs[i] = t
+                prev_refs[i] = weakref.ref(t)
             if self._calls == 3:
                 self._static_indices = [i for i in range(self.n_in) if stable_hits[i] >= 2 and not need_contig[i]]
                 self._dyn_indices = [i for i in range(self.n_in) if i not in self._static_indices]
-                # Release references to dynamic activation tensors so they are never pinned in GPU HBM.
                 for i in self._dyn_indices:
-                    prev_objs[i] = None
+                    prev_refs[i] = None
                     in_arr[i].flags = 0
         else:
-            # Verify data_ptr() even when object identity matches (catches FSDP/ZeRO in-place storage swaps).
+            # Verify both live object identity and data_ptr() (catches storage swaps without pinning HBM).
             for i in self._static_indices:
                 t = t_args[i]
                 ptr = t.data_ptr()
-                if ptr != prev_ptrs[i] or t is not prev_objs[i]:
+                prev_obj = prev_refs[i]() if prev_refs[i] is not None else None
+                if ptr != prev_ptrs[i] or t is not prev_obj:
                     in_arr[i].dev_ptr = ptr
                     if ptr != prev_ptrs[i]:
                         prev_ptrs[i] = ptr
                         in_arr[i].flags = 0
-                    prev_objs[i] = t
+                    prev_refs[i] = weakref.ref(t)
             for i in self._dyn_indices:
                 t = t_args[i]
                 if need_contig[i] and not t.is_contiguous():
@@ -1486,6 +1582,7 @@ class AlienSubgraphModule(torch.nn.Module):
         in_shapes: List[Tuple[int, ...]] = []
         in_strides: List[Tuple[int, ...]] = []
         in_need_contig: List[bool] = []
+        in_is_param: List[bool] = []
         p_slot = 0
         for ph, val in zip(placeholders, args):
             if not isinstance(val, torch.Tensor):
@@ -1509,6 +1606,7 @@ class AlienSubgraphModule(torch.nn.Module):
             in_numels.append(tensor.numel())
             in_shapes.append(sh)
             in_strides.append(st)
+            in_is_param.append(isinstance(tensor, torch.nn.Parameter))
             p_slot += 1
 
         nodes = [n for n in self.gm.graph.nodes if n.op == "call_function"]
@@ -1621,6 +1719,7 @@ class AlienSubgraphModule(torch.nn.Module):
             in_shapes=in_shapes,
             in_strides=in_strides,
             in_need_contig=in_need_contig,
+            in_is_param=in_is_param,
             out_specs=out_specs,
             enable_cgraph=self.cfg.enable_cgraph,
             dev_idx=dev_idx,
@@ -1791,6 +1890,9 @@ def alien_backend(
         min_partition_ops=int(opts.get("min_partition_ops", int(os.environ.get("ALIEN_TORCH_MIN_OPS", "1")))),
         enable_ew_fusion=bool(opts.get("enable_ew_fusion", True)),
         enable_gemm_epilogue=bool(opts.get("enable_gemm_epilogue", True)),
+        enable_min_cut_remat=bool(
+            opts.get("enable_min_cut_remat", os.environ.get("ALIEN_TORCH_MINCUT", "1") != "0")
+        ),
         verbose=bool(opts.get("verbose", os.environ.get("ALIEN_TORCH_VERBOSE", "0") == "1")),
         debug_fallback_raise=bool(opts.get("debug_fallback_raise", os.environ.get("ALIEN_TORCH_RAISE", "0") == "1")),
     )
@@ -1803,10 +1905,16 @@ def alien_backend(
     def bw_compiler(bw_gm: fx.GraphModule, bw_inputs: Sequence[Any]) -> Callable:
         return make_boxed_func(_compile_fx_partitioned(bw_gm, bw_inputs, cfg))
 
+    aot_kwargs: Dict[str, Any] = {
+        "fw_compiler": fw_compiler,
+        "bw_compiler": bw_compiler,
+        "decompositions": decomps,
+    }
+    if cfg.enable_min_cut_remat and min_cut_rematerialization_partition is not None:
+        aot_kwargs["partition_fn"] = min_cut_rematerialization_partition
+
     return aot_module_simplified(
         gm,
         example_inputs,
-        fw_compiler=fw_compiler,
-        bw_compiler=bw_compiler,
-        decompositions=decomps,
+        **aot_kwargs,
     )

@@ -389,7 +389,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED destroy prior graph before capture failed");
     }
     dlp_prearm_static_inputs(pl, n_in, inputs, in_slots, n_out, outputs, out_nbytes);
-    bool prep_ok = true;
+    bool prep_ok = rt_streams_drain_all(st, false);
     for (int i = 0; i < n_in && prep_ok; ++i) prep_ok = rt_plan_cg_prepare_input(st, pl, i, in_ptrs[i]);
     if (prep_ok && rt_cuda_sync(st) != CUDA_SUCCESS) prep_ok = false;
 
@@ -535,11 +535,75 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     return RT_FFI_OK;
 }
 
-/* Executes pl eagerly on caller_stream (CUDA) or host (CPU), copying outputs into caller buffers. */
+/* Returns true when op kind allocates its single output tensor as its first CUDA rt_alloc_slot_ex call. */
+static bool dlp_can_direct_output_op(RtPlanOpKind k) {
+    return k == POP_ALLOC || k == POP_GEMM || k == POP_BMM ||
+           k == POP_LT_GEMM || k == POP_GEMM_EPI || k == POP_FILL;
+}
+
+/* Parses ALIEN_ML_CUDA_POOL_MAX_MB (default 2048 MiB; 0 frees all pooled blocks; <0 disables cap). */
+static bool dlp_pool_cap_bytes(size_t *out_cap) {
+    const char *env = getenv("ALIEN_ML_CUDA_POOL_MAX_MB");
+    if (!env || !env[0]) {
+        *out_cap = (size_t)2048u << 20;
+        return true;
+    }
+    char *end = NULL;
+    long long mb = strtoll(env, &end, 10);
+    if (end == env || *end != '\0') {
+        *out_cap = (size_t)2048u << 20;
+        return true;
+    }
+    if (mb < 0) return false;
+    if ((uint64_t)mb > (UINT64_MAX >> 20)) return false;
+    *out_cap = (size_t)mb << 20;
+    return true;
+}
+
+/* Records runtime-owned CUevent on caller_stream so future cross-stream syncs stay valid even if
+ * the caller destroys caller_stream. Falls back to synchronous stream drain if event recording fails. */
+static bool dlp_mark_pool_event(RtState *st, CUstream caller_stream) {
+    if (!st->is_cuda || st->cu_pool_len == 0) return true;
+    if (!st->dlpack_pool_ev && st->cu.cuEventCreate) {
+        /* CU_EVENT_DISABLE_TIMING = 2 */
+        if (st->cu.cuEventCreate(&st->dlpack_pool_ev, 2u) != CUDA_SUCCESS) st->dlpack_pool_ev = NULL;
+    }
+    if (st->dlpack_pool_ev && st->cu.cuEventRecord &&
+        st->cu.cuEventRecord(st->dlpack_pool_ev, caller_stream) == CUDA_SUCCESS) {
+        st->dlpack_pool_stream = caller_stream;
+        st->dlpack_pool_ev_pending = true;
+        return true;
+    }
+    st->dlpack_pool_ev_pending = false;
+    return dlp_sync_stream(st, caller_stream);
+}
+
+/* Evicts largest cached CUDA pool blocks down to cap_bytes after draining all streams. */
+static bool dlp_trim_pool_to_cap(RtState *st, size_t cap_bytes) {
+    if (!st->is_cuda || st->cu.is_capturing || st->cu_pool_bytes <= cap_bytes || st->cu_pool_len == 0) return true;
+    if (!rt_streams_drain_all(st, false)) return false;
+    while (st->cu_pool_len > 0 && st->cu_pool_bytes > cap_bytes) {
+        int best = 0;
+        for (int i = 1; i < st->cu_pool_len; ++i) {
+            if (st->cu_pool[i].alloc_bytes > st->cu_pool[best].alloc_bytes) best = i;
+        }
+        CUdeviceptr p = st->cu_pool[best].dev_ptr;
+        size_t ab = st->cu_pool[best].alloc_bytes;
+        st->cu_pool[best] = st->cu_pool[st->cu_pool_len - 1];
+        st->cu_pool_len--;
+        st->cu_pool_bytes = (st->cu_pool_bytes >= ab) ? (st->cu_pool_bytes - ab) : 0;
+        if (p) (void)st->cu.cuMemFree_v2(p);
+    }
+    return true;
+}
+
+/* Executes pl eagerly on caller_stream (CUDA) or host (CPU), writing non-overlapping 256B-aligned
+ * CUDA plan outputs directly into caller device pointers with zero D2D copy and bounded cu_pool. */
 static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_stream,
-                              RtSlot *const *in_ptrs, int32_t n_out, const RtDlPtrArg *outputs,
-                              const size_t *out_nbytes) {
+                              int32_t n_in, RtSlot *const *in_ptrs, int32_t n_out,
+                              const RtDlPtrArg *outputs, const size_t *out_nbytes, bool async) {
     static uint64_t reg_h[RT_PLAN_MAX_OPS];
+    static int32_t reg_to_out[RT_PLAN_MAX_OPS];
     memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
     if (st->is_cuda && pl->cg_async_pending && pl->cg_async_stream != caller_stream) {
         if (!dlp_sync_stream(st, pl->cg_async_stream)) {
@@ -548,16 +612,58 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
         pl->cg_async_pending = false;
         pl->cg_async_stream = NULL;
     }
+    if (st->is_cuda && st->dlpack_pool_ev_pending && st->dlpack_pool_stream != caller_stream) {
+        if (!rt_dlpack_pool_sync(st)) {
+            return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool event join before eager failed");
+        }
+    }
+    if (st->is_cuda) {
+        for (int i = 0; i < pl->n_ops; ++i) reg_to_out[i] = -1;
+        for (int32_t j = 0; j < n_out; ++j) {
+            int ri = pl->out_regs[j];
+            if (ri < 0 || ri >= pl->n_ops || reg_to_out[ri] >= 0 || out_nbytes[j] == 0 ||
+                outputs[j].dev_ptr == 0 || (outputs[j].dev_ptr & UINT64_C(255)) != 0) {
+                continue;
+            }
+            if (!dlp_can_direct_output_op(pl->ops[ri].kind)) continue;
+            bool overlaps = false;
+            for (int32_t k = 0; k < n_in && !overlaps; ++k) {
+                if (dlp_ranges_overlap(outputs[j].dev_ptr, out_nbytes[j],
+                                       (uint64_t)in_ptrs[k]->dev_ptr, in_ptrs[k]->nbytes)) {
+                    overlaps = true;
+                }
+            }
+            for (int32_t m = 0; m < n_out && !overlaps; ++m) {
+                if (m != j && dlp_ranges_overlap(outputs[j].dev_ptr, out_nbytes[j],
+                                                 outputs[m].dev_ptr, out_nbytes[m])) {
+                    overlaps = true;
+                }
+            }
+            if (!overlaps) reg_to_out[ri] = j;
+        }
+    }
     CUstream saved_stream = st->is_cuda ? st->cu.stream : NULL;
     if (st->is_cuda && !dlp_switch_stream(st, caller_stream)) {
         return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cublasSetStream failed for caller stream");
     }
     char ec[64] = {0}, eb[256] = {0};
     int32_t rc = RT_FFI_OK;
+    if (st->is_cuda) {
+        st->dlpack_eager_stream = caller_stream;
+        st->dlpack_eager_active = true;
+    }
     for (int i = 0; i < pl->n_ops; ++i) {
         uint64_t oh = 0;
         ec[0] = '\0'; eb[0] = '\0';
+        if (st->is_cuda && reg_to_out[i] >= 0) {
+            int32_t oj = reg_to_out[i];
+            st->dlpack_out_target_ptr = (CUdeviceptr)outputs[oj].dev_ptr;
+            st->dlpack_out_target_bytes = out_nbytes[oj];
+            st->dlpack_out_target_dtype = (RtDtype)outputs[oj].dtype;
+            st->dlpack_out_target_armed = true;
+        }
         bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, in_ptrs, &oh, NULL, NULL, ec, eb, sizeof(eb));
+        st->dlpack_out_target_armed = false;
         reg_h[i] = (ok || rt_lookup_handle(st, oh)) ? oh : 0;
         if (!ok || !oh || st->poisoned) {
             rc = ffi_fail(st->poisoned ? RT_FFI_E_POISONED : ffi_gpu_code_status(ec[0] ? ec : "ERR_INTERNAL"),
@@ -579,6 +685,7 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
             }
             if (out_nbytes[j] == 0) continue;
             if (st->is_cuda) {
+                if (os->dev_ptr == (CUdeviceptr)outputs[j].dev_ptr) continue;
                 if (st->cu.cuMemcpyDtoDAsync_v2((CUdeviceptr)outputs[j].dev_ptr, os->dev_ptr,
                                                 out_nbytes[j], caller_stream) != CUDA_SUCCESS) {
                     rc = ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA eager output D2D copy failed");
@@ -589,15 +696,29 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
             }
         }
     }
-    if (st->is_cuda) {
-        /* Drain caller_stream before returning temporary reg_h buffers to cu_pool. */
-        if (!dlp_sync_stream(st, caller_stream) && rc == RT_FFI_OK) {
-            rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED eager stream sync failed");
-        }
-        (void)dlp_switch_stream(st, saved_stream);
-    }
     for (int i = 0; i < pl->n_ops; ++i) {
         if (reg_h[i]) { rt_free_slot_idx(st, rt_handle_slot(reg_h[i])); reg_h[i] = 0; }
+    }
+    if (st->is_cuda) {
+        st->dlpack_eager_active = false;
+        st->dlpack_eager_stream = NULL;
+        if (!async || rc != RT_FFI_OK) {
+            if (!dlp_sync_stream(st, caller_stream) && rc == RT_FFI_OK) {
+                rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED eager stream sync failed");
+            }
+            if (!st->poisoned) st->dlpack_pool_ev_pending = false;
+        } else if (st->cu_pool_len > 0) {
+            if (!dlp_mark_pool_event(st, caller_stream)) {
+                rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool event record failed");
+            }
+        }
+        size_t cap_bytes = 0;
+        if (dlp_pool_cap_bytes(&cap_bytes) && st->cu_pool_bytes > cap_bytes) {
+            if (!dlp_trim_pool_to_cap(st, cap_bytes) && rc == RT_FFI_OK) {
+                rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED CUDA pool trim failed");
+            }
+        }
+        (void)dlp_switch_stream(st, saved_stream);
     }
     if (rc == RT_FFI_OK) pl->run_count++;
     return rc;
@@ -810,7 +931,8 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *handle, int64_t pla
             if (!fallback) return ffi_leave(rc);
         }
     }
-    rc = dlp_exec_eager(st, pl, caller_stream, in_ptrs, n_out, outputs, out_nbytes);
+    rc = dlp_exec_eager(st, pl, caller_stream, n_in, in_ptrs, n_out, outputs, out_nbytes,
+                        (run_flags & RT_DLPACK_RUN_ASYNC) != 0);
     return ffi_leave(rc);
 }
 
