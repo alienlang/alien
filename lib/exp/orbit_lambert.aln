@@ -1,0 +1,304 @@
+;;; Izzo's nondimensional Lambert solver, including both branches about the minimum-time point.
+(module exp.orbit_lambert
+  (import result :as r)
+  (import exp.orbit_kepler :as k)
+  (import exp.ml.math_pure :as math)
+  (export orbit-lambert orbit-lambert-with-limits orbit-lambert-batch)
+
+  ;; Finite floating-point predicate, including subnormals.
+  (defmacro fin (x) `(let ((a# ,x)) (f64= (f64- a# a#) 0.0)))
+
+  ;; Square with one evaluation and separate multiply rounding.
+  (defmacro sq (x) `(let ((a# ,x)) (f64* a# a#)))
+
+  ;; Inputs are scaled by their largest Cartesian component before subtraction or multiplication.
+  (def- norm ((x f64) (y f64) (z f64)) -> f64
+    (f64sqrt (f64+ (f64+ (sq x) (sq y)) (sq z))))
+
+  ;; Absolute value of a real lane.
+  (def- ab ((x f64)) -> f64 (if (f64< x 0.0) (f64* x -1.0) x))
+
+  ;; Maximum magnitude used in geometry normalization.
+  (def- max2 ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
+
+  ;; Estimating the transfer plane with a dyadic scale preserves exactly proportional input triples.
+  (def- scale2 ((x f64)) -> f64
+    (if (and (not (f64< x 1.0)) (f64< x 2.0)) 1.0
+      (let ((exp (fxand (bytes-u32-at (bytes-u64 (f64->bits x)) 4) 2146435072)))
+        (bytes-f64-at (cat (bytes-u32 0) (bytes-u32 (if (fx= exp 0) 1048576 exp))) 0))))
+
+  ;; Positive elliptic/hyperbolic auxiliary variable from the chord fraction d = 1 - lambda^2.
+  (def- aux ((x f64) (ll f64) (d f64)) -> f64
+    (f64sqrt (f64+ d (sq (f64* ll x)))))
+
+  ;; Cancellation-free difference y - lambda*x where the two terms have the same sign.
+  (def- eta ((lx f64) (y f64) (d f64)) -> f64
+    (if (f64> lx 0.0) (f64/ d (f64+ y lx)) (f64- y lx)))
+
+  ;; Battin hypergeometric series 2F1(3,1;5/2;q), used only well inside its unit disk.
+  (def- hyp ((q f64) (i i64) (term f64) (sum f64)) -> f64
+    (let* ((j (f64 i)) (next (f64* (f64* q term) (f64/ (f64+ j 3.0) (f64+ j 2.5))))
+           (out (f64+ sum next)))
+      (if (or (fx= i 63) (f64= out sum)) out (hyp q (fx+ i 1) next out))))
+
+  ;; Stable asinh(z) for z >= 0 without adding a small number to one before a logarithm.
+  (def- asinh-pos ((z f64)) -> f64
+    (cond
+      ((f64< z 0.05)
+       (let ((q (sq z)))
+         (f64* z (->> -0.022372159090909092
+                   (f64* q) (f64+ 0.030381944444444444)
+                   (f64* q) (f64+ -0.044642857142857144)
+                   (f64* q) (f64+ 0.075)
+                   (f64* q) (f64+ -0.16666666666666666)
+                   (f64* q) (f64+ 1.0)))))
+      ((f64> z 1.0e150) (f64+ (math/log z) 0.6931471805599453))
+      (t (f64* 1.0 (math/log (f64+ z (f64sqrt (f64+ 1.0 (sq z)))))))))
+
+  ;; Rationalize x - lambda*y whenever x and lambda have the same sign.
+  (def- x-minus-ly ((x f64) (ll f64) (y f64) (d f64)) -> f64
+    (if (f64> (f64* x ll) 0.0)
+      (f64* d (f64/ (f64- (f64* (f64+ 1.0 (sq ll)) (sq x)) (sq ll)) (f64+ x (f64* ll y))))
+      (f64- x (f64* ll y))))
+
+  ;; Nondimensional time of flight; the Battin form removes the parabolic singularity at x = 1.
+  (def- tof ((x f64) (ll f64) (d f64) (m f64)) -> f64
+    (let* ((y (aux x ll d)) (e (eta (f64* ll x) y d))
+           (u (f64* (f64- 1.0 x) (f64+ 1.0 x)))
+           (mp (f64* m 3.141592653589793)))
+      (cond
+        ((and (f64> x 0.8) (f64< x 1.2))
+         (let* ((om (if (f64> ll 0.0) (f64/ d (f64+ 1.0 ll)) (f64- 1.0 ll)))
+                (q (f64* 0.5 (f64- om (f64* x e))))
+                (t0 (f64* 0.5 (f64+ (f64* (f64* (f64* (sq e) e) 1.3333333333333333) (hyp q 0 1.0 1.0))
+                                (f64* (f64* 4.0 ll) e)))))
+           (if (f64= m 0.0) t0 (f64+ t0 (f64/ mp (f64* u (f64sqrt u)))))))
+        ((f64> u 0.0)
+         (let* ((w (f64sqrt u)) (psi (k/orbit-atan2 (f64* e w) (f64+ (f64* x y) (f64* ll u)))))
+           (f64/ (f64- (f64/ (f64+ psi mp) w) (x-minus-ly x ll y d)) u)))
+        (t (let* ((w (f64sqrt (f64* u -1.0))) (psi (asinh-pos (f64* e w))))
+             (f64/ (f64- (x-minus-ly x ll y d) (f64/ psi w)) (f64* -1.0 u)))))))
+
+  ;; Izzo's analytic derivatives away from the removable parabolic singularity.
+  (def- derivatives ((x f64) (ll f64) (d f64) (time f64)) -> (values f64 f64 f64)
+    (let* ((y (aux x ll d)) (u (f64* (f64- 1.0 x) (f64+ 1.0 x)))
+           (l2 (sq ll)) (l3 (f64* ll l2)) (iy (f64/ 1.0 y)) (iy3 (f64* (sq iy) iy))
+           (d1 (f64/ (f64+ (f64- (f64* (f64* 3.0 time) x) 2.0) (f64* (f64* 2.0 l3) (f64* x iy))) u))
+           (d2 (f64/ (f64+ (f64+ (f64* 3.0 time) (f64* (f64* 5.0 x) d1)) (f64* (f64* 2.0 l3) (f64* d iy3))) u))
+           (d3 (f64/ (f64- (f64+ (f64* 8.0 d1) (f64* (f64* 7.0 x) d2))
+                       (f64* (f64* (f64* 6.0 l3) l2) (f64* (f64* d x) (f64* (sq iy) iy3)))) u)))
+      (values d1 d2 d3)))
+
+  ;; Monotone positive-branch derivative brackets the unique multi-revolution minimum.
+  (def- minimum ((x f64) (lo f64) (hi f64) (ll f64) (d f64) (m f64) (budget i64)) -> f64
+    (let ((time (tof x ll d m)))
+      (bind ((a f64) (b f64) (c f64)) (derivatives x ll d time)
+        (cond
+          ((f64< (ab a) (f64* 3.0e-15 time)) x)
+          ((fx= budget 0) -2.0)
+          (t (let* ((p (if (f64< a 0.0) x lo)) (q (if (f64< a 0.0) hi x))
+                    (mid (f64* 0.5 (f64+ p q)))
+                    (shift (f64/ (f64/ a b) (f64- 1.0 (f64* 0.5 (f64* (f64/ a b) (f64/ c b))))))
+                    (next (f64- x shift)))
+               (if (or (f64= mid p) (f64= mid q)) mid
+                 (minimum (if (and (f64> next p) (f64< next q)) next mid) p q ll d m (fx- budget 1)))))))))
+
+  ;; Izzo starter for the two zero-revolution regimes separated by x=0 and x=1.
+  (def- seed-zero ((target f64) (ll f64) (d f64)) -> f64
+    (let* ((t0 (tof 0.0 ll d 0.0)) (t1 (tof 1.0 ll d 0.0))
+           (l5 (f64* ll (sq (sq ll)))))
+      (cond
+        ((not (f64< target t0)) (f64- (math/pow (f64/ t0 target) 0.6666666666666666) 1.0))
+        ((f64< target t1)
+         (f64+ 1.0 (f64* (f64/ (f64* 2.5 t1) (f64- 1.0 l5)) (f64/ (f64- t1 target) target))))
+        (t (f64- (math/pow (f64/ target t0) (f64/ 0.6931471805599453 (math/log (f64/ t1 t0)))) 1.0)))))
+
+  ;; Analytic multi-revolution starters approach the appropriate endpoint on long flights.
+  (def- seed-multi ((target f64) (m f64) (left bool)) -> f64
+    (let* ((z (if left (f64/ (f64* 0.39269908169872414 (f64+ m 1.0)) target)
+                (f64/ (f64* 2.5464790894703255 target) m)))
+           (p (math/pow z 0.6666666666666666)))
+      (f64/ (f64- p 1.0) (f64+ p 1.0))))
+
+  ;; Expands the hyperbolic endpoint only as far as a resolvable positive branch.
+  (def- hyper-end ((x f64) (target f64) (ll f64) (d f64)) -> f64
+    (cond
+      ((not (f64> (tof x ll d 0.0) target)) x)
+      ((f64> x 1.0e16) -2.0)
+      (t (hyper-end (f64* x 2.0) target ll d))))
+
+  ;; Near x=1 analytic derivatives lose digits; a symmetric derivative of the stable Battin time is safer.
+  (def- parabolic-step ((x f64) (time f64) (target f64) (ll f64) (d f64)) -> f64
+    (let* ((h 0.000001)
+           (deriv (f64/ (f64- (tof (f64+ x h) ll d 0.0) (tof (f64- x h) ll d 0.0)) (f64* 2.0 h))))
+      (f64- x (f64/ (f64- time target) deriv))))
+
+  ;; Householder-3 update, factoring the first derivative to limit squared/cubed intermediates.
+  (def- householder ((x f64) (time f64) (target f64) (ll f64) (d f64)) -> f64
+    (bind ((d1 f64) (d2 f64) (d3 f64)) (derivatives x ll d time)
+      (let* ((n (f64/ (f64- time target) d1)) (q (f64* n (f64/ d2 d1)))
+             (top (f64* n (f64- 1.0 (f64* 0.5 q))))
+             (bot (f64+ (f64+ 1.0 (f64* -1.0 q))
+                    (f64- (f64* 0.5 (sq q)) (f64* 0.16666666666666666 (f64* (sq n) (f64/ d3 d1)))))))
+        (f64- x (f64/ top bot)))))
+
+  ;; Keeps every Householder iterate on the selected monotone branch; bisects on overshoot.
+  (def- solve ((x f64) (lo f64) (hi f64) (target f64) (ll f64) (d f64) (m f64) (left bool)
+               (budget i64)) -> f64
+    (let* ((time (tof x ll d m)) (delta (f64- time target)))
+      (cond
+        ((f64< (ab delta) (f64* 2.0e-15 target)) x)
+        ((fx= budget 0) -2.0)
+        (t (let* ((up (if left (f64> delta 0.0) (f64< delta 0.0)))
+                  (p (if up x lo)) (q (if up hi x))
+                  (mid (f64+ p (f64* 0.5 (f64- q p))))
+                  (step (if (and (f64= m 0.0) (f64< (ab (f64- x 1.0)) 0.01))
+                          (parabolic-step x time target ll d) (householder x time target ll d))))
+             (if (or (f64= mid p) (f64= mid q))
+               (if (f64< (ab delta) (f64* 2.0e-13 target)) x -2.0)
+               (solve (if (and (f64> step p) (f64< step q)) step mid)
+                 p q target ll d m left (fx- budget 1))))))))
+
+  ;; Selects a legal starter (or midpoint) after splitting the time curve into monotone branches.
+  (def- branch ((seed f64) (lo f64) (hi f64) (target f64) (ll f64) (d f64) (m f64) (left bool) (budget i64)) -> f64
+    (let ((start (if (and (f64> seed lo) (f64< seed hi)) seed (f64* 0.5 (f64+ lo hi)))))
+      (solve start lo hi target ll d m left budget)))
+
+  ;; A negative sentinel below -1 means no finite solution on the requested branch.
+  (def- find-x ((target f64) (ll f64) (d f64) (m f64) (left bool) (budget i64)) -> f64
+    (cond
+      ((f64= m 0.0)
+       (let* ((seed (seed-zero target ll d))
+              (end (if (f64< target (tof 1.0 ll d 0.0)) (hyper-end 2.0 target ll d) 1.0)))
+         (cond
+           ((f64< end 0.0) -2.0)
+           ((f64= target (tof 1.0 ll d 0.0)) 1.0)
+           (t (branch seed -1.0 end target ll d 0.0 t budget)))))
+      ((f64< target (f64* m 3.141592653589793)) -2.0)
+      (t
+       (let* ((xmin (minimum 0.1 0.0 1.0 ll d m budget))
+              (tmin (if (f64< xmin 0.0) (f64/ 1.0 0.0) (tof xmin ll d m))))
+         (cond
+           ((f64< target tmin) -2.0)
+           ((f64= target tmin) xmin)
+           (t (let ((seed (seed-multi target m left)))
+                (if left (branch seed -1.0 xmin target ll d m t budget)
+                  (branch seed xmin 1.0 target ll d m nil budget)))))))))
+
+  ;; Validate all velocity lanes before exposing a successful boundary-value solution.
+  (def- output ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64)) -> (r/Result f64-vec str)
+    (if (and (fin a) (fin b) (fin c) (fin d) (fin e) (fin f))
+      (r/Ok (f64-vec-from-list (list a b c d e f))) (r/Err "orbit: Lambert velocities out of range")))
+
+  ;; Reconstructs endpoint velocities by radial and transverse projections.
+  (def- reconstruct ((x f64) (ll f64) (d f64) (rho f64) (sigma f64) (g1 f64) (g2 f64)
+                       (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64) (hx f64) (hy f64) (hz f64))
+    -> (r/Result f64-vec str)
+    (let* ((y (aux x ll d)) (minus (x-minus-ly x ll y d)) (plus (f64+ (f64* ll y) x))
+           (vr1 (f64* g1 (f64- (f64* -1.0 minus) (f64* rho plus))))
+           (vr2 (f64* g2 (f64- minus (f64* rho plus))))
+           (vt (f64* sigma (eta (f64* -1.0 (f64* ll x)) y d)))
+           (vt1 (f64* g1 vt)) (vt2 (f64* g2 vt)))
+      (output
+        (f64+ (f64* vr1 ax) (f64* vt1 (f64- (f64* hy az) (f64* hz ay))))
+        (f64+ (f64* vr1 ay) (f64* vt1 (f64- (f64* hz ax) (f64* hx az))))
+        (f64+ (f64* vr1 az) (f64* vt1 (f64- (f64* hx ay) (f64* hy ax))))
+        (f64+ (f64* vr2 bx) (f64* vt2 (f64- (f64* hy bz) (f64* hz by))))
+        (f64+ (f64* vr2 by) (f64* vt2 (f64- (f64* hz bx) (f64* hx bz))))
+        (f64+ (f64* vr2 bz) (f64* vt2 (f64- (f64* hx by) (f64* hy bx)))))))
+
+  ;; Forms the chord geometry and its oriented plane, using unit-vector half-angle identities near antipodes.
+  (def- geometry ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64) (scale f64)
+                    (dt f64) (mu f64) (prograde bool) (m f64) (left bool) (budget i64)) -> (r/Result f64-vec str)
+    (let* ((a (norm ax ay az)) (b (norm bx by bz))
+           (c (norm (f64- ax bx) (f64- ay by) (f64- az bz)))
+           (s (f64* 0.5 (f64+ (f64+ a b) c)))
+           (hx (f64- (f64* ay bz) (f64* az by))) (hy (f64- (f64* az bx) (f64* ax bz)))
+           (hz (f64- (f64* ax by) (f64* ay bx))) (h (norm hx hy hz)))
+      (if (not (and (f64> a 0.0) (f64> b 0.0) (f64> c 0.0) (f64> h (f64* 1.0e-14 (f64* a b)))))
+        (r/Err "orbit: degenerate Lambert transfer plane")
+        (let* ((ux (f64/ ax a)) (uy (f64/ ay a)) (uz (f64/ az a))
+               (vx (f64/ bx b)) (vy (f64/ by b)) (vz (f64/ bz b))
+               (flip (if prograde (f64< hz 0.0) (not (f64< hz 0.0))))
+               (sgn (if flip -1.0 1.0)) (dab (f64* (f64sqrt a) (f64sqrt b)))
+               (d (f64/ c s))
+               (ll (f64* sgn (f64* (f64/ (f64* 0.5 dab) s) (norm (f64+ ux vx) (f64+ uy vy) (f64+ uz vz)))))
+               (sigma (f64* (f64/ dab c) (norm (f64- ux vx) (f64- uy vy) (f64- uz vz))))
+               (rho (f64/ (f64- a b) c)) (sphys (f64* s scale))
+               (speed (f64/ (f64sqrt mu) (f64sqrt sphys)))
+               (y (f64* 1.4142135623730951 (f64* (f64/ dt sphys) speed))))
+          (if (not (and (f64> d 0.0) (f64> y 0.0) (fin y) (fin sphys))) (r/Err "orbit: Lambert scale out of range")
+            (let ((x (find-x y ll d m left budget)) (g (f64* 0.7071067811865476 speed)))
+              (if (or (not (fin x)) (not (f64> x -1.0)))
+                (r/Err "orbit: Lambert time infeasible or iteration budget exhausted")
+                (reconstruct x ll d rho sigma (f64* g (f64/ s a)) (f64* g (f64/ s b))
+                  ux uy uz vx vy vz (f64* sgn (f64/ hx h)) (f64* sgn (f64/ hy h)) (f64* sgn (f64/ hz h))))))))))
+
+  ;; Screens finite Cartesian coordinates before applying the geometry's common scale.
+  (def- transfer-lanes ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
+                          (dt f64) (mu f64) (prograde bool) (m i64) (left bool) (budget i64)) -> (r/Result f64-vec str)
+    (if (not (and (fin ax) (fin ay) (fin az) (fin bx) (fin by) (fin bz) (fin dt) (f64> dt 0.0)))
+      (r/Err "orbit: nonfinite Lambert endpoint or invalid time")
+      (let ((magnitude (max2 (max2 (max2 (ab ax) (ab ay)) (ab az)) (max2 (max2 (ab bx) (ab by)) (ab bz)))))
+        (if (f64= magnitude 0.0) (r/Err "orbit: zero Lambert endpoints")
+          (let ((s (scale2 magnitude)))
+            (geometry (f64/ ax s) (f64/ ay s) (f64/ az s) (f64/ bx s) (f64/ by s) (f64/ bz s)
+              s dt mu prograde (f64 m) left budget))))))
+
+  ;; Validates packed endpoints and mu before entering the scaled geometry kernel.
+  (def- transfer ((a f64-vec) (b f64-vec) (dt f64) (mu f64) (prograde bool) (m i64) (left bool) (budget i64))
+    -> (r/Result f64-vec str)
+    (if (not (and (fx= (len a) 3) (fx= (len b) 3) (fin mu) (f64> mu 0.0)))
+      (r/Err "orbit: invalid Lambert endpoint sizes or mu")
+      (transfer-lanes (f64-vec-ref a 0) (f64-vec-ref a 1) (f64-vec-ref a 2)
+        (f64-vec-ref b 0) (f64-vec-ref b 1) (f64-vec-ref b 2) dt mu prograde m left budget)))
+
+  ;; Read each exact signed lane, including values outside the fixnum window, before using fx arithmetic.
+  (def- counts-valid? ((revs i64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (let ((m (i64-vec-ref revs i)))
+          (and (fixnump m) (fx>= m 0) (fx<= m 33554432) (counts-valid? revs (fx+ i 1) n)))))
+
+  ;; Copy the endpoint velocities into their six-lane batch record without slicing input rows.
+  (def- store ((out !f64-vec) (vs f64-vec) (off i64) (i i64)) -> !f64-vec
+    (if (fx= i 6) out
+      (store (f64-vec-set out (fx+ off i) (f64-vec-ref vs i)) vs off (fx+ i 1))))
+
+  ;; Solve each batch record and stop on the first infeasible trajectory.
+  (def- batch ((rows f64-vec) (revs i64-vec) (mu f64) (pro bool) (left bool) (budget i64)
+               (i i64) (n i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let ((off (fx* i 7)) (m (i64-vec-ref revs i)))
+        (if (not (fixnump m)) (r/Err "orbit: wide Lambert revolution count")
+          (match (transfer-lanes (f64-vec-ref rows off) (f64-vec-ref rows (fx+ off 1)) (f64-vec-ref rows (fx+ off 2))
+                   (f64-vec-ref rows (fx+ off 3)) (f64-vec-ref rows (fx+ off 4)) (f64-vec-ref rows (fx+ off 5))
+                   (f64-vec-ref rows (fx+ off 6)) mu pro (fx+ m 0) left budget)
+            ((r/Err why) (r/Err why))
+            ((r/Ok vs) (batch rows revs mu pro left budget (fx+ i 1) n (store out vs (fx* i 6) 0))))))))
+
+  ;; Batch rows are [r1x r1y r1z r2x r2y r2z time]; validate shape, budget and counts before allocating.
+  (def (orbit-lambert-batch a) ((rows f64-vec) (revs i64-vec) (mu f64) (pro bool) (side sym) (lim a))
+    -> (r/Result f64-vec str)
+    (let ((cap (k/orbit-lane-limit lim)) (budget (k/orbit-iteration-limit lim)) (n (len revs)))
+      (if (and (fixnump cap) (fx>= cap 0) (fixnump budget) (fx> budget 0)
+               (fin mu) (f64> mu 0.0) (or (eq side 'left) (eq side 'right))
+               (fx<= (len rows) cap) (fx= (len rows) (fx* n 7)) (counts-valid? revs 0 n))
+        (batch rows revs mu pro (eq side 'left) (fx+ budget 0) 0 n (f64-vec-make (fx* n 6) 0.0))
+        (r/Err "orbit: invalid or oversized Lambert batch"))))
+
+  ;; Solves Lambert with a checked work policy. Branch is 'left or 'right in Izzo's x coordinate.
+  (def (orbit-lambert-with-limits a) ((from f64-vec) (to f64-vec) (dt f64) (mu f64) (prograde bool)
+                                      (revolutions int) (branch-name sym) (limits a)) -> (r/Result f64-vec str)
+    (let ((budget (k/orbit-iteration-limit limits)))
+      (if (and (fixnump revolutions) (fx>= revolutions 0) (fx<= revolutions 33554432)
+               (fixnump budget) (fx> budget 0) (or (eq branch-name 'left) (eq branch-name 'right)))
+        (transfer from to dt mu prograde (fx+ revolutions 0) (eq branch-name 'left) (fx+ budget 0))
+        (r/Err "orbit: invalid Lambert limits, revolution count or branch"))))
+
+  ;; Returns packed [v1x v1y v1z v2x v2y v2z] in the inertial frame.
+  (def orbit-lambert ((from f64-vec) (to f64-vec) (dt f64) (mu f64) (prograde bool)
+                      (revolutions int) (branch-name sym)) -> (r/Result f64-vec str)
+    (if (and (fixnump revolutions) (fx>= revolutions 0) (fx<= revolutions 33554432)
+             (or (eq branch-name 'left) (eq branch-name 'right)))
+      (transfer from to dt mu prograde (fx+ revolutions 0) (eq branch-name 'left) 96)
+      (r/Err "orbit: invalid Lambert revolution count or branch"))))
