@@ -82,21 +82,63 @@
              (s4 (strbuf-push-byte! s3 (fxand rgba 255))))
         (double-span (strbuf-to-str s4) (fxshl npx 2)))))
 
-  ;; Contiguous 4x/1x full-width row blit (validates exact `s4` and `s1` byte lengths before writing).
+  ;; Contiguous 16x/4x/1x full-width row blit (validates exact `s4` and `s1` byte lengths before writing).
   (def copy-contig-rows! ((buf !u8-vec) (off i64) (rem i64) (row-bytes i64)
                           (s4 str) (s1 str)) -> !u8-vec
     (let ((r4 (fxshl row-bytes 2)))
       (cond
         ((fx<= rem 0) buf)
+        ((and (fx>= rem 16) (fx= (len s4) r4))
+         (let* (((b1 !u8-vec) (u8-vec-copy-str buf off s4))
+                (o1 (fx+ off r4))
+                ((b2 !u8-vec) (u8-vec-copy-str b1 o1 s4))
+                (o2 (fx+ o1 r4))
+                ((b3 !u8-vec) (u8-vec-copy-str b2 o2 s4))
+                (o3 (fx+ o2 r4))
+                ((b4 !u8-vec) (u8-vec-copy-str b3 o3 s4)))
+           (copy-contig-rows! b4 (fx+ o3 r4) (fx- rem 16) row-bytes s4 s1)))
         ((and (fx>= rem 4) (fx= (len s4) r4))
          (copy-contig-rows! (u8-vec-copy-str buf off s4) (fx+ off r4) (fx- rem 4) row-bytes s4 s1))
         ((fx= (len s1) row-bytes)
          (copy-contig-rows! (u8-vec-copy-str buf off s1) (fx+ off row-bytes) (fx- rem 1) row-bytes s4 s1))
         (t buf))))
 
-  ;; 8x-unrolled strided row blit for clipped sub-rectangles / 256x256 dirty tiles.
+  ;; 16x/8x/1x unrolled strided row blit for clipped sub-rectangles / 256x256 dirty tiles.
   (def copy-strided-rows! ((buf !u8-vec) (off i64) (stride i64) (rem i64) (s1 str)) -> !u8-vec
     (cond
+      ((fx>= rem 16)
+       (let* (((b1 !u8-vec) (u8-vec-copy-str buf off s1))
+              (o1 (fx+ off stride))
+              ((b2 !u8-vec) (u8-vec-copy-str b1 o1 s1))
+              (o2 (fx+ o1 stride))
+              ((b3 !u8-vec) (u8-vec-copy-str b2 o2 s1))
+              (o3 (fx+ o2 stride))
+              ((b4 !u8-vec) (u8-vec-copy-str b3 o3 s1))
+              (o4 (fx+ o3 stride))
+              ((b5 !u8-vec) (u8-vec-copy-str b4 o4 s1))
+              (o5 (fx+ o4 stride))
+              ((b6 !u8-vec) (u8-vec-copy-str b5 o5 s1))
+              (o6 (fx+ o5 stride))
+              ((b7 !u8-vec) (u8-vec-copy-str b6 o6 s1))
+              (o7 (fx+ o6 stride))
+              ((b8 !u8-vec) (u8-vec-copy-str b7 o7 s1))
+              (o8 (fx+ o7 stride))
+              ((b9 !u8-vec) (u8-vec-copy-str b8 o8 s1))
+              (o9 (fx+ o8 stride))
+              ((b10 !u8-vec) (u8-vec-copy-str b9 o9 s1))
+              (o10 (fx+ o9 stride))
+              ((b11 !u8-vec) (u8-vec-copy-str b10 o10 s1))
+              (o11 (fx+ o10 stride))
+              ((b12 !u8-vec) (u8-vec-copy-str b11 o11 s1))
+              (o12 (fx+ o11 stride))
+              ((b13 !u8-vec) (u8-vec-copy-str b12 o12 s1))
+              (o13 (fx+ o12 stride))
+              ((b14 !u8-vec) (u8-vec-copy-str b13 o13 s1))
+              (o14 (fx+ o13 stride))
+              ((b15 !u8-vec) (u8-vec-copy-str b14 o14 s1))
+              (o15 (fx+ o14 stride))
+              ((b16 !u8-vec) (u8-vec-copy-str b15 o15 s1)))
+         (copy-strided-rows! b16 (fx+ o15 stride) stride (fx- rem 16) s1)))
       ((fx>= rem 8)
        (let* (((b1 !u8-vec) (u8-vec-copy-str buf off s1))
               (o1 (fx+ off stride))
@@ -158,14 +200,14 @@
          (fx= (bandtemplate-bdr tpl) bdr)
          (spans-equal? (bandtemplate-spans tpl) spans)))
 
-  ;; Push `npx` pixels sliced from pre-built solid span `src` into `!strbuf`.
+  ;; Push `npx` pixels sliced zero-alloc from pre-built solid span `src` into `!strbuf`.
   (def- push-run! ((sb !strbuf) (src str) (npx i64)) -> !strbuf
     (if (fx<= npx 0)
       sb
       (let ((nb (fxshl npx 2)))
         (if (fx= nb (len src))
           (strbuf-push-str! sb src)
-          (strbuf-push-str! sb (sub src 0 nb))))))
+          (strbuf-push-slice! sb src 0 nb)))))
 
   ;; Append exact pixels for one card [x0..x1) clipped to [cx0..cx1) on a scanline with inset `ins`.
   ;; Clamps `fx1 := max(fx1, fx0)` so large corner insets on narrow cards NEVER double-emit background pixels.
@@ -234,16 +276,33 @@
                   ((s2 !strbuf) (push-card-row! s1 ax0 cx1 x0 x1 has-bdr is-edge? ins bg-sp fill-sp bdr-sp)))
              (build-scanline-loop s2 ax1 cx0 cx1 (cdr spans) has-bdr is-edge? ins bg-sp fill-sp bdr-sp)))))))
 
-  ;; Build cap scanlines `0..ncap-1` for a horizontal band template.
+  ;; Build cap scanlines `0..ncap-1` for a horizontal band template, reusing `body1` when `ins == 0`
+  ;; and reusing the previous cap row when `ins == prev-ins` (eliminates duplicate 5 KB scanline builds!).
   (def- build-caps-loop ((r i64) (ncap i64) (rad i64) (cx0 i64) (cx1 i64) (spans (list BandSpan))
-                         (has-bdr bool) (bg-sp str) (fill-sp str) (bdr-sp str) (acc (list str))) -> (vec str)
+                         (has-bdr bool) (bg-sp str) (fill-sp str) (bdr-sp str) (body1 str)
+                         (prev-ins i64) (prev-row str) (acc (list str))) -> (vec str)
     (if (fx>= r ncap)
       (apply vec (reverse acc))
       (let* ((ins (if (fx< r rad) (band-rrect-inset rad r) 0))
              (is-edge? (and has-bdr (fx= r 0)))
-             (row (build-scanline-loop (strbuf-new (fxshl (fx- cx1 cx0) 2)) cx0 cx0 cx1 spans
-                    has-bdr is-edge? ins bg-sp fill-sp bdr-sp)))
-        (build-caps-loop (fx+ r 1) ncap rad cx0 cx1 spans has-bdr bg-sp fill-sp bdr-sp (cons row acc)))))
+             (row (cond
+                    ((and (not is-edge?) (fx= ins 0)) body1)
+                    ((and (not is-edge?) (fx= ins prev-ins)) prev-row)
+                    (t (build-scanline-loop (strbuf-new (fxshl (fx- cx1 cx0) 2)) cx0 cx0 cx1 spans
+                         has-bdr is-edge? ins bg-sp fill-sp bdr-sp))))
+             (next-prev-ins (if is-edge? -1 ins)))
+        (build-caps-loop (fx+ r 1) ncap rad cx0 cx1 spans has-bdr bg-sp fill-sp bdr-sp body1
+          next-prev-ins row (cons row acc)))))
+
+  ;; Compute max width of any single BandSpan clipped to `[cx0..cx1)` so `fill-sp`/`bdr-sp` allocate only what cards need.
+  (def- max-span-w ((spans (list BandSpan)) (cx0 i64) (cx1 i64) (best i64)) -> i64
+    (if (null spans)
+      best
+      (let* ((sp (car spans))
+             (ax0 (if (fx> (bandspan-x0 sp) cx0) (bandspan-x0 sp) cx0))
+             (ax1 (if (fx< (bandspan-x1 sp) cx1) (bandspan-x1 sp) cx1))
+             (w0 (fx- ax1 ax0)))
+        (max-span-w (cdr spans) cx0 cx1 (if (fx> w0 best) w0 best)))))
 
   ;; Build complete BandTemplate for a horizontal row of sibling cards inside [cx0..cx1).
   ;; Clamps `rad` to [0..15] and uses L1-resident 4-row bursts for full-width frames.
@@ -253,13 +312,14 @@
            (cw (fx- cx1 cx0)))
       (if (or (fx<= cw 0) (fx<= w 0) (fx< cx0 0) (fx> cx1 w))
         (make-bandtemplate cx0 cx1 w rad bg fill has-bdr bdr spans (vec) "" "")
-        (let* ((bg-sp (make-solid-span cw bg))
-               (fill-sp (make-solid-span cw fill))
-               (bdr-sp (if has-bdr (make-solid-span cw bdr) ""))
+        (let* ((max-card (let ((m (max-span-w spans cx0 cx1 0))) (if (fx> m 0) m 1)))
+               (bg-sp (make-solid-span cw bg))
+               (fill-sp (make-solid-span max-card fill))
+               (bdr-sp (if has-bdr (make-solid-span max-card bdr) ""))
                (ncap (if (and has-bdr (fx< rad 1)) 1 rad))
-               (caps (build-caps-loop 0 ncap rad cx0 cx1 spans has-bdr bg-sp fill-sp bdr-sp nil))
                (body1 (build-scanline-loop (strbuf-new (fxshl cw 2)) cx0 cx0 cx1 spans
                         has-bdr nil 0 bg-sp fill-sp bdr-sp))
+               (caps (build-caps-loop 0 ncap rad cx0 cx1 spans has-bdr bg-sp fill-sp bdr-sp body1 -1 "" nil))
                (contig? (and (fx= cx0 0) (fx= cx1 w)))
                (body4 (if contig? (cat (cat body1 body1) (cat body1 body1)) "")))
           (make-bandtemplate cx0 cx1 w rad bg fill has-bdr bdr spans caps body1 body4)))))

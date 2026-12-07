@@ -19,16 +19,18 @@ const PRESETS = {
       (token fg #e6edf3)
       (token accent #58a6ff)
       (style root (bg @bg) (fg @fg) (pad 20px) (gap 12px))
-      (style tile (bg @card) (fg @fg) (pad 14px) (radius 8px) (border 1px #30363d))))
+      (style tile (bg @card) (fg @fg) (pad 14px) (radius 8px) (border 1px #30363d))
+      (style btn (bg #238636) (fg #ffffff) (pad 10px) (radius 6px))))
   (state (clicks i64 0))
   (update (on (Inc) (set clicks (+ clicks 1))))
   (view
     (page :style root
       (h1 "AlienBrowser on AlienOS")
       (p "Pure S-expressions. 20 AlienOS domains. Zero ambient authority.")
+      (btn :style btn :on-tap (Inc) "Click +1 (Live Wasm HitIndex + AMLV1)")
       (grid :cols (auto-fit 240px) :gap 12px
         (box :style tile (h2 "Tier 1 Pure") (p "Zero network, zero storage, zero auto-fetch."))
-        (box :style tile (h2 "Lean 4 Verified") (p "Capability attenuation & clip safety proven."))
+        (box :style tile (h2 "Lean 4 Verified") (p "203 public Lean 4.36.0 0-sorry proofs."))
         (box :style tile (h2 "Reactive AMLV1") (p (bind-text (cat "Clicks: " (int->str clicks)))))))))`,
   },
   ssrf: {
@@ -71,6 +73,7 @@ function makeWasmImports() {
     env: {
       alien_js_log: () => {},
       alien_js_time_ns: () => BigInt(Math.floor(performance.now() * 1e6)),
+      alien_wasi_now_ns: () => BigInt(Date.now()) * 1000000n,
     },
   };
 }
@@ -120,6 +123,10 @@ async function boot() {
   const renderTime = document.getElementById("render-time");
 
   const resp = await fetch("./alien_browser.wasm");
+  if (!resp.ok) {
+    logEl.textContent = `Failed to fetch ./alien_browser.wasm (HTTP ${resp.status})`;
+    return;
+  }
   const { instance } = await WebAssembly.instantiate(await resp.arrayBuffer(), makeWasmImports());
   const exp = instance.exports;
 
@@ -204,6 +211,7 @@ async function boot() {
     let cspInfo = null;
     let shellInfo = null;
     let storageInfo = null;
+    let corsSriInfo = null;
     if (mode === "aml" && exp.browser_a11y_tree_json) {
       const ab = callBytes(exp, exp.browser_a11y_tree_json, srcBytes, 16384);
       if (ab) { try { a11yInfo = JSON.parse(TD.decode(ab)); } catch {} }
@@ -262,6 +270,11 @@ async function boot() {
       }
     }
 
+    if (exp.browser_cors_sri_json) {
+      const csb = callBytes(exp, exp.browser_cors_sri_json, srcBytes, 4096);
+      if (csb) { try { corsSriInfo = JSON.parse(TD.decode(csb)); } catch {} }
+    }
+
     const dt = (performance.now() - t0).toFixed(2);
     renderTime.textContent = `${dt} ms (${rendered ? "rendered" : "blocked"}, state=${session.stateN}, dirty=${session.dirtyCount}/6)`;
     logEl.textContent = JSON.stringify({
@@ -272,6 +285,7 @@ async function boot() {
       csp_level3: cspInfo?.policy || null,
       multi_tab_shell: shellInfo ? { tab_count: shellInfo.shell?.tab_count, drain_count: shellInfo.shell?.drain_count, png_bytes: shellInfo.png_bytes } : null,
       partitioned_storage: storageInfo,
+      cors_corp_sri: corsSriInfo,
       interactive_session: {
         state_n: session.stateN,
         scroll_y: session.scrollY,

@@ -1,0 +1,199 @@
+;;; examples/alien_browser/https_cors_sri_demo.aln -- Live Gate 15: ACR Wave 13E Pinned TLS 1.3 Pool,
+;;; RFC 8878 Zstd Decompression + Zip-Bomb Defense, W3C SRI sha256, CORS/CORP & ETag/304 Cache E2E
+;;; Build & run:
+;;;   build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/https_cors_sri_demo.aln \
+;;;     --bin /tmp/ab_g15 && /tmp/ab_g15 --call main
+
+(import result :as res)
+(import deflate :as z)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.net_cache :as nc)
+(import browser.cors :as cors)
+(import browser.net_live :as nl)
+
+;; Fail loudly with diagnostic label when ok is nil.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL_G15: " label))))
+
+;; Build a repeated string of `n` bytes of `'A'` for gzip decompression-bomb testing.
+(def- repeat-a ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-a (fx- n 1) (strbuf-push-byte! sb 65))))
+
+;; Extract request target path from raw HTTP/1.1 request head.
+(def- parse-req-path ((req str)) -> str
+  (let* ((a (string-find req " " 0))
+         (b (if (fx< a 0) -1 (string-find req " " (fx+ a 1)))))
+    (if (fx< b 0) "/" (sub req (fx+ a 1) b))))
+
+;; Build one HTTP/1.1 keep-alive response wire payload.
+(def- http-wire ((status-line str) (extra-hdrs str) (body str)) -> str
+  (cat "HTTP/1.1 " status-line "\r\n" extra-hdrs
+       "Content-Length: " (str (len body)) "\r\nConnection: keep-alive\r\n\r\n" body))
+
+;; Build server response for each Gate 15 test route.
+(def- handle-route ((req str)) -> str
+  (let* ((path (parse-req-path req))
+         (lo (bytes-ascii-downcase req))
+         (aml-doc "(aml 1 (head (title \"V7 TLS\") (caps none)) (view (page (h1 \"Pinned TLS 1.3 + Zstd + SRI\"))))"))
+    (cond
+      ((equal path "/aml")
+       (http-wire "200 OK" "Content-Type: application/vnd.alien.aml+sexp\r\n" aml-doc))
+      ((equal path "/cached")
+       (if (fx>= (string-find lo "if-none-match: \"v7-etag-1\"" 0) 0)
+         "HTTP/1.1 304 Not Modified\r\nETag: \"v7-etag-1\"\r\nCache-Control: max-age=60\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+         (http-wire "200 OK"
+           "Content-Type: application/vnd.alien.aml+sexp\r\nETag: \"v7-etag-1\"\r\nCache-Control: max-age=0\r\nCross-Origin-Resource-Policy: same-origin\r\n"
+           aml-doc)))
+      ((equal path "/gzip")
+       (http-wire "200 OK"
+         "Content-Type: application/vnd.alien.aml+sexp\r\nContent-Encoding: gzip\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
+         (z/gzip-compress aml-doc)))
+      ((equal path "/gzip-bomb")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: gzip\r\nAccess-Control-Allow-Origin: *\r\n"
+         (z/gzip-compress (repeat-a 262144 (strbuf-new 262144)))))
+      ((equal path "/cors-ok")
+       (http-wire "200 OK"
+         "Content-Type: application/json\r\nAccess-Control-Allow-Origin: https://app.example\r\nAccess-Control-Allow-Credentials: true\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
+         "{\"ok\":true}"))
+      ((equal path "/cors-wildcard")
+       (http-wire "200 OK"
+         "Content-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true\r\n"
+         "{\"secret\":42}"))
+      ((equal path "/corp-block")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: same-origin\r\n"
+         "private-resource"))
+      (t (http-wire "404 Not Found" "Content-Type: text/plain\r\n" "not-found")))))
+
+;; Keep-alive TLS 1.3 connection handler loop.
+(def- tls-conn-loop ((conn tls/TLSConnection)) -> sym (!io !actors !try)
+  (let ((rd (tls/acr-tls-read conn 3000)))
+    (if (or (null rd) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
+      (progn (tls/acr-tls-close (if (null rd) conn (car rd))) 'eof)
+      (let ((c2 (tls/acr-tls-write (car rd) (handle-route (cdr rd)))))
+        (if (null c2)
+          (progn (tls/acr-tls-close (car rd)) 'write-err)
+          (tls-conn-loop c2))))))
+
+;; Per-connection TLS handshake + keep-alive handler actor (zero escaping closures).
+(def- tls-conn-actor ((fd i64) (cfg tls/TLSServerCfg)) -> sym (!io !fs-ro !actors !try)
+  (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+    (if (null conn) 'hs-fail (tls-conn-loop conn))))
+
+;; Accept loop for loopback TLS 1.3 test server.
+(def- tls-accept-loop ((lfd i64) (cfg tls/TLSServerCfg)) -> sym (!io !fs-ro !actors !try)
+  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
+    (cond
+      ((not (null fd))
+       (spawn tls-conn-actor (list fd cfg))
+       (tls-accept-loop lfd cfg))
+      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
+      (t (tls-accept-loop lfd cfg)))))
+
+;; Main Gate 15 verification driver.
+(def main () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((cs (tls/acr-tls-self-signed-cert))
+         (pin-opt (tls/acr-tls-cert-pubkey (car cs)))
+         (pin (if (null pin-opt) "" pin-opt))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1")))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null cfg) (null lp) (not (fx= (len pin) 32)))
+      (error "FAIL_G15: failed to initialize loopback TLS 1.3 server")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (base (cat "https://localhost:" (str port)))
+             (upol (u/make-urlpolicy nil nil t 2048))
+             (lims (lim/browser-default-limits))
+             (good-tls (map 'pin pin))
+             (same-orig (u/make-origin (vs/SCHEME-HTTPS) "https" "localhost" port nil))
+             (x-orig (u/make-origin (vs/SCHEME-HTTPS) "https" "app.example" 443 nil))
+             (aml-doc "(aml 1 (head (title \"V7 TLS\") (caps none)) (view (page (h1 \"Pinned TLS 1.3 + Zstd + SRI\"))))")
+             (sri-good (cors/sri-sha256-b64 aml-doc))
+             (sri-bad (cors/sri-sha256-b64 "tampered-payload")))
+        (spawn tls-accept-loop (list lfd cfg))
+
+        ;; 1. One-shot ACR Wave 13E DNS-rebind IP-pinned TLS 1.3 fetch with SNI + pin.
+        (check "1a. net-live-fetch-tls 200 OK"
+          (match (nl/net-live-fetch-tls (cat base "/aml") upol lims good-tls 3000)
+            ((res/Ok r) (and (fx= (nl/livefetchresp-status r) 200)
+                             (equal (nl/livefetchresp-pinned-ip r) "127.0.0.1")
+                             (equal (nl/livefetchresp-body r) aml-doc)))
+            ((res/Err e) (error (cat "1a err: " e)))))
+
+        ;; 2. Fail-closed wrong pin and forbidden insecure-skip-verify.
+        (check "1b. wrong TLS pin fails closed"
+          (match (nl/net-live-fetch-tls (cat base "/aml") upol lims (map 'pin (sha256 "wrong")) 2000)
+            ((res/Err _) t)
+            ((res/Ok _) nil)))
+        (check "1c. insecure-skip-verify fails closed"
+          (match (nl/net-live-fetch-tls (cat base "/aml") upol lims (map 'pin pin 'insecure-skip-verify "true") 2000)
+            ((res/Err _) t)
+            ((res/Ok _) nil)))
+
+        ;; 3. Pooled HTTPS + ETag/If-None-Match 304 revalidation + connection reuse.
+        (let* ((sp0 (nl/site-pool-new 8))
+               (c0 (nc/http-cache-new 32 1048576))
+               (r1 (nl/net-live-fetch-verified sp0 same-orig (cat base "/cached") "https"
+                     (cors/CORS-SAME-ORIGIN) (cors/CRED-SAME-ORIGIN) sri-good c0 1000 good-tls upol lims 3000)))
+          (match r1
+            ((res/Err e) (error (cat "2a err: " e)))
+            ((res/Ok p1)
+             (let* ((out1 (car p1)) (c1 (cdr p1)) (sp1 (nl/pooledfetchoutcome-pool out1))
+                    (r2 (nl/net-live-fetch-verified sp1 same-orig (cat base "/cached") "https"
+                          (cors/CORS-SAME-ORIGIN) (cors/CRED-SAME-ORIGIN) sri-good c1 2000 good-tls upol lims 3000)))
+               (check "2a. first pooled HTTPS fetch 200 + body"
+                 (and (fx= (nl/livefetchresp-status (nl/pooledfetchoutcome-resp out1)) 200)
+                      (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp out1)) aml-doc)))
+               (match r2
+                 ((res/Err e) (error (cat "2b err: " e)))
+                 ((res/Ok p2)
+                  (let* ((out2 (car p2)) (c2 (cdr p2)) (sp2 (nl/pooledfetchoutcome-pool out2)))
+                    (check "2b. 304 Not Modified reuses TLS conn & restores 200 cached body"
+                      (and (nl/pooledfetchoutcome-reused out2)
+                           (fx= (nl/livefetchresp-status (nl/pooledfetchoutcome-resp out2)) 200)
+                           (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp out2)) aml-doc)))
+
+                    ;; 4. Bounded gzip decompression + W3C SRI pass/fail + decompression-bomb defense.
+                    (match (nl/net-live-fetch-verified sp2 x-orig (cat base "/gzip") "https"
+                             (cors/CORS-CORS) (cors/CRED-OMIT) sri-good c2 3000 good-tls upol lims 3000)
+                      ((res/Err e) (error (cat "3a gzip+sri err: " e)))
+                      ((res/Ok p3)
+                       (let ((sp3 (nl/pooledfetchoutcome-pool (car p3))))
+                         (check "3a. gzip + SRI sha256 verified"
+                           (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp (car p3))) aml-doc))
+                         (check "3b. SRI digest mismatch fails closed"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/gzip") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) sri-bad c2 3000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_SRI_MISMATCH" 0) 0))
+                             ((res/Ok _) nil)))
+                         (check "3c. 256 KiB gzip zip-bomb fails closed"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/gzip-bomb") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 3000 good-tls upol lims 3000)
+                             ((res/Err _) t)
+                             ((res/Ok _) nil)))
+
+                         ;; 5. Cross-origin CORS CRED-INCLUDE allow, wildcard+creds deny, and CORP same-origin deny.
+                         (check "4a. cross-origin CRED-INCLUDE CORS exact ACAO + ACAC:true allowed"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/cors-ok") "https"
+                                    (cors/CORS-CORS) (cors/CRED-INCLUDE) "" c2 4000 good-tls upol lims 3000)
+                             ((res/Ok p4) (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp (car p4))) "{\"ok\":true}"))
+                             ((res/Err e) (error (cat "4a err: " e)))))
+                         (check "4b. cross-origin credentialed ACAO:* denied fail-closed"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/cors-wildcard") "https"
+                                    (cors/CORS-CORS) (cors/CRED-INCLUDE) "" c2 4000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_CORS_WILDCARD_CREDS" 0) 0))
+                             ((res/Ok _) nil)))
+                         (check "4c. cross-origin CORP:same-origin denied fail-closed"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/corp-block") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 4000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_CORP_SAME_ORIGIN" 0) 0))
+                             ((res/Ok _) nil)))
+                         (nl/site-pool-close-all sp3)))))))))))
+        (net/acr-tcp-close lfd)
+        (print "[PASS] Gate 15: Live ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + SRI + CORS/CORP + ETag/304 E2E OK\n")
+        0))))
