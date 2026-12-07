@@ -8,6 +8,28 @@
   (import result :as r)
   (import exp.linalg_core :as l)
 
+  ;; |x| as exp.linalg_core/f64-abs computes it (-0.0 maps to 0.0, a quiet NaN stays itself), expanded in place
+  ;; without a call (whose f64 argument and result would be boxed) or a sign branch: max(x * 1.0, 0 - x) selects
+  ;; +0.0 for either zero, and the x * 1.0 operand keeps a raw parameter unboxed.
+  (defmacro abs-m (x) `(let* ((x# ,x) (p# (f64* x# 1.0)) (n# (f64- 0.0 x#))) (if (f64> p# n#) p# n#)))
+
+  ;; Finiteness test of exp.linalg_core/f64-finite-p, expanded in place.
+  (defmacro finite-m (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Expansion of hypot-k for the lockstep trial-norm chains, which interleave three independent hypots.
+  (defmacro hypot-m (a b)
+    `(let* ((aa# (abs-m ,a)) (bb# (abs-m ,b)) (hi# (if (f64> aa# bb#) aa# bb#)) (lo# (if (f64> aa# bb#) bb# aa#)))
+       (if (f64= hi# 0.0) 0.0 (let ((r# (f64/ lo# hi#))) (f64* hi# (f64sqrt (f64+ 1.0 (f64* r# r#))))))))
+
+  ;; Overflow- and underflow-safe sqrt(a^2 + b^2): the operations of exp.linalg_core/f64-hypot in the raw f64
+  ;; calling convention, for the per-coordinate trial norms of the step search.
+  (def- hypot-k ((a f64) (b f64)) -> f64 (hypot-m a b))
+
+  ;; Largest magnitude of v[i..n) seeded with best, as exp.linalg_core/vec-max-abs computes it.
+  (def- max-abs-k ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((av (abs-m (f64-vec-ref v i)))) (if (f64> av best) (max-abs-k v (fx+ i 1) n av) (max-abs-k v (fx+ i 1) n best)))))
+
   ;; Packed allocation ceiling shared by the problem validator and standalone kernels.
   (def cone-max-lanes () -> int 33554432)
 
@@ -39,9 +61,9 @@
   ;; Reads the symmetric Schur complement without storing its upper triangle.
   (defmacro sget (a n i j) `(if (fx>= ,i ,j) (aget ,a ,n ,i ,j) (aget ,a ,n ,j ,i)))
 
-  ;; Returns the infinity norm of a finite, validated packed vector.
+  ;; Returns the infinity norm of a finite, validated packed vector (the bound result keeps max-abs-k raw).
   (def cone-norm-inf ((v f64-vec)) -> f64
-    (l/vec-max-abs v 0 (f64-vec-len v) 0.0))
+    (let ((y (max-abs-k v 0 (f64-vec-len v) 0.0))) y))
 
   ;; Copies a validated span; invalid offsets return an empty vector.
   (def- cone-slice ((v f64-vec) (off int) (n int)) -> f64-vec
@@ -59,7 +81,7 @@
 
   ;; Returns the Euclidean norm excluding the first coordinate.
   (def cone-tail-norm ((v f64-vec)) -> f64
-    (let* ((n (f64-vec-len v)) (h (l/vec-max-abs v 1 n 0.0)))
+    (let* ((n (f64-vec-len v)) (h (max-abs-k v 1 n 0.0)))
       (if (f64> h 0.0) (f64* h (f64sqrt (tail-squares v 1 n h 0.0))) 0.0)))
 
   ;; Contracts a row of a packed matrix against x in ascending coordinate order.
@@ -79,10 +101,14 @@
         (matvec-loop a x (f64-vec-make (cone-fix m) 0.0) 0 (cone-fix m) n)
         (f64-vec-make 0 0.0))))
 
+  ;; Accumulates column lanes from ij (stride n) against x[i..m) in ascending row order.
+  (def- col-dot-at ((a f64-vec) (x f64-vec) (ij i64) (n i64) (i i64) (m i64) (d f64)) -> f64
+    (if (fx= i m) d
+      (col-dot-at a x (fx+ ij n) n (fx+ i 1) m (f64+ d (f64* (f64-vec-ref a ij) (f64-vec-ref x i))))))
+
   ;; Accumulates one column in the same order on all targets.
   (def- col-dot ((a f64-vec) (x f64-vec) (j i64) (n i64) (i i64) (m i64) (d f64)) -> f64
-    (if (fx= i m) d
-      (col-dot a x j n (fx+ i 1) m (f64+ d (f64* (aget a n i j) (f64-vec-ref x i))))))
+    (col-dot-at a x (fx+ (fx* i n) j) n i m d))
 
   ;; Stores the tail of x o y after computing its scalar inner product.
   (def- jordan-tail ((x f64-vec) (y f64-vec) (out !f64-vec) (i i64) (n i64) (xh f64) (yh f64)) -> !f64-vec
@@ -107,7 +133,7 @@
     (if (or (fx= (f64-vec-len v) 0) (not (l/f64-vec-all-finite-p v)))
       (r/Err "cone: invalid spectral operand")
       (let* ((h (f64-vec-ref v 0)) (q (cone-tail-norm v)) (p (f64+ h q)) (m (f64- h q)))
-        (if (and (l/f64-finite-p p) (l/f64-finite-p m)) (r/Ok (cons p m))
+        (if (and (finite-m p) (finite-m m)) (r/Ok (cons p m))
           (r/Err "cone: nonfinite spectrum")))))
 
   ;; Tests the open cone before computing reciprocals or scaling points.
@@ -162,15 +188,35 @@
   (def- step-norm ((v f64-vec) (d f64-vec) (a f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc
       (let ((x (f64+ (f64-vec-ref v i) (f64* a (f64-vec-ref d i)))))
-        (step-norm v d a (fx+ i 1) n (l/f64-hypot acc x)))))
+        (step-norm v d a (fx+ i 1) n (hypot-k acc x)))))
 
-  ;; When the full step is outside the cone, brackets the first boundary on the segment.
+  ;; Quarter of [lo, hi] holding the boundary after two bisection levels at midpoint b and the two candidate
+  ;; second-level midpoints a (left) and c (right): the three trial norms are independent hypot chains, so they
+  ;; are accumulated in lockstep (x, y, z) and their latencies overlap. Both levels make exactly the comparisons
+  ;; of two sequential bisection steps.
+  (def- step-quarter ((v f64-vec) (d f64-vec) (a f64) (b f64) (c f64) (i i64) (n i64) (x f64) (y f64) (z f64)) -> i64
+    (if (fx= i n)
+      (let ((h0 (f64-vec-ref v 0))
+            (d0 (f64-vec-ref d 0)))
+        (cond
+          ((f64> (f64+ h0 (f64* b d0)) y)
+           (if (f64> (f64+ h0 (f64* c d0)) z) 3 2))
+          ((f64> (f64+ h0 (f64* a d0)) x) 1)
+          (t 0)))
+      (let ((vi (f64-vec-ref v i)) (di (f64-vec-ref d i)))
+        (step-quarter v d a b c (fx+ i 1) n (hypot-m x (f64+ vi (f64* a di))) (hypot-m y (f64+ vi (f64* b di)))
+          (hypot-m z (f64+ vi (f64* c di)))))))
+
+  ;; When the full step is outside the cone, brackets the first boundary on the segment: 52 bisection levels taken
+  ;; two at a time (the same midpoints and decisions as one level per step).
   (def- step-bisect ((v f64-vec) (d f64-vec) (n i64) (lo f64) (hi f64) (iter i64)) -> f64
     (if (fx= iter 52) lo
-      (let* ((a (f64* 0.5 (f64+ lo hi)))
-             (h (f64+ (f64-vec-ref v 0) (f64* a (f64-vec-ref d 0)))))
-        (if (f64> h (step-norm v d a 1 n 0.0)) (step-bisect v d n a hi (fx+ iter 1))
-          (step-bisect v d n lo a (fx+ iter 1))))))
+      (let* ((b (f64* 0.5 (f64+ lo hi))) (a (f64* 0.5 (f64+ lo b))) (c (f64* 0.5 (f64+ b hi)))
+             (q (step-quarter v d a b c 1 n 0.0 0.0 0.0)))
+        (cond ((fx= q 0) (step-bisect v d n lo a (fx+ iter 2)))
+              ((fx= q 1) (step-bisect v d n a b (fx+ iter 2)))
+              ((fx= q 2) (step-bisect v d n b c (fx+ iter 2)))
+              (t (step-bisect v d n c hi (fx+ iter 2)))))))
 
   ;; Normalizes each tail before dotting so the boundary polynomial stays in a safe range.
   (def- norm-dot ((x f64-vec) (d f64-vec) (sx f64) (sd f64) (i i64) (end i64) (acc f64)) -> f64
@@ -181,8 +227,8 @@
   ;; Computes the first positive boundary root without subtracting nearly equal quadratic terms.
   (def- boundary-root ((x f64-vec) (dx f64-vec) (n i64)) -> f64
     (let* ((xh (f64-vec-ref x 0)) (xt (cone-tail-norm x)) (dh (f64-vec-ref dx 0)) (dt (cone-tail-norm dx))
-           (sd (maxf (l/f64-abs dh) dt)))
-      (if (or (f64= sd 0.0) (not (l/f64-finite-p sd))) 0.0
+           (sd (maxf (abs-m dh) dt)))
+      (if (or (f64= sd 0.0) (not (finite-m sd))) 0.0
         (let* ((x0 (f64/ dh sd)) (d0 (f64/ dt sd)) (a (f64* (f64- x0 d0) (f64+ x0 d0)))
                (c (f64* (f64/ (f64- xh xt) xh) (f64+ 1.0 (f64/ xt xh))))
                (b (f64- x0 (norm-dot x dx xh sd 1 n 0.0)))
@@ -220,7 +266,7 @@
         (let ((h (f64-vec-ref d 0)) (tail (cone-tail-norm d)))
           (if (f64>= h tail) (r/Ok (r/None))
             (let ((a (if (fx= n 1) (f64/ (f64- 0.0 (f64-vec-ref x 0)) h) (boundary-root x d n))))
-              (if (and (f64> a 0.0) (l/f64-finite-p a)) (r/Ok (r/Some a))
+              (if (and (f64> a 0.0) (finite-m a)) (r/Ok (r/Some a))
                 (r/Err "cone: boundary step is not representable"))))))))
 
   ;; Compact positive symmetric automorphism W = eta times the Lorentz boost of unit-determinant v.
@@ -251,7 +297,7 @@
                (dz (f64* (f64sqrt (f64- zh zt)) (f64sqrt (f64+ zh zt))))
                (eta (f64/ (f64sqrt ds) (f64sqrt dz))))
           (cond
-            ((not (and (f64> eta 0.0) (l/f64-finite-p eta)))
+            ((not (and (f64> eta 0.0) (finite-m eta)))
              (r/Err "cone: unrepresentable NT scale"))
             ((fx= n 1) (r/Ok (make-conent eta (f64-vec-make 1 1.0))))
             (t
@@ -261,8 +307,8 @@
                     (cross3 (f64* (f64* 0.5 u) (f64* (f64/ st ds) (f64/ zt dz))))
                     (den (f64sqrt (f64* 2.0 (f64+ 1.0 (f64+ cross1 (f64+ cross2 cross3))))))
                     (v (nt-tail s z (f64-vec-make n 0.0) (f64/ (f64/ 1.0 ds) den) (f64/ (f64/ 1.0 dz) den) 1 n))
-                    (h (l/f64-hypot 1.0 (cone-tail-norm v))))
-               (if (and (l/f64-finite-p h) (l/f64-vec-all-finite-p v))
+                    (h (hypot-k 1.0 (cone-tail-norm v))))
+               (if (and (finite-m h) (l/f64-vec-all-finite-p v))
                  (r/Ok (make-conent eta (f64-vec-set v 0 h)))
                  (r/Err "cone: nonfinite NT boost")))))))))
 
@@ -291,7 +337,7 @@
       ((fx= i n) t)
       ((fx> j i) (symmetric-loop a n (fx+ i 1) 0))
       (t (let ((v (aget a n i j)))
-           (and (l/f64-finite-p v) (f64= v (aget a n j i)) (symmetric-loop a n i (fx+ j 1)))))))
+           (and (finite-m v) (f64= v (aget a n j i)) (symmetric-loop a n i (fx+ j 1)))))))
 
   ;; Swaps two symmetric row/column indices, including previously computed L rows.
   (def- interleave-swap ((a !f64-vec) (n i64) (k i64) (p i64) (i i64)) -> !f64-vec
@@ -310,29 +356,49 @@
       (let ((d1 (aget a n k k)) (d2 (aget a n p p)))
         (interleave-swap (aset (aset a n k k d2) n p p d1) n k p 0))))
 
-  ;; Updates the trailing part of one LDL row while keeping its pivot entries untouched.
-  (def- update-row ((a !f64-vec) (n i64) (k i64) (w i64) (i i64) (j i64) (u f64) (v f64)) -> !f64-vec
-    (if (fx> j i) a
-      (let* ((t1 (f64* u (aget a n j k)))
-             (t2 (if (fx= w 1) 0.0 (f64* v (aget a n j (fx+ k 1)))))
-             (val (f64- (aget a n i j) (f64+ t1 t2))))
-        (update-row (aset a n i j val) n k w i (fx+ j 1) u v))))
+  ;; Updates lanes ij..end of one LDL row by a scalar pivot column read at stride n from lane jk: the operations
+  ;; of the general update with its zero second term (t1 + 0.0 keeps the sign of a zero product).
+  (def- update-row1 ((a !f64-vec) (n i64) (ij i64) (end i64) (jk i64) (u f64)) -> !f64-vec
+    (if (fx> ij end) a
+      (update-row1 (f64-vec-set a ij (f64- (f64-vec-ref a ij) (f64+ (f64* u (f64-vec-ref a jk)) 0.0)))
+        n (fx+ ij 1) end (fx+ jk n) u)))
 
-  ;; Applies the Schur update in descending row order, so earlier rows still hold unscaled columns.
-  (def- eliminate ((a !f64-vec) (n i64) (k i64) (w i64) (i i64) (aa f64) (bb f64) (cc f64)) -> !f64-vec
+  ;; The 2x2-pivot form of update-row1, reading both pivot columns at lanes jk and jk+1.
+  (def- update-row2 ((a !f64-vec) (n i64) (ij i64) (end i64) (jk i64) (u f64) (v f64)) -> !f64-vec
+    (if (fx> ij end) a
+      (update-row2 (f64-vec-set a ij (f64- (f64-vec-ref a ij)
+                                       (f64+ (f64* u (f64-vec-ref a jk)) (f64* v (f64-vec-ref a (fx+ jk 1))))))
+        n (fx+ ij 1) end (fx+ jk n) u v)))
+
+  ;; Updates the trailing part of one LDL row (columns j..i) while keeping its pivot entries untouched.
+  (def- update-row ((a !f64-vec) (n i64) (k i64) (w i64) (i i64) (j i64) (u f64) (v f64)) -> !f64-vec
+    (let ((row (fx* i n)))
+      (if (fx= w 1) (update-row1 a n (fx+ row j) (fx+ row i) (fx+ (fx* j n) k) u)
+        (update-row2 a n (fx+ row j) (fx+ row i) (fx+ (fx* j n) k) u v))))
+
+  ;; Applies the Schur update in descending row order, so earlier rows still hold unscaled columns. A 2x2 pivot
+  ;; (aa bb; bb cc) passes its row-invariant ratios ab = aa/bb and cb = cc/bb and the scaled determinant
+  ;; den = ab*cb - 1, each formed once with the operations the per-row multipliers use.
+  (def- eliminate ((a !f64-vec) (n i64) (k i64) (w i64) (i i64) (aa f64) (bb f64) (ab f64) (cb f64) (den f64)) -> !f64-vec
     (if (fx< i (fx+ k w)) a
       (let* ((x (aget a n i k)) (y (if (fx= w 1) 0.0 (aget a n i (fx+ k 1)))))
         (if (and (f64= x 0.0) (f64= y 0.0))
-          (eliminate a n k w (fx- i 1) aa bb cc)
-          (let* ((u (if (fx= w 1) (f64/ x aa)
-                      (f64/ (f64- (f64* (f64/ x bb) (f64/ cc bb)) (f64/ y bb))
-                        (f64- (f64* (f64/ aa bb) (f64/ cc bb)) 1.0))))
-                 (v (if (fx= w 1) 0.0 (f64/ (f64- (f64* (f64/ y bb) (f64/ aa bb)) (f64/ x bb))
-                                       (f64- (f64* (f64/ aa bb) (f64/ cc bb)) 1.0))))
+          (eliminate a n k w (fx- i 1) aa bb ab cb den)
+          (let* ((u (if (fx= w 1) (f64/ x aa) (f64/ (f64- (f64* (f64/ x bb) cb) (f64/ y bb)) den)))
+                 (v (if (fx= w 1) 0.0 (f64/ (f64- (f64* (f64/ y bb) ab) (f64/ x bb)) den)))
                  ((a1 !f64-vec) (aset (update-row a n k w i (fx+ k w) u v) n i k u)))
             (if (fx= w 1)
-              (eliminate a1 n k w (fx- i 1) aa bb cc)
-              (eliminate (aset a1 n i (fx+ k 1) v) n k w (fx- i 1) aa bb cc)))))))
+              (eliminate a1 n k w (fx- i 1) aa bb ab cb den)
+              (eliminate (aset a1 n i (fx+ k 1) v) n k w (fx- i 1) aa bb ab cb den)))))))
+
+  ;; Eliminates below a scalar pivot d.
+  (def- eliminate1 ((a !f64-vec) (n i64) (k i64) (d f64)) -> !f64-vec
+    (eliminate a n k 1 (fx- n 1) d 0.0 0.0 0.0 0.0))
+
+  ;; Eliminates below the 2x2 pivot (aa bb; bb cc) at rows k and k+1.
+  (def- eliminate2 ((a !f64-vec) (n i64) (k i64) (aa f64) (bb f64) (cc f64)) -> !f64-vec
+    (let* ((ab (f64/ aa bb)) (cb (f64/ cc bb)))
+      (eliminate a n k 2 (fx- n 1) aa bb ab cb (f64- (f64* ab cb) 1.0))))
 
   ;; Updates permutation when a pivot has moved into its final position.
   (def- perm-swap ((p !i64-vec) (i i64) (j i64)) -> !i64-vec
@@ -346,7 +412,7 @@
   ;; Regularizes tiny scalar pivots, retaining the sign of the pivot or its KKT diagonal block.
   (def- pivot-floor ((d f64) (eps f64) (i i64) (pos i64)) -> f64
     (cond
-      ((f64>= (l/f64-abs d) eps) d)
+      ((f64>= (abs-m d) eps) d)
       ((or (f64< d 0.0) (and (f64= d 0.0) (fx>= i pos))) (f64- 0.0 eps))
       (t eps)))
 
@@ -365,9 +431,9 @@
            ((p1 !i64-vec) (perm-swap p sw idx)) ((a1 !f64-vec) (sym-swap a n sw idx)))
       (if (fx= w 1)
         (let ((d (pivot-floor (aget a1 n k k) (ldlcontext-eps ctx) (i64-vec-ref p1 k) (ldlcontext-pos ctx))))
-          (factor-loop ctx (eliminate (aset a1 n k k d) n k 1 (fx- n 1) d 0.0 0.0) p1 blocks off k2))
+          (factor-loop ctx (eliminate1 (aset a1 n k k d) n k d) p1 blocks off k2))
         (let* ((aa (aget a1 n k k)) (bb (aget a1 n k2 k)) (cc (aget a1 n k2 k2))
-               ((a2 !f64-vec) (aset (eliminate a1 n k 2 (fx- n 1) aa bb cc) n k2 k 0.0)))
+               ((a2 !f64-vec) (aset (eliminate2 a1 n k aa bb cc) n k2 k 0.0)))
           (factor-loop ctx a2 p1 (i64-vec-set blocks k 2) (f64-vec-set off k bb) (fx+ k 2))))))
 
   ;; Measures the active pivot row without giving up ownership of the matrix.
@@ -376,9 +442,9 @@
     (let ((n (ldlcontext-n ctx)) (alpha 0.6403882032022076))
       (if (fx= i n)
         (cond ((f64>= d (f64* (f64* alpha c) (f64/ c hi))) (factor-pivot ctx a p blocks off k k 1))
-              ((f64>= (l/f64-abs (aget a n best best)) (f64* alpha hi)) (factor-pivot ctx a p blocks off k best 1))
+              ((f64>= (abs-m (aget a n best best)) (f64* alpha hi)) (factor-pivot ctx a p blocks off k best 1))
               (t (factor-pivot ctx a p blocks off k best 2)))
-        (let ((h (if (fx= i best) hi (maxf hi (l/f64-abs (sget a n i best))))))
+        (let ((h (if (fx= i best) hi (maxf hi (abs-m (sget a n i best))))))
           (pivot-row ctx a p blocks off k best (fx+ i 1) h c d)))))
 
   ;; Finds the strongest entry in the pivot column and applies the Bunch-Kaufman tests.
@@ -386,10 +452,10 @@
                    (k i64) (i i64) (best i64) (hi f64)) -> (r/Result ConeLDL str)
     (let ((n (ldlcontext-n ctx)))
       (if (fx= i n)
-        (let ((d (l/f64-abs (aget a n k k))))
+        (let ((d (abs-m (aget a n k k))))
           (if (or (fx= best k) (f64>= d (f64* 0.6403882032022076 hi))) (factor-pivot ctx a p blocks off k k 1)
             (pivot-row ctx a p blocks off k best k 0.0 hi d)))
-        (let ((v (l/f64-abs (aget a n i k))))
+        (let ((v (abs-m (aget a n i k))))
           (if (f64> v hi) (pivot-col ctx a p blocks off k (fx+ i 1) i v)
             (pivot-col ctx a p blocks off k (fx+ i 1) best hi))))))
 
@@ -406,9 +472,17 @@
       ((not (and (cone-int-in? dim 1 5792) (cone-int-in? start 0 n)
                  (fx= (f64-vec-len a) (fx* n n)))) (r/Err "cone: invalid KKT shape"))
       ((not (symmetric-loop a n 0 0)) (r/Err "cone: KKT must be finite symmetric"))
-      (t (factor-loop (make-ldlcontext a n pos 1.0e-12) (l/copy-f64-into a 0 (f64-vec-make (fx* n n) 0.0) 0 0 (fx* n n))
-           (perm-init (i64-vec-make n 0) (fx- n 1)) (i64-vec-make n 1) (f64-vec-make n 0.0)
-           0)))))
+      (t (ldl-factor-checked a n pos)))))
+
+  ;; Factors a validated finite symmetric system; the working copy is one SIMD pass (x * 1.0 is x for finite x).
+  (def- ldl-factor-checked ((a f64-vec) (n i64) (pos i64)) -> (r/Result ConeLDL str)
+    (factor-loop (make-ldlcontext a n pos 1.0e-12) (f64-vec-scale a 1.0)
+      (perm-init (i64-vec-make n 0) (fx- n 1)) (i64-vec-make n 1) (f64-vec-make n 0.0) 0))
+
+  ;; The KKT assembled by cone-kkt-factor is symmetric by construction, so the full pairwise test of
+  ;; cone-ldl-factor reduces to finiteness (one SIMD sum); failures keep its error message.
+  (def- kkt-ldl ((a f64-vec) (n i64) (pos i64)) -> (r/Result ConeLDL str)
+    (if (l/f64-vec-all-finite-p a) (ldl-factor-checked a n pos) (r/Err "cone: KKT must be finite symmetric")))
 
   ;; Accumulates one row of L*y with a borrowed read of the same affine solve vector.
   (def- forward-row ((h ConeLDL) (b f64-vec) (x !f64-vec) (i i64) (n i64) (j i64) (acc f64)) -> !f64-vec
@@ -457,15 +531,15 @@
   ;; Accumulates a componentwise backward-error scale without constructing |A|.
   (def- row-error-scale ((a f64-vec) (x f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
     (if (fx= j n) acc
-      (let ((v (l/f64-abs (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j)))))
+      (let ((v (abs-m (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j)))))
         (row-error-scale a x off (fx+ j 1) n (f64+ acc v)))))
 
   ;; Checks the original equations row by row when cancellation dominates the residual.
   (def- backward-small? ((a f64-vec) (b f64-vec) (x f64-vec) (e f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n)
-      (let* ((s (row-error-scale a x (fx* i n) 0 n (maxf 1.0 (l/f64-abs (f64-vec-ref b i)))))
-             (err (l/f64-abs (f64-vec-ref e i))))
-        (and (l/f64-finite-p s) (f64<= err (f64* 8.0e-15 s)) (backward-small? a b x e (fx+ i 1) n)))))
+      (let* ((s (row-error-scale a x (fx* i n) 0 n (maxf 1.0 (abs-m (f64-vec-ref b i)))))
+             (err (abs-m (f64-vec-ref e i))))
+        (and (finite-m s) (f64<= err (f64* 8.0e-15 s)) (backward-small? a b x e (fx+ i 1) n)))))
 
   ;; Forms residuals against the original, unregularized KKT matrix.
   (def- refine ((h ConeLDL) (b f64-vec) (x f64-vec) (iter i64)) -> (r/Result f64-vec str)
@@ -503,13 +577,13 @@
 
   ;; Rejects violations of the necessary 2x2 principal minor bounds before elimination.
   (def- psd-pair-bounds? ((a f64-vec) (i i64) (end i64)) -> bool
-    (or (fx= i end) (and (f64<= (l/f64-abs (f64-vec-ref a i)) 1.000000000000001) (psd-pair-bounds? a (fx+ i 1) end))))
+    (or (fx= i end) (and (f64<= (abs-m (f64-vec-ref a i)) 1.000000000000001) (psd-pair-bounds? a (fx+ i 1) end))))
 
   ;; Tests PSD by Cholesky pivots on a diagonal shift of the equilibrated matrix.
   (def- psd-pivots? ((a !f64-vec) (n i64) (k i64) (shift f64)) -> bool
     (or (fx= k n)
       (let ((d (f64+ (aget a n k k) shift)))
-        (and (f64> d 0.0) (psd-pivots? (eliminate a n k 1 (fx- n 1) d 0.0 0.0) n (fx+ k 1) shift)))))
+        (and (f64> d 0.0) (psd-pivots? (eliminate1 a n k d) n (fx+ k 1) shift)))))
 
   ;; Checks symmetric PSD to a dimension-scaled roundoff allowance on the normalized matrix.
   (def- cone-psd? ((a f64-vec) (dim int)) -> bool
@@ -566,7 +640,7 @@
                (cols (if reduced (pack-gram-cols a n eq m (vec-make n (f64-vec-make 0 0.0)) 0) (vec)))
                ((h !f64-vec) (fill-hessian p cols (f64-vec-make (fx* d d) 0.0) n d 0 0))
                (k (fill-kkt-rows a h n d eq n 0)))
-          (match (cone-ldl-factor k d n)
+          (match (kkt-ldl k d n)
             ((r/Err e) (r/Err e))
             ((r/Ok f) (r/Ok (make-conekkt p a n m eq f reduced))))))))
 
@@ -608,7 +682,7 @@
   (def- kkt-small? ((r f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
     (if (fx= i n) t
       (let ((e (f64-vec-ref r i)) (rhs (f64-vec-ref b i)))
-        (and (l/f64-finite-p e) (f64<= (l/f64-abs e) (f64* 2.0e-10 (maxf 1.0 (l/f64-abs rhs))))
+        (and (finite-m e) (f64<= (abs-m e) (f64* 2.0e-10 (maxf 1.0 (abs-m rhs))))
           (kkt-small? r b (fx+ i 1) n)))))
 
   ;; Certifies the combined direction when an individual homogeneous RHS is inconsistent.
@@ -648,7 +722,6 @@
       (if (conekkt-reduced k) (schur-solve k b) (cone-ldl-solve (conekkt-ldl k) b))
       (r/Err "cone: invalid scaled KKT RHS")))
 
-
   ;; A false flag is a provisional regularized solve, which requires a combined bordered residual check.
   (def cone-kkt-border-solve ((k ConeKKT) (b f64-vec)) -> (r/Result (pair bool f64-vec) str)
     (match (cone-kkt-solve k b)
@@ -657,5 +730,4 @@
        (if (and (not (conekkt-reduced k)) (fx= (f64-vec-len b) (fx+ (conekkt-n k) (conekkt-m k))) (l/f64-vec-all-finite-p b))
          (let ((x (solve-raw (conekkt-ldl k) b)))
            (if (l/f64-vec-all-finite-p x) (r/Ok (cons nil x)) (r/Err e)))
-         (r/Err e)))))
-)
+         (r/Err e))))))
