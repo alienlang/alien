@@ -319,7 +319,7 @@ static void w_bench_lat(Wire *w, const char *name, uint16_t port, const uint8_t 
     uint64_t *s = calloc((size_t)iters, sizeof *s);
     uint8_t f[1600], rx[2048];
     size_t len = w_udp_frame(f, 40000, port, pl, n, 0), rl;
-    if (!s) return;
+    if (!s) return w_fail(w, "bench sample allocation"); /* a missing BENCH line must never look like a pass */
     for (int i = 0; i < iters; ++i) {
         uint64_t t0 = w_now_ns();
         if (w_send(w, f, len)) break;
@@ -375,9 +375,9 @@ static void w_bench(Wire *w) {
     fflush(stdout);
 }
 
-/* Called by the COM1 model for every complete guest output line. */
-static void wire_on_line(Wire *w, const char *line) {
-    if (!strstr(line, "net: ready")) return; /* the line may begin with the "os> " prompt */
+/* Called by the COM1 model at the end of every guest output line that contained "net: ready" (the line may begin
+ * with the "os> " prompt or have been flushed in chunks). */
+static void wire_on_ready(Wire *w) {
     pthread_mutex_lock(&w->lock);
     ++w->ready_signals;
     pthread_cond_signal(&w->cond);
