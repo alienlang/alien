@@ -3,7 +3,8 @@
 ;;; tensor must fence on that stream instead of landing first and being overwritten by the older bytes.
 ;;; The CUDA half runs on the deferred multi-stream mock driver (tests/ml/fixtures/m13_cr8_r89_defer_cuda.c):
 ;;; every stream runs as late as CUDA allows, so a missing fence is a deterministic wrong read-back rather
-;;; than a race that needs a busy GPU. The same sequences run on a CPU daemon (backend parity).
+;;; than a race that needs a busy GPU. The same sequences run on a CPU daemon (backend parity). S5 checks that
+;;; the overlap verb refuses a staged "<upto>" part instead of publishing bytes the client declared unwritten.
 ;;; ALIEN_ML_RT_BIN picks a prebuilt daemon. Run from repo root:
 ;;; build/alien -O1 --lib-dir lib --file tests/ml/m13_cr8_r89_overlap_order_test.aln --run main
 
@@ -68,6 +69,30 @@
          (fv (bulk/arena-read-f32-vec v 0 4096)))
     (check (and (f64= (f64 (f32-vec-ref fv 0)) 64.0) (f64= (f64 (f32-vec-ref fv 4095)) 64.0))
            (cat label ": queued GEMM output is not 64.0"))))
+
+;; Little-endian u64 as 8 bytes.
+(def- le64 ((n i64)) -> str
+  (cat (bytes-u32 (fxand n 4294967295)) (bytes-u32 (fxshr n 32))))
+
+;; S5: the overlap lane has no staged parts, so "<size> <ticket> <upto>" with upto < size must be refused instead
+;; of publishing the frame bytes the client declared unwritten (here the stale Z tail of the input arena).
+(def- check-overlap-upto ((sess rt/RtSession) (dl bulk/DlBuf) (backend str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hx (car (value (bulk/rt-upload-multi-bytes sess (list (bulk/make-bulktensor "u8" 64 (s/repeat "A" 64)))))))
+         (_r (legacy (rt/rt-raw-rpc sess "V1 7 UPLOAD_MULTI_RESERVE in")))
+         (fd (fd-open (cat (rt/rtsession-dir sess) "/bulk-arena-in.bin") 2 0))
+         (ticket (sys-time-ns))
+         ;; MLB1: one u8 (dtype 9) tensor of 64 bytes at frame offset 40, updating hx.
+         (hdr (cat "MLB1" (bytes-u32 1) (bytes-u32 9) (bytes-u32 0) (le64 64) (bytes-u32 40) (bytes-u32 64) (le64 hx))))
+    (check (fx>= fd 0) "could not open the input arena")
+    (check (fx= (fd-pwrite fd (s/repeat "Z" 64) 48) 64) "input arena tail write")
+    (check (fx= (fd-pwrite fd (cat (le64 ticket) hdr (s/repeat "B" 32)) 0) 80) "input arena head write")
+    (fd-close fd)
+    (let ((reply (legacy (rt/rt-raw-rpc sess (cat "V1 8 UPLOAD_MULTI_INTO_ARENA_OVERLAP 104 " (str ticket) " 72")))))
+      (check (s/contains reply "ERR_PARSE") (cat backend " S5 partial overlap frame was accepted: " reply)))
+    (expect (cat backend " S5 X after a refused partial overlap frame")
+            (car (value (bulk/rt-download-multi-into! sess dl (list hx)))) "AA")
+    (legacy (rt/rt-free sess hx))
+    t))
 
 ;; Run every ordering sequence on one session; raises on the first wrong read-back.
 (def- run-sequences ((sess rt/RtSession) (backend str)) -> bool (!io !fs !fs-ro !net !try)
@@ -134,6 +159,7 @@
       (value (bulk/rt-upload-multi-into-from! sess ul (list hx) sx))
       (let ((p (value (bulk/rt-download-multi-into-async! sess dl (list hx)))))
         (expect (cat backend " S4 small then async X") (car (value (bulk/rt-download-multi-into-wait! sess dl p))) "II"))
+      (check-overlap-upto sess dl backend)
       (free-all sess (list ha hb (nth 0 hs) (nth 1 hs)))
       (value (bulk/rt-ul-buf-free ul))
       (value (bulk/rt-dl-buf-free dl))
