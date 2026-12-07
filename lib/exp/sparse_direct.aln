@@ -40,6 +40,10 @@
   ;; Hard runtime packed-vector lane cap (33,554,432).
   (def- hard-max-nnz () -> i64 33554432)
 
+  ;; exp.sparse_amd's sparse-finite-p, inline: x - x is +0 exactly when x is finite. The factorization loops test
+  ;; every pivot and multiplier, so they keep the value unboxed instead of making a cross-module call.
+  (defmacro finite-m (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
   ;; Sparse Cholesky factor P A P^T = L L^T with L in CSC format (diagonal stored first per column).
   (struct SparseCholFactor
     (n int)
@@ -219,7 +223,7 @@
         (if (or (fx>= p0 p1) (not (fx= (i32-vec-ref li p0) j)) (not (col-below-diag-p li (fx+ p0 1) p1 j)))
           nil
           (let ((dv (f64-vec-ref lx p0)))
-            (if (or (f64= dv 0.0) (and pos-p (f64< dv 0.0)) (not (amd/sparse-finite-p (f64/ 1.0 dv))))
+            (if (or (f64= dv 0.0) (and pos-p (f64< dv 0.0)) (not (finite-m (f64/ 1.0 dv))))
               nil
               (lower-diag-ok lp li lx (fx+ j 1) n pos-p)))))))
 
@@ -231,7 +235,7 @@
         (if (or (fx>= p0 p1) (not (fx= (i32-vec-ref ui (fx- p1 1)) j)) (not (col-above-diag-p ui p0 (fx- p1 1) j)))
           nil
           (let ((dv (f64-vec-ref ux (fx- p1 1))))
-            (if (or (f64= dv 0.0) (not (amd/sparse-finite-p (f64/ 1.0 dv))))
+            (if (or (f64= dv 0.0) (not (finite-m (f64/ 1.0 dv))))
               nil
               (upper-diag-ok up ui ux (fx+ j 1) n)))))))
 
@@ -287,30 +291,12 @@
                   ((i1 !i32-vec) (ereach-walk (cholctx-par ctx) iscr j k (cholctx-n ctx) 0)))
              (chol-scatter-row ctx i1 li lx x1 k (fx+ p 1) end diag)))))))
 
-  ;; Two-way sequential scatter-subtract loop x[li[p]] -= lx[p] * lki (zero extra live regs).
-  (def- chol-axpy-k ((ctx CholCtx) (iscr !i32-vec) (li !i32-vec) (lx !f64-vec) (x !f64-vec)
-                     (k i64) (idx i64) (i i64) (cii i64) (p i64) (lki f64) (d f64) (diag0 f64))
-      -> (res/Result (pair i32-vec f64-vec) str)
-    (cond
-      ((fx<= (fx+ p 2) cii)
-       (let* ((r0 (i32-vec-ref li p))
-              (x0 (f64-vec-ref x r0))
-              ((xa !f64-vec) (f64-vec-set x r0 (f64- x0 (f64* (f64-vec-ref lx p) lki))))
-              (p1 (fx+ p 1))
-              (r1 (i32-vec-ref li p1))
-              (x1 (f64-vec-ref xa r1))
-              ((xb !f64-vec) (f64-vec-set xa r1 (f64- x1 (f64* (f64-vec-ref lx p1) lki)))))
-         (chol-axpy-k ctx iscr li lx xb k idx i cii (fx+ p 2) lki d diag0)))
-      ((fx< p cii)
-       (let* ((r (i32-vec-ref li p))
-              (lpv (f64-vec-ref lx p))
-              (xv (f64-vec-ref x r)))
-         (chol-axpy-k ctx iscr li lx (f64-vec-set x r (f64- xv (f64* lpv lki))) k idx i cii (fx+ p 1) lki d diag0)))
-      (t
-       (let* (((li1 !i32-vec) (i32-vec-set li cii k))
-              ((lx1 !f64-vec) (f64-vec-set lx cii lki))
-              ((i1 !i32-vec) (i32-vec-set iscr (fx+ 1 i) (fx+ cii 1))))
-         (chol-solve-k ctx i1 li1 lx1 x k (fx+ idx 1) (f64- d (f64* lki lki)) diag0)))))
+  ;; Scatter-subtract x[li[p]] -= lx[p] * lki for p in [p, end), in entry order. A single-latch loop with no call keeps
+  ;; the factor lanes bounds-check free and hoists the writability probe of x.
+  (def- chol-axpy-k ((li &i32-vec) (lx &f64-vec) (x !f64-vec) (p i64) (end i64) (lki f64)) -> !f64-vec
+    (if (fx>= p end) x
+      (let ((r (i32-vec-ref li p)))
+        (chol-axpy-k li lx (f64-vec-set x r (f64- (f64-vec-ref x r) (f64* (f64-vec-ref lx p) lki))) (fx+ p 1) end lki))))
 
   ;; Solves L[0..k-1, 0..k-1] l_k = c_k along topological reach stack s[idx..n), appending L[k, i] into column i.
   (def- chol-solve-k ((ctx CholCtx) (iscr !i32-vec) (li !i32-vec) (lx !f64-vec) (x !f64-vec)
@@ -318,10 +304,10 @@
       -> (res/Result (pair i32-vec f64-vec) str)
     (let ((n (cholctx-n ctx)))
       (if (fx>= idx n)
-        (if (or (not (amd/sparse-finite-p d)) (not (f64> diag0 0.0)) (not (f64> d (f64* 1.0e-15 diag0))))
+        (if (or (not (finite-m d)) (not (f64> diag0 0.0)) (not (f64> d (f64* 1.0e-15 diag0))))
           (res/Err "sparse_direct: matrix is not symmetric positive definite")
           (let ((lkk (f64sqrt d)))
-            (if (not (amd/sparse-finite-p (f64/ 1.0 lkk)))
+            (if (not (finite-m (f64/ 1.0 lkk)))
               (res/Err "sparse_direct: Cholesky diagonal underflow or overflow")
               (let* ((ck (i32-vec-ref iscr (fx+ 1 k)))
                      ((i1 !i32-vec) (i32-vec-set iscr (fx+ 1 k) (fx+ ck 1)))
@@ -339,9 +325,13 @@
                (lpi (i32-vec-ref (cholctx-lp ctx) i))
                (cii (i32-vec-ref iscr (fx+ 1 i)))
                (lki (f64/ xi (f64-vec-ref lx lpi))))
-          (if (not (amd/sparse-finite-p lki))
+          (if (not (finite-m lki))
             (res/Err "sparse_direct: numeric overflow in Cholesky")
-            (chol-axpy-k ctx iscr li lx (f64-vec-set x i 0.0) k idx i cii (fx+ lpi 1) lki d diag0))))))
+            (let* (((x1 !f64-vec) (chol-axpy-k li lx (f64-vec-set x i 0.0) (fx+ lpi 1) cii lki))
+                   ((li1 !i32-vec) (i32-vec-set li cii k))
+                   ((lx1 !f64-vec) (f64-vec-set lx cii lki))
+                   ((i1 !i32-vec) (i32-vec-set iscr (fx+ 1 i) (fx+ cii 1))))
+              (chol-solve-k ctx i1 li1 lx1 x1 k (fx+ idx 1) (f64- d (f64* lki lki)) diag0)))))))
 
   ;; Runs single-pass symbolic analysis (etree + exact counts + work check) and numeric Cholesky on permuted cmat.
   (def- sparse-chol-numeric ((cmat sp/CsrMatrix) (perm i32-vec) (invp i32-vec)
@@ -559,10 +549,37 @@
         (block-axpy2 (put (put y (fx+ d1 r) (if z v1 (f64- v1 (f64* l1 yj)))) (fx+ d2 r) (if z v2 (f64- v2 (f64* l2 yj))))
           d1 d2 s l1 l2 (fx+ r 1) m))))
 
-  ;; Applies the strictly-lower entries p in [p, end) of column j (block row s) to every RHS, two at a time when their
-  ;; rows differ (a caller-built factor may repeat a row index, which must stay two sequential updates).
+  ;; Four block-axpy scatters of one column per pass, for four distinct target blocks that also differ from the source
+  ;; block s: every lane then reads only values no scatter of the group writes, exactly as four sequential scatters.
+  (def- block-axpy4 ((y !f64-vec) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (s i64) (l1 f64) (l2 f64) (l3 f64) (l4 f64)
+                     (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m)
+      y
+      (let* ((yj (f64-vec-ref y (fx+ s r))) (z (f64= yj 0.0))
+             (v1 (f64-vec-ref y (fx+ d1 r))) (v2 (f64-vec-ref y (fx+ d2 r)))
+             (v3 (f64-vec-ref y (fx+ d3 r))) (v4 (f64-vec-ref y (fx+ d4 r))))
+        (block-axpy4 (put (put (put (put y (fx+ d1 r) (if z v1 (f64- v1 (f64* l1 yj)))) (fx+ d2 r) (if z v2 (f64- v2 (f64* l2 yj))))
+                               (fx+ d3 r) (if z v3 (f64- v3 (f64* l3 yj))))
+                          (fx+ d4 r) (if z v4 (f64- v4 (f64* l4 yj))))
+          d1 d2 d3 d4 s l1 l2 l3 l4 (fx+ r 1) m))))
+
+  ;; Whether rows a, b, c, d are pairwise distinct and all differ from row j (the block-axpy4 precondition).
+  (def- distinct4? ((a i64) (b i64) (c i64) (d i64) (j i64)) -> bool
+    (not (or (fx= a b) (fx= a c) (fx= a d) (fx= b c) (fx= b d) (fx= c d) (fx= a j) (fx= b j) (fx= c j) (fx= d j))))
+
+  ;; Applies the strictly-lower entries p in [p, end) of column j (block row s) to every RHS, four at a time when their
+  ;; rows are distinct and differ from j, else two at a time when their rows differ (a caller-built factor may repeat
+  ;; a row index or name row j, which must keep the sequential updates).
   (def- block-lcol ((li i32-vec) (lx f64-vec) (y !f64-vec) (p i64) (end i64) (s i64) (m i64)) -> !f64-vec
     (cond
+      ((and (fx<= (fx+ p 4) end)
+            (distinct4? (i32-vec-ref li p) (i32-vec-ref li (fx+ p 1)) (i32-vec-ref li (fx+ p 2)) (i32-vec-ref li (fx+ p 3))
+                        (fx/ s m)))
+       (block-lcol li lx
+         (block-axpy4 y (fx* (i32-vec-ref li p) m) (fx* (i32-vec-ref li (fx+ p 1)) m) (fx* (i32-vec-ref li (fx+ p 2)) m)
+           (fx* (i32-vec-ref li (fx+ p 3)) m) s (f64-vec-ref lx p) (f64-vec-ref lx (fx+ p 1)) (f64-vec-ref lx (fx+ p 2))
+           (f64-vec-ref lx (fx+ p 3)) 0 m)
+         (fx+ p 4) end s m))
       ((and (fx<= (fx+ p 2) end) (not (fx= (i32-vec-ref li p) (i32-vec-ref li (fx+ p 1)))))
        (block-lcol li lx
          (block-axpy2 y (fx* (i32-vec-ref li p) m) (fx* (i32-vec-ref li (fx+ p 1)) m) s
@@ -701,8 +718,8 @@
       -> (res/Result (tuple i32-vec f64-vec f64-vec) str)
     (if (fx>= idx n)
       (let ((adk (absf dk)))
-        (if (or (not (amd/sparse-finite-p dk)) (f64= adk 0.0) (not (f64> adk (f64* 1.0e-15 rmax)))
-                (not (amd/sparse-finite-p (f64/ 1.0 dk))))
+        (if (or (not (finite-m dk)) (f64= adk 0.0) (not (f64> adk (f64* 1.0e-15 rmax)))
+                (not (finite-m (f64/ 1.0 dk))))
           (res/Err "sparse_direct: zero or singular pivot in LDL^T")
           (let* ((ck (i32-vec-ref iscr (fx+ 1 k)))
                  ((i1 !i32-vec) (i32-vec-set iscr (fx+ 1 k) (fx+ ck 1)))
@@ -720,7 +737,7 @@
              (lpi (i32-vec-ref lp i))
              (cii (i32-vec-ref iscr (fx+ 1 i)))
              (lki (f64/ yi (f64-vec-ref dvec i))))
-        (if (not (amd/sparse-finite-p lki))
+        (if (not (finite-m lki))
           (res/Err "sparse_direct: numeric overflow in LDL^T")
           (ldlt-axpy-k cp ci cd par lp iscr li lx dvec (f64-vec-set x i 0.0)
                        k n idx i cii (fx+ lpi 1) yi lki dk rmax)))))
@@ -798,7 +815,7 @@
     (if (fx>= j n)
       t
       (let ((dj (f64-vec-ref d j)))
-        (if (or (f64= dj 0.0) (not (amd/sparse-finite-p dj)) (not (amd/sparse-finite-p (f64/ 1.0 dj))))
+        (if (or (f64= dj 0.0) (not (finite-m dj)) (not (finite-m (f64/ 1.0 dj))))
           nil
           (dvec-nonzero-ok d (fx+ j 1) n)))))
 
@@ -1019,7 +1036,7 @@
         (let* ((i (i32-vec-ref iscr (fx+ (fx+ 4 (fx* 2 n)) px)))
                (v (f64-vec-ref x i))
                (av (absf v))
-               (ncmax (if (or (not (amd/sparse-finite-p av)) (f64> av cmax)) av cmax))
+               (ncmax (if (or (not (finite-m av)) (f64> av cmax)) av cmax))
                (pi (i32-vec-ref iscr (fx+ 4 i))))
           (if (fx>= pi 0)
             (lu-scan-pivot ctx iscr rperm lp up li lx ui ux x k top (fx+ px 1) diag-row
@@ -1042,7 +1059,7 @@
                           (f64> amax 0.0) (f64> dabs 0.0) (not (f64< dabs (f64* piv-tol amax))))
                    ck
                    best-i)))
-      (if (or (fx< ipiv 0) (not (amd/sparse-finite-p cmax)) (not (amd/sparse-finite-p amax)))
+      (if (or (fx< ipiv 0) (not (finite-m cmax)) (not (finite-m amax)))
         (res/Err "sparse_direct: matrix is singular in LU")
         (let* ((piv (f64-vec-ref x ipiv))
                (apiv (absf piv))
@@ -1052,7 +1069,7 @@
                (need-u (fx+ unz0 cnt-u)))
           (cond
             ((or (f64= apiv 0.0) (not (f64> apiv (f64* 1.0e-15 cmax)))
-                 (not (amd/sparse-finite-p (f64/ 1.0 piv))))
+                 (not (finite-m (f64/ 1.0 piv))))
              (res/Err "sparse_direct: matrix is singular in LU"))
             ((fx> (fx+ need-l need-u) max-fac)
              (res/Err "sparse_direct: LU factor nnz exceeds limit"))
@@ -1096,7 +1113,7 @@
                           (fx+ px 1) k ipiv piv lnz (fx+ unz 1) lcap ucap work))
             (t
              (let ((lv (f64/ v piv)))
-               (if (not (amd/sparse-finite-p lv))
+               (if (not (finite-m lv))
                  (res/Err "sparse_direct: numeric overflow in LU factor")
                  (lu-emit-col ctx iscr rperm lp up (i32-vec-set li lnz i) (f64-vec-set lx lnz lv) ui ux x1
                               (fx+ px 1) k ipiv piv (fx+ lnz 1) unz lcap ucap work)))))))))
@@ -1127,7 +1144,7 @@
   ;; Computes sparse left-looking LU factorization P_r A P_c = L U with threshold partial pivoting.
   (def sparse-lu-factor-opts ((a sp/CsrMatrix) (ordering sym) (piv-tol f64) (lim amd/SparseDirectLimits))
       -> (res/Result SparseLuFactor str)
-    (if (or (not (amd/sparse-finite-p piv-tol)) (not (f64> piv-tol 0.0)) (f64> piv-tol 1.0))
+    (if (or (not (finite-m piv-tol)) (not (f64> piv-tol 0.0)) (f64> piv-tol 1.0))
       (res/Err "sparse_direct: LU pivot tolerance must lie in (0, 1]")
       (match (amd/sparse-check-square a lim)
         ((res/Err e) (res/Err e))
