@@ -1,7 +1,7 @@
 /* Minimal /dev/kvm VMM for booting an AlienOS x86-64 ELF64 kernel.
  *
- * Single compilation unit (includes private host headers kvm_boot_virtio.h and
- * kvm_boot_bench.h). Intended for trusted guests only.
+ * Single compilation unit with private host headers for VirtIO and benchmarks.
+ * Intended for trusted guests only.
  *
  * Machine model:
  *   - 8 MiB guest physical RAM at [0x0, 0x800000)
@@ -22,16 +22,18 @@
  *   kvm_boot --kernel ELF --disk FILE
  *            [--script FILE |
  *             --bench-boot [--bench-warm] --baseline PATH --json PATH |
- *             --bench-warm [--baseline PATH] --json PATH]
+ *             --bench-warm [--baseline PATH] --json PATH |
+ *             --bench-user --json PATH (under taskset -c 12-15, disk read-only)]
  *            [--blk-slot N] [--blk-legacy-used] [--blk-stall] [--no-start-info]
- *   Exit 77 only when opening /dev/kvm fails with ENOENT, ENODEV, EACCES or EPERM,
- *   or when --bench-boot / --bench-warm cannot pin two CPUs; API and ioctl failures
- *   exit 1. The last four options are test-only device and boot-ABI quirks (not with
- *   --bench-boot or --bench-warm): move the block device to slot N, omit the status
- *   byte from used.len, never complete requests (and require a guest reset before
- *   shutdown), or enter with EBX=0.
+ *   Exit 77 when opening /dev/kvm fails with ENOENT, ENODEV, EACCES or EPERM,
+ *   or when a benchmark's CPU affinity requirement is not met. API and ioctl
+ *   failures exit 1. The last four options are interactive or script-only quirks:
+ *   move the block device to slot N, omit the status byte from used.len, never
+ *   complete requests (and require a guest reset before shutdown), or enter
+ *   with EBX=0.
  */
 #define _GNU_SOURCE
+#include "alienfs.h"
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -76,8 +78,9 @@
 #define XEN_ELFNOTE_PHYS32_ENTRY 18u
 #define PVH_START_MAGIC UINT32_C(0x336ec578)
 #define PVH_INFO_ADDR UINT64_C(0x6000)
-/* One guest page holds both tables, so the boot pays a single first-touch fault for them. */
+/* One guest page holds the PVH tables and command line, with a single first-touch fault. */
 #define PVH_MEMMAP_ADDR UINT64_C(0x6040)
+#define PVH_CMDLINE_ADDR UINT64_C(0x6080)
 #define PVH_LOW_END UINT64_C(0x7000) /* [0x6000, 0x7000) must stay clear of PT_LOAD. */
 #define MAX_NOTE_BYTES 4096u
 
@@ -94,8 +97,9 @@ struct hvm_memmap_table_entry {
 _Static_assert(sizeof(struct hvm_start_info) == 56, "PVH start_info v1 layout");
 _Static_assert(sizeof(struct hvm_memmap_table_entry) == 24, "PVH memmap entry layout");
 _Static_assert(PVH_INFO_ADDR + sizeof(struct hvm_start_info) <= PVH_MEMMAP_ADDR &&
-                   PVH_MEMMAP_ADDR + 2u * sizeof(struct hvm_memmap_table_entry) <= PVH_LOW_END,
-               "PVH start_info and its two-entry memory map share one page");
+                   PVH_MEMMAP_ADDR + 2u * sizeof(struct hvm_memmap_table_entry) <= PVH_CMDLINE_ADDR &&
+                   PVH_CMDLINE_ADDR + sizeof(ALIENFS_DEFER_CMDLINE) <= PVH_LOW_END - sizeof(uint64_t),
+               "PVH boot data fits before the warm reset canary");
 
 /* Test-only deviations from the default device model and boot ABI. */
 typedef struct {
@@ -377,7 +381,7 @@ static int elf64_load_image(const char *path, uint64_t ram_size, ElfImage *img) 
 }
 
 /* Publishes hvm_start_info v1 and a RAM plus virtio-MMIO memory map for the PVH entry. */
-static uint64_t pvh_write_start_info(uint8_t *ram, uint64_t ram_size) {
+static uint64_t pvh_write_start_info(uint8_t *ram, uint64_t ram_size, int defer_fs) {
     struct hvm_memmap_table_entry map[2];
     memset(map, 0, sizeof map);
     map[0].addr = 0u;
@@ -392,6 +396,10 @@ static uint64_t pvh_write_start_info(uint8_t *ram, uint64_t ram_size) {
     si.version = 1u;
     si.memmap_paddr = PVH_MEMMAP_ADDR;
     si.memmap_entries = 2u;
+    if (defer_fs) {
+        si.cmdline_paddr = PVH_CMDLINE_ADDR;
+        memcpy(ram + si.cmdline_paddr, ALIENFS_DEFER_CMDLINE, sizeof(ALIENFS_DEFER_CMDLINE));
+    }
     memcpy(ram + PVH_MEMMAP_ADDR, map, sizeof map);
     memcpy(ram + PVH_INFO_ADDR, &si, sizeof si);
     return PVH_INFO_ADDR;
@@ -429,6 +437,16 @@ static const struct {
     [BENCH_STAGE_HALT] = {"halt", NULL, 0u},
 };
 
+/* Optional per-VM serial plan, starting with a banner and terminated by a
+ * command-less, empty shutdown step that rejects further output. */
+typedef struct {
+    const char *name;
+    const char *cmd;
+    const char *reply;
+    size_t reply_len;
+    uint64_t *sample_ns; /* NULL for untimed exchanges. */
+} BenchExchange;
+
 typedef enum {
     COM1_RES_OK = 0,
     COM1_RES_EOF_BEFORE_HALT = 1,
@@ -463,6 +481,8 @@ typedef struct {
     /* Bench TX capture state; only warm boots dirty the guest after recording ps. */
     int warm_witness;
     BenchStage bench_stage;
+    const BenchExchange *bench_exchange;
+    uint64_t t_exchange;
     char cap_buf[256];
     size_t cap_len;
     uint64_t t_banner;
@@ -588,12 +608,42 @@ static Com1Result com1_bench_advance(Com1 *u) {
     return com1_queue_rx(u, cmd, len) == 0 ? COM1_RES_OK : COM1_RES_IO_ERR;
 }
 
+/* Record the completed reply before moving to the next command's timing window. */
+static Com1Result com1_bench_exchange_advance(Com1 *u) {
+    const BenchExchange *done = u->bench_exchange;
+    if (done->sample_ns != NULL) {
+        uint64_t end = monotonic_ns();
+        if (end <= u->t_exchange) {
+            snprintf(u->bench_err, sizeof u->bench_err, "invalid %s timestamps", done->name);
+            return COM1_RES_BENCH_MISMATCH;
+        }
+        *done->sample_ns = end - u->t_exchange;
+    }
+    if (com1_rx_avail(u) != 0) {
+        snprintf(u->bench_err, sizeof u->bench_err, "%s reply before consuming its command", done->name);
+        return COM1_RES_BENCH_MISMATCH;
+    }
+
+    const BenchExchange *next = ++u->bench_exchange;
+    u->cap_len = 0;
+    u->cap_buf[0] = '\0';
+    if (next->cmd == NULL) {
+        u->bench_stage = BENCH_STAGE_HALT;
+        u->rx_eof = 1;
+        return COM1_RES_OK;
+    }
+    size_t len = strlen(next->cmd);
+    if (next->sample_ns != NULL) u->t_exchange = monotonic_ns();
+    return com1_queue_rx(u, next->cmd, len) == 0 ? COM1_RES_OK : COM1_RES_IO_ERR;
+}
+
 static Com1Result com1_bench_tx_byte(Com1 *u, uint8_t ch) {
     BenchStage stage = u->bench_stage;
-    if (stage == BENCH_STAGE_HALT) return COM1_RES_OK;
+    const BenchExchange *exchange = u->bench_exchange;
+    if (exchange == NULL && stage == BENCH_STAGE_HALT) return COM1_RES_OK;
 
-    const char *want = bench_replies[stage].reply;
-    size_t want_len = bench_replies[stage].len;
+    const char *want = exchange != NULL ? exchange->reply : bench_replies[stage].reply;
+    size_t want_len = exchange != NULL ? exchange->reply_len : bench_replies[stage].len;
     if (u->cap_len < sizeof(u->cap_buf) - 1u) {
         u->cap_buf[u->cap_len] = (char)ch;
         u->cap_buf[u->cap_len + 1u] = '\0';
@@ -603,12 +653,14 @@ static Com1Result com1_bench_tx_byte(Com1 *u, uint8_t ch) {
     if (u->cap_len > want_len || (char)ch != want[u->cap_len - 1u]) {
         snprintf(u->bench_err, sizeof u->bench_err,
                  "unexpected %s output at byte %zu (got %#04x, want %#04x, seen='%.*s')",
-                 bench_replies[stage].name, u->cap_len - 1u, (unsigned)ch,
+                 exchange != NULL ? exchange->name : bench_replies[stage].name,
+                 u->cap_len - 1u, (unsigned)ch,
                  u->cap_len <= want_len ? (unsigned)(unsigned char)want[u->cap_len - 1u] : 0u,
                  (int)(u->cap_len < 64u ? u->cap_len : 64u), u->cap_buf);
         return COM1_RES_BENCH_MISMATCH;
     }
-    return u->cap_len == want_len ? com1_bench_advance(u) : COM1_RES_OK;
+    if (u->cap_len != want_len) return COM1_RES_OK;
+    return exchange != NULL ? com1_bench_exchange_advance(u) : com1_bench_advance(u);
 }
 
 static Com1Result com1_handle_io(Com1 *u, uint16_t port, uint8_t direction, uint8_t size,
@@ -702,7 +754,8 @@ static Com1Result com1_handle_io(Com1 *u, uint16_t port, uint8_t direction, uint
                 } else if (u->mode == COM1_MODE_BENCH && u->idle_lsr_polls >= EOF_LSR_POLL_LIMIT) {
                     snprintf(u->bench_err, sizeof u->bench_err,
                              "guest stalled polling RX during %s stage (seen='%.*s')",
-                             bench_replies[u->bench_stage].name,
+                             u->bench_exchange != NULL ? u->bench_exchange->name :
+                                 bench_replies[u->bench_stage].name,
                              (int)(u->cap_len < 64u ? u->cap_len : 64u), u->cap_buf);
                     return COM1_RES_BENCH_MISMATCH;
                 }
@@ -873,7 +926,7 @@ static int vm_init_cpu_flat32(int vcpu_fd, uint64_t entry, uint64_t start_info) 
 
 static int vm_create(Vm *vm, const char *kernel_path, const char *disk_path, Com1Mode mode,
                      const uint8_t *script_buf, size_t script_len, const VmQuirks *quirks,
-                     ElfImage *reload) {
+                     ElfImage *reload, int read_only) {
     memset(vm, 0, sizeof *vm);
     vm->kvm_fd = vm->vm_fd = vm->vcpu_fd = vm->disk_fd = -1;
 
@@ -943,12 +996,12 @@ static int vm_create(Vm *vm, const char *kernel_path, const char *disk_path, Com
         return 1;
     }
 
-    int read_only = reload != NULL; /* Reusable VMs open an existing backing file read-only. */
     if (vblk_open_disk(disk_path, read_only, &vm->disk_fd, &vm->disk_size) != 0) {
         vm_destroy(vm);
         return 1;
     }
-    uint64_t start_info = quirks->no_start_info ? 0u : pvh_write_start_info(vm->ram, GUEST_RAM_SIZE);
+    uint64_t start_info = quirks->no_start_info ? 0u :
+        pvh_write_start_info(vm->ram, GUEST_RAM_SIZE, mode == COM1_MODE_BENCH || quirks->blk_stall);
     vblk_init(&vm->vblk, vm->disk_fd, vm->disk_size, vm->ram, GUEST_RAM_SIZE, read_only);
     vm->vblk.slot = quirks->blk_slot;
     vm->vblk.legacy_used_len = quirks->legacy_used_len;
@@ -1117,7 +1170,7 @@ static int vm_run_loop(Vm *vm) {
 #define WARM_MAX_MSRS 11u
 /* Outside the PVH structs, inside the page the ELF loader protects from PT_LOAD. */
 #define WARM_RAM_CANARY_ADDR (PVH_LOW_END - sizeof(uint64_t))
-_Static_assert(WARM_RAM_CANARY_ADDR >= PVH_MEMMAP_ADDR + 2u * sizeof(struct hvm_memmap_table_entry),
+_Static_assert(WARM_RAM_CANARY_ADDR >= PVH_CMDLINE_ADDR + sizeof(ALIENFS_DEFER_CMDLINE),
                "warm reset witness must not overlap PVH data");
 
 typedef struct {
@@ -1156,34 +1209,38 @@ static void vm_warm_destroy(WarmVm *w) {
     vm_destroy(&w->vm);
 }
 
-/* The shipped PVH guest writes only EFER (restored by KVM_SET_SREGS). It does
- * not enable pvclock, steal time, async PF, or write TSC_AUX or SPEC_CTRL.
- * These additional architectural MSRs are restored when KVM exposes them. */
-static void vm_warm_snapshot_msrs(int vcpu_fd, WarmMsrBuf *out) {
-    static const uint32_t k_msr_indices[WARM_MAX_MSRS] = {
-        0x00000010u, /* IA32_TSC */
-        0x0000003bu, /* IA32_TSC_ADJUST */
-        0x00000174u, /* IA32_SYSENTER_CS */
-        0x00000175u, /* IA32_SYSENTER_ESP */
-        0x00000176u, /* IA32_SYSENTER_EIP */
-        0x00000277u, /* IA32_PAT */
-        0xc0000081u, /* MSR_STAR */
-        0xc0000082u, /* MSR_LSTAR */
-        0xc0000083u, /* MSR_CSTAR */
-        0xc0000084u, /* MSR_SYSCALL_MASK */
-        0xc0000102u, /* MSR_KERNEL_GS_BASE */
+/* The PVH guest writes STAR, LSTAR, FMASK (SYSCALL_MASK) and KERNEL_GS_BASE
+ * for its user-mode syscall path. Restore them here along with the other
+ * architectural MSRs exposed by KVM. KVM_SET_SREGS restores FS/GS base and EFER.
+ * The guest does not enable pvclock, steal time or async PF, and does not write
+ * TSC_AUX or SPEC_CTRL. */
+static int vm_warm_add_msr(int vcpu_fd, WarmMsrBuf *out, uint32_t index) {
+    WarmMsrBuf probe = {.nmsrs = 1u};
+    probe.entries[0].index = index;
+    if (ioctl(vcpu_fd, KVM_GET_MSRS, &probe) != 1 || ioctl(vcpu_fd, KVM_SET_MSRS, &probe) != 1) return -1;
+    out->entries[out->nmsrs++] = probe.entries[0];
+    return 0;
+}
+
+static int vm_warm_snapshot_msrs(int vcpu_fd, WarmMsrBuf *out) {
+    static const uint32_t required[] = {
+        0xc0000081u, /* STAR */
+        0xc0000082u, /* LSTAR */
+        0xc0000084u, /* FMASK */
+        0xc0000102u, /* KERNEL_GS_BASE */
     };
+    static const uint32_t optional[] = {0x10u, 0x3bu, 0x174u, 0x175u, 0x176u, 0x277u, 0xc0000083u};
+    _Static_assert(sizeof required + sizeof optional <= WARM_MAX_MSRS * sizeof(uint32_t), "MSR snapshot capacity");
     memset(out, 0, sizeof *out);
-    uint32_t n = 0u;
-    for (size_t i = 0; i < WARM_MAX_MSRS; ++i) {
-        WarmMsrBuf probe = {.nmsrs = 1u};
-        probe.entries[0].index = k_msr_indices[i];
-        if (ioctl(vcpu_fd, KVM_GET_MSRS, &probe) == 1 &&
-            ioctl(vcpu_fd, KVM_SET_MSRS, &probe) == 1) {
-            out->entries[n++] = probe.entries[0];
+    for (size_t i = 0; i < sizeof required / sizeof required[0]; ++i) {
+        if (vm_warm_add_msr(vcpu_fd, out, required[i]) != 0) {
+            fprintf(stderr, "kvm_boot: cannot snapshot and restore required syscall MSR %#x\n", required[i]);
+            return -1;
         }
     }
-    out->nmsrs = n;
+    for (size_t i = 0; i < sizeof optional / sizeof optional[0]; ++i)
+        (void)vm_warm_add_msr(vcpu_fd, out, optional[i]);
+    return 0;
 }
 
 /* Pre-create a normal PVH VM once, retaining the validated ELF for repeated reloads. */
@@ -1191,7 +1248,7 @@ static int vm_warm_init(WarmVm *w, const char *kernel_path, const char *disk_pat
     static const VmQuirks none;
     memset(w, 0, sizeof *w);
     Vm *vm = &w->vm;
-    int rc = vm_create(vm, kernel_path, disk_path, COM1_MODE_BENCH, NULL, 0u, &none, &w->elf);
+    int rc = vm_create(vm, kernel_path, disk_path, COM1_MODE_BENCH, NULL, 0u, &none, &w->elf, 1);
     if (rc != 0) {
         elf64_image_destroy(&w->elf); /* vm_create already cleaned up the VM. */
         return rc;
@@ -1291,7 +1348,10 @@ static int vm_warm_init(WarmVm *w, const char *kernel_path, const char *disk_pat
         w->has_mp_state = 1;
     }
 
-    vm_warm_snapshot_msrs(vm->vcpu_fd, &w->init_msrs);
+    if (vm_warm_snapshot_msrs(vm->vcpu_fd, &w->init_msrs) != 0) {
+        vm_warm_destroy(w);
+        return 1;
+    }
     return 0;
 }
 
@@ -1323,7 +1383,7 @@ static int vm_warm_reset(WarmVm *w) {
 
     memset(vm->ram, 0, (size_t)GUEST_RAM_SIZE);
     elf64_image_copy_to_ram(&w->elf, vm->ram);
-    (void)pvh_write_start_info(vm->ram, GUEST_RAM_SIZE);
+    (void)pvh_write_start_info(vm->ram, GUEST_RAM_SIZE, 1);
     if (vblk_rd64(vm->ram + WARM_RAM_CANARY_ADDR) != 0u) {
         fprintf(stderr, "kvm_boot: RAM witness survived warm reset\n");
         return -1;
@@ -1408,7 +1468,7 @@ static int vm_boot_bench_one(const char *kernel_path, const char *disk_path,
     static const VmQuirks none;
     Vm vm;
     uint64_t t0 = monotonic_ns();
-    int rc = vm_create(&vm, kernel_path, disk_path, COM1_MODE_BENCH, NULL, 0u, &none, NULL);
+    int rc = vm_create(&vm, kernel_path, disk_path, COM1_MODE_BENCH, NULL, 0u, &none, NULL, 0);
     if (rc != 0) return rc;
     rc = vm_run_loop(&vm);
     if (rc == 0) {
@@ -1427,6 +1487,7 @@ static int vm_boot_bench_one(const char *kernel_path, const char *disk_path,
 }
 
 #include "kvm_boot_bench.h"
+#include "kvm_boot_user_bench.h"
 
 /* ---- Script file loader & interactive TTY guard ---- */
 static int read_entire_file(const char *path, uint8_t **out_buf, size_t *out_len) {
@@ -1471,12 +1532,14 @@ static void usage(const char *prog) {
             "  %s --kernel ELF --disk FILE --script FILE\n"
             "  %s --kernel ELF --disk FILE --bench-boot [--bench-warm] --baseline PATH --json PATH\n"
             "  %s --kernel ELF --disk FILE --bench-warm [--baseline PATH] --json PATH\n"
+            "  taskset -c 12-15 %s --kernel ELF --disk EXISTING_FILE --bench-user --json PATH\n"
+            "  %s --kernel ELF --disk EXISTING_FILE --bench-user-fallback --json PATH\n"
             "Test-only quirks (interactive or --script only):\n"
             "  --blk-slot N       place the block device in 512-byte slot N (0..7) at 0xfeb00000\n"
             "  --blk-legacy-used  omit the status byte from used.len\n"
             "  --blk-stall        never complete requests; require a guest reset before shutdown\n"
             "  --no-start-info    enter the PVH entry point with EBX=0\n",
-            prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -1487,6 +1550,7 @@ int main(int argc, char **argv) {
     const char *json_path = NULL;
     int bench_boot = 0;
     int bench_warm = 0;
+    int bench_user = 0;
     int quirky = 0;
     VmQuirks quirks;
     memset(&quirks, 0, sizeof quirks);
@@ -1523,6 +1587,12 @@ int main(int argc, char **argv) {
                 return 2;
             }
             bench_warm = 1;
+        } else if (strcmp(arg, "--bench-user") == 0 || strcmp(arg, "--bench-user-fallback") == 0) {
+            if (bench_user) {
+                usage(argv[0]);
+                return 2;
+            }
+            bench_user = strcmp(arg, "--bench-user-fallback") == 0 ? 2 : 1;
         } else if (strcmp(arg, "--baseline") == 0) {
             if (baseline_path != NULL || i + 1 >= argc) {
                 usage(argv[0]);
@@ -1554,27 +1624,16 @@ int main(int argc, char **argv) {
         }
     }
 
-    int any_bench = bench_boot || bench_warm;
-    if (kernel_path == NULL || disk_path == NULL) {
+    int any_bench = bench_boot || bench_warm || bench_user;
+    if (kernel_path == NULL || disk_path == NULL ||
+        (any_bench && (json_path == NULL || script_path != NULL || quirky)) ||
+        (!any_bench && (baseline_path != NULL || json_path != NULL)) ||
+        (bench_boot && baseline_path == NULL) ||
+        (bench_user && (bench_boot || bench_warm || baseline_path != NULL))) {
         usage(argv[0]);
         return 2;
     }
-    if (script_path != NULL && (any_bench || baseline_path != NULL || json_path != NULL)) {
-        usage(argv[0]);
-        return 2;
-    }
-    if (!any_bench && (baseline_path != NULL || json_path != NULL)) {
-        usage(argv[0]);
-        return 2;
-    }
-    if (any_bench && (json_path == NULL || quirky)) {
-        usage(argv[0]);
-        return 2;
-    }
-    if (bench_boot && baseline_path == NULL) {
-        usage(argv[0]);
-        return 2;
-    }
+    if (bench_user) return run_user_bench(kernel_path, disk_path, json_path, bench_user == 2);
 
     int probe = kvm_probe_available();
     if (probe != 0) return probe;
@@ -1609,7 +1668,7 @@ int main(int argc, char **argv) {
     }
 
     Vm vm;
-    int rc = vm_create(&vm, kernel_path, disk_path, mode, script_buf, script_len, &quirks, NULL);
+    int rc = vm_create(&vm, kernel_path, disk_path, mode, script_buf, script_len, &quirks, NULL, 0);
     if (rc == 0) {
         rc = vm_run_loop(&vm);
         vm_destroy(&vm);
