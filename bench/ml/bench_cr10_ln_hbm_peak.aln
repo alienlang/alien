@@ -1,0 +1,183 @@
+;;; bench/ml/bench_cr10_ln_hbm_peak.aln -- CR10-W3 A100 benchmark: BF16/FP16 warp LayerNorm, CR9-W2 vs CR10-W3.
+;;;
+;;; Measures CUDA Graph device time (us per LayerNorm) on the CUDA daemon for the CR9-W2 u32-word kernel
+;;; (lw/ln-cr9-fwd-ast-dt) and the kernel lw/ln-warp-fwd-ast-for serves (a CR10-W3 u64-word width-class kernel for
+;;; D % 4 = 0, CR9 for D % 4 = 2), biased, in ABBA rounds. Each graph captures ALIEN_BENCH_GRAPH_K launches (default
+;;; 20) so the per-graph launch gap is amortized; the reported time is the median over rounds of last_batch_ms / K.
+;;; Also prints the effective HBM bandwidth (read x + write y). Shapes: the RecSys / Flagship axis (M = 256..32768,
+;;; D = 64..3072), the 128 < D < 256 widths and D % 4 = 2 widths, or ALIEN_BENCH_SHAPES (comma-separated RxC with an
+;;; even C). Usage (GPU 2 shown):
+;;;   CUDA_VISIBLE_DEVICES=2 ./build/alien-run --lib-dir lib bench/ml/bench_cr10_ln_hbm_peak.aln
+
+(import ml.runtime :as rt)
+(import ml.cuda_ln_warp :as lw)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the benchmark with a label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "bench_cr10_ln_hbm_peak: " label))))
+
+;; Unwraps (ok . v) or raises.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "bench_cr10_ln_hbm_peak " label ": " (format-sexp r)))))
+
+;; Positive integer env var or default.
+(def- env-int ((name str) (dflt i64)) -> i64 !exec
+  (let ((v (s/parse-int-strict (sh/getenv-or name (str dflt)))))
+    (if (or (null v) (fx<= v 0)) dflt v)))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Builds an f32-vec of n values in (-scale, scale).
+(def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 7)) scale))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; Uploads an f32-vec as dt (bf16 or f16).
+(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok (cat "upload " (str dt)) (if (eq dt 'bf16) (rt/rt-upload-bf16 sess v) (rt/rt-upload-f16 sess v))))
+
+;; Frees handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Sends one raw V1 line and returns the OK payload.
+(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
+  (let ((r (s/trim (ok line (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
+    (check (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
+    (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
+
+;; Median of a list of f64.
+(def- median ((xs (list f64))) -> f64
+  (let* ((v (s/sort-f64s xs)) (n (length v)))
+    (if (fx= n 0) 0.0 (nth (fx/ n 2) v))))
+
+;; Non-negative f64 formatted to 2 decimals.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
+    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+;; Sends line k times.
+(def- raw-rep! ((sess rt/RtSession) (line str) (k i64)) -> bool (!io !net !try)
+  (if (fx<= k 0) t (let ((_r (raw! sess line))) (raw-rep! sess line (fx- k 1)))))
+
+;; Device time (us per launch) of one launch line: a CUDA Graph of k launches replayed iters times.
+(def- graph-us ((sess rt/RtSession) (line str) (k i64) (iters i64)) -> f64 (!io !net !try)
+  (let* ((_w (raw! sess line))
+         (_b (raw! sess "CGRAPH_BEGIN"))
+         (_l (raw-rep! sess line k))
+         (gid (s/trim (raw! sess "CGRAPH_END")))
+         (_r (raw! sess (cat "CGRAPH_RUN " gid " 1 " (str iters))))
+         (ms (get (ok "INFO" (rt/rt-info sess)) "last_batch_ms")))
+    (raw! sess (cat "CGRAPH_FREE " gid))
+    (check "last_batch_ms" (and (stringp ms) (fx> (len ms) 0)))
+    (f64/ (f64* (f64 ms) 1000.0) (f64 k))))
+
+;; ABBA rounds of two launch lines; returns (median-a . median-b).
+(def- abba ((sess rt/RtSession) (la str) (lb str) (k i64) (iters i64) (n i64) (xa (list f64)) (xb (list f64))) -> (pair f64 f64)
+  (!io !net !try)
+  (if (fx<= n 0) (cons (median xa) (median xb))
+    (let* ((a1 (graph-us sess la k iters)) (b1 (graph-us sess lb k iters))
+           (b2 (graph-us sess lb k iters)) (a2 (graph-us sess la k iters)))
+      (abba sess la lb k iters (fx- n 1) (cons a1 (cons a2 xa)) (cons b1 (cons b2 xb))))))
+
+;; Loads a verified LayerNorm kernel unchecked.
+(def- kload! ((sess rt/RtSession) (label str) (ast any)) -> i64 (!io !fs !net !try)
+  (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label (lw/ln-kernel-verified ast)) nil))))
+
+;; A biased LayerNorm KERNEL_LAUNCH line with the given rows-per-block and lanes scalars.
+(def- ln-line ((kid i64) (dt sym) (x i64) (w i64) (b i64) (y i64) (rows i64) (cols i64) (rpb i64) (lanes i64)) -> str
+  (let ((ty (str dt)))
+    (fru/fmt-cuda-launch kid (list (fx/ (fx+ rows (fx- rpb 1)) rpb) 1 1) '(32 1 1)
+                         (list (cat "r:" ty ":" (str x)) (cat "r:" ty ":" (str w)) (cat "r:" ty ":" (str b))
+                               (cat "w:" ty ":" (str y)) (cat "s:i32:" (str cols))
+                               (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 1.0e-5)))
+                               (cat "s:i32:" (str rows)) (cat "s:i32:" (str rpb)) (cat "s:i32:" (str lanes))))))
+
+;; Benchmarks one (dt, rows, cols) shape: CR9-W2 vs CR10-W3 device time, speedup and CR10 effective bandwidth.
+(def- bench-shape! ((sess rt/RtSession) (ks (list i64)) (dt sym) (rows i64) (cols i64) (k i64) (iters i64) (rounds i64)) -> bool
+  (!io !fs !net !try)
+  (let* ((k9 (nth (if (eq dt 'bf16) 0 1) ks))
+         (k10 (kload! sess (cat "cr10 " (str dt) " " (str cols)) (lw/ln-warp-fwd-ast-for t dt cols)))
+         (x (up! sess dt (rnd 8 (fx* rows cols) 3.0))) (w (up! sess dt (rnd 9 cols 1.0))) (b (up! sess dt (rnd 10 cols 0.5)))
+         (y (ok "FILL" (rt/rt-fill sess (str dt) (fx* rows cols) 0.0)))
+         (l9 (ln-line k9 dt x w b y rows cols (lw/ln-cr9-fwd-rows-per-block-dt dt rows cols) (lw/ln-warp-fwd-lanes cols)))
+         (l10 (ln-line k10 dt x w b y rows cols (lw/ln-warp-fwd-rows-per-block-dt dt rows cols) (lw/ln-warp-fwd-lanes-dt dt cols)))
+         (r (abba sess l9 l10 k iters rounds nil nil))
+         (gbs (f64/ (f64* 4.0 (f64 (fx* rows cols))) (f64* (cdr r) 1000.0))))
+    (free-all! sess (list x w b y))
+    (print (cat "  LN " (str dt) " " (str rows) "x" (str cols) "  CR9=" (f2 (car r)) " us  CR10=" (f2 (cdr r))
+                " us  speedup=" (f2 (f64/ (car r) (cdr r))) "x  CR10 x+y traffic=" (f2 gbs) " GB/s"))
+    t))
+
+;; Runs every shape of the list for both 16-bit dtypes.
+(def- bench-all! ((sess rt/RtSession) (ks (list i64)) (shapes (list any)) (k i64) (iters i64) (rounds i64)) -> bool
+  (!io !fs !net !try)
+  (if (null shapes) t
+    (let* ((sh (car shapes))
+           (_b (bench-shape! sess ks 'bf16 (car sh) (cadr sh) k iters rounds))
+           (_h (bench-shape! sess ks 'f16 (car sh) (cadr sh) k iters rounds)))
+      (bench-all! sess ks (cdr shapes) k iters rounds))))
+
+;; Default shapes: the RecSys / Flagship axis plus the CR10-W3 R1 regression widths (128 < D < 256, D % 4 = 2).
+(def- default-shapes () -> (list any)
+  '((256 64) (1024 256) (4096 256) (4096 512) (4096 1024) (32768 64) (32768 128) (32768 256) (32768 512)
+    (32768 1024) (1024 96) (1024 192) (4096 192) (32768 192) (32768 384) (32768 768) (8192 3072) (1024 130)
+    (4096 130) (32768 130) (4096 258) (32768 258)))
+
+;; Parses one RxC token of ALIEN_BENCH_SHAPES, or nil.
+(def- parse-shape ((tok str)) -> any
+  (let* ((p (s/split-char tok "x")) (r (if (fx= (length p) 2) (s/parse-int-strict (car p)) nil))
+         (c (if (fx= (length p) 2) (s/parse-int-strict (cadr p)) nil)))
+    (if (and r c (fx> r 0) (fx> c 1) (fx= (fxmod c 2) 0)) (list r c) nil)))
+
+;; Shapes from ALIEN_BENCH_SHAPES (comma-separated RxC, even C), else default-shapes.
+(def- env-shapes () -> (list any) !exec
+  (let* ((v (sh/getenv-or "ALIEN_BENCH_SHAPES" ""))
+         (ps (if (equal v "") nil (keep-shapes (s/split-char v ",")))))
+    (if (null ps) (default-shapes) ps)))
+
+;; The parseable shapes of a token list, in order.
+(def- keep-shapes ((ts (list str))) -> (list any)
+  (if (null ts) nil
+    (let ((p (parse-shape (car ts)))) (if (null p) (keep-shapes (cdr ts)) (cons p (keep-shapes (cdr ts)))))))
+
+;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Main entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (resolve-daemon!))
+         (sess (ok "cuda daemon" (rt/rt-start bin "cuda")))
+         (k (env-int "ALIEN_BENCH_GRAPH_K" 20))
+         (iters (env-int "ALIEN_BENCH_ITERS" 20))
+         (rounds (env-int "ALIEN_BENCH_ROUNDS" 3))
+         (r (xa-try (lambda ()
+                      (print (cat "bench_cr10_ln_hbm_peak: GPU " (get (ok "INFO" (rt/rt-info sess)) "device_name")
+                                  ", graph of " (str k) " launches x " (str iters) " replays, " (str rounds) " ABBA rounds"))
+                      (let ((ks (list (kload! sess "cr9 bf16" (lw/ln-cr9-fwd-ast-dt t 'bf16)) (kload! sess "cr9 f16" (lw/ln-cr9-fwd-ast-dt t 'f16)))))
+                        (print "=== LayerNorm (CR9-W2 u32-word vs ln-warp-fwd-ast-for), biased ===")
+                        (bench-all! sess ks (env-shapes) k iters rounds))))))
+    (rt/rt-stop sess)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (print "BENCH_CR10_LN_HBM_PEAK_DONE")
+    0))
+
+;; CLI entrypoint for alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))
