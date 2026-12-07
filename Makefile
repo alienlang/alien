@@ -906,7 +906,7 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 #   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with
 #      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 / SSH PQ KEX with live OpenSSL and ssh-keygen).
 #   4. dudect positive control (`ct_dudect_harness.aln`).
-#   5. All 5 OpenSSL 3.5+ differential fuzzers (`tests/crypto/*openssl*.py`, PYTHON3 default /usr/bin/python3).
+#   5. All 6 OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.py`, PYTHON3 default /usr/bin/python3).
 #   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`).
 #   7. PQ ACR TLS / QUIC suites (t63_acr_tls_aes256_mldsa_pq, t64_acr_quic_pq_hw_aead; x86-64 + qemu-aarch64).
 # Set VERIFY_CRYPTO_STRICT=1 to fail on any [SKIP].
