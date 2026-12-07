@@ -1898,7 +1898,8 @@ fn xav_amir_rt_arity_acr(nm: String) -> i64 {
         } else {
             -1
         }
-    } else if ((nm == "rt_acr_poll") ||
+    } else if ((nm == "rt_acr_make_ref") ||
+        (nm == "rt_acr_poll") ||
         (nm == "rt_acr_recv") ||
         (nm == "rt_acr_self") ||
         (nm == "rt_acr_sys_time_ns")) {

@@ -303219,6 +303219,8 @@ lF U2 ^ !lF0 xA8w
     (quad-data 0)
     (label "acr_rmon_next_ref")
     (quad-data 1)
+    (label "acr_next_ref")
+    (quad-data 1)
     (label "acr_rmon_fl_lock")
     (quad-data 0)
     (label "acr_rmon_fl_head")
@@ -303333,7 +303335,7 @@ lF U2 ^ !lF0 xA8w
     "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap"
     "acr_msg_batches" "acr_msg_gact" "acr_msg_trim_act" "acr_msg_trim_ns"
     "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom" "acr_idle_sleepers" "acr_idle_nappers"
-    "acr_idle_spinner" "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref"
+    "acr_idle_spinner" "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref" "acr_next_ref"
     "acr_rmon_fl_lock" "acr_rmon_fl_head"
     "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt"
     "acr_rwatch_fl_lock" "acr_rwatch_fl_head"
@@ -303522,6 +303524,7 @@ lF U2 ^ !lF0 xA8w
     (data "acr_d_msg_net_err" "string" "Remote actor send is not supported in ACR mode\n")
     (data "acr_d_msg_not_actor" "string" "Actor operation called from non-actor native thread\n")
     (data "acr_d_msg_id_ovf" "string" "ACR local actor ID space exhausted\n")
+    (data "acr_d_msg_ref_ovf" "string" "ACR request reference space exhausted\n")
     (data "acr_d_msg_mbox_full" "string" "ACR actor mailbox capacity exceeded\n")
     (data "acr_d_msg_mv_timeout" "string" "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n")
     (data "acr_d_msg_mv_kind" "string" "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n")
@@ -304080,6 +304083,19 @@ lF U2 ^ !lF0 xA8w
         (store i64 (i64->ptr p) 0 4168)
         (store i64 (i64->ptr p) 8 raw)
         (ret (i64->val (or p 5)))))))
+
+;; Emit a process-wide correlation reference allocator that saturates rather than recycling ids.
+(def- xa-acr-rt-abi-make-ref ()
+  '((routine "rt_acr_make_ref" () -> (val)
+      (call-void "rt_w1s_chk_cap" 32)
+      (let* ((word i64 (sym-addr "acr_next_ref"))
+             (next i64 (load-acq i64 (i64->ptr word) 0)))
+        (while (<= next 1152921504606846975)
+          (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr word) 0 next (+ next 1))
+            (if ok (ret (fix-word (shl next 3))))
+            (set! next old)))
+        (call-void "rt_fatal_str" (data "acr_d_msg_ref_ovf"))
+        (ret (nil))))))
 
 ;; Build descriptor initialization, publication, and failure cleanup.
 (def- xa-acr-rt-abi-spawn-publish ()
@@ -304953,6 +304969,7 @@ lF U2 ^ !lF0 xA8w
     ,@(xa-acr-rt-abi-park-timers)
     ,@(xa-acr-rt-abi-mailbox-recv)
     ,@(xa-acr-rt-abi-self)
+    ,@(xa-acr-rt-abi-make-ref)
     ,@(xa-acr-rt-abi-spawn)
     ,@(xa-acr-rt-abi-send)
     ,@(xa-acr-rt-abi-move-detach)
@@ -305143,6 +305160,7 @@ lF U2 ^ !lF0 xA8w
       (list "rt_acr_arm_pending_locked" (list "i64" "i64" "i64" "i64") (list "i64" "i64"))
       (list "rt_acr_recv_mbox_impl" (list "i64") (list "val" "i64"))
       (list "rt_acr_self" nil (list "val"))
+      (list "rt_acr_make_ref" nil (list "val"))
       (list "rt_acr_spawn" (list "val" "val") (list "val"))
       (list "rt_acr_send" (list "val" "val") (list "val"))
       (list "rt_acr_mv_detach" (list "val") (list "i64"))
@@ -326007,6 +326025,7 @@ lF U2 ^ !lF0 xA8w
         ((equal b "__acr_rt_trap_exit") (list "rt_acr_trap_exit" "actors" 1))
         ((equal b "__acr_rt_exit_signal") (list "rt_acr_exit_signal" "actors" 2))
         ((equal b "__acr_rt_demonitor") (list "rt_acr_demonitor" "actors" 1))
+        ((equal b "__acr_rt_make_ref") (list "rt_acr_make_ref" "actors" 0))
         ((equal b "__acr_rt_monotonic_ns") (list "rt_acr_monotonic_ns" "io" 1))
         ((equal b "__acr_rt_tcp_listen") (list "rt_acr_tcp_listen" "io" 1))
         ((equal b "__acr_rt_tcp_listen_reuseport") (list "rt_acr_tcp_listen_reuseport" "io" 1))
