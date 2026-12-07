@@ -155,7 +155,7 @@
                    (smx1 (if (or (fx= seen 0) (fx> sv smax)) sv smax)))
               (scan-items-bounds items ci nc rk gcol (fx+ i 1) nr idx kcol scol kmn1 kmx1 smn1 smx1 (fx+ seen 1)))))))
       ((fx>= ci nc)
-       (if (or (fx= seen 0) (fx> (fx- smax smin) 4095)) nil (vec kmin kmax smin (fx+ (fx- smax smin) 1) seen)))
+       (if (or (fx= seen 0) (not (c/dw-zone-span-below-p smin smax 4096))) nil (vec kmin kmax smin (fx+ (fx- smax smin) 1) seen)))
       (t (let* ((it (pvec-ref items ci)) (ch (car it)) (sel (cdr it)) (cols (c/dwchunk-cols ch))
                 (n1 (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
                 (ix1 (if (null sel) nil (c/dwselvec-idx sel))))
@@ -233,11 +233,7 @@
                                      (c/ChunkI64 (i64-vec-make 0 0) nil) (c/ChunkI32 (i32-vec-make 0 0) nil) 0 0 0 0 0)))
           (if (null b5) nil
             (let* ((kmin (vec-ref b5 0)) (kmax (vec-ref b5 1)) (smin (vec-ref b5 2)) (sspan (vec-ref b5 3)) (seen (vec-ref b5 4))
-                   (kdiff-ok (and (fx>= kmax kmin)
-                                  (or (and (fx>= kmin 0) (fx<= (fx- kmax kmin) 131071))
-                                      (and (fx< kmin 0) (fx<= kmax 0) (fx<= (fx- kmax kmin) 131071))
-                                      (and (fx< kmin 0) (fx> kmax 0) (fx>= kmin -131071) (fx<= kmax 131071)
-                                           (fx<= (fx- kmax kmin) 131071))))))
+                   (kdiff-ok (and (fx>= kmax kmin) (c/dw-zone-span-below-p kmin kmax 131072))))
               (if kdiff-ok
                 (let ((kspan (fx+ (fx- kmax kmin) 1)))
                   (fill-direct-star-lp items 0 nc rk gcol 0 0 nil
