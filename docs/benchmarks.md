@@ -577,11 +577,11 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 | Workload (200-Card Interactive Page, `1280x720` RGBA) | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) |
 |---|---:|---:|---:|---:|---:|
-| **Full-Fidelity 720p Paint** *(rounded + 4-side borders + glyphs)* | **268 us** | 224 us | 276 us | 922 us | 1,212 us |
-| **Dirty-Tile Repaint (1/15 tile)** | **24 us** (full) | 11 us (flat) | 12 us (flat) | 26 us (flat) | 36 us (flat) |
-| **Tab Isolation Recycle** *(20-domain `DRAIN_SLOT` vs vm/proc)* | **34 us** (**#1**) | 301 us | 523 us | 114 us | 390 us |
-| **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs)* | **148 ns** (**#1** vs VMs) | 40 ns (unsafe) | 32 ns (native) | 247 ns | 190 ns |
-| **AML (`.amlb`) vs Legacy Cold First Frame** | **536 us** (`.amlb` parse 118 us) | Legacy HTML5+CSS4: 1,207 us (parse 932 us) | n/a | n/a | n/a |
+| **Full-Fidelity 720p Paint** *(rounded + 4-side borders + glyphs)* | **165 us** (**#1**) | 214 us | 264 us | 938 us | 1,384 us |
+| **Dirty-Tile Repaint (1/15 tile, full fidelity)** | **13 us** (**#1**) | 29 us *(10 us flat)* | 34 us *(10 us flat)* | 103 us *(26 us flat)* | 167 us *(37 us flat)* |
+| **Tab Isolation Recycle** *(20-domain `DRAIN_SLOT` vs vm/proc)* | **33 us** (**#1**) | 267 us | 589 us | 114 us | 386 us |
+| **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs / JBC)* | **151 ns** (**#1** vs VMs) | 41 ns (unsafe) | 32 ns (native) | 284 ns | 220 ns |
+| **AML (`.amlb` v2) vs Legacy Cold First Frame** | **377 us** (`5.7 KB`, parse `85 us`) | Legacy HTML5+CSS4: 1,130 us (`20.0 KB`, parse `902 us`) | n/a | n/a | n/a |
 
 ---
 
