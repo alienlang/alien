@@ -254,13 +254,22 @@ A separate `strace -f -c` sample of `udp_mshot 16 160 5` counted 11,425 `recvmms
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [Wave 12B concurrency scorecard](../bench/acr/conc_bench/README.md) on `8a54bab3f` used `W=4` and normal CPU scheduling. All **180 samples** matched their expected checksums with no failures or skips. Alien led all six workloads at matched actor counts: ping-pong (**73.65 ns/hop**), ring (**125.51 ns/hop**, `12,288 KiB` VmHWM), 50,000-actor fan-out (**88.76 ms**, **1.60 KiB/actor**), churn (**0.44 µs/actor**), repeated-request HTTP/1.1 (**671,230.0 req/s**), and unique-request-ID HTTP/1.1 (**580,001.0 req/s**, within ~1% over Rust `574,382.2` and +9.7% over C `epoll` `528,603.4 req/s`).
+The [Wave 12F concurrency scorecard](../bench/acr/conc_bench/README.md) on `d8a53c549` used `W=4` and normal CPU scheduling. All **180 samples** matched their expected checksums with no failures or skips.
+
+- **Actor workloads:** Alien led on the primary metrics at matched counts: ping-pong (**61.91 ns/hop**), ring (**126.24 ns/hop**, **14,608 KiB** peak RSS), 50,000-actor fan-out (**87.66 ms**, **0.88 KiB/actor**), and churn (**0.47 µs/actor**).
+- **HTTP/1.1 throughput:** Alien led `http_ka` at **499,207.7 req/s**. On `http_ka_varied`, Alien beat C `epoll` (**464,270.3** vs **446,051.6 req/s**) but trailed Rust (**506,197.5 req/s**), for **5/6** wins overall.
 
 ### Protocol and actor scale benchmark
 
-The [Wave 11 protocol scorecard](../bench/acr/proto_bench/README.md) on `b429e9642` has **140 checksum-verified samples** with no failures or skips. Alien reached **183,055.27 req/s** on keep-alive HTTPS, **1,682.19 req/s** with a full TLS 1.3 handshake per request (with the default client offering hybrid `X25519MLKEM768` + `X25519` key shares since `b3dbaf3d0`; negotiated group not recorded), **99,443.60 calls/s** on gRPC over TLS, **116,284.00 calls/s** on gRPC h2c, and **45,977.94 commits/s** on Raft. Alien reached the 500,000-actor barrier in **575.80 ms** at **1.59 KiB/actor**. The Alien-only loopback HTTP/3 showcase measured **9,343.59 GETs/s** and **3,379.40 8 KiB echoes/s**.
+The [Wave 12F protocol scorecard](../bench/acr/proto_bench/README.md) on `d8a53c549` has **140 checksum-verified samples** with no failures or skips. Alien used the default epoll backend.
 
-Alien used the default epoll backend. The HTTPS probes and first gRPC connection recorded ChaCha20-Poly1305 for Alien and Go and AES-256-GCM for Node.js. The suite does not measure PSK resumption or isolate the effect of individual Wave 11 changes.
+- **HTTPS:** Alien led keep-alive throughput at **219,547.48 req/s**, with peak server RSS down **31.4%** from Wave 11. It also led fresh TLS 1.3 handshakes at **2,546.88 req/s**, with Go at **2,328.68 req/s**.
+- **gRPC:** Alien led at **121,305.57 calls/s** over TLS and **139,365.95 calls/s** over h2c. TLS p99 was **763.05 µs** for Alien vs **2,170.51 µs** for Go.
+- **Raft:** Alien reached **85,031.03 commits/s**, ahead of Go (**70,694.65**) and Erlang (**63,764.53**) in the in-process benchmark.
+- **Scale:** Alien reached readiness fastest and used the least peak memory per actor at 100k, 250k, and 500k (**0.83**, **0.78**, and **0.71 KiB/actor**, respectively). Node.js was fastest in the release-to-sum phase at all three sizes.
+- **HTTP/3:** The Alien-only loopback showcase measured **12,560.84 GETs/s** and **3,328.13 8 KiB echoes/s**.
+
+The shared client offers hybrid `X25519MLKEM768` and `X25519` key shares, but the report does not record the negotiated group. HTTPS probes and the first gRPC/TLS connection recorded ChaCha20-Poly1305 for Alien and Go and AES-256-GCM for Node.js. These are stack-default results, not a cipher-matched comparison or an isolation of the cost of hybrid key exchange. A separate `https-psk` smoke check verified AES-128-GCM resumption in all three implemented arms and is not part of the default scorecard.
 
 ### Head-to-head ACR vs. Stock OS-Thread Benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 
