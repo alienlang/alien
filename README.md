@@ -25,9 +25,11 @@ Before you dive in, check out our browser-based demos (zero server, running clie
 - **[AlienOS Web Microkernel](examples/alien_os/README.md)**: Interactive Wasm32 capability microkernel terminal and 4-tab visual kernel inspector (also builds as a standalone single-file HTML bundle).
 - **[AlienTouch Web/PWA Host](examples/touch/README.md)**: Cross-platform AlienTouch UI demos running in the browser over the same binary patch protocol as native iOS and Android.
 
+### The 8 Pillars
+
 - **[1. Language](#1-language)** ([Intro](docs/language-intro.md) · [Guide](docs/language-guide.md))
   - **Replaces:** C/C++, Rust, Go, Erlang, Python, Node.js
-  - **Highlights:** **9.2x-49.5x** faster compiles (**~49 ms** cold, **1.4x** Go); **1.3x-6.3x** faster native speed than C `-O2` & Rust `-O`; **355-380 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust); **0** static hazards (vs **146** Rust, **968** C11); [six-language ACR benchmarks](bench/acr/conc_bench/README.md).
+  - **Highlights:** **9.2x-49.5x** faster compiles (**~49 ms** cold, **1.4x** Go); **1.3x-6.3x** faster native speed than C `-O2` & Rust `-O`; **355-380 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust); **0** static hazards (vs **146** Rust, **968** C11); **1.63x-2.55x** faster post-quantum crypto than OpenSSL 3.5.9 (built-in, new & still hardening); [six-language ACR benchmarks](bench/acr/conc_bench/README.md).
 - **[2. Database (AlienDB)](#2-database-aliendb)** ([Guide](docs/ALIEN-DB-GUIDE.md))
   - **Replaces:** SQLite, LMDB, RocksDB, Valkey, `hnswlib`, FTS5
   - **Highlights:** AlienQL-only embedded & distributed engine; **1.6x-1.7x** PostgreSQL 17.2 TPCB throughput (**14,323 TPS** with `fsync`), **2.5x-17x** faster embedded lookups & scans than RocksDB/SQLite3/LMDB (**7.7x** DuckDB on 1M agg, **48x-55x** `sql.js` in Wasm), **115.4 KiB** gzip lite Wasm, and **266** public Lean proofs.
@@ -80,6 +82,9 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Unique-ID HTTP/1.1 & compact static binaries:** Hits **642.4k req/s** on unique-request-ID HTTP/1.1 (**1.40x** faster than Rust `459.8k`, **2.95x-5.57x** faster than Erlang/Go/Node, within **3.9%** of C `epoll` at `668.5k req/s`; [ACR suite](bench/acr/conc_bench/README.md)), and compiles to **355-380 KB** static zero-libc native binaries (**15x** smaller than Go `5.65 MB`, **28x** smaller than Rust `10.78 MB`, second only to dynamically-linked C `66 KB`).
 - **Machine-Checked Safety & Self-Hosting:** **0** static hazards (vs **146** in Rust, **968** in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
   - Targets **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** with a **182-module** compiler (**162** core + **20** ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
+- **Built-in Zero-Dependency Cryptography (new & still hardening):** Pure `--caps none` classical & post-quantum crypto (TLS 1.3, X25519, Ed25519, AES-GCM, ChaCha20-Poly1305, SHA-2/3, ML-KEM-768, ML-DSA-65, SLH-DSA, HPKE) with zero OpenSSL/BoringSSL dependencies across all 10 targets and **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md), [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).
+  - **1.63x-2.55x faster** than OpenSSL 3.5.9 and **1.23x-4.35x faster** than Go 1.27.3 on post-quantum ML-KEM-768 & ML-DSA-65 verify (**64,089 ops/s** ML-KEM-768 encaps; **1.30x** OpenSSL on ML-DSA-65 sign), matching OpenSSL and Go on SHA-256 (**1,449 MB/s**).
+  - *Disclaimer: Alien's cryptography stack is new and still hardening (internally verified with Lean 4 proofs, **85,647** OpenSSL differential checks, and constant-time taint analysis; not yet externally audited or FIPS 140-3 validated).*
 
 **Start here:** **[Language Intro & Walkthroughs](docs/language-intro.md)** (full examples, execution/checking continuum, compiler architecture, and Quickstart).
 
@@ -168,8 +173,16 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 - **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.89 KB/actor** (vs Go 2.80, Node.js 3.58, Erlang 4.06 KB/actor; C/Rust hit OS-thread limits at 1,000).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
-- **Protocol, HTTP/1.1 & actor-memory benchmarks (192-vCPU Genoa):** Reaches **642.4k req/s** on unique-ID HTTP/1.1 (**1.40x** Rust `459.8k`, **2.95x-5.57x** Erlang/Go/Node; within **3.9%** of C `epoll` at `668.5k req/s`), **85.0k commits/s** on Raft, **2.85x** lower gRPC/TLS p99 latency than Go (**0.76 ms** vs `2.17 ms`), and the lowest peak memory per actor across all scale tiers (**0.71-0.83 KiB/actor**).
+- **Protocol, HTTP/1.1 & actor-memory benchmarks (192-vCPU Genoa):** Reaches **642.4k req/s** on unique-ID HTTP/1.1 (**1.40x** Rust `459.8k`, **2.95x-5.57x** Erlang/Go/Node; within **3.9%** of C `epoll` at `668.5k req/s`), **85.0k commits/s** on Raft, **2.84x** lower gRPC/TLS p99 latency than Go (**0.76 ms** vs `2.17 ms`), and the lowest peak memory per actor across all scale tiers (**0.71-0.83 KiB/actor**).
 - **Test & proof coverage:** [ACR runners](docs/ACR.md#test-gates-make-test-acr-make-test-acr-a64) configure **656** x86-64 and **169** AArch64 checks; see [ACR Lean proofs](bench/verify/acr/README.md).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/crypto-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/crypto-1-light.svg"><img src="docs/assets/bench/crypto-1-light.svg" alt="Alien Crypto: Post-Quantum ML-KEM-768 and ML-DSA-65 vs OpenSSL and Go (ops/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/crypto-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/crypto-2-light.svg"><img src="docs/assets/bench/crypto-2-light.svg" alt="Alien Crypto: Classical Hashes and AEAD vs OpenSSL and Go (MB/s)" width="390"></picture>
+</p>
+
+- **Post-quantum crypto (pinned 1-core Genoa, SHA-256 digest-matched vs OpenSSL 3.5.9 & Go 1.27.3):** **1.63x-1.89x** faster than OpenSSL (**2.28x-4.35x** faster than Go) across ML-KEM-768 keygen/encaps/decaps, and **2.55x** faster than OpenSSL (**1.23x** Go) on ML-DSA-65 verify (**1.30x** OpenSSL, `0.95x` Go on ML-DSA-65 sign; [crypto benchmarks](bench/crypto/README.md)).
+- **Classical hashes, AEAD & hardening status:** SHA-256 matches OpenSSL & Go (**1,449 MB/s**), SHA3-256 is **1.17x** faster than Go (**368 MB/s**), and AES-128-GCM reaches **2,264 MB/s** (~5.2 GB/s single-pass VAES seal; `0.97x` Go), while constant-time ECC & AEAD continue hardening toward OpenSSL assembly ([Cryptography](docs/CRYPTOGRAPHY.md)).
 
 <details>
 <summary>Full 7-language headline breakdown</summary>
@@ -196,7 +209,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 </details>
 
 **Deep links:** [Language Intro](docs/language-intro.md) · [Language Guide](docs/language-guide.md) · [10 Targets & FFI](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) · [Concurrency & ACR](docs/concurrency-guide.md) ·
-[Why Verification & Caught Bugs](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification) · [All Benchmarks](docs/benchmarks.md) · [Compiler Internals](docs/internals.md)
+[Cryptography & Benchmarks](docs/CRYPTOGRAPHY.md) · [Why Verification & Caught Bugs](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification) · [All Benchmarks](docs/benchmarks.md) · [Compiler Internals](docs/internals.md)
 
 ---
 
@@ -547,17 +560,17 @@ fun view(s: State): Any? {
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/exp/ml/`, 189 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/exp/ml/`, 190 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 <!-- BENCH:ML_HEADLINE:START -->
 **vs PyTorch 2.15.0 (CPU):** **1.70x–2.85x faster** across GEMM, fused blocks, KV decode & MiniGPT; **534x–18,418x faster** graph compile ([details](#5-machine-learning-alien-ml)).
 <!-- BENCH:ML_HEADLINE:END -->
 
 - **NVIDIA A100 single- & multi-GPU performance:**
-  - **A100-80GB Llama-3 inference (1B/3B/8B):** Up to **4.18x faster** than PyTorch `gpt-fast` (`torch.compile` + CUDA Graphs + Triton + FlashAttn-2 + cuBLAS) across 60 configs with **0** PyTorch wins (**1.03x-1.28x** BF16, **1.03x-1.45x** FP32, **1.11x-2.18x** `W8A16`, **1.19x-4.18x** `W4A16`; full parity verified).
+  - **A100-80GB Llama-3 inference (1B/3B/8B):** Faster than PyTorch `gpt-fast` across 60 A100-80GB Llama-3 inference configs with **0** PyTorch wins (**1.03x-1.28x** on BF16 wins, **1.03x-1.45x** on FP32 wins, **1.11x-2.18x** W8A16, **1.19x-4.18x** W4A16, plus 7 ties within 3%; full parity verified).
   - **4xA100-40GB multi-GPU:** **1.05x-3.70x** faster on TP2/TP4 Llama-3 8B, matches 16-layer DP4 FSDP (**1.005x**), **1.15x-8.59x** faster on small BF16 AllReduce vs NCCL/`symm_mem` (large NCCL `>512 KB` tracks within **<4%**), and **1.07x-4.02x** faster on DLPack CPU offload.
   - **Pre-training ([`results_a100_train.json`](bench/ml/results_a100_train.json)):** `gpt-f32` is a parity-verified win (**1.007x** PyTorch 2.17, **1.057x** JAX 0.12.1); BF16 strict 5-step parity work is in progress (timing-only `1.07x-1.28x`).
-- **CPU & quantized serving:** **1.07x-2.70x** faster than PyTorch oneDNN/`torch.compile` on 192-vCPU Genoa Llama-3 inference (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**, and `B=4` continuous batching up to **1.95x**), **1.70x-2.85x** faster core CPU GEMM/training/KV decode with **534x-18,418x** faster graph compilation, **1.08x-4.27x** faster than `llama.cpp` on GGUF decode/prefill at half the RSS, and faster than FAISS on [CPU ANN](docs/ML-ANN.md).
+- **CPU & quantized serving:** **1.07x-2.70x** faster than PyTorch oneDNN/`torch.compile` on 192-vCPU Genoa Llama-3 inference (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**, and `B=4` continuous batching up to **1.95x**), **1.70x-2.85x** faster core CPU GEMM/training/KV decode with **534x-18,418x** faster graph compilation, **1.08x-4.27x** faster than `llama.cpp` on GGUF decode/prefill (with `Q4_0` at ~half the RSS), and faster than FAISS on [CPU ANN](docs/ML-ANN.md).
 - **Pure models to PTX, Metal & Vulkan:** `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA/QLoRA, `.safetensors`, DDP/FSDP/TP4, Metal/Vulkan backends, and `deftile` GPU kernels (**83** PTX modules / **445** zero-spill kernels on `sm_80`/`sm_90`).
 - **Machine-checked GPU safety:** **352 proofs** (**209** extracted + **143** hand-modeled, **0 `sorry`**), static SIMT barrier/bank-conflict checks, and `:donate` ownership ([Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates)).
 

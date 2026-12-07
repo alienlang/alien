@@ -5,7 +5,7 @@
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
   </style>
   <rect x="0.5" y="0.5" width="385" height="455" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
-  <text x="16.0" y="29.0" font-size="16.0" font-weight="700" fill="#1f2328">Alien-ML vs. PyTorch (CPU)</text>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">Alien-ML vs. PyTorch (CPU)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Teal: Alien-ML</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Amber: PyTorch · Lower is better</text>
   <text x="16.0" y="89.0" font-size="14.0" font-weight="700" fill="#1f2328">GEMM 256 single</text>
