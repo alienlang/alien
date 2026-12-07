@@ -2061,8 +2061,18 @@ def xae_eval_program(forms0, genv):
     else (expanded0, authcounts)
 )
     _mscw = (xae_mod_chk_scope_binds(expanded1, scope) if (al_len(scope) > 0) else True)
+    stripped = (
+        xae_mh_strip_loop(expanded1, None)
+        if (al_truthy(hasm) or (al_len(privmap) > 0))
+        else expanded1
+    )
+    _gcol = (
+        xae_mod_chk_gen_collisions(stripped, {})
+        if (al_truthy(hasm) or (al_len(privmap) > 0))
+        else True
+    )
     expanded = (
-        xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, True, authcounts2, None)
+        xae_mod_enforce_privs_loop(stripped, privmap, True, authcounts2, None)
         if (al_truthy(hasm) or (al_len(privmap) > 0))
         else expanded1
     )

@@ -2823,8 +2823,16 @@ xae_eval_program(Forms0, Genv) ->
         true -> xae_mod_chk_scope_binds(Expanded1, Scope);
         false -> true
     end,
+    Stripped = case (al_truthy(Hasm) orelse (al_len(Privmap) > 0)) of
+        true -> xae_mh_strip_loop(Expanded1, nil);
+        false -> Expanded1
+    end,
+    _Gcol = case (al_truthy(Hasm) orelse (al_len(Privmap) > 0)) of
+        true -> xae_mod_chk_gen_collisions(Stripped, #{});
+        false -> true
+    end,
     Expanded = case (al_truthy(Hasm) orelse (al_len(Privmap) > 0)) of
-        true -> xae_mod_enforce_privs_loop(xae_mh_strip_loop(Expanded1, nil), Privmap, true, Authcounts2, nil);
+        true -> xae_mod_enforce_privs_loop(Stripped, Privmap, true, Authcounts2, nil);
         false -> Expanded1
     end,
     _Pv1 = case al_truthy(Hasmac) of

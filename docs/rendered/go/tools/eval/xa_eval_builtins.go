@@ -2345,8 +2345,9 @@ func xaeModAddDataVarDefs(vname string, fspecs any, defmap XaeStrSet) XaeStrSet 
 	}
 }
 
-// Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
-// improper variant list or field list is left to the expanded `data` validator, matching the compiler).
+// Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl, rejecting a
+// `/` in a variant or field name (an improper variant list or field list is left to the expanded `data` validator,
+// matching the compiler).
 func xaeModAddDataVars(tname string, vars any, defmap XaeStrSet, adtset map[string]AlSym) struct{ Head XaeStrSet; Tail map[string]AlSym } {
 	if (!pairp(vars)) {
 		return struct{ Head XaeStrSet; Tail map[string]AlSym }{Head: defmap, Tail: adtset}
@@ -2363,6 +2364,7 @@ func xaeModAddDataVars(tname string, vars any, defmap XaeStrSet, adtset map[stri
 		}()
 		vn := xaeModCheckNoSlashSym(vsym, alCat("variant of ", tname))
 		fspecs := func() any { if symbolp(v) { return nil }; return alTail(v) }()
+		_fchk := xaeModChkNoSlashNames(fspecs)
 		d1 := alPut(alPut(defmap, vn, true), alCat(vn, "-p"), true)
 		d2 := xaeModAddDataVarDefs(vn, fspecs, d1)
 		a1 := alPut(adtset, vn, func() any { if (fspecs == nil) { return alSym("nullary") }; return alSym("ctor") }())
@@ -2633,7 +2635,8 @@ func xaeModPrescanTypes(forms any, acc any) any {
 	}
 }
 
-// Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested modules/defvar.
+// Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested
+// modules/defvar and a `/` in a definition, type, variant or field name.
 func xaeModScanBody(fieldTypes any, modExptyps any, body any, mname any, exps any, defmap any, typmap any, adtset any) any {
 	if (body == nil) {
 		return []any{reverse(exps), defmap, typmap, adtset}
@@ -2753,6 +2756,7 @@ func xaeModScanBody(fieldTypes any, modExptyps any, body any, mname any, exps an
 					_pchk := func() any { if alTruthy(xaeProperListP(f)) { return true }; return xaeRaise("Struct error: malformed struct form") }()
 					tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 					fields := xaeModRawStructFields(alTail(alTail(f)), tpset, mapMerge(fieldTypes, typmap))
+					_fchk := xaeModChkNoSlashNames(fields)
 					d0 := alPut(alPut(alPut(defmap, sname, true), alCat("make-", sname), true), alCat(sname, "-p"), true)
 					d1 := xaeModAddStructDefs(sname, fields, d0)
 					return xaeModScanBody(

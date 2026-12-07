@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 86 fns, 0 structs | 40 effectful]
+// [Alien pure view (ts) | 90 fns, 0 structs | 42 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1250,7 +1250,11 @@ function xaeEvalCatchReturnD(args: unknown, lenv: unknown, genv: unknown, d: big
   return [v, xaeGenvWithCaps(xaeUnsyncDepth(genv, gSync, ng1), xaeGenvCaps(genv))];
 }
 
-/** Declare an extern-c binding whose body reports unsupported foreign execution. */
+/**
+ * Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
+ * name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
+ * under `__xae_ffi:<name>`.
+ */
 // local
 function xaeEvalExternC(args: unknown, genv: unknown): unknown {
   if ((!(pairp(args) && symbolp(head(args)) && pairp(tail(args)) && stringp(head(tail(args)))))) {
@@ -1260,6 +1264,19 @@ function xaeEvalExternC(args: unknown, genv: unknown): unknown {
     const csym = head(tail(args));
     const _rsv = xaeChkReservedName(aname);
     const _trm = xaeChkNotTraitMethod(aname, xaeGenvStructs(genv));
+    const key = ("__xae_ffi:" + stringDowncase(al_str(aname)));
+    const tl = tail(tail(args));
+    const sig = [
+      csym,
+      ((pairp(tl) && pairp(tail(tl)) && pairp(tail(tail(tl)))) ? nth(2n, tl) : null),
+      xaeFfiParamTypes((pairp(tl) ? head(tl) : null), null)
+    ];
+    const prev = al_map_get_or(xaeGenvStructs(genv), stringToSymbol(key), null);
+    const _dup = (
+      ((prev === null) || al_equal(prev, sig))
+        ? true
+        : xaeRaise(("FFI error: duplicate extern-c binding " + al_str(aname) + " with a different C symbol or signature"))
+    );
     const msg = ("FFI error: cannot execute extern-c function '" + al_str(aname) + "' (\"" + csym + "\") in alien-eval interpreter (compile with --out-obj)");
     const clo = xaeMakeCloTr(
       [sym("_ffi_args")],
@@ -1275,7 +1292,16 @@ function xaeEvalExternC(args: unknown, genv: unknown): unknown {
       0n
     );
     const ng = xaeEnvDefineGlobal(aname, clo, genv);
-    return [aname, ng];
+    return [aname, xaeGenvWithStructs(ng, xaeXatPut(xaeGenvStructs(ng), key, sig))];
+  }
+}
+
+/** The types of an extern-c parameter list `((p ty) ...)`, in order (names do not take part in a signature). */
+export function xaeFfiParamTypes(ps: unknown, acc: unknown): unknown {
+  if ((!pairp(ps))) {
+    return reverse(acc);
+  } else {
+    return xaeFfiParamTypes(tail(ps), cons(((pairp(head(ps)) && pairp(tail(head(ps)))) ? head(tail(head(ps))) : head(ps)), acc));
   }
 }
 
@@ -1608,42 +1634,24 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
         throw [xaeRetSentinel, v, ng1];
       }
     }
-    case sym("defun"):
-    case sym("defun-local"):
-    case sym("def"):
-    case sym("def-"):
-    {
-      return xaeEvalDefForm(args, lenv, genv);
-    }
     case sym("export"):
     {
       xaeCheckSymList(args, "export");
       return [null, genv];
     }
+    case sym("defun"):
+    case sym("defun-local"):
+    case sym("def"):
+    case sym("def-"):
     case sym("extern-c"):
-    {
-      return xaeEvalExternC(args, genv);
-    }
     case sym("export-c"):
-    {
-      return xaeEvalExportC(args, genv);
-    }
     case sym("defstruct"):
     case sym("struct"):
-    {
-      return xaeEvalDefstruct(args, genv);
-    }
     case sym("data"):
-    {
-      return xaeEvalData(args, genv);
-    }
     case sym("trait"):
-    {
-      return xaeEvalTrait(args, genv);
-    }
     case sym("impl"):
     {
-      return xaeEvalImpl(args, genv);
+      return xaeEvalNontopDeclD(hd, args, lenv, genv, d);
     }
     case sym("pack-dyn"):
     {
@@ -2167,7 +2175,85 @@ export function xaeEvalTopProgn(forms: unknown, genv: unknown, last: unknown): u
   }
 }
 
-/** Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases. */
+/** Whether `hd` heads a definition, struct, data, trait, impl or FFI declaration, which only top level declares. */
+export function xaeTopDeclHeadP(hd: unknown): boolean {
+  switch (hd) {
+    case sym("defun"):
+    case sym("defun-local"):
+    case sym("def"):
+    case sym("def-"):
+    case sym("extern-c"):
+    case sym("export-c"):
+    case sym("defstruct"):
+    case sym("struct"):
+    case sym("data"):
+    case sym("trait"):
+    case sym("impl"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Runs a top-level declaration (`xae-top-decl-head-p`) with its handler. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeEvalTopDecl(hd: unknown, args: unknown, genv: unknown): unknown {
+  switch (hd) {
+    case sym("defun"):
+    case sym("defun-local"):
+    case sym("def"):
+    case sym("def-"):
+    {
+      return xaeEvalDefForm(args, null, genv);
+    }
+    case sym("extern-c"):
+    {
+      return xaeEvalExternC(args, genv);
+    }
+    case sym("export-c"):
+    {
+      return xaeEvalExportC(args, genv);
+    }
+    case sym("defstruct"):
+    case sym("struct"):
+    {
+      return xaeEvalDefstruct(args, genv);
+    }
+    case sym("data"):
+    {
+      return xaeEvalData(args, genv);
+    }
+    case sym("trait"):
+    {
+      return xaeEvalTrait(args, genv);
+    }
+    default:
+    {
+      return xaeEvalImpl(args, genv);
+    }
+  }
+}
+
+/**
+ * A declaration head below top level declares nothing: the compiler reads the form as a call, so a local or global
+ * function of that name is called and an unbound head raises the compiler's own diagnostic.
+ */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeEvalNontopDeclD(hd: unknown, args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  if ((al_truthy(xaeLenvFind(hd, lenv)) || xaeGenvBindings(genv).has(hd))) {
+    return xaeEvalCallSlow(hd, args, lenv, genv, d);
+  } else {
+    return xaeRaise(("Unbound variable: " + al_str(hd)));
+  }
+}
+
+/** Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level declarations. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEval(expr: unknown, genv: unknown): unknown {
   if ((pairp(expr) && symbolp(head(expr)) && al_eq(head(expr), sym("type")))) {
@@ -2177,6 +2263,8 @@ export function xaeEval(expr: unknown, genv: unknown): unknown {
     al_eq(head(expr), sym("progn")) &&
     al_truthy(xaeProperListP(expr)))) {
     return xaeEvalTopProgn(tail(expr), genv, null);
+  } else if ((pairp(expr) && symbolp(head(expr)) && al_truthy(xaeTopDeclHeadP(head(expr))))) {
+    return xaeEvalTopDecl(head(expr), tail(expr), genv);
   } else {
     const smap = xaeGenvStructs(genv);
     if (((!al_truthy(xaeXatDeclHeadP(expr))) &&
