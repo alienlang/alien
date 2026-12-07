@@ -36,9 +36,10 @@
             ((not (fx= (y/principal-gen p) (get d "restarts"))) (y/os-err "ERR_PRINCIPAL" "stale domain generation"))
             (t ""))))
 
-  ;; Map a demo kernel diagnostic onto the registry.
+  ;; Map a demo kernel diagnostic onto the registry, preserving already-canonical Tier 2 error codes.
   (def- map-err ((msg str)) -> str
-    (cond ((s/starts-with msg "ERR_CAP_REVOKED_SLOT") (y/os-err "ERR_REVOKED" msg))
+    (cond ((y/os-err-known-p msg) msg)
+          ((s/starts-with msg "ERR_CAP_REVOKED_SLOT") (y/os-err "ERR_REVOKED" msg))
           ((or (s/starts-with msg "ERR_CAP_STALE_EPOCH") (s/starts-with msg "ERR_OBJ")) (y/os-err "ERR_STALE" msg))
           ((s/starts-with msg "ERR_CAP_RIGHTS") (y/os-err "ERR_RIGHTS" msg))
           ((s/starts-with msg "ERR_CAP_UNKNOWN") (y/os-err "ERR_REVOKED" msg))
@@ -201,11 +202,13 @@
             ((not (equal (get fr "owner") dom)) (vec nil (y/os-err "ERR_PERM" (cat "frame " fid " not owned by caller"))))
             (t (vec t fr)))))
 
-  ;; Allocate `n` frames through `os-frame-alloc`.
+  ;; Allocate `n` frames through `os-frame-alloc`, stopping on the first failure so `mem-alloc` can roll back atomically.
   (def- alloc-loop ((st (map str any)) (dom str) (n i64) (label str) (data str) (acc (list str))) -> (vec any)
-    (if (fx= n 0) (vec st (apply vec (reverse acc)))
+    (if (fx= n 0) (vec t st (apply vec (reverse acc)))
       (let* ((fid (cat "f" (str (get st "next_frame")))) (r (k/os-frame-alloc st dom label data)))
-        (alloc-loop (at r 0) dom (fx- n 1) label data (cons (y/os-handle-id fid 0) acc)))))
+        (if (not (s/starts-with (at r 1) "ALLOC "))
+          (vec nil st (at r 1))
+          (alloc-loop (at r 0) dom (fx- n 1) label data (cons (y/os-handle-id fid 0) acc))))))
 
   ;; mem_alloc_pages n label data.
   (def- mem-alloc ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
@@ -217,7 +220,7 @@
        (no w (y/os-err "ERR_SIZE" "payload exceeds 4096 bytes")))
       (t
        (let ((a (alloc-loop st (y/principal-dom p) (at args 0) (at args 1) (at args 2) nil)))
-         (ok w (at a 0) (at a 1))))))
+         (if (at a 0) (ok w (at a 1) (at a 2)) (no w (map-err (at a 2))))))))
 
   ;; frame_read handle.
   (def- frame-read ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
@@ -320,11 +323,12 @@
 
   ;; Launch rows for an app: `main` runs in `shell` with loader-derived slots, `worker` in `ramfs` on `c4`.
   (def aod-launch-rows ((st (map str any)) (roles (list str))) -> (list any)
-    (cons (map "role" (car roles) "principal" (aod-principal st "shell")
-               "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
-                             (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 8 "dst" "ramfs" "derive" t)
-                             (map "name" "inspect" "kind" "inspect" "slot" "" "mask" 1)
-                             (map "name" "clock" "kind" "clock" "mask" 5) (map "name" "console" "kind" "console" "mask" 2)))
-          (if (null (cdr roles)) nil
-            (list (map "role" (car (cdr roles)) "principal" (aod-principal st "ramfs")
-                       "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c4" "mask" 16) (map "name" "console" "kind" "console" "mask" 2))))))))
+    (if (null roles) nil
+      (cons (map "role" (car roles) "principal" (aod-principal st "shell")
+                 "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
+                               (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 8 "dst" "ramfs" "derive" t)
+                               (map "name" "inspect" "kind" "inspect" "slot" "" "mask" 1)
+                               (map "name" "clock" "kind" "clock" "mask" 5) (map "name" "console" "kind" "console" "mask" 2)))
+            (if (null (cdr roles)) nil
+              (list (map "role" (car (cdr roles)) "principal" (aod-principal st "ramfs")
+                         "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c4" "mask" 16) (map "name" "console" "kind" "console" "mask" 2)))))))))

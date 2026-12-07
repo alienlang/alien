@@ -307,24 +307,30 @@
       (check "LUV_X_ZERO" (err3 xyz 0.0 0.02018 1.41722) 1.0e-14)
       (error "Luv boundary did not reconstruct exact X=0"))))
 
-;; Chroma-only pairs reduce to delta C divided by S_C, even above the seventh-power overflow range.
+;; Chroma-only and large-chroma hue-differing pairs stay finite above the seventh-power and sqrt-product overflow ranges.
 (def boundary-de-chroma () -> str
   (let* ((id (ok (c/color-delta-e2000 50.0 1.0e46 0.0 50.0 1.0e46 0.0 1.0 1.0 1.0)))
          (d (ok (c/color-delta-e2000 50.0 1.0e46 0.0 50.0 2.0e46 0.0 1.0 1.0 1.0)))
-         (hi (ok (c/color-delta-e2000 50.0 1.0e308 0.0 50.0 1.2e308 0.0 1.0 1.0 1.0))))
+         (hi (ok (c/color-delta-e2000 50.0 1.0e308 0.0 50.0 1.2e308 0.0 1.0 1.0 1.0)))
+         (h90 (ok (c/color-delta-e2000 50.0 1.0e308 0.0 50.0 0.0 1.0e308 1.0 1.0 1.0)))
+         (h180 (ok (c/color-delta-e2000 50.0 1.0e308 0.0 50.0 -1.0e308 0.0 1.0 1.0 1.0))))
     (if (f64= id 0.0)
       (cat (check "DE00_CHROMA46" (diff d 14.814814814814815) 1.0e-13)
-        (check "DE00_CHROMA308" (diff hi 4.040404040404041) 1.0e-13))
+        (check "DE00_CHROMA308" (diff hi 4.040404040404041) 1.0e-13)
+        (check "DE00_CHROMA308_H90" (diff h90 139.07707272139416) 1.0e-11)
+        (check "DE00_CHROMA308_H180" (diff h180 215.8716355062757) 1.0e-11))
       (error "large-chroma CIEDE2000 lost identity"))))
 
-;; Lightness-only pairs reduce to delta L divided by S_L without squaring the mean.
+;; Lightness-only pairs reduce to delta L divided by S_L without squaring the mean or overflowing L2 - L1.
 (def boundary-de-lightness () -> str
   (let* ((id (ok (c/color-delta-e2000 1.0e160 0.0 0.0 1.0e160 0.0 0.0 1.0 1.0 1.0)))
          (d (ok (c/color-delta-e2000 1.0e160 0.0 0.0 2.0e160 0.0 0.0 1.0 1.0 1.0)))
-         (hi (ok (c/color-delta-e2000 1.0e308 0.0 0.0 1.5e308 0.0 0.0 1.0 1.0 1.0))))
+         (hi (ok (c/color-delta-e2000 1.0e308 0.0 0.0 1.5e308 0.0 0.0 1.0 1.0 1.0)))
+         (opp (ok (c/color-delta-e2000 -1.0e308 0.0 0.0 1.0e308 0.0 0.0 1.0 1.0 1.0))))
     (if (f64= id 0.0)
       (cat (check "DE00_LIGHTNESS160" (diff d 44.44444444444444) 1.0e-13)
-        (check "DE00_LIGHTNESS308" (diff hi 26.666666666666668) 1.0e-13))
+        (check "DE00_LIGHTNESS308" (diff hi 26.666666666666668) 1.0e-13)
+        (check "DE00_LIGHTNESS308_OPP" (diff (f64/ opp 1.1448079735996947e308) 1.0) 1.0e-13))
       (error "large-lightness CIEDE2000 lost identity"))))
 
 ;; Returns the numerical transcript after every independent oracle passed.
