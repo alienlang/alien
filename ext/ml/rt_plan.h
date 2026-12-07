@@ -313,7 +313,9 @@ static bool rt_plan_async_join(RtState *st, RtCompiledPlan *pl) {
         ok = (!st->has_user_streams && pl->cg_async_epoch <= st->comp_completed_epoch) ||
              rt_cuda_sync(st) == CUDA_SUCCESS;
     else if (ok)
-        ok = rt_streams_sync_handle(st, pl->cg_async_stream, NULL, NULL, 0);
+        ok = pl->cg_async_stream == NULL
+            ? (st->cu.cuStreamSynchronize(NULL) == CUDA_SUCCESS)
+            : rt_streams_sync_handle(st, pl->cg_async_stream, NULL, NULL, 0);
     if (!ok) { st->poisoned = true; return false; }
     pl->cg_async_pending = false;
     pl->cg_async_stream = NULL;
@@ -1016,11 +1018,18 @@ bad:
  * KERNEL_LAUNCH 'w' buffer). The byte size is checked here, so a run fails only on OOM. */
 static bool rt_plan_parse_alloc(char **toks, int ntoks, RtPlanOp *op, char *errbuf, size_t errsz) {
     size_t nbytes = 0, es = 0;
-    if (ntoks != 3 || !rt_parse_dtype(toks[1], &op->dtype) || (es = rt_dtype_size(op->dtype)) == 0 ||
+    if ((ntoks != 3 && ntoks != 4) || !rt_parse_dtype(toks[1], &op->dtype) || (es = rt_dtype_size(op->dtype)) == 0 ||
         !rt_parse_i64(toks[2], &op->dims[0]) || op->dims[0] < 0 ||
         __builtin_mul_overflow((size_t)op->dims[0], es, &nbytes) || nbytes > RT_MAX_SLOT_BYTES) {
-        snprintf(errbuf, errsz, "bad plan ALLOC (expects ALLOC <dtype> <numel>, 0 <= bytes <= limit)");
+        snprintf(errbuf, errsz, "bad plan ALLOC (expects ALLOC <dtype> <numel> [UNINIT])");
         return false;
+    }
+    if (ntoks == 4) {
+        if (strcmp(toks[3], "UNINIT") != 0) {
+            snprintf(errbuf, errsz, "bad plan ALLOC flag (expected UNINIT)");
+            return false;
+        }
+        op->dims[1] = 1;
     }
     op->kind = POP_ALLOC;
     return true;
@@ -1065,13 +1074,14 @@ static bool rt_plan_parse_topk(const RtState *st, char **toks, int ntoks, int n_
  * a register never exposes recycled pool bytes. A failed fill releases the slot (no handle leak). */
 static bool rt_plan_exec_alloc(RtState *st, const RtPlanOp *op, uint64_t *out_h,
                                char *errcode, char *errbuf, size_t errsz) {
-    int slot = rt_alloc_slot_ex(st, op->dtype, op->dims[0], true, out_h, errbuf, errsz);
+    bool zero_init = (op->dims[1] == 0);
+    int slot = rt_alloc_slot_ex(st, op->dtype, op->dims[0], zero_init, out_h, errbuf, errsz);
     if (slot < 0) {
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
     }
     RtSlot *s = &st->slots[slot];
-    if (st->is_cuda && s->nbytes > 0 &&
+    if (zero_init && st->is_cuda && s->nbytes > 0 &&
         st->cu.cuMemsetD8Async(s->dev_ptr, 0, s->nbytes, st->cu.stream) != CUDA_SUCCESS) {
         rt_free_slot_idx(st, slot);
         *out_h = 0;
@@ -2057,6 +2067,9 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             int lu = last_use[i];
             expire_next[i] = expire_head[lu];
             expire_head[lu] = i;
+            if (ops[i].kind == POP_KERNEL_LAUNCH && ops[i].klaunch && !ops[i].klaunch->checked && lu == i) {
+                ops[i].dims[7] = 1;
+            }
         }
     }
     /* CR1-W3 begin */
@@ -3087,7 +3100,8 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             /* CR1-W3 end */
             if (eslot < 0) { strcpy(errcode, "ERR_OOM"); return false; }
             if (st->is_cuda) {
-                if (st->cu.cuMemsetD32Async(st->slots[eslot].dev_ptr, eflag, 1, st->cu.stream) != CUDA_SUCCESS) {
+                if ((op->dims[7] == 0 || eflag != 0) &&
+                    st->cu.cuMemsetD32Async(st->slots[eslot].dev_ptr, eflag, 1, st->cu.stream) != CUDA_SUCCESS) {
                     rt_free_slot_idx(st, eslot); *out_h = 0; strcpy(errcode, "ERR_CUDA"); return false;
                 }
             } else {
