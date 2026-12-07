@@ -480,30 +480,28 @@
   (def- hull-list ((out !i32-vec) (st i32-vec) (e i64) (i i64)) -> !i32-vec
     (if (fx>= i (len out)) out (hull-list (put out i e) st (hnext st e) (fx+ i 1))))
 
-  ;; Projection key of point i along a collinear set: x - x0, or y - y0 when the x difference is zero.
-  (def- line-key ((c f64-vec) (i i64)) -> f64
-    (let ((dx (f64- (f64-vec-ref c (fx* 2 i)) (f64-vec-ref c 0))))
-      (if (f64= dx 0.0) (f64- (f64-vec-ref c (fx+ (fx* 2 i) 1)) (f64-vec-ref c 1)) dx)))
-
-  ;; (key, 0, id) triples of the collinear projection.
+  ;; (x, y, id) triples of the collinear set using raw coordinates so extreme-range or mixed-scale points never overflow
+  ;; or absorb into equal keys before sorting.
   (def- line-trips ((out !f64-vec) (c f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n)
       out
-      (let ((q (fx* 3 i)) (d (line-key c i)))
-        (line-trips (f64-vec-set (f64-vec-set (f64-vec-set out q d) (fx+ q 1) 0.0) (fx+ q 2) (f64 i)) c (fx+ i 1) n))))
+      (let ((q (fx* 3 i)) (x (f64-vec-ref c (fx* 2 i))) (y (f64-vec-ref c (fx+ (fx* 2 i) 1))))
+        (line-trips (f64-vec-set (f64-vec-set (f64-vec-set out q x) (fx+ q 1) y) (fx+ q 2) (f64 i)) c (fx+ i 1) n))))
 
-  ;; Keeps the first id of every strictly increasing key from sorted triples.
+  ;; Keeps the first id of every distinct (x, y) point from lexicographically sorted (x, y, id) triples.
   (def- distinct-keys ((trip f64-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (cond
       ((fx>= i n) (reverse acc))
-      ((or (fx= i 0) (f64> (f64-vec-ref trip (fx* 3 i)) (f64-vec-ref trip (fx* 3 (fx- i 1)))))
+      ((or (fx= i 0)
+           (not (and (f64= (f64-vec-ref trip (fx* 3 i)) (f64-vec-ref trip (fx* 3 (fx- i 1))))
+                     (f64= (f64-vec-ref trip (fx+ (fx* 3 i) 1)) (f64-vec-ref trip (fx+ (fx* 3 (fx- i 1)) 1))))))
        (distinct-keys trip (fx+ i 1) n (cons (f64->int (f64-vec-ref trip (fx+ (fx* 3 i) 2))) acc)))
       (t (distinct-keys trip (fx+ i 1) n acc))))
 
-  ;; Collinear (or degenerate) input: no triangles; the hull lists the distinct points in order along the line
-  ;; (keys from the working coordinates w, output with the original coordinates c).
-  (def- collinear-result ((w f64-vec) (c f64-vec) (n i64)) -> Delaunay
-    (let ((sorted (gg/sort-triples (line-trips (gg/f64-vec-zeros (fx* 3 n)) w 0 n) n)))
+  ;; Collinear (or degenerate) input: no triangles; the hull lists the distinct points in lexicographic order along the
+  ;; line using the original coordinates c (zero subtraction, overflow or absorption).
+  (def- collinear-result ((_w f64-vec) (c f64-vec) (n i64)) -> Delaunay
+    (let ((sorted (gg/sort-triples (line-trips (gg/f64-vec-zeros (fx* 3 n)) c 0 n) n)))
       (make-delaunay c (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-from-list (distinct-keys sorted 0 n nil)))))
 
   ;; Finite value or 0.0.

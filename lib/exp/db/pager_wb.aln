@@ -371,11 +371,14 @@
     (if (or (fx<= s 16) (fx<= (fx+ 8 (fx* s 4)) (fx* (fxshr cap 3) 512))) s (stage-fit cap (fxshr s 1))))
 
   ;; The write-buffer puts (record type 15) past LSN ckpt that follow the last flush marker (type 16) in the CRC-valid
-  ;; WAL blocks of [0, size) (the replayed, tail-truncated WAL), oldest first, as (keys . values).
-  (def stage-scan ((wfd i64) (size i64) (ckpt i64)) -> (pair i64-vec i64-vec) (!fs-ro !try)
-    (let* ((ps (stage-blocks wfd 0 size ckpt nil))
-           (n (len ps)))
-      (stage-fill ps (i64-vec-make n 0) (i64-vec-make n 0) (fx- n 1))))
+  ;; WAL blocks of [0, size) (the replayed, tail-truncated WAL), oldest first, as (keys . values), or nil on an I/O or
+  ;; framing failure so recovery fails closed instead of checkpointing over unread puts.
+  (def stage-scan ((wfd i64) (size i64) (ckpt i64)) -> (? (pair i64-vec i64-vec)) (!fs-ro !try)
+    (let ((r (stage-blocks wfd 0 size ckpt nil)))
+      (if (not (car r))
+        nil
+        (let* ((ps (cdr r)) (n (len ps)))
+          (stage-fill ps (i64-vec-make n 0) (i64-vec-make n 0) (fx- n 1))))))
 
   ;; Store the pairs of ps (newest first) at indices i, i - 1, .. of ks and vs.
   (def- stage-fill ((ps (list (pair i64 i64))) (ks !i64-vec) (vs !i64-vec) (i i64)) -> (pair i64-vec i64-vec)
@@ -383,18 +386,21 @@
       (cons ks vs)
       (stage-fill (cdr ps) (i64-vec-set ks i (car (car ps))) (i64-vec-set vs i (cdr (car ps))) (fx- i 1))))
 
-  ;; stage-scan over the blocks from byte off (acc newest first); the first block that does not check out ends it.
-  (def- stage-blocks ((wfd i64) (off i64) (size i64) (ckpt i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (!fs-ro !try)
-    (let* ((hr (if (fx<= (fx+ off 32) size) (pread-or-nil wfd 32 off) nil))
-           (hdr (if (null hr) "" hr))
-           (nw (if (fx= (len hdr) 32) (bytes-i64-at hdr 16) -1))
-           (okh (and (fx> nw 0) (fx= (bytes-u32-at hdr 0) 827806785) (<= nw (fxshr (fx- size (fx+ off 32)) 3))))
-           (pr (if okh (pread-or-nil wfd (fx* nw 8) (fx+ off 32)) nil))
-           (p (if (null pr) "" pr)))
-      (if (and okh (fx= (len p) (fx* nw 8)) (fx= (bytes-u32-at hdr 24) (crc32c-str (crc32c-str 0 hdr 0 24) p 0 (len p))))
-        (stage-blocks wfd (fx+ off (fx+ 32 (fx* nw 8))) size ckpt (stage-recs p 0 nw ckpt acc))
-        acc)))
+  ;; stage-scan over the blocks from byte off (acc newest first); returns (t . acc) at EOF size, or (nil . nil) on any
+  ;; read failure, short read or malformed block inside [0, size).
+  (def- stage-blocks ((wfd i64) (off i64) (size i64) (ckpt i64) (acc (list (pair i64 i64))))
+      -> (pair bool (list (pair i64 i64))) (!fs-ro !try)
+    (if (fx= off size)
+      (cons t acc)
+      (let* ((hr (if (fx<= (fx+ off 32) size) (pread-or-nil wfd 32 off) nil))
+             (hdr (if (null hr) "" hr))
+             (nw (if (fx= (len hdr) 32) (bytes-i64-at hdr 16) -1))
+             (okh (and (fx> nw 0) (fx= (bytes-u32-at hdr 0) 827806785) (<= nw (fxshr (fx- size (fx+ off 32)) 3))))
+             (pr (if okh (pread-or-nil wfd (fx* nw 8) (fx+ off 32)) nil))
+             (p (if (null pr) "" pr)))
+        (if (and okh (fx= (len p) (fx* nw 8)) (fx= (bytes-u32-at hdr 24) (crc32c-str (crc32c-str 0 hdr 0 24) p 0 (len p))))
+          (stage-blocks wfd (fx+ off (fx+ 32 (fx* nw 8))) size ckpt (stage-recs p 0 nw ckpt acc))
+          (cons nil nil)))))
 
   ;; Collect the buffered puts of one block payload p (nw words) from word w (records already checked by replay).
   (def- stage-recs ((p str) (w i64) (nw i64) (ckpt i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
