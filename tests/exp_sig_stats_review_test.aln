@@ -1,5 +1,5 @@
-;;; FastICA review regressions (offset rank, mixed scale, full-width orthogonality) and R68 scale regressions
-;;; (per-segment Welch/coherence normalization, exactly prescaled Hilbert transforms).
+;;; FastICA review regressions (offset rank, mixed scale, full-width orthogonality) and R68/R69 scale regressions
+;;; (per-segment Welch/coherence normalization, window-zero samples, rate scaling, cancelled bins, prescaled Hilbert).
 (import result :as r)
 (import exp.ica :as ic)
 (import exp.sig_ar :as ar)
@@ -158,6 +158,85 @@
          (pow2-scaled (fft/complexvec-im zb) (fft/complexvec-im z) 1.1235582092889474e+307 0)
          (num/finite-vector? eb) (equal ft fq))))
 
+;; x[0] = spike on the Hann zero of the first segment, then amp * cos(2 pi 4 i / 64) on the remaining lanes.
+(def- zero-spike ((i i64) (n i64) (spike f64) (amp f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out
+    (zero-spike (fx+ i 1) n spike amp
+      (f64-vec-set out i
+        (if (fx= i 0) spike (f64* amp (math/cos (f64/ (f64* 6.283185307179586 (f64* 4.0 (f64 i))) 64.0))))))))
+
+;; Bin-4 Welch PSD of an undetrended Hann record.
+(def- hann-bin4 ((x f64-vec) (over i64)) -> f64
+  (f64-vec-ref (okv (sp/sig-welch-psd x 64 over 1.0 'hann 'none (ar/sig-default-limits))) 4))
+
+;; Cross data of an undetrended Hann coherence.
+(def- hann-cross ((x f64-vec) (y f64-vec) (rate f64) (kind sym)) -> (tuple f64-vec f64-vec f64-vec)
+  (match (sp/sig-cross-data (match (sp/sig-coherence x y 64 0 rate kind 'none (ar/sig-default-limits))
+                              ((r/Ok c) c) ((r/Err e) (error e))))
+    ((r/Ok d) d) ((r/Err e) (error e))))
+
+;; R69 HIGH-1: without detrending, a loud sample on a window zero still set the segment's scale, so the quiet tone
+;; around it was divided into zero before windowing (bin 4 PSD 0 or 2/3 of the truth, 1.4e-4 relative error, zero
+;; coherence); the window-zero sample contributes nothing, so the PSD must equal the tone-only record's.
+(def- r69-window-zero () -> bool
+  (let* ((x1 (zero-spike 0 64 1e200 1e-130 (f64-vec-make 64 0.0)))
+         (q1 (zero-spike 0 64 0.0 1e-130 (f64-vec-make 64 0.0)))
+         (x3 (zero-spike 0 128 1e200 1e-130 (f64-vec-make 128 0.0)))
+         (q3 (zero-spike 0 128 0.0 1e-130 (f64-vec-make 128 0.0)))
+         (x4 (zero-spike 0 64 1e180 1e-140 (f64-vec-make 64 0.0)))
+         (q4 (zero-spike 0 64 0.0 1e-140 (f64-vec-make 64 0.0)))
+         (x5 (zero-spike 0 64 1e150 1e-120 (f64-vec-make 64 0.0)))
+         (c1 (hann-cross x1 x1 1.0 'hann)) (c5 (hann-cross x5 x5 1.0 'hann)))
+    (and (rel? (hann-bin4 x1 0) (hann-bin4 q1 0) 1e-13) (rel? (hann-bin4 x1 0) 2.1333333333333334e-259 1e-13)
+         (rel? (hann-bin4 x3 32) (hann-bin4 q3 32) 1e-13) (rel? (hann-bin4 x4 0) (hann-bin4 q4 0) 1e-13)
+         (rel? (f64-vec-ref (at c1 2) 4) 1.0 1e-12) (rel? (f64-vec-ref (at c1 0) 4) (hann-bin4 q1 0) 1e-12)
+         (rel? (f64-vec-ref (at c5 2) 4) 1.0 1e-12))))
+
+;; Segment 0 holds DC dc and segment 1 an exact bin-5 tone of amplitude amp (dc = amp gives one homogeneous tone).
+(def- dc-tone ((i i64) (dc f64) (amp f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 128) out
+    (dc-tone (fx+ i 1) dc amp
+      (f64-vec-set out i (if (and (fx< i 64) (not (f64= dc amp))) dc
+                           (f64* amp (math/cos (f64/ (f64* 6.283185307179586 (f64* 5.0 (f64 (fxand i 63)))) 64.0))))))))
+
+;; True iff every lane of a equals b * f to within 1e-14 relative (both zero allowed).
+(def- scaled? ((a f64-vec) (b f64-vec) (f f64) (i i64)) -> bool
+  (or (fx= i (len a))
+      (and (let ((want (f64* (f64-vec-ref b i) f)))
+             (if (f64= want 0.0) (f64= (f64-vec-ref a i) 0.0) (rel? (f64-vec-ref a i) want 1e-14)))
+           (scaled? a b f (fx+ i 1)))))
+
+;; Welch PSD of a 128-lane record in two 64-lane segments.
+(def- psd2 ((x f64-vec) (rate f64) (kind sym)) -> f64-vec
+  (okv (sp/sig-welch-psd x 64 0 rate kind 'none (ar/sig-default-limits))))
+
+;; R69 MED-2: densities divided the normalized sums by rate before applying the extended exponent, so rate 1e-308
+;; overflowed representable PSD/CSD values (bin 0 3.2e209, bin 5 1.6e-11: Err) and a huge rate could flush small
+;; ones; rate now enters as an exact [1, 2) mantissa and exponent, so PSD(rate) scales as 1 / rate on both paths.
+(def- r69-rate () -> bool
+  (let* ((x (dc-tone 0 1e-50 1e-160 (f64-vec-make 128 0.0))) (x2 (dc-tone 0 1e150 1e40 (f64-vec-make 128 0.0)))
+         (h (dc-tone 0 1e-100 1e-100 (f64-vec-make 128 0.0))) (h2 (dc-tone 0 1e100 1e100 (f64-vec-make 128 0.0)))
+         (p (psd2 x 1e-308 'boxcar)) (c (hann-cross x x 1e-308 'boxcar)))
+    (and (scaled? p (psd2 x 1e-150 'boxcar) (f64/ 1e-150 1e-308) 0)
+         (scaled? (psd2 x2 1e300 'boxcar) (psd2 x2 1.0 'boxcar) 1e-300 0)
+         (scaled? (psd2 h 1e-308 'hann) (psd2 h 1.0 'hann) (f64/ 1.0 1e-308) 0)
+         (scaled? (psd2 h2 1e300 'hann) (psd2 h2 1.0 'hann) 1e-300 0)
+         (rel? (f64-vec-ref p 0) 3.2e209 1e-13) (rel? (f64-vec-ref p 5) 1.6e-11 1e-13)
+         (rel? (f64-vec-ref (at c 0) 5) 1.6e-11 1e-13) (rel? (f64-vec-ref (at c 2) 5) 1.0 1e-12))))
+
+;; R69 LOW-1: the per-segment sums squared each bin's parts unscaled, so bins where the loud lanes cancel exactly
+;; (x = [1e150, 1e-50, -1e150, 1e-50]: X[0] = 2e-50, X[2] = -2e-50) underflowed to a zero PSD and coherence.
+(def- r69-cancelled-bins () -> bool
+  (let* ((x (f64-vec-from-list (list 1e150 1e-50 -1e150 1e-50)))
+         (p (okv (sp/sig-welch-psd x 4 0 1.0 'boxcar 'none (ar/sig-default-limits))))
+         (d (match (sp/sig-cross-data (match (sp/sig-coherence x x 4 0 1.0 'boxcar 'none (ar/sig-default-limits))
+                                        ((r/Ok c) c) ((r/Err e) (error e))))
+              ((r/Ok d) d) ((r/Err e) (error e)))))
+    (and (rel? (f64-vec-ref p 0) (f64* 1e-50 1e-50) 1e-15) (rel? (f64-vec-ref p 2) (f64* 1e-50 1e-50) 1e-15)
+         (rel? (f64-vec-ref p 1) (f64* 2.0 (f64* 1e150 1e150)) 1e-15)
+         (rel? (f64-vec-ref (at d 2) 0) 1.0 1e-12) (rel? (f64-vec-ref (at d 2) 2) 1.0 1e-12)
+         (rel? (f64-vec-ref (at d 0) 0) (f64* 1e-50 1e-50) 1e-15))))
+
 ;; The package gate runs this oracle across both optimizer levels, GC64K and AArch64.
 (def main () -> str
   (cond
@@ -168,4 +247,7 @@
     ((not (r68-window-zero)) (error "R68-1b: a peak on a window zero flushed its segment"))
     ((not (r68-coherence)) (error "R68-2: coherence flushed a quiet segment"))
     ((not (r68-hilbert)) (error "R68-3: Hilbert transform is not scale-covariant"))
+    ((not (r69-window-zero)) (error "R69 HIGH-1: a loud sample on a window zero flushed the quiet tone"))
+    ((not (r69-rate)) (error "R69 MED-2: a tiny or huge rate over- or underflowed a representable density"))
+    ((not (r69-cancelled-bins)) (error "R69 LOW-1: an exactly cancelled bin flushed to zero"))
     (t "SIG_STATS_REVIEW_OK ALL_TESTS_PASSED")))
