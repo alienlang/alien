@@ -2055,6 +2055,7 @@ export function xaCwhPass(defs: unknown, sqs: unknown, ir: unknown, cands: unkno
     new Map(),
     new Map(),
     eh,
+    new Map(),
     new Map()
   ];
   const fx_2 = xaAirLCwFix(
@@ -2078,6 +2079,7 @@ export function xaCwhPass(defs: unknown, sqs: unknown, ir: unknown, cands: unkno
     al_vec_ref(ctx1, 8n),
     al_vec_ref(ctx1, 9n),
     eh,
+    new Map(),
     new Map()
   ];
   if ((tail(fx_2) === null)) {
