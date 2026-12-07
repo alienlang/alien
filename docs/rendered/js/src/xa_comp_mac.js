@@ -2857,7 +2857,9 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
     const expr = head(head(stk));
     const intarg = tail(head(stk));
     const rem = tail(stk);
-    if (symbolp(expr)) {
+    if (((intarg === null) && al_truthy(xaBorTypeP(expr)))) {
+      return xaIsTypeExprLoop(cons(cons(xaBorErase(expr), null), rem), stbl, isstypes, tpset, allow_alltp, strict);
+    } else if (symbolp(expr)) {
       const s = stringDowncase(al_str(expr));
       if (((al_len(s) > 1n) && al_equal(al_at(s, 0n), 33n))) {
         if ((!(xaEffTokenName(expr) === null))) {
@@ -3037,7 +3039,10 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
       }
     } else if (symbolp(expr)) {
       const s = stringDowncase(al_str(expr));
-      if (((al_len(s) > 0n) && al_equal(al_at(s, 0n), 33n))) {
+      if (al_truthy(xaBorHeadP(s))) {
+        const _bb = (al_truthy(intarg) ? (() => { throw new Error(xaBorPosMsg()); })() : xaBorBase(expr));
+        return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+      } else if (((al_len(s) > 0n) && al_equal(al_at(s, 0n), 33n))) {
         if ((!(xaEffTokenName(expr) === null))) {
           return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         } else if (al_truthy(intarg)) {
@@ -3105,7 +3110,10 @@ function xaNormTypeValidateApp(expr, intarg, rem, stbl, isstypes, tpset, allow_a
   const args = tail(expr);
   const td = xaLookupTdeclInfo(hs, stbl, isstypes);
   const got = xaListLen(args);
-  if (al_truthy(xaRecTypeP(expr))) {
+  if (al_truthy(xaBorTypeP(expr))) {
+    const _bb = (al_truthy(intarg) ? (() => { throw new Error(xaBorPosMsg()); })() : xaBorBase(expr));
+    return xaNormTypeValidateCore(cons(cons(xaBorErase(expr), null), rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+  } else if (al_truthy(xaRecTypeP(expr))) {
     return xaNormTypeValidateRec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
   } else if (al_truthy(xaSymTypeQuoteP(expr))) {
     const _qn = xaSymTypeQuoteName(expr);
@@ -3390,6 +3398,8 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
     return 0n;
   } else if ((al_equal(typ, 0n) || al_equal(typ, 1n))) {
     return typ;
+  } else if (al_truthy(xaBorTypeP(typ))) {
+    return xaNormTypeIn(xaBorErase(typ), stbl, isstypes, tpset, allow_alltp);
   } else if ((!(xaVecnParse(typ) === null))) {
     const pr = xaVecnParse(typ);
     return xaVecnDesc(nth(0n, pr), xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp));

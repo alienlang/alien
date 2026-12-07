@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1029,7 +1029,7 @@ function xaCcMutMarkCall(pvals, pu, mut) {
   if (((pvals === null) || (pu === null))) {
     return mut;
   } else {
-    const mut1 = (al_truthy(head(pu)) ? xaCcMutMark(head(pvals), mut) : mut);
+    const mut1 = (stringp(head(pu)) ? xaCcMutMark(head(pvals), mut) : mut);
     return xaCcMutMarkCall(tail(pvals), tail(pu), mut1);
   }
 }
@@ -1380,7 +1380,16 @@ function xaCcCopyBindsLoop(params, pu, dead, val, free, mut, uid, acc) {
  * Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
  * potential in-place mutations in the body.
  */
-function xaCcCopyBinds(fname, params, pu, enss, body, results, state) {
+function xaCcCopyBinds(fname, params, pu0, enss, body, results, state) {
+  const pu = xaBorUniqOnly(pu0);
+  return xaCcCopyBindsU(fname, params, pu, enss, body, results, state);
+}
+
+/**
+ * Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+ * callee, so a postcondition reading it needs no pre-state copy.
+ */
+function xaCcCopyBindsU(fname, params, pu, enss, body, results, state) {
   if ((pu === null)) {
     return null;
   } else {
@@ -1708,6 +1717,7 @@ function xaMacValidateFields(fields, pfx, ctx, seen) {
       throw new Error((pfx + (": invalid field specification in " + ctx)));
     } else {
       const fnm = stringDowncase(al_str((pairp(sp) ? head(sp) : sp)));
+      const _b = (pairp(sp) ? xaBorChkNotHere(nth(1n, sp)) : true);
       if ((!(xaSbHasP(fnm, seen) === null))) {
         throw new Error((pfx + (": duplicate field name " + (fnm + (" in " + ctx)))));
       } else {
@@ -1774,6 +1784,7 @@ function xaChkUserTypeName(nm, pfx) {
   if ((al_equal(al_len(nm), 0n) || al_equal(al_at(nm, 0n), 33n) || al_truthy(xaBuiltinTypeNameP(nm)))) {
     throw new Error((pfx + (": cannot redefine builtin type " + nm)));
   } else {
+    const _b = xaBorChkTypeName(nm);
     return xaRecChkDeclName(nm);
   }
 }

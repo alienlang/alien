@@ -739,6 +739,7 @@ def xa_tr_parse_method(m, tdisp, tp):
     ctrs = (tail(tail_2) if al_truthy(has) else tail_2)
     _eok = xa_tr_chk_contracts(ctrs, mdisp, tdisp)
     effs = xa_tr_norm_effs(has, (head(tail_2) if al_truthy(has) else None))
+    _bor = xa_bor_chk_trait_sig(ps, ret, mdisp, tdisp)
     _bang = (
         raise_err(("Trait error: uniqueness annotation ! is not supported in the signature of method " + (mdisp + (" of trait " + tdisp))))
         if (al_truthy(xa_tr_has_bang_p(ps)) or al_truthy(xa_tr_has_bang_p(ret)))
@@ -854,6 +855,7 @@ def xa_tr_parse_methods(ms, tdisp, tp, ctx, seen, acc):
             else xa_tr_parse_method(head(ms), tdisp, tp)
         )
         mlow = nth(0, rec)
+        _bal = xa_bor_chk_trait_rec(rec, tdisp, ctx)
         _dup = (
             raise_err(("Trait error: duplicate method " + (nth(1, rec) + (" in trait " + tdisp))))
             if al_truthy(xa_sb_has_p(mlow, seen))

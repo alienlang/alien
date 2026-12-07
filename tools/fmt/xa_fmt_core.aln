@@ -1440,7 +1440,8 @@
            (list (vec (xaf-item-node (cadr (at lhs-nd 1))) tmap fn-tps t))
            all-tmaps has-ext evars (map)))))
 
-;; Record function/lambda/bind parameter names (tagging unique `!Type` params and skipping `&rest`) in the lexical scope map.
+;; Record function/lambda/bind parameter names (tagging unique `!Type` and Wave-T18 `&` borrow params like unique ones,
+;; so no `->>` fold threads through them, and skipping `&rest`) in the lexical scope map.
 (def xaf-bind-params-map (pitems bmap)
   (if (null pitems)
     bmap
@@ -1454,7 +1455,7 @@
          (let ((nm (at (xaf-item-node (car (at pn 1))) 2)))
            (if (equal nm "&rest")
              (xaf-bind-params-map (cdr pitems) bmap)
-             (let ((tag (if (xaf-lhs-is-uniq-p pn bmap) 'uniq t)))
+             (let ((tag (if (or (xaf-lhs-is-uniq-p pn bmap) (xaf-t18c-bor-param-p pn)) 'uniq t)))
                (xaf-bind-params-map (cdr pitems) (put bmap nm tag))))))
         (t (xaf-bind-params-map (cdr pitems) bmap))))))
 
@@ -2005,3 +2006,22 @@
                                     els1-it)
                               (at nd 2))))))
             (values nil nd)))))))
+
+;; True for an exact Wave-T18 borrow head name, never a prefix (`&rest` is not a borrow).
+(def xaf-t18c-bor-name-p (s) -> bool
+  (and (stringp s)
+       (let ((l (string-downcase s)))
+         (or (equal l "&vec") (equal l "&map") (equal l "&record") (equal l "&strbuf") (equal l "&i64-vec")
+             (equal l "&f64-vec") (equal l "&f32-vec") (equal l "&i32-vec") (equal l "&u8-vec")))))
+
+;; True when a `(name Type ...)` parameter node's type is a borrow type (`&strbuf` or `(&vec T)`).
+(def xaf-t18c-bor-param-p (pn) -> bool
+  (and (eq (at pn 0) 'list)
+       (pairp (at pn 1))
+       (pairp (cdr (at pn 1)))
+       (let ((tn (xaf-item-node (cadr (at pn 1)))))
+         (cond
+           ((xaf-is-sym-node tn) (xaf-t18c-bor-name-p (at tn 2)))
+           ((and (eq (at tn 0) 'list) (pairp (at tn 1)) (xaf-is-sym-node (xaf-item-node (car (at tn 1)))))
+            (xaf-t18c-bor-name-p (at (xaf-item-node (car (at tn 1))) 2)))
+           (t nil)))))

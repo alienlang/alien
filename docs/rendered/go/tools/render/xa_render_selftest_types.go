@@ -3713,6 +3713,7 @@ func xarRunSelfTest() any {
 	} else {
 		_pf := xarPreflightTd(td)
 		t0 := sysTimeNs()
+		t18cOk := xarStT18cBorrows()
 		argv0 := alHead(sysArgv())
 		selfExe := func() any { if (stringp(argv0) && (stringFind(argv0, "/", 0) >= 0)) { return argv0 }; return "/proc/self/exe" }()
 		order := []any{
@@ -3772,8 +3773,9 @@ func xarRunSelfTest() any {
 		pids := xarStSpawnWorkers(self(), selfExe, td, 6, nil)
 		rem, pend, active := xarStDispatchInit(pids, order, 0, map[any]any{})
 		rmap := xarStPoolLoop(rem, pend, 6, map[any]any{}, active)
-		allOk, nskip := xarStCollect(1, 52, td, rmap, true, 0)
+		allOk0, nskip := xarStCollect(1, 52, td, rmap, true, 0)
 		ms := xarFormatMs((sysTimeNs() - t0))
+		allOk := alAnd(allOk0, func() any { return t18cOk })
 		print(alCat("SUMMARY: ", func() any { if alTruthy(allOk) { return "all checks PASS" }; return "FAIL present" }(), "; SKIP=", alStr(nskip), " optional-tool checks skipped (not counted as PASS)"))
 		xarRmTempDir(td)
 		print(alCat("SELF-TEST ", func() any { if alTruthy(allOk) { return "ALL PASSED" }; return "FAILED" }(), " in ", ms, " ms"))

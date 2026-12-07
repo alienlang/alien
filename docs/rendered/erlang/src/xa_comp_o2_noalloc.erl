@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 168 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_o2_has_raw_struct_defuns/2, xa_o2_mod_has_raw_struct_p/1, xa_o2_noalloc_builtin1_p/1, xa_o2_noalloc_builtin2_p/3, xa_o2_noalloc_builtin_p/3, xa_o2_noalloc_push_cond/3, xa_o2_noalloc_push_case/3, xa_o2_noalloc_letstar_step/4, xa_o2_noalloc_body_loop/4, xa_o2_noalloc_body_ok_p/5, xa_o2_mres_build/3, xa_o2_noalloc_seed_with/6, xa_o2_noalloc_fixpt_step/7, xa_o2_noalloc_fixpt/4, xa_o2_compute_noalloc_with/3, xa_o2_total_seed_cands_with/9, xa_o2_total_candset_loop/2, xa_o2_total_cand_ok_p/6, xa_o2_total_prefilter/7, xa_o2_total_round_step/9, xa_o2_total_rounds/7, xa_o2_compute_totaltbl_with/2, xa_o2_ptypes_guard_free_p/1, xa_o2_total_guard_free/4, xa_o2_bce_ctr_typ_p/1, xa_o2_bce_len_op_typ/1, xa_o2_bce_ge0_len_op_p/1, xa_o2_bce_unshad_bi_p/3, xa_o2_bce_avl_true/2, xa_o2_bce_del_key/2, xa_o2_bce_env_shad/1, xa_o2_bce_env_tenv/1, xa_o2_bce_env_ge0/1, xa_o2_bce_env_lelen/1, xa_o2_bce_env_ltbnd/1, xa_o2_bce_env_maxk/1, xa_o2_bce_env_mk/6, xa_o2_bce_pred_typ/1, xa_o2_bce_add_ltbnd/3, xa_o2_bce_add_lelen/3, xa_o2_bce_add_maxk/3, xa_o2_bce_cmp_op/2, xa_o2_bce_fx_cmp_op_p/1, xa_o2_bce_known_fix_p/2, xa_o2_bce_len_call_var/4, xa_o2_bce_narrow_cmp_lt/7, xa_o2_bce_narrow_cmp_eq/6, xa_o2_bce_narrow_push/3, xa_o2_bce_narrow_loop/4, xa_o2_bce_narrow/5, xa_o2_bce_var_bounded_p/2, xa_o2_bce_ltbnd_bounded_p/2, xa_o2_bce_expr_bounded_p/4, xa_o2_bce_add_ge0_pair_p/5, xa_o2_bce_arg_ge0_p/4, xa_o2_bce_expr_lelen_pairs/4, xa_o2_bce_wrap_any_vars/2, xa_o2_bce_lelen_match_vk_p/4, xa_o2_bce_names_to_set/2, xa_o2_bce_filter_lelen_vals/3, xa_o2_bce_filter_ltbnd_vals/3, xa_o2_bce_purge_keys/5, xa_o2_bce_purge_targets_benv/2, xa_o2_bce_clear_names_benv/2, xa_o2_bce_shadow_names_benv/3, xa_o2_bce_bind_one_fact/7, xa_o2_bce_add_lelen_list/3, xa_o2_bce_count_bnd/3, xa_o2_bce_bind_let_facts/7, xa_o2_bce_self_pair_ok_p/5, xa_o2_bce_self_filter_lelen/5, xa_o2_bce_filter_ext_lelen/7, xa_o2_bce_self_lelen_ub_p/5, xa_o2_bce_has_pj_in_pairs_p/3, xa_o2_bce_self_step_ge0_p/7, xa_o2_bce_merge_self_ge0/9, xa_o2_bce_merge_ext_ge0/6, xa_o2_bce_mark_esc/2, xa_o2_bce_flags_all_zero_p/1, xa_o2_bce_record_call/11, xa_o2_bce_push_list/4, xa_o2_bce_push_andor/7, xa_o2_bce_push_cond/7, xa_o2_bce_push_case/4, xa_o2_bce_push_letstar/8, xa_o2_bce_push_list_tbl/5, xa_o2_bce_scan_loop/9, xa_o2_bce_seed_lelen/8, xa_o2_bce_seed_lelen_k/7, xa_o2_bce_seed_ge0/5, xa_o2_bce_any_ge0_p/1, xa_o2_bce_vec_typ_p/1, xa_o2_bce_seed_eql/3, xa_o2_bce_seed_eql_j/7, xa_o2_bce_seed_eql_k/7, xa_o2_bce_rel_param_ok_p/4, xa_o2_bce_name_count/3, xa_o2_bce_seed_lenk/6, xa_o2_bce_caller_info/3, xa_o2_bce_arg_ptype/4, xa_o2_bce_ptype_of/3, xa_o2_bce_same_var_p/3, xa_o2_bce_ext_eql_p/5, xa_o2_bce_self_pass_p/4, xa_o2_bce_eql_filter/8, xa_o2_bce_lenk_filter/8, xa_o2_bce_rel_merge/9, xa_o2_bce_collect_eql/3, xa_o2_bce_collect_lenk/3, xa_o2_bce_init_cands_with/10, xa_o2_bce_seed_fn_lelen/3, xa_o2_bce_seed_fn_ge0/3, xa_o2_bce_fn_benv0/5, xa_o2_bce_scan_defuns_with/9, xa_o2_bce_run_pass_with/10, xa_o2_bce_changed_names/4, xa_o2_bce_fixpt_dirty_with/11, xa_o2_bce_fixpt_with/11, xa_o2_bce_collect_ge0/3, xa_o2_bce_collect_lelen/3, xa_o2_bce_finalize/4, xa_o2_compute_bcetbl_with/4, xa_o2_fbip_seed_all/13, xa_o2_fbip_union_cands/6, xa_o2_fbip_filter_callers/4, xa_o2_lintbl_fbip/8, xa_o2_lintbl_task/1, xa_o2_compute_lintbl_mres/7, xa_ast_depth_push_vec/4, xa_ast_depth_scan_list/4, xa_ast_depth_loop/2, xa_ast_exceeds_depth_p/2, xa_ast_equal_push_vec/4, xa_ast_equal_step/3, xa_ast_equal_p/2, xa_o2_rw_keep_frec_p/1, xa_o2_rw_build_stubs/3, xa_o2_precompute_noalloc_retcnts/5, xa_o2_rw_collect_items/5, xa_o2_rw_chunk_loop/13, xa_o2_rw_chunk_worker/1, xa_o2_split_names_loop/5, xa_o2_mk_rw_tasks_loop/13, xa_o2_apply_rw_updates_mres/5, xa_o2_merge_rw_vec_mres/7, xa_o2_rw_defuns_par_mres/14, xa_o2_transform_mod_mres_opts/3, xa_o2_str_in_list_p/2, xa_o2_param_mlin_p/3, xa_o2_param_rlin_p/3, xa_o2_pre_cap_guard/2, xa_o2_pre_call_cap_guard/3, xa_o2_pre_let_bnds_ok_p/1, xa_o2_pre_push_letstar/4, xa_o2_pre_push_cond/5, xa_o2_pre_push_case/3, xa_o2_pre_special_call_p/2, xa_o2_pre_check_call/9, xa_o2_pre_loop/5, xa_o2_pre_check_defuns_with/5, xa_o2_pre_seed_ffi_externs/2, xa_o2_precheck_mod_with/2, xa_o2_f64abi_count_f64/4]).
+-export([xa_o2_has_raw_struct_defuns/2, xa_o2_mod_has_raw_struct_p/1, xa_o2_noalloc_builtin1_p/1, xa_o2_noalloc_builtin2_p/3, xa_o2_noalloc_builtin_p/3, xa_o2_noalloc_push_cond/3, xa_o2_noalloc_push_case/3, xa_o2_noalloc_letstar_step/4, xa_o2_noalloc_body_loop/4, xa_o2_noalloc_body_ok_p/5, xa_o2_mres_build/3, xa_o2_noalloc_seed_with/6, xa_o2_noalloc_fixpt_step/7, xa_o2_noalloc_fixpt/4, xa_o2_compute_noalloc_with/3, xa_o2_total_seed_cands_with/9, xa_o2_total_candset_loop/2, xa_o2_total_cand_ok_p/6, xa_o2_total_prefilter/7, xa_o2_total_round_step/9, xa_o2_total_rounds/7, xa_o2_compute_totaltbl_with/2, xa_o2_ptypes_guard_free_p/1, xa_o2_total_guard_free/4, xa_o2_bce_ctr_typ_p/1, xa_o2_bce_len_op_typ/1, xa_o2_bce_ge0_len_op_p/1, xa_o2_bce_unshad_bi_p/3, xa_o2_bce_avl_true/2, xa_o2_bce_del_key/2, xa_o2_bce_env_shad/1, xa_o2_bce_env_tenv/1, xa_o2_bce_env_ge0/1, xa_o2_bce_env_lelen/1, xa_o2_bce_env_ltbnd/1, xa_o2_bce_env_maxk/1, xa_o2_bce_env_mk/6, xa_o2_bce_pred_typ/1, xa_o2_bce_add_ltbnd/3, xa_o2_bce_add_lelen/3, xa_o2_bce_add_maxk/3, xa_o2_bce_cmp_op/2, xa_o2_bce_fx_cmp_op_p/1, xa_o2_bce_known_fix_p/2, xa_o2_bce_len_call_var/4, xa_o2_bce_narrow_cmp_lt/7, xa_o2_bce_narrow_cmp_eq/6, xa_o2_bce_narrow_push/3, xa_o2_bce_narrow_loop/4, xa_o2_bce_narrow/5, xa_o2_bce_var_bounded_p/2, xa_o2_bce_ltbnd_bounded_p/2, xa_o2_bce_expr_bounded_p/4, xa_o2_bce_add_ge0_pair_p/5, xa_o2_bce_arg_ge0_p/4, xa_o2_bce_expr_lelen_pairs/4, xa_o2_bce_wrap_any_vars/2, xa_o2_bce_lelen_match_vk_p/4, xa_o2_bce_names_to_set/2, xa_o2_bce_filter_lelen_vals/3, xa_o2_bce_filter_ltbnd_vals/3, xa_o2_bce_purge_keys/5, xa_o2_bce_purge_targets_benv/2, xa_o2_bce_clear_names_benv/2, xa_o2_bce_shadow_names_benv/3, xa_o2_bce_bind_one_fact/7, xa_o2_bce_add_lelen_list/3, xa_o2_bce_count_bnd/3, xa_o2_bce_bind_let_facts/7, xa_o2_bce_self_pair_ok_p/5, xa_o2_bce_self_filter_lelen/5, xa_o2_bce_filter_ext_lelen/7, xa_o2_bce_self_lelen_ub_p/5, xa_o2_bce_has_pj_in_pairs_p/3, xa_o2_bce_self_step_ge0_p/7, xa_o2_bce_merge_self_ge0/9, xa_o2_bce_merge_ext_ge0/6, xa_o2_bce_mark_esc/2, xa_o2_bce_flags_all_zero_p/1, xa_o2_bce_record_call/11, xa_o2_bce_push_list/4, xa_o2_bce_push_andor/7, xa_o2_bce_push_cond/7, xa_o2_bce_push_case/4, xa_o2_bce_push_letstar/8, xa_o2_bce_push_list_tbl/5, xa_o2_bce_scan_loop/9, xa_o2_bce_seed_lelen/8, xa_o2_bce_seed_lelen_k/7, xa_o2_bce_seed_ge0/5, xa_o2_bce_any_ge0_p/1, xa_o2_bce_vec_typ_p/1, xa_o2_bce_seed_eql/3, xa_o2_bce_seed_eql_j/7, xa_o2_bce_seed_eql_k/7, xa_o2_bce_rel_param_ok_p/4, xa_o2_bce_name_count/3, xa_o2_bce_seed_lenk/6, xa_o2_bce_caller_info/3, xa_o2_bce_arg_ptype/4, xa_o2_bce_ptype_of/3, xa_o2_bce_same_var_p/3, xa_o2_bce_ext_eql_p/5, xa_o2_bce_self_pass_p/4, xa_o2_bce_eql_filter/8, xa_o2_bce_lenk_filter/8, xa_o2_bce_rel_merge/9, xa_o2_bce_collect_eql/3, xa_o2_bce_collect_lenk/3, xa_o2_bce_init_cands_with/10, xa_o2_bce_seed_fn_lelen/3, xa_o2_bce_seed_fn_ge0/3, xa_o2_bce_fn_benv0/5, xa_o2_bce_scan_defuns_with/9, xa_o2_bce_run_pass_with/10, xa_o2_bce_changed_names/4, xa_o2_bce_fixpt_dirty_with/11, xa_o2_bce_fixpt_with/11, xa_o2_bce_collect_ge0/3, xa_o2_bce_collect_lelen/3, xa_o2_bce_finalize/4, xa_o2_compute_bcetbl_with/4, xa_o2_fbip_seed_all/13, xa_o2_fbip_union_cands/6, xa_o2_fbip_filter_callers/4, xa_o2_lintbl_fbip/8, xa_o2_lintbl_task/1, xa_o2_compute_lintbl_mres/7, xa_ast_depth_push_vec/4, xa_ast_depth_scan_list/4, xa_ast_depth_loop/2, xa_ast_exceeds_depth_p/2, xa_ast_equal_push_vec/4, xa_ast_equal_step/3, xa_ast_equal_p/2, xa_o2_rw_keep_frec_p/1, xa_o2_rw_build_stubs/3, xa_o2_precompute_noalloc_retcnts/5, xa_o2_rw_collect_items/5, xa_o2_rw_chunk_loop/13, xa_o2_rw_chunk_worker/1, xa_o2_split_names_loop/5, xa_o2_mk_rw_tasks_loop/13, xa_o2_apply_rw_updates_mres/5, xa_o2_merge_rw_vec_mres/7, xa_o2_rw_defuns_par_mres/14, xa_o2_transform_mod_mres_opts/3, xa_o2_str_in_list_p/2, xa_o2_param_mlin_p/3, xa_o2_param_rlin_p/3, xa_o2_borrow_rawt_p/1, xa_o2_nth_or_nil/2, xa_o2_param_index/3, xa_o2_param_borrow_p/3, xa_o2_borrow_mset/4, xa_o2_pre_cap_guard/2, xa_o2_pre_call_cap_guard/3, xa_o2_pre_let_bnds_ok_p/1, xa_o2_pre_push_letstar/4, xa_o2_pre_push_cond/5, xa_o2_pre_push_case/3, xa_o2_pre_special_call_p/2, xa_o2_pre_check_call/9, xa_o2_pre_loop/5, xa_o2_pre_check_defuns_with/5, xa_o2_pre_seed_ffi_externs/2, xa_o2_precheck_mod_with/2, xa_o2_f64abi_count_f64/4]).
 
 %% Scans all module functions to detect whether any raw unboxed struct is constructed.
 xa_o2_has_raw_struct_defuns(Names, Funs) ->
@@ -3255,9 +3255,13 @@ xa_o2_fbip_seed_all(Names, Mod, Funs, Hasexps, Expset, Fseed, DoC, DoR, MresTbl,
                                             end;
                                         false -> V0
                                     end,
+                                    Bmset = case (al_truthy(NeedM) orelse al_truthy(NeedR)) of
+                                        true -> xa_o2_borrow_mset(Fn, Params, Mod, Mset);
+                                        false -> Mset
+                                    end,
                                     Nm = case al_truthy(NeedM) of
                                         true ->
-                                            Fres_2 = xa_o2_mlin_init_flags(Fn, Arity, Params, 0, Params, Body, Mset, Cset, nil, Funs, nil),
+                                            Fres_2 = xa_o2_mlin_init_flags(Fn, Arity, Params, 0, Params, Body, Bmset, Cset, nil, Funs, nil),
                                             case (Fres_2 =:= nil orelse Fres_2 =:= []) of
                                                 true -> M0;
                                                 false -> xa_sb_put(Fn, [0, 0, al_cdr(Fres_2)], M0)
@@ -3266,7 +3270,7 @@ xa_o2_fbip_seed_all(Names, Mod, Funs, Hasexps, Expset, Fseed, DoC, DoR, MresTbl,
                                     end,
                                     Nr = case al_truthy(NeedR) of
                                         true ->
-                                            Fres_3 = xa_o2_rlin_init_flags(Fn, Arity, Params, 0, Params, Body, Mset, Cset, nil, nil),
+                                            Fres_3 = xa_o2_rlin_init_flags(Fn, Arity, Params, 0, Params, Body, Bmset, Cset, nil, nil),
                                             case (Fres_3 =:= nil orelse Fres_3 =:= []) of
                                                 true -> R0;
                                                 false -> xa_sb_put(Fn, [0, 0, al_cdr(Fres_3)], R0)
@@ -4177,30 +4181,137 @@ xa_o2_str_in_list_p(S, Xs) ->
         end
     end.
 
-%% Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl`.
+%% Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl` (never a `&`
+%% borrow parameter, whose caller still owns the map).
 xa_o2_param_mlin_p(Fname, Pname, Mod) ->
     Mtbl = xa_lintbl_map(xa_cmod_lintbl(Mod)),
     case (Mtbl =:= nil orelse Mtbl =:= []) of
         true -> nil;
         false ->
             Hit = xa_sb_get_val(Fname, Mtbl),
-            case (Hit =:= nil orelse Hit =:= []) of
-                true -> nil;
-                false -> xa_o2_str_in_list_p(Pname, Hit)
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true ->
+                    case al_truthy(xa_o2_str_in_list_p(Pname, Hit)) of
+                        true ->
+                            al_null(xa_o2_param_borrow_p(Fname, Pname, Mod));
+                        false -> nil
+                    end;
+                false -> nil
             end
     end.
 
-%% Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl`.
+%% Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl` (never a `&`
+%% borrow parameter).
 xa_o2_param_rlin_p(Fname, Pname, Mod) ->
     Rtbl = xa_lintbl_rev(xa_cmod_lintbl(Mod)),
     case (Rtbl =:= nil orelse Rtbl =:= []) of
         true -> nil;
         false ->
             Hit = xa_sb_get_val(Fname, Rtbl),
-            case (Hit =:= nil orelse Hit =:= []) of
-                true -> nil;
-                false -> xa_o2_str_in_list_p(Pname, Hit)
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true ->
+                    case al_truthy(xa_o2_str_in_list_p(Pname, Hit)) of
+                        true ->
+                            al_null(xa_o2_param_borrow_p(Fname, Pname, Mod));
+                        false -> nil
+                    end;
+                false -> nil
             end
+    end.
+
+%% True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
+%% container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
+xa_o2_borrow_rawt_p(Rawt) ->
+    H = case (is_list(Rawt) andalso Rawt =/= []) of
+        true -> al_car(Rawt);
+        false -> Rawt
+    end,
+    case is_atom(H) of
+        true ->
+            case (not (H =:= nil orelse H =:= [])) of
+                true ->
+                    xa_str_in(
+                        string:lowercase(al_str(H)),
+                        "&vec",
+                        "&map",
+                        "&record",
+                        "&strbuf",
+                        "&i64-vec",
+                        "&f64-vec",
+                        "&f32-vec",
+                        "&i32-vec",
+                        "&u8-vec"
+                    );
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Element `i` of a list, or nil past its end (or for a non-list).
+xa_o2_nth_or_nil(Xs, I) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case (I =< 0) of
+            true -> al_car(Xs);
+            false -> xa_o2_nth_or_nil(al_cdr(Xs), (I - 1))
+        end
+    end.
+
+%% Index of the parameter named `pname` in `params` from `i`, or -1.
+xa_o2_param_index(Params, Pname, I) ->
+    case al_null((is_list(Params) andalso Params =/= [])) of
+        true -> -1;
+        false -> case (al_str(al_car(Params)) =:= Pname) of
+            true -> I;
+            false -> xa_o2_param_index(al_cdr(Params), Pname, (I + 1))
+        end
+    end.
+
+%% True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
+%% its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
+xa_o2_param_borrow_p(Fname, Pname, Mod) ->
+    Frec = xa_sb_get_val(Fname, xa_cmod_xcmfuns(Mod)),
+    Idx = case (is_list(Frec) andalso Frec =/= []) of
+        true -> xa_o2_param_index(al_nth(2, Frec), Pname, 0);
+        false -> -1
+    end,
+    Uh = xa_uq_utbl_get(Fname, xa_cmod_utbl(Mod)),
+    Slot = case ((is_list(Uh) andalso Uh =/= []) andalso al_pairp(al_cdr(Uh))) of
+        true -> xa_o2_nth_or_nil(al_car(al_cdr(Uh)), Idx);
+        false -> nil
+    end,
+    Tt = xa_cmod_typtbl(Mod),
+    St = case (is_list(Tt) andalso Tt =/= []) of
+        true -> al_car(al_cdr(Tt));
+        false -> nil
+    end,
+    Gf = case (St =:= nil orelse St =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val((" ?gfn:" ++ Fname), St)
+    end,
+    case (Idx >= 0) of
+        true ->
+            case ((is_list(Slot) andalso Slot =/= []) andalso (al_car(Slot) =:= 'bor')) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (is_list(Gf) andalso Gf =/= []) of
+                        true ->
+                            xa_o2_borrow_rawt_p(xa_o2_nth_or_nil(al_car(Gf), Idx));
+                        false -> nil
+                    end
+            end;
+        false -> nil
+    end.
+
+%% `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
+%% linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
+xa_o2_borrow_mset(Fname, Params, Mod, Mset) ->
+    case al_null((is_list(Params) andalso Params =/= [])) of
+        true -> Mset;
+        false -> case al_truthy(xa_o2_param_borrow_p(Fname, al_str(al_car(Params)), Mod)) of
+            true -> xa_o2_borrow_mset(Fname, al_cdr(Params), Mod, xa_avl_put(al_str(al_car(Params)), true, Mset));
+            false -> xa_o2_borrow_mset(Fname, al_cdr(Params), Mod, Mset)
+        end
     end.
 
 %% Enforces static `--caps` permission for a builtin during `-O2` precheck to match `-O1` codegen rejections.

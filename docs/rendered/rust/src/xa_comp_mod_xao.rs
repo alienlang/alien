@@ -317,12 +317,13 @@ pub fn xa_xao_fmt_user_text_end(ute: Val, acc: Val) -> Val {
     }
 }
 
-/// Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata.
+/// Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. Only
+/// `!` slots (base strings) count: a `(bor . base)` borrow slot is published by `xa-bor-mask` instead.
 pub fn xa_xao_pu_mask(pu: Val, idx: Val, acc: Val) -> Val {
     if pu.is_none() {
         acc
     } else {
-        let nacc = (if ((idx < 60) && (!head(pu).is_none())) { (acc | al_wrap((1 << (idx & 63)))) } else { acc });
+        let nacc = (if ((idx < 60) && stringp(head(pu))) { (acc | al_wrap((1 << (idx & 63)))) } else { acc });
         xa_xao_pu_mask(tail(pu), (idx + 1), nacc)
     }
 }
@@ -564,15 +565,18 @@ pub fn xa_xao_format(objid: Val, initsym: Val, tres: Val, gres: Val, mres: Val, 
     let __th_1 = a13d;
     let __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod_), __th_1);
     let __th_3 = xa_xao_fmt_uniq_checked(mod_, __th_2);
-    let __th_4 = xa_trmp_fmt_cap_gid(pubs, mod_, objid, __th_3);
-    let __th_5 = xa_xao_fmt_cap_checked(mod_, __th_4);
-    let __th_6 = xa_xao_fmt_glob_flag(mod_, " ?xe ", "EFF_ESCAPE 1\n", __th_5);
-    let __th_7 = xa_xao_fmt_glob_flag(mod_, " ?xi ", "PURE_IND_CALL 1\n", __th_6);
-    let __th_8 = cons("END\n", __th_7);
-    xa_join_rev(__th_8)
+    let __th_4 = xa_bor_fmt_xao(pubs, mod_, __th_3);
+    let __th_5 = xa_trmp_fmt_cap_gid(pubs, mod_, objid, __th_4);
+    let __th_6 = xa_xao_fmt_cap_checked(mod_, __th_5);
+    let __th_7 = xa_xao_fmt_glob_flag(mod_, " ?xe ", "EFF_ESCAPE 1\n", __th_6);
+    let __th_8 = xa_xao_fmt_glob_flag(mod_, " ?xi ", "PURE_IND_CALL 1\n", __th_7);
+    let __th_9 = cons("END\n", __th_8);
+    xa_join_rev(__th_9)
 }
 
 /// Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
+/// An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
+/// mask is recorded under ` ?xb <name>` (cmask may then be 0).
 pub fn xa_xao_seed_externs(extlist: Val, mod_: Val) -> Val {
     if extlist.is_none() {
         mod_
@@ -583,8 +587,11 @@ pub fn xa_xao_seed_externs(extlist: Val, mod_: Val) -> Val {
         let ar = (if pairp(raw) { head(raw) } else { raw });
         let rest = (if pairp(raw) { tail(raw) } else { 0 });
         let umask = (if pairp(rest) { head(rest) } else { rest });
-        let cmask0 = (if pairp(rest) { tail(rest) } else { 0 });
+        let crest = (if pairp(rest) { tail(rest) } else { 0 });
+        let cmask0 = (if pairp(crest) { head(crest) } else { crest });
         let cmask = (if numberp(cmask0) { cmask0 } else { 0 });
+        let bmask0 = (if pairp(crest) { tail(crest) } else { 0 });
+        let bmask = (if numberp(bmask0) { bmask0 } else { 0 });
         let nm = xa_xao_ext_name(sym_2);
         if (ar == -2) {
             panic!("{}", concat("Pure error: extern mutable globals are not supported: ", nm));
@@ -596,7 +603,12 @@ pub fn xa_xao_seed_externs(extlist: Val, mod_: Val) -> Val {
             } else {
                 xa_cmod_xcmglobs(mod_)
             };
-            let nglobs = xa_sb_put(concat(" ?xc ", nm), cmask, nglobs0);
+            let nglobs1 = xa_sb_put(concat(" ?xc ", nm), cmask, nglobs0);
+            let nglobs = if ((ar > 0) && (bmask > 0)) {
+                xa_sb_put(concat(" ?xb ", nm), bmask, nglobs1)
+            } else {
+                nglobs1
+            };
             let mod2 = xa_cmod_upd(mod_, _funs, nfuns, _globs, nglobs);
             xa_xao_seed_externs(tail(extlist), mod2)
         }
@@ -1267,13 +1279,16 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
     let uc_bin = xa_xao6_pack_u64_map(xa_xao6_collect_uchk(mod_));
     let ce_bin = xa_xao6_pack_u64_map(xa_trmp_cexp_gid(pubs, mod_, objid));
     let cc_bin = xa_xao6_pack_u64_map(xa_xao6_collect_cchk(mod_));
+    let be_bin = xa_xao6_pack_u64_map(xa_xao6_pairs_to_map(xa_bor_collect_bexp(pubs, xa_cmod_utbl(mod_), None), HashMap::new()));
+    let bc_bin = xa_xao6_pack_u64_map(xa_xao6_pairs_to_map(xa_bor_mod_bchk(mod_), HashMap::new()));
+    let is8 = ((be_bin.len() > 0) || (bc_bin.len() > 0));
     let eff_esc = xa_xao6_glob_flag_p(mod_, " ?xe ");
     let pure_ind = xa_xao6_glob_flag_p(mod_, " ?xi ");
     let init_s = (if al_truthy(&(initsym)) { initsym } else { "" });
     let flags = ((if al_truthy(&(rt)) { 1 } else { 0 }) | ((if al_truthy(&(initsym)) { 2 } else { 0 }) | ((if al_truthy(&(eff_esc)) { 4 } else { 0 }) | ((if al_truthy(&(pure_ind)) { 8 } else { 0 }) | (if al_truthy(&(is_a64)) { 16 } else { 0 })))));
     bytes_concat(
         vec![
-            "XAO7",
+            (if al_truthy(&(is8)) { "XAO8" } else { "XAO7" }),
             bytes_u32(flags),
             bytes_u32(objid.len()),
             bytes_u32(init_s.len()),
@@ -1295,6 +1310,11 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
             bytes_u32(ce_bin.len()),
             bytes_u32(cc_bin.len()),
             bytes_u32(bt_bin.len()),
+            if al_truthy(&(is8)) {
+                bytes_concat(vec![bytes_u32(be_bin.len()), bytes_u32(bc_bin.len())])
+            } else {
+                ""
+            },
             bytes_u32(ute_u32),
             objid,
             init_s,
@@ -1315,7 +1335,9 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
             uc_bin,
             ce_bin,
             cc_bin,
-            bt_bin
+            bt_bin,
+            be_bin,
+            bc_bin
         ]
     )
 }
@@ -1838,7 +1860,16 @@ pub fn xa_xao_chk_extalist(xs: Val) -> Val {
             let kok = ((symbolp(k) && (!k.is_none())) || stringp(k));
             let vok = (if numberp(v) { true } else { (if (pairp(v) && numberp(head(v))) { {
                 let r = tail(v);
-                (numberp(r) || (pairp(r) && (numberp(head(r)) && numberp(tail(r)))))
+                (
+                    numberp(r) ||
+                    (
+                        (pairp(r) && (numberp(head(r)) && numberp(tail(r)))) ||
+                        (
+                            pairp(r) &&
+                            (numberp(head(r)) && (pairp(tail(r)) && (numberp(head(tail(r))) && numberp(tail(tail(r))))))
+                        )
+                    )
+                )
             } } else { None }) });
             if (al_truthy(&(kok)) && al_truthy(&(vok))) {
                 xa_xao_chk_extalist(tail(xs))
@@ -2051,12 +2082,13 @@ pub fn xa_xao_format_a64(objid: Val, initsym: Val, tres: Val, gres: Val, mres: V
     let __th_1 = a13d;
     let __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod_), __th_1);
     let __th_3 = xa_xao_fmt_uniq_checked(mod_, __th_2);
-    let __th_4 = xa_trmp_fmt_cap_gid(pubs, mod_, objid, __th_3);
-    let __th_5 = xa_xao_fmt_cap_checked(mod_, __th_4);
-    let __th_6 = xa_xao_fmt_glob_flag(mod_, " ?xe ", "EFF_ESCAPE 1\n", __th_5);
-    let __th_7 = xa_xao_fmt_glob_flag(mod_, " ?xi ", "PURE_IND_CALL 1\n", __th_6);
-    let __th_8 = cons("END\n", __th_7);
-    xa_join_rev(__th_8)
+    let __th_4 = xa_bor_fmt_xao(pubs, mod_, __th_3);
+    let __th_5 = xa_trmp_fmt_cap_gid(pubs, mod_, objid, __th_4);
+    let __th_6 = xa_xao_fmt_cap_checked(mod_, __th_5);
+    let __th_7 = xa_xao_fmt_glob_flag(mod_, " ?xe ", "EFF_ESCAPE 1\n", __th_6);
+    let __th_8 = xa_xao_fmt_glob_flag(mod_, " ?xi ", "PURE_IND_CALL 1\n", __th_7);
+    let __th_9 = cons("END\n", __th_8);
+    xa_join_rev(__th_9)
 }
 
 /// Extract the declared return counts (including single-value `-> T`) from sibling `xif-sig` interface stubs (expanding

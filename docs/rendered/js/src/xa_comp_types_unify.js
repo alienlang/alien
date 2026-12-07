@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -173,7 +173,7 @@ function xaGtypEffClaimPolP(stk, subst, n) {
       }
     } else if (al_equal(head(t0), "h")) {
       const lits = xaNthSafe(2n, t0);
-      return xaGtypEffClaimPolP((pairp(lits) ? xaGtypClaimPushPol(lits, pos, rem) : rem), subst, (n + 1n));
+      return xaGtypEffClaimPolP(xaGtypClaimPushPol(xaGtypHetObl(t0), pos, (pairp(lits) ? xaGtypClaimPushPol(lits, pos, rem) : rem)), subst, (n + 1n));
     } else if ((al_equal(head(t0), "or") || al_equal(head(t0), "values"))) {
       return xaGtypEffClaimPolP(xaGtypClaimPushPol(nth(1n, t0), pos, rem), subst, (n + 1n));
     } else if (al_equal(head(t0), "?")) {
@@ -1444,10 +1444,10 @@ function xaGtypStripVecTpEv(t0, kstk) {
       return xaGtypStripVecTpEv(head(as), cons([0n, head(t0), nth(1n, t0), null, tail(as), lits], kstk));
     }
   } else if ((al_equal(head(t0), "h") && al_equal(nth(1n, t0), "list"))) {
-    return xaGtypStripVecTpCont(["h", "list"], kstk);
+    return xaGtypStripVecTpCont(xaGtypStripHetList(t0), kstk);
   } else if ((al_equal(head(t0), "h") && pairp(xaNthSafe(2n, t0)))) {
     const lits = nth(2n, t0);
-    return xaGtypStripVecTpEv(head(lits), cons([8n, nth(1n, t0), null, tail(lits)], kstk));
+    return xaGtypStripVecTpEv(head(lits), cons([8n, nth(1n, t0), null, tail(lits), xaGtypHetObl(t0)], kstk));
   } else if ((al_equal(head(t0), "values") && pairp(nth(1n, t0)))) {
     const ts = nth(1n, t0);
     const expl = xaNthSafe(2n, t0);
@@ -1547,9 +1547,9 @@ function xaGtypStripVecTpCont(val, kstk) {
       const ndone = cons(val, nth(2n, fr));
       const rest = nth(3n, fr);
       if ((rest === null)) {
-        return xaGtypStripVecTpCont(["h", nth(1n, fr), reverse(ndone)], rem);
+        return xaGtypStripVecTpCont(xaGtypMkH(nth(1n, fr), reverse(ndone), nth(4n, fr)), rem);
       } else {
-        return xaGtypStripVecTpEv(head(rest), cons([8n, nth(1n, fr), ndone, tail(rest)], rem));
+        return xaGtypStripVecTpEv(head(rest), cons([8n, nth(1n, fr), ndone, tail(rest), nth(4n, fr)], rem));
       }
     }
   }
@@ -1558,7 +1558,7 @@ function xaGtypStripVecTpCont(val, kstk) {
 /**
  * Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
  * together with the element types a heterogeneous list literal records: a type variable or container slot
- * may later hold other lists, which those element types would not cover.
+ * may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
  */
 function xaGtypStripVecTp(tp) {
   if ((!pairp(tp))) {
@@ -1567,7 +1567,7 @@ function xaGtypStripVecTp(tp) {
     if ((tail(tail(tp)) === null)) {
       return tp;
     } else {
-      return ["h", "list"];
+      return xaGtypStripHetList(tp);
     }
   } else if (al_truthy(xaGtypVecTpP(tp))) {
     return ["tp", nth(1n, tp)];
@@ -1576,6 +1576,14 @@ function xaGtypStripVecTp(tp) {
   } else {
     return tp;
   }
+}
+
+/**
+ * Element-less form of a heterogeneous list type `h` for a type-variable or container slot: its recorded element
+ * types go, but the obligations it owes stay as slot 3 (`xa-gtyp-het-own-obl`).
+ */
+function xaGtypStripHetList(h) {
+  return xaGtypMkH("list", null, xaGtypHetOwnObl(h, null));
 }
 
 /**
@@ -1899,7 +1907,8 @@ function xaGtypUnifyStrH(t1, t2, rem, subst, n) {
 
 /**
  * `unify-loop-n` `h` / `g` arm: vec-literal into tuple pushes per-slot pairs, a monomorphic element covers an
- * `(or A B ...)` destination, and the compatible path checks each literal slot.
+ * `(or A B ...)` destination, and the compatible path checks each literal slot. A literal owing a negative effect
+ * obligation never meets an `any` element slot (`(list any)`, `(pair any any)`, `(vec any)`), which would erase it.
  */
 // local
 function xaGtypUnifyHG(t1, t2, rem, subst, n) {
@@ -1916,6 +1925,8 @@ function xaGtypUnifyHG(t1, t2, rem, subst, n) {
   } else if (al_truthy(xaGtypHetCompatGP(t1, t2, subst))) {
     if (pairp(xaNthSafe(3n, t2))) {
       return xaGtypUnifyLitSlots(xaNthSafe(2n, t1), nth(3n, t2), t2, rem, subst, n);
+    } else if (al_truthy(xaGtypEffClaimNegP(t1, subst))) {
+      return cons(null, subst);
     } else {
       return xaGtypUnifyLoopN(rem, subst, n);
     }
@@ -3248,11 +3259,11 @@ function xaGtypBotFillEv(a, e, subst, kstk, n, cm) {
     const ls = nth(2n, de);
     const as = xaGtypBotFillHlits(de, da);
     if (pairp(as)) {
-      return xaGtypBotFillEv(head(as), head(ls), subst, cons([5n, nth(1n, de), null, tail(as), tail(ls)], kstk), n1, cm);
+      return xaGtypBotFillEv(head(as), head(ls), subst, cons([5n, nth(1n, de), null, tail(as), tail(ls), xaGtypHetObl(de)], kstk), n1, cm);
     } else if ((al_truthy(cm) && (!(da === null)))) {
       return xaGtypBotFillCont(da, subst, kstk, n1, cm);
     } else {
-      return xaGtypBotFillCont((al_truthy(cm) ? de : ["h", nth(1n, de)]), subst, kstk, n1, cm);
+      return xaGtypBotFillCont((al_truthy(cm) ? de : xaGtypMkH(nth(1n, de), null, xaGtypHetOwnObl(de, subst))), subst, kstk, n1, cm);
     }
   } else if ((al_truthy(cm) && (!(da === null)))) {
     return xaGtypBotFillCont(da, subst, kstk, n1, cm);
@@ -3313,9 +3324,9 @@ function xaGtypBotFillCont(val, subst, kstk, n, cm) {
       const as = nth(3n, fr);
       const es = nth(4n, fr);
       if (pairp(es)) {
-        return xaGtypBotFillEv(head(as), head(es), subst, cons([5n, nth(1n, fr), ndone, tail(as), tail(es)], rem), n, cm);
+        return xaGtypBotFillEv(head(as), head(es), subst, cons([5n, nth(1n, fr), ndone, tail(as), tail(es), nth(5n, fr)], rem), n, cm);
       } else {
-        return xaGtypBotFillCont(["h", nth(1n, fr), reverse(ndone)], subst, rem, n, cm);
+        return xaGtypBotFillCont(xaGtypMkH(nth(1n, fr), reverse(ndone), nth(5n, fr)), subst, rem, n, cm);
       }
     } else {
       const ndone = cons(val, nth(4n, fr));

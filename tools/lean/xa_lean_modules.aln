@@ -2522,3 +2522,75 @@
                    (_cyc (xal-mod-check-cycles (at col 1) (at col 0))))
         (let ((env0 (vec nil (at col 2) (at col 3) (at col 4) (map) (map) (at col 0) nil (at col 3))))
           (xal-mod-rw-top-list forms env0 nil nil))))))
+
+;;; ---- Wave-T18 Pillar C: `&` borrow parameter types
+;;; A read-only borrow `(&vec T)` / `&strbuf` ... is a static qualifier the compiler checks and erases; for this tool it
+;;; is exactly its base type (value semantics are unchanged), so every top-level and module `def` / `def-` parameter
+;;; type is erased before the tool runs. A borrow type anywhere else stays and is rejected as an unknown type.
+
+;; True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+(def xal-t18c-lean-bor-head-p (s) -> bool
+  (and (stringp s)
+       (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
+           (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec"))))
+
+;; The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+(def xal-t18c-lean-erase-type (ty)
+  (cond
+    ((and (symbolp ty) (not (null ty)) (xal-t18c-lean-bor-head-p (string-downcase (str ty))))
+     (sym (sub (str ty) 1 (len (str ty)))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xal-t18c-lean-bor-head-p (string-downcase (str (car ty)))))
+     (cons (sym (sub (str (car ty)) 1 (len (str (car ty))))) (cdr ty)))
+    (t ty)))
+
+;; Reverses `acc` in front of an (improper) tail.
+(def xal-t18c-lean-rev-tail (acc tail)
+  (if (null acc) tail (xal-t18c-lean-rev-tail (cdr acc) (cons (car acc) tail))))
+
+;; A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+(def xal-t18c-lean-erase-params (ps acc)
+  (if (not (pairp ps))
+    (xal-t18c-lean-rev-tail acc ps)
+    (let ((p (car ps)))
+      (xal-t18c-lean-erase-params (cdr ps)
+        (cons (if (and (pairp p) (pairp (cdr p))) (cons (car p) (cons (xal-t18c-lean-erase-type (car (cdr p))) (cdr (cdr p)))) p)
+              acc)))))
+
+;; One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+(def xal-t18c-lean-erase-form (f)
+  (if (not (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f))))
+    f
+    (let ((h (string-downcase (str (car f)))))
+      (cond
+        ((and (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local")) (pairp (cdr (cdr f))))
+         (cons (car f) (cons (car (cdr f)) (cons (xal-t18c-lean-erase-params (car (cdr (cdr f))) nil) (cdr (cdr (cdr f)))))))
+        ((equal h "module") (cons (car f) (cons (car (cdr f)) (xal-t18c-lean-erase-forms (cdr (cdr f)) nil))))
+        (t f)))))
+
+;; Every top-level form with borrow parameter types erased.
+(def xal-t18c-lean-erase-forms (forms acc)
+  (if (not (pairp forms))
+    (xal-t18c-lean-rev-tail acc forms)
+    (xal-t18c-lean-erase-forms (cdr forms) (cons (xal-t18c-lean-erase-form (car forms)) acc))))
+
+;; Self-test source using `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil).
+(def xal-t18c-lean-st-src ((bor bool)) -> str
+  (cat "(def rd ((v " (if bor "(&vec i64)" "(vec i64)") ") (m " (if bor "(&map str i64)" "(map str i64)") ")) -> i64\n"
+       "  (+ (len v) (map-get-or m \"k\" 0)))\n"
+       "(def- tot ((v " (if bor "(&vec i64)" "(vec i64)") ") (i i64) (acc i64)) -> i64\n"
+       "  (if (>= i (len v)) acc (tot v (+ i 1) (+ acc 1))))\n"))
+
+;; Wave-T18 self-check: extracting a program with `&` borrow parameters gives byte-identical Lean to the same program
+;; with plain base types (the erasure is exact), and a borrow type outside a parameter fails closed.
+(def xal-st-t18c-lean-erasure () -> bool !io
+  (let* ((pb (xal-parse-lisp-guarded (xal-t18c-lean-st-src t)))
+         (pp (xal-parse-lisp-guarded (xal-t18c-lean-st-src nil)))
+         (pf (xal-parse-lisp-guarded "(struct S (a (&vec i64)))\n(def f ((s S)) -> i64 1)\n"))
+         (ok (and (car pb) (car pp) (car pf)
+                  (bind (ok1 r1 _d1 _l1) (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pb) nil) "T18c" nil nil)
+                    (bind (ok2 r2 _d2 _l2) (xal-translate-program-roots (cdr pp) "T18c" nil nil)
+                      (bind (ok3 _r3 _d3 _l3) (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pf) nil) "T18c" nil nil)
+                        (and ok1 ok2 (equal r1 r2) (null ok3))))))))
+    (progn
+      (print (cat (if ok "[PASS] " "[FAIL] ") "Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed"))
+      ok)))

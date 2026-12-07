@@ -1156,6 +1156,8 @@ pub fn xa_rest_list_type_p(rawt: Val) -> Val {
 pub fn xa_chk_rest_type(rawt: Val) -> Val {
     if al_truthy(&(xa_type_is_unique_p(rawt))) {
         panic!("{}", "Type error: &rest parameter cannot be unique");
+    } else if al_truthy(&(xa_bor_type_p(rawt))) {
+        panic!("{}", xa_bor_pos_msg());
     } else if al_truthy(&(xa_rest_list_type_p(rawt))) {
         true
     } else {
@@ -1461,6 +1463,7 @@ pub fn xa_chk_shape_lam_bind_params(ps: Val) -> Val {
             if al_truthy(&(xa_type_is_unique_p(nth(1, p)))) {
                 panic!("{}", "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
             } else {
+                let _b = xa_bor_chk_lambda_param(nth(1, p));
                 xa_chk_shape_lam_bind_params(tail(ps))
             }
         } else {
@@ -3027,6 +3030,7 @@ pub fn xa_pure_id_chk_loop(ps: Val) -> Val {
             if al_truthy(&(xa_type_is_unique_p(nth(1, p)))) {
                 panic!("{}", "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
             } else {
+                let _b = xa_bor_chk_lambda_param(nth(1, p));
                 xa_pure_id_chk_loop(tail(ps))
             }
         } else {
@@ -3050,6 +3054,9 @@ pub fn xa_chk_binder_uniq_loop(ps: Val) -> Val {
         pairp(tail(head(ps))) &&
         al_truthy(&(xa_type_is_unique_p(nth(1, head(ps)))))) {
         panic!("{}", "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
+    } else if (pairp(head(ps)) && pairp(tail(head(ps)))) {
+        let _b = xa_bor_chk_lambda_param(nth(1, head(ps)));
+        xa_chk_binder_uniq_loop(tail(ps))
     } else {
         xa_chk_binder_uniq_loop(tail(ps))
     }
@@ -3076,6 +3083,8 @@ pub fn xa_chk_lam_hdr_types(lh: Val) -> Val {
     let _nv = xa_chk_binder_not_values_loop(ps);
     if (al_truthy(&(nth(2, lh))) && al_truthy(&(xa_lam_ret_has_uniq_p(nth(3, lh))))) {
         panic!("{}", "Type error: uniqueness annotation ! is not supported in lambda/bind");
+    } else if al_truthy(&(nth(2, lh))) {
+        xa_bor_chk_not_here(nth(3, lh))
     } else {
         true
     }

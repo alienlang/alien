@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 130 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_join_eval/6, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/6, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_inv_container_p/2, xa_gtyp_arg_pairs_fit/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/4, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/2, xa_gtyp_eval_vec_elems/2, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/4, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_lit_list_len/3, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_wd/2, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_elem_next/8, xa_gtyp_quote_cont_elem/4, xa_gtyp_quote_join_elem/9, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/2, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_join/2, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4]).
+-export([xa_gtyp_join_eval/6, xa_gtyp_join_het_keep/3, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/6, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_inv_container_p/2, xa_gtyp_arg_pairs_fit/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_elem_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_fit_obl_list/6, xa_gtyp_lit_fit_obl/5, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/4, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/2, xa_gtyp_join_list_keep_neg/2, xa_gtyp_eval_vec_elems/2, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/4, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_lit_list_len/3, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_wd/2, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_elem_next/8, xa_gtyp_quote_cont_elem/4, xa_gtyp_quote_join_elem/9, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/2, xa_gtyp_append_keep_neg/3, xa_gtyp_append_obl/3, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_join/2, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4]).
 
 %% Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 %% preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
@@ -234,24 +234,24 @@ xa_gtyp_join_eval(T1, T2, Kstk, Dyn, N, StrictP) ->
                                                                                                                     (is_list(D1) andalso D1 =/= []) andalso
                                                                                                                     (al_car(D1) =:= "h") andalso
                                                                                                                     al_truthy(xa_gtyp_het_compat_str_p(D1, D2))) of
-                                                                                                                    true -> xa_gtyp_join_cont(xa_gtyp_norm_base(D2), Kstk, Dyn, N1, StrictP);
+                                                                                                                    true -> xa_gtyp_join_cont(xa_gtyp_join_het_keep(D1, xa_gtyp_norm_base(D2), Subst), Kstk, Dyn, N1, StrictP);
                                                                                                                     false -> case (is_list(D1) andalso
                                                                                                                         (is_list(D2) andalso D2 =/= []) andalso
                                                                                                                         (al_car(D2) =:= "h") andalso
                                                                                                                         al_truthy(xa_gtyp_het_compat_str_p(D2, D1))) of
-                                                                                                                        true -> xa_gtyp_join_cont(xa_gtyp_norm_base(D1), Kstk, Dyn, N1, StrictP);
+                                                                                                                        true -> xa_gtyp_join_cont(xa_gtyp_join_het_keep(D2, xa_gtyp_norm_base(D1), Subst), Kstk, Dyn, N1, StrictP);
                                                                                                                         false -> case ((is_list(D1) andalso D1 =/= []) andalso
                                                                                                                             (is_list(D2) andalso D2 =/= []) andalso
                                                                                                                             (al_car(D1) =:= "h") andalso
                                                                                                                             ((al_car(D2) =:= "g") orelse (al_car(D2) =:= "m")) andalso
                                                                                                                             al_truthy(xa_gtyp_het_compat_g_p(D1, D2, al_car(Dyn)))) of
-                                                                                                                            true -> xa_gtyp_join_cont(D2, Kstk, Dyn, N1, StrictP);
+                                                                                                                            true -> xa_gtyp_join_cont(xa_gtyp_join_het_keep(D1, D2, Subst), Kstk, Dyn, N1, StrictP);
                                                                                                                             false -> case ((is_list(D1) andalso D1 =/= []) andalso
                                                                                                                                 (is_list(D2) andalso D2 =/= []) andalso
                                                                                                                                 (al_car(D2) =:= "h") andalso
                                                                                                                                 ((al_car(D1) =:= "g") orelse (al_car(D1) =:= "m")) andalso
                                                                                                                                 al_truthy(xa_gtyp_het_compat_g_p(D2, D1, al_car(Dyn)))) of
-                                                                                                                                true -> xa_gtyp_join_cont(D1, Kstk, Dyn, N1, StrictP);
+                                                                                                                                true -> xa_gtyp_join_cont(xa_gtyp_join_het_keep(D2, D1, Subst), Kstk, Dyn, N1, StrictP);
                                                                                                                                 false -> case ((is_list(D1) andalso D1 =/= []) andalso
                                                                                                                                     (is_list(D2) andalso D2 =/= []) andalso
                                                                                                                                     (al_car(D1) =:= "h") andalso
@@ -358,6 +358,18 @@ xa_gtyp_join_eval_fallback(D1, D2, Dyn) ->
                 true -> al_cons(xa_gtyp_bot_keep(D2, D1, al_car(al_cdr(Ur2))), al_cdr(Ur2));
                 false -> al_cons(nil, Dyn)
             end
+    end.
+
+%% Branch join `r` of a heterogeneous type `h` with a bare or `any`-element container, kept when `h` owes a negative
+%% effect obligation that `r` no longer does: a list joins as an element-less list owing both sides' obligations, any
+%% other container as the closed union of both sides, so the obligation survives the join.
+xa_gtyp_join_het_keep(H, R, Subst) ->
+    case (al_null(xa_gtyp_eff_claim_neg_p(H, Subst)) orelse al_truthy(xa_gtyp_eff_claim_neg_p(R, Subst))) of
+        true -> R;
+        false -> case (al_nth(1, H) =:= "list") of
+            true -> xa_gtyp_mk_h("list", nil, xa_gtyp_het_own_obl(H, Subst));
+            false -> xa_gtyp_mk_or([H, R])
+        end
     end.
 
 %% Continuation step of `xa-gtyp-join-eval` rebuilding joined `"g"`, `"fn"`, `"values"`, heterogeneous vector and `"?"` type
@@ -1962,11 +1974,21 @@ xa_gtyp_lit_elems_fit(Es, U, Dyn) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> al_cons(true, Dyn);
         false ->
-            Ur = xa_gtyp_compat_one(al_car(Es), U, Dyn),
+            Ur = xa_gtyp_lit_elem_fit(al_car(Es), U, Dyn),
             case al_truthy(al_car(Ur)) of
                 true -> xa_gtyp_lit_elems_fit(al_cdr(Es), U, al_cdr(Ur));
                 false -> al_cons(nil, Dyn)
             end
+    end.
+
+%% One literal element type `te` against the expected element type `u` (`(ok . dyn)`): an element owing a negative
+%% effect obligation fits only an element type that owes one too (never `any`, a bare container or a bare `fn`, which
+%% would erase it); any other element meets `u` as usual (`xa-gtyp-compat-one`).
+xa_gtyp_lit_elem_fit(Te, U, Dyn) ->
+    case (al_truthy(xa_gtyp_eff_claim_neg_p(Te, al_car(Dyn))) andalso
+        al_null(xa_gtyp_eff_claim_neg_p(U, al_car(Dyn)))) of
+        true -> al_cons(nil, Dyn);
+        false -> xa_gtyp_compat_one(Te, U, Dyn)
     end.
 
 %% Accepts the list/vector literal `e`, whose inferred heterogeneous type is `ta`, as the expected `(list U)` /
@@ -1988,7 +2010,39 @@ xa_gtyp_lit_fit(E, Ta, Tk, Env, State, Dyn) ->
         (xa_list_len(al_nth(2, Dk)) =:= 1) andalso
         al_truthy(xa_gtyp_lit_ctor_expr_p(E, Env, State))) of
         true -> xa_gtyp_lit_elems_fit(xa_gtyp_het_elems(Da), al_car(al_nth(2, Dk)), Dyn);
+        false -> xa_gtyp_lit_fit_obl_list(E, Da, Dk, Env, State, Dyn)
+    end.
+
+%% `xa-gtyp-lit-fit` for a `(list ...)` literal `e` whose inferred type `da` is an element-less heterogeneous list
+%% owing obligations (slot 3) against an expected `(list U)` `dk` (xa-gtyp-lit-fit-obl), else `(nil . dyn)`.
+xa_gtyp_lit_fit_obl_list(E, Da, Dk, Env, State, Dyn) ->
+    case ((is_list(Da) andalso Da =/= []) andalso
+        (al_car(Da) =:= "h") andalso
+        (al_nth(1, Da) =:= "list") andalso
+        al_pairp(xa_gtyp_het_obl(Da)) andalso
+        (is_list(Dk) andalso Dk =/= []) andalso
+        (al_car(Dk) =:= "g") andalso
+        (al_nth(1, Dk) =:= "list") andalso
+        (xa_list_len(al_nth(2, Dk)) =:= 1) andalso
+        al_truthy(xa_gtyp_lit_ctor_expr_p(E, Env, State)) andalso
+        (xa_bi_name(string:lowercase(al_str(al_car(E)))) =:= "list")) of
+        true -> xa_gtyp_lit_fit_obl(al_cdr(E), al_car(al_nth(2, Dk)), Env, State, Dyn);
         false -> al_cons(nil, Dyn)
+    end.
+
+%% `xa-gtyp-lit-fit` for an element-less `(list e1 ... en)` literal owing obligations (`("h" "list" nil obl)`): the
+%% element forms `es` are typed again one by one and each must fit `u`, so a declared `(list (or i64 (fn ...)))`
+%% binder keeps the claim of every element. Returns `(ok . dyn)`.
+xa_gtyp_lit_fit_obl(Es, U, Env, State, Dyn) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> al_cons(true, Dyn);
+        false ->
+            Er = xa_gtyp_eval(al_car(Es), Env, nil, State, Dyn),
+            Ur = xa_gtyp_lit_elem_fit(al_car(Er), U, al_cdr(Er)),
+            case al_truthy(al_car(Ur)) of
+                true -> xa_gtyp_lit_fit_obl(al_cdr(Es), U, Env, State, al_cdr(Ur));
+                false -> al_cons(nil, Dyn)
+            end
     end.
 
 %% Replaces the type of every list/vector literal argument that `xa-gtyp-lit-fit` accepts with its expected type,
@@ -2191,7 +2245,21 @@ xa_gtyp_join_list(Xs, Dyn) ->
         false ->
             D0 = xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(al_car(Xs), al_car(Dyn)))),
             Hasany = (D0 =:= nil orelse D0 =:= []),
-            xa_gtyp_join_list_loop(al_cdr(Xs), D0, Hasany, Dyn)
+            xa_gtyp_join_list_keep_neg(Xs, xa_gtyp_join_list_loop(al_cdr(Xs), D0, Hasany, Dyn))
+    end.
+
+%% Join answer `jr` of the element types `xs`, made `"__het__"` when an element owes a negative effect obligation the
+%% joined type no longer owes (an `any` sibling, or two list-like or vec-like elements widened to a bare container),
+%% so the literal keeps each element's type (`xa-gtyp-mk-het-list` collects the obligation, a vector its slots).
+xa_gtyp_join_list_keep_neg(Xs, Jr) ->
+    R = al_car(Jr),
+    Subst = al_car(al_cdr(Jr)),
+    case ((R =:= "__het__") orelse
+        (R =:= "__err__") orelse
+        al_truthy(xa_gtyp_eff_claim_neg_p(R, Subst)) orelse
+        al_null(xa_gtyp_any_neg_p(Xs, Subst))) of
+        true -> Jr;
+        false -> al_cons("__het__", al_cdr(Jr))
     end.
 
 %% Infers the container type of an untagged `(vec ...)` call from its element types (`("g" "vec" (T) arg_vals)`
@@ -3687,7 +3755,8 @@ xa_gtyp_eval_append_loop(Xs, ElemUv, Dyn) ->
     end.
 
 %% Infers the result type of `(append ...)`, returning `("g" "list" (T))` when homogeneous, `"list"` if
-%% unconstrained, or `("h" "list")` when operand element types conflict.
+%% unconstrained, or an element-less `("h" "list")` when operand element types conflict, which owes the union of the
+%% operands' obligations (`xa-gtyp-append-obl`).
 xa_gtyp_eval_append(ArgVals, Dyn) ->
     case (ArgVals =:= nil orelse ArgVals =:= []) of
         true -> al_cons(nil, Dyn);
@@ -3697,15 +3766,58 @@ xa_gtyp_eval_append(ArgVals, Dyn) ->
             Dyn1 = al_cons(al_car(Dyn), (Gid + 1)),
             Res = xa_gtyp_eval_append_loop(ArgVals, Uv, Dyn1),
             case al_null(al_car(Res)) of
-                true -> al_cons(["h", "list"], Dyn);
+                true -> al_cons(xa_gtyp_mk_h("list", nil, xa_gtyp_append_obl(ArgVals, al_car(Dyn), nil)), Dyn);
                 false ->
                     Dyn2 = al_cdr(Res),
                     Rt = xa_gtyp_resolve_eval(Uv, al_car(Dyn2), nil),
-                    case ((Rt =:= nil orelse Rt =:= []) orelse al_null(xa_gtyp_own_uv_or_nil(Rt, Gid))) of
-                        true -> al_cons("list", Dyn2);
-                        false -> al_cons(["g", "list", [Rt]], Dyn2)
-                    end
+                    al_cons(xa_gtyp_append_keep_neg(
+    case ((Rt =:= nil orelse Rt =:= []) orelse al_null(xa_gtyp_own_uv_or_nil(Rt, Gid))) of
+        true -> "list";
+        false -> ["g", "list", [Rt]]
+    end,
+    ArgVals,
+    al_car(Dyn2)
+), Dyn2)
             end
+    end.
+
+%% `append` result `r` kept as an element-less list owing the operands' obligations (`xa-gtyp-append-obl`) when an
+%% operand owes one that `r` no longer does (an `any` element slot or a bare `list` absorbed it).
+xa_gtyp_append_keep_neg(R, Ts, Subst) ->
+    case al_truthy(xa_gtyp_eff_claim_neg_p(R, Subst)) of
+        true -> R;
+        false ->
+            Obl = xa_gtyp_append_obl(Ts, Subst, nil),
+            case (Obl =:= nil orelse Obl =:= []) of
+                true -> R;
+                false -> xa_gtyp_mk_h("list", nil, Obl)
+            end
+    end.
+
+%% Union of the obligations the `append` operands `ts` owe: a heterogeneous operand's own (`xa-gtyp-het-own-obl`), the
+%% element type of an obligated `(list E)`, or any other obligated operand type itself.
+xa_gtyp_append_obl(Ts, Subst, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> Acc;
+        false ->
+            D = xa_gtyp_deref(al_car(Ts), Subst),
+            xa_gtyp_append_obl(
+                al_cdr(Ts),
+                Subst,
+                case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "h")) of
+                    true -> xa_gtyp_het_obl_union(Acc, xa_gtyp_het_own_obl(D, Subst));
+                    false -> case al_null(xa_gtyp_eff_claim_neg_p(D, Subst)) of
+                        true -> Acc;
+                        false -> case ((is_list(D) andalso D =/= []) andalso
+                            (al_car(D) =:= "g") andalso
+                            (al_nth(1, D) =:= "list") andalso
+                            (xa_list_len(al_nth(2, D)) =:= 1)) of
+                            true -> xa_gtyp_het_obl_union(Acc, [xa_gtyp_resolve_eval(al_car(al_nth(2, D)), Subst, nil)]);
+                            false -> xa_gtyp_het_obl_union(Acc, [xa_gtyp_resolve_eval(D, Subst, nil)])
+                        end
+                    end
+                end
+            )
     end.
 
 %% Tail-recursive explicit-stack helper testing whether every branch of a union/type term is known non-pair/non-list

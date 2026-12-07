@@ -1010,6 +1010,8 @@ def xa_rest_list_type_p(rawt):
 def xa_chk_rest_type(rawt):
     if al_truthy(xa_type_is_unique_p(rawt)):
         raise RuntimeError("Type error: &rest parameter cannot be unique")
+    elif al_truthy(xa_bor_type_p(rawt)):
+        raise RuntimeError(xa_bor_pos_msg())
     elif al_truthy(xa_rest_list_type_p(rawt)):
         return True
     else:
@@ -1275,6 +1277,7 @@ def xa_chk_shape_lam_bind_params(ps):
             if al_truthy(xa_type_is_unique_p(nth(1, p))):
                 raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
             else:
+                _b = xa_bor_chk_lambda_param(nth(1, p))
                 return xa_chk_shape_lam_bind_params(tail(ps))
         else:
             raise RuntimeError("Malformed argument list")
@@ -2629,6 +2632,7 @@ def xa_pure_id_chk_loop(ps):
             if al_truthy(xa_type_is_unique_p(nth(1, p))):
                 raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
             else:
+                _b = xa_bor_chk_lambda_param(nth(1, p))
                 return xa_pure_id_chk_loop(tail(ps))
         else:
             raise RuntimeError("Malformed lambda/bind parameter specification")
@@ -2645,6 +2649,9 @@ def xa_chk_binder_uniq_loop(ps):
         return True
     elif (pairp(head(ps)) and pairp(tail(head(ps))) and al_truthy(xa_type_is_unique_p(nth(1, head(ps))))):
         raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
+    elif (pairp(head(ps)) and pairp(tail(head(ps)))):
+        _b = xa_bor_chk_lambda_param(nth(1, head(ps)))
+        return xa_chk_binder_uniq_loop(tail(ps))
     else:
         return xa_chk_binder_uniq_loop(tail(ps))
 
@@ -2667,6 +2674,8 @@ def xa_chk_lam_hdr_types(lh):
     _nv = xa_chk_binder_not_values_loop(ps)
     if (al_truthy(nth(2, lh)) and al_truthy(xa_lam_ret_has_uniq_p(nth(3, lh)))):
         raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind")
+    elif al_truthy(nth(2, lh)):
+        return xa_bor_chk_not_here(nth(3, lh))
     else:
         return True
 

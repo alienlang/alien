@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3290,6 +3290,8 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 		} else {
 			return xaGtypRawCont(xaGtypMkVn(vk, xaVecnPackedElem(vk), vn), tmap, st0, kstk)
 		}
+	} else if alTruthy(xaBorTypeP(rawt)) {
+		return xaGtypRawEval(xaBorErase(rawt), tmap, st0, kstk)
 	} else if alTruthy(xaRecTypeP(rawt)) {
 		return xaGtrecRawStart(rawt, tmap, st0, kstk)
 	} else if alTruthy(xaTypeIsUniqueP(rawt)) {
@@ -3706,7 +3708,7 @@ func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
 		return xaGtypResolveEv(
 			alHead(lits),
 			subst,
-			alCons([]any{8, nth(1, d), nil, alTail(lits)}, kstk),
+			alCons([]any{8, nth(1, d), nil, alTail(lits), xaGtypHetObl(d)}, kstk),
 			(n + 1),
 		)
 	} else if (pairp(d) && alEqual(alHead(d), "values") && pairp(nth(1, d))) {
@@ -3848,9 +3850,14 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 			ndone := alCons(val, nth(2, fr))
 			todo := nth(3, fr)
 			if (todo == nil) {
-				return xaGtypResolveCont([]any{"h", nth(1, fr), reverse(ndone)}, subst, rem, n)
+				return xaGtypResolveCont(xaGtypMkH(nth(1, fr), reverse(ndone), nth(4, fr)), subst, rem, n)
 			} else {
-				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{8, nth(1, fr), ndone, alTail(todo)}, rem), n)
+				return xaGtypResolveEv(
+					alHead(todo),
+					subst,
+					alCons([]any{8, nth(1, fr), ndone, alTail(todo), nth(4, fr)}, rem),
+					n,
+				)
 			}
 		}
 	}
@@ -4124,16 +4131,70 @@ func xaGtypHetCompatGP(h any, g any, subst any) any {
 }
 
 // Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
-// the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
-// element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+// the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays
+// element-less past `xa-gtyp-or-lim` distinct types or when an element type is not closed
 // (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
-// generalization, erasure and effect-binding walkers would have to rewrite.
+// generalization, erasure and effect-binding walkers would have to rewrite. An element-less literal still records
+// the resolved element types owing a negative effect claim as `("h" "list" nil obl)`, so the list owes them too.
 func xaGtypMkHetList(ts any, subst any) any {
 	ds := xaGtypHetDistinct(ts, subst, nil, 0)
 	if (ds == nil) {
-		return []any{"h", "list"}
+		return xaGtypMkH("list", nil, xaGtypHetOblCollect(ts, subst, nil))
 	} else {
 		return []any{"h", "list", ds}
+	}
+}
+
+// Heterogeneous container type `("h" ctor ds obl)` with recorded element types `ds` and obligated element types
+// `obl` (`xa-gtyp-mk-het-list`), dropping empty trailing slots so a list owing nothing keeps its old shape.
+func xaGtypMkH(ctor any, ds any, obl any) any {
+	if pairp(obl) {
+		return []any{"h", ctor, func() any { if pairp(ds) { return ds }; return nil }(), obl}
+	} else if pairp(ds) {
+		return []any{"h", ctor, ds}
+	} else {
+		return []any{"h", ctor}
+	}
+}
+
+// Obligation slot (slot 3) of a heterogeneous type: the element types owing a negative effect claim, else nil.
+func xaGtypHetObl(h any) any {
+	o := xaNthSafe(3, h)
+	if pairp(o) {
+		return o
+	} else {
+		return nil
+	}
+}
+
+// Distinct resolved element types of `ts` that owe a negative effect claim at any depth (`xa-gtyp-eff-claim-neg-p`,
+// which reads a nested obligated list through its slot 3), appended to `acc`.
+func xaGtypHetOblCollect(ts any, subst any, acc any) any {
+	if (ts == nil) {
+		return reverse(acc)
+	} else {
+		d := xaGtypDeref(alHead(ts), subst)
+		if alTruthy(xaGtypEffClaimNegP(d, subst)) {
+			r := xaGtypResolveEval(d, subst, nil)
+			return xaGtypHetOblCollect(
+				alTail(ts),
+				subst,
+				func() any { if alTruthy(xaGtypOrMemberP(r, acc)) { return acc }; return alCons(r, acc) }(),
+			)
+		} else {
+			return xaGtypHetOblCollect(alTail(ts), subst, acc)
+		}
+	}
+}
+
+// Union of two obligation slots (`xa-gtyp-het-obl`), keeping the order of `a` then the new members of `b`.
+func xaGtypHetOblUnion(a any, b any) any {
+	if (b == nil) {
+		return a
+	} else if alTruthy(xaGtypOrMemberP(alHead(b), a)) {
+		return xaGtypHetOblUnion(a, alTail(b))
+	} else {
+		return xaGtypHetOblUnion(xaAppendFast(a, []any{alHead(b)}), alTail(b))
 	}
 }
 
@@ -4185,6 +4246,8 @@ func xaGtypHetClosedP(stk any, subst any, n any) any {
 				subst,
 				(n + 1),
 			)
+		} else if (alEqual(alHead(t0), "h") && pairp(xaGtypHetObl(t0))) {
+			return nil
 		} else if alEqual(alHead(t0), "h") {
 			lits := xaNthSafe(2, t0)
 			return xaGtypHetClosedP(
@@ -4248,13 +4311,23 @@ func xaGtypHetOrElemP(h any, g any, subst any) any {
 }
 
 // Branch join of two heterogeneous list types: the result records the element types of both sides, or none
-// when either side records none.
+// when either side records none; then it owes the obligations of both sides (slot 3, or a side's own recorded
+// obligated element types).
 func xaGtypHetListJoin(h1 any, h2 any, subst any) any {
 	if (alTruthy(xaGtypHetListElemsP(h1)) && alTruthy(xaGtypHetListElemsP(h2))) {
 		return xaGtypMkHetList(xaAppendFast(nth(2, h1), nth(2, h2)), subst)
 	} else {
-		return []any{"h", "list"}
+		return xaGtypMkH(
+			"list",
+			nil,
+			xaGtypHetOblUnion(xaGtypHetOwnObl(h1, subst), xaGtypHetOwnObl(h2, subst)),
+		)
 	}
+}
+
+// Obligations a heterogeneous type owes: its slot 3, or the obligated members of its recorded element types.
+func xaGtypHetOwnObl(h any, subst any) any {
+	return xaGtypHetOblUnion(xaGtypHetObl(h), xaGtypHetOblCollect(xaGtypHetElems(h), subst, nil))
 }
 
 // Element types a heterogeneous literal type `("h" ctor elems)` carries (one per literal slot or distinct closed

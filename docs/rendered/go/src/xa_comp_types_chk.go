@@ -3249,6 +3249,8 @@ func xaStrictCheckRawTypeLoop(stk any, st0 any, ctx any, what any) any {
 		rem := alTail(stk)
 		if (t0 == nil) {
 			return xaStrictCheckRawTypeLoop(rem, st0, ctx, what)
+		} else if alTruthy(xaBorTypeP(t0)) {
+			return xaStrictCheckRawTypeLoop(alCons(xaBorErase(t0), rem), st0, ctx, what)
 		} else if (!(xaEffTokenName(t0) == nil)) {
 			return xaStrictCheckRawTypeLoop(rem, st0, ctx, what)
 		} else if symbolp(t0) {

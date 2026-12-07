@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 98 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 106 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_o2_lin_push_seq/5, xa_o2_lin_push_all_nontail/4, xa_o2_lin_push_cond/5, xa_o2_lin_push_case/5, xa_o2_lin_find_cdr_alias/4, xa_o2_lin_other_rhss/4, xa_o2_lin_let/5, xa_o2_lin_letstar/5, xa_o2_lin_self_arg_k/3, xa_o2_lin_push_other_args/6, xa_o2_lin_loop/5, xa_o2_lin_if/9, xa_o2_lin_safe_read_p/4, xa_o2_check_linear_body/6, xa_o2_lin_reads_unshadowed_p/1, xa_o2_lin_init_flags/11, xa_o2_body_mentions_spine/3, xa_o2_body_mentions_tbl_loop/2, xa_o2_fbip_body_mask_loop/3, xa_o2_fresh_spine_p/3, xa_o2_lin_merge_ext/5, xa_o2_lin_record_call/6, xa_o2_lin_scan_loop/4, xa_o2_lin_scan_defuns/3, xa_o2_lin_ops_shadowed_p/1, xa_o2_lin_collect_names/3, xa_o2_lin_finalize/4, xa_o2_fresh_vec_p/3, xa_o2_vlin_push_seq/5, xa_o2_vlin_push_nontail/4, xa_o2_vlin_push_other_args/6, xa_o2_vlin_push_cond/5, xa_o2_vlin_push_case/5, xa_o2_vlin_let_bnds_ok_p/1, xa_o2_vlin_letstar_step/6, xa_o2_vlin_safe_read_push/6, xa_o2_vlin_self_arg_k/4, xa_o2_vlin_loop/6, xa_o2_check_vlin_body/7, xa_o2_vlin_init_flags/11, xa_o2_vlin_merge_ext/5, xa_o2_vlin_merge_self/7, xa_o2_vlin_record_call/7, xa_o2_vlin_scan_loop/4, xa_o2_vlin_scan_defuns/3, xa_lintbl_cons/1, xa_lintbl_vec/1, xa_lintbl_map/1, xa_lintbl_rev/1, xa_lintbl_noalloc/1, xa_lintbl_total/1, xa_lintbl_bce/1, xa_o2_vlin_finalize/4, xa_o2_fresh_map_p/3, xa_o2_mlin_push_seq/6, xa_o2_mlin_push_nontail/5, xa_o2_mlin_push_values/5, xa_o2_mlin_push_other_args/6, xa_o2_mlin_push_cond/6, xa_o2_mlin_push_case/6, xa_o2_mlin_letstar_step/7, xa_o2_mlin_safe_read_push/7, xa_o2_mlin_self_arg_k/4, xa_o2_mlin_loop/6, xa_o2_check_mlin_body/7, xa_o2_mlin_init_flags/11, xa_o2_mlin_merge_ext/5, xa_o2_mlin_merge_self/7, xa_o2_mlin_record_call/7, xa_o2_mlin_scan_loop/4, xa_o2_mlin_scan_defuns/3, xa_o2_mlin_finalize/4, xa_o2_rlin_ops_shadowed_p/1, xa_o2_rlin_push_seq/5, xa_o2_rlin_push_nontail/4, xa_o2_rlin_other_args/4, xa_o2_rlin_push_cond/5, xa_o2_rlin_push_case/5, xa_o2_rlin_letstar_step/6, xa_o2_rlin_cons_of_p/3, xa_o2_rlin_rev_of_p/3, xa_o2_rlin_values_split/5, xa_o2_rlin_safe_pred_p/4, xa_o2_rlin_loop/5, xa_o2_check_rlin_body/6, xa_o2_rlin_count_sym/3, xa_o2_rlin_init_flags/10, xa_o2_rlin_push3/4, xa_o2_rlin_push_rhss3/4, xa_o2_rlin_push_cond3/4, xa_o2_rlin_push_case3/4, xa_o2_rlin_scan_letstar/4, xa_o2_rlin_self_pass_p/3, xa_o2_rlin_merge_self/7, xa_o2_rlin_record_call/7, xa_o2_rlin_scan_loop/4, xa_o2_rlin_scan_defuns/3, xa_o2_has_raw_struct_loop/1]).
+-export([xa_o2_lin_push_seq/5, xa_o2_lin_push_all_nontail/4, xa_o2_lin_push_cond/5, xa_o2_lin_push_case/5, xa_o2_lin_find_cdr_alias/4, xa_o2_lin_other_rhss/4, xa_o2_lin_let/5, xa_o2_lin_letstar/5, xa_o2_lin_self_arg_k/3, xa_o2_lin_push_other_args/6, xa_o2_lin_loop/5, xa_o2_lin_if/9, xa_o2_lin_safe_read_p/4, xa_o2_check_linear_body/6, xa_o2_lin_reads_unshadowed_p/1, xa_o2_lin_init_flags/11, xa_o2_body_mentions_spine/3, xa_o2_body_mentions_tbl_loop/2, xa_o2_fbip_body_mask_loop/3, xa_o2_fresh_spine_p/3, xa_o2_lin_merge_ext/5, xa_o2_lin_record_call/6, xa_o2_lin_scan_loop/4, xa_o2_lin_scan_defuns/3, xa_o2_lin_ops_shadowed_p/1, xa_o2_lin_collect_names/3, xa_o2_lin_finalize/4, xa_o2_fresh_vec_p/3, xa_o2_vlin_push_seq/5, xa_o2_vlin_push_nontail/4, xa_o2_vlin_push_other_args/6, xa_o2_vlin_push_cond/5, xa_o2_vlin_push_case/5, xa_o2_vlin_let_bnds_ok_p/1, xa_o2_vlin_letstar_step/6, xa_o2_vlin_safe_read_push/6, xa_o2_vlin_self_arg_k/4, xa_o2_vlin_loop/6, xa_o2_check_vlin_body/7, xa_o2_vlin_init_flags/11, xa_o2_vlin_merge_ext/5, xa_o2_vlin_merge_self/7, xa_o2_vlin_record_call/7, xa_o2_vlin_scan_loop/4, xa_o2_vlin_scan_defuns/3, xa_lintbl_cons/1, xa_lintbl_vec/1, xa_lintbl_map/1, xa_lintbl_rev/1, xa_lintbl_noalloc/1, xa_lintbl_total/1, xa_lintbl_bce/1, xa_o2_vlin_finalize/4, xa_o2_fresh_map_p/3, xa_o2_mlin_push_seq/6, xa_o2_mlin_push_nontail/5, xa_o2_mlin_push_values/5, xa_o2_mlin_push_other_args/6, xa_o2_mlin_push_cond/6, xa_o2_mlin_push_case/6, xa_o2_mlin_letstar_step/7, xa_o2_mlin_safe_read_push/7, xa_o2_join_arg_walk/6, xa_o2_join_form_step/6, xa_o2_join_cond/5, xa_o2_join_case/4, xa_o2_join_let/3, xa_o2_join_bnds_ok_p/2, xa_o2_join_last/1, xa_o2_join_butlast/2, xa_o2_mlin_self_arg_k/4, xa_o2_mlin_loop/6, xa_o2_check_mlin_body/7, xa_o2_mlin_init_flags/11, xa_o2_mlin_merge_ext/5, xa_o2_mlin_merge_self/7, xa_o2_mlin_record_call/7, xa_o2_mlin_scan_loop/4, xa_o2_mlin_scan_defuns/3, xa_o2_mlin_finalize/4, xa_o2_rlin_ops_shadowed_p/1, xa_o2_rlin_push_seq/5, xa_o2_rlin_push_nontail/4, xa_o2_rlin_other_args/4, xa_o2_rlin_push_cond/5, xa_o2_rlin_push_case/5, xa_o2_rlin_letstar_step/6, xa_o2_rlin_rev_of_p/3, xa_o2_rlin_values_split/5, xa_o2_rlin_safe_pred_p/4, xa_o2_rlin_loop/5, xa_o2_check_rlin_body/6, xa_o2_rlin_count_sym/3, xa_o2_rlin_init_flags/10, xa_o2_rlin_push3/4, xa_o2_rlin_push_rhss3/4, xa_o2_rlin_push_cond3/4, xa_o2_rlin_push_case3/4, xa_o2_rlin_scan_letstar/4, xa_o2_rlin_self_pass_p/3, xa_o2_rlin_self_checks/4, xa_o2_rlin_merge_self/7, xa_o2_rlin_record_call/7, xa_o2_rlin_scan_loop/4, xa_o2_rlin_scan_defuns/3, xa_o2_has_raw_struct_loop/1]).
 
 %% Pushes a sequence onto the FBIP linear-spine verifier stack, passing `tail` only to the final expression.
 xa_o2_lin_push_seq(Xs, Tail, Active, Shad, Stk) ->
@@ -1769,27 +1769,211 @@ xa_o2_mlin_safe_read_push(Hn, Args, Active, Shad, Funs, Canread, Rem) ->
             end
     end.
 
-%% Recognizes pass-through (`0`) or in-place updatable (`1`: `map-put`/`put`) self-TCO arguments for HAMT map FBIP.
-xa_o2_mlin_self_arg_k(Ak, Active, Shad, Funs) ->
-    case al_truthy(xa_o2_is_var_p(Ak, Active)) of
-        true -> [0];
-        false -> case (al_null((is_list(Ak) andalso Ak =/= [])) orelse al_null(is_atom(al_car(Ak)))) of
-            true -> nil;
-            false -> Op = al_str(al_car(Ak)),
-            Args = al_cdr(Ak),
-            case ((not al_null(xa_sb_has_p(Op, Shad))) orelse (not al_null(xa_sb_get(Op, Funs)))) of
-                true -> nil;
-                false -> case (not (xa_list_len(Args) =:= 3)) of
+%% Explicit-stack walk of a self-call argument of an `-O2` linear candidate `active` over `(expr . shad)` items:
+%% accepts the parameter itself, an update chain on it (`mode` `'m`: `put`/`map-put` target slot 0; `'r`: the `cons`
+%% tail) and joins of those (`if`, catch-all `cond`/`case`, `let`/`let*`, `progn`, diverging arms). Returns
+%% `(kind . checks)`, kind 1 when some arm updates and 0 when every arm passes the parameter through, `checks` every
+%% other subexpression (tests, keys, values, binder right-hand sides, diverging arms) the caller's linearity scan
+%% proves never mentions `active`; nil when the argument has any other shape.
+xa_o2_join_arg_walk(Stk, Mode, Active, Funs, Upd, Checks) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true ->
+            al_cons(case al_truthy(Upd) of
+    true -> 1;
+    false -> 0
+end, Checks);
+        false ->
+            E = al_car(al_car(Stk)),
+            Sh = al_cdr(al_car(Stk)),
+            case is_atom(E) of
+                true -> case al_truthy(xa_o2_is_var_p(E, Active)) of
+                    true -> xa_o2_join_arg_walk(al_cdr(Stk), Mode, Active, Funs, Upd, Checks);
+                    false -> nil
+                end;
+                false -> case (not ((is_list(E) andalso E =/= []) andalso
+                    is_atom(al_car(E)) andalso
+                    (not al_null(al_car(E))) andalso
+                    al_truthy(xa_proper_list_p(E)))) of
                     true -> nil;
-                    false -> case (((Op =:= "map-put") orelse (Op =:= "put")) andalso
-                        al_truthy(xa_o2_is_var_p(al_car(Args), Active))) of
-                        true -> [1 | [al_nth(1, Args), al_nth(2, Args)]];
+                    false -> R = xa_o2_join_form_step(al_str(al_car(E)), al_cdr(E), Sh, Mode, Active, Funs),
+                    case (R =:= nil orelse R =:= []) of
+                        true -> nil;
+                        false ->
+                            xa_o2_join_arg_walk(
+                                xa_append_fast(al_car(R), al_cdr(Stk)),
+                                Mode,
+                                Active,
+                                Funs,
+                                case Upd of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(1, R) end,
+                                xa_append_fast(al_nth(2, R), Checks)
+                            )
+                    end
+                end
+            end
+    end.
+
+%% One xa-o2-join-arg-walk step for the form `(hn . args)`: `(arms upd-p checks)`, or nil for a shape it rejects (a
+%% two-armed `if` or a `cond`/`case` without a catch-all falls through to nil, which is no linear value). `funs` is the
+%% module function table, or `'none` when unknown, in which case a shadowable `error` never counts as diverging.
+xa_o2_join_form_step(Hn, Args, Sh, Mode, Active, Funs) ->
+    Argc = xa_list_len(Args),
+    case (Hn =:= "if") of
+        true -> case (Argc =:= 3) of
+            true -> [[al_cons(al_nth(1, Args), Sh), al_cons(al_nth(2, Args), Sh)], nil, [al_car(Args)]];
+            false -> nil
+        end;
+        false -> case (Hn =:= "progn") of
+            true -> case (Argc > 0) of
+                true -> [[al_cons(xa_o2_join_last(Args), Sh)], nil, xa_o2_join_butlast(Args, nil)];
+                false -> nil
+            end;
+            false -> case (Hn =:= "cond") of
+                true -> xa_o2_join_cond(Args, Sh, Funs, nil, nil);
+                false -> case (Hn =:= "case") of
+                    true -> case (Argc > 1) of
+                        true -> xa_o2_join_case(al_cdr(Args), Sh, nil, [al_car(Args)]);
                         false -> nil
+                    end;
+                    false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
+                        true -> xa_o2_join_let(Args, Sh, Active);
+                        false -> case ((Hn =:= "return-val") orelse (Hn =:= "__xa_b_error")) of
+                            true -> [nil, nil, Args];
+                            false -> case (al_truthy(xa_sb_has_p(Hn, Sh)) orelse
+                                (Funs =:= none) orelse
+                                (not al_null(xa_sb_get(Hn, Funs)))) of
+                                true -> case ((Mode =:= r) andalso (Hn =:= "cons") andalso (Argc =:= 2) andalso al_null(xa_sb_has_p(Hn, Sh))) of
+                                    true -> [[al_cons(al_nth(1, Args), Sh)], true, [al_car(Args)]];
+                                    false -> nil
+                                end;
+                                false -> case ((Hn =:= "error") orelse (Hn =:= "__xa_contract_fail")) of
+                                    true -> [nil, nil, Args];
+                                    false -> case ((Mode =:= m) andalso (Argc =:= 3) andalso ((Hn =:= "put") orelse (Hn =:= "map-put"))) of
+                                        true -> [[al_cons(al_car(Args), Sh)], true, al_cdr(Args)];
+                                        false -> case ((Mode =:= r) andalso (Argc =:= 2) andalso (Hn =:= "cons")) of
+                                            true -> [[al_cons(al_nth(1, Args), Sh)], true, [al_car(Args)]];
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
         end
     end.
+
+%% `cond` step: every clause needs a body and the last test must be a catch-all, else nil. Returns the last body forms
+%% as arms and the tests plus the other body forms as checks.
+xa_o2_join_cond(Cls, Sh, Funs, Arms, Checks) ->
+    case (not ((is_list(Cls) andalso Cls =/= []) andalso
+        al_pairp(al_car(Cls)) andalso
+        al_truthy(xa_proper_list_p(al_car(Cls))) andalso
+        al_pairp(al_cdr(al_car(Cls))))) of
+        true -> nil;
+        false -> case al_pairp(al_cdr(Cls)) of
+            true -> xa_o2_join_cond(
+                al_cdr(Cls),
+                Sh,
+                Funs,
+                al_cons(al_cons(xa_o2_join_last(al_cdr(al_car(Cls))), Sh), Arms),
+                al_cons(al_car(al_car(Cls)), xa_o2_join_butlast(al_cdr(al_car(Cls)), Checks))
+            );
+            false -> case al_truthy(xa_typ_cond_catch_all_p(
+                al_car(al_car(Cls)),
+                Sh,
+                case (Funs =:= none) of
+                    true -> nil;
+                    false -> Funs
+                end
+            )) of
+                true -> [
+                    al_cons(al_cons(xa_o2_join_last(al_cdr(al_car(Cls))), Sh), Arms),
+                    nil,
+                    xa_o2_join_butlast(al_cdr(al_car(Cls)), Checks)
+                ];
+                false -> nil
+            end
+        end
+    end.
+
+%% `case` step: every clause needs a body and the last head must be a `t`/`else` default, else nil. Clause keys are
+%% data, so only the key expression (already in `checks`) and the non-final body forms are checks.
+xa_o2_join_case(Cls, Sh, Arms, Checks) ->
+    case (not ((is_list(Cls) andalso Cls =/= []) andalso
+        al_pairp(al_car(Cls)) andalso
+        al_truthy(xa_proper_list_p(al_car(Cls))) andalso
+        al_pairp(al_cdr(al_car(Cls))))) of
+        true -> nil;
+        false -> case al_pairp(al_cdr(Cls)) of
+            true -> xa_o2_join_case(
+                al_cdr(Cls),
+                Sh,
+                al_cons(al_cons(xa_o2_join_last(al_cdr(al_car(Cls))), Sh), Arms),
+                xa_o2_join_butlast(al_cdr(al_car(Cls)), Checks)
+            );
+            false -> case al_truthy(xa_case_is_def_head_p(al_car(al_car(Cls)))) of
+                true -> [
+                    al_cons(al_cons(xa_o2_join_last(al_cdr(al_car(Cls))), Sh), Arms),
+                    nil,
+                    xa_o2_join_butlast(al_cdr(al_car(Cls)), Checks)
+                ];
+                false -> nil
+            end
+        end
+    end.
+
+%% `let`/`let*` step: the body's last form is the arm (its binders shadow operator names), the right-hand sides and
+%% the other body forms are checks; nil for a malformed binding or one that rebinds `active`.
+xa_o2_join_let(Args, Sh, Active) ->
+    case ((is_list(Args) andalso Args =/= []) andalso
+        al_pairp(al_cdr(Args)) andalso
+        al_truthy(xa_proper_list_p(al_car(Args))) andalso
+        al_truthy(xa_o2_join_bnds_ok_p(al_car(Args), Active))) of
+        true ->
+            Nsh = xa_sym_set_add_list(xa_o2_let_bnd_names(al_car(Args), nil), Sh),
+            [
+                [al_cons(xa_o2_join_last(al_cdr(Args)), Nsh)],
+                nil,
+                xa_o2_collect_rhss(al_car(Args), xa_o2_join_butlast(al_cdr(Args), nil))
+            ];
+        false -> nil
+    end.
+
+%% True when every binding of a walked `let` is `(name rhs)` with a symbol name other than `active`.
+xa_o2_join_bnds_ok_p(Bnds, Active) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> true;
+        false -> case (al_pairp(al_car(Bnds)) andalso
+            is_atom(al_car(al_car(Bnds))) andalso
+            (not al_null(al_car(al_car(Bnds)))) andalso
+            al_pairp(al_cdr(al_car(Bnds))) andalso
+            al_null(al_cdr(al_cdr(al_car(Bnds)))) andalso
+            (not al_truthy(xa_o2_is_var_p(al_car(al_car(Bnds)), Active)))) of
+            true -> xa_o2_join_bnds_ok_p(al_cdr(Bnds), Active);
+            false -> nil
+        end
+    end.
+
+%% Last element of a non-empty proper list.
+xa_o2_join_last(Xs) ->
+    case al_pairp(al_cdr(Xs)) of
+        true -> xa_o2_join_last(al_cdr(Xs));
+        false -> al_car(Xs)
+    end.
+
+%% Every element but the last of a non-empty proper list, prepended in reverse onto `acc`.
+xa_o2_join_butlast(Xs, Acc) ->
+    case al_pairp(al_cdr(Xs)) of
+        true -> xa_o2_join_butlast(al_cdr(Xs), al_cons(al_car(Xs), Acc));
+        false -> Acc
+    end.
+
+%% Recognizes a pass-through (`0`) or in-place updating (`1`: a `map-put`/`put` chain) self-TCO argument for HAMT map
+%% FBIP, also through joins (xa-o2-join-arg-walk): `(kind . checks)`, `checks` being the expressions that may not
+%% mention the map, or nil.
+xa_o2_mlin_self_arg_k(Ak, Active, Shad, Funs) ->
+    xa_o2_join_arg_walk([al_cons(Ak, Shad)], m, Active, Funs, nil, nil).
 
 %% Explicit-stack FBIP HAMT map linearity checker proving a map parameter never aliases and has an in-place
 %% `map-put` self-TCO.
@@ -2054,10 +2238,7 @@ xa_o2_mlin_loop(Stk, Fname, Arity, K, Funs, HasReuse) ->
                                                                                                                 false -> HasReuse
                                                                                                             end,
                                                                                                             S1_4 = xa_o2_mlin_push_other_args(Args, 0, K, Active, Shad, Rem),
-                                                                                                            S2_1 = case (Kind =:= 0) of
-                                                                                                                true -> S1_4;
-                                                                                                                false -> xa_o2_mlin_push_nontail(al_cdr(Akres), Active, Shad, nil, S1_4)
-                                                                                                            end,
+                                                                                                            S2_1 = xa_o2_mlin_push_nontail(al_cdr(Akres), Active, Shad, nil, S1_4),
                                                                                                             xa_o2_mlin_loop(S2_1, Fname, Arity, K, Funs, Nreuse)
                                                                                                     end
                                                                                             end;
@@ -2454,30 +2635,6 @@ xa_o2_rlin_letstar_step(Bnds, Lbody, Tail, Active, Shad, Rem) ->
             end
     end.
 
-%% Recognizes `(cons elem active)` accumulator extension in a self-TCO call.
-xa_o2_rlin_cons_of_p(Expr, Active, Shad) ->
-    case (is_list(Expr) andalso Expr =/= []) of
-        true ->
-            case is_atom(al_car(Expr)) of
-                true ->
-                    case (al_str(al_car(Expr)) =:= "cons") of
-                        true ->
-                            case al_null(xa_sb_has_p("cons", Shad)) of
-                                true ->
-                                    case (xa_list_len(al_cdr(Expr)) =:= 2) of
-                                        true ->
-                                            xa_o2_is_var_p(al_nth(2, Expr), Active);
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
 %% Recognizes `(reverse active)` in tail position for in-place destructive list reversal.
 xa_o2_rlin_rev_of_p(Expr, Active, Shad) ->
     case (is_list(Expr) andalso Expr =/= []) of
@@ -2708,29 +2865,10 @@ xa_o2_rlin_loop(Stk, Fname, Arity, K, HasRev) ->
                                                                                                         true -> case ((Tail =:= nil orelse Tail =:= []) orelse (not (xa_list_len(Args) =:= Arity))) of
                                                                                                             true -> nil;
                                                                                                             false ->
-                                                                                                                Ak = al_nth(K, Args),
-                                                                                                                Others = xa_o2_rlin_other_args(Args, 0, K, nil),
-                                                                                                                case al_truthy(xa_o2_is_var_p(Ak, Active)) of
-                                                                                                                    true -> case al_truthy(xa_exprs_use_var_p(Others, Active)) of
-                                                                                                                        true -> nil;
-                                                                                                                        false -> xa_o2_rlin_loop(xa_o2_rlin_push_nontail(Others, Active, Shad, Rem), Fname, Arity, K, HasRev)
-                                                                                                                    end;
-                                                                                                                    false -> case al_truthy(xa_o2_rlin_cons_of_p(Ak, Active, Shad)) of
-                                                                                                                        true -> E = al_nth(1, Ak),
-                                                                                                                        case (al_truthy(xa_exprs_use_var_p([E], Active)) orelse
-                                                                                                                            al_truthy(xa_exprs_use_var_p(Others, Active))) of
-                                                                                                                            true -> nil;
-                                                                                                                            false ->
-                                                                                                                                xa_o2_rlin_loop(
-                                                                                                                                    xa_o2_rlin_push_nontail(al_cons(E, Others), Active, Shad, Rem),
-                                                                                                                                    Fname,
-                                                                                                                                    Arity,
-                                                                                                                                    K,
-                                                                                                                                    HasRev
-                                                                                                                                )
-                                                                                                                        end;
-                                                                                                                        false -> nil
-                                                                                                                    end
+                                                                                                                Chk = xa_o2_rlin_self_checks(al_nth(K, Args), xa_o2_rlin_other_args(Args, 0, K, nil), Active, Shad),
+                                                                                                                case (Chk =:= bad) of
+                                                                                                                    true -> nil;
+                                                                                                                    false -> xa_o2_rlin_loop(xa_o2_rlin_push_nontail(Chk, Active, Shad, Rem), Fname, Arity, K, HasRev)
                                                                                                                 end
                                                                                                         end;
                                                                                                         false -> xa_o2_rlin_loop(xa_o2_rlin_push_nontail(Args, Active, Shad, Rem), Fname, Arity, K, HasRev)
@@ -2884,12 +3022,23 @@ xa_o2_rlin_scan_letstar(Bnds, Shad, Lshad, Stk) ->
             end
     end.
 
-%% Tests whether a self-call passes accumulator `pn` directly or via `(cons _ pn)`.
+%% Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
+%% (xa-o2-join-arg-walk).
 xa_o2_rlin_self_pass_p(Arg, Pn, Shad) ->
-    case xa_o2_is_var_p(Arg, Pn) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xa_o2_rlin_cons_of_p(Arg, Pn, Shad)
+    (not al_null(xa_o2_join_arg_walk([al_cons(Arg, Shad)], r, Pn, none, nil, nil))).
+
+%% Expressions of an `rlin` self-call that may not mention the accumulator `active` (the other arguments and the
+%% accumulator argument's join checks), or `'bad` when the accumulator argument has another shape or one mentions it.
+xa_o2_rlin_self_checks(Ak, Others, Active, Shad) ->
+    Jr = xa_o2_join_arg_walk([al_cons(Ak, Shad)], r, Active, none, nil, nil),
+    case (Jr =:= nil orelse Jr =:= []) of
+        true -> bad;
+        false ->
+            Chk = xa_append_fast(al_cdr(Jr), Others),
+            case al_truthy(xa_exprs_use_var_p(Chk, Active)) of
+                true -> bad;
+                false -> Chk
+            end
     end.
 
 %% Intersects self-call arguments against `rlin` flags, accepting fresh spines or unshadowed `pn`/`(cons _

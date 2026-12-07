@@ -1713,6 +1713,7 @@
                (_vchk (xa-chk-not-values-type rawt))
                (fntp (if (null stbl) nil (let ((h (xa-avl-get "__fn_tparams" stbl))) (if (null h) nil (cdr h)))))
                (_chk (xa-norm-type-val-in rawt stbl nil fntp t))
+               (_bchk (xa-bor-chk-not-here rawt))
                (utyp (if (xa-type-is-unique-p rawt) (xa-type-unique-base rawt) nil)))
           (cons utyp rawt))))
     nil))

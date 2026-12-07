@@ -1195,9 +1195,12 @@ xa_rest_list_type_p(Rawt) ->
 xa_chk_rest_type(Rawt) ->
     case al_truthy(xa_type_is_unique_p(Rawt)) of
         true -> error("Type error: &rest parameter cannot be unique");
-        false -> case al_truthy(xa_rest_list_type_p(Rawt)) of
-            true -> true;
-            false -> error("Type error: &rest parameter annotation must be a list type")
+        false -> case al_truthy(xa_bor_type_p(Rawt)) of
+            true -> error(xa_bor_pos_msg());
+            false -> case al_truthy(xa_rest_list_type_p(Rawt)) of
+                true -> true;
+                false -> error("Type error: &rest parameter annotation must be a list type")
+            end
         end
     end.
 
@@ -1509,7 +1512,9 @@ xa_chk_shape_lam_bind_params(Ps) ->
                     al_null(al_null(al_car(P)))) of
                     true -> case al_truthy(xa_type_is_unique_p(al_nth(1, P))) of
                         true -> error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
-                        false -> xa_chk_shape_lam_bind_params(al_cdr(Ps))
+                        false ->
+                            _B = xa_bor_chk_lambda_param(al_nth(1, P)),
+                            xa_chk_shape_lam_bind_params(al_cdr(Ps))
                     end;
                     false -> error("Malformed argument list")
                 end
@@ -3156,7 +3161,9 @@ xa_pure_id_chk_loop(Ps) ->
                     al_null(al_cdr(al_cdr(P)))) of
                     true -> case al_truthy(xa_type_is_unique_p(al_nth(1, P))) of
                         true -> error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
-                        false -> xa_pure_id_chk_loop(al_cdr(Ps))
+                        false ->
+                            _B = xa_bor_chk_lambda_param(al_nth(1, P)),
+                            xa_pure_id_chk_loop(al_cdr(Ps))
                     end;
                     false -> error("Malformed lambda/bind parameter specification")
                 end
@@ -3178,7 +3185,11 @@ xa_chk_binder_uniq_loop(Ps) ->
             al_pairp(al_cdr(al_car(Ps))) andalso
             al_truthy(xa_type_is_unique_p(al_nth(1, al_car(Ps))))) of
             true -> error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
-            false -> xa_chk_binder_uniq_loop(al_cdr(Ps))
+            false -> case (al_pairp(al_car(Ps)) andalso al_pairp(al_cdr(al_car(Ps)))) of
+                true -> _B = xa_bor_chk_lambda_param(al_nth(1, al_car(Ps))),
+                xa_chk_binder_uniq_loop(al_cdr(Ps));
+                false -> xa_chk_binder_uniq_loop(al_cdr(Ps))
+            end
         end
     end.
 
@@ -3202,7 +3213,10 @@ xa_chk_lam_hdr_types(Lh) ->
     _Nv = xa_chk_binder_not_values_loop(Ps),
     case (al_truthy(al_nth(2, Lh)) andalso al_truthy(xa_lam_ret_has_uniq_p(al_nth(3, Lh)))) of
         true -> error("Type error: uniqueness annotation ! is not supported in lambda/bind");
-        false -> true
+        false -> case al_truthy(al_nth(2, Lh)) of
+            true -> xa_bor_chk_not_here(al_nth(3, Lh));
+            false -> true
+        end
     end.
 
 %% Entry point verifying that all user forms obey Alien's pure-functional syntax subset (`--pure`).

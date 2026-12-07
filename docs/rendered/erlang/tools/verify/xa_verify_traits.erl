@@ -4543,7 +4543,7 @@ xan_verify_forms(RawForms) ->
 %% Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification.
 % -spec xan_verify_source(string()) -> xan_respair().
 xan_verify_source(Src) ->
-    xan_let_ok((forms(xan_parse_lisp(Src)))(), xan_verify_forms(forms)).
+    xan_let_ok((forms(xan_parse_lisp(Src)))(), xan_verify_forms(xan_t18c_erase_forms(forms, nil))).
 
 %% Alien semantics helpers
 

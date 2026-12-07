@@ -2920,7 +2920,16 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 		expr := alHead(alHead(stk))
 		intarg := alTail(alHead(stk))
 		rem := alTail(stk)
-		if symbolp(expr) {
+		if ((intarg == nil) && alTruthy(xaBorTypeP(expr))) {
+			return xaIsTypeExprLoop(
+				alCons(alCons(xaBorErase(expr), nil), rem),
+				stbl,
+				isstypes,
+				tpset,
+				allow_alltp,
+				strict,
+			)
+		} else if symbolp(expr) {
 			s := stringDowncase(alStr(expr))
 			if ((alLen(s) > 1) && alEqual(alAt(s, 0), 33)) {
 				if (!(xaEffTokenName(expr) == nil)) {
@@ -3183,7 +3192,10 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 			}
 		} else if symbolp(expr) {
 			s := stringDowncase(alStr(expr))
-			if ((alLen(s) > 0) && alEqual(alAt(s, 0), 33)) {
+			if alTruthy(xaBorHeadP(s)) {
+				_bb := func() any { if alTruthy(intarg) { return func() any { panic(xaBorPosMsg()) }() }; return xaBorBase(expr) }()
+				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+			} else if ((alLen(s) > 0) && alEqual(alAt(s, 0), 33)) {
 				if (!(xaEffTokenName(expr) == nil)) {
 					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				} else if alTruthy(intarg) {
@@ -3249,7 +3261,18 @@ func xaNormTypeValidateApp(expr any, intarg any, rem any, stbl any, isstypes any
 	args := alTail(expr)
 	td := xaLookupTdeclInfo(hs, stbl, isstypes)
 	got := xaListLen(args)
-	if alTruthy(xaRecTypeP(expr)) {
+	if alTruthy(xaBorTypeP(expr)) {
+		_bb := func() any { if alTruthy(intarg) { return func() any { panic(xaBorPosMsg()) }() }; return xaBorBase(expr) }()
+		return xaNormTypeValidateCore(
+			alCons(alCons(xaBorErase(expr), nil), rem),
+			stbl,
+			isstypes,
+			tpset,
+			allow_alltp,
+			partial,
+			pending,
+		)
+	} else if alTruthy(xaRecTypeP(expr)) {
 		return xaNormTypeValidateRec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 	} else if alTruthy(xaSymTypeQuoteP(expr)) {
 		_qn := xaSymTypeQuoteName(expr)
@@ -3625,6 +3648,8 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 		return 0
 	} else if (alEqual(typ, 0) || alEqual(typ, 1)) {
 		return typ
+	} else if alTruthy(xaBorTypeP(typ)) {
+		return xaNormTypeIn(xaBorErase(typ), stbl, isstypes, tpset, allow_alltp)
 	} else if (!(xaVecnParse(typ) == nil)) {
 		pr := xaVecnParse(typ)
 		return xaVecnDesc(nth(0, pr), xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp))

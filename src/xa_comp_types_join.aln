@@ -118,17 +118,17 @@
            (t (xa-gtyp-norm-base d1)))
          kstk dyn n1 strict-p))
       ((and (stringp d2) (pairp d1) (equal (car d1) "h") (xa-gtyp-het-compat-str-p d1 d2))
-       (xa-gtyp-join-cont (xa-gtyp-norm-base d2) kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-het-keep d1 (xa-gtyp-norm-base d2) subst) kstk dyn n1 strict-p))
       ((and (stringp d1) (pairp d2) (equal (car d2) "h") (xa-gtyp-het-compat-str-p d2 d1))
-       (xa-gtyp-join-cont (xa-gtyp-norm-base d1) kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-het-keep d2 (xa-gtyp-norm-base d1) subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d1) "h")
             (or (equal (car d2) "g") (equal (car d2) "m"))
             (xa-gtyp-het-compat-g-p d1 d2 (car dyn)))
-       (xa-gtyp-join-cont d2 kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-het-keep d1 d2 subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d2) "h")
             (or (equal (car d1) "g") (equal (car d1) "m"))
             (xa-gtyp-het-compat-g-p d2 d1 (car dyn)))
-       (xa-gtyp-join-cont d1 kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-het-keep d2 d1 subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d1) "h") (equal (car d2) "h")
             (equal (nth 1 d1) "list") (equal (nth 1 d2) "list"))
        (xa-gtyp-join-cont (xa-gtyp-het-list-join d1 d2 subst) kstk dyn n1 strict-p))
@@ -174,6 +174,15 @@
         (if (car ur2)
           (cons (xa-gtyp-bot-keep d2 d1 (car (cdr ur2))) (cdr ur2))
           (cons nil dyn))))))
+
+;; Branch join `r` of a heterogeneous type `h` with a bare or `any`-element container, kept when `h` owes a negative
+;; effect obligation that `r` no longer does: a list joins as an element-less list owing both sides' obligations, any
+;; other container as the closed union of both sides, so the obligation survives the join.
+(def xa-gtyp-join-het-keep (h r subst)
+  (cond
+    ((or (null (xa-gtyp-eff-claim-neg-p h subst)) (xa-gtyp-eff-claim-neg-p r subst)) r)
+    ((equal (nth 1 h) "list") (xa-gtyp-mk-h "list" nil (xa-gtyp-het-own-obl h subst)))
+    (t (xa-gtyp-mk-or (list h r)))))
 
 ;; Continuation step of `xa-gtyp-join-eval` rebuilding joined `"g"`, `"fn"`, `"values"`, heterogeneous vector and `"?"` type
 ;; terms while threading node count `n`.
@@ -1025,8 +1034,16 @@
 (def xa-gtyp-lit-elems-fit (es u dyn)
   (if (null es)
     (cons t dyn)
-    (let ((ur (xa-gtyp-compat-one (car es) u dyn)))
+    (let ((ur (xa-gtyp-lit-elem-fit (car es) u dyn)))
       (if (car ur) (xa-gtyp-lit-elems-fit (cdr es) u (cdr ur)) (cons nil dyn)))))
+
+;; One literal element type `te` against the expected element type `u` (`(ok . dyn)`): an element owing a negative
+;; effect obligation fits only an element type that owes one too (never `any`, a bare container or a bare `fn`, which
+;; would erase it); any other element meets `u` as usual (`xa-gtyp-compat-one`).
+(def xa-gtyp-lit-elem-fit (te u dyn)
+  (if (and (xa-gtyp-eff-claim-neg-p te (car dyn)) (null (xa-gtyp-eff-claim-neg-p u (car dyn))))
+    (cons nil dyn)
+    (xa-gtyp-compat-one te u dyn)))
 
 ;; Accepts the list/vector literal `e`, whose inferred heterogeneous type is `ta`, as the expected `(list U)` /
 ;; `(vec U)` type `tk` of the same constructor when every element fits `U`, so `(list 1 "a")` is a
@@ -1045,7 +1062,26 @@
           (equal (xa-list-len (nth 2 dk)) 1)
           (xa-gtyp-lit-ctor-expr-p e env state))
       (xa-gtyp-lit-elems-fit (xa-gtyp-het-elems da) (car (nth 2 dk)) dyn)
-      (cons nil dyn))))
+      (xa-gtyp-lit-fit-obl-list e da dk env state dyn))))
+
+;; `xa-gtyp-lit-fit` for a `(list ...)` literal `e` whose inferred type `da` is an element-less heterogeneous list
+;; owing obligations (slot 3) against an expected `(list U)` `dk` (xa-gtyp-lit-fit-obl), else `(nil . dyn)`.
+(def xa-gtyp-lit-fit-obl-list (e da dk env state dyn)
+  (if (and (pairp da) (equal (car da) "h") (equal (nth 1 da) "list") (pairp (xa-gtyp-het-obl da))
+           (pairp dk) (equal (car dk) "g") (equal (nth 1 dk) "list") (equal (xa-list-len (nth 2 dk)) 1)
+           (xa-gtyp-lit-ctor-expr-p e env state) (equal (xa-bi-name (string-downcase (str (car e)))) "list"))
+    (xa-gtyp-lit-fit-obl (cdr e) (car (nth 2 dk)) env state dyn)
+    (cons nil dyn)))
+
+;; `xa-gtyp-lit-fit` for an element-less `(list e1 ... en)` literal owing obligations (`("h" "list" nil obl)`): the
+;; element forms `es` are typed again one by one and each must fit `u`, so a declared `(list (or i64 (fn ...)))`
+;; binder keeps the claim of every element. Returns `(ok . dyn)`.
+(def xa-gtyp-lit-fit-obl (es u env state dyn)
+  (if (null es)
+    (cons t dyn)
+    (let* ((er (xa-gtyp-eval (car es) env nil state dyn))
+           (ur (xa-gtyp-lit-elem-fit (car er) u (cdr er))))
+      (if (car ur) (xa-gtyp-lit-fit-obl (cdr es) u env state (cdr ur)) (cons nil dyn)))))
 
 ;; Replaces the type of every list/vector literal argument that `xa-gtyp-lit-fit` accepts with its expected type,
 ;; so the ordinary argument check that follows sees a fitting container, and gives an inline `lambda` argument a
@@ -1181,7 +1217,18 @@
     (cons nil dyn)
     (let* ((d0 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref (car xs) (car dyn)))))
            (hasany (null d0)))
-      (xa-gtyp-join-list-loop (cdr xs) d0 hasany dyn))))
+      (xa-gtyp-join-list-keep-neg xs (xa-gtyp-join-list-loop (cdr xs) d0 hasany dyn)))))
+
+;; Join answer `jr` of the element types `xs`, made `"__het__"` when an element owes a negative effect obligation the
+;; joined type no longer owes (an `any` sibling, or two list-like or vec-like elements widened to a bare container),
+;; so the literal keeps each element's type (`xa-gtyp-mk-het-list` collects the obligation, a vector its slots).
+(def xa-gtyp-join-list-keep-neg (xs jr)
+  (let ((r (car jr))
+        (subst (car (cdr jr))))
+    (if (or (equal r "__het__") (equal r "__err__") (xa-gtyp-eff-claim-neg-p r subst)
+            (null (xa-gtyp-any-neg-p xs subst)))
+      jr
+      (cons "__het__" (cdr jr)))))
 
 ;; Infers the container type of an untagged `(vec ...)` call from its element types (`("g" "vec" (T) arg_vals)`
 ;; or `("h" "vec" arg_vals)`), preserving per-slot literal types for fixed-arity `(tuple ...)` checking.
@@ -2172,7 +2219,8 @@
             (cons nil dyn)))))))
 
 ;; Infers the result type of `(append ...)`, returning `("g" "list" (T))` when homogeneous, `"list"` if
-;; unconstrained, or `("h" "list")` when operand element types conflict.
+;; unconstrained, or an element-less `("h" "list")` when operand element types conflict, which owes the union of the
+;; operands' obligations (`xa-gtyp-append-obl`).
 (def xa-gtyp-eval-append (arg_vals dyn)
   (if (null arg_vals)
     (cons nil dyn)
@@ -2181,12 +2229,34 @@
            (dyn1 (cons (car dyn) (+ gid 1)))
            (res (xa-gtyp-eval-append-loop arg_vals uv dyn1)))
       (if (null (car res))
-        (cons (list "h" "list") dyn)
+        (cons (xa-gtyp-mk-h "list" nil (xa-gtyp-append-obl arg_vals (car dyn) nil)) dyn)
         (let* ((dyn2 (cdr res))
                (rt (xa-gtyp-resolve-eval uv (car dyn2) nil)))
-          (if (or (null rt) (null (xa-gtyp-own-uv-or-nil rt gid)))
-            (cons "list" dyn2)
-            (cons (list "g" "list" (list rt)) dyn2)))))))
+          (cons (xa-gtyp-append-keep-neg
+                  (if (or (null rt) (null (xa-gtyp-own-uv-or-nil rt gid))) "list" (list "g" "list" (list rt))) arg_vals (car dyn2))
+                dyn2))))))
+
+;; `append` result `r` kept as an element-less list owing the operands' obligations (`xa-gtyp-append-obl`) when an
+;; operand owes one that `r` no longer does (an `any` element slot or a bare `list` absorbed it).
+(def xa-gtyp-append-keep-neg (r ts subst)
+  (if (xa-gtyp-eff-claim-neg-p r subst)
+    r
+    (let ((obl (xa-gtyp-append-obl ts subst nil)))
+      (if (null obl) r (xa-gtyp-mk-h "list" nil obl)))))
+
+;; Union of the obligations the `append` operands `ts` owe: a heterogeneous operand's own (`xa-gtyp-het-own-obl`), the
+;; element type of an obligated `(list E)`, or any other obligated operand type itself.
+(def xa-gtyp-append-obl (ts subst acc)
+  (if (null ts)
+    acc
+    (let ((d (xa-gtyp-deref (car ts) subst)))
+      (xa-gtyp-append-obl (cdr ts) subst
+        (cond
+          ((and (pairp d) (equal (car d) "h")) (xa-gtyp-het-obl-union acc (xa-gtyp-het-own-obl d subst)))
+          ((null (xa-gtyp-eff-claim-neg-p d subst)) acc)
+          ((and (pairp d) (equal (car d) "g") (equal (nth 1 d) "list") (equal (xa-list-len (nth 2 d)) 1))
+           (xa-gtyp-het-obl-union acc (list (xa-gtyp-resolve-eval (car (nth 2 d)) subst nil))))
+          (t (xa-gtyp-het-obl-union acc (list (xa-gtyp-resolve-eval d subst nil)))))))))
 
 ;; Tail-recursive explicit-stack helper testing whether every branch of a union/type term is known non-pair/non-list
 ;; (`"nil"` is the empty list, and `(? T)` is non-pair only when `T` is, mirroring `xa-typ-non-pair-p`'s `opt:` unwrap).

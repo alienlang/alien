@@ -711,7 +711,7 @@
               (e2 (cat "a64 XAO7 decode failed: " e2))
               ((fx= (fxand (xal-read-u32-at enc 4) 16) 0)
                "a64 XAO7 flags bit 4 (16) not set")
-              ((not (and (fx= (len o2) 25) (at o2 22)))
+              ((not (and (fx= (len o2) 27) (at o2 22)))
                "a64 XAO7 decode did not set slot 22 = t")
               (t
                (let ((ser (xal-serialize-xao1 o2)))
@@ -1184,9 +1184,9 @@
                        ((or edx1 eda1) (cat "btbl XAO7 decode failed: " (or edx1 eda1)))
                        ((or (not (string-eq-at ex1 0 "XAO7")) (not (string-eq-at ea1 0 "XAO7")))
                         "XAO7 magic missing from encoded object")
-                       ((or (not (fx= (len dx1) 25)) (not (fx= (at dx1 24) 12)) (fx= (len (at dx1 23)) 0))
+                       ((or (not (fx= (len dx1) 27)) (not (fx= (at dx1 24) 12)) (fx= (len (at dx1 23)) 0))
                         "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch")
-                       ((or (not (fx= (len da1) 25)) (not (fx= (at da1 24) 12)) (fx= (len (at da1 23)) 0))
+                       ((or (not (fx= (len da1) 27)) (not (fx= (at da1 24) 12)) (fx= (len (at da1 23)) 0))
                         "a64 XAO7 BTBL/USER_TEXT_END decode mismatch")
                        (t
                         (let ((sx1 (xal-serialize-xao1 dx1))
@@ -1688,7 +1688,7 @@
                                              (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)")
                                              (print "[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found"))
                                            (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")))
-                                    (r16err (or (xal-st-r16-xao-checks c qemu) (xal-st-xif-t14-cross-unit c qemu))))
+                                    (r16err (or (xal-st-r16-xao-checks c qemu) (xal-st-xif-t14-cross-unit c qemu) (xal-st-t18c-xif c))))
                                (cond
                                  (r16err r16err)
                                  ((equal qemu "")

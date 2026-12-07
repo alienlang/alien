@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -2546,7 +2546,10 @@ func xatRunPhase0(cfg any) any {
 				issues := xatStaticAudit(forms, arities)
 				badTr := xatAuditTailRec(forms)
 				badNs := xatAppendList(xatCheckNsLoop(names, nil), xatCheckTypeNsLoop(tnames, nil))
-				if (!(dupDefs == nil)) {
+				borG := alOr(xatPhase0T18cGuardSelfcheck(), func() any { return xatPhase0T18cBorrowGuard(rawForms) })
+				if (!(borG == nil)) {
+					return alCat("Phase 0 Wave-T18 borrow source guard: ", borG)
+				} else if (!(dupDefs == nil)) {
 					return alCat("Phase 0 duplicate def: ", alHead(dupDefs))
 				} else if (!(dupTypes == nil)) {
 					return alCat("Phase 0 duplicate type alias: ", alHead(dupTypes))
@@ -2893,5 +2896,52 @@ func xatIrTestArgsStr() any {
 			256,
 		},
 	)
+}
+
+// True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not.
+func xatT18cBorHeadP(s string) bool {
+	return (alEqual(s, "&vec") ||
+		alEqual(s, "&map") ||
+		alEqual(s, "&record") ||
+		alEqual(s, "&strbuf") ||
+		alEqual(s, "&i64-vec") ||
+		alEqual(s, "&f64-vec") ||
+		alEqual(s, "&f32-vec") ||
+		alEqual(s, "&i32-vec") ||
+		alEqual(s, "&u8-vec"))
+}
+
+// Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+// `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+// compiler's own tables) are not symbols and pass. Returns an error string or nil.
+func xatPhase0T18cBorrowGuard(forms any) any {
+	return xatT18cGuardLoop([]any{forms})
+}
+
+// Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil.
+func xatT18cGuardLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		if pairp(x) {
+			return xatT18cGuardLoop(alCons(alHead(x), alCons(alTail(x), alTail(stk))))
+		} else if (symbolp(x) && (!(x == nil)) && alTruthy(xatT18cBorHeadP(stringDowncase(alStr(x))))) {
+			return alCat("borrow type ", alCat(alStr(x), " used in a compiler module"))
+		} else {
+			return xatT18cGuardLoop(alTail(stk))
+		}
+	}
+}
+
+// Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not.
+func xatPhase0T18cGuardSelfcheck() any {
+	if (xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-f ((v (&vec i64))) 0)")) == nil) {
+		return "auditor self-check: a (&vec i64) parameter was not caught"
+	} else if alTruthy(xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))) {
+		return "auditor self-check: &rest, &open or a string literal was taken for a borrow type"
+	} else {
+		return nil
+	}
 }
 

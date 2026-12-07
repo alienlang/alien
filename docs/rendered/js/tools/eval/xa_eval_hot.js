@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 39 effectful]
+// [Alien pure view (js) | 86 fns, 0 structs | 40 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2193,5 +2193,118 @@ function xaeEval(expr, genv) {
     }
     return xaeEvalNt(expr, null, genv);
   }
+}
+
+/** True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows. */
+/** @param {string} s @returns {boolean} */
+function xaeT18cBorHeadP(s) {
+  return (
+    al_equal(s, "&vec") ||
+    (
+      al_equal(s, "&map") ||
+      (
+        al_equal(s, "&record") ||
+        (
+          al_equal(s, "&strbuf") ||
+          (
+            al_equal(s, "&i64-vec") ||
+            (
+              al_equal(s, "&f64-vec") ||
+              (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged. */
+function xaeT18cEraseType(ty) {
+  if ((symbolp(ty) && (!(ty === null)) && al_truthy(xaeT18cBorHeadP(stringDowncase(al_str(ty)))))) {
+    return stringToSymbol(al_sub(al_str(ty), 1n, al_len(al_str(ty))));
+  } else if ((pairp(ty) &&
+    symbolp(head(ty)) &&
+    (!(head(ty) === null)) &&
+    al_truthy(xaeT18cBorHeadP(stringDowncase(al_str(head(ty))))))) {
+    return cons(stringToSymbol(al_sub(al_str(head(ty)), 1n, al_len(al_str(head(ty))))), tail(ty));
+  } else {
+    return ty;
+  }
+}
+
+/** A parameter list with the top-level type of every `(name Type ...)` parameter erased. */
+function xaeT18cEraseParams(ps, acc) {
+  if ((!pairp(ps))) {
+    return xaeRevAppendTail(acc, ps);
+  } else {
+    const p = head(ps);
+    return xaeT18cEraseParams(tail(ps), cons(
+      (
+        (pairp(p) && pairp(tail(p)))
+          ? cons(head(p), cons(xaeT18cEraseType(head(tail(p))), tail(tail(p))))
+          : p
+      ),
+      acc
+    ));
+  }
+}
+
+/** Reverses `acc` in front of an (improper) tail. */
+function xaeRevAppendTail(acc, tail_2) {
+  if ((acc === null)) {
+    return tail_2;
+  } else {
+    return xaeRevAppendTail(tail(acc), cons(head(acc), tail_2));
+  }
+}
+
+/**
+ * One top-level form with borrow parameter types erased: a `def` / `def-` (or long-form alias) has its parameter list
+ * rewritten, a `(module ...)` has its body rewritten, anything else is unchanged.
+ */
+function xaeT18cEraseForm(f) {
+  if ((!(pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f))))) {
+    return f;
+  } else {
+    const h = stringDowncase(al_str(head(f)));
+    if (((al_equal(h, "def") ||
+        al_equal(h, "def-") ||
+        al_equal(h, "defun") ||
+        al_equal(h, "defun-local")) &&
+      pairp(tail(tail(f))))) {
+      return cons(
+        head(f),
+        cons(head(tail(f)), cons(xaeT18cEraseParams(head(tail(tail(f))), null), tail(tail(tail(f)))))
+      );
+    } else if (al_equal(h, "module")) {
+      return cons(head(f), cons(head(tail(f)), xaeT18cEraseForms(tail(tail(f)), null)));
+    } else {
+      return f;
+    }
+  }
+}
+
+/** Every top-level form with borrow parameter types erased (`xae-eval-program` runs it first). */
+function xaeT18cEraseForms(forms, acc) {
+  if ((!pairp(forms))) {
+    return xaeRevAppendTail(acc, forms);
+  } else {
+    return xaeT18cEraseForms(tail(forms), cons(xaeT18cEraseForm(head(forms)), acc));
+  }
+}
+
+/**
+ * Wave-T18 evaluator suite ("t18c"): `&` borrow parameters (top level, `def-`, inside a module, `&record`) are
+ * validated, erased and evaluated with value semantics, including a lent value read after an update of its owner.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT18c() {
+  return xaeAssertRun(
+    "t18c-borrow-params",
+    "(def rd ((v (&vec i64)) (s &strbuf) (m (&map str i64)) (p &i64-vec)) -> i64\n         (+ (len v) (+ (strbuf-len s) (+ (map-get-or m \"k\" 0) (i64-vec-ref p 0)))))\n       (def- two ((a (&vec i64)) (b (&vec i64))) -> i64 (+ (len a) (len b)))\n       (module mb (export run) (def run ((r (&record (:a i64)))) -> i64 (get r ':a)))\n       (import mb :as m)\n       (let* ((v (vec 1 2 3)) (n (rd v (strbuf-push-str! (strbuf-new 4) \"ab\") (map \"k\" 5) (i64-vec-make 2 7)))\n              (w (vec-set v 0 9)))\n         (list n (two v w) (at v 0) (at w 0) (m/run (map ':a 4))))",
+    [17n, 6n, 1n, 9n, 4n],
+    xaeMakeEnv()
+  );
 }
 

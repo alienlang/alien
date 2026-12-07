@@ -125,36 +125,39 @@ pub fn xa_ref_preds_shape_p(ps: Val) -> Val {
 }
 
 /// Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
-/// `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+/// `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
 pub fn xa_ref_param_head_p(s: Val) -> Val {
-    xa_str_in(
-        s,
-        "fn",
-        "function",
-        "values",
-        "struct",
-        "data",
-        "type",
-        "module",
-        "import",
-        "?",
-        "tuple",
-        "or",
-        "opt",
-        "map",
-        "vec",
-        "vector",
-        "pvec",
-        "list",
-        "pair",
-        "future",
-        "pid",
-        "t",
-        "nil",
-        "_",
-        "any",
-        "record",
-        "!record"
+    al_or(
+        xa_bor_head_p(s),
+        || xa_str_in(
+            s,
+            "fn",
+            "function",
+            "values",
+            "struct",
+            "data",
+            "type",
+            "module",
+            "import",
+            "?",
+            "tuple",
+            "or",
+            "opt",
+            "map",
+            "vec",
+            "vector",
+            "pvec",
+            "list",
+            "pair",
+            "future",
+            "pid",
+            "t",
+            "nil",
+            "_",
+            "any",
+            "record",
+            "!record"
+        )
     )
 }
 

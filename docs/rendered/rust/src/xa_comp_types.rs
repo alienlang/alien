@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2959,6 +2959,8 @@ pub fn xa_gtyp_raw_eval(rawt: Val, tmap: Val, st0: Val, kstk: Val) -> Val {
         } else {
             xa_gtyp_raw_cont(xa_gtyp_mk_vn(vk, xa_vecn_packed_elem(vk), vn), tmap, st0, kstk)
         }
+    } else if al_truthy(&(xa_bor_type_p(rawt))) {
+        xa_gtyp_raw_eval(xa_bor_erase(rawt), tmap, st0, kstk)
     } else if al_truthy(&(xa_rec_type_p(rawt))) {
         xa_gtrec_raw_start(rawt, tmap, st0, kstk)
     } else if al_truthy(&(xa_type_is_unique_p(rawt))) {
@@ -3353,7 +3355,7 @@ pub fn xa_gtyp_resolve_ev(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
         xa_gtyp_resolve_ev(head(args), subst, cons(vec![0, head(d), nth(1, d), None, tail(args), lits], kstk), (n + 1))
     } else if (pairp(d) && (head(d) == "h") && pairp(xa_nth_safe(2, d))) {
         let lits = nth(2, d);
-        xa_gtyp_resolve_ev(head(lits), subst, cons(vec![8, nth(1, d), None, tail(lits)], kstk), (n + 1))
+        xa_gtyp_resolve_ev(head(lits), subst, cons(vec![8, nth(1, d), None, tail(lits), xa_gtyp_het_obl(d)], kstk), (n + 1))
     } else if (pairp(d) && (head(d) == "values") && pairp(nth(1, d))) {
         let ts = nth(1, d);
         let expl = xa_nth_safe(2, d);
@@ -3457,9 +3459,9 @@ pub fn xa_gtyp_resolve_cont(val: Val, subst: Val, kstk: Val, n: Val) -> Val {
             let ndone = cons(val, nth(2, fr));
             let todo = nth(3, fr);
             if todo.is_none() {
-                xa_gtyp_resolve_cont(vec!["h", nth(1, fr), reverse(ndone)], subst, rem, n)
+                xa_gtyp_resolve_cont(xa_gtyp_mk_h(nth(1, fr), reverse(ndone), nth(4, fr)), subst, rem, n)
             } else {
-                xa_gtyp_resolve_ev(head(todo), subst, cons(vec![8, nth(1, fr), ndone, tail(todo)], rem), n)
+                xa_gtyp_resolve_ev(head(todo), subst, cons(vec![8, nth(1, fr), ndone, tail(todo), nth(4, fr)], rem), n)
             }
         }
     }
@@ -3701,16 +3703,66 @@ pub fn xa_gtyp_het_compat_g_p(h: Val, g: Val, subst: Val) -> Val {
 }
 
 /// Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
-/// the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
-/// element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+/// the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays
+/// element-less past `xa-gtyp-or-lim` distinct types or when an element type is not closed
 /// (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
-/// generalization, erasure and effect-binding walkers would have to rewrite.
+/// generalization, erasure and effect-binding walkers would have to rewrite. An element-less literal still records
+/// the resolved element types owing a negative effect claim as `("h" "list" nil obl)`, so the list owes them too.
 pub fn xa_gtyp_mk_het_list(ts: Val, subst: Val) -> Val {
     let ds = xa_gtyp_het_distinct(ts, subst, None, 0);
     if ds.is_none() {
-        vec!["h", "list"]
+        xa_gtyp_mk_h("list", None, xa_gtyp_het_obl_collect(ts, subst, None))
     } else {
         vec!["h", "list", ds]
+    }
+}
+
+/// Heterogeneous container type `("h" ctor ds obl)` with recorded element types `ds` and obligated element types
+/// `obl` (`xa-gtyp-mk-het-list`), dropping empty trailing slots so a list owing nothing keeps its old shape.
+pub fn xa_gtyp_mk_h(ctor: Val, ds: Val, obl: Val) -> Val {
+    if pairp(obl) {
+        vec!["h", ctor, (if pairp(ds) { ds } else { None }), obl]
+    } else if pairp(ds) {
+        vec!["h", ctor, ds]
+    } else {
+        vec!["h", ctor]
+    }
+}
+
+/// Obligation slot (slot 3) of a heterogeneous type: the element types owing a negative effect claim, else nil.
+pub fn xa_gtyp_het_obl(h: Val) -> Val {
+    let o = xa_nth_safe(3, h);
+    if pairp(o) {
+        o
+    } else {
+        None
+    }
+}
+
+/// Distinct resolved element types of `ts` that owe a negative effect claim at any depth (`xa-gtyp-eff-claim-neg-p`,
+/// which reads a nested obligated list through its slot 3), appended to `acc`.
+pub fn xa_gtyp_het_obl_collect(ts: Val, subst: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        reverse(acc)
+    } else {
+        let d = xa_gtyp_deref(head(ts), subst);
+        if al_truthy(&(xa_gtyp_eff_claim_neg_p(d, subst))) {
+            let r = xa_gtyp_resolve_eval(d, subst, None);
+            xa_gtyp_het_obl_collect(tail(ts), subst, (if al_truthy(&(xa_gtyp_or_member_p(r, acc))) { acc } else { cons(r, acc) }))
+        } else {
+            xa_gtyp_het_obl_collect(tail(ts), subst, acc)
+        }
+    }
+}
+
+/// Union of two obligation slots (`xa-gtyp-het-obl`), keeping the order of `a` then the new members of `b`.
+pub fn xa_gtyp_het_obl_union(a: Val, b: Val) -> Val {
+    if b.is_none() {
+        a
+    } else if al_truthy(&(xa_gtyp_or_member_p(head(b), a))) {
+        xa_gtyp_het_obl_union(a, tail(b))
+    } else {
+        xa_gtyp_het_obl_union(xa_append_fast(a, vec![head(b)]), tail(b))
     }
 }
 
@@ -3758,6 +3810,8 @@ pub fn xa_gtyp_het_closed_p(stk: Val, subst: Val, n: Val) -> Val {
             let s1 = xa_rev_prepend(nth(2, t0), rem);
             let lits = xa_nth_safe(3, t0);
             xa_gtyp_het_closed_p((if pairp(lits) { xa_rev_prepend(lits, s1) } else { s1 }), subst, (n + 1))
+        } else if ((head(t0) == "h") && pairp(xa_gtyp_het_obl(t0))) {
+            None
         } else if (head(t0) == "h") {
             let lits = xa_nth_safe(2, t0);
             xa_gtyp_het_closed_p((if pairp(lits) { xa_rev_prepend(lits, rem) } else { rem }), subst, (n + 1))
@@ -3811,13 +3865,19 @@ pub fn xa_gtyp_het_or_elem_p(h: Val, g: Val, subst: Val) -> Val {
 }
 
 /// Branch join of two heterogeneous list types: the result records the element types of both sides, or none
-/// when either side records none.
+/// when either side records none; then it owes the obligations of both sides (slot 3, or a side's own recorded
+/// obligated element types).
 pub fn xa_gtyp_het_list_join(h1: Val, h2: Val, subst: Val) -> Val {
     if (al_truthy(&(xa_gtyp_het_list_elems_p(h1))) && al_truthy(&(xa_gtyp_het_list_elems_p(h2)))) {
         xa_gtyp_mk_het_list(xa_append_fast(nth(2, h1), nth(2, h2)), subst)
     } else {
-        vec!["h", "list"]
+        xa_gtyp_mk_h("list", None, xa_gtyp_het_obl_union(xa_gtyp_het_own_obl(h1, subst), xa_gtyp_het_own_obl(h2, subst)))
     }
+}
+
+/// Obligations a heterogeneous type owes: its slot 3, or the obligated members of its recorded element types.
+pub fn xa_gtyp_het_own_obl(h: Val, subst: Val) -> Val {
+    xa_gtyp_het_obl_union(xa_gtyp_het_obl(h), xa_gtyp_het_obl_collect(xa_gtyp_het_elems(h), subst, None))
 }
 
 /// Element types a heterogeneous literal type `("h" ctor elems)` carries (one per literal slot or distinct closed

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2593,7 +2593,10 @@ export function xafLhsIsUniqP(lhsNd: unknown, bmap: unknown): unknown {
   );
 }
 
-/** Record function/lambda/bind parameter names (tagging unique `!Type` params and skipping `&rest`) in the lexical scope map. */
+/**
+ * Record function/lambda/bind parameter names (tagging unique `!Type` and Wave-T18 `&` borrow params like unique ones,
+ * so no `->>` fold threads through them, and skipping `&rest`) in the lexical scope map.
+ */
 export function xafBindParamsMap(pitems: unknown, bmap: unknown): unknown {
   if ((pitems === null)) {
     return bmap;
@@ -2609,7 +2612,7 @@ export function xafBindParamsMap(pitems: unknown, bmap: unknown): unknown {
       if (al_equal(nm, "&rest")) {
         return xafBindParamsMap(tail(pitems), bmap);
       } else {
-        const tag = (al_truthy(xafLhsIsUniqP(pn, bmap)) ? sym("uniq") : true);
+        const tag = ((al_truthy(xafLhsIsUniqP(pn, bmap)) || al_truthy(xafT18cBorParamP(pn))) ? sym("uniq") : true);
         return xafBindParamsMap(tail(pitems), mapPut(bmap, nm, tag));
       }
     } else {
@@ -3282,5 +3285,63 @@ export function xafTryThenGuard(nd: unknown, bound: unknown): unknown {
       }
     }
   }
+}
+
+/** True for an exact Wave-T18 borrow head name, never a prefix (`&rest` is not a borrow). */
+export function xafT18cBorNameP(s: unknown): boolean {
+  return (
+    stringp(s)
+      ? (() => {
+        const l = stringDowncase(s);
+        return (
+          al_equal(l, "&vec") ||
+          (
+            al_equal(l, "&map") ||
+            (
+              al_equal(l, "&record") ||
+              (
+                al_equal(l, "&strbuf") ||
+                (
+                  al_equal(l, "&i64-vec") ||
+                  (
+                    al_equal(l, "&f64-vec") ||
+                    (al_equal(l, "&f32-vec") || (al_equal(l, "&i32-vec") || al_equal(l, "&u8-vec")))
+                  )
+                )
+              )
+            )
+          )
+        );
+      })()
+      : null
+  );
+}
+
+/** True when a `(name Type ...)` parameter node's type is a borrow type (`&strbuf` or `(&vec T)`). */
+export function xafT18cBorParamP(pn: unknown): boolean {
+  return (
+    al_eq(al_at(pn, 0n), sym("list"))
+      ? (
+        pairp(al_at(pn, 1n))
+          ? (
+            pairp(tail(al_at(pn, 1n)))
+              ? (() => {
+                const tn = xafItemNode(head(tail(al_at(pn, 1n))));
+                if (al_truthy(xafIsSymNode(tn))) {
+                  return xafT18cBorNameP(al_at(tn, 2n));
+                } else if ((al_eq(al_at(tn, 0n), sym("list")) &&
+                  pairp(al_at(tn, 1n)) &&
+                  al_truthy(xafIsSymNode(xafItemNode(head(al_at(tn, 1n))))))) {
+                  return xafT18cBorNameP(al_at(xafItemNode(head(al_at(tn, 1n))), 2n));
+                } else {
+                  return null;
+                }
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 

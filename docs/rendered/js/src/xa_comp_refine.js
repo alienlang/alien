@@ -173,37 +173,40 @@ function xaRefPredsShapeP(ps) {
 
 /**
  * Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
- * `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+ * `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
  */
 function xaRefParamHeadP(s) {
-  return xaStrIn(
-    s,
-    "fn",
-    "function",
-    "values",
-    "struct",
-    "data",
-    "type",
-    "module",
-    "import",
-    "?",
-    "tuple",
-    "or",
-    "opt",
-    "map",
-    "vec",
-    "vector",
-    "pvec",
-    "list",
-    "pair",
-    "future",
-    "pid",
-    "t",
-    "nil",
-    "_",
-    "any",
-    "record",
-    "!record"
+  return al_or(
+    xaBorHeadP(s),
+    () => xaStrIn(
+      s,
+      "fn",
+      "function",
+      "values",
+      "struct",
+      "data",
+      "type",
+      "module",
+      "import",
+      "?",
+      "tuple",
+      "or",
+      "opt",
+      "map",
+      "vec",
+      "vector",
+      "pvec",
+      "list",
+      "pair",
+      "future",
+      "pid",
+      "t",
+      "nil",
+      "_",
+      "any",
+      "record",
+      "!record"
+    )
   );
 }
 

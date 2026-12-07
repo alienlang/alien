@@ -1457,8 +1457,11 @@
                  (issues (xat-static-audit forms arities))
                  (bad-tr (xat-audit-tail-rec forms))
                  (bad-ns (xat-append-list (xat-check-ns-loop names nil)
-                                          (xat-check-type-ns-loop tnames nil))))
+                                          (xat-check-type-ns-loop tnames nil)))
+                 (bor-g (or (xat-phase0-t18c-guard-selfcheck) (xat-phase0-t18c-borrow-guard raw-forms))))
             (cond
+              ((not (null bor-g))
+               (cat "Phase 0 Wave-T18 borrow source guard: " bor-g))
               ((not (null dup-defs))
                (cat "Phase 0 duplicate def: " (car dup-defs)))
               ((not (null dup-types))
@@ -1597,3 +1600,34 @@
          ("label" "sq_done") ("ret"))
       '(("label" "g_slot") ("quad-data" 0) ("label" "msg_ok") ("ascii" "OK:385\n") ("align8"))
       256)))
+
+;; True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not.
+(def xat-t18c-bor-head-p ((s str)) -> bool
+  (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
+      (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec")))
+
+;; Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+;; `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+;; compiler's own tables) are not symbols and pass. Returns an error string or nil.
+(def xat-phase0-t18c-borrow-guard (forms)
+  (xat-t18c-guard-loop (list forms)))
+
+;; Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil.
+(def xat-t18c-guard-loop (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk)))
+      (cond
+        ((pairp x) (xat-t18c-guard-loop (cons (car x) (cons (cdr x) (cdr stk)))))
+        ((and (symbolp x) (not (null x)) (xat-t18c-bor-head-p (string-downcase (str x))))
+         (cat "borrow type " (cat (str x) " used in a compiler module")))
+        (t (xat-t18c-guard-loop (cdr stk)))))))
+
+;; Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not.
+(def xat-phase0-t18c-guard-selfcheck ()
+  (cond
+    ((null (xat-phase0-t18c-borrow-guard (xa-std-parse-lisp "(def xa-f ((v (&vec i64))) 0)")))
+     "auditor self-check: a (&vec i64) parameter was not caught")
+    ((xat-phase0-t18c-borrow-guard (xa-std-parse-lisp "(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))
+     "auditor self-check: &rest, &open or a string literal was taken for a borrow type")
+    (t nil)))

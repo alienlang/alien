@@ -1831,6 +1831,7 @@
           (rem (cdr stk)))
       (cond
         ((null t0) (xa-strict-check-raw-type-loop rem st0 ctx what))
+        ((xa-bor-type-p t0) (xa-strict-check-raw-type-loop (cons (xa-bor-erase t0) rem) st0 ctx what))
         ((not (null (xa-eff-token-name t0))) (xa-strict-check-raw-type-loop rem st0 ctx what))
         ((symbolp t0)
          (let* ((raws (string-downcase (str t0)))

@@ -2006,7 +2006,7 @@ def xae_sym_set_loop(stk: list[Any], acc: XaeStrSet) -> XaeStrSet:
 # compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_program(forms0, genv):
-    forms = xae_norm_f64_lits(forms0)
+    forms = xae_t18c_erase_forms(xae_norm_f64_lits(forms0), None)
     _pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(forms, None, None))
     _nxam = (xae_mac_chk_no_xam(forms) if al_truthy(xae_has_defmacro_p(forms)) else True)
     hasmac = xae_has_defmacro_p(forms)

@@ -777,10 +777,14 @@ function xaUqConsumeToUniq(val, want, msg, env, dead) {
 
 /**
  * Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
- * reachable branches yield the same `!T`.
+ * reachable branches yield the same `!T`; a borrowed (`ubor`) arm makes the whole join borrowed.
  */
 function xaUqJoinVals(v1, v2) {
-  if (al_eq(v1, sym("err"))) {
+  if (al_truthy(xaBorValP(v1))) {
+    return v1;
+  } else if (al_truthy(xaBorValP(v2))) {
+    return v2;
+  } else if (al_eq(v1, sym("err"))) {
     return v2;
   } else if (al_eq(v2, sym("err"))) {
     return v1;
@@ -967,7 +971,7 @@ function xaUqEvalRoUpd(hn, args, tidx, env, dead, uid, kstk, state) {
   const targ = nth(tidx, args);
   const bs = xaUqCollectRoBorrows(ro, env, null);
   const k3 = ((bs === null) ? kstk : cons([sym("chk-borrows"), bs], kstk));
-  const k2 = cons([sym("ro-upd-done"), env, xaAirLRoUpdBase(hn)], k3);
+  const k2 = cons([sym("ro-upd-done"), env, xaAirLRoUpdBase(hn), hn], k3);
   return xaUqEvalRoArgsLoop(ro, env, dead, uid, cons([sym("ro-upd-target"), targ, env], k2), state);
 }
 
@@ -1035,8 +1039,12 @@ function xaUqSymReadableEnt(nm, borrowP, env, dead) {
   } else {
     const ent = tail(hit);
     const ubase = nth(0n, ent);
-    if ((ubase === null)) {
-      return sym("shared");
+    if (((ubase === null) || al_truthy(xaBorSlotP(ubase)))) {
+      if ((ubase === null)) {
+        return sym("shared");
+      } else {
+        return xaBorRead(nm, ubase, nth(3n, ent), borrowP, env);
+      }
     } else {
       const vbld = nth(1n, ent);
       const vbad = nth(2n, ent);
@@ -1058,11 +1066,14 @@ function xaUqSymReadableEnt(nm, borrowP, env, dead) {
   }
 }
 
-/** Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter. */
+/**
+ * Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter (a base string; a
+ * `(bor . base)` borrow slot never counts, so a borrowing function stays first-class and host-callable).
+ */
 function xaUqAnyNonnullP(xs) {
   if ((xs === null)) {
     return null;
-  } else if ((al_bool((head(xs) === null)) === null)) {
+  } else if (stringp(head(xs))) {
     return true;
   } else {
     return xaUqAnyNonnullP(tail(xs));
@@ -1280,9 +1291,9 @@ function xaUqEvalForm(hn, args, borrowP, env, dead, uid, kstk, state) {
     return xaUqCont(sym("shared"), dead, uid, kstk, state);
   } else if ((al_equal(hn, "catch-return") || al_equal(hn, "return-val") || al_equal(hn, "values"))) {
     if (al_equal(hn, "return-val")) {
-      return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-err")], kstk), state);
+      return xaUqEvalFnArgs(args, 0n, null, hn, env, dead, uid, cons([sym("ret-err")], kstk), state);
     } else {
-      return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("drop-shared"), env], kstk), state);
+      return xaUqEvalFnArgs(args, 0n, null, hn, env, dead, uid, cons([sym("drop-shared"), env], kstk), state);
     }
   } else {
     return xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state);
@@ -1407,29 +1418,34 @@ function xaUqEvalSetq(args, env, dead, uid, kstk, state) {
       const hit = xaAvlGet(vn, xaUqEnvVars(env));
       if (((xaUqEnvAdepth(env) > 0n) && ((hit === null) || (nth(2n, tail(hit)) < xaUqEnvAdepth(env))))) {
         throw new Error("with-arena forbids mutating outer/global state");
+      } else if (((!(hit === null)) && al_truthy(xaBorSlotP(nth(0n, tail(hit)))))) {
+        return xaBorErrSlot(vn, nth(0n, tail(hit)), "be assigned");
       } else if (((!(hit === null)) && (!(nth(0n, tail(hit)) === null)))) {
         throw new Error(("Uniqueness error: cannot assign to unique variable " + vn));
       } else if (pairp(tail(args))) {
-        return xaUqEval(nth(1n, args), null, env, dead, uid, cons([sym("drop-shared"), env], kstk), state);
+        return xaUqEval(nth(1n, args), null, env, dead, uid, cons([sym("drop-shared"), env, sym("setq")], kstk), state);
       } else {
         return xaUqCont(sym("shared"), dead, uid, kstk, state);
       }
     } else if (pairp(tail(args))) {
-      return xaUqEval(nth(1n, args), null, env, dead, uid, cons([sym("drop-shared"), env], kstk), state);
+      return xaUqEval(nth(1n, args), null, env, dead, uid, cons([sym("drop-shared"), env, sym("setq")], kstk), state);
     } else {
       return xaUqCont(sym("shared"), dead, uid, kstk, state);
     }
   }
 }
 
-/** Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`. */
+/**
+ * Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`;
+ * a bare symbol lent to a `&` borrow slot is read in borrow mode, so a lent `!T` variable stays owned.
+ */
 function xaUqEvalFnArgs(args, idx, pu, fname, env, dead, uid, kstk, state) {
   if ((args === null)) {
     return xaUqCont(sym("shared"), dead, uid, kstk, state);
   } else {
     const pt = ((pu === null) ? null : head(pu));
     const rpu = ((pu === null) ? null : tail(pu));
-    return xaUqEval(head(args), null, env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1n), rpu, fname, env], kstk), state);
+    return xaUqEval(head(args), (al_truthy(xaBorSlotP(pt)) ? symbolp(head(args)) : null), env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1n), rpu, fname, env], kstk), state);
   }
 }
 
@@ -1489,15 +1505,15 @@ function xaUqEvalRoArgs(args, env, dead, uid, kstk, state) {
  */
 function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
   if (al_equal(hn, "__xa_par_vec")) {
-    return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state);
+    return xaUqEvalFnArgs(args, 0n, null, hn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state);
   } else if (al_equal(hn, "__xa_par_ref")) {
     if (al_equal(xaListLen(args), 2n)) {
       return xaUqEvalRoArgs(args, env, dead, uid, kstk, state);
     } else {
-      return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-shared")], kstk), state);
+      return xaUqEvalFnArgs(args, 0n, null, hn, env, dead, uid, cons([sym("ret-shared")], kstk), state);
     }
   } else if ((al_equal(hn, "__xa_par_run") || al_equal(hn, "__xa_future"))) {
-    return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-shared")], kstk), state);
+    return xaUqEvalFnArgs(args, 0n, null, hn, env, dead, uid, cons([sym("ret-shared")], kstk), state);
   } else {
     const isBi = xaBiAliasP(hn);
     const bhn = (al_truthy(isBi) ? xaBiName(hn) : hn);
@@ -1505,7 +1521,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
     const funs = nth(0n, state);
     if (((isBi === null) && (!(xaSbHasP(hn, vars) === null)))) {
       const _chk = xaUqSymReadableEnt(hn, null, env, dead);
-      return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-shared")], kstk), state);
+      return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-shared")], kstk), state);
     } else {
       const stypes = xaNthSafe(4n, state);
       if (((al_equal(bhn, "map-get-or") || al_equal(bhn, "get-or") || al_equal(bhn, "vec-get-or")) &&
@@ -1534,15 +1550,17 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
           const uhit = xaUqUtblGet(hn, utbl);
           const pu = (((uhit === null) || (tail(uhit) === null)) ? null : head(tail(uhit)));
           const ru = (((uhit === null) || (tail(uhit) === null)) ? null : tail(tail(uhit)));
-          return xaUqEvalFnArgs(args, 0n, pu, hn, env, dead, uid, cons([sym("ret-fn"), ru], kstk), state);
+          const bs = xaBorCollectLent(args, pu, env, null);
+          const k1 = cons([sym("ret-fn"), ru], kstk);
+          return xaUqEvalFnArgs(args, 0n, pu, hn, env, dead, uid, ((bs === null) ? k1 : cons([sym("chk-borrows"), bs], k1)), state);
         } else {
           const argc = xaListLen(args);
           if ((al_equal(bhn, "error") || al_equal(bhn, "__xa_contract_fail"))) {
-            return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-err")], kstk), state);
+            return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-err")], kstk), state);
           } else if ((al_equal(argc, 2n) && al_equal(bhn, "vec-make"))) {
-            return xaUqEvalFnArgs([head(args)], 0n, null, null, env, dead, uid, cons([sym("vmk-init"), nth(1n, args), env], kstk), state);
+            return xaUqEvalFnArgs([head(args)], 0n, null, bhn, env, dead, uid, cons([sym("vmk-init"), nth(1n, args), env], kstk), state);
           } else if (al_truthy(xaUqApplyVecP(bhn, args, env, state))) {
-            return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state);
+            return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state);
           } else if (((al_equal(argc, 1n) && al_truthy(xaUqRo1argP(bhn))) ||
             (al_equal(argc, 2n) && al_truthy(xaUqRo2argP(bhn))) ||
             (al_equal(argc, 3n) &&
@@ -1563,7 +1581,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
                 if (al_truthy(xaUqFreshRoP(bhn, argc))) {
                   return xaUqEvalRoArgs(args, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state);
                 } else {
-                  return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state);
+                  return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state);
                 }
               } else {
                 const _qchk = (
@@ -1571,7 +1589,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
                     ? xaUqChkQuoteFn(head(args), env, state)
                     : true
                 );
-                return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-shared")], kstk), state);
+                return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-shared")], kstk), state);
               }
             }
           }
@@ -1676,6 +1694,8 @@ function xaUqContVmk(kind, fr, val, dead, uid, rem, state) {
     const c = xaUqConsumeAny(val, nth(2n, fr), dead, nth(3n, state));
     const plain = xaUqPlainFreshCallP(nth(1n, fr), nth(2n, fr), state);
     return xaUqEval(nth(1n, fr), null, nth(2n, fr), tail(c), uid, cons([sym("vmk-chk"), nth(2n, fr), plain], rem), state);
+  } else if (al_truthy(xaBorValP(val))) {
+    return xaBorErr(val, "be stored in vec-make");
   } else if ((pairp(val) &&
     (al_eq(head(val), sym("uvar")) || (al_eq(head(val), sym("ufresh")) && (nth(2n, fr) === null))))) {
     throw new Error(("Uniqueness error: vec-make cannot replicate unique value !" + (al_str(nth(1n, val)) + " into every slot")));
@@ -1694,10 +1714,11 @@ function xaUqEvalUpd(hn, args, argc, tidx, env, dead, uid, kstk, state) {
   if (symbolp(targ)) {
     const _fchk = xaUqChkFnVal(targ, env, state);
     const _alive = xaUqSymReadableEnt(al_str(targ), null, env, dead);
+    const _bchk = (al_truthy(xaBorValP(_alive)) ? xaBorErr(_alive, ("be updated by " + hn)) : true);
     if (al_equal(hn, "f64-vec-axpy")) {
       return xaUqEval(nth(0n, args), null, env, dead, uid, cons([sym("upd-sym-axpy"), targ, nth(1n, args), env], kstk), state);
     } else {
-      return xaUqEvalFnArgs(tail(args), 0n, null, null, env, dead, uid, cons([sym("upd-sym-finish"), hn, targ, env], kstk), state);
+      return xaUqEvalFnArgs(tail(args), 0n, null, hn, env, dead, uid, cons([sym("upd-sym-finish"), hn, targ, env], kstk), state);
     }
   } else if (al_equal(hn, "f64-vec-axpy")) {
     return xaUqEval(nth(0n, args), null, env, dead, uid, cons([sym("upd-cmpd-axpy"), nth(1n, args), nth(2n, args), env], kstk), state);
@@ -1723,6 +1744,11 @@ function xaUqCont(val, dead, uid, kstk, state) {
     } else if (al_eq(kind, sym("uniq-cast"))) {
       const ubase = nth(1n, fr);
       const msg = ("Uniqueness error: non-unique value bound to !" + ubase);
+      const _bchk = (
+        al_truthy(xaBorValP(val))
+          ? xaBorErr(val, ("be bound to the unique binder " + xaBorCastBinder(rem)))
+          : true
+      );
       const c = xaUqConsumeToUniq(val, ubase, msg, nth(2n, fr), dead);
       return xaUqCont(head(c), tail(c), uid, rem, state);
     } else if (al_eq(kind, sym("let-bnd"))) {
@@ -1736,7 +1762,7 @@ function xaUqCont(val, dead, uid, kstk, state) {
       const rhs = nth(1n, b0);
       const isuniq = (pairp(rhs) && (symbolp(head(rhs)) && al_equal(al_str(head(rhs)), "__xa_uniq")));
       const ubase = (al_truthy(isuniq) ? head(tail(rhs)) : null);
-      const ndone = cons([vn, ubase], done);
+      const ndone = cons([vn, (al_truthy(xaBorValP(val)) ? xaBorAliasSlot(val) : ubase)], done);
       if ((btodo === null)) {
         const pr = xaUqBindLetList(reverse(ndone), xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid);
         return xaUqEvalSeq(body, xaUqEnvSetVars(env, head(pr)), tail(c), tail(pr), rem, state);
@@ -1757,14 +1783,30 @@ function xaUqCont(val, dead, uid, kstk, state) {
           ? head(tail(rhs))
           : null
       );
-      const ent = [ubase, xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid];
+      const ent = [
+        (al_truthy(xaBorValP(val)) ? xaBorAliasSlot(val) : ubase),
+        xaUqEnvLdepth(env),
+        xaUqEnvAdepth(env),
+        uid
+      ];
       const nenv = xaUqEnvSetVars(env, xaAvlPut(vn, ent, xaUqEnvVars(env)));
       return xaUqEvalLetstar(btodo, body, nenv, tail(c), (uid + 1n), rem, state);
     } else if (al_eq(kind, sym("mvlet"))) {
       const env = nth(3n, fr);
       const c = xaUqConsumeAny(val, env, dead, nth(3n, state));
       const pnames = xaPureParamNames(nth(1n, fr), null);
-      const pr = xaUqBindSharedList(pnames, xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid);
+      const pr = (
+        al_truthy(xaBorValP(val))
+          ? xaBorBindAliasList(
+            pnames,
+            xaUqEnvVars(env),
+            xaUqEnvLdepth(env),
+            xaUqEnvAdepth(env),
+            uid,
+            xaBorAliasSlot(val)
+          )
+          : xaUqBindSharedList(pnames, xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid)
+      );
       return xaUqEvalSeq(nth(2n, fr), xaUqEnvSetVars(env, head(pr)), tail(c), tail(pr), rem, state);
     } else if (al_eq(kind, sym("lambda-done"))) {
       return xaUqCont(sym("shared"), dead, uid, rem, state);
@@ -1774,7 +1816,7 @@ function xaUqCont(val, dead, uid, kstk, state) {
       return xaUqEvalSeq(nth(1n, fr), wenv, tail(c), uid, cons([sym("drop-shared"), wenv], rem), state);
     } else if (al_eq(kind, sym("drop-shared"))) {
       const c = xaUqConsumeAny(val, nth(1n, fr), dead, nth(3n, state));
-      return xaUqCont(sym("shared"), tail(c), uid, rem, state);
+      return xaUqCont(xaBorDrop(val, xaNthSafe(2n, fr)), tail(c), uid, rem, state);
     } else {
       return xaUqCont2(kind, fr, val, dead, uid, rem, state);
     }
@@ -1821,7 +1863,7 @@ function xaUqCont2(kind, fr, val, dead, uid, rem, state) {
       return xaUqEvalSeq(tail(cl), env, ntdead, uid, cons([sym("cond-arm"), rest, isdef, ntdead, rootuids, accdead, accval, env], rem), state);
     } else {
       const naccdead = ((accdead === null) ? ntdead : xaUqDeadJoin(tail(ntdead), rootuids, accdead));
-      const naccval = ((accdead === null) ? sym("shared") : xaUqJoinVals(accval, sym("shared")));
+      const naccval = ((accdead === null) ? xaBorTv(val) : xaUqJoinVals(accval, xaBorTv(val)));
       return xaUqEvalCond(rest, env, ntdead, rootuids, naccdead, naccval, uid, rem, state);
     }
   } else if (al_eq(kind, sym("cond-arm"))) {
@@ -1870,10 +1912,11 @@ function xaUqCont3(kind, fr, val, dead, uid, rem, state) {
     const borrowP = nth(3n, fr);
     const env = nth(4n, fr);
     const c = (al_truthy(isand) ? cons(val, dead) : xaUqConsumeAny(val, env, dead, nth(3n, state)));
+    const rem2 = (((isand === null) && al_truthy(xaBorValP(val))) ? cons([sym("bor-join"), val], rem) : rem);
     if ((tail(rest) === null)) {
-      return xaUqEval(head(rest), borrowP, env, tail(c), uid, (al_truthy(borrowP) ? rem : cons([sym("drop-shared"), env], rem)), state);
+      return xaUqEval(head(rest), borrowP, env, tail(c), uid, (al_truthy(borrowP) ? rem2 : cons([sym("drop-shared"), env, sym("andor")], rem2)), state);
     } else {
-      return xaUqEvalAndor(isand, rest, borrowP, env, tail(c), uid, rem, state);
+      return xaUqEvalAndor(isand, rest, borrowP, env, tail(c), uid, rem2, state);
     }
   } else if (al_eq(kind, sym("call-arg"))) {
     const pt = nth(1n, fr);
@@ -1882,8 +1925,9 @@ function xaUqCont3(kind, fr, val, dead, uid, rem, state) {
     const rpu = nth(4n, fr);
     const fname = nth(5n, fr);
     const env = nth(6n, fr);
+    const _bchk = (al_truthy(xaBorValP(val)) ? xaBorCallArg(val, pt, idx, fname) : true);
     const c = (
-      (pt === null)
+      ((pt === null) || al_truthy(xaBorSlotP(pt)))
         ? xaUqConsumeAny(val, env, dead, nth(3n, state))
         : (() => {
           const emsg = (
@@ -1906,11 +1950,14 @@ function xaUqCont3(kind, fr, val, dead, uid, rem, state) {
   } else if (al_eq(kind, sym("ro-upd-target"))) {
     return xaUqEval(nth(1n, fr), null, nth(2n, fr), dead, uid, rem, state);
   } else if (al_eq(kind, sym("ro-upd-done"))) {
+    const _bchk = (al_truthy(xaBorValP(val)) ? xaBorErr(val, ("be updated by " + nth(3n, fr))) : true);
     const c = xaUqConsumeAny(val, nth(1n, fr), dead, nth(3n, state));
     const wasu = (pairp(head(c)) && al_eq(head(head(c)), sym("ufresh")));
     return xaUqCont((al_truthy(wasu) ? [sym("ufresh"), nth(2n, fr)] : sym("shared")), tail(c), uid, rem, state);
   } else if (al_eq(kind, sym("ret-shared"))) {
     return xaUqCont(sym("shared"), dead, uid, rem, state);
+  } else if (al_eq(kind, sym("bor-join"))) {
+    return xaUqCont(xaUqJoinVals(nth(1n, fr), val), dead, uid, rem, state);
   } else if (al_eq(kind, sym("ret-err"))) {
     return xaUqCont(sym("err"), dead, uid, rem, state);
   } else if (al_eq(kind, sym("ret-fresh"))) {
@@ -1969,15 +2016,17 @@ function xaUqCont4(kind, fr, val, dead, uid, rem, state) {
     return xaUqEval(nth(1n, fr), null, env, tail(c), uid, ((bs === null) ? k3 : cons([sym("chk-borrows"), bs], k3)), state);
   } else if (al_eq(kind, sym("upd-cmpd-axpy3"))) {
     const c = xaUqConsumeAny(val, nth(1n, fr), dead, nth(3n, state));
+    const _bchk = (al_truthy(xaBorValP(val)) ? xaBorErr(val, "be updated by f64-vec-axpy") : true);
     return xaUqCont([sym("ufresh"), "f64-vec"], tail(c), uid, rem, state);
   } else if (al_eq(kind, sym("upd-cmpd-target"))) {
     const hn = nth(1n, fr);
     const rest = nth(2n, fr);
     const env = nth(3n, fr);
+    const _bchk = (al_truthy(xaBorValP(val)) ? xaBorErr(val, ("be updated by " + hn)) : true);
     const c = xaUqConsumeAny(val, env, dead, nth(3n, state));
     const v0 = head(c);
     const resbase = ((pairp(v0) && al_eq(head(v0), sym("ufresh"))) ? xaUqUpdResultBase(hn, nth(1n, v0)) : null);
-    return xaUqEvalFnArgs(rest, 0n, null, null, env, tail(c), uid, cons([sym("upd-cmpd-done"), resbase], rem), state);
+    return xaUqEvalFnArgs(rest, 0n, null, hn, env, tail(c), uid, cons([sym("upd-cmpd-done"), resbase], rem), state);
   } else if ((al_eq(kind, sym("vmk-init")) || al_eq(kind, sym("vmk-chk")))) {
     return xaUqContVmk(kind, fr, val, dead, uid, rem, state);
   } else {
@@ -2164,9 +2213,10 @@ function xaUqCheckFunsFast(names, funs, utbl, globs, stypes, sawHasu, hasuMap, u
       if ((need === null)) {
         return xaUqCheckFunsFast(tail(names), funs, utbl, globs, stypes, sawHasu, hasuMap, upset);
       } else {
-        const bp = xaUqBindParams(params, pu, null, 1n);
+        const bp = xaUqBindParams(params, xaBorEnvPu(pu, fn, null), null, 1n);
         const env0 = [head(bp), 0n, 0n, 0n];
         const res = xaUqEvalSeq(body, env0, cons(null, null), tail(bp), null, [funs, utbl, globs, fn, stypes]);
+        const _bret = (al_truthy(xaBorValP(nth(0n, res))) ? xaBorErr(nth(0n, res), "be returned") : true);
         const _rchk = (
           (ru === null)
             ? true
@@ -2289,7 +2339,8 @@ function xaUqBuildTbl(funs, utbl, globs) {
   if (((globs === null) || al_truthy(xaSbHasP(" ?no_xu", utbl)))) {
     return utbl;
   } else {
-    return xaUqBuildTblLoop(mapKeys(globs), globs, funs, utbl);
+    const ks = mapKeys(globs);
+    return xaBorBuildExt(ks, globs, funs, utbl, xaUqBuildTblLoop(ks, globs, funs, utbl));
   }
 }
 

@@ -318,12 +318,13 @@ xa_xao_fmt_user_text_end(Ute, Acc) ->
         false -> al_cons(xa_cat3("USER_TEXT_END ", al_str(Ute), "\n"), Acc)
     end.
 
-%% Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata.
+%% Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. Only
+%% `!` slots (base strings) count: a `(bor . base)` borrow slot is published by `xa-bor-mask` instead.
 xa_xao_pu_mask(Pu, Idx, Acc) ->
     case (Pu =:= nil orelse Pu =:= []) of
         true -> Acc;
         false ->
-            Nacc = case ((Idx < 60) andalso (not al_null(al_car(Pu)))) of
+            Nacc = case ((Idx < 60) andalso is_list(al_car(Pu))) of
                 true -> (Acc bor al_wrap((1 bsl (Idx band 63))));
                 false -> Acc
             end,
@@ -573,14 +574,17 @@ xa_xao_format(Objid, Initsym, Tres, Gres, Mres, Cres, Expnames, Mod, UserTextEnd
     _Th1 = A13d,
     _Th2 = xa_xao_fmt_uniq_exports(Pubs, xa_cmod_utbl(Mod), _Th1),
     _Th3 = xa_xao_fmt_uniq_checked(Mod, _Th2),
-    _Th4 = xa_trmp_fmt_cap_gid(Pubs, Mod, Objid, _Th3),
-    _Th5 = xa_xao_fmt_cap_checked(Mod, _Th4),
-    _Th6 = xa_xao_fmt_glob_flag(Mod, " ?xe ", "EFF_ESCAPE 1\n", _Th5),
-    _Th7 = xa_xao_fmt_glob_flag(Mod, " ?xi ", "PURE_IND_CALL 1\n", _Th6),
-    _Th8 = al_cons("END\n", _Th7),
-    xa_join_rev(_Th8).
+    _Th4 = xa_bor_fmt_xao(Pubs, Mod, _Th3),
+    _Th5 = xa_trmp_fmt_cap_gid(Pubs, Mod, Objid, _Th4),
+    _Th6 = xa_xao_fmt_cap_checked(Mod, _Th5),
+    _Th7 = xa_xao_fmt_glob_flag(Mod, " ?xe ", "EFF_ESCAPE 1\n", _Th6),
+    _Th8 = xa_xao_fmt_glob_flag(Mod, " ?xi ", "PURE_IND_CALL 1\n", _Th7),
+    _Th9 = al_cons("END\n", _Th8),
+    xa_join_rev(_Th9).
 
 %% Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
+%% An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
+%% mask is recorded under ` ?xb <name>` (cmask may then be 0).
 xa_xao_seed_externs(Extlist, Mod) ->
     case (Extlist =:= nil orelse Extlist =:= []) of
         true -> Mod;
@@ -600,12 +604,24 @@ xa_xao_seed_externs(Extlist, Mod) ->
                 true -> al_car(Rest);
                 false -> Rest
             end,
-            Cmask0 = case (is_list(Rest) andalso Rest =/= []) of
+            Crest = case (is_list(Rest) andalso Rest =/= []) of
                 true -> al_cdr(Rest);
                 false -> 0
             end,
+            Cmask0 = case (is_list(Crest) andalso Crest =/= []) of
+                true -> al_car(Crest);
+                false -> Crest
+            end,
             Cmask = case is_number(Cmask0) of
                 true -> Cmask0;
+                false -> 0
+            end,
+            Bmask0 = case (is_list(Crest) andalso Crest =/= []) of
+                true -> al_cdr(Crest);
+                false -> 0
+            end,
+            Bmask = case is_number(Bmask0) of
+                true -> Bmask0;
                 false -> 0
             end,
             Nm = xa_xao_ext_name(Sym),
@@ -618,7 +634,11 @@ xa_xao_seed_externs(Extlist, Mod) ->
                         true -> xa_sb_put((" ?xu " ++ Nm), Umask, xa_cmod_xcmglobs(Mod));
                         false -> xa_cmod_xcmglobs(Mod)
                     end,
-                    Nglobs = xa_sb_put((" ?xc " ++ Nm), Cmask, Nglobs0),
+                    Nglobs1 = xa_sb_put((" ?xc " ++ Nm), Cmask, Nglobs0),
+                    Nglobs = case ((Ar > 0) andalso (Bmask > 0)) of
+                        true -> xa_sb_put((" ?xb " ++ Nm), Bmask, Nglobs1);
+                        false -> Nglobs1
+                    end,
                     Mod2 = xa_cmod_upd(Mod, ':funs', Nfuns, ':globs', Nglobs),
                     xa_xao_seed_externs(al_cdr(Extlist), Mod2)
             end
@@ -1384,6 +1404,9 @@ xa_xao7_format(Objid, Initsym, IsRt, Tres, Gres, Mres, Cres, Expnames, Mod, IsA6
     UcBin = xa_xao6_pack_u64_map(xa_xao6_collect_uchk(Mod)),
     CeBin = xa_xao6_pack_u64_map(xa_trmp_cexp_gid(Pubs, Mod, Objid)),
     CcBin = xa_xao6_pack_u64_map(xa_xao6_collect_cchk(Mod)),
+    BeBin = xa_xao6_pack_u64_map(xa_xao6_pairs_to_map(xa_bor_collect_bexp(Pubs, xa_cmod_utbl(Mod), nil), #{})),
+    BcBin = xa_xao6_pack_u64_map(xa_xao6_pairs_to_map(xa_bor_mod_bchk(Mod), #{})),
+    Is8 = ((al_len(BeBin) > 0) orelse (al_len(BcBin) > 0)),
     EffEsc = xa_xao6_glob_flag_p(Mod, " ?xe "),
     PureInd = xa_xao6_glob_flag_p(Mod, " ?xi "),
     InitS = case al_truthy(Initsym) of
@@ -1408,7 +1431,10 @@ end bor case al_truthy(IsA64) of
 end)))),
     bytes_concat(
         [
-            "XAO7",
+            case al_truthy(Is8) of
+                true -> "XAO8";
+                false -> "XAO7"
+            end,
             bytes_u32(Flags),
             bytes_u32(al_len(Objid)),
             bytes_u32(al_len(InitS)),
@@ -1430,6 +1456,10 @@ end)))),
             bytes_u32(al_len(CeBin)),
             bytes_u32(al_len(CcBin)),
             bytes_u32(al_len(BtBin)),
+            case al_truthy(Is8) of
+                true -> bytes_concat([bytes_u32(al_len(BeBin)), bytes_u32(al_len(BcBin))]);
+                false -> ""
+            end,
             bytes_u32(UteU32),
             Objid,
             InitS,
@@ -1450,7 +1480,9 @@ end)))),
             UcBin,
             CeBin,
             CcBin,
-            BtBin
+            BtBin,
+            BeBin,
+            BcBin
         ]
     ).
 
@@ -2176,7 +2208,12 @@ xa_xao_chk_extalist(Xs) ->
                         false -> case ((is_list(V) andalso V =/= []) andalso is_number(al_car(V))) of
                             true -> R = al_cdr(V),
                             (is_number(R) orelse
-                                ((is_list(R) andalso R =/= []) andalso is_number(al_car(R)) andalso is_number(al_cdr(R))));
+                                ((is_list(R) andalso R =/= []) andalso is_number(al_car(R)) andalso is_number(al_cdr(R))) orelse
+                                ((is_list(R) andalso R =/= []) andalso
+                                    is_number(al_car(R)) andalso
+                                    al_pairp(al_cdr(R)) andalso
+                                    is_number(al_car(al_cdr(R))) andalso
+                                    is_number(al_cdr(al_cdr(R)))));
                             false -> nil
                         end
                     end,
@@ -2398,12 +2435,13 @@ xa_xao_format_a64(Objid, Initsym, Tres, Gres, Mres, Cres, Expnames, Mod, UserTex
     _Th1 = A13d,
     _Th2 = xa_xao_fmt_uniq_exports(Pubs, xa_cmod_utbl(Mod), _Th1),
     _Th3 = xa_xao_fmt_uniq_checked(Mod, _Th2),
-    _Th4 = xa_trmp_fmt_cap_gid(Pubs, Mod, Objid, _Th3),
-    _Th5 = xa_xao_fmt_cap_checked(Mod, _Th4),
-    _Th6 = xa_xao_fmt_glob_flag(Mod, " ?xe ", "EFF_ESCAPE 1\n", _Th5),
-    _Th7 = xa_xao_fmt_glob_flag(Mod, " ?xi ", "PURE_IND_CALL 1\n", _Th6),
-    _Th8 = al_cons("END\n", _Th7),
-    xa_join_rev(_Th8).
+    _Th4 = xa_bor_fmt_xao(Pubs, Mod, _Th3),
+    _Th5 = xa_trmp_fmt_cap_gid(Pubs, Mod, Objid, _Th4),
+    _Th6 = xa_xao_fmt_cap_checked(Mod, _Th5),
+    _Th7 = xa_xao_fmt_glob_flag(Mod, " ?xe ", "EFF_ESCAPE 1\n", _Th6),
+    _Th8 = xa_xao_fmt_glob_flag(Mod, " ?xi ", "PURE_IND_CALL 1\n", _Th7),
+    _Th9 = al_cons("END\n", _Th8),
+    xa_join_rev(_Th9).
 
 %% Extract the declared return counts (including single-value `-> T`) from sibling `xif-sig` interface stubs (expanding
 %% `alias-metas` first) so AIR lowering knows extern arities; a stub without `->` records nothing (its count stays unknown).

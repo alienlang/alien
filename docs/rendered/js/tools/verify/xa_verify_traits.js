@@ -4241,6 +4241,6 @@ function xanVerifyForms(rawForms) {
 /** Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification. */
 /** @param {string} src @returns {XanRespair} */
 function xanVerifySource(src) {
-  return xanLetOk(forms(xanParseLisp(src))(), xanVerifyForms(forms));
+  return xanLetOk(forms(xanParseLisp(src))(), xanVerifyForms(xanT18cEraseForms(forms, null)));
 }
 

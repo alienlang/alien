@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T18 C1: a unique record lent to a (&record ...) reader and updated in place afterwards.
+
+;; Reads two fields of a lent record.
+(def- rd ((r (&record (:a i64) (:b str)))) -> i64 (fx+ (get r ':a) (len (get r ':b))))
+
+;; Lends, updates, lends again.
+(def main ()
+  (let* (((r (!record (:a i64) (:b str))) (map ':a 4 ':b "xy"))
+         (x (rd r))
+         ((r2 (!record (:a i64) (:b str))) (put r ':a 10)))
+    (list x (rd r2))))

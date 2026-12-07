@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C2: an ADT `match` join whose arm returns a shared vector is not unique, so binding it to a `!T` name is
+;; rejected rather than lowered as an in-place producer.
+(data Sh (Circ i64) (Sq i64))
+(def- f ((v !i64-vec) (s i64-vec) (sh Sh)) -> i64
+  (let (((w !i64-vec) (match sh ((Circ r) v) ((Sq a) s))))
+    (i64-vec-ref (i64-vec-set w 0 9) 0)))
+(def main () (f (i64-vec-make 2 0) (i64-vec-make 2 1) (Sq 3)))

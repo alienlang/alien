@@ -2565,6 +2565,8 @@ pub fn xa_strict_check_raw_type_loop(stk: Val, st0: Val, ctx: Val, what: Val) ->
         let rem = tail(stk);
         if t0.is_none() {
             xa_strict_check_raw_type_loop(rem, st0, ctx, what)
+        } else if al_truthy(&(xa_bor_type_p(t0))) {
+            xa_strict_check_raw_type_loop(cons(xa_bor_erase(t0), rem), st0, ctx, what)
         } else if (!xa_eff_token_name(t0).is_none()) {
             xa_strict_check_raw_type_loop(rem, st0, ctx, what)
         } else if symbolp(t0) {
