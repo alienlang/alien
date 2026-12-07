@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar C: shadowing len prevents treating it as a length expression, and
+;; user-defined vec-append shadows the builtin cleanly.
+(def vec-append ((a i64) (b i64)) -> i64 (+ a b))
+
+(def (shadow-len N) ((v (vec i64 N))) -> (vec i64)
+  (let ((len (lambda ((x (vec i64 N))) -> i64 2)))
+    (vec-make (len v) 0)))
+
+(def main () -> i64
+  (+ (vec-append 10 20) (len (shadow-len (vec 1 2 3 4 5)))))

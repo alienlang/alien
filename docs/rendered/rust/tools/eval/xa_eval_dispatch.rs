@@ -108,6 +108,8 @@ fn xae_dispatch_pure_tail(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_xa_std_parse_lisp_try(arg_vals, genv)
     } else if __xar_case_k == sym("futurep") {
         xae_b_futurep(arg_vals, genv)
+    } else if __xar_case_k == sym("vec-append") || __xar_case_k == sym("vec-push") || __xar_case_k == sym("vec-sub") || __xar_case_k == sym("vec-take") || __xar_case_k == sym("vec-drop") || __xar_case_k == sym("vec-tail") {
+        xae_t21_dispatch(bname, arg_vals, genv)
     } else if __xar_case_k == sym("ffi-null-ptr") {
         xae_arity0(arg_vals, "ffi-null-ptr");
         0
@@ -996,7 +998,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("sys-fd-write-bytes")
     ]);
     vec![
-        xae_word_reg_builtins(m2),
+        xae_t21_reg_builtins(xae_word_reg_builtins(m2)),
         0,
         HashMap::new(),
         HashMap::new(),

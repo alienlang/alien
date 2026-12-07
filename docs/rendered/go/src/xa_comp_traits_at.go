@@ -1730,7 +1730,7 @@ func xaTrmpValidBindsP(bs any) any {
 	}
 }
 
-// Tests whether an interface record is a well-formed meta2 record or the Wave-T15 feature marker.
+// Tests whether an interface record is a well-formed meta2 record or an accepted XIF1 feature marker.
 func xaTrmpValidMetaP(m any) any {
 	h := stringDowncase(alStr(alHead(m)))
 	if alEqual(h, "__xa_trait_meta2") {
@@ -1741,7 +1741,7 @@ func xaTrmpValidMetaP(m any) any {
 		return alAnd(
 			xaProperListP(m),
 			func() any {
-				return alAnd(alEqual(xaListLen(m), 2), func() any { return xaStrIn(nth(1, m), "t15", "t18") })
+				return alAnd(alEqual(xaListLen(m), 2), func() any { return xaStrIn(nth(1, m), "t15", "t18", "t21") })
 			},
 		)
 	} else {

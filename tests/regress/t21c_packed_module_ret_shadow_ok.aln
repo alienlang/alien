@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Module qualification cannot rewrite a packed return length variable as a function name.
+(module ops
+  (export enlarge)
+  (def- n () -> i64 9)
+  (def (enlarge N) ((v (f64-vec N))) -> (f64-vec (+ N 1))
+    (vec-push v 3.0)))
+
+(import ops :as v)
+
+(def main () -> i64
+  (let (((x (f64-vec 3)) (v/enlarge (f64-vec-make 2 0.0))))
+    (len x)))

@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -1075,10 +1076,13 @@ function xalT12VlenSlotOkP(n, tmap) {
   return (
     (!(xalVecLenLitP(n) === null))
       ? true
-      : (
-        al_truthy(xalT12LenSymP(n))
-          ? ((!(tmap === null)) ? (tmap.has(n) ? xalTmapEntryIsZeroP((tmap.get(n) ?? null)) : null) : null)
-          : null
+      : al_or(
+        (
+          al_truthy(xalT12LenSymP(n))
+            ? ((!(tmap === null)) ? (tmap.has(n) ? xalTmapEntryIsZeroP((tmap.get(n) ?? null)) : null) : null)
+            : null
+        ),
+        () => xalT21cLinSlotOkP(n, tmap)
       )
   );
 }

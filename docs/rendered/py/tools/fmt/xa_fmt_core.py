@@ -1989,30 +1989,37 @@ def xaf_is_refinement_base_sym_p(s, tmap):
                     (
                         (
                             (
-                                lambda ent:
-                                    (True if al_eq(ent, sym("nominal")) else (None if al_eq(ent, sym("nominal-param")) else al_bool(al_num_eq(al_len(al_at(ent, 0)), 0))))
-                            )(tmap.get(s))
-                            if ((not (tmap is None)) and (s in tmap))
-                            else True
+                                (
+                                    lambda ent:
+                                        (True if al_eq(ent, sym("nominal")) else (None if al_eq(ent, sym("nominal-param")) else al_bool(al_num_eq(al_len(al_at(ent, 0)), 0))))
+                                )(tmap.get(s))
+                                if ((not (tmap is None)) and (s in tmap))
+                                else True
+                            )
+                            if (not (al_equal(s, "or") or
+                                al_equal(s, "+") or
+                                al_equal(s, "-") or
+                                al_equal(s, "*") or
+                                al_truthy(xaf_is_type_ctor_head_p(s)) or
+                                al_equal(s, "quote") or
+                                al_equal(s, "quasiquote") or
+                                al_equal(s, "unquote") or
+                                al_equal(s, "unquote-splicing") or
+                                al_equal(s, "struct") or
+                                al_equal(s, "defstruct") or
+                                al_equal(s, "data") or
+                                al_equal(s, "type") or
+                                al_equal(s, "module") or
+                                al_equal(s, "import") or
+                                al_equal(s, "trait") or
+                                al_equal(s, "impl") or
+                                al_equal(s, "->") or
+                                al_equal(s, "nil") or
+                                al_equal(s, "t") or
+                                al_equal(s, "_")))
+                            else None
                         )
-                        if (not (al_equal(s, "or") or
-                            al_truthy(xaf_is_type_ctor_head_p(s)) or
-                            al_equal(s, "quote") or
-                            al_equal(s, "quasiquote") or
-                            al_equal(s, "unquote") or
-                            al_equal(s, "unquote-splicing") or
-                            al_equal(s, "struct") or
-                            al_equal(s, "defstruct") or
-                            al_equal(s, "data") or
-                            al_equal(s, "type") or
-                            al_equal(s, "module") or
-                            al_equal(s, "import") or
-                            al_equal(s, "trait") or
-                            al_equal(s, "impl") or
-                            al_equal(s, "->") or
-                            al_equal(s, "nil") or
-                            al_equal(s, "t") or
-                            al_equal(s, "_")))
+                        if (not al_num_eq(al_at(s, 0), 38))
                         else None
                     )
                     if (not al_num_eq(al_at(s, 0), 33))

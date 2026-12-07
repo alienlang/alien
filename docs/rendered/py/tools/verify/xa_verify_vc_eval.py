@@ -1591,6 +1591,8 @@ def xan_vc_eval_app_b(hd, args, alen, expr, env, st, genv, exp_k):
         al_eq(hd, sym("len")) or
         al_eq(hd, sym("length"))):
         return xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_eval_vec_op(hd, ar, None))
+    elif al_truthy(xan_t21c_vecx_op_p(hd)):
+        return xan_t21c_eval_vecx(hd, args, alen, env, st, genv, exp_k)
     elif (al_eq(hd, sym("vec-ref")) or
         al_eq(hd, sym("at")) or
         al_eq(hd, sym("vec-make")) or

@@ -1752,16 +1752,26 @@ def xae_mod_type_expr_p(expr, typs, aliases, modmap, tpset):
         elif al_equal(s, "dyn"):
             return al_bool(al_num_eq(n, 1))
         elif (al_truthy(is_bang) and al_equal(s, "vec")):
-            return (xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) if al_num_eq(n, 1) else None)
+            return (
+                xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset)
+                if al_truthy((True if al_num_eq(n, 1) else (xae_vec_len_ok_p(head(tail(args))) if al_num_eq(n, 2) else None)))
+                else None
+            )
         elif (al_truthy(is_bang) and al_equal(s, "map")):
             return (xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) if al_num_eq(n, 2) else None)
+        elif (al_truthy(is_bang) and al_truthy(xae_typed_vec_head_p(s))):
+            return (xae_vec_len_ok_p(head(args)) if al_num_eq(n, 1) else None)
         elif al_truthy(is_bang):
             return None
-        elif (al_equal(s, "list") or
-            al_equal(s, "vec") or
-            al_equal(s, "pvec") or
-            al_equal(s, "?") or
-            al_equal(s, "future")):
+        elif al_equal(s, "vec"):
+            return (
+                xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset)
+                if al_truthy((True if al_num_eq(n, 1) else (xae_vec_len_ok_p(head(tail(args))) if al_num_eq(n, 2) else None)))
+                else None
+            )
+        elif al_truthy(xae_typed_vec_head_p(s)):
+            return (xae_vec_len_ok_p(head(args)) if al_num_eq(n, 1) else None)
+        elif (al_equal(s, "list") or al_equal(s, "pvec") or al_equal(s, "?") or al_equal(s, "future")):
             return (xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) if al_num_eq(n, 1) else None)
         elif (al_equal(s, "map") or al_equal(s, "pair")):
             return (xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) if al_num_eq(n, 2) else None)

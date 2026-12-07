@@ -2863,6 +2863,7 @@ def xar_erl_call_expr(expr, env, stbl, in_seq, lvl):
         (al_equal(hn, "__xar_t15_generic"))(xar_t15_erl_render_generic(args, env, stbl, lvl)),
         (al_equal(hn, "__xar_t18b_dyn_pack"))(xar_t18b_erl_dyn_pack(args, env, stbl)),
         (al_equal(hn, "__xar_t18b_dyn_call"))(xar_t18b_erl_dyn_call(args, env, stbl)),
+        (al_equal(hn, "__xar_t21_vecop"))(xar_t21_render_erl(args, env, stbl)),
         (al_bool((not al_truthy(xar_special_head_p(hn)))) and al_bool((not (lhit is None))))(
             (
                 lambda avals0, u1:

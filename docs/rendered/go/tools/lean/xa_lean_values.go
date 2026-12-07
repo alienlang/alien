@@ -1384,6 +1384,8 @@ func xalBuiltinUnary(op any) any {
 		return "aLength"
 	case alSym("vec-len"):
 		return "aVecLen"
+	case alSym("vec-tail"):
+		return "aVecTail"
 	case alSym("map-len"):
 		return "aMapLen"
 	case alSym("len"):
@@ -1511,6 +1513,14 @@ func xalBuiltinBinary(op any) any {
 		return "aCharCodeAt"
 	case alSym("vec-ref"):
 		return "aVecRef"
+	case alSym("vec-append"):
+		return "aVecAppend"
+	case alSym("vec-push"):
+		return "aVecPush"
+	case alSym("vec-take"):
+		return "aVecTake"
+	case alSym("vec-drop"):
+		return "aVecDrop"
 	case alSym("at"):
 		return "aAt"
 	case alSym("nth"):
@@ -1562,6 +1572,8 @@ func xalBuiltinTernary(op any) any {
 		return "aMapGetOr"
 	case alSym("vec-get-or"):
 		return "aVecGetOr"
+	case alSym("vec-sub"):
+		return "aVecSub"
 	case alSym("f32-vec-set"):
 		return "aF32VecSet"
 	case alSym("i32-vec-set"):
@@ -2282,30 +2294,21 @@ func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 		} else if (alEqual(stringDowncase(alStr(hd)), "list") && (tlen == 1)) {
 			ik := xalTypeKindIn(alHead(targs), tpEnv, smap, dmap, true)
 			return []any{alSym("list"), func() any { if (ik == nil) { return alSym("aval") }; return ik }()}
-		} else if (alEqual(hs, "i64-vec") &&
-			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+		} else if (alEqual(hs, "i64-vec") && (tlen == 1) && alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			return alSym("i64vec")
-		} else if (alEqual(hs, "f64-vec") &&
-			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+		} else if (alEqual(hs, "f64-vec") && (tlen == 1) && alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			return alSym("f64vec")
-		} else if (alEqual(hs, "f32-vec") &&
-			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+		} else if (alEqual(hs, "f32-vec") && (tlen == 1) && alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			return alSym("f32vec")
-		} else if (alEqual(hs, "i32-vec") &&
-			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+		} else if (alEqual(hs, "i32-vec") && (tlen == 1) && alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			return alSym("i32vec")
-		} else if (alEqual(hs, "u8-vec") &&
-			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+		} else if (alEqual(hs, "u8-vec") && (tlen == 1) && alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			return alSym("u8vec")
 		} else if ((allowAval == nil) &&
 			alEqual(hs, "vec") &&
 			(tlen == 2) &&
-			alTruthy(xalT12LenSymP(alHead(alTail(targs))))) {
+			(alTruthy(xalT12LenSymP(alHead(alTail(targs)))) ||
+				alTruthy(xalT21cLinShapeP(alHead(alTail(targs)))))) {
 			return alSym("bvec")
 		} else if ((allowAval == nil) && alEqual(hs, "?") && (tlen == 1)) {
 			ik := xalTypeKindIn(alHead(targs), tpEnv, smap, dmap, nil)
@@ -2602,7 +2605,7 @@ func xalTypeToLeanInner(ty any, tpset any, smap any, dmap any, topP any) any {
 			}
 		} else if ((alEqual(hs, "i64-vec") || alEqual(hs, "i32-vec") || alEqual(hs, "u8-vec")) &&
 			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+			alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			if alTruthy(topP) {
 				return "List Int"
 			} else {
@@ -2610,7 +2613,7 @@ func xalTypeToLeanInner(ty any, tpset any, smap any, dmap any, topP any) any {
 			}
 		} else if ((alEqual(hs, "f32-vec") || alEqual(hs, "f64-vec")) &&
 			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+			alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			if alTruthy(topP) {
 				return "List Float"
 			} else {
@@ -2706,11 +2709,11 @@ func xalTypeDecidableEqMemo(ty any, tpset any, smap any, dmap any, depth any, me
 			return xalTypeDecidableEqMemo(alHead(targs), tpset, smap, dmap, alWrap((depth - 1)), memo)
 		} else if ((alEqual(hs, "f32-vec") || alEqual(hs, "f64-vec")) &&
 			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+			alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			return alValues(nil, memo)
 		} else if ((alEqual(hs, "i64-vec") || alEqual(hs, "i32-vec") || alEqual(hs, "u8-vec")) &&
 			(tlen == 1) &&
-			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
+			alTruthy(xalT21cLenSlotKP(alHead(targs)))) {
 			return alValues(true, memo)
 		} else if ((alEqual(hs, "vec") && ((tlen == 1) || (tlen == 2))) ||
 			((alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "pid")) && (tlen == 1)) ||
@@ -3889,6 +3892,8 @@ func xalVecKnownLenRange(vexpr any, vt any) any {
 				ml := func() any { if (alHead(ra) >= alHead(rb)) { return alHead(ra) }; return alHead(rb) }()
 				ex := func() any { if (!(alTail(ra) == nil)) { return alTail(ra) }; return alTail(rb) }()
 				return alCons(ml, ex)
+			} else if alTruthy(xalT21cVecxOpP(hd)) {
+				return xalT21cVecKnownLenRange(hd, alTail(vexpr), vt)
 			} else if (symbolp(hd) && alHas(xalVtGetMapK(vt, 14), hd)) {
 				ent := alGet(xalVtGetMapK(vt, 14), hd)
 				fnLen := alHead(ent)

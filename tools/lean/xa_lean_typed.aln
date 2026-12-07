@@ -872,6 +872,8 @@
           (let ((la (xal-expr-exact-vec-len (nth 0 args) vt tsigs))
                 (lb (xal-expr-exact-vec-len (nth 1 args) vt tsigs)))
             (if (and (not (null la)) (not (null lb)) (= la lb)) la nil)))
+         ((xal-t21c-vecx-op-p hd)
+          (xal-t21c-exact-vec-len hd args vt tsigs))
          ((or (eq hd 'progn) (eq hd 'with-arena))
           (xal-progn-exact-vec-len args vt tsigs))
          ((and (eq hd 'if) (fx= alen 3))
@@ -2176,6 +2178,8 @@
 ;; Check i64-vector operations against index, length, and element facts.
 (def- xal-typed-expr-i64-vectors (hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)
   (cond
+    ((xal-t21c-vecx-op-p hd)
+     (xal-t21c-typed-expr hd args len vt tsigs tenv nil))
     ((and (eq hd 'i64-vec-len) (fx= len 1))
      (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'i64vec)))
        (if (and (not (null r)) (xaln-tag-p r 'i64vec))

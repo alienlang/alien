@@ -762,6 +762,9 @@ def xae_eval_def_form(args, lenv, genv):
             if ((not al_num_eq(al_len(tpset), 0)) or (not al_num_eq(al_len(effset), 0)))
             else lenv
         )
+        ptypes = xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap))
+        rt = (xae_ret_marker(head(rpair), tpset, smap) if al_truthy(has_ret) else None)
+        _vlinchk = xae_t21_chk_sig_anchors(ptypes, rt)
         clo = xae_make_clo_trc(
             params,
             cbody,
@@ -771,8 +774,8 @@ def xae_eval_def_form(args, lenv, genv):
             reqs,
             ens,
             decs,
-            xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap)),
-            (xae_ret_marker(head(rpair), tpset, smap) if al_truthy(has_ret) else None),
+            ptypes,
+            rt,
             rest_idx,
             xae_caps_of_def(
                 after1,

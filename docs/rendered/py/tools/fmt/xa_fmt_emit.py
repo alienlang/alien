@@ -575,6 +575,12 @@ def xaf_emit_list_node(src, nd, col):
             return xaf_t18_emit_ty_pat(src, nd, hd_s, args, trail, col)
         elif al_eq(al_vec_get_or(nd, 6, None), sym("t18-bind-form")):
             return xaf_t18_emit_bind_form(src, nd, hd_s, hn, args, trail, col)
+        elif al_eq(al_vec_get_or(nd, 6, None), sym("t21-len")):
+            flat = xaf_t21_flat_len_node(src, nd, col)
+            if (not (flat is None)):
+                return flat
+            else:
+                return xaf_emit_list_default(src, nd, hd_s, args, trail, col)
         else:
             return xaf_emit_list_default(src, nd, hd_s, args, trail, col)
 

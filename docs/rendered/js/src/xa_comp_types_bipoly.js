@@ -980,7 +980,11 @@ function xaGtypFreshUvsCont(val, tmap, uvmap, kstk, gid) {
         return xaGtypFreshUvsEval(head(todo), tmap, uvmap, cons([9n, ndone, tail(todo), inf], rem), gid);
       }
     } else if (al_equal(kind, 10n)) {
-      return xaGtypFreshUvsCont(xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr)), tmap, uvmap, rem, gid);
+      return xaGtypFreshUvsCont((
+        (nth(2n, fr) === null)
+          ? (al_equal(nth(1n, fr), "vec") ? ["g", "vec", [val]] : nth(1n, fr))
+          : xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr))
+      ), tmap, uvmap, rem, gid);
     } else {
       return xaGtypFreshUvsCont(xaGtypMkOpt(val), tmap, uvmap, rem, gid);
     }
@@ -1080,7 +1084,11 @@ function xaGtypInstPolyCont(val, min_gid, uvmap, kstk, gid) {
         return xaGtypInstPolyEval(head(todo), min_gid, uvmap, cons([9n, ndone, tail(todo), inf], rem), gid);
       }
     } else if (al_equal(kind, 10n)) {
-      return xaGtypInstPolyCont(xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr)), min_gid, uvmap, rem, gid);
+      return xaGtypInstPolyCont((
+        (nth(2n, fr) === null)
+          ? (al_equal(nth(1n, fr), "vec") ? ["g", "vec", [val]] : nth(1n, fr))
+          : xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr))
+      ), min_gid, uvmap, rem, gid);
     } else {
       return xaGtypInstPolyCont(xaGtypMkOpt(val), min_gid, uvmap, rem, gid);
     }
@@ -1121,7 +1129,8 @@ function xaGtypInstPolyEval(tp, min_gid, uvmap, kstk, gid) {
   } else if ((pairp(tp) && al_equal(head(tp), "u"))) {
     return xaGtypInstPolyEval(nth(1n, tp), min_gid, uvmap, cons([3n, nth(2n, tp)], kstk), gid);
   } else if (al_truthy(xaGtypVnP(tp))) {
-    return xaGtypInstPolyEval(nth(2n, tp), min_gid, uvmap, cons([10n, nth(1n, tp), nth(3n, tp), xaNthSafe(4n, tp)], kstk), gid);
+    const lr = xaVluInstPolyLen(nth(3n, tp), min_gid, uvmap, gid);
+    return xaGtypInstPolyEval(nth(2n, tp), min_gid, nth(1n, lr), cons([10n, nth(1n, tp), nth(0n, lr), xaNthSafe(4n, tp)], kstk), nth(2n, lr));
   } else {
     return xaGtypInstPolyCont(tp, min_gid, uvmap, kstk, gid);
   }
@@ -1152,6 +1161,12 @@ function xaGtypHasUvGeP(stk, min_gid, subst) {
       return xaGtypHasUvGeP(cons(nth(2n, t0), xaRevPrepend(nth(1n, t0), rem)), min_gid, subst);
     } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
       return xaGtypHasUvGeP(cons(nth(1n, t0), cons(nth(2n, t0), rem)), min_gid, subst);
+    } else if (al_truthy(xaGtypVnP(t0))) {
+      if (al_truthy(xaVluLenHasUvGeP(nth(3n, t0), min_gid, subst))) {
+        return true;
+      } else {
+        return xaGtypHasUvGeP(cons(nth(2n, t0), rem), min_gid, subst);
+      }
     } else {
       return xaGtypHasUvGeP(rem, min_gid, subst);
     }
@@ -3035,7 +3050,7 @@ function xaGtypFnRefType(nm, state, dyn) {
     const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0));
     const tmap1 = head(fr);
     const gid1 = tail(fr);
-    const subst1 = head(xaGtypEffTpNoteRef(nm, xaGtypTmapNames(tmap1), tmap1, state, dyn));
+    const subst1 = xaVluNoteTmapNames(tmap1, head(xaGtypEffTpNoteRef(nm, xaGtypTmapNames(tmap1), tmap1, state, dyn)));
     const iptypes0 = xaGtypRawList(rawps, tmap1, st0, null);
     const iptypes = ((fneff === null) ? iptypes0 : xaGtypInstEffPtypes(iptypes0, fneff, null));
     const feff1 = ((fneff === null) ? feff : xaGtypEffSubstOne(feff, fneff, null, sym("erase"), null));
@@ -3202,7 +3217,7 @@ function xaGtypCallFnType(callee, ftype, arg_vals, args_orig, env, state, dyn) {
       const feff2 = ((emap === null) ? feff : xaGtypEffSubstOne(feff, evs, emap, sym("subst"), null));
       const _efok = xaGtypChkCallEffAllowed(callee, feff2, state);
       const fret2 = ((emap === null) ? fret : xaGtypRwEffEval(fret, evs, emap, sym("substt"), null));
-      return cons(xaGtypResolveEval(fret2, head(dyn2), null), dyn2);
+      return cons(xaVluWidenCallRet(xaGtypResolveEval(fret2, head(dyn2), null), cons(fret2, fps1)), dyn2);
     }
   } else if ((pairp(ft) && al_equal(head(ft), "uv"))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
@@ -3248,7 +3263,9 @@ function xaGtypCountUv(uid, stk, subst, cnt) {
     } else if ((pairp(t0) && al_equal(head(t0), "fn"))) {
       return xaGtypCountUv(uid, cons(nth(2n, t0), xaRevPrepend(nth(1n, t0), rem)), subst, cnt);
     } else if (al_truthy(xaGtypVnP(t0))) {
-      return xaGtypCountUv(uid, cons(nth(2n, t0), rem), subst, cnt);
+      return xaGtypCountUv(uid, cons(nth(2n, t0), cons(nth(3n, t0), rem)), subst, cnt);
+    } else if (al_truthy(xaVlinP(t0))) {
+      return xaGtypCountUv(uid, xaVluPushVars(nth(2n, t0), rem), subst, cnt);
     } else {
       return xaGtypCountUv(uid, rem, subst, cnt);
     }

@@ -2471,10 +2471,11 @@ func xarGoRenderPrelude(body any) any {
 			return u4
 		}
 	}()
-	if (alLen(mapKeys(u5)) == 0) {
+	t21 := xarT21GoPrelude(body)
+	if ((alLen(mapKeys(u5)) == 0) && (alLen(t21) == 0)) {
 		return ""
 	} else {
-		return alCat("// Alien semantics helpers used below\n", xarGoPreludeCode(u5), "\n")
+		return alCat("// Alien semantics helpers used below\n", xarGoPreludeCode(u5), t21, "\n")
 	}
 }
 

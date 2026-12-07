@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 171 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -386,7 +386,7 @@ export function xaGtypAbsorbDeepLoop(stk: unknown, subst: unknown, n: unknown): 
     } else if (al_equal(head(t0), "u")) {
       return xaGtypAbsorbDeepLoop(cons(nth(1n, t0), cons(nth(2n, t0), rem)), subst_2, (n + 1n));
     } else if (al_equal(head(t0), "vn")) {
-      return xaGtypAbsorbDeepLoop(cons(nth(2n, t0), rem), subst_2, (n + 1n));
+      return xaGtypAbsorbDeepLoop(cons(nth(2n, t0), rem), xaVluTxAbsorbSlot(nth(3n, t0), subst_2), (n + 1n));
     } else {
       return xaGtypAbsorbDeepLoop(rem, subst_2, (n + 1n));
     }
@@ -1796,7 +1796,7 @@ function xaGtypUnifyNilT1(t2: unknown, rem: unknown, subst: unknown, n: unknown)
   if ((al_equal(t2, "nil") || al_equal(t2, "bool") || al_equal(t2, "list"))) {
     return xaGtypUnifyLoopN(rem, subst, n);
   } else if ((pairp(t2) && al_equal(head(t2), "?"))) {
-    return xaGtypUnifyLoopN(rem, subst, n);
+    return xaGtypUnifyLoopN(rem, xaVluTxAbsorbType(nth(1n, t2), subst), n);
   } else if ((pairp(t2) &&
     (al_equal(head(t2), "g") || al_equal(head(t2), "h")) &&
     al_equal(nth(1n, t2), "list"))) {
@@ -2190,15 +2190,26 @@ export function xaGtypBotSinkLoop(stk: unknown, subst: unknown, n: unknown, seen
  * step count `n` bounds the search.
  */
 export function xaGtypUnifyOrSome(t1: unknown, ms: unknown, subst: unknown, n: unknown): unknown {
+  if ((al_truthy(subst) &&
+    (!((subst.get(" ?vltx") ?? null) === null)) &&
+    al_truthy(xaVluOrHasVnP(ms, subst)))) {
+    return xaVluOrSome(t1, ms, subst, n);
+  } else {
+    return xaGtypUnifyOrSomePlain(t1, ms, subst, n);
+  }
+}
+
+/** Plain member-by-member union matching when no active length-indexed disjunction is present. */
+export function xaGtypUnifyOrSomePlain(t1: unknown, ms: unknown, subst: unknown, n: unknown): unknown {
   if ((ms === null)) {
     return cons(null, subst);
   } else {
     const _c = xaGtypSizeChk(n, (4n * xaGtypSizeLim()));
     const r = xaGtypUnifyLoopN([cons(t1, head(ms))], subst, n);
-    if (al_truthy(head(r))) {
+    if ((al_truthy(head(r)) && al_truthy(xaVluTxTrialOkP(tail(r))))) {
       return r;
     } else {
-      return xaGtypUnifyOrSome(t1, tail(ms), subst, (n + 1n));
+      return xaGtypUnifyOrSomePlain(t1, tail(ms), subst, (n + 1n));
     }
   }
 }
@@ -2615,7 +2626,8 @@ export function xaGtypInvEqLoop(stk: unknown, subst: unknown): unknown {
           return null;
         }
       } else if (al_equal(head(a), "vn")) {
-        if ((al_equal(nth(1n, a), nth(1n, b)) && al_equal(nth(3n, a), nth(3n, b)))) {
+        if ((al_equal(nth(1n, a), nth(1n, b)) &&
+          al_equal(xaVecnDerefLen(nth(3n, a), subst), xaVecnDerefLen(nth(3n, b), subst)))) {
           return xaGtypInvEqLoop(cons(cons(nth(2n, a), nth(2n, b)), rem), subst);
         } else {
           return null;
@@ -3842,11 +3854,12 @@ export function xaGtypJoinVn(d1: unknown, d2: unknown, subst: unknown): unknown 
       } else {
         return nth(1n, d1);
       }
-    } else if (al_equal(nth(3n, d1), nth(3n, d2))) {
+    } else if (((!(xaVecnDerefLen(nth(3n, d1), subst) === null)) &&
+      al_equal(xaVecnDerefLen(nth(3n, d1), subst), xaVecnDerefLen(nth(3n, d2), subst)))) {
       return xaGtypMkVnK(
         nth(1n, d1),
         nth(2n, d1),
-        nth(3n, d1),
+        xaVecnDerefLen(nth(3n, d1), subst),
         al_or(xaNthSafe(4n, d1), () => xaNthSafe(4n, d2))
       );
     } else {

@@ -1643,6 +1643,8 @@ func xalExprExactVecLen(expr any, vt any, tsigs any) any {
 			} else {
 				return nil
 			}
+		} else if alTruthy(xalT21cVecxOpP(hd)) {
+			return xalT21cExactVecLen(hd, args, vt, tsigs)
 		} else if (alEq(hd, alSym("progn")) || alEq(hd, alSym("with-arena"))) {
 			return xalPrognExactVecLen(args, vt, tsigs)
 		} else if (alEq(hd, alSym("if")) && (alen == 3)) {
@@ -3758,7 +3760,9 @@ func xalTypedExprStruct(hd any, args any, len_2 any, vt any, tsigs any, tenv any
 // Check i64-vector operations against index, length, and element facts.
 // local
 func xalTypedExprI64Vectors(hd any, args any, len_2 any, vt any, tsigs any, tenv any, propCtx any, expectedK any, vmap any, sop any, smap any, dmap any) any {
-	if (alEq(hd, alSym("i64-vec-len")) && (len_2 == 1)) {
+	if alTruthy(xalT21cVecxOpP(hd)) {
+		return xalT21cTypedExpr(hd, args, len_2, vt, tsigs, tenv, nil)
+	} else if (alEq(hd, alSym("i64-vec-len")) && (len_2 == 1)) {
 		r := xalTypedExpr(alHead(args), vt, tsigs, tenv, nil, alSym("i64vec"))
 		if ((!(r == nil)) && alTruthy(xalnTagP(r, alSym("i64vec")))) {
 			return alCons(alSym("int"), alCat("(aI64VecLenTyped ", alTail(r), ")"))

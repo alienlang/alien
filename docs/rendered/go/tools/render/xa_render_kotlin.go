@@ -1649,6 +1649,8 @@ func xarKtRenderBuiltinExpr(expr any, env any, stbl any) string {
 		return xarT18bKtDynPack(args, env, stbl)
 	} else if alEqual(hn, "__xar_t18b_dyn_call") {
 		return xarT18bKtDynCall(args, env, stbl)
+	} else if alEqual(hn, "__xar_t21_vecop") {
+		return xarT21RenderKotlin(args, env, stbl)
 	} else if ((!alTruthy(xarGoSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
 		return xarFmtDelimPacked(
 			alCat(xarKtEnvLookup(hn, env, stbl), "("),

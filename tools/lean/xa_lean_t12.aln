@@ -541,7 +541,8 @@
 (def xal-t12-vlen-slot-ok-p ((n any) (tmap any)) -> bool
   (or (not (null (xal-vec-len-lit-p n)))
       (and (xal-t12-len-sym-p n)
-           (not (null tmap)) (has tmap n) (xal-tmap-entry-is-zero-p (get tmap n)))))
+           (not (null tmap)) (has tmap n) (xal-tmap-entry-is-zero-p (get tmap n)))
+      (xal-t21c-lin-slot-ok-p n tmap)))
 
 ;; Is this internal kind a symbol-valued one? Both plain `sym` and a closed `(symset ...)` are
 ;; `AVal` in Lean, so equality between them is ordinary AVal equality.

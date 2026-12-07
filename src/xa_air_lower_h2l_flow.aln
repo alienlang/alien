@@ -2039,10 +2039,11 @@
   (let ((m (xa-air-h2l-bce-minlen-loop (xa-air-h2l-bce-class r ml) ml 0)))
     (if (fx> m 0) m nil)))
 
-;; Record `i < len r`.
+;; Record `i < len r` and propagate through dominating H2L-local ` lin:` length relations.
 (def xa-air-h2l-bce-add-ub (i r ml)
-  (let ((cur (xa-sb-get-val (cat "B|" i) ml)))
-    (if (xa-air-h2l-bce-mem-p r cur) ml (xa-sb-put (cat "B|" i) (cons r cur) ml))))
+  (let* ((cur (xa-sb-get-val (cat "B|" i) ml))
+         (ml1 (if (xa-air-h2l-bce-mem-p r cur) ml (xa-sb-put (cat "B|" i) (cons r cur) ml))))
+    (xa-air-lin-ub-closure i r ml1)))
 
 ;; Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
 (def xa-air-h2l-bce-add-kb (i k ml)
@@ -2101,36 +2102,38 @@
     (xa-air-h2l-bce-add-ub i r ml)
     ml))
 
-;; Relational facts of branch condition `c-op` taking value `truth`: an equality of two length reads merges their
-;; classes, a length read against an index bounds the index, and a constant against an index bounds it from either side.
-;; `lenof` maps each length-read result to `(root . kind)`.
+;; Relational facts of branch condition `c-op` taking value `truth`: compound exact linear relations, equality of
+;; two length reads, length read against index, and constant against index. `lenof` maps length reads to `(root . kind)`.
 (def xa-air-h2l-bce-cond-fact (c-op truth subst valtbl blocks lenof ml)
   (let ((ins (if (eq (xa-air-v-op-tag c-op) 'var) (xa-air-h2l-vs-def-inst (xa-air-v-op-arg1 c-op) valtbl blocks) nil)))
     (if (null ins)
       ml
-      (let ((rel (xa-air-h2l-vs-rel (str (xa-air-inst-op ins))))
-            (args (xa-air-inst-args ins)))
+      (let* ((op (str (xa-air-inst-op ins)))
+             (rel (xa-air-h2l-vs-rel op))
+             (args (xa-air-inst-args ins)))
         (if (or (null rel) (not (fx= (xa-list-len args) 2)))
           ml
-          (xa-air-h2l-bce-cmp-fact rel truth (nth 0 args) (nth 1 args) subst valtbl blocks lenof ml))))))
+          (xa-air-h2l-bce-cmp-fact op rel truth (nth 0 args) (nth 1 args) subst valtbl blocks lenof ml))))))
 
 ;; Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`.
-(def xa-air-h2l-bce-cmp-fact (rel truth a b subst valtbl blocks lenof ml)
+(def xa-air-h2l-bce-cmp-fact (op rel truth a b subst valtbl blocks lenof ml)
   (let* ((la (if (eq (xa-air-v-op-tag a) 'var) (xa-sb-get-val (xa-air-v-op-arg1 a) lenof) nil))
          (lb (if (eq (xa-air-v-op-tag b) 'var) (xa-sb-get-val (xa-air-v-op-arg1 b) lenof) nil))
          (ka (if (null la) (xa-air-h2l-bce-const a valtbl blocks) nil))
-         (kb (if (null lb) (xa-air-h2l-bce-const b valtbl blocks) nil)))
+         (kb (if (null lb) (xa-air-h2l-bce-const b valtbl blocks) nil))
+         (lp (xa-air-lin-cmp-pair op a b la lb ka kb subst valtbl blocks lenof))
+         (ml1 (if (null lp) ml (xa-air-lin-cmp-fact op rel truth (car lp) (cdr lp) ml))))
     (cond
       ((and (not (null la)) (not (null lb)))
-       (if (and truth (eq rel 'eq)) (xa-air-h2l-bce-eqlen (car la) (car lb) ml) ml))
+       (if (and truth (eq rel 'eq)) (xa-air-h2l-bce-eqlen (car la) (car lb) ml1) ml1))
       ((not (null la))
-       (if (null kb) (xa-air-h2l-bce-idx-len (xa-air-h2l-vs-root b subst) (xa-air-h2l-vs-flip rel) truth (car la) ml) ml))
+       (if (null kb) (xa-air-h2l-bce-idx-len (xa-air-h2l-vs-root b subst) (xa-air-h2l-vs-flip rel) truth (car la) ml1) ml1))
       ((not (null lb))
-       (if (null ka) (xa-air-h2l-bce-idx-len (xa-air-h2l-vs-root a subst) rel truth (car lb) ml) ml))
-      ((and (null ka) (not (null kb))) (xa-air-h2l-bce-idx-const (xa-air-h2l-vs-root a subst) rel truth kb ml))
+       (if (null ka) (xa-air-h2l-bce-idx-len (xa-air-h2l-vs-root a subst) rel truth (car lb) ml1) ml1))
+      ((and (null ka) (not (null kb))) (xa-air-h2l-bce-idx-const (xa-air-h2l-vs-root a subst) rel truth kb ml1))
       ((and (null kb) (not (null ka)))
-       (xa-air-h2l-bce-idx-const (xa-air-h2l-vs-root b subst) (xa-air-h2l-vs-flip rel) truth ka ml))
-      (t ml))))
+       (xa-air-h2l-bce-idx-const (xa-air-h2l-vs-root b subst) (xa-air-h2l-vs-flip rel) truth ka ml1))
+      (t ml1))))
 
 ;; `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
 ;; above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
@@ -2173,13 +2176,17 @@
       (cons r ir))))
 
 ;; True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
-;; class or below a constant that the class's proven minimum length reaches.
+;; class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
 (def xa-air-h2l-bce-inb-p (r i ml)
   (and (not (null (xa-sb-get-val (cat "Z|" i) ml)))
-       (or (xa-air-h2l-bce-any-mem-p (xa-sb-get-val (cat "B|" i) ml) (xa-air-h2l-bce-class r ml))
-           (let ((k (xa-sb-get-val (cat "K|" i) ml))
-                 (m (xa-air-h2l-bce-minlen r ml)))
-             (and (numberp k) (numberp m) (fx<= k m))))))
+       (let ((bi (xa-sb-get-val (cat "B|" i) ml))
+             (cls (xa-air-h2l-bce-class r ml)))
+         (or (xa-air-h2l-bce-any-mem-p bi cls)
+             (and (pairp bi) (not (null (xa-sb-get-val (cat " lin?|" r) ml)))
+                  (xa-air-lin-bfs bi nil cls ml (map) 32))
+             (let ((k (xa-sb-get-val (cat "K|" i) ml))
+                   (m (xa-air-h2l-bce-minlen r ml)))
+               (and (numberp k) (numberp m) (fx<= k m)))))))
 
 ;; Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
 ;; in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
@@ -2190,11 +2197,8 @@
       (cons ml1 (vec-set acc 1 (xa-sb-put (car (car (xa-air-inst-dsts ins))) t (vec-ref acc 1))))
       (cons ml1 acc))))
 
-;; Loop-header induction for block `b`: a `val` parameter is non-negative when every incoming argument is. An argument
-;; on an edge from an already walked predecessor must be proven by that block's end facts; one on a back edge (from a
-;; block not walked yet) is assumed when it is the parameter itself, a non-negative constant or a sum, and becomes an
-;; obligation `(pred param arg)` that `xa-air-h2l-bce-obl-fail` checks against the finished walk. `deny` lists
-;; parameters whose obligations failed in an earlier round (`t` denies all). Returns `(ml . obl)`.
+;; Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
+;; relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
 (def xa-air-h2l-bce-induct (b blocks preds-m subst valtbl ends deny ml obl)
   (let* ((blk (vec-ref blocks b))
          (ps (xa-air-blk-params blk))
@@ -2209,12 +2213,16 @@
     (cons ml obl)
     (let* ((p (car ps))
            (pn (xa-air-v-param-name p))
-           (r (if (or (null pn) (not (equal (str (xa-air-v-param-type p)) "val")) (xa-sb-has-p pn deny))
+           (vp (and (not (null pn)) (equal (str (xa-air-v-param-type p)) "val")))
+           (r (if (or (not vp) (xa-sb-has-p pn deny))
                 (cons nil nil)
-                (xa-air-h2l-bce-induct-edges preds j pn bname blocks subst valtbl ends nil))))
-      (xa-air-h2l-bce-induct-params (cdr ps) (fx+ j 1) bname preds blocks subst valtbl ends deny
-        (if (car r) (xa-air-h2l-bce-add-ge0 pn ml) ml)
-        (if (car r) (xa-append-fast (cdr r) obl) obl)))))
+                (xa-air-h2l-bce-induct-edges preds j pn bname blocks subst valtbl ends nil)))
+           (ml1 (if (car r) (xa-air-h2l-bce-add-ge0 pn ml) ml))
+           (obl1 (if (car r) (xa-append-fast (cdr r) obl) obl))
+           (lr (if (or (not vp) (xa-sb-has-p (cat "L|" pn) deny))
+                 (cons ml1 obl1)
+                 (xa-air-lin-induct-param preds j pn bname blocks subst ends ml1 obl1))))
+      (xa-air-h2l-bce-induct-params (cdr ps) (fx+ j 1) bname preds blocks subst valtbl ends deny (car lr) (cdr lr)))))
 
 ;; Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`.
 (def xa-air-h2l-bce-induct-edges (preds j pn bname blocks subst valtbl ends acc)
@@ -2262,15 +2270,234 @@
                 (let ((op (str (xa-air-inst-op ins))))
                   (or (equal op "h.fx.add") (equal op "h.add")))))))))
 
-;; Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge: the
-;; argument must be proven non-negative by the end facts of its predecessor block.
+;; Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge:
+;; `ge0` obligations require non-negativity, `'lin` obligations require the exact unchanged dominating SSA value.
 (def xa-air-h2l-bce-obl-fail (obl subst valtbl blocks ends acc)
   (if (null obl)
     acc
     (let* ((o (car obl))
-           (pend (xa-sb-get-val (nth 0 o) ends))
-           (ok (and (not (null pend)) (xa-air-h2l-bce-ge0-p (nth 2 o) subst valtbl blocks (nth 1 pend)))))
-      (xa-air-h2l-bce-obl-fail (cdr obl) subst valtbl blocks ends (if ok acc (xa-sb-put (nth 1 o) t acc))))))
+           (is-lin (eq (car o) 'lin))
+           (pend (xa-sb-get-val (nth (if is-lin 1 0) o) ends))
+           (ok (and (not (null pend))
+                    (if is-lin
+                      (and (or (equal (nth 5 o) (nth 2 o)) (equal (nth 5 o) (nth 4 o)))
+                           (not (null (xa-sb-get-val (cat " lin?|" (nth 3 o)) (nth 1 pend)))))
+                      (xa-air-h2l-bce-ge0-p (nth 2 o) subst valtbl blocks (nth 1 pend))))))
+      (xa-air-h2l-bce-obl-fail (cdr obl) subst valtbl blocks ends
+        (if ok acc (xa-sb-put (if is-lin (cat "L|" (nth 2 o)) (nth 1 o)) t acc))))))
+
+;; True when `n` is an exact integer within the H2L linear arithmetic budget.
+(def- xa-air-lin-ok-p (n)
+  (and (numberp n) (not (f64p n)) (>= n -268435454) (<= n 268435454)))
+
+;; Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms.
+(def- xa-air-lin-add-term (root sc ts acc)
+  (cond
+    ((= sc 0) (xa-rev-prepend acc ts))
+    ((null ts) (if (fx>= (xa-list-len acc) 16) 'bad (cons (cons root sc) (reverse acc))))
+    ((equal (car (car ts)) root)
+     (let ((nc (+ (cdr (car ts)) sc)))
+       (cond
+         ((not (xa-air-lin-ok-p nc)) 'bad)
+         ((= nc 0) (xa-rev-prepend acc (cdr ts)))
+         (t (xa-rev-prepend acc (cons (cons root nc) (cdr ts)))))))
+    (t (xa-air-lin-add-term root sc (cdr ts) (cons (car ts) acc)))))
+
+;; Exact promoting binary arithmetic `(kind a0 a1)` of `ins` (`h.add`/`h.sub`/`h.mul` or `rt_b_add`/`sub`/`mul`), else nil.
+(def- xa-air-lin-arith-op (ins)
+  (let* ((op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)) (n (xa-list-len args)))
+    (cond
+      ((and (fx= n 2) (or (equal op "h.add") (equal op "h.sub") (equal op "h.mul")))
+       (list (cond ((equal op "h.add") 'add) ((equal op "h.sub") 'sub) (t 'mul)) (nth 0 args) (nth 1 args)))
+      ((and (fx= n 3) (equal op "call.rt") (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+       (let ((cn (str (xa-air-v-op-arg1 (car args)))))
+         (cond ((equal cn "rt_b_add") (list 'add (nth 1 args) (nth 2 args)))
+               ((equal cn "rt_b_sub") (list 'sub (nth 1 args) (nth 2 args)))
+               ((equal cn "rt_b_mul") (list 'mul (nth 1 args) (nth 2 args)))
+               (t nil))))
+      (t nil))))
+
+;; Tail-recursively resolve worklist `stk` of `(scale operand depth)` into `(c0 . terms)` over exact promoting arithmetic.
+(def- xa-air-lin-eval-stk (stk c0 ts steps subst valtbl blocks lenof)
+  (if (null stk)
+    (cons c0 ts)
+    (let* ((it (car stk)) (rem (cdr stk)) (sc (nth 0 it)) (op (nth 1 it)) (dp (nth 2 it)))
+      (if (or (fx> dp 8) (fx>= steps 32))
+        nil
+        (let ((k (xa-air-h2l-bce-const op valtbl blocks)))
+          (cond
+            ((not (null k))
+             (let ((nc (+ c0 (* sc k))))
+               (if (and (xa-air-lin-ok-p k) (xa-air-lin-ok-p nc))
+                 (xa-air-lin-eval-stk rem nc ts (fx+ steps 1) subst valtbl blocks lenof)
+                 nil)))
+            ((not (eq (xa-air-v-op-tag op) 'var)) nil)
+            (t
+             (let* ((vn (xa-air-v-op-arg1 op)) (lo0 (xa-sb-get-val vn lenof))
+                    (rv (if (null lo0) (xa-air-h2l-resolve-var vn subst 0) vn))
+                    (lo (if (null lo0) (xa-sb-get-val rv lenof) lo0)))
+               (if (not (null lo))
+                 (let ((nt (xa-air-lin-add-term (car lo) sc ts nil)))
+                   (if (eq nt 'bad) nil (xa-air-lin-eval-stk rem c0 nt (fx+ steps 1) subst valtbl blocks lenof)))
+                 (let* ((ins (xa-air-h2l-vs-def-inst rv valtbl blocks))
+                        (ao (if (null ins) nil (xa-air-lin-arith-op ins))) (dp1 (fx+ dp 1)))
+                   (cond
+                     ((null ao) nil)
+                     ((eq (car ao) 'add)
+                      (xa-air-lin-eval-stk (cons (list sc (nth 1 ao) dp1) (cons (list sc (nth 2 ao) dp1) rem))
+                        c0 ts (fx+ steps 1) subst valtbl blocks lenof))
+                     ((eq (car ao) 'sub)
+                      (let ((nsc (- 0 sc)))
+                        (if (xa-air-lin-ok-p nsc)
+                          (xa-air-lin-eval-stk (cons (list sc (nth 1 ao) dp1) (cons (list nsc (nth 2 ao) dp1) rem))
+                            c0 ts (fx+ steps 1) subst valtbl blocks lenof)
+                          nil)))
+                     (t
+                      (let* ((k0 (xa-air-h2l-bce-const (nth 1 ao) valtbl blocks))
+                             (mc (if (null k0) (xa-air-h2l-bce-const (nth 2 ao) valtbl blocks) k0))
+                             (arg (if (null k0) (nth 1 ao) (nth 2 ao)))
+                             (nsc (if (and (not (null mc)) (xa-air-lin-ok-p mc)) (* sc mc) nil)))
+                        (if (and (not (null nsc)) (xa-air-lin-ok-p nsc))
+                          (xa-air-lin-eval-stk (cons (list nsc arg dp1) rem) c0 ts (fx+ steps 1) subst valtbl blocks lenof)
+                          nil))))))))))))))
+
+;; Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms.
+(def- xa-air-lin-sub-ts (bts ts)
+  (if (or (null bts) (eq ts 'bad))
+    ts
+    (let ((nc (- 0 (cdr (car bts)))))
+      (if (xa-air-lin-ok-p nc) (xa-air-lin-sub-ts (cdr bts) (xa-air-lin-add-term (car (car bts)) nc ts nil)) 'bad))))
+
+;; Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+(def- xa-air-lin-sub (ea eb cshift)
+  (let* ((c0 (- (- (car ea) (car eb)) cshift))
+         (ts (if (xa-air-lin-ok-p c0) (xa-air-lin-sub-ts (cdr eb) (cdr ea)) 'bad)))
+    (if (eq ts 'bad) nil (cons c0 ts))))
+
+;; Partition term alist `ts` into `(pos . neg)` with positive magnitudes on both sides.
+(def- xa-air-lin-split (ts pos neg)
+  (cond
+    ((null ts) (cons pos neg))
+    ((> (cdr (car ts)) 0) (xa-air-lin-split (cdr ts) (cons (car ts) pos) neg))
+    (t (xa-air-lin-split (cdr ts) pos (cons (cons (car (car ts)) (- 0 (cdr (car ts)))) neg)))))
+
+;; Record `len(p) >= len(q)` in H2L-local ` lin:` state (capped at 16 peers per key) and mark both roots.
+(def- xa-air-lin-put-ge (p q ml)
+  (if (or (null p) (null q) (equal p q))
+    ml
+    (let* ((k (cat " lin:" q)) (cur (xa-sb-get-val k ml))
+           (ml1 (if (or (xa-air-h2l-bce-mem-p p cur) (fx>= (xa-list-len cur) 16)) ml (xa-sb-put k (cons p cur) ml))))
+      (xa-sb-put (cat " lin?|" p) t (xa-sb-put (cat " lin?|" q) t ml1)))))
+
+;; Derive `len(p) >= len(q)` (and minimum length transfer) for each `(q . dq)` in `neg` with `dq >= cp` and `c >= 0`.
+(def- xa-air-lin-rec-neg (p cp c neg ml)
+  (if (null neg)
+    ml
+    (let* ((it (car neg)) (q (car it)) (dq (cdr it))
+           (ml1 (if (and (>= dq cp) (not (equal p q)))
+                  (let* ((ml0 (xa-air-lin-put-ge p q ml)) (mq (xa-air-h2l-bce-minlen q ml0))
+                         (mp (if (null mq) nil (+ mq (fx/ c cp)))))
+                    (if (and (not (null mp)) (xa-air-lin-ok-p mp)) (xa-air-h2l-vs-raise p mp ml0) ml0))
+                  ml)))
+      (xa-air-lin-rec-neg p cp c (cdr neg) ml1))))
+
+;; Record bounds from exact inequality `c0 + sum(ci * len(ri)) >= 0`: single positive term and non-negative offset only.
+(def- xa-air-lin-record-ge (diff ml)
+  (if (null diff)
+    ml
+    (let* ((c (- 0 (car diff))) (sp (xa-air-lin-split (cdr diff) nil nil)) (pos (car sp)))
+      (if (or (< c 0) (null pos) (not (null (cdr pos))))
+        ml
+        (let* ((p (car (car pos))) (cp (cdr (car pos)))
+               (minp (if (> c 0) (fx/ (+ c (- cp 1)) cp) 0))
+               (ml1 (if (and (> minp 0) (xa-air-lin-ok-p minp)) (xa-air-h2l-vs-raise p minp ml) ml)))
+          (xa-air-lin-rec-neg p cp c (cdr sp) ml1))))))
+
+;; Evaluated pair `(ea . eb)` when `a REL b` is a qualifying exact promoting linear length comparison, else nil.
+(def- xa-air-lin-cmp-pair (op a b la lb ka kb subst valtbl blocks lenof)
+  (cond
+    ((not (or (equal op "h.num.eq") (equal op "h.ge") (equal op "h.gt") (equal op "h.le") (equal op "h.lt"))) nil)
+    ((and (equal op "h.num.eq") (not (null la)) (not (null lb))) nil)
+    ((or (and (not (null la)) (not (null kb))) (and (not (null lb)) (not (null ka))) (and (not (null ka)) (not (null kb)))) nil)
+    (t (let* ((ea (xa-air-lin-eval-stk (list (list 1 a 0)) 0 nil 0 subst valtbl blocks lenof))
+              (eb (if (null ea) nil (xa-air-lin-eval-stk (list (list 1 b 0)) 0 nil 0 subst valtbl blocks lenof))))
+         (if (and (not (null eb)) (or (pairp (cdr ea)) (pairp (cdr eb)))) (cons ea eb) nil)))))
+
+;; Record exact linear length relations on the taken edge of `op` (`ea REL eb` with truth value `truth`).
+(def- xa-air-lin-cmp-fact (op rel truth ea eb ml)
+  (cond
+    ((equal op "h.num.eq")
+     (if truth (xa-air-lin-record-ge (xa-air-lin-sub eb ea 0) (xa-air-lin-record-ge (xa-air-lin-sub ea eb 0) ml)) ml))
+    ((or (and truth (eq rel 'ge)) (and (not truth) (eq rel 'lt))) (xa-air-lin-record-ge (xa-air-lin-sub ea eb 0) ml))
+    ((or (and truth (eq rel 'gt)) (and (not truth) (eq rel 'le))) (xa-air-lin-record-ge (xa-air-lin-sub ea eb 1) ml))
+    ((or (and truth (eq rel 'le)) (and (not truth) (eq rel 'gt))) (xa-air-lin-record-ge (xa-air-lin-sub eb ea 0) ml))
+    ((or (and truth (eq rel 'lt)) (and (not truth) (eq rel 'ge))) (xa-air-lin-record-ge (xa-air-lin-sub eb ea 1) ml))
+    (t ml)))
+
+;; Bounded BFS over `Q|` and ` lin:`: when `i` is non-nil records into `B|i` (returning `ml`), else tests `targets` hit.
+(def- xa-air-lin-bfs (stk i targets ml seen steps)
+  (if (or (null stk) (fx<= steps 0))
+    (if (null i) nil ml)
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((xa-sb-has-p x seen) (xa-air-lin-bfs rem i targets ml seen steps))
+        ((and (null i) (xa-air-h2l-bce-mem-p x targets)) t)
+        (t (let* ((cur (if (null i) nil (xa-sb-get-val (cat "B|" i) ml)))
+                  (ml1 (if (or (null i) (xa-air-h2l-bce-mem-p x cur) (fx>= (xa-list-len cur) 32))
+                         ml
+                         (xa-sb-put (cat "B|" i) (cons x cur) ml)))
+                  (s1 (xa-append-fast (xa-air-h2l-bce-class x ml1) (xa-append-fast (xa-sb-get-val (cat " lin:" x) ml1) rem))))
+             (xa-air-lin-bfs s1 i targets ml1 (xa-sb-put x t seen) (fx- steps 1))))))))
+
+;; Propagate `i < len(r)` to every `p` with `len(p) >= len(r) + C` (`C >= 0`) via H2L-local ` lin:` relations.
+(def- xa-air-lin-ub-closure (i r ml)
+  (if (and (null (xa-sb-get-val (cat " lin?|" r) ml)) (null (xa-sb-get-val (cat "Q|" r) ml)))
+    ml
+    (xa-air-lin-bfs (xa-air-h2l-bce-class r ml) i nil ml (map) 32)))
+
+;; Scan edges `eds` from one predecessor for parameter `j` (`pn`) linear invariance: returns `(ok fwd bargs)`.
+(def- xa-air-lin-induct-args (eds j pn pend subst ml fwd bargs)
+  (if (null eds)
+    (list t fwd bargs)
+    (let* ((ed (car eds)) (args (cdr ed)) (a (if (fx< j (xa-list-len args)) (nth j args) nil)))
+      (if (or (null a) (not (eq (xa-air-v-op-tag a) 'var)))
+        (list nil nil nil)
+        (let ((anm (xa-air-v-op-arg1 a)))
+          (if (not (null pend))
+            (let ((sk (xa-air-h2l-resolve-var anm subst 0)))
+              (if (and (not (equal anm pn)) (not (null (xa-sb-get-val (cat " lin?|" sk) ml)))
+                       (or (null fwd) (equal fwd anm)))
+                (xa-air-lin-induct-args (cdr eds) j pn pend subst ml anm bargs)
+                (list nil nil nil)))
+            (xa-air-lin-induct-args (cdr eds) j pn pend subst ml fwd (cons (cons (car ed) anm) bargs))))))))
+
+;; Collect forward dominating SSA value `fwd` and unwalked back-edge args across all predecessors `preds`.
+(def- xa-air-lin-induct-edges (preds j pn bname blocks subst ends ml fwd bargs)
+  (if (null preds)
+    (list t fwd bargs)
+    (let* ((pd (car preds)) (term (xa-air-blk-term (vec-ref blocks pd)))
+           (eds (if (null term) nil (xa-sb-get-val bname (xa-air-h2l-rec-edge-args (xa-air-term-args term) pd (map)))))
+           (r (if (null eds) (list nil nil nil)
+                (xa-air-lin-induct-args eds j pn (xa-sb-get-val pd ends) subst ml fwd bargs))))
+      (if (car r) (xa-air-lin-induct-edges (cdr preds) j pn bname blocks subst ends ml (nth 1 r) (nth 2 r)) (list nil nil nil)))))
+
+;; Verify every back-edge arg is the exact raw SSA name `pn` or `fwd` (no alias equivalence); returns `(ok . obls)`.
+(def- xa-air-lin-induct-backs (bargs pn fwd src acc)
+  (cond
+    ((null bargs) (cons t acc))
+    ((or (equal (cdr (car bargs)) pn) (equal (cdr (car bargs)) fwd))
+     (xa-air-lin-induct-backs (cdr bargs) pn fwd src (cons (list 'lin (car (car bargs)) pn src fwd (cdr (car bargs))) acc)))
+    (t (cons nil nil))))
+
+;; Carry H2L-local linear relations onto block parameter `pn` only when every back edge passes the exact unchanged SSA value.
+(def- xa-air-lin-induct-param (preds j pn bname blocks subst ends ml obl)
+  (let* ((r (xa-air-lin-induct-edges preds j pn bname blocks subst ends ml nil nil)) (fwd (nth 1 r)))
+    (if (or (null (car r)) (null fwd))
+      (cons ml obl)
+      (let* ((src (xa-air-h2l-resolve-var fwd subst 0)) (br (xa-air-lin-induct-backs (nth 2 r) pn fwd src nil)))
+        (if (null (car br))
+          (cons ml obl)
+          (cons (xa-air-lin-put-ge src pn (xa-air-lin-put-ge pn src ml)) (xa-append-fast (cdr br) obl)))))))
 
 ;; Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
 ;; (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact

@@ -1368,6 +1368,8 @@ def xar_kt_render_builtin_expr(expr, env, stbl) -> str:
         return xar_t18b_kt_dyn_pack(args, env, stbl)
     elif al_equal(hn, "__xar_t18b_dyn_call"):
         return xar_t18b_kt_dyn_call(args, env, stbl)
+    elif al_equal(hn, "__xar_t21_vecop"):
+        return xar_t21_render_kotlin(args, env, stbl)
     elif ((not al_truthy(xar_go_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
         return xar_fmt_delim_packed(
             (xar_kt_env_lookup(hn, env, stbl) + "("),

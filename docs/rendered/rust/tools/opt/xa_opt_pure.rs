@@ -108,6 +108,18 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
         true
     } else if __xar_case_k == sym("vec-len") {
         true
+    } else if __xar_case_k == sym("vec-append") {
+        true
+    } else if __xar_case_k == sym("vec-push") {
+        true
+    } else if __xar_case_k == sym("vec-sub") {
+        true
+    } else if __xar_case_k == sym("vec-take") {
+        true
+    } else if __xar_case_k == sym("vec-drop") {
+        true
+    } else if __xar_case_k == sym("vec-tail") {
+        true
     } else if __xar_case_k == sym("map-len") {
         true
     } else if __xar_case_k == sym("map-get-or") {
@@ -826,47 +838,22 @@ fn xao_valid_vec_len_p(x: Val) -> bool {
     (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= 1048576))))
 }
 
-/// Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
-/// enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
+/// Wave-T12 #5 / Wave-T21 Pillar C: a vector length slot is a literal, header length variable, or bounded linear length expression.
 // local
 fn xao_vec_len_ctx_p(x: Val, tpset: Val, subst: Val, depth: i64) -> bool {
-    if al_truthy(&(xao_valid_vec_len_p(x))) {
-        true
-    } else if ((depth >= 32) || (!al_truthy(&(xao_non_nil_sym_p(x))))) {
-        None
-    } else {
-        let s = string_downcase(x.to_string());
-        if ((!subst.is_none()) && subst.contains_key(s)) {
-            let bnd = subst.get(s);
-            xao_vec_len_ctx_p(al_at(bnd, 0), tpset, al_at(bnd, 1), al_wrap((depth + 1)))
-        } else if ((!tpset.is_none()) && tpset.contains_key(s)) {
-            true
-        } else {
-            None
-        }
-    }
+    xao_t21_vec_len_ctx_p(x, tpset, subst, depth)
 }
 
-/// A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
-/// generic header binds it; a literal index keeps its existing freedom, including nested container positions.
+/// Position legality for a vector length slot (compound lengths allowed at top-level, `(? ...)`, and `fn`; atomic in record fields).
 // local
 fn xao_vec_len_pos_ok_p(x: Val, intarg: Val) -> bool {
-    (if intarg.is_none() { true } else { xao_valid_vec_len_p(x) })
+    xao_t21_len_pos_ok_p(x, intarg)
 }
 
-/// One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
-/// malformed and the def carrying it is kept verbatim.
+/// One header binder is either the element type or a length variable of a vector type, never both.
 // local
 fn xao_vec_elem_len_clash_p(elem: Val, lenx: Val) -> bool {
-    if al_truthy(&(xao_non_nil_sym_p(elem))) {
-        if al_truthy(&(xao_non_nil_sym_p(lenx))) {
-            (string_downcase(elem.to_string()) == string_downcase(lenx.to_string()))
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    xao_t21_len_mentions_p(elem, lenx)
 }
 
 /// Record a header binder occurrence; only names bound by the enclosing generic header matter, since a free symbol
@@ -894,16 +881,10 @@ fn xao_tyuse_resolve(ty: Val, subst: Val, depth: i64) -> Val {
     }
 }
 
-/// Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
-/// counts `n` as a length use.
+/// Score a vector length slot (atomic or compound linear expression), resolving through alias substitutions.
 // local
 fn xao_tyuse_len_note(x: Val, subst: Val, tpset: Val, lset: Val) -> Val {
-    let r = xao_tyuse_resolve(x, subst, 0);
-    if al_truthy(&(xao_non_nil_sym_p(r))) {
-        xao_tyuse_note(string_downcase(r.to_string()), tpset, lset)
-    } else {
-        lset
-    }
+    xao_t21_tyuse_len_note(x, subst, tpset, lset)
 }
 
 /// Queue every argument of an applied type for scanning in the enclosing substitution scope.
@@ -956,10 +937,9 @@ fn xao_tyuse_loop(stk: Val, tpset: Val, aliases: Val, fuel: i64, lset: Val, eset
             let entry = (if ((!aliases.is_none()) && aliases.contains_key(s)) { aliases.get(s) } else { None });
             if (s == "quote") {
                 xao_tyuse_loop(rem, tpset, aliases, al_wrap((fuel - 1)), lset, eset)
-            } else if (((s == "vec") || (s == "!vec")) && (argc == 2)) {
+            } else if (((s == "vec") || (s == "!vec") || (s == "&vec")) && (argc == 2)) {
                 xao_tyuse_loop(cons(vec![head(args), subst, depth], rem), tpset, aliases, al_wrap((fuel - 1)), xao_tyuse_len_note(head(tail(args)), subst, tpset, lset), eset)
-            } else if ((al_truthy(&(xao_typed_vec_ctor_p(s))) || al_truthy(&(xao_uniq_typed_vec_ctor_p(s)))) &&
-                (argc == 1)) {
+            } else if (al_truthy(&(xao_t21_any_packed_vec_ctor_p(s))) && (argc == 1)) {
                 xao_tyuse_loop(rem, tpset, aliases, al_wrap((fuel - 1)), xao_tyuse_len_note(head(args), subst, tpset, lset), eset)
             } else if ((!entry.is_none()) &&
                 al_eq(al_at(entry, 0), sym("alias")) &&
@@ -1298,46 +1278,46 @@ pub fn xao_builtin_type_ctor_p(s: Val) -> Val {
         if (s == "!vec") {
             true
         } else {
-            if (s == "list") {
+            if (s == "&vec") {
                 true
             } else {
-                if (s == "pvec") {
+                if (s == "list") {
                     true
                 } else {
-                    if (s == "map") {
+                    if (s == "pvec") {
                         true
                     } else {
-                        if (s == "!map") {
+                        if (s == "map") {
                             true
                         } else {
-                            if (s == "pair") {
+                            if (s == "!map") {
                                 true
                             } else {
-                                if (s == "values") {
+                                if (s == "pair") {
                                     true
                                 } else {
-                                    if (s == "fn") {
+                                    if (s == "values") {
                                         true
                                     } else {
-                                        if (s == "struct") {
+                                        if (s == "fn") {
                                             true
                                         } else {
-                                            if (s == "?") {
+                                            if (s == "struct") {
                                                 true
                                             } else {
-                                                if (s == "tuple") {
+                                                if (s == "?") {
                                                     true
                                                 } else {
-                                                    if (s == "future") {
+                                                    if (s == "tuple") {
                                                         true
                                                     } else {
-                                                        if (s == "pid") {
+                                                        if (s == "future") {
                                                             true
                                                         } else {
-                                                            if (s == "or") {
+                                                            if (s == "pid") {
                                                                 true
                                                             } else {
-                                                                al_or(xao_typed_vec_ctor_p(s), || xao_uniq_typed_vec_ctor_p(s))
+                                                                (if (s == "or") { true } else { xao_t21_any_packed_vec_ctor_p(s) })
                                                             }
                                                         }
                                                     }
@@ -1884,6 +1864,8 @@ pub fn xao_type_expr_sym_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         } else {
             None
         }
+    } else if (intarg.is_none() && ((s == "&vec") || al_truthy(&(xao_t21_bor_typed_vec_ctor_p(s))))) {
+        xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
     } else if al_truthy(&(xao_builtin_type_name_p(s))) {
         if ((s == "values") ||
             (s == "struct") ||
@@ -1973,7 +1955,7 @@ pub fn xao_type_expr_app_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         al_truthy(&(xao_refine_type_form_p(expr, cur_al, visiting))) &&
         al_truthy(&(xao_refine_preds_strict_p(tail(tail(expr)))))) {
         xao_type_expr_loop_eff_ctx(cons(vec![hd, intarg, subst, visiting, depth, cur_al], rem), tpset, epset, allow_user, aliases)
-    } else if (s == "!vec") {
+    } else if ((s == "!vec") || (s == "&vec")) {
         if (intarg.is_none() && (argc == 1)) {
             xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), true, subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
         } else if (intarg.is_none() &&
@@ -1990,7 +1972,7 @@ pub fn xao_type_expr_app_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         } else {
             None
         }
-    } else if al_truthy(&(xao_uniq_typed_vec_ctor_p(s))) {
+    } else if (al_truthy(&(xao_uniq_typed_vec_ctor_p(s))) || al_truthy(&(xao_t21_bor_typed_vec_ctor_p(s)))) {
         if (intarg.is_none() &&
             (argc == 1) &&
             al_truthy(&(xao_vec_len_ctx_p(head(args), tpset, subst, 0)))) {
@@ -2019,7 +2001,7 @@ pub fn xao_type_expr_app_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         }
     } else if ((s == "list") || (s == "pvec") || (s == "?") || (s == "future") || (s == "pid")) {
         if (argc == 1) {
-            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), true, subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
+            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), (if ((s == "?") && intarg.is_none()) { sym("opt") } else { true }), subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
         } else {
             None
         }
@@ -2063,11 +2045,31 @@ pub fn xao_type_expr_app_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         }
     } else if (s == "fn") {
         if ((argc == 2) && al_truthy(&(xao_proper_list_p(head(args))))) {
-            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), true, subst, visiting, depth, cur_al, cons(vec![head(tail(args)), true, subst, visiting, depth, cur_al], rem)), tpset, epset, allow_user, aliases)
+            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), (if intarg.is_none() { sym("fn") } else { true }), subst, visiting, depth, cur_al, cons(
+                vec![
+                    head(tail(args)),
+                    (if intarg.is_none() { sym("fn") } else { true }),
+                    subst,
+                    visiting,
+                    depth,
+                    cur_al
+                ],
+                rem
+            )), tpset, epset, allow_user, aliases)
         } else if ((argc == 3) &&
             al_truthy(&(xao_proper_list_p(head(args)))) &&
             al_truthy(&(xao_valid_fn_eff_spec_ctx_p(nth(2, args), epset, subst, depth)))) {
-            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), true, subst, visiting, depth, cur_al, cons(vec![head(tail(args)), true, subst, visiting, depth, cur_al], rem)), tpset, epset, allow_user, aliases)
+            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), (if intarg.is_none() { sym("fn") } else { true }), subst, visiting, depth, cur_al, cons(
+                vec![
+                    head(tail(args)),
+                    (if intarg.is_none() { sym("fn") } else { true }),
+                    subst,
+                    visiting,
+                    depth,
+                    cur_al
+                ],
+                rem
+            )), tpset, epset, allow_user, aliases)
         } else {
             None
         }
@@ -2735,12 +2737,12 @@ pub fn xao_or_looks_like_pred_loop(stk: Val, val_env: Val) -> bool {
             let hs = string_downcase(hd.to_string());
             if (hs == "or") {
                 xao_or_looks_like_pred_loop(xao_append_fast(tail(e), rem), val_env)
-            } else if ((al_truthy(&(xao_typed_vec_ctor_p(hs))) || al_truthy(&(xao_uniq_typed_vec_ctor_p(hs)))) &&
+            } else if (al_truthy(&(xao_t21_any_packed_vec_ctor_p(hs))) &&
                 (!((!val_env.is_none()) && al_eq(al_map_get_or(val_env, hd, None), true)))) {
                 xao_or_looks_like_pred_loop(rem, val_env)
-            } else if (((hs == "vec") || (hs == "!vec")) &&
+            } else if (((hs == "vec") || (hs == "!vec") || (hs == "&vec")) &&
                 al_truthy(&(xao_list_len_eq(tail(e), 2))) &&
-                al_truthy(&(xao_valid_vec_len_p(nth(2, e))))) {
+                al_truthy(&(xao_t21_len_shape_p(nth(2, e))))) {
                 xao_or_looks_like_pred_loop(cons(head(tail(e)), rem), val_env)
             } else if al_truthy(&(xao_sym_lit_type_p(e))) {
                 xao_or_looks_like_pred_loop(rem, val_env)
@@ -2911,6 +2913,7 @@ pub fn xao_split_ret_refinement_with_ctx(rawret: Val, tpset: Val, epset: Val, va
                 (ts == "vec") ||
                 (ts == "pvec") ||
                 (ts == "!vec") ||
+                (ts == "&vec") ||
                 (ts == "future") ||
                 (ts == "pid")) {
                 if al_truthy(&(xao_ret_is_pred_with_p(p0, tpset, epset, val_env))) {
@@ -2918,6 +2921,9 @@ pub fn xao_split_ret_refinement_with_ctx(rawret: Val, tpset: Val, epset: Val, va
                 } else {
                     cons(rawret, None)
                 }
+            } else if (al_truthy(&(xao_t21_any_packed_vec_ctor_p(ts))) &&
+                al_truthy(&(xao_t21_len_head_p(p0, tpset, epset)))) {
+                cons(rawret, None)
             } else if (al_truthy(&(xao_sym_bang_p(t0))) ||
                 al_truthy(&(xao_builtin_type_name_p(ts))) ||
                 ((!tpset.is_none()) && tpset.contains_key(ts))) {

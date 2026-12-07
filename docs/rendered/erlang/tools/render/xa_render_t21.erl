@@ -56,7 +56,7 @@ xar_t21_bor_erase(Ty) ->
 % -spec xar_t21_py_sized(string(), integer(), string()) -> string().
 xar_t21_py_sized(Base, Vlen, Slen) ->
     case (al_len(Slen) > 0) of
-        true -> xar_t12_sym_len_str(Base, "", "", Slen, "py", nil);
+        true -> xar_t12_sym_len_str(Base, "", "", Slen, "py", true);
         false -> case (Vlen >= 0) of
             true -> ("Annotated[" ++ Base ++ ", " ++ al_str(Vlen) ++ "]");
             false -> Base

@@ -699,7 +699,7 @@ xae_apply_clo_d(Desc, ArgVals, Genv, D) ->
             Ens = al_at(Desc, 7),
             Decs = al_at(Desc, 8),
             Ptypes = al_at(Desc, 9),
-            Rt = xae_t12_rt_lenvar(al_at(Desc, 10), Ptypes, ArgVals),
+            RawRt = al_at(Desc, 10),
             UseGenv0 = case al_truthy(SameEnv) of
                 true -> Genv;
                 false ->
@@ -728,15 +728,19 @@ xae_apply_clo_d(Desc, ArgVals, Genv, D) ->
                 false -> xae_pack_rest_args(ArgVals, al_at(Desc, 12), Cname)
             end,
             CallLenv_1 = xae_bind_params_fast(Params, EffArgs, Clenv, Cname),
-            case (not ((Flags band 2) =:= 0)) of
+            _Ptchk = case (not ((Flags band 2) =:= 0)) of
                 true ->
                     case ((Flags band 8) =:= 0) of
                         true ->
-                            xae_t12_check_lenvars(Ptypes, EffArgs, Cname),
-                            xae_check_ptypes(Ptypes, EffArgs, xae_genv_structs(UseGenv), Cname);
+                            xae_check_ptypes(Ptypes, EffArgs, xae_genv_structs(UseGenv), Cname),
+                            xae_t21_check_entry_guards(Ptypes, RawRt, EffArgs, Cname);
                         false -> xae_check_lam_ptypes(Params, Ptypes, EffArgs, xae_genv_structs(UseGenv))
                     end;
                 false -> nil
+            end,
+            Rt = case (al_truthy(HasRt) andalso ((Flags band 8) =:= 0)) of
+                true -> xae_t21_rt_lenvar(RawRt, Ptypes, EffArgs);
+                false -> RawRt
             end,
             case (((ChkCtr =:= nil orelse ChkCtr =:= []) orelse ((Flags band 1) =:= 0)) andalso
                 al_truthy(SameEnv)) of
@@ -2008,13 +2012,20 @@ xae_vec_len_max() ->
 %% error), and a range error for an out-of-bounds integer.
 % -spec xae_vec_len_index_p(any(), string()) -> boolean().
 xae_vec_len_index_p(X, Disp) ->
-    case al_truthy(xae_t12_len_sym_p(X)) of
-        true -> true;
-        false -> case ((not is_number(X)) orelse is_float(X)) of
-            true -> nil;
-            false -> case ((X >= 0) andalso (X =< xae_vec_len_max())) of
+    case al_truthy(xae_t21_f64_lit_p(X)) of
+        true -> nil;
+        false -> case (is_list(X) andalso X =/= []) of
+            true -> xae_t21_parse_data(X, nil),
+            true;
+            false -> case al_truthy(xae_t12_len_sym_p(X)) of
                 true -> true;
-                false -> xae_raise(("Type error: " ++ Disp ++ " length index " ++ al_str(X) ++ " is out of range 0.." ++ al_str(xae_vec_len_max())))
+                false -> case ((not is_number(X)) orelse is_float(X)) of
+                    true -> nil;
+                    false -> case ((X >= 0) andalso (X =< xae_vec_len_max())) of
+                        true -> true;
+                        false -> xae_raise(("Type error: " ++ Disp ++ " length index " ++ al_str(X) ++ " is out of range 0.." ++ al_str(xae_vec_len_max())))
+                    end
+                end
             end
         end
     end.
@@ -2025,7 +2036,11 @@ xae_vec_len_ok_p(X) ->
     case xae_t12_len_sym_p(X) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            (is_number(X) andalso (not is_float(X)) andalso (X >= 0) andalso (X =< xae_vec_len_max()))
+            case xae_t21_len_shape_p(X) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    (is_number(X) andalso (not is_float(X)) andalso (X >= 0) andalso (X =< xae_vec_len_max()))
+            end
     end.
 
 %% Recognizes the five unboxed typed-array heads that accept a length index, e.g. (f64-vec 4).

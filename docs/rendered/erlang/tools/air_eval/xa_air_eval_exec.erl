@@ -313,6 +313,7 @@ xaire_call_rt_num_str(Rname, Vals, St) ->
                     end
                 )
             );
+            AlCase_6 when AlCase_6 =:= "rt_b_vecx_append"; AlCase_6 =:= "rt_b_vecx_push"; AlCase_6 =:= "rt_b_vecx_sub"; AlCase_6 =:= "rt_b_vecx_take"; AlCase_6 =:= "rt_b_vecx_drop"; AlCase_6 =:= "rt_b_vecx_tail" -> xaire_rt_vecx(Rname, Vals, St);
             "rt_b_string_eq_at" -> xaire_rt_string_eq_at(Vals, dgen, mem);
             "rt_b_string_join" -> xaire_rt_string_join(Vals, dgen, mem, astk);
             "rt_b_string_length" -> xaire_req_arity(
@@ -419,7 +420,7 @@ xaire_call_rt_num_str(Rname, Vals, St) ->
                     end
                 )
             );
-            AlCase_6 when AlCase_6 =:= "rt_b_bytes_ascii_upcase"; AlCase_6 =:= "rt_b_bytes_ascii_downcase" -> xaire_req_arity(
+            AlCase_7 when AlCase_7 =:= "rt_b_bytes_ascii_upcase"; AlCase_7 =:= "rt_b_bytes_ascii_downcase" -> xaire_req_arity(
                 1,
                 Rname,
                 Vals,

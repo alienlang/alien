@@ -194,7 +194,7 @@ function xaVecnSymSuffixP(suf) {
  */
 function xaVecnDescSymName(tp) {
   const suf = xaVecnDescSuffix(tp);
-  if (al_truthy(xaVecnSymSuffixP(suf))) {
+  if ((al_truthy(xaVecnSymSuffixP(suf)) && (!al_truthy(xaVlinDescSuffixP(suf))))) {
     return al_sub(suf, 1n, al_len(suf));
   } else {
     return null;
@@ -234,7 +234,7 @@ function xaVecnLenSymP(x) {
  * applies before any declaration lookup: an integer literal, or a plausible parameter name.
  */
 function xaVecnLenArgP(x) {
-  return al_or(xaVecnIntLitP(x), () => xaVecnLenSymP(x));
+  return (pairp(x) ? true : al_or(xaVecnIntLitP(x), () => xaVecnLenSymP(x)));
 }
 
 /**
@@ -257,7 +257,9 @@ function xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp) {
  */
 function xaVecnLenArgOkP(raw, stbl, isstypes, tpset, allow_alltp) {
   const nm = xaVecnLenSymName(raw);
-  if ((nm === null)) {
+  if (pairp(raw)) {
+    return al_bool((!(xaVlinNormLen(raw, [sym("vec"), raw], stbl, isstypes, tpset, allow_alltp) === null)));
+  } else if ((nm === null)) {
     return xaVecnLenOkP(raw);
   } else {
     return xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp);
@@ -271,7 +273,9 @@ function xaVecnLenArgOkP(raw, stbl, isstypes, tpset, allow_alltp) {
  */
 function xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp) {
   const nm = xaVecnLenSymName(nth(2n, pr));
-  if ((nm === null)) {
+  if (pairp(nth(2n, pr))) {
+    return xaVlinNormLen(nth(2n, pr), typ, stbl, isstypes, tpset, allow_alltp);
+  } else if ((nm === null)) {
     return xaVecnCheckLen(pr, typ);
   } else if (al_truthy(xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp))) {
     return xaVecnSymSuffix(nm);
@@ -298,7 +302,11 @@ function xaVecnParse(typ) {
     return null;
   } else {
     const raw = stringDowncase(al_str(head(typ)));
-    const kind = (((al_len(raw) > 1n) && al_equal(al_at(raw, 0n), 33n)) ? al_sub(raw, 1n, al_len(raw)) : raw);
+    const kind = (
+      ((al_len(raw) > 1n) && (al_equal(al_at(raw, 0n), 33n) || al_truthy(xaBorHeadP(raw))))
+        ? al_sub(raw, 1n, al_len(raw))
+        : raw
+    );
     const args = tail(typ);
     const argc = xaListLen(args);
     if ((al_equal(kind, "vec") && al_equal(argc, 2n) && al_truthy(xaVecnLenArgP(nth(1n, args))))) {
@@ -335,7 +343,8 @@ function xaVecnCheckLen(pr, typ) {
 function xaVecnRolesPush(typ, rem) {
   const pr = xaVecnParse(typ);
   if ((!(pr === null))) {
-    const rem1 = cons(cons(nth(2n, pr), true), rem);
+    const l = nth(2n, pr);
+    const rem1 = (pairp(l) ? xaVlinRoleItems(nth(1n, xaVlinParseData(l, null)), rem) : cons(cons(l, true), rem));
     if ((nth(1n, pr) === null)) {
       return rem1;
     } else {
@@ -496,43 +505,28 @@ function xaVecnLenRigidP(l) {
   return (pairp(l) && al_equal(head(l), "tp"));
 }
 
-/** Follows a flexible length variable through the substitution; literals and rigid parameters pass through. */
+/**
+ * Follows flexible variables inside any length slot (atomic or compound `"lin"`), collapsing
+ * resolved sums to their canonical form or `nil` on budget overflow.
+ */
 function xaVecnDerefLen(l, subst) {
-  if (al_truthy(xaVecnLenVarP(l))) {
-    return xaGtypDeref(l, subst);
-  } else {
-    return l;
-  }
+  return xaVluDerefLen(l, subst);
 }
 
 /**
- * Human-readable spelling of a length slot for a diagnostic: a count prints as itself and a parameter by
- * its declared name, so `N` in an error reads exactly as it was written.
+ * Human-readable spelling of a length slot for a diagnostic: counts print as themselves,
+ * parameters by name, and compound linear lengths in user-facing grammar form.
  */
 function xaVecnFmtLen(l, subst) {
-  const d = xaVecnDerefLen(l, subst);
-  if ((d === null)) {
-    return "_";
-  } else if (al_truthy(xaVecnLenRigidP(d))) {
-    return nth(1n, d);
-  } else if (al_truthy(xaVecnLenVarP(d))) {
-    return "_";
-  } else {
-    return al_str(d);
-  }
+  return xaVluFmtLen(l, subst);
 }
 
 /**
- * Resolves a length slot for a reported or stored type: a bound flexible variable collapses to the count
- * or parameter it stands for, an unbound one stays itself so later unification can still fix it.
+ * Resolves a length slot for a reported or stored type: bound variables collapse to their count,
+ * rigid parameter, or canonical linear slot; budget overflow or unknown `any` returns `nil` to widen.
  */
 function xaVecnResolveLen(l, subst) {
-  const d = xaVecnDerefLen(l, subst);
-  if ((d === null)) {
-    return l;
-  } else {
-    return d;
-  }
+  return xaVecnDerefLen(l, subst);
 }
 
 /** Binds a flexible length variable to `val` in the substitution, the one write length unification makes. */
@@ -541,15 +535,29 @@ function xaVecnBindLen(l, val, subst) {
 }
 
 /**
- * Unifies two length slots, the Wave-T12 core: equal counts and equal rigid parameters pass, a flexible
- * variable takes on the other side, and every remaining pairing (two different counts, two different rigid
- * parameters, a rigid parameter against a count) fails so a length is never invented. Returns `(ok . subst)`.
+ * Unifies two length slots: equal canonical slots pass, any compound `"lin"` slot records an equation
+ * in the active call length transaction instead of solving greedily, and atomic flexible variables
+ * bind as in Wave-T12. Returns `(ok . subst)`.
  */
 function xaVecnUnifyLen(l1, l2, subst) {
   const d1 = xaVecnDerefLen(l1, subst);
   const d2 = xaVecnDerefLen(l2, subst);
-  if (al_equal(d1, d2)) {
+  if (((d1 === null) || (d2 === null))) {
+    return cons(null, subst);
+  } else if (al_equal(d1, d2)) {
     return cons(true, subst);
+  } else if ((al_truthy(xaVlinP(l1)) ||
+    al_truthy(xaVlinP(l2)) ||
+    al_truthy(xaVlinP(d1)) ||
+    al_truthy(xaVlinP(d2)) ||
+    (al_truthy(subst) &&
+      (!((subst.get(" ?vlrec") ?? null) === null)) &&
+      (al_truthy(xaVecnLenVarP(d1)) || al_truthy(xaVecnLenVarP(d2)))))) {
+    if ((al_truthy(subst) && (!((subst.get(" ?vltx") ?? null) === null)))) {
+      return cons(true, xaVluTxAdd(d1, d2, subst));
+    } else {
+      return cons(null, subst);
+    }
   } else if (al_truthy(xaVecnLenVarP(d1))) {
     return cons(true, xaVecnBindLen(d1, d2, subst));
   } else if (al_truthy(xaVecnLenVarP(d2))) {
@@ -560,13 +568,16 @@ function xaVecnUnifyLen(l1, l2, subst) {
 }
 
 /**
- * Diagnostic for a rejected length pairing, naming the parameter whose two sides disagree when one side is
- * a declared parameter and the two concrete counts otherwise.
+ * Diagnostic for a rejected length pairing, naming the parameter or compound expression when one
+ * side is symbolic/linear and the two concrete counts otherwise.
  */
 function xaVecnLenMismatchMsg(l1, l2, subst) {
   const d1 = xaVecnDerefLen(l1, subst);
   const d2 = xaVecnDerefLen(l2, subst);
-  if ((al_truthy(xaVecnLenRigidP(d1)) || al_truthy(xaVecnLenRigidP(d2)))) {
+  if ((al_truthy(xaVecnLenRigidP(d1)) ||
+    al_truthy(xaVecnLenRigidP(d2)) ||
+    al_truthy(xaVlinP(d1)) ||
+    al_truthy(xaVlinP(d2)))) {
     return ("length mismatch: " + (xaVecnFmtLen(d2, subst) + (" vs " + xaVecnFmtLen(d1, subst))));
   } else {
     return ("vector length mismatch: expected " + (xaVecnFmtLen(d2, subst) + (", got " + xaVecnFmtLen(d1, subst))));
@@ -637,33 +648,33 @@ function xaGtypUnifyVn(t1, t2, rem, subst, n) {
   } else if ((pairp(t1) &&
     al_equal(head(t1), "h") &&
     al_equal(nth(1n, t1), "vec") &&
-    pairp(xaNthSafe(2n, t1)) &&
-    al_equal(xaListLen(xaNthSafe(2n, t1)), xaVecnDerefLen(nth(3n, t2), subst)))) {
-    return xaGtypUnifyLoopN(xaGtypPushAllToOne(xaNthSafe(2n, t1), nth(2n, t2), rem), subst, n);
-  } else if ((pairp(t1) &&
-    al_equal(head(t1), "g") &&
-    al_equal(nth(1n, t1), "tuple") &&
-    al_equal(xaListLen(nth(2n, t1)), xaVecnDerefLen(nth(3n, t2), subst)))) {
-    return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2n, t1), nth(2n, t2), rem), subst, n);
+    pairp(xaNthSafe(2n, t1)))) {
+    const lr = xaVecnUnifyLen(xaListLen(xaNthSafe(2n, t1)), nth(3n, t2), subst);
+    if (al_truthy(head(lr))) {
+      return xaGtypUnifyLoopN(xaGtypPushAllToOne(xaNthSafe(2n, t1), nth(2n, t2), rem), tail(lr), n);
+    } else {
+      return cons(null, subst);
+    }
+  } else if ((pairp(t1) && al_equal(head(t1), "g") && al_equal(nth(1n, t1), "tuple"))) {
+    const lr = xaVecnUnifyLen(xaListLen(nth(2n, t1)), nth(3n, t2), subst);
+    if (al_truthy(head(lr))) {
+      return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2n, t1), nth(2n, t2), rem), tail(lr), n);
+    } else {
+      return cons(null, subst);
+    }
   } else if ((pairp(t1) &&
     al_equal(head(t1), "g") &&
     al_equal(nth(1n, t1), "vec") &&
     al_equal(xaListLen(nth(2n, t1)), 1n) &&
-    (!(xaGtypVecLitLen(t1) === null)) &&
-    (!(head(xaVecnUnifyLen(nth(3n, t2), xaGtypVecLitLen(t1), subst)) === null)))) {
-    const lr = xaVecnUnifyLen(nth(3n, t2), xaGtypVecLitLen(t1), subst);
-    if (al_truthy(xaGtypCovArgOkP(head(nth(2n, t1)), nth(2n, t2), tail(lr)))) {
+    (!(xaGtypVecLitLen(t1) === null)))) {
+    const lr = xaVecnUnifyLen(xaGtypVecLitLen(t1), nth(3n, t2), subst);
+    if ((head(lr) === null)) {
+      return cons(null, subst);
+    } else if (al_truthy(xaGtypCovArgOkP(head(nth(2n, t1)), nth(2n, t2), tail(lr)))) {
       return xaGtypUnifyLoopN(cons(cons(head(nth(2n, t1)), nth(2n, t2)), rem), tail(lr), n);
     } else {
       return cons(null, tail(lr));
     }
-  } else if ((pairp(t1) &&
-    al_equal(head(t1), "h") &&
-    al_equal(nth(1n, t1), "vec") &&
-    pairp(xaNthSafe(2n, t1)) &&
-    al_truthy(xaVecnLenVarP(xaVecnDerefLen(nth(3n, t2), subst))))) {
-    const lr = xaVecnUnifyLen(nth(3n, t2), xaListLen(xaNthSafe(2n, t1)), subst);
-    return xaGtypUnifyLoopN(xaGtypPushAllToOne(xaNthSafe(2n, t1), nth(2n, t2), rem), tail(lr), n);
   } else {
     return cons(null, subst);
   }
@@ -797,10 +808,10 @@ function xaGtypEvalPackedVecn(hn, argc, args_orig, arg_vals, env, state, dyn) {
     return xaGtypEvalPackedVecnExt(hn, argc, args_orig, arg_vals, env, state, dyn);
   } else if (al_equal(argc, 2n)) {
     if (al_equal(al_sub(hn, (al_len(hn) - 5n), al_len(hn)), "-make")) {
-      const nlit = head(args_orig);
       const dyn1 = xaGtypChkBiArgs(hn, argc, arg_vals, 0n, state, dyn);
-      if (al_truthy(xaVecnLenOkP(nlit))) {
-        return cons(xaGtypMkVnK(vk, xaVecnPackedElem(vk), nlit, sym("inf")), dyn1);
+      const nlen = xaVluLenExpr(head(args_orig), env, state, head(dyn1));
+      if (((!(nlen === null)) && al_truthy(xaVlinNonnegP(nlen, xaVluFacts(head(dyn1)))))) {
+        return cons(xaGtypMkVnK(vk, xaVecnPackedElem(vk), nlen, sym("inf")), dyn1);
       } else {
         return cons(vk, dyn1);
       }
@@ -827,18 +838,19 @@ function xaGtypEvalPackedVecn(hn, argc, args_orig, arg_vals, env, state, dyn) {
 }
 
 /**
- * Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
- * (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
- * (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
+ * Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T L)`
+ * (length marked inferred, like the packed `*-make` builtins) when `n` is a length expression whose
+ * non-negativity is entailed. A `nil` fill or a zero length leaves the element type unknown.
  */
-function xaGtypEvalVecMake(args_orig, arg_vals, state, dyn) {
+function xaGtypEvalVecMake(args_orig, arg_vals, env, state, dyn) {
   const dyn1 = xaGtypChkBiArgs("vec-make", 2n, arg_vals, 0n, state, dyn);
   const er = xaGtypEvalVecElems(tail(arg_vals), dyn1, al_vec_ref(state, 10n));
   const vt = head(er);
   const et0 = ((pairp(vt) && al_equal(head(vt), "g")) ? head(nth(2n, vt)) : null);
-  const et = ((al_equal(et0, "nil") || al_equal(head(args_orig), 0n)) ? null : et0);
-  if (al_truthy(xaVecnLenOkP(head(args_orig)))) {
-    return cons(xaGtypMkVnK("vec", et, head(args_orig), sym("inf")), tail(er));
+  const nlen = xaVluLenExpr(head(args_orig), env, state, head(tail(er)));
+  const et = ((al_equal(et0, "nil") || al_equal(nlen, 0n)) ? null : et0);
+  if (((!(nlen === null)) && al_truthy(xaVlinNonnegP(nlen, xaVluFacts(head(tail(er))))))) {
+    return cons(xaGtypMkVnK("vec", et, nlen, sym("inf")), tail(er));
   } else {
     return cons(["g", "vec", [et]], tail(er));
   }
@@ -874,11 +886,13 @@ function xaGtypEvalPackedVecnExt(hn, argc, args_orig, arg_vals, env, state, dyn)
 
 /**
  * Refreshes a length slot at a call site exactly as the element type is refreshed: a rigid parameter maps
- * through the skolem map and a variable through the call's variable map, allocating a fresh variable when
- * it is new, so a generic length never stays rigid in a caller. Returns `(len uvmap gid)`.
+ * through the skolem map, a variable through the call's variable map (allocating a fresh variable when new),
+ * and a compound `"lin"` refreshes every term inside it. Returns `(len uvmap gid)`.
  */
 function xaVecnFreshLen(l, tmap, uvmap, gid) {
-  if ((al_truthy(xaVecnLenRigidP(l)) && (!(tmap === null)))) {
+  if (al_truthy(xaVlinP(l))) {
+    return xaVluFreshLen(l, tmap, uvmap, gid);
+  } else if ((al_truthy(xaVecnLenRigidP(l)) && (!(tmap === null)))) {
     const th = xaAvlGet(nth(1n, l), tmap);
     return [((th === null) ? l : tail(th)), uvmap, gid];
   } else if (al_truthy(xaVecnLenVarP(l))) {
@@ -902,17 +916,12 @@ function xaVecnFreshLen(l, tmap, uvmap, gid) {
  */
 function xaVecnRawLen(pr, rawt, tmap, st0) {
   const nm = xaVecnLenSymName(nth(2n, pr));
-  if ((nm === null)) {
+  if (pairp(nth(2n, pr))) {
+    return xaVlinRawLen(nth(2n, pr), rawt, tmap, st0);
+  } else if ((nm === null)) {
     return xaVecnCheckLen(pr, rawt);
   } else {
-    const thit = xaAvlGet(nm, tmap);
-    if ((!(thit === null))) {
-      return tail(thit);
-    } else if (al_truthy(xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0)))) {
-      return ["tp", nm];
-    } else {
-      throw new Error(("Type error: undeclared length parameter " + (nm + (" in " + formatSexp(rawt)))));
-    }
+    return xaVlinRawName(nm, rawt, tmap, st0);
   }
 }
 
@@ -1061,10 +1070,15 @@ function xaVecnLenGuardOpt(psym, popt, peers) {
 function xaVecnOccsOf(psym, pt) {
   const nm = xaVecnPtypeSym(pt);
   const rs = xaRecLenOccs(psym, pt);
-  if ((nm === null)) {
-    return rs;
-  } else {
+  const lin = xaVlinPtypeLin(pt);
+  if (al_truthy(lin)) {
+    return cons([psym, lin, xaVecnPtypeOptP(pt)], rs);
+  } else if (al_truthy(nm)) {
     return cons([psym, nm, xaVecnPtypeOptP(pt)], rs);
+  } else if (al_truthy(xaVlinPtypeUnionP(pt))) {
+    return xaVlinUnionOccs(xaVlinPtypeSlots(pt), psym, rs);
+  } else {
+    return rs;
   }
 }
 
@@ -1097,7 +1111,11 @@ function xaVecnOccsGuards(own, prior, acc) {
     return xaVecnConjList(reverse(acc));
   } else {
     const o = head(own);
-    const g = xaVecnLenGuardOpt(nth(0n, o), nth(2n, o), xaVecnOccPeers(prior, nth(1n, o), nth(0n, o), null));
+    const g = (
+      al_truthy(xaVlinP(nth(1n, o)))
+        ? null
+        : xaVecnLenGuardOpt(nth(0n, o), nth(2n, o), xaVecnOccPeers(prior, nth(1n, o), nth(0n, o), null))
+    );
     return xaVecnOccsGuards(tail(own), xaAppendFast(prior, [o]), ((g === null) ? acc : cons(g, acc)));
   }
 }
@@ -1188,8 +1206,11 @@ function xaVecnRetLenGuard(rsym, rtype, params, ptypes) {
  * synthesized guard raises.
  */
 function xaVecnWrapRetLen(body, rtype, params, ptypes) {
-  const g = xaVecnRetLenGuard(sym("__air_ret"), rtype, params, ptypes);
-  if ((g === null)) {
+  const expected = xaVlinRetExpected(rtype, params, ptypes);
+  const g = (al_truthy(expected) ? null : xaVecnRetLenGuard(sym("__air_ret"), rtype, params, ptypes));
+  if (al_truthy(expected)) {
+    return xaVlinWrapRetExpected(body, rtype, expected);
+  } else if ((g === null)) {
     return body;
   } else {
     return [
@@ -1209,6 +1230,12 @@ function xaVecnWrapRetLen(body, rtype, params, ptypes) {
  * closed-world elision rewraps a definition.
  */
 function xaVecnWrapRetGuards(body, rtype, symret, params, ptypes, cmod) {
-  return xaVecnWrapRetLen(((symret === null) ? body : xaAirLCmodWrapRetGuard(body, rtype, cmod)), rtype, params, ptypes);
+  return xaVlinWrapRetUnion(
+    xaVecnWrapRetLen(((symret === null) ? body : xaAirLCmodWrapRetGuard(body, rtype, cmod)), rtype, params, ptypes),
+    rtype,
+    params,
+    ptypes,
+    cmod
+  );
 }
 

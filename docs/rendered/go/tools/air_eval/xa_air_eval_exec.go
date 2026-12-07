@@ -506,6 +506,8 @@ func xaireCallRtNumStr(rname string, vals XaaeAnyList, st XaaeState) any {
 						}(),
 					),
 				)
+			case "rt_b_vecx_append", "rt_b_vecx_push", "rt_b_vecx_sub", "rt_b_vecx_take", "rt_b_vecx_drop", "rt_b_vecx_tail":
+				return xaireRtVecx(rname, vals, st)
 			case "rt_b_string_eq_at":
 				return xaireRtStringEqAt(vals, dgen, mem)
 			case "rt_b_string_join":

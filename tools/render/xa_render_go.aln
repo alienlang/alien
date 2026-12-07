@@ -1250,6 +1250,8 @@
        (xar-t18b-go-dyn-pack args env stbl))
       ((equal hn "__xar_t18b_dyn_call")
        (xar-t18b-go-dyn-call args env stbl))
+      ((equal hn "__xar_t21_vecop")
+       (xar-t21-render-go args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-go-render-user-call hn args env stbl))
       ((equal hn "quote")

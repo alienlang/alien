@@ -474,10 +474,11 @@ func xaGtypEraseUvsetEval(t0 any, uvset any, kstk any) any {
 	} else if alEqual(alHead(t0), "u") {
 		return xaGtypEraseUvsetEval(nth(1, t0), uvset, alCons([]any{3, nth(2, t0)}, kstk))
 	} else if alEqual(alHead(t0), "vn") {
+		len0 := func() any { if alTruthy(xaVluLenHasUvInP(nth(3, t0), uvset)) { return nil }; return nth(3, t0) }()
 		return xaGtypEraseUvsetEval(
 			nth(2, t0),
 			uvset,
-			alCons([]any{10, nth(1, t0), nth(3, t0), xaNthSafe(4, t0)}, kstk),
+			alCons([]any{10, nth(1, t0), len0, xaNthSafe(4, t0)}, kstk),
 		)
 	} else {
 		return xaGtypEraseUvsetCont(t0, uvset, kstk)
@@ -545,7 +546,11 @@ func xaGtypEraseUvsetCont(val any, uvset any, kstk any) any {
 				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{9, ndone, alTail(rest), inf}, rem))
 			}
 		} else if alEqual(kind, 10) {
-			return xaGtypEraseUvsetCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), uvset, rem)
+			return xaGtypEraseUvsetCont(
+				func() any { if (nth(2, fr) == nil) { return func() any { if alEqual(nth(1, fr), "vec") { return []any{"g", "vec", []any{val}} }; return nth(1, fr) }() }; return xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)) }(),
+				uvset,
+				rem,
+			)
 		} else {
 			return xaGtypEraseUvsetCont(xaGtypMkOpt(val), uvset, rem)
 		}
@@ -1476,7 +1481,7 @@ func xaGtypApcvGen(hn any, args_orig any, arg_vals any, env any, state any, dyn 
 // concrete fn-type return.
 // local
 func xaGtypApcvGenCheck(hn any, args_orig any, arg_vals any, env any, state any, dyn any, argc any, rawps any, rawret any, fhit any, fneff any, tmap1 any, iptypes0 any, iptypes any, la any, grhit any, curfn any, ft2 any, st0 any, isinf any, grtbl any) any {
-	dyn2a := xaGtypChkArgPairs(hn, alHead(la), iptypes, state, alTail(la))
+	dyn2a := xaVluChkArgPairsTmap(hn, alHead(la), iptypes, tmap1, state, alTail(la))
 	_pe := xaGtypStrictPidChkErasure(hn, alHead(la), iptypes, state, dyn2a)
 	_sl := xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a)
 	dyn2b := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
@@ -1582,7 +1587,10 @@ func xaGtypApcvBi(hn any, args_orig any, arg_vals any, env any, state any, dyn a
 		)
 	} else if (alEqual(hn_2, "vec-make") && alEqual(argc, 2)) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
-		return xaGtypEvalVecMake(args_orig, arg_vals, state, dyn)
+		return xaGtypEvalVecMake(args_orig, arg_vals, env, state, dyn)
+	} else if alTruthy(xaVluBiP(hn_2, argc)) {
+		_sl := func() any { if alEqual(hn_2, "vec-push") { return true }; return xaGtypChkStrictLamArgs(args_orig, nil, state, dyn) }()
+		return xaVluEvalBi(hn_2, argc, args_orig, arg_vals, env, state, dyn)
 	} else if alTruthy(xaGtypPackedBiP(hn_2, argc)) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
 		pres := xaGtypEvalPackedVecn(hn_2, argc, args_orig, arg_vals, env, state, dyn)

@@ -550,7 +550,8 @@ xa_split_ret_refinement_tp(Rawret, Stbl, Isstypes, Tpset) ->
                 true -> [Rawret];
                 false -> case is_atom(T0) of
                     true -> Ts = string:lowercase(al_str(T0)),
-                    case ((Ts =:= "values") orelse
+                    case (al_truthy(xa_xif_lenvec_ret_p(Rawret)) orelse
+                        (Ts =:= "values") orelse
                         (Ts =:= "fn") orelse
                         (Ts =:= "struct") orelse
                         (Ts =:= "?") orelse

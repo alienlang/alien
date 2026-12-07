@@ -924,7 +924,7 @@ export function xalPackImportsLoop(keys: XalStrlist, selfMods: XalStrset, acc: X
  * Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
  */
 export function xalSigScannerVer(): string {
-  return "xsg8-scan-v8";
+  return "xsg8-scan-v9";
 }
 
 /** Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries. */

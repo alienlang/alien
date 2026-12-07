@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -333,7 +333,7 @@ pub fn xa_gtyp_absorb_deep_loop(stk: Val, subst: Val, n: Val) -> Val {
         } else if (head(t0) == "u") {
             xa_gtyp_absorb_deep_loop(cons(nth(1, t0), cons(nth(2, t0), rem)), subst_2, (n + 1))
         } else if (head(t0) == "vn") {
-            xa_gtyp_absorb_deep_loop(cons(nth(2, t0), rem), subst_2, (n + 1))
+            xa_gtyp_absorb_deep_loop(cons(nth(2, t0), rem), xa_vlu_tx_absorb_slot(nth(3, t0), subst_2), (n + 1))
         } else {
             xa_gtyp_absorb_deep_loop(rem, subst_2, (n + 1))
         }
@@ -1730,7 +1730,7 @@ fn xa_gtyp_unify_nil_t1(t2: Val, rem: Val, subst: Val, n: Val) -> Val {
     if ((t2 == "nil") || (t2 == "bool") || (t2 == "list")) {
         xa_gtyp_unify_loop_n(rem, subst, n)
     } else if (pairp(t2) && (head(t2) == "?")) {
-        xa_gtyp_unify_loop_n(rem, subst, n)
+        xa_gtyp_unify_loop_n(rem, xa_vlu_tx_absorb_type(nth(1, t2), subst), n)
     } else if (pairp(t2) && ((head(t2) == "g") || (head(t2) == "h")) && (nth(1, t2) == "list")) {
         xa_gtyp_unify_loop_n(rem, subst, n)
     } else if (pairp(t2) && (head(t2) == "u")) {
@@ -2100,15 +2100,26 @@ pub fn xa_gtyp_bot_sink_loop(stk: Val, subst: Val, n: Val, seen: Val) -> Val {
 /// `(ok . subst)`; failed attempts never leak their bindings because `subst` is persistent, and the shared
 /// step count `n` bounds the search.
 pub fn xa_gtyp_unify_or_some(t1: Val, ms: Val, subst: Val, n: Val) -> Val {
+    if (al_truthy(&(subst)) &&
+        (!(subst.get(" ?vltx")).is_none()) &&
+        al_truthy(&(xa_vlu_or_has_vn_p(ms, subst)))) {
+        xa_vlu_or_some(t1, ms, subst, n)
+    } else {
+        xa_gtyp_unify_or_some_plain(t1, ms, subst, n)
+    }
+}
+
+/// Plain member-by-member union matching when no active length-indexed disjunction is present.
+pub fn xa_gtyp_unify_or_some_plain(t1: Val, ms: Val, subst: Val, n: Val) -> Val {
     if ms.is_none() {
         cons(None, subst)
     } else {
         let _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()));
         let r = xa_gtyp_unify_loop_n(vec![cons(t1, head(ms))], subst, n);
-        if al_truthy(&(head(r))) {
+        if (al_truthy(&(head(r))) && al_truthy(&(xa_vlu_tx_trial_ok_p(tail(r))))) {
             r
         } else {
-            xa_gtyp_unify_or_some(t1, tail(ms), subst, (n + 1))
+            xa_gtyp_unify_or_some_plain(t1, tail(ms), subst, (n + 1))
         }
     }
 }
@@ -2499,7 +2510,8 @@ pub fn xa_gtyp_inv_eq_loop(stk: Val, subst: Val) -> Val {
                     None
                 }
             } else if (head(a) == "vn") {
-                if ((nth(1, a) == nth(1, b)) && (nth(3, a) == nth(3, b))) {
+                if ((nth(1, a) == nth(1, b)) &&
+                    (xa_vecn_deref_len(nth(3, a), subst) == xa_vecn_deref_len(nth(3, b), subst))) {
                     xa_gtyp_inv_eq_loop(cons(cons(nth(2, a), nth(2, b)), rem), subst)
                 } else {
                     None
@@ -3641,11 +3653,12 @@ pub fn xa_gtyp_join_vn(d1: Val, d2: Val, subst: Val) -> Val {
             } else {
                 nth(1, d1)
             }
-        } else if (nth(3, d1) == nth(3, d2)) {
+        } else if ((!(xa_vecn_deref_len(nth(3, d1), subst)).is_none()) &&
+            (xa_vecn_deref_len(nth(3, d1), subst) == xa_vecn_deref_len(nth(3, d2), subst))) {
             xa_gtyp_mk_vn_k(
                 nth(1, d1),
                 nth(2, d1),
-                nth(3, d1),
+                xa_vecn_deref_len(nth(3, d1), subst),
                 al_or(xa_nth_safe(4, d1), || xa_nth_safe(4, d2))
             )
         } else {

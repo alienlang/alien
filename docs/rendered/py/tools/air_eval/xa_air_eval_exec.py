@@ -258,7 +258,7 @@ def xaire_call_rt_num_str(rname: str, vals: XaaeAnyList, st: XaaeState):
                 al_num_eq(nth(2, dv), 5) and
                 al_equal(xaire_href_hdr_kind(nth(1, dv), mem), 104)) else xaire_trap("type", (rname + " expects vec or struct")))))
         )
-    ) if al_equal(__xar_k, "rt_b_vec_set") or al_equal(__xar_k, "rt_fbip_vec_set") else (xaire_rt_string_eq_at(vals, dgen, mem) if al_equal(__xar_k, "rt_b_string_eq_at") else (xaire_rt_string_join(vals, dgen, mem, astk) if al_equal(__xar_k, "rt_b_string_join") else (xaire_req_arity(
+    ) if al_equal(__xar_k, "rt_b_vec_set") or al_equal(__xar_k, "rt_fbip_vec_set") else (xaire_rt_vecx(rname, vals, st) if al_equal(__xar_k, "rt_b_vecx_append") or al_equal(__xar_k, "rt_b_vecx_push") or al_equal(__xar_k, "rt_b_vecx_sub") or al_equal(__xar_k, "rt_b_vecx_take") or al_equal(__xar_k, "rt_b_vecx_drop") or al_equal(__xar_k, "rt_b_vecx_tail") else (xaire_rt_string_eq_at(vals, dgen, mem) if al_equal(__xar_k, "rt_b_string_eq_at") else (xaire_rt_string_join(vals, dgen, mem, astk) if al_equal(__xar_k, "rt_b_string_join") else (xaire_req_arity(
         1,
         "rt_b_string_length",
         vals,
@@ -383,7 +383,7 @@ def xaire_call_rt_num_str(rname: str, vals: XaaeAnyList, st: XaaeState):
                 else xaire_trap("type", "rt_b_string_to_symbol expects string")
             )
         )
-    ) if al_equal(__xar_k, "rt_b_string_to_symbol") else xaire_call_rt_conv(rname, vals, st)))))))))))))))))))))))))(rname))
+    ) if al_equal(__xar_k, "rt_b_string_to_symbol") else xaire_call_rt_conv(rname, vals, st))))))))))))))))))))))))))(rname))
 
 # Runtime routines for symbol/int/f64 conversions, list `nth`/`reverse`, string append and map
 # construction/length, falling through to `xaire-call-rt-map`.

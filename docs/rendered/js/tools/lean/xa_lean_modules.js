@@ -137,6 +137,18 @@ function xalCheckI64vecExpr(expr, vt, fnName, vmap) {
         (rs(xalCheckI64vecExpr(head(tail(expr)), vt, fnName, vmap)))(),
         xalCheckI64vecMatchClauses(tail(tail(expr)), vt, al_eq(hd, sym("match")), fnName, vmap)
       );
+    } else if (al_truthy(xalT21cVecxOpP(hd))) {
+      const args = tail(expr);
+      const ra = (
+        al_truthy(xalProperListP(args))
+          ? xalCheckI64vecList(args, vt, fnName, vmap)
+          : cons(true, null)
+      );
+      if ((head(ra) === null)) {
+        return ra;
+      } else {
+        return xalT21cAuditVecxExpr(hd, args, vt, fnName);
+      }
     } else if (al_truthy(xalVecSafeOpP(hd))) {
       const args = tail(expr);
       const ra = (
@@ -187,7 +199,7 @@ function xalHasVecSafeOpLoop(stk) {
       const hd = head(expr);
       const tl = tail(expr);
       if (symbolp(hd)) {
-        if (al_truthy(xalVecSafeOpP(hd))) {
+        if ((al_truthy(xalVecSafeOpP(hd)) || al_truthy(xalT21cVecxOpP(hd)))) {
           return true;
         } else {
           return xalHasVecSafeOpLoop(((tl === null) ? rem : cons(tl, rem)));
@@ -2458,9 +2470,9 @@ function xalModTypeExprPWith(expr, env, allowBang, inArg) {
         al_truthy(allowBang)
           ? (al_equal(s, "vec") ? ((n === 1n) ? xalModTypeExprPWith(head(args), env, null, true) : ((n === 2n) ? (
             al_truthy(xalModTypeExprPWith(head(args), env, null, true))
-              ? xalVecLenLitP(head(tail(args)))
+              ? xalT21cLenSlotKP(head(tail(args)))
               : null
-          ) : null)) : (al_truthy(xalPackedVecBaseP(s)) ? ((n === 1n) ? xalVecLenLitP(head(args)) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalModTypeExprListP(args, env, null) : null) : null)))
+          ) : null)) : (al_truthy(xalPackedVecBaseP(s)) ? ((n === 1n) ? xalT21cLenSlotKP(head(args)) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalModTypeExprListP(args, env, null) : null) : null)))
           : null
       );
     } else if (al_equal(s, "vec")) {
@@ -2469,14 +2481,14 @@ function xalModTypeExprPWith(expr, env, allowBang, inArg) {
       } else if ((n === 2n)) {
         return (
           al_truthy(xalModTypeExprPWith(head(args), env, null, true))
-            ? xalVecLenLitP(head(tail(args)))
+            ? xalT21cLenSlotKP(head(tail(args)))
             : null
         );
       } else {
         return null;
       }
     } else if (al_truthy(xalPackedVecBaseP(s))) {
-      return ((n === 1n) ? xalVecLenLitP(head(args)) : null);
+      return ((n === 1n) ? xalT21cLenSlotKP(head(args)) : null);
     } else if ((al_equal(s, "list") ||
       al_equal(s, "pvec") ||
       al_equal(s, "?") ||

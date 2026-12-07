@@ -615,7 +615,12 @@ def xal_t12_nested_lenvar_p(ty: Any, top_p: bool, tparams: Any) -> bool:
         return None
     elif (not al_truthy(xal_proper_list_p(ty))):
         return None
-    elif ((not al_truthy(top_p)) and (not (xal_t12_type_lenvar(ty, tparams) is None))):
+    elif ((not al_truthy(top_p)) and
+        ((not (xal_t12_type_lenvar(ty, tparams) is None)) or
+            al_truthy((
+                lambda p:
+                    (xal_t21c_lin_shape_p(tail(p)) if (not (p is None)) else None)
+            )(xal_t12_vec_type_parts(ty))))):
         return True
     else:
         return xal_t12_nested_lenvar_list(tail(ty), tparams)
@@ -1361,7 +1366,12 @@ def xal_t12_rw_defun(f: Any, amap: dict[Any, Any], tmap: Any, srefs: dict[Any, A
             info = tail(pinfo)
             names = al_at(info, 0)
             types = al_at(info, 1)
-            shape_msg = xal_t12_check_len_shapes(types, (rawret if al_truthy(hasret) else None), tparams)
+            has_cmp = xal_t21c_sig_has_compound_p(types, (rawret if al_truthy(hasret) else None))
+            shape_msg = (
+                None
+                if al_truthy(has_cmp)
+                else xal_t12_check_len_shapes(types, (rawret if al_truthy(hasret) else None), tparams)
+            )
             if (not (shape_msg is None)):
                 return xal_t12_err(shape_msg)
             else:
@@ -1370,7 +1380,17 @@ def xal_t12_rw_defun(f: Any, amap: dict[Any, Any], tmap: Any, srefs: dict[Any, A
 # Second half of the function rewrite: fact generation, body audits and reassembly.
 # local
 def xal_t12_rw_defun_in(f: Any, hr: Any, praw: Any, tparams: Any, hasret: bool, rawret: Any, hascap: bool, rawcap: Any, bforms: Any, names: Any, types: Any, amap: dict[Any, Any], tmap: Any, srefs: dict[Any, Any], crefs: dict[Any, Any], decls: dict[Any, bool], lvsigs: dict[Any, Any]) -> tuple[bool, Any]:
-    lvr = xal_t12_lenvar_loop(tparams, names, types, (rawret if al_truthy(hasret) else None), tparams, None, None)
+    lvr = (
+        xal_t21c_vlen_sig_facts(
+            names,
+            types,
+            (rawret if al_truthy(hasret) else None),
+            tparams,
+            str(al_at(hr, 0))
+        )
+        if al_truthy(xal_t21c_sig_has_compound_p(types, (rawret if al_truthy(hasret) else None)))
+        else xal_t12_lenvar_loop(tparams, names, types, (rawret if al_truthy(hasret) else None), tparams, None, None)
+    )
     pr = xal_t12_rw_params(praw, amap, tmap, srefs, None, None)
     rr = xal_t12_rw_ret((rawret if al_truthy(hasret) else None), amap, tmap, srefs)
     if (head(lvr) is None):

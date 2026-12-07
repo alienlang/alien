@@ -2171,39 +2171,47 @@ func xafIsRefinementBaseSymP(s any, tmap any) any {
 								(!(alAt(s, 0) == 33)),
 								func() any {
 									return alAnd(
-										(!(alEqual(s, "or") ||
-											alTruthy(xafIsTypeCtorHeadP(s)) ||
-											alEqual(s, "quote") ||
-											alEqual(s, "quasiquote") ||
-											alEqual(s, "unquote") ||
-											alEqual(s, "unquote-splicing") ||
-											alEqual(s, "struct") ||
-											alEqual(s, "defstruct") ||
-											alEqual(s, "data") ||
-											alEqual(s, "type") ||
-											alEqual(s, "module") ||
-											alEqual(s, "import") ||
-											alEqual(s, "trait") ||
-											alEqual(s, "impl") ||
-											alEqual(s, "->") ||
-											alEqual(s, "nil") ||
-											alEqual(s, "t") ||
-											alEqual(s, "_"))),
+										(!(alAt(s, 0) == 38)),
 										func() any {
-											return func() any {
-												if ((!(tmap == nil)) && alHas(tmap, s)) {
-													ent := alGet(tmap, s)
-													if alEq(ent, alSym("nominal")) {
-														return true
-													} else if alEq(ent, alSym("nominal-param")) {
-														return nil
-													} else {
-														return (alLen(alAt(ent, 0)) == 0)
-													}
-												} else {
-													return true
-												}
-											}()
+											return alAnd(
+												(!(alEqual(s, "or") ||
+													alEqual(s, "+") ||
+													alEqual(s, "-") ||
+													alEqual(s, "*") ||
+													alTruthy(xafIsTypeCtorHeadP(s)) ||
+													alEqual(s, "quote") ||
+													alEqual(s, "quasiquote") ||
+													alEqual(s, "unquote") ||
+													alEqual(s, "unquote-splicing") ||
+													alEqual(s, "struct") ||
+													alEqual(s, "defstruct") ||
+													alEqual(s, "data") ||
+													alEqual(s, "type") ||
+													alEqual(s, "module") ||
+													alEqual(s, "import") ||
+													alEqual(s, "trait") ||
+													alEqual(s, "impl") ||
+													alEqual(s, "->") ||
+													alEqual(s, "nil") ||
+													alEqual(s, "t") ||
+													alEqual(s, "_"))),
+												func() any {
+													return func() any {
+														if ((!(tmap == nil)) && alHas(tmap, s)) {
+															ent := alGet(tmap, s)
+															if alEq(ent, alSym("nominal")) {
+																return true
+															} else if alEq(ent, alSym("nominal-param")) {
+																return nil
+															} else {
+																return (alLen(alAt(ent, 0)) == 0)
+															}
+														} else {
+															return true
+														}
+													}()
+												},
+											)
 										},
 									)
 								},

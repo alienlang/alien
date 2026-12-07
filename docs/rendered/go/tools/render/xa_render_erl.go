@@ -3472,6 +3472,7 @@ func xarErlCallExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 		(alEqual(hn, "__xar_t15_generic"))(xarT15ErlRenderGeneric(args, env, stbl, lvl)),
 		(alEqual(hn, "__xar_t18b_dyn_pack"))(xarT18bErlDynPack(args, env, stbl)),
 		(alEqual(hn, "__xar_t18b_dyn_call"))(xarT18bErlDynCall(args, env, stbl)),
+		(alEqual(hn, "__xar_t21_vecop"))(xarT21RenderErl(args, env, stbl)),
 		((!alTruthy(xarSpecialHeadP(hn))) && (!(lhit == nil)))(
 			func() any {
 				avals0, u1 := xarErlExprList(args, env, stbl, nil)

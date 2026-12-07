@@ -428,12 +428,30 @@ def xa_air_v_unique_alloc_rt_p(cname):
                 (
                     al_equal(cname, "rt_b_vec_make") or
                     (
-                        al_equal(cname, "rt_b_list_to_vec") or
+                        al_equal(cname, "rt_b_vecx_append") or
                         (
-                            al_equal(cname, "rt_b_f64_vec_make") or
+                            al_equal(cname, "rt_b_vecx_push") or
                             (
-                                al_equal(cname, "rt_str_append2") or
-                                (al_equal(cname, "rt_b_string_append") or al_equal(cname, "rt_f64_box"))
+                                al_equal(cname, "rt_b_vecx_sub") or
+                                (
+                                    al_equal(cname, "rt_b_vecx_take") or
+                                    (
+                                        al_equal(cname, "rt_b_vecx_drop") or
+                                        (
+                                            al_equal(cname, "rt_b_vecx_tail") or
+                                            (
+                                                al_equal(cname, "rt_b_list_to_vec") or
+                                                (
+                                                    al_equal(cname, "rt_b_f64_vec_make") or
+                                                    (
+                                                        al_equal(cname, "rt_str_append2") or
+                                                        (al_equal(cname, "rt_b_string_append") or al_equal(cname, "rt_f64_box"))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )

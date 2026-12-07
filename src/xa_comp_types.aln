@@ -661,6 +661,9 @@
          ((and (equal argc 2)
             (or (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/")))
           (xa-typ-eval (car args) env (cons (list 9 (nth 1 args) env) kstk) state))
+         ((xa-vlu-bi-p hn argc)
+          (xa-typ-eval (car args) env
+            (cons (list 16 (if (and (equal hn "vec-append") (equal argc 2)) (nth 1 args) nil) env) kstk) state))
          (t
           (let ((bt (xa-typ-builtin-ret hn argc)))
             (if (not (equal bt 0))
@@ -940,6 +943,12 @@
         ((equal kind 14)
          (xa-typ-cont (xa-typ-ann-widen (nth 1 fr) val) rem state))
         ((equal kind 15) (xa-typ-cont (xa-rec-mono-get val (nth 1 fr)) rem state))
+        ((equal kind 16)
+         (let ((k (xa-vlu-mono-vec-kind val)))
+           (cond
+             ((stringp k) (xa-typ-cont k rem state))
+             ((not (null (nth 1 fr))) (xa-typ-eval (nth 1 fr) (nth 2 fr) (cons (list 16 nil nil) rem) state))
+             (t (xa-typ-cont 0 rem state)))))
         (t (xa-typ-cont 0 rem state))))))
 
 ;; Evaluates `xa-typ-eval` and maps unreachable `"__err__"` bottom results back to `0` (`any`).
@@ -1393,8 +1402,10 @@
 ;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 ;; `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 (def xa-typ-chk-bi-args (hn argc args idx env state)
-  (if (null args)
-    t
+  (cond
+    ((and (equal idx 0) (xa-vlu-bi-p hn argc)) (xa-vlu-mono-chk-bi hn argc args env state))
+    ((null args) t)
+    (t
     (let ((tk (xa-typ-bi-argk hn argc args idx env state)))
       (cond
         ((not (equal tk 0))
@@ -1445,7 +1456,7 @@
                        (cat " expected pair/list, got " (xa-typ-name ta)))))))
              (xa-typ-chk-bi-args hn argc (cdr args) (+ idx 1) env state))))
         (t
-         (xa-typ-chk-bi-args hn argc (cdr args) (+ idx 1) env state))))))
+         (xa-typ-chk-bi-args hn argc (cdr args) (+ idx 1) env state)))))))
 
 ;; Verifies an expression's inferred gradual type is compatible with its expected return type `exp`
 ;; (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod-lim`).
@@ -1659,9 +1670,10 @@
        ((equal t0 "pvec") "pvec")
        ((equal t0 "function") "fn")
        ((xa-typ-is-vecn-p t0)
-        (let ((vk (xa-typ-vecn-kind t0)))
-          (if (null (xa-vecn-desc-sym-name t0))
-            (xa-gtyp-mk-vn vk (if (equal vk "vec") nil (xa-vecn-packed-elem vk)) (xa-typ-vecn-len t0))
+        (let ((vk (xa-typ-vecn-kind t0))
+              (vl (xa-typ-vecn-len t0)))
+          (if (and (not (null vl)) (not (xa-vlin-desc-suffix-p (xa-vecn-desc-suffix t0))))
+            (xa-gtyp-mk-vn vk (if (equal vk "vec") nil (xa-vecn-packed-elem vk)) vl)
             vk)))
        ((xa-typ-is-tup-p t0) "vec")
        ((xa-typ-rec-code-p t0) (xa-gtrec-from-code t0))
@@ -2339,7 +2351,11 @@
              (xa-gtyp-resolve-cont (xa-gtyp-mk-or-k (reverse ndone) inf) subst rem n)
              (xa-gtyp-resolve-ev (car todo) subst (cons (list 9 ndone (cdr todo) inf) rem) n))))
         ((equal kind 10)
-         (xa-gtyp-resolve-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) subst rem n))
+         (xa-gtyp-resolve-cont
+           (if (null (nth 2 fr))
+             (if (equal (nth 1 fr) "vec") (list "g" "vec" (list val)) (nth 1 fr))
+             (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)))
+           subst rem n))
         (t
          (let ((ndone (cons val (nth 2 fr)))
                (todo (nth 3 fr)))
@@ -2480,6 +2496,8 @@
          (xa-gtyp-occurs-n uid (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst n1))
         ((xa-gtyp-vn-p t0)
          (xa-gtyp-occurs-n uid (cons (nth 2 t0) (cons (nth 3 t0) rem)) subst n1))
+        ((xa-vlin-p t0)
+         (xa-gtyp-occurs-n uid (xa-vlu-push-vars (nth 2 t0) rem) subst n1))
         (t (xa-gtyp-occurs-n uid rem subst n1))))))
 
 ;; Zips two parallel type-argument lists onto the unification constraint stack.

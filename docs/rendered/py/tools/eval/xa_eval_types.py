@@ -307,7 +307,7 @@ def xae_validate_type_expr(texpr, smap, tpset, effset, intarg, allow_val):
                 if al_num_eq(n, 1):
                     return xae_validate_type_expr(head(args), smap, tpset, effset, True, None)
                 elif al_truthy(xae_vec_len_form_p(args, n, "!vec")):
-                    xae_t12_chk_lenvar_scope(head(tail(args)), tpset, texpr)
+                    xae_t21_chk_len_scope(head(tail(args)), tpset, texpr)
                     return xae_validate_type_expr(head(args), smap, tpset, effset, True, None)
                 else:
                     return xae_raise("Type error: !vec expects 1 type argument")
@@ -318,7 +318,7 @@ def xae_validate_type_expr(texpr, smap, tpset, effset, intarg, allow_val):
                     return xae_validate_type_list(args, smap, tpset, effset, True)
             elif (al_truthy(isb) and al_truthy(xae_typed_vec_head_p(s))):
                 if al_truthy(xae_typed_vec_len_form_p(args, n, ("!" + s))):
-                    return xae_t12_chk_lenvar_scope(head(args), tpset, texpr)
+                    return xae_t21_chk_len_scope(head(args), tpset, texpr)
                 else:
                     return xae_raise(("Type error: uniqueness annotation !" + s + " cannot be parameterized"))
             elif al_truthy(isb):
@@ -327,13 +327,13 @@ def xae_validate_type_expr(texpr, smap, tpset, effset, intarg, allow_val):
                 if al_num_eq(n, 1):
                     return xae_validate_type_expr(head(args), smap, tpset, effset, True, None)
                 elif al_truthy(xae_vec_len_form_p(args, n, "vec")):
-                    xae_t12_chk_lenvar_scope(head(tail(args)), tpset, texpr)
+                    xae_t21_chk_len_scope(head(tail(args)), tpset, texpr)
                     return xae_validate_type_expr(head(args), smap, tpset, effset, True, None)
                 else:
                     return xae_raise("Type error: vec expects 1 type argument")
             elif al_truthy(xae_typed_vec_head_p(s)):
                 if al_truthy(xae_typed_vec_len_form_p(args, n, s)):
-                    return xae_t12_chk_lenvar_scope(head(args), tpset, texpr)
+                    return xae_t21_chk_len_scope(head(args), tpset, texpr)
                 else:
                     return xae_raise(("Type error: type " + s + " expects 0 type arguments, got " + str(n)))
             elif (al_equal(s, "list") or al_equal(s, "pvec") or al_equal(s, "?") or al_equal(s, "future")):
@@ -1796,6 +1796,8 @@ def xae_norm_type(typ0, tpset, smap):
             as_ = tail(typ)
             if (not al_num_eq(xae_proper_list_len_loop(as_, 0), 2)):
                 return "vec"
+            elif pairp(head(tail(as_))):
+                return xae_t21_norm_vec_len("vec", head(tail(as_)))
             elif al_truthy(xae_t12_len_sym_p(head(tail(as_)))):
                 return xae_t12_lenvar_pt("vec", head(tail(as_)))
             elif al_truthy(xae_vec_len_ok_p(head(tail(as_)))):
@@ -1806,6 +1808,8 @@ def xae_norm_type(typ0, tpset, smap):
             as_ = tail(typ)
             if (not al_num_eq(xae_proper_list_len_loop(as_, 0), 1)):
                 return hs
+            elif pairp(head(as_)):
+                return xae_t21_norm_vec_len(hs, head(as_))
             elif al_truthy(xae_t12_len_sym_p(head(as_))):
                 return xae_t12_lenvar_pt(hs, head(as_))
             elif al_truthy(xae_vec_len_ok_p(head(as_))):
@@ -1979,6 +1983,8 @@ def xae_type_expected_name(pt) -> str:
         return ("(? (" + xae_type_expected_name(tail(pt)) + "))")
     elif pairp(pt):
         return str(head(pt))
+    elif al_truthy(xae_t21_vlin_pt_p(pt)):
+        return xae_t21_vlin_pt_name(pt)
     elif al_truthy(xae_str_pfx_p(pt, "vecn:")):
         return ("(vec _ " + al_sub(pt, 5, al_len(pt)) + ")")
     elif al_truthy(xae_str_pfx_p(pt, "f64vn:")):
@@ -2010,7 +2016,9 @@ def xae_type_expected_name(pt) -> str:
 
 # Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 def xae_type_ok_p(pt, v, smap):
-    if al_equal(pt, 0):
+    if al_truthy(xae_t21_ret_pt_p(pt)):
+        return xae_t21_ret_ok_p(pt, v)
+    elif al_equal(pt, 0):
         return True
     elif al_equal(pt, "any"):
         return True
@@ -2116,6 +2124,8 @@ def xae_type_ok_p(pt, v, smap):
         return al_bool(isinstance(v, list))
     elif al_equal(pt, "i64raw"):
         return xae_fix64p(v)
+    elif al_truthy(xae_t21_vlin_pt_p(pt)):
+        return xae_t21_vlin_kind_ok_p(pt, v)
     elif al_truthy(xae_str_pfx_p(pt, "vecn:")):
         n = xae_parse_uint_loop(pt, 5, al_len(pt), 0)
         return (

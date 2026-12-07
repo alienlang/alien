@@ -362,6 +362,9 @@ fn xaire_call_rt_num_str(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val
                     )
                 )
             }
+            "rt_b_vecx_append" | "rt_b_vecx_push" | "rt_b_vecx_sub" | "rt_b_vecx_take" | "rt_b_vecx_drop" | "rt_b_vecx_tail" => {
+                xaire_rt_vecx(rname, vals, st)
+            }
             "rt_b_string_eq_at" => {
                 xaire_rt_string_eq_at(vals, dgen, mem)
             }

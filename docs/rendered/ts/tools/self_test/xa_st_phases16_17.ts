@@ -3105,7 +3105,8 @@ export function xatRunPhase17(cfg: unknown, td: unknown): unknown {
         xatCheckO4r9Xao(cliBin, comp, linkerBin, td),
         xatCheckP16c(cliBin, comp, linkerBin, td),
         xatCheckP16d(cliBin, comp, td),
-        xatCheckP16e(cliBin, comp, td)
+        xatCheckP16e(cliBin, comp, td),
+        xatT21cRetGuards(cfg)
       ]
     ),
     () => xatPass(

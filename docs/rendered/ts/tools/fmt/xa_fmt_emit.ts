@@ -637,6 +637,13 @@ function xafEmitListNode(src: unknown, nd: unknown, col: unknown): unknown {
       return xafT18EmitTyPat(src, nd, hdS, args, trail, col);
     } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("t18-bind-form"))) {
       return xafT18EmitBindForm(src, nd, hdS, hn, args, trail, col);
+    } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("t21-len"))) {
+      const flat = xafT21FlatLenNode(src, nd, col);
+      if ((!(flat === null))) {
+        return flat;
+      } else {
+        return xafEmitListDefault(src, nd, hdS, args, trail, col);
+      }
     } else {
       return xafEmitListDefault(src, nd, hdS, args, trail, col);
     }

@@ -1965,16 +1965,26 @@ export function xaeModTypeExprP(expr: unknown, typs: unknown, aliases: unknown, 
     } else if (al_equal(s, "dyn")) {
       return al_bool((n === 1n));
     } else if ((al_truthy(isBang) && al_equal(s, "vec"))) {
-      return ((n === 1n) ? xaeModTypeExprP(head(args), typs, aliases, modmap, tpset) : null);
+      return (
+        al_truthy(((n === 1n) ? true : ((n === 2n) ? xaeVecLenOkP(head(tail(args))) : null)))
+          ? xaeModTypeExprP(head(args), typs, aliases, modmap, tpset)
+          : null
+      );
     } else if ((al_truthy(isBang) && al_equal(s, "map"))) {
       return ((n === 2n) ? xaeModTypeExprListP(args, typs, aliases, modmap, tpset) : null);
+    } else if ((al_truthy(isBang) && al_truthy(xaeTypedVecHeadP(s)))) {
+      return ((n === 1n) ? xaeVecLenOkP(head(args)) : null);
     } else if (al_truthy(isBang)) {
       return null;
-    } else if ((al_equal(s, "list") ||
-      al_equal(s, "vec") ||
-      al_equal(s, "pvec") ||
-      al_equal(s, "?") ||
-      al_equal(s, "future"))) {
+    } else if (al_equal(s, "vec")) {
+      return (
+        al_truthy(((n === 1n) ? true : ((n === 2n) ? xaeVecLenOkP(head(tail(args))) : null)))
+          ? xaeModTypeExprP(head(args), typs, aliases, modmap, tpset)
+          : null
+      );
+    } else if (al_truthy(xaeTypedVecHeadP(s))) {
+      return ((n === 1n) ? xaeVecLenOkP(head(args)) : null);
+    } else if ((al_equal(s, "list") || al_equal(s, "pvec") || al_equal(s, "?") || al_equal(s, "future"))) {
       return ((n === 1n) ? xaeModTypeExprP(head(args), typs, aliases, modmap, tpset) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
       return ((n === 2n) ? xaeModTypeExprListP(args, typs, aliases, modmap, tpset) : null);

@@ -1973,6 +1973,8 @@ func xanVcEvalAppB(hd any, args any, alen any, expr any, env any, st any, genv a
 		alEq(hd, alSym("len")) ||
 		alEq(hd, alSym("length"))) {
 		return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalVecOp(hd, ar, nil))
+	} else if alTruthy(xanT21cVecxOpP(hd)) {
+		return xanT21cEvalVecx(hd, args, alen, env, st, genv, expK)
 	} else if (alEq(hd, alSym("vec-ref")) ||
 		alEq(hd, alSym("at")) ||
 		alEq(hd, alSym("vec-make")) ||

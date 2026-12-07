@@ -519,8 +519,11 @@ xar_t11_prepare(Forms, Lang) ->
     Norms = xar_user_norms(Forms),
     Pre = xar_t18b_prepare_pre(Forms, Lang),
     {values, Ui, Un} = xar_num_type_uses(Pre),
-    Out = xar_t15_prepare(
-        xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(Pre, Lang), Lang), Lang),
+    Out = xar_t21_prepare_vecops(
+        xar_t15_prepare(
+            xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(Pre, Lang), Lang), Lang),
+            Lang
+        ),
         Lang
     ),
     {values, Out, al_put(al_put(al_put(al_put(#{}, "norms", Norms), "ui", Ui), "un", Un), "helpers", xar_t11_helper_uses(Out, #{}))}.
@@ -1268,7 +1271,8 @@ xar_is_type_expr_ctx_p(Ty, Stbl, Tpset, ModCtx) ->
                             true -> case ((N =:= 1) orelse
                                 ((N =:= 2) andalso
                                     ((xar_vec_tail_len(Args) >= 0) orelse
-                                        al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
+                                        al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset)) orelse
+                                        al_truthy(xar_t21_compound_len_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
                                 true ->
                                     xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                 false -> nil
@@ -1285,7 +1289,11 @@ xar_is_type_expr_ctx_p(Ty, Stbl, Tpset, ModCtx) ->
                                             case (xar_prim_vec_len(Args) >= 0) of
                                                 AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                 _ ->
-                                                    xar_t12_len_var_p(al_car(Args), Stbl, Tpset)
+                                                    case xar_t12_len_var_p(al_car(Args), Stbl, Tpset) of
+                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                        _ ->
+                                                            xar_t21_compound_len_p(al_car(Args), Stbl, Tpset)
+                                                    end
                                             end;
                                         false -> nil
                                     end;
@@ -1295,7 +1303,8 @@ xar_is_type_expr_ctx_p(Ty, Stbl, Tpset, ModCtx) ->
                                             true -> case ((N =:= 1) orelse
                                                 ((N =:= 2) andalso
                                                     ((xar_vec_tail_len(Args) >= 0) orelse
-                                                        al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
+                                                        al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset)) orelse
+                                                        al_truthy(xar_t21_compound_len_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
                                                 true ->
                                                     xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                                 false -> nil

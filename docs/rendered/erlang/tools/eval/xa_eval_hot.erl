@@ -912,6 +912,12 @@ xae_eval_def_form(Args, Lenv, Genv) ->
                 true -> al_cons(['__xa_tscope' | al_cons(Tpset, Effset)], Lenv);
                 false -> Lenv
             end,
+            Ptypes = xae_opt_pts(xae_params_ptypes(al_car(al_cdr(Args)), Tpset, Smap)),
+            Rt = case al_truthy(HasRet) of
+                true -> xae_ret_marker(al_car(Rpair), Tpset, Smap);
+                false -> nil
+            end,
+            _Vlinchk = xae_t21_chk_sig_anchors(Ptypes, Rt),
             Clo = xae_make_clo_trc(
                 Params,
                 Cbody,
@@ -921,11 +927,8 @@ xae_eval_def_form(Args, Lenv, Genv) ->
                 Reqs,
                 Ens,
                 Decs,
-                xae_opt_pts(xae_params_ptypes(al_car(al_cdr(Args)), Tpset, Smap)),
-                case al_truthy(HasRet) of
-                    true -> xae_ret_marker(al_car(Rpair), Tpset, Smap);
-                    false -> nil
-                end,
+                Ptypes,
+                Rt,
                 RestIdx,
                 xae_caps_of_def(
                     After1,

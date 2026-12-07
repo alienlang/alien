@@ -205,6 +205,8 @@
     ("bytes-ascii-downcase" "rt_b_bytes_ascii_downcase") ("f64->bits" "rt_b_f64_to_bits") ("bits->f64" "rt_b_bits_to_f64")
     ("strbuf-clear!" "rt_b_strbuf_clear") ("vec-len" "rt_b_vec_len") ("length" "rt_b_length")
     ("vec-ref" "rt_b_vec_ref") ("vec-set" "rt_b_vec_set")
+    ("vec-append" "rt_b_vecx_append") ("vec-push" "rt_b_vecx_push") ("vec-sub" "rt_b_vecx_sub")
+    ("vec-take" "rt_b_vecx_take") ("vec-drop" "rt_b_vecx_drop") ("vec-tail" "rt_b_vecx_tail")
     (("string-eq-at" "bytes-span-eq") "rt_b_string_eq_at") ("string-join" "rt_b_string_join")
     ("string-length" "rt_b_string_length") ("string-find" "rt_b_string_find")
     ("string-ref" "rt_b_string_ref") ("char-code" "rt_b_char_code")

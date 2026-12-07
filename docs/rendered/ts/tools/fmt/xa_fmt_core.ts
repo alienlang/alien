@@ -2278,37 +2278,44 @@ export function xafIsRefinementBaseSymP(s: unknown, tmap: unknown): unknown {
               ? (
                 (!(al_at(s, 0n) === 33n))
                   ? (
-                    (!(al_equal(s, "or") ||
-                      al_truthy(xafIsTypeCtorHeadP(s)) ||
-                      al_equal(s, "quote") ||
-                      al_equal(s, "quasiquote") ||
-                      al_equal(s, "unquote") ||
-                      al_equal(s, "unquote-splicing") ||
-                      al_equal(s, "struct") ||
-                      al_equal(s, "defstruct") ||
-                      al_equal(s, "data") ||
-                      al_equal(s, "type") ||
-                      al_equal(s, "module") ||
-                      al_equal(s, "import") ||
-                      al_equal(s, "trait") ||
-                      al_equal(s, "impl") ||
-                      al_equal(s, "->") ||
-                      al_equal(s, "nil") ||
-                      al_equal(s, "t") ||
-                      al_equal(s, "_")))
+                    (!(al_at(s, 0n) === 38n))
                       ? (
-                        ((!(tmap === null)) && tmap.has(s))
-                          ? (() => {
-                            const ent = (tmap.get(s) ?? null);
-                            if (al_eq(ent, sym("nominal"))) {
-                              return true;
-                            } else if (al_eq(ent, sym("nominal-param"))) {
-                              return null;
-                            } else {
-                              return al_bool((al_len(al_at(ent, 0n)) === 0n));
-                            }
-                          })()
-                          : true
+                        (!(al_equal(s, "or") ||
+                          al_equal(s, "+") ||
+                          al_equal(s, "-") ||
+                          al_equal(s, "*") ||
+                          al_truthy(xafIsTypeCtorHeadP(s)) ||
+                          al_equal(s, "quote") ||
+                          al_equal(s, "quasiquote") ||
+                          al_equal(s, "unquote") ||
+                          al_equal(s, "unquote-splicing") ||
+                          al_equal(s, "struct") ||
+                          al_equal(s, "defstruct") ||
+                          al_equal(s, "data") ||
+                          al_equal(s, "type") ||
+                          al_equal(s, "module") ||
+                          al_equal(s, "import") ||
+                          al_equal(s, "trait") ||
+                          al_equal(s, "impl") ||
+                          al_equal(s, "->") ||
+                          al_equal(s, "nil") ||
+                          al_equal(s, "t") ||
+                          al_equal(s, "_")))
+                          ? (
+                            ((!(tmap === null)) && tmap.has(s))
+                              ? (() => {
+                                const ent = (tmap.get(s) ?? null);
+                                if (al_eq(ent, sym("nominal"))) {
+                                  return true;
+                                } else if (al_eq(ent, sym("nominal-param"))) {
+                                  return null;
+                                } else {
+                                  return al_bool((al_len(al_at(ent, 0n)) === 0n));
+                                }
+                              })()
+                              : true
+                          )
+                          : null
                       )
                       : null
                   )

@@ -1536,6 +1536,14 @@ fn xar_t18b_infer_call_ty(hn: String, ts: Val, idx: Val, scope: String) -> Val {
         xar_t18b_elem_type(hn, head(tail(ts)), idx, scope)
     } else if ((hn == "cdr") && pairp(ts)) {
         head(ts)
+    } else if (((hn == "vec-append") ||
+            (hn == "vec-push") ||
+            (hn == "vec-sub") ||
+            (hn == "vec-take") ||
+            (hn == "vec-drop") ||
+            (hn == "vec-tail")) &&
+        pairp(ts)) {
+        head(ts)
     } else if ((hn == "list") && pairp(ts) && (!head(ts).is_none())) {
         vec![sym("list"), head(ts)]
     } else if ((hn == "vec") && pairp(ts) && (!head(ts).is_none())) {

@@ -914,7 +914,7 @@ xal_t12_vlen_slot_ok_p(N, Tmap) ->
     case (not al_null(xal_vec_len_lit_p(N))) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case al_truthy(xal_t12_len_sym_p(N)) of
+            case case al_truthy(xal_t12_len_sym_p(N)) of
                 true ->
                     case (not (Tmap =:= nil orelse Tmap =:= [])) of
                         true ->
@@ -926,6 +926,10 @@ xal_t12_vlen_slot_ok_p(N, Tmap) ->
                         false -> nil
                     end;
                 false -> nil
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xal_t21c_lin_slot_ok_p(N, Tmap)
             end
     end.
 

@@ -203,25 +203,33 @@ export function xarT12LenVarP(x: unknown, stbl: unknown, tpset: unknown): boolea
   );
 }
 
-/**
- * Symbolic length of `(vec T N)` / `(pvec T N)`, or "" when the annotation declares no length
- * variable (a literal length keeps the existing integer path).
- */
+/** Symbolic or compound linear length of `(vec T L)` / `(pvec T L)`, or "" when none. */
 export function xarT12VecTailLenSym(args: unknown, stbl: unknown, tpset: unknown): string {
-  if ((pairp(args) &&
-    pairp(tail(args)) &&
-    (tail(tail(args)) === null) &&
-    al_truthy(xarT12LenVarP(head(tail(args)), stbl, tpset)))) {
-    return al_str(head(tail(args)));
+  if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
+    const slot = head(tail(args));
+    if (al_truthy(xarT12LenVarP(slot, stbl, tpset))) {
+      return al_str(slot);
+    } else if (al_truthy(xarT21CompoundLenP(slot, stbl, tpset))) {
+      return xarT21LenRawStr(slot);
+    } else {
+      return "";
+    }
   } else {
     return "";
   }
 }
 
-/** Symbolic length of a packed `(f64-vec N)`-style annotation, or "" when it declares none. */
+/** Symbolic or compound linear length of a packed `(f64-vec L)`-style annotation, or "" when none. */
 export function xarT12PrimVecLenSym(args: unknown, stbl: unknown, tpset: unknown): string {
-  if ((pairp(args) && (tail(args) === null) && al_truthy(xarT12LenVarP(head(args), stbl, tpset)))) {
-    return al_str(head(args));
+  if ((pairp(args) && (tail(args) === null))) {
+    const slot = head(args);
+    if (al_truthy(xarT12LenVarP(slot, stbl, tpset))) {
+      return al_str(slot);
+    } else if (al_truthy(xarT21CompoundLenP(slot, stbl, tpset))) {
+      return xarT21LenRawStr(slot);
+    } else {
+      return "";
+    }
   } else {
     return "";
   }
@@ -232,16 +240,9 @@ export function xarT12LenCmtS(s: string): string {
   return (" /* len=" + s + " */");
 }
 
-/**
- * Comment spelling of a symbolic vector length: the reader lowercases symbols, so a length variable
- * is shown in the same identifier casing a target gives its type parameters (`N`, not `n`).
- */
+/** Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact. */
 export function xarT12LenIdent(s: string, kw: unknown): string {
-  if ((al_len(s) === 0n)) {
-    return s;
-  } else {
-    return xarPascalIdent(s, kw);
-  }
+  return xarT21LenIdent(s, kw);
 }
 
 /**
@@ -287,19 +288,22 @@ function xarT12SigForms(form: unknown): unknown {
 
 /**
  * Split a form into its length slot (nil when it is not a length-indexed vector) and the subforms
- * still to walk, so `(f64-vec N)` never files `N` as an ordinary type use.
+ * still to walk, so `(f64-vec N)` and `(f64-vec (+ M N))` never file length variables as ordinary type uses.
  */
 // local
 function xarT12SplitLenSlot(f: unknown): unknown {
   const [_isb, hn] = xarStripBang(stringDowncase(al_str(head(f))));
   const args = tail(f);
-  if ((al_truthy(xarPrimVecHeadP(hn)) && pairp(args) && (tail(args) === null) && symbolp(head(args)))) {
+  if ((al_truthy(xarPrimVecHeadP(hn)) &&
+    pairp(args) &&
+    (tail(args) === null) &&
+    (symbolp(head(args)) || al_truthy(xarT21LenShapeP(head(args)))))) {
     return [head(args), null];
   } else if (((al_equal(hn, "vec") || al_equal(hn, "pvec")) &&
     pairp(args) &&
     pairp(tail(args)) &&
     (tail(tail(args)) === null) &&
-    symbolp(head(tail(args))))) {
+    (symbolp(head(tail(args))) || al_truthy(xarT21LenShapeP(head(tail(args))))))) {
     return [head(tail(args)), [head(args)]];
   } else {
     return [null, f];
@@ -327,7 +331,7 @@ function xarT12ScanLoop(stk: unknown, lens: unknown, others: unknown): unknown {
       return xarT12ScanLoop((pairp(f) ? xarPushListRev(f, rem) : rem), lens, others);
     } else {
       const [lslot, subs] = xarT12SplitLenSlot(f);
-      return xarT12ScanLoop(xarPushListRev(subs, rem), ((lslot === null) ? lens : mapPut(lens, stringDowncase(al_str(lslot)), true)), others);
+      return xarT12ScanLoop(xarPushListRev(subs, rem), ((lslot === null) ? lens : (symbolp(lslot) ? mapPut(lens, stringDowncase(al_str(lslot)), true) : xarT21CollectLenVars(lslot, lens))), others);
     }
   }
 }

@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar C: large boxed vec allocated into old-gen under GC64K retains young elements across minor GCs.
+(def churn (i acc)
+  (if (fx>= i 400) acc (churn (fx+ i 1) (cons (cat "g" (str i)) acc))))
+
+(def main ()
+  (let* ((y0 (cat "young" "_zero"))
+         (y1 (cat "young" "_one"))
+         (y2 (cat "young" "_pushed"))
+         (a (vec-make 5000 y0))
+         (b (vec-make 5000 y1))
+         (ab (vec-append a b))
+         (abp (vec-push ab y2))
+         (s (vec-sub abp 4999 10001))
+         (_g (churn 0 nil)))
+    (list
+      (vec-len abp)
+      (vec-len s)
+      (equal (vec-ref abp 0) "young_zero")
+      (equal (vec-ref abp 5000) "young_one")
+      (equal (vec-ref abp 10000) "young_pushed")
+      (equal (vec-ref s 0) "young_zero")
+      (equal (vec-ref s 1) "young_one")
+      (equal (vec-ref s 5001) "young_pushed"))))

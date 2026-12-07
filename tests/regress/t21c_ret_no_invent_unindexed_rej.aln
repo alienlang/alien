@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar C (S2-H4): an unindexed vector operand supplies no length anchor and never invents an expected length.
+(def bad ((u (vec i64)) (v (vec i64 2))) -> (vec i64 5)
+  (vec-append u v))
+
+(def main () -> i64 0)

@@ -216,7 +216,7 @@
               ((fx= n 1) (xae-validate-type-expr (car args) smap tpset effset t nil))
               ((xae-vec-len-form-p args n "!vec")
                (progn
-                 (xae-t12-chk-lenvar-scope (cadr args) tpset texpr)
+                 (xae-t21-chk-len-scope (cadr args) tpset texpr)
                  (xae-validate-type-expr (car args) smap tpset effset t nil)))
               (t (xae-raise "Type error: !vec expects 1 type argument"))))
            ((and isb (equal s "map"))
@@ -225,7 +225,7 @@
               (xae-validate-type-list args smap tpset effset t)))
            ((and isb (xae-typed-vec-head-p s))
             (if (xae-typed-vec-len-form-p args n (cat "!" s))
-              (xae-t12-chk-lenvar-scope (car args) tpset texpr)
+              (xae-t21-chk-len-scope (car args) tpset texpr)
               (xae-raise (cat "Type error: uniqueness annotation !" s " cannot be parameterized"))))
            (isb
             (xae-raise (cat "Type error: uniqueness annotation !" s " cannot be parameterized")))
@@ -234,12 +234,12 @@
               ((fx= n 1) (xae-validate-type-expr (car args) smap tpset effset t nil))
               ((xae-vec-len-form-p args n "vec")
                (progn
-                 (xae-t12-chk-lenvar-scope (cadr args) tpset texpr)
+                 (xae-t21-chk-len-scope (cadr args) tpset texpr)
                  (xae-validate-type-expr (car args) smap tpset effset t nil)))
               (t (xae-raise "Type error: vec expects 1 type argument"))))
            ((xae-typed-vec-head-p s)
             (if (xae-typed-vec-len-form-p args n s)
-              (xae-t12-chk-lenvar-scope (car args) tpset texpr)
+              (xae-t21-chk-len-scope (car args) tpset texpr)
               (xae-raise (cat "Type error: type " s " expects 0 type arguments, got " (str n)))))
            ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future"))
             (if (not (fx= n 1))
@@ -1290,6 +1290,7 @@
             (let ((as (cdr typ)))
               (cond
                 ((not (fx= (xae-proper-list-len-loop as 0) 2)) "vec")
+                ((pairp (cadr as)) (xae-t21-norm-vec-len "vec" (cadr as)))
                 ((xae-t12-len-sym-p (cadr as)) (xae-t12-lenvar-pt "vec" (cadr as)))
                 ((xae-vec-len-ok-p (cadr as)) (cat "vecn:" (str (cadr as))))
                 (t "vec"))))
@@ -1297,6 +1298,7 @@
             (let ((as (cdr typ)))
               (cond
                 ((not (fx= (xae-proper-list-len-loop as 0) 1)) hs)
+                ((pairp (car as)) (xae-t21-norm-vec-len hs (car as)))
                 ((xae-t12-len-sym-p (car as)) (xae-t12-lenvar-pt hs (car as)))
                 ((xae-vec-len-ok-p (car as)) (cat (xae-typed-vec-pfx hs) (str (car as))))
                 (t hs))))
@@ -1418,6 +1420,7 @@
     ((xae-or-pt-p pt) (xae-union-name (cdr pt) ""))
     ((xae-opt-pt-p pt) (cat "(? (" (xae-type-expected-name (cdr pt)) "))"))
     ((pairp pt) (str (car pt)))
+    ((xae-t21-vlin-pt-p pt) (xae-t21-vlin-pt-name pt))
     ((xae-str-pfx-p pt "vecn:") (cat "(vec _ " (sub pt 5 (len pt)) ")"))
     ((xae-str-pfx-p pt "f64vn:") (cat "(f64-vec " (sub pt 6 (len pt)) ")"))
     ((xae-str-pfx-p pt "i64vn:") (cat "(i64-vec " (sub pt 6 (len pt)) ")"))
@@ -1436,6 +1439,7 @@
 ;; Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 (def xae-type-ok-p (pt v smap)
   (cond
+    ((xae-t21-ret-pt-p pt) (xae-t21-ret-ok-p pt v))
     ((equal pt 0) t)
     ((equal pt "any") t)
     ((equal pt 1) (and (numberp v) (xae-fix61p v)))
@@ -1481,6 +1485,7 @@
     ((equal pt "strbuf") (strbufp v))
     ((equal pt "f64-vec") (f64-vecp v))
     ((equal pt "i64raw") (xae-fix64p v))
+    ((xae-t21-vlin-pt-p pt) (xae-t21-vlin-kind-ok-p pt v))
     ((xae-str-pfx-p pt "vecn:")
      (let ((n (xae-parse-uint-loop pt 5 (len pt) 0)))
        (and (fx>= n 0) (xae-plain-vec-p v) (fx= (len v) n))))

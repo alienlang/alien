@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 7 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 7 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1680,23 +1680,310 @@ def xa_xao_dbase_pin_ok_p(m):
         else None
     )
 
-# Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
-def xa_xao_chk_ifitems(xs):
-    if (xs is None):
-        return True
-    elif (not pairp(xs)):
-        raise RuntimeError("Malformed XAO interface items")
+# Recognizes parameterized `vec` heads (bare, unique `!`, borrowed `&`) whose 3-element form carries a length slot.
+def xa_xao_t21_vec_head_p(hs):
+    return (al_equal(hs, "vec") or (al_equal(hs, "!vec") or al_equal(hs, "&vec")))
+
+# Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
+def xa_xao_t21_lenvec_head_p(hs):
+    return (
+        al_equal(hs, "f64-vec") or
+        (
+            al_equal(hs, "i64-vec") or
+            (
+                al_equal(hs, "f32-vec") or
+                (
+                    al_equal(hs, "i32-vec") or
+                    (
+                        al_equal(hs, "u8-vec") or
+                        (
+                            al_equal(hs, "!f64-vec") or
+                            (
+                                al_equal(hs, "!i64-vec") or
+                                (
+                                    al_equal(hs, "!f32-vec") or
+                                    (
+                                        al_equal(hs, "!i32-vec") or
+                                        (
+                                            al_equal(hs, "!u8-vec") or
+                                            (
+                                                al_equal(hs, "&f64-vec") or
+                                                (
+                                                    al_equal(hs, "&i64-vec") or
+                                                    (al_equal(hs, "&f32-vec") or (al_equal(hs, "&i32-vec") or al_equal(hs, "&u8-vec")))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Recognizes structural record type heads (bare, unique `!`, borrowed `&`).
+def xa_xao_t21_rec_head_p(hs):
+    return (al_equal(hs, "record") or (al_equal(hs, "!record") or al_equal(hs, "&record")))
+
+# Returns the compound length AST of a direct length-indexed vector type, or nil when atomic or not a vector type.
+def xa_xao_t21_direct_vlin_len(ty):
+    if (pairp(ty) and
+        al_truthy(xa_proper_list_p(ty)) and
+        symbolp(head(ty)) and
+        (not (head(ty) is None))):
+        hs = string_downcase(str(head(ty)))
+        if (al_truthy(xa_xao_t21_vec_head_p(hs)) and al_equal(xa_list_len(ty), 3) and pairp(nth(2, ty))):
+            return nth(2, ty)
+        elif (al_truthy(xa_xao_t21_lenvec_head_p(hs)) and al_equal(xa_list_len(ty), 2) and pairp(nth(1, ty))):
+            return nth(1, ty)
+        else:
+            return None
     else:
-        it = head(xs)
-        if al_truthy(xa_xif_item_kind_p(it, "xif-meta")):
-            if (pairp(tail(it)) and
-                (tail(tail(it)) is None) and
-                al_truthy((
-                    lambda m:
+        return None
+
+# Pushes record field types onto `stk`, rejecting any direct compound vector length in a record field with C9.
+def xa_xao_t21_rec_fields_push(items, stk):
+    if (pairp(items) is None):
+        return stk
+    elif (symbolp(head(items)) and
+        (not (head(items) is None)) and
+        al_equal(string_downcase(str(head(items))), "&open")):
+        return stk
+    else:
+        it = head(items)
+        fty = (None if ((pairp(it) and pairp(tail(it))) is None) else (nth(2, it) if pairp(tail(tail(it))) else nth(1, it)))
+        bad = xa_xao_t21_direct_vlin_len(fty)
+        if (not (bad is None)):
+            raise RuntimeError(("Type error: record field length " + (xa_std_format_sexp(bad) + " must be a length variable or a literal")))
+        else:
+            return xa_xao_t21_rec_fields_push(tail(items), (stk if (fty is None) else cons(fty, stk)))
+
+# Pushes associated-type RHS types of a `(dyn (Trait ...))` spec onto `stk`.
+def xa_xao_t21_dyn_push(items, stk):
+    if (pairp(items) is None):
+        return stk
+    elif (pairp(head(items)) and
+        al_truthy(xa_proper_list_p(head(items))) and
+        al_equal(xa_list_len(head(items)), 3) and
+        symbolp(head(head(items))) and
+        al_equal(str(head(head(items))), "=")):
+        return xa_xao_t21_dyn_push(tail(items), cons(nth(2, head(items)), stk))
+    else:
+        return xa_xao_t21_dyn_push(tail(items), stk)
+
+# Validates and reports whether a descriptor string carries an internal `#L:` compound linear length suffix.
+def xa_xao_t21_desc_str_p(s):
+    idx = string_find(s, "#L:", 0)
+    if (idx < 0):
+        return None
+    else:
+        slot = xa_vlin_desc_parse(al_sub(s, idx, al_len(s)))
+        if (slot is None):
+            raise RuntimeError("Malformed XAO interface meta item")
+        else:
+            return True
+
+# Walks a type worklist, re-validating every compound length via `xa-vlin-parse` and returning true if any Wave-T21 length occurs.
+def xa_xao_t21_types_chk(stk, found):
+    if (stk is None):
+        return found
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if stringp(x):
+            return xa_xao_t21_types_chk(rem, (found if al_truthy(found) else xa_xao_t21_desc_str_p(x)))
+        elif ((xa_proper_list_p(x) if pairp(x) else None) is None):
+            return xa_xao_t21_types_chk(rem, found)
+        elif ((symbolp(head(x)) and al_bool((not (head(x) is None)))) is None):
+            return xa_xao_t21_types_chk(xa_append_fast(x, rem), found)
+        else:
+            hs = string_downcase(str(head(x)))
+            if al_equal(hs, "quote"):
+                return xa_xao_t21_types_chk(rem, found)
+            elif (al_truthy(xa_xao_t21_vec_head_p(hs)) and al_equal(xa_list_len(x), 3)):
+                if pairp(nth(2, x)):
+                    _v = xa_vlin_parse(nth(2, x))
+                    return xa_xao_t21_types_chk(cons(nth(1, x), rem), True)
+                else:
+                    return xa_xao_t21_types_chk(cons(nth(1, x), rem), found)
+            elif (al_truthy(xa_xao_t21_lenvec_head_p(hs)) and al_equal(xa_list_len(x), 2)):
+                if pairp(nth(1, x)):
+                    _v = xa_vlin_parse(nth(1, x))
+                    return xa_xao_t21_types_chk(rem, True)
+                else:
+                    return xa_xao_t21_types_chk(rem, found)
+            elif al_truthy(xa_xao_t21_rec_head_p(hs)):
+                return xa_xao_t21_types_chk(xa_xao_t21_rec_fields_push(tail(x), rem), found)
+            elif (al_equal(hs, "fn") and pairp(tail(x)) and pairp(tail(tail(x)))):
+                rem1 = cons(nth(2, x), rem)
+                return xa_xao_t21_types_chk((xa_append_fast(nth(1, x), rem1) if al_truthy(xa_proper_list_p(nth(1, x))) else rem1), found)
+            elif (al_equal(hs, "dyn") and pairp(tail(x)) and pairp(nth(1, x))):
+                return xa_xao_t21_types_chk(xa_xao_t21_dyn_push(tail(nth(1, x)), rem), found)
+            else:
+                return xa_xao_t21_types_chk(xa_append_fast(tail(x), rem), found)
+
+# Collects `:where` constraint type arguments from a generic `def` header tail onto `acc`.
+def xa_xao_t21_where_types(xs, acc):
+    if (pairp(xs) is None):
+        return acc
+    elif (symbolp(head(xs)) and
+        (not (head(xs) is None)) and
+        al_equal(string_downcase(str(head(xs))), ":where")):
+        return xa_append_fast(tail(xs), acc)
+    else:
+        return xa_xao_t21_where_types(tail(xs), acc)
+
+# Collects parameter types, return type, and `:where` constraint types of one `def`/`defun` form onto `acc`.
+def xa_xao_t21_def_types(f, acc):
+    if ((pairp(f) and (pairp(tail(f)) and pairp(tail(tail(f))))) is None):
+        return acc
+    else:
+        hdr = nth(1, f)
+        a1 = (xa_xao_t21_where_types(tail(hdr), acc) if pairp(hdr) else acc)
+        a2 = xa_xif_param_raw_types(nth(2, f), a1)
+        sig = xa_split_defun_sig(tail(tail(tail(f))))
+        if (al_truthy(head(sig)) and (not stringp(nth(1, sig)))):
+            return cons(nth(1, sig), a2)
+        else:
+            return a2
+
+# Collects parameter and return types from every method tuple of a `__xa_trait_meta` or `__xa_trait_meta2` record.
+def xa_xao_t21_tmethods_types(ms, acc):
+    if (pairp(ms) is None):
+        return acc
+    else:
+        m = head(ms)
+        return xa_xao_t21_tmethods_types(tail(ms), (
+            xa_xif_param_raw_types(nth(1, m), cons(nth(2, m), acc))
+            if (pairp(m) and pairp(tail(m)) and pairp(tail(tail(m))))
+            else acc
+        ))
+
+# Collects associated-type RHS types from `__xa_impl_meta2` bindings onto `acc`.
+def xa_xao_t21_binds_types(bs, acc):
+    if (pairp(bs) is None):
+        return acc
+    else:
+        return xa_xao_t21_binds_types(tail(bs), (cons(nth(1, head(bs)), acc) if (pairp(head(bs)) and pairp(tail(head(bs)))) else acc))
+
+# Collects descriptor codes from `__xa_data_meta` variant records and raw field types from `rawvars`.
+def xa_xao_t21_data_types(vmeta, rawvars, acc):
+    if pairp(vmeta):
+        v = head(vmeta)
+        return xa_xao_t21_data_types(tail(vmeta), rawvars, (
+            xa_append_fast(nth(3, v), acc)
+            if (pairp(v) and (xa_list_len(v) >= 4) and pairp(nth(3, v)))
+            else acc
+        ))
+    elif pairp(rawvars):
+        v = head(rawvars)
+        return xa_xao_t21_data_types(None, tail(rawvars), (xa_append_fast(tail(v), acc) if (pairp(v) and pairp(tail(v))) else acc))
+    else:
+        return acc
+
+# Collects signature types from a list of `def`/`defun` forms and a template `links` stub table onto `acc`.
+def xa_xao_t21_defs_links_types(defs, links, acc):
+    if pairp(defs):
+        return xa_xao_t21_defs_links_types(tail(defs), links, xa_xao_t21_def_types(head(defs), acc))
+    elif pairp(links):
+        e = head(links)
+        return xa_xao_t21_defs_links_types(None, tail(links), (
+            xa_xao_t21_def_types(nth(5, e), acc)
+            if (pairp(e) and (xa_list_len(e) >= 6) and pairp(nth(5, e)))
+            else acc
+        ))
+    else:
+        return acc
+
+# Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+def xa_xao_t21_meta_types(m):
+    mh = string_downcase(str(head(m)))
+    ml = xa_list_len(m)
+    if al_equal(mh, "__xa_type_meta"):
+        a0 = ([nth(4, m)] if (ml >= 5) else None)
+        if (al_equal(ml, 6) and
+            pairp(nth(5, m)) and
+            symbolp(head(nth(5, m))) and
+            al_equal(string_downcase(str(head(nth(5, m)))), "ctr") and
+            pairp(tail(nth(5, m)))):
+            return cons(nth(1, nth(5, m)), a0)
+        else:
+            return a0
+    elif al_equal(mh, "__xa_struct_meta"):
+        a0 = (nth(3, m) if ((ml >= 4) and pairp(nth(3, m))) else None)
+        if ((ml >= 6) and pairp(nth(5, m))):
+            return xa_append_fast(nth(5, m), a0)
+        else:
+            return a0
+    elif al_equal(mh, "__xa_data_meta"):
+        return xa_xao_t21_data_types((nth(3, m) if (ml >= 4) else None), (nth(6, m) if (ml >= 7) else None), None)
+    elif (al_equal(mh, "__xa_trait_meta") or al_equal(mh, "__xa_trait_meta2")):
+        if (ml >= 5):
+            return xa_xao_t21_tmethods_types(nth(4, m), None)
+        else:
+            return None
+    elif al_equal(mh, "__xa_impl_meta2"):
+        if (ml >= 6):
+            return xa_xao_t21_binds_types(nth(5, m), None)
+        else:
+            return None
+    elif al_equal(mh, "__xa_tgen_meta"):
+        return xa_xao_t21_defs_links_types(([nth(3, m)] if (ml >= 4) else None), (nth(4, m) if (ml >= 5) else None), None)
+    elif al_equal(mh, "__xa_pimpl_meta"):
+        return xa_xao_t21_defs_links_types((nth(6, m) if (ml >= 7) else None), (nth(7, m) if (ml >= 8) else None), None)
+    elif al_equal(mh, "__xa_tdef_meta"):
+        return xa_xao_t21_defs_links_types(([nth(4, m)] if (ml >= 5) else None), (nth(5, m) if (ml >= 6) else None), None)
+    else:
+        return None
+
+# Validates any Pillar C compound lengths in metadata form `m` and returns true when `m` requires the `t21` marker.
+def xa_xao_t21_meta_needs_p(m):
+    return xa_xao_t21_types_chk(xa_xao_t21_meta_types(m), None)
+
+# Validates any Pillar C compound lengths in signature stub `st` and returns true when `st` requires the `t21` marker.
+def xa_xao_t21_stub_needs_p(st):
+    return xa_xao_t21_types_chk(xa_xao_t21_def_types(st, None), None)
+
+# Validates a `(xif-unit <index> <t21-p>)` producer boundary item.
+def xa_xao_t21_unit_ok_p(it):
+    return (
+        pairp(tail(it)) and
+        (
+            pairp(tail(tail(it))) and
+            (
+                al_bool((tail(tail(tail(it))) is None)) and
+                (
+                    numberp(nth(1, it)) and
+                    (
+                        al_bool((f64p(nth(1, it)) is None)) and
+                        (al_bool((nth(1, it) >= 0)) and (al_eq(nth(2, it), True) or al_bool((nth(2, it) is None))))
+                    )
+                )
+            )
+        )
+    )
+
+# Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group.
+def xa_xao_t21_chk_marker(need, in_grp, grp_id, grp_t21):
+    if (al_truthy(need) and ((in_grp is None) or (grp_t21 is None))):
+        raise RuntimeError(("cross-unit interface of " + ((grp_id if al_truthy(in_grp) else "unknown") + " uses Wave-T21 records without the t21 marker")))
+    else:
+        return True
+
+# Validates one `(xif-meta m)` payload and rejects forged `t21` markers inside a `nil`-boundary group.
+def xa_xao_chk_meta_item_p(it, in_grp, grp_t21):
+    return (
+        (
+            (
+                lambda m:
+                    (
                         (
                             (
-                                (
-                                    lambda mh:
+                                lambda mh:
+                                    (
                                         (
                                             True
                                             if al_equal(mh, "__xa_struct_meta")
@@ -1717,7 +2004,10 @@ def xa_xao_chk_ifitems(xs):
                                                                         (xa_tgx_valid_none_p(m) if al_equal(mh, "__xa_tgen_none") else None),
                                                                         lambda: al_or(
                                                                             (xa_trxu_valid_meta_p(m) if al_truthy(xa_trxu_meta_p(m)) else None),
-                                                                            lambda: (al_equal(mh, "__xa_xif_feat") and (al_equal(tail(m), ["t15"]) or al_equal(tail(m), ["t18"])))
+                                                                            lambda: (
+                                                                                al_equal(mh, "__xa_xif_feat") and
+                                                                                (al_equal(tail(m), ["t15"]) or (al_equal(tail(m), ["t18"]) or al_equal(tail(m), ["t21"])))
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -1727,15 +2017,51 @@ def xa_xao_chk_ifitems(xs):
                                                 )
                                             )
                                         )
-                                )(string_downcase(str(head(m))))
-                                if symbolp(head(m))
-                                else None
-                            )
-                            if pairp(m)
+                                        if (not (al_truthy(in_grp) and
+                                            (grp_t21 is None) and
+                                            al_equal(mh, "__xa_xif_feat") and
+                                            al_equal(tail(m), ["t21"])))
+                                        else None
+                                    )
+                            )(string_downcase(str(head(m))))
+                            if symbolp(head(m))
                             else None
                         )
-                )(nth(1, it)))):
-                return xa_xao_chk_ifitems(tail(xs))
+                        if pairp(m)
+                        else None
+                    )
+            )(nth(1, it))
+            if (tail(tail(it)) is None)
+            else None
+        )
+        if pairp(tail(it))
+        else None
+    )
+
+# Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
+def xa_xao_chk_ifitems_grp(xs, in_grp, grp_id, grp_t21, seen_pre):
+    if (xs is None):
+        return True
+    elif (not pairp(xs)):
+        raise RuntimeError("Malformed XAO interface items")
+    else:
+        it = head(xs)
+        if al_truthy(xa_xif_item_kind_p(it, "xif-unit")):
+            if (xa_xao_t21_unit_ok_p(it) is None):
+                raise RuntimeError("Malformed XAO interface unit item")
+            elif al_truthy(seen_pre):
+                raise RuntimeError("Malformed XAO interface items: item before first xif-unit boundary")
+            else:
+                return xa_xao_chk_ifitems_grp(tail(xs), True, str(nth(1, it)), al_bool((not (nth(2, it) is None))), None)
+        elif al_truthy(xa_xif_item_kind_p(it, "xif-meta")):
+            if al_truthy(xa_xao_chk_meta_item_p(it, in_grp, grp_t21)):
+                neutral = xa_xif_dbase_pin_item_p(it)
+                _t21 = (
+                    True
+                    if al_truthy(neutral)
+                    else xa_xao_t21_chk_marker(xa_xao_t21_meta_needs_p(nth(1, it)), in_grp, grp_id, grp_t21)
+                )
+                return xa_xao_chk_ifitems_grp(tail(xs), in_grp, grp_id, grp_t21, (seen_pre if (al_truthy(in_grp) or al_truthy(neutral)) else True))
             else:
                 raise RuntimeError("Malformed XAO interface meta item")
         elif al_truthy(xa_xif_item_kind_p(it, "xif-sig")):
@@ -1772,7 +2098,8 @@ def xa_xao_chk_ifitems(xs):
                             else None
                         )
                 )(nth(3, it)))):
-                return xa_xao_chk_ifitems(tail(xs))
+                _t21 = xa_xao_t21_chk_marker(xa_xao_t21_stub_needs_p(nth(3, it)), in_grp, grp_id, grp_t21)
+                return xa_xao_chk_ifitems_grp(tail(xs), in_grp, grp_id, grp_t21, (seen_pre if al_truthy(in_grp) else True))
             else:
                 raise RuntimeError("Malformed XAO interface sig item")
         elif al_truthy(xa_xif_item_kind_p(it, "xif-ustd")):
@@ -1780,11 +2107,24 @@ def xa_xao_chk_ifitems(xs):
                 (tail(tail(it)) is None) and
                 stringp(nth(1, it)) and
                 (al_len(nth(1, it)) > 0)):
-                return xa_xao_chk_ifitems(tail(xs))
+                return xa_xao_chk_ifitems_grp(tail(xs), in_grp, grp_id, grp_t21, seen_pre)
             else:
                 raise RuntimeError("Malformed XAO interface ustd item")
         else:
             raise RuntimeError("Unknown XAO interface item")
+
+# Validate that every XAO interface item is a well-formed `(xif-unit ...)`, `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd ...)` tuple.
+def xa_xao_chk_ifitems(xs):
+    return xa_xao_chk_ifitems_grp(xs, None, None, None, None)
+
+# Drops `(xif-unit ...)` boundary items after group validation so downstream consumers see one flat item list.
+def xa_xao_drop_unit_items(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif al_truthy(xa_xif_item_kind_p(head(xs), "xif-unit")):
+        return xa_xao_drop_unit_items(tail(xs), acc)
+    else:
+        return xa_xao_drop_unit_items(tail(xs), cons(head(xs), acc))
 
 # Validate and unpack `(externs-alist [interface-items])`, failing closed on trailing forms or malformed items.
 def xa_xao_unpack_extforms(extforms):
@@ -1797,9 +2137,11 @@ def xa_xao_unpack_extforms(extforms):
         return cons(head(extforms), None)
     elif (pairp(tail(extforms)) and (tail(tail(extforms)) is None)):
         _ok1 = xa_xao_chk_extalist(head(extforms))
-        _ok2 = xa_xao_chk_ifitems(head(tail(extforms)))
-        _t18 = xa_tref_chk_items_t18(head(tail(extforms)), None, None)
-        return cons(head(extforms), head(tail(extforms)))
+        raw_items = head(tail(extforms))
+        _ok2 = xa_xao_chk_ifitems(raw_items)
+        items = xa_xao_drop_unit_items(raw_items, None)
+        _t18 = xa_tref_chk_items_t18(items, None, None)
+        return cons(head(extforms), items)
     else:
         raise RuntimeError("Malformed XAO extforms: unexpected trailing forms")
 

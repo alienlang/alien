@@ -1,0 +1,1 @@
+COMPILE-ERROR: return expected (vec i64 5), got (vec i64)

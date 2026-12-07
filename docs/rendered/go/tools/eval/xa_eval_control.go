@@ -938,7 +938,7 @@ func xaeApplyCloD(desc any, argVals any, genv any, d int64) (any, any) {
 		ens := alAt(desc, 7)
 		decs := alAt(desc, 8)
 		ptypes := alAt(desc, 9)
-		rt := xaeT12RtLenvar(alAt(desc, 10), ptypes, argVals)
+		rawRt := alAt(desc, 10)
 		useGenv0 := func() any {
 			if alTruthy(sameEnv) {
 				return genv
@@ -963,14 +963,19 @@ func xaeApplyCloD(desc any, argVals any, genv any, d int64) (any, any) {
 		hasRt := (!((flags & 4) == 0))
 		effArgs := func() any { if ((flags & 16) == 0) { return argVals }; return xaePackRestArgs(argVals, alAt(desc, 12), cname) }()
 		callLenv := xaeBindParamsFast(params, effArgs, clenv, cname)
-		if (!((flags & 2) == 0)) {
-			if ((flags & 8) == 0) {
-				xaeT12CheckLenvars(ptypes, effArgs, cname)
-				xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname)
+		_ptchk := func() any {
+			if (!((flags & 2) == 0)) {
+				if ((flags & 8) == 0) {
+					xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname)
+					return xaeT21CheckEntryGuards(ptypes, rawRt, effArgs, cname)
+				} else {
+					return xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv))
+				}
 			} else {
-				xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv))
+				return nil
 			}
-		}
+		}()
+		rt := func() any { if (alTruthy(hasRt) && ((flags & 8) == 0)) { return xaeT21RtLenvar(rawRt, ptypes, effArgs) }; return rawRt }()
 		if (((chkCtr == nil) || ((flags & 1) == 0)) && alTruthy(sameEnv)) {
 			if alTruthy(hasRt) {
 				return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d)
@@ -2197,7 +2202,12 @@ func xaeVecLenMax() int64 {
 // Wave-T12 length variable), nil when the argument is not an index at all (so the caller reports its own arity
 // error), and a range error for an out-of-bounds integer.
 func xaeVecLenIndexP(x any, disp string) bool {
-	if alTruthy(xaeT12LenSymP(x)) {
+	if alTruthy(xaeT21F64LitP(x)) {
+		return nil
+	} else if pairp(x) {
+		xaeT21ParseData(x, nil)
+		return true
+	} else if alTruthy(xaeT12LenSymP(x)) {
 		return true
 	} else if ((!numberp(x)) || f64p(x)) {
 		return nil
@@ -2210,7 +2220,9 @@ func xaeVecLenIndexP(x any, disp string) bool {
 
 // Non-raising length-index predicate used by the shape-only type recognizers that must never abort a disambiguation.
 func xaeVecLenOkP(x any) bool {
-	return (alTruthy(xaeT12LenSymP(x)) || (numberp(x) && (!f64p(x)) && (x >= 0) && (x <= xaeVecLenMax())))
+	return (alTruthy(xaeT12LenSymP(x)) ||
+		alTruthy(xaeT21LenShapeP(x)) ||
+		(numberp(x) && (!f64p(x)) && (x >= 0) && (x <= xaeVecLenMax())))
 }
 
 // Recognizes the five unboxed typed-array heads that accept a length index, e.g. (f64-vec 4).

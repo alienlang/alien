@@ -345,7 +345,8 @@ function xaGtypEraseUvsetEval(t0, uvset, kstk) {
   } else if (al_equal(head(t0), "u")) {
     return xaGtypEraseUvsetEval(nth(1n, t0), uvset, cons([3n, nth(2n, t0)], kstk));
   } else if (al_equal(head(t0), "vn")) {
-    return xaGtypEraseUvsetEval(nth(2n, t0), uvset, cons([10n, nth(1n, t0), nth(3n, t0), xaNthSafe(4n, t0)], kstk));
+    const len0 = (al_truthy(xaVluLenHasUvInP(nth(3n, t0), uvset)) ? null : nth(3n, t0));
+    return xaGtypEraseUvsetEval(nth(2n, t0), uvset, cons([10n, nth(1n, t0), len0, xaNthSafe(4n, t0)], kstk));
   } else {
     return xaGtypEraseUvsetCont(t0, uvset, kstk);
   }
@@ -400,7 +401,11 @@ function xaGtypEraseUvsetCont(val, uvset, kstk) {
         return xaGtypEraseUvsetEval(head(rest), uvset, cons([9n, ndone, tail(rest), inf], rem));
       }
     } else if (al_equal(kind, 10n)) {
-      return xaGtypEraseUvsetCont(xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr)), uvset, rem);
+      return xaGtypEraseUvsetCont((
+        (nth(2n, fr) === null)
+          ? (al_equal(nth(1n, fr), "vec") ? ["g", "vec", [val]] : nth(1n, fr))
+          : xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr))
+      ), uvset, rem);
     } else {
       return xaGtypEraseUvsetCont(xaGtypMkOpt(val), uvset, rem);
     }
@@ -1265,7 +1270,7 @@ function xaGtypApcvGen(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, grh
  */
 // local
 function xaGtypApcvGenCheck(hn, args_orig, arg_vals, env, state, dyn, argc, rawps, rawret, fhit, fneff, tmap1, iptypes0, iptypes, la, grhit, curfn, ft2, st0, isinf, grtbl) {
-  const dyn2a = xaGtypChkArgPairs(hn, head(la), iptypes, state, tail(la));
+  const dyn2a = xaVluChkArgPairsTmap(hn, head(la), iptypes, tmap1, state, tail(la));
   const _pe = xaGtypStrictPidChkErasure(hn, head(la), iptypes, state, dyn2a);
   const _sl = xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a);
   const dyn2b = xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a);
@@ -1367,7 +1372,10 @@ function xaGtypApcvBi(hn, args_orig, arg_vals, env, state, dyn, argc) {
     );
   } else if ((al_equal(hn_2, "vec-make") && al_equal(argc, 2n))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
-    return xaGtypEvalVecMake(args_orig, arg_vals, state, dyn);
+    return xaGtypEvalVecMake(args_orig, arg_vals, env, state, dyn);
+  } else if (al_truthy(xaVluBiP(hn_2, argc))) {
+    const _sl = (al_equal(hn_2, "vec-push") ? true : xaGtypChkStrictLamArgs(args_orig, null, state, dyn));
+    return xaVluEvalBi(hn_2, argc, args_orig, arg_vals, env, state, dyn);
   } else if (al_truthy(xaGtypPackedBiP(hn_2, argc))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
     const pres = xaGtypEvalPackedVecn(hn_2, argc, args_orig, arg_vals, env, state, dyn);

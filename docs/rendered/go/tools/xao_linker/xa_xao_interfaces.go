@@ -2771,10 +2771,14 @@ func xalXifRecordsOkP(stk any, n int64) bool {
 		return xalXifRecordsOkP(alTail(stk), alWrap((n + 1)))
 	} else if alTruthy(xalXifRecHeadP(alHead(alHead(stk)))) {
 		return (alTruthy(xalXifRecItemsOkP(alTail(alHead(stk)), nil)) &&
+			alTruthy(xalT21RecFieldsOkP(alTail(alHead(stk)))) &&
 			alTruthy(xalXifRecordsOkP(xalXifRecPushTypes(alTail(alHead(stk)), alTail(stk)), alWrap((n + 1)))))
 	} else if alTruthy(xalT18DynHeadP(alHead(alHead(stk)))) {
 		return (alTruthy(xalT18DynTypeP(alHead(stk))) &&
 			alTruthy(xalXifRecordsOkP(xalT18DynPushTypes(alHead(stk), alTail(stk)), alWrap((n + 1)))))
+	} else if alTruthy(xalT21VecFormP(alHead(stk))) {
+		return (alTruthy(xalT21VecTypeOkP(alHead(stk))) &&
+			alTruthy(xalXifRecordsOkP(xalT21VecPushTypes(alHead(stk), alTail(stk)), alWrap((n + 1)))))
 	} else {
 		return xalXifRecordsOkP(xalXifPushElems(alHead(stk), alTail(stk)), alWrap((n + 1)))
 	}
@@ -2907,12 +2911,14 @@ func xalXifParseSig(body string) any {
 }
 
 // Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
-func xalXifParseLoop(text string, pos int64, n int64, seenT bool, trigs XalStrlist, metas XalStrlist, sigs XalVeclist) (any, any) {
+func xalXifParseLoop(text string, pos int64, n int64, seenT bool, trigs XalStrlist, metas XalStrlist, sigs XalVeclist) any {
 	if (pos >= n) {
-		if alTruthy(xalT18IfaceMetaOkP(metas)) {
-			return []any{trigs, reverse(metas), reverse(sigs)}, nil
+		if (!alTruthy(xalT18IfaceMetaOkP(metas))) {
+			return alValues(nil, "Malformed interface metadata line")
+		} else if (!(alTruthy(xalT21IfaceOkP(metas, sigs)))) {
+			return alValues(nil, "cross-unit interface of unit uses Wave-T21 records without the t21 marker")
 		} else {
-			return nil, "Malformed interface metadata line"
+			return alValues([]any{trigs, reverse(metas), reverse(sigs)}, nil)
 		}
 	} else {
 		e := xalXifLineEnd(text, pos, n)
@@ -2924,11 +2930,11 @@ func xalXifParseLoop(text string, pos int64, n int64, seenT bool, trigs XalStrli
 			if ((alWrap((e - pos)) > 1) && (alAt(text, alWrap((pos + 1))) == 32)) {
 				if (c == 84) {
 					if alTruthy(seenT) {
-						return nil, "Duplicate interface trigger line"
+						return alValues(nil, "Duplicate interface trigger line")
 					} else {
 						ts, terr := xalXifSplitSp(text, alWrap((pos + 2)), e, alWrap((pos + 2)), nil)
 						if alTruthy(terr) {
-							return nil, terr
+							return alValues(nil, terr)
 						} else {
 							return xalXifParseLoop(text, nxt, n, true, ts, metas, sigs)
 						}
@@ -2938,26 +2944,26 @@ func xalXifParseLoop(text string, pos int64, n int64, seenT bool, trigs XalStrli
 					if (alTruthy(m) && alTruthy(xalXifValidMetaP(m))) {
 						return xalXifParseLoop(text, nxt, n, seenT, trigs, alCons(m, metas), sigs)
 					} else {
-						return nil, "Malformed interface metadata line"
+						return alValues(nil, "Malformed interface metadata line")
 					}
 				} else if (c == 83) {
 					sg := xalXifParseSig(alSub(text, alWrap((pos + 2)), e))
 					if alTruthy(sg) {
 						return xalXifParseLoop(text, nxt, n, seenT, trigs, metas, alCons(sg, sigs))
 					} else {
-						return nil, "Malformed interface signature line"
+						return alValues(nil, "Malformed interface signature line")
 					}
 				} else {
-					return nil, "Unknown interface line"
+					return alValues(nil, "Unknown interface line")
 				}
 			} else if ((c == 84) && (alWrap((e - pos)) == 1)) {
 				if alTruthy(seenT) {
-					return nil, "Duplicate interface trigger line"
+					return alValues(nil, "Duplicate interface trigger line")
 				} else {
 					return xalXifParseLoop(text, nxt, n, true, nil, metas, sigs)
 				}
 			} else {
-				return nil, "Unknown interface line"
+				return alValues(nil, "Unknown interface line")
 			}
 		}
 	}
@@ -3959,7 +3965,15 @@ func xalXifItemsWithPins(txt string, pin string) string {
 
 // Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
 func xalXifWithPins(ictx []any, pins XalIdxstrmap) []any {
-	return []any{alAt(ictx, 0), alAt(ictx, 1), alAt(ictx, 2), alAt(ictx, 3), alAt(ictx, 4), pins}
+	return []any{
+		alAt(ictx, 0),
+		alAt(ictx, 1),
+		alAt(ictx, 2),
+		alAt(ictx, 3),
+		alAt(ictx, 4),
+		pins,
+		alVecGetOr(ictx, 6, nil),
+	}
 }
 
 // Pin items of unit `idx` from an interface context ("" when the context carries none).
@@ -4970,10 +4984,18 @@ func xalXifIndexLoop(i int64, n int64, imap XalIdxvecmap, tmap map[string]XalInt
 	}
 }
 
-// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set
+// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
 func xalXifContext(imap XalIdxvecmap, n int64, ovr XalStrset) []any {
 	ix := xalXifIndexLoop(0, n, imap, map[any]any{}, map[any]any{}, map[any]any{})
-	return []any{imap, alAt(ix, 0), alAt(ix, 1), alAt(ix, 2), ovr}
+	return []any{
+		imap,
+		alAt(ix, 0),
+		alAt(ix, 1),
+		alAt(ix, 2),
+		ovr,
+		nil,
+		xalT21StatusMap(imap, mapKeys(imap), map[any]any{}),
+	}
 }
 
 // Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
@@ -5040,10 +5062,11 @@ func xalXifAddIdxs(idxs XalIntlist, self int64, mods XalIdxset) XalIdxset {
 	}
 }
 
-// Record a referenced sibling XIF1 signature name when owned by a different unit.
-func xalXifAddSig(nm string, self int64, smap XalVecmap, sigs XalStrset) XalStrset {
-	rec := alGet(smap, nm)
+// Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+func xalXifAddSig(nm string, self int64, ictx []any, sigs XalStrset) XalStrset {
+	rec := alGet(alAt(ictx, 2), nm)
 	if (alTruthy(rec) && (!(alAt(rec, 0) == self))) {
+		_chk := xalT21ChkProducerCtx(alAt(rec, 0), ictx)
 		return alNarrow[XalStrset](alPut(sigs, nm, true))
 	} else {
 		return sigs
@@ -5051,18 +5074,18 @@ func xalXifAddSig(nm string, self int64, smap XalVecmap, sigs XalStrset) XalStrs
 }
 
 // Record all sibling XIF1 signature names exported by an imported module.
-func xalXifAddSigNames(names XalStrlist, self int64, smap XalVecmap, sigs XalStrset) XalStrset {
+func xalXifAddSigNames(names XalStrlist, self int64, ictx []any, sigs XalStrset) XalStrset {
 	if (names == nil) {
 		return sigs
 	} else {
-		return xalXifAddSigNames(alTail(names), self, smap, xalXifAddSig(alHead(names), self, smap, sigs))
+		return xalXifAddSigNames(alTail(names), self, ictx, xalXifAddSig(alHead(names), self, ictx, sigs))
 	}
 }
 
-// Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` uniqueness prefix).
+// Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` or `&` prefix).
 func xalXifTrigIdxs(tok string, tmap map[string]XalIntlist) XalIntlist {
 	hit := alMapGetOr(tmap, tok, nil)
-	if ((hit == nil) && (alLen(tok) > 1) && (alAt(tok, 0) == 33)) {
+	if ((hit == nil) && (alLen(tok) > 1) && ((alAt(tok, 0) == 33) || (alAt(tok, 0) == 38))) {
 		return alNarrow[XalIntlist](alMapGetOr(tmap, alSub(tok, 1, alLen(tok)), nil))
 	} else {
 		return hit
@@ -5082,7 +5105,7 @@ func xalXifScanCands(cbin string, pos int64, n int64, self int64, ictx []any, mo
 			self,
 			ictx,
 			xalXifAddIdxs(xalXifTrigIdxs(tok, alAt(ictx, 1)), self, mods),
-			xalXifAddSig(tok, self, alAt(ictx, 2), sigs),
+			xalXifAddSig(tok, self, ictx, sigs),
 		)
 	}
 }
@@ -5117,16 +5140,17 @@ func xalXifScanImports(ibin string, pos int64, n int64, self int64, ictx []any, 
 			self,
 			ictx,
 			xalXifAddIdxs(alMapGetOr(alAt(ictx, 1), alCat("mod:", m), nil), self, mods),
-			xalXifAddSigNames(alMapGetOr(alAt(ictx, 3), m, nil), self, alAt(ictx, 2), sigs),
+			xalXifAddSigNames(alMapGetOr(alAt(ictx, 3), m, nil), self, ictx, sigs),
 		)
 	}
 }
 
-// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries.
+// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
 func xalXifMetaItems(idxs XalIntlist, imap XalIdxvecmap, acc XalStrlist) XalStrlist {
 	if (idxs == nil) {
 		return acc
 	} else {
+		_chk := xalT21ChkProducer(alHead(idxs), imap)
 		return xalXifMetaItems(alTail(idxs), imap, xalXifMetaItemsOne(alAt(alGet(imap, alHead(idxs)), 1), acc))
 	}
 }
@@ -5488,15 +5512,9 @@ func xalXifUnionKeys(xs XalStrlist, set XalStrset) XalStrset {
 	}
 }
 
-// Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
+// Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 func xalXifMetaTextFor(self int64, cbin string, pbin string, ibin string, ictx []any) string {
-	mods := alAt(xalXifModsFor(self, cbin, pbin, ibin, ictx), 0)
-	mItems := func() any { if (xalListLen(mapKeys(mods)) == 0) { return nil }; return xalXifMetaItems(xalXifSortFx(mapKeys(mods)), alAt(ictx, 0), nil) }()
-	if (mItems == nil) {
-		return ""
-	} else {
-		return bytesConcat(alCons("(", append(reverse(mItems), []any{")\n"})))
-	}
+	return xalT21MetaTextFor(alAt(xalXifModsFor(self, cbin, pbin, ibin, ictx), 0), ictx)
 }
 
 // Interface item text for module `self` (or "" when it references no sibling interface names)
@@ -5504,8 +5522,7 @@ func xalXifTextFor(self int64, cbin string, pbin string, ibin string, ictx []any
 	return xalXifTextOf(xalXifModsFor(self, cbin, pbin, ibin, ictx), cbin, ictx)
 }
 
-// Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
-// impl-helper names pays for the closure once.
+// Interface item text grouped by producer with `(xif-unit ...)` boundaries, from an already computed `xal-xif-mods-for` result.
 func xalXifTextOf(ms []any, cbin string, ictx []any) string {
 	mods := alAt(ms, 0)
 	snames := alAt(ms, 1)
@@ -5513,15 +5530,7 @@ func xalXifTextOf(ms []any, cbin string, ictx []any) string {
 	if ((xalListLen(mapKeys(mods)) == 0) && (snames == nil) && (xalListLen(mapKeys(ustd)) == 0)) {
 		return ""
 	} else {
-		midx := xalXifSortFx(mapKeys(mods))
-		mItems := xalXifMetaItems(midx, alAt(ictx, 0), nil)
-		sItems := xalXifSigItems(snames, alAt(ictx, 2), nil)
-		uItems := xalXifUstdItems(xalSortStrList(mapKeys(ustd)), nil)
-		if ((mItems == nil) && (sItems == nil) && (uItems == nil)) {
-			return ""
-		} else {
-			return bytesConcat(alCons("(", append(reverse(mItems), append(reverse(sItems), append(reverse(uItems), []any{")\n"})))))
-		}
+		return xalT21TextOf(mods, snames, xalXifUstdItems(xalSortStrList(mapKeys(ustd)), nil), ictx)
 	}
 }
 

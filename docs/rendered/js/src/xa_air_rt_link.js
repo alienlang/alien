@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 128 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -352,8 +352,9 @@ function xaAirRtBcloAddSpecs(specs, m) {
   }
 }
 
-/** Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand. */
-function xaAirRtBcloTable() {
+/** First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency). */
+// local
+function xaAirRtBcloTableA() {
   const m0 = xaAirRtBcloAddSpecs([
     ["cons", 2n],
     ["car", 1n],
@@ -503,7 +504,7 @@ function xaAirRtBcloTable() {
     ["shm_ring_call", 3n],
     ["shm_ring_close", 1n]
   ], new Map());
-  const m1 = xaAirRtBcloAddSpecs([
+  return xaAirRtBcloAddSpecs([
     ["bytes_skip_ws", 2n],
     ["bytes_scan_atom", 2n],
     ["bytes_find_byte", 3n],
@@ -606,7 +607,13 @@ function xaAirRtBcloTable() {
     ["hmac_sha256", 2n],
     ["xa_jit_sandbox_isolated", -1n]
   ], m0);
-  const m2 = xaAirRtBcloAddSpecs([
+}
+
+/** Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins). */
+// local
+function xaAirRtBcloTableB(m1) {
+  const __th_1 = m1;
+  const __th_2 = xaAirRtBcloAddSpecs([
     ["ffi_ptr_add", 2n, "rt_ffi_ptr_add"],
     ["ffi_read_bytes", 2n, "rt_ffi_read_bytes"],
     ["ffi_write_bytes", 3n, "rt_ffi_write_bytes"],
@@ -619,13 +626,7 @@ function xaAirRtBcloTable() {
     ["ffi_read_u32", 2n, "rt_ffi_read_u32"],
     ["ffi_write_i32", 3n, "rt_ffi_write_i32"],
     ["ffi_read_f64", 2n, "rt_ffi_read_f64"],
-    ["ffi_read_f32", 2n, "rt_ffi_read_f32"],
     ["ffi_write_f64", 3n, "rt_ffi_write_f64"],
-    ["ffi_write_f32", 3n, "rt_ffi_write_f32"],
-    ["ffi_read_u32_be", 2n, "rt_ffi_read_u32_be"],
-    ["ffi_write_u32_be", 3n, "rt_ffi_write_u32_be"],
-    ["ffi_read_u64_be", 2n, "rt_ffi_read_u64_be"],
-    ["ffi_write_u64_be", 3n, "rt_ffi_write_u64_be"],
     ["ffi_read_u8", 2n, "rt_ffi_read_u8"],
     ["ffi_write_u8", 3n, "rt_ffi_write_u8"],
     ["ffi_memcpy", 3n, "rt_ffi_memcpy"],
@@ -664,8 +665,8 @@ function xaAirRtBcloTable() {
     ["sys_fd_write_ptr", 3n],
     ["sys_fd_read_bytes", 2n],
     ["sys_fd_write_bytes", 4n]
-  ], m1);
-  const m3 = xaAirRtBcloAddSpecs([
+  ], __th_1);
+  const __th_3 = xaAirRtBcloAddSpecs([
     ["fd_open", 3n],
     ["fd_close", 1n],
     ["fd_size", 1n],
@@ -732,8 +733,8 @@ function xaAirRtBcloTable() {
     ["uring_close", 1n],
     ["uring_ring_pwrite_sync", 5n],
     ["uring_ring_pread_u8", 4n]
-  ], m2);
-  const m4 = xaAirRtBcloAddSpecs([
+  ], __th_2);
+  return xaAirRtBcloAddSpecs([
     ["bytes_u16_at", 2n],
     ["bytes_u56_at", 2n],
     ["bytes_u16be_at", 2n],
@@ -772,9 +773,19 @@ function xaAirRtBcloTable() {
     ["strbuf_push_f64", 2n],
     ["strbuf_push_f32", 2n],
     ["f64_to_bits", 1n],
-    ["bits_to_f64", 1n]
-  ], m3);
-  return m4;
+    ["bits_to_f64", 1n],
+    ["vecx_append", 2n],
+    ["vecx_push", 2n],
+    ["vecx_sub", 3n],
+    ["vecx_take", 2n],
+    ["vecx_drop", 2n],
+    ["vecx_tail", 1n]
+  ], __th_3);
+}
+
+/** Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand. */
+function xaAirRtBcloTable() {
+  return xaAirRtBcloTableB(xaAirRtBcloTableA());
 }
 
 /**

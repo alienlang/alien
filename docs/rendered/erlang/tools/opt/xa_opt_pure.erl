@@ -50,6 +50,12 @@ xao_pure_op_p(Sym) ->
         length -> true;
         'string-length' -> true;
         'vec-len' -> true;
+        'vec-append' -> true;
+        'vec-push' -> true;
+        'vec-sub' -> true;
+        'vec-take' -> true;
+        'vec-drop' -> true;
+        'vec-tail' -> true;
         'map-len' -> true;
         'map-get-or' -> true;
         'get-or' -> true;
@@ -688,52 +694,23 @@ xao_uniq_typed_vec_ctor_p(S) ->
 xao_valid_vec_len_p(X) ->
     (is_number(X) andalso (not is_float(X)) andalso (X >= 0) andalso (X =< 1048576)).
 
-%% Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
-%% enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
+%% Wave-T12 #5 / Wave-T21 Pillar C: a vector length slot is a literal, header length variable, or bounded linear length expression.
 % local
 % -spec xao_vec_len_ctx_p(any(), any(), any(), integer()) -> boolean().
 xao_vec_len_ctx_p(X, Tpset, Subst, Depth) ->
-    case al_truthy(xao_valid_vec_len_p(X)) of
-        true -> true;
-        false -> case ((Depth >= 32) orelse (not al_truthy(xao_non_nil_sym_p(X)))) of
-            true -> nil;
-            false -> S = string:lowercase(al_str(X)),
-            case ((not (Subst =:= nil orelse Subst =:= [])) andalso maps:is_key(S, Subst)) of
-                true -> Bnd = maps:get(S, Subst, nil),
-                xao_vec_len_ctx_p(al_at(Bnd, 0), Tpset, al_at(Bnd, 1), al_wrap((Depth + 1)));
-                false -> case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(S, Tpset)) of
-                    true -> true;
-                    false -> nil
-                end
-            end
-        end
-    end.
+    xao_t21_vec_len_ctx_p(X, Tpset, Subst, Depth).
 
-%% A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
-%% generic header binds it; a literal index keeps its existing freedom, including nested container positions.
+%% Position legality for a vector length slot (compound lengths allowed at top-level, `(? ...)`, and `fn`; atomic in record fields).
 % local
 % -spec xao_vec_len_pos_ok_p(any(), any()) -> boolean().
 xao_vec_len_pos_ok_p(X, Intarg) ->
-    case (Intarg =:= nil orelse Intarg =:= []) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xao_valid_vec_len_p(X)
-    end.
+    xao_t21_len_pos_ok_p(X, Intarg).
 
-%% One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
-%% malformed and the def carrying it is kept verbatim.
+%% One header binder is either the element type or a length variable of a vector type, never both.
 % local
 % -spec xao_vec_elem_len_clash_p(any(), any()) -> boolean().
 xao_vec_elem_len_clash_p(Elem, Lenx) ->
-    case al_truthy(xao_non_nil_sym_p(Elem)) of
-        true ->
-            case al_truthy(xao_non_nil_sym_p(Lenx)) of
-                true ->
-                    (string:lowercase(al_str(Elem)) =:= string:lowercase(al_str(Lenx)));
-                false -> nil
-            end;
-        false -> nil
-    end.
+    xao_t21_len_mentions_p(Elem, Lenx).
 
 %% Record a header binder occurrence; only names bound by the enclosing generic header matter, since a free symbol
 %% is rejected elsewhere.
@@ -758,15 +735,10 @@ xao_tyuse_resolve(Ty, Subst, Depth) ->
         false -> Ty
     end.
 
-%% Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
-%% counts `n` as a length use.
+%% Score a vector length slot (atomic or compound linear expression), resolving through alias substitutions.
 % local
 xao_tyuse_len_note(X, Subst, Tpset, Lset) ->
-    R = xao_tyuse_resolve(X, Subst, 0),
-    case al_truthy(xao_non_nil_sym_p(R)) of
-        true -> xao_tyuse_note(string:lowercase(al_str(R)), Tpset, Lset);
-        false -> Lset
-    end.
+    xao_t21_tyuse_len_note(X, Subst, Tpset, Lset).
 
 %% Queue every argument of an applied type for scanning in the enclosing substitution scope.
 % local
@@ -834,7 +806,7 @@ xao_tyuse_loop(Stk, Tpset, Aliases, Fuel, Lset, Eset) ->
                     end,
                     case (S_1 =:= "quote") of
                         true -> xao_tyuse_loop(Rem, Tpset, Aliases, al_wrap((Fuel - 1)), Lset, Eset);
-                        false -> case (((S_1 =:= "vec") orelse (S_1 =:= "!vec")) andalso (Argc =:= 2)) of
+                        false -> case (((S_1 =:= "vec") orelse (S_1 =:= "!vec") orelse (S_1 =:= "&vec")) andalso (Argc =:= 2)) of
                             true -> xao_tyuse_loop(
                                 al_cons(al_vec([al_car(Args), Subst, Depth]), Rem),
                                 Tpset,
@@ -843,8 +815,7 @@ xao_tyuse_loop(Stk, Tpset, Aliases, Fuel, Lset, Eset) ->
                                 xao_tyuse_len_note(al_car(al_cdr(Args)), Subst, Tpset, Lset),
                                 Eset
                             );
-                            false -> case ((al_truthy(xao_typed_vec_ctor_p(S_1)) orelse al_truthy(xao_uniq_typed_vec_ctor_p(S_1))) andalso
-                                (Argc =:= 1)) of
+                            false -> case (al_truthy(xao_t21_any_packed_vec_ctor_p(S_1)) andalso (Argc =:= 1)) of
                                 true -> xao_tyuse_loop(
                                     Rem,
                                     Tpset,
@@ -1203,49 +1174,49 @@ xao_builtin_type_ctor_p(S) ->
             case (S =:= "!vec") of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case (S =:= "list") of
+                    case (S =:= "&vec") of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            case (S =:= "pvec") of
+                            case (S =:= "list") of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    case (S =:= "map") of
+                                    case (S =:= "pvec") of
                                         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                         _ ->
-                                            case (S =:= "!map") of
+                                            case (S =:= "map") of
                                                 AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                 _ ->
-                                                    case (S =:= "pair") of
+                                                    case (S =:= "!map") of
                                                         AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                         _ ->
-                                                            case (S =:= "values") of
+                                                            case (S =:= "pair") of
                                                                 AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                 _ ->
-                                                                    case (S =:= "fn") of
+                                                                    case (S =:= "values") of
                                                                         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                         _ ->
-                                                                            case (S =:= "struct") of
+                                                                            case (S =:= "fn") of
                                                                                 AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
                                                                                 _ ->
-                                                                                    case (S =:= "?") of
+                                                                                    case (S =:= "struct") of
                                                                                         AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                                                                                         _ ->
-                                                                                            case (S =:= "tuple") of
+                                                                                            case (S =:= "?") of
                                                                                                 AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                                                                                                 _ ->
-                                                                                                    case (S =:= "future") of
+                                                                                                    case (S =:= "tuple") of
                                                                                                         AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
                                                                                                         _ ->
-                                                                                                            case (S =:= "pid") of
+                                                                                                            case (S =:= "future") of
                                                                                                                 AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
                                                                                                                 _ ->
-                                                                                                                    case (S =:= "or") of
+                                                                                                                    case (S =:= "pid") of
                                                                                                                         AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
                                                                                                                         _ ->
-                                                                                                                            case xao_typed_vec_ctor_p(S) of
+                                                                                                                            case (S =:= "or") of
                                                                                                                                 AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
                                                                                                                                 _ ->
-                                                                                                                                    xao_uniq_typed_vec_ctor_p(S)
+                                                                                                                                    xao_t21_any_packed_vec_ctor_p(S)
                                                                                                                             end
                                                                                                                     end
                                                                                                             end
@@ -1925,54 +1896,58 @@ xao_type_expr_sym_step(Expr, Intarg, Subst, Visiting, Depth, CurAl, Rem, Tpset, 
                     false -> nil
                 end
             end;
-            false -> case al_truthy(xao_builtin_type_name_p(S)) of
-                true -> case ((S =:= "values") orelse
-                    (S =:= "struct") orelse
-                    (S =:= "t") orelse
-                    (S =:= "nil") orelse
-                    (S =:= "?") orelse
-                    (S =:= "tuple") orelse
-                    (S =:= "or")) of
-                    true -> nil;
-                    false -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases)
-                end;
-                false -> case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(S, Tpset)) of
-                    true -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases);
-                    false -> case ((not (CurAl =:= nil orelse CurAl =:= [])) andalso maps:is_key(S, CurAl)) of
-                        true -> Entry = maps:get(S, CurAl, nil),
-                        case (not al_null(al_at(Entry, 1))) of
-                            true -> nil;
-                            false -> case (al_at(Entry, 0) =:= alias) of
-                                true -> case ((Depth >= 32) orelse maps:is_key(S, Visiting)) of
-                                    true -> nil;
-                                    false ->
-                                        Eal = case ((al_len(Entry) > 3) andalso (not al_null(al_at(Entry, 3)))) of
-                                            true -> al_at(Entry, 3);
-                                            false -> CurAl
-                                        end,
-                                        xao_type_expr_loop_eff_ctx(
-                                            al_cons(al_vec([al_at(Entry, 2), Intarg, nil, al_put(Visiting, S, true), al_wrap((Depth + 1)), Eal]), Rem),
-                                            Tpset,
-                                            Epset,
-                                            AllowUser,
-                                            Aliases
-                                        )
-                                end;
-                                false -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases)
+            false -> case ((Intarg =:= nil orelse Intarg =:= []) andalso
+                ((S =:= "&vec") orelse al_truthy(xao_t21_bor_typed_vec_ctor_p(S)))) of
+                true -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases);
+                false -> case al_truthy(xao_builtin_type_name_p(S)) of
+                    true -> case ((S =:= "values") orelse
+                        (S =:= "struct") orelse
+                        (S =:= "t") orelse
+                        (S =:= "nil") orelse
+                        (S =:= "?") orelse
+                        (S =:= "tuple") orelse
+                        (S =:= "or")) of
+                        true -> nil;
+                        false -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases)
+                    end;
+                    false -> case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(S, Tpset)) of
+                        true -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases);
+                        false -> case ((not (CurAl =:= nil orelse CurAl =:= [])) andalso maps:is_key(S, CurAl)) of
+                            true -> Entry = maps:get(S, CurAl, nil),
+                            case (not al_null(al_at(Entry, 1))) of
+                                true -> nil;
+                                false -> case (al_at(Entry, 0) =:= alias) of
+                                    true -> case ((Depth >= 32) orelse maps:is_key(S, Visiting)) of
+                                        true -> nil;
+                                        false ->
+                                            Eal = case ((al_len(Entry) > 3) andalso (not al_null(al_at(Entry, 3)))) of
+                                                true -> al_at(Entry, 3);
+                                                false -> CurAl
+                                            end,
+                                            xao_type_expr_loop_eff_ctx(
+                                                al_cons(al_vec([al_at(Entry, 2), Intarg, nil, al_put(Visiting, S, true), al_wrap((Depth + 1)), Eal]), Rem),
+                                                Tpset,
+                                                Epset,
+                                                AllowUser,
+                                                Aliases
+                                            )
+                                    end;
+                                    false -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases)
+                                end
+                            end;
+                            false -> case (al_truthy(AllowUser) andalso
+                                (al_len(S) > 0) andalso
+                                (not al_truthy(xao_str_has_slash(S))) andalso
+                                (not (S =:= "_")) andalso
+                                (not (S =:= "record")) andalso
+                                (not al_truthy(xao_t15_space_name_p(S))) andalso
+                                (not (S =:= "data")) andalso
+                                (not (S =:= "module")) andalso
+                                (not (S =:= "import")) andalso
+                                (not (S =:= "type"))) of
+                                true -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases);
+                                false -> nil
                             end
-                        end;
-                        false -> case (al_truthy(AllowUser) andalso
-                            (al_len(S) > 0) andalso
-                            (not al_truthy(xao_str_has_slash(S))) andalso
-                            (not (S =:= "_")) andalso
-                            (not (S =:= "record")) andalso
-                            (not al_truthy(xao_t15_space_name_p(S))) andalso
-                            (not (S =:= "data")) andalso
-                            (not (S =:= "module")) andalso
-                            (not (S =:= "import")) andalso
-                            (not (S =:= "type"))) of
-                            true -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases);
-                            false -> nil
                         end
                     end
                 end
@@ -2038,7 +2013,7 @@ xao_type_expr_app_step(Expr, Intarg, Subst, Visiting, Depth, CurAl, Rem, Tpset, 
                             AllowUser,
                             Aliases
                         );
-                        false -> case (S =:= "!vec") of
+                        false -> case ((S =:= "!vec") orelse (S =:= "&vec")) of
                             true -> case ((Intarg =:= nil orelse Intarg =:= []) andalso (Argc =:= 1)) of
                                 true -> xao_type_expr_loop_eff_ctx(
                                     xao_push_targs_ctx_al(lists:reverse(Args), true, Subst, Visiting, Depth, CurAl, Rem),
@@ -2073,7 +2048,7 @@ xao_type_expr_app_step(Expr, Intarg, Subst, Visiting, Depth, CurAl, Rem, Tpset, 
                                         );
                                     false -> nil
                                 end;
-                                false -> case al_truthy(xao_uniq_typed_vec_ctor_p(S)) of
+                                false -> case (al_truthy(xao_uniq_typed_vec_ctor_p(S)) orelse al_truthy(xao_t21_bor_typed_vec_ctor_p(S))) of
                                     true -> case ((Intarg =:= nil orelse Intarg =:= []) andalso
                                         (Argc =:= 1) andalso
                                         al_truthy(xao_vec_len_ctx_p(al_car(Args), Tpset, Subst, 0))) of
@@ -2118,7 +2093,18 @@ xao_type_expr_app_step(Expr, Intarg, Subst, Visiting, Depth, CurAl, Rem, Tpset, 
                                                 true -> case (Argc =:= 1) of
                                                     true ->
                                                         xao_type_expr_loop_eff_ctx(
-                                                            xao_push_targs_ctx_al(lists:reverse(Args), true, Subst, Visiting, Depth, CurAl, Rem),
+                                                            xao_push_targs_ctx_al(
+                                                                lists:reverse(Args),
+                                                                case ((S =:= "?") andalso (Intarg =:= nil orelse Intarg =:= [])) of
+                                                                    true -> opt;
+                                                                    false -> true
+                                                                end,
+                                                                Subst,
+                                                                Visiting,
+                                                                Depth,
+                                                                CurAl,
+                                                                Rem
+                                                            ),
                                                             Tpset,
                                                             Epset,
                                                             AllowUser,
@@ -2203,12 +2189,25 @@ xao_type_expr_app_step(Expr, Intarg, Subst, Visiting, Depth, CurAl, Rem, Tpset, 
                                                                             true -> xao_type_expr_loop_eff_ctx(
                                                                                 xao_push_targs_ctx_al(
                                                                                     lists:reverse(al_car(Args)),
-                                                                                    true,
+                                                                                    case (Intarg =:= nil orelse Intarg =:= []) of
+                                                                                        true -> fn;
+                                                                                        false -> true
+                                                                                    end,
                                                                                     Subst,
                                                                                     Visiting,
                                                                                     Depth,
                                                                                     CurAl,
-                                                                                    al_cons(al_vec([al_car(al_cdr(Args)), true, Subst, Visiting, Depth, CurAl]), Rem)
+                                                                                    al_cons(al_vec([
+                                                                                        al_car(al_cdr(Args)),
+                                                                                        case (Intarg =:= nil orelse Intarg =:= []) of
+                                                                                            true -> fn;
+                                                                                            false -> true
+                                                                                        end,
+                                                                                        Subst,
+                                                                                        Visiting,
+                                                                                        Depth,
+                                                                                        CurAl
+                                                                                    ]), Rem)
                                                                                 ),
                                                                                 Tpset,
                                                                                 Epset,
@@ -2221,12 +2220,25 @@ xao_type_expr_app_step(Expr, Intarg, Subst, Visiting, Depth, CurAl, Rem, Tpset, 
                                                                                 true -> xao_type_expr_loop_eff_ctx(
                                                                                     xao_push_targs_ctx_al(
                                                                                         lists:reverse(al_car(Args)),
-                                                                                        true,
+                                                                                        case (Intarg =:= nil orelse Intarg =:= []) of
+                                                                                            true -> fn;
+                                                                                            false -> true
+                                                                                        end,
                                                                                         Subst,
                                                                                         Visiting,
                                                                                         Depth,
                                                                                         CurAl,
-                                                                                        al_cons(al_vec([al_car(al_cdr(Args)), true, Subst, Visiting, Depth, CurAl]), Rem)
+                                                                                        al_cons(al_vec([
+                                                                                            al_car(al_cdr(Args)),
+                                                                                            case (Intarg =:= nil orelse Intarg =:= []) of
+                                                                                                true -> fn;
+                                                                                                false -> true
+                                                                                            end,
+                                                                                            Subst,
+                                                                                            Visiting,
+                                                                                            Depth,
+                                                                                            CurAl
+                                                                                        ]), Rem)
                                                                                     ),
                                                                                     Tpset,
                                                                                     Epset,
@@ -2963,12 +2975,12 @@ xao_or_looks_like_pred_loop(Stk, ValEnv) ->
                             Hs = string:lowercase(al_str(Hd)),
                             case (Hs =:= "or") of
                                 true -> xao_or_looks_like_pred_loop(xao_append_fast(al_cdr(E), Rem), ValEnv);
-                                false -> case ((al_truthy(xao_typed_vec_ctor_p(Hs)) orelse al_truthy(xao_uniq_typed_vec_ctor_p(Hs))) andalso
+                                false -> case (al_truthy(xao_t21_any_packed_vec_ctor_p(Hs)) andalso
                                     (not ((not (ValEnv =:= nil orelse ValEnv =:= [])) andalso (al_map_get_or(ValEnv, Hd, nil) =:= true)))) of
                                     true -> xao_or_looks_like_pred_loop(Rem, ValEnv);
-                                    false -> case (((Hs =:= "vec") orelse (Hs =:= "!vec")) andalso
+                                    false -> case (((Hs =:= "vec") orelse (Hs =:= "!vec") orelse (Hs =:= "&vec")) andalso
                                         al_truthy(xao_list_len_eq(al_cdr(E), 2)) andalso
-                                        al_truthy(xao_valid_vec_len_p(al_nth(2, E)))) of
+                                        al_truthy(xao_t21_len_shape_p(al_nth(2, E)))) of
                                         true -> xao_or_looks_like_pred_loop(al_cons(al_car(al_cdr(E)), Rem), ValEnv);
                                         false -> case al_truthy(xao_sym_lit_type_p(E)) of
                                             true -> xao_or_looks_like_pred_loop(Rem, ValEnv);
@@ -3140,28 +3152,33 @@ xao_split_ret_refinement_with_ctx(Rawret, Tpset, Epset, ValEnv) ->
                             (Ts =:= "vec") orelse
                             (Ts =:= "pvec") orelse
                             (Ts =:= "!vec") orelse
+                            (Ts =:= "&vec") orelse
                             (Ts =:= "future") orelse
                             (Ts =:= "pid")) of
                             true -> case al_truthy(xao_ret_is_pred_with_p(P0, Tpset, Epset, ValEnv)) of
                                 true -> al_cons(T0, P0);
                                 false -> [Rawret]
                             end;
-                            false -> case (al_truthy(xao_sym_bang_p(T0)) orelse
-                                al_truthy(xao_builtin_type_name_p(Ts)) orelse
-                                ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Ts, Tpset))) of
-                                true -> al_cons(T0, P0);
-                                false -> case al_truthy(xao_ret_is_pred_with_p(P0, Tpset, Epset, ValEnv)) of
+                            false -> case (al_truthy(xao_t21_any_packed_vec_ctor_p(Ts)) andalso
+                                al_truthy(xao_t21_len_head_p(P0, Tpset, Epset))) of
+                                true -> [Rawret];
+                                false -> case (al_truthy(xao_sym_bang_p(T0)) orelse
+                                    al_truthy(xao_builtin_type_name_p(Ts)) orelse
+                                    ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Ts, Tpset))) of
                                     true -> al_cons(T0, P0);
-                                    false -> case ((is_list(P0) andalso P0 =/= []) andalso
-                                        is_atom(al_car(P0)) andalso
-                                        (not al_null(al_car(P0))) andalso
-                                        ((string:lowercase(al_str(al_car(P0))) =:= "or") orelse
-                                            al_truthy(xao_valid_cap_sym_p(al_car(P0))) orelse
-                                            al_truthy(xao_eparam_sym_p(al_car(P0))))) of
-                                        true -> [Rawret];
-                                        false -> case al_truthy(xao_type_expr_loop_eff([al_cons(P0, true)], Tpset, Epset, true)) of
+                                    false -> case al_truthy(xao_ret_is_pred_with_p(P0, Tpset, Epset, ValEnv)) of
+                                        true -> al_cons(T0, P0);
+                                        false -> case ((is_list(P0) andalso P0 =/= []) andalso
+                                            is_atom(al_car(P0)) andalso
+                                            (not al_null(al_car(P0))) andalso
+                                            ((string:lowercase(al_str(al_car(P0))) =:= "or") orelse
+                                                al_truthy(xao_valid_cap_sym_p(al_car(P0))) orelse
+                                                al_truthy(xao_eparam_sym_p(al_car(P0))))) of
                                             true -> [Rawret];
-                                            false -> al_cons(T0, P0)
+                                            false -> case al_truthy(xao_type_expr_loop_eff([al_cons(P0, true)], Tpset, Epset, true)) of
+                                                true -> [Rawret];
+                                                false -> al_cons(T0, P0)
+                                            end
                                         end
                                     end
                                 end

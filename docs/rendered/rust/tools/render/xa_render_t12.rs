@@ -161,25 +161,33 @@ pub fn xar_t12_len_var_p(x: Val, stbl: Val, tpset: Val) -> bool {
     }
 }
 
-/// Symbolic length of `(vec T N)` / `(pvec T N)`, or "" when the annotation declares no length
-/// variable (a literal length keeps the existing integer path).
+/// Symbolic or compound linear length of `(vec T L)` / `(pvec T L)`, or "" when none.
 pub fn xar_t12_vec_tail_len_sym(args: Val, stbl: Val, tpset: Val) -> String {
-    if (pairp(args) &&
-        pairp(tail(args)) &&
-        tail(tail(args)).is_none() &&
-        al_truthy(&(xar_t12_len_var_p(head(tail(args)), stbl, tpset)))) {
-        head(tail(args)).to_string()
+    if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+        let slot = head(tail(args));
+        if al_truthy(&(xar_t12_len_var_p(slot, stbl, tpset))) {
+            slot.to_string()
+        } else if al_truthy(&(xar_t21_compound_len_p(slot, stbl, tpset))) {
+            xar_t21_len_raw_str(slot)
+        } else {
+            ""
+        }
     } else {
         ""
     }
 }
 
-/// Symbolic length of a packed `(f64-vec N)`-style annotation, or "" when it declares none.
+/// Symbolic or compound linear length of a packed `(f64-vec L)`-style annotation, or "" when none.
 pub fn xar_t12_prim_vec_len_sym(args: Val, stbl: Val, tpset: Val) -> String {
-    if (pairp(args) &&
-        tail(args).is_none() &&
-        al_truthy(&(xar_t12_len_var_p(head(args), stbl, tpset)))) {
-        head(args).to_string()
+    if (pairp(args) && tail(args).is_none()) {
+        let slot = head(args);
+        if al_truthy(&(xar_t12_len_var_p(slot, stbl, tpset))) {
+            slot.to_string()
+        } else if al_truthy(&(xar_t21_compound_len_p(slot, stbl, tpset))) {
+            xar_t21_len_raw_str(slot)
+        } else {
+            ""
+        }
     } else {
         ""
     }
@@ -190,14 +198,9 @@ pub fn xar_t12_len_cmt_s(s: String) -> String {
     concat(" /* len=", s, " */")
 }
 
-/// Comment spelling of a symbolic vector length: the reader lowercases symbols, so a length variable
-/// is shown in the same identifier casing a target gives its type parameters (`N`, not `n`).
+/// Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 pub fn xar_t12_len_ident(s: String, kw: Val) -> String {
-    if (s.len() == 0) {
-        s
-    } else {
-        xar_pascal_ident(s, kw)
-    }
+    xar_t21_len_ident(s, kw)
 }
 
 /// Python, JavaScript, TypeScript and Rust spelling of a vector whose length is a header length
@@ -238,7 +241,7 @@ fn xar_t12_sig_forms(form: Val) -> Val {
 }
 
 /// Split a form into its length slot (nil when it is not a length-indexed vector) and the subforms
-/// still to walk, so `(f64-vec N)` never files `N` as an ordinary type use.
+/// still to walk, so `(f64-vec N)` and `(f64-vec (+ M N))` never file length variables as ordinary type uses.
 // local
 fn xar_t12_split_len_slot(f: Val) -> Val {
     let (_isb, hn) = xar_strip_bang(string_downcase(head(f).to_string()));
@@ -246,13 +249,13 @@ fn xar_t12_split_len_slot(f: Val) -> Val {
     if (al_truthy(&(xar_prim_vec_head_p(hn))) &&
         pairp(args) &&
         tail(args).is_none() &&
-        symbolp(head(args))) {
+        (symbolp(head(args)) || al_truthy(&(xar_t21_len_shape_p(head(args)))))) {
         (head(args), None)
     } else if (((hn == "vec") || (hn == "pvec")) &&
         pairp(args) &&
         pairp(tail(args)) &&
         tail(tail(args)).is_none() &&
-        symbolp(head(tail(args)))) {
+        (symbolp(head(tail(args))) || al_truthy(&(xar_t21_len_shape_p(head(tail(args))))))) {
         (head(tail(args)), vec![head(args)])
     } else {
         (None, f)
@@ -278,7 +281,7 @@ fn xar_t12_scan_loop(stk: Val, lens: Val, others: Val) -> Val {
             xar_t12_scan_loop((if pairp(f) { xar_push_list_rev(f, rem) } else { rem }), lens, others)
         } else {
             let (lslot, subs) = xar_t12_split_len_slot(f);
-            xar_t12_scan_loop(xar_push_list_rev(subs, rem), (if lslot.is_none() { lens } else { map_put(lens, string_downcase(lslot.to_string()), true) }), others)
+            xar_t12_scan_loop(xar_push_list_rev(subs, rem), (if lslot.is_none() { lens } else { (if symbolp(lslot) { map_put(lens, string_downcase(lslot.to_string()), true) } else { xar_t21_collect_len_vars(lslot, lens) }) }), others)
         }
     }
 }

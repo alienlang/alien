@@ -1672,6 +1672,7 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	rawret := alHead(retsp)
 	retpred := alTail(retsp)
 	rtype := func() any { if alTruthy(alHead(sig)) { return xaNormTypeValIn(rawret, stypes, true, fntpset, true) }; return 0 }()
+	_lin := xaVlinCheckSignature(params, ptypes, rtype, rawptypes, rawret)
 	_effok := func() any {
 		if (alTruthy(hastyp) || alTruthy(alHead(sig)) || alTruthy(xaListHasNonnilP(rawptypes))) {
 			return xaValidateFnTypeEffs(

@@ -733,7 +733,7 @@ fn xae_apply_clo_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
         let ens = al_at(desc, 7);
         let decs = al_at(desc, 8);
         let ptypes = al_at(desc, 9);
-        let rt = xae_t12_rt_lenvar(al_at(desc, 10), ptypes, arg_vals);
+        let raw_rt = al_at(desc, 10);
         let use_genv0 = if al_truthy(&(same_env)) {
             genv
         } else {
@@ -764,14 +764,23 @@ fn xae_apply_clo_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
             xae_pack_rest_args(arg_vals, al_at(desc, 12), cname)
         };
         let call_lenv = xae_bind_params_fast(params, eff_args, clenv, cname);
-        if (!((flags & 2) == 0)) {
+        let _ptchk = if (!((flags & 2) == 0)) {
             if ((flags & 8) == 0) {
-                xae_t12_check_lenvars(ptypes, eff_args, cname);
-                xae_check_ptypes(ptypes, eff_args, xae_genv_structs(use_genv), cname);
+                {
+                    xae_check_ptypes(ptypes, eff_args, xae_genv_structs(use_genv), cname);
+                    xae_t21_check_entry_guards(ptypes, raw_rt, eff_args, cname)
+                }
             } else {
-                xae_check_lam_ptypes(params, ptypes, eff_args, xae_genv_structs(use_genv));
+                xae_check_lam_ptypes(params, ptypes, eff_args, xae_genv_structs(use_genv))
             }
-        }
+        } else {
+            None
+        };
+        let rt = if (al_truthy(&(has_rt)) && ((flags & 8) == 0)) {
+            xae_t21_rt_lenvar(raw_rt, ptypes, eff_args)
+        } else {
+            raw_rt
+        };
         if ((chk_ctr.is_none() || ((flags & 1) == 0)) && al_truthy(&(same_env))) {
             if al_truthy(&(has_rt)) {
                 xae_eval_seq_rt_d(body, call_lenv, use_genv, rt, cname, d)
@@ -2149,7 +2158,12 @@ pub fn xae_vec_len_max() -> i64 {
 /// Wave-T12 length variable), nil when the argument is not an index at all (so the caller reports its own arity
 /// error), and a range error for an out-of-bounds integer.
 pub fn xae_vec_len_index_p(x: Val, disp: String) -> bool {
-    if al_truthy(&(xae_t12_len_sym_p(x))) {
+    if al_truthy(&(xae_t21_f64_lit_p(x))) {
+        None
+    } else if pairp(x) {
+        xae_t21_parse_data(x, None);
+        true
+    } else if al_truthy(&(xae_t12_len_sym_p(x))) {
         true
     } else if ((!numberp(x)) || f64p(x)) {
         None
@@ -2164,7 +2178,10 @@ pub fn xae_vec_len_index_p(x: Val, disp: String) -> bool {
 pub fn xae_vec_len_ok_p(x: Val) -> bool {
     al_or(
         xae_t12_len_sym_p(x),
-        || (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= xae_vec_len_max()))))
+        || al_or(
+            xae_t21_len_shape_p(x),
+            || (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= xae_vec_len_max()))))
+        )
     )
 }
 

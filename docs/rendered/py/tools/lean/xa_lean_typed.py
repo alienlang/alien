@@ -1222,6 +1222,8 @@ def xal_expr_exact_vec_len(expr, vt, tsigs):
                 return la
             else:
                 return None
+        elif al_truthy(xal_t21c_vecx_op_p(hd)):
+            return xal_t21c_exact_vec_len(hd, args, vt, tsigs)
         elif (al_eq(hd, sym("progn")) or al_eq(hd, sym("with-arena"))):
             return xal_progn_exact_vec_len(args, vt, tsigs)
         elif (al_eq(hd, sym("if")) and al_num_eq(alen, 3)):
@@ -2981,7 +2983,9 @@ def xal_typed_expr_struct(hd, args, len_2, vt, tsigs, tenv, expected_k, sop, sma
 # Check i64-vector operations against index, length, and element facts.
 # local
 def xal_typed_expr_i64_vectors(hd, args, len_2, vt, tsigs, tenv, prop_ctx, expected_k, vmap, sop, smap, dmap):
-    if (al_eq(hd, sym("i64-vec-len")) and al_num_eq(len_2, 1)):
+    if al_truthy(xal_t21c_vecx_op_p(hd)):
+        return xal_t21c_typed_expr(hd, args, len_2, vt, tsigs, tenv, None)
+    elif (al_eq(hd, sym("i64-vec-len")) and al_num_eq(len_2, 1)):
         r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("i64vec"))
         if ((not (r is None)) and al_truthy(xaln_tag_p(r, sym("i64vec")))):
             return cons(sym("int"), ("(aI64VecLenTyped " + tail(r) + ")"))
