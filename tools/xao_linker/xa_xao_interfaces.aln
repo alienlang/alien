@@ -1218,7 +1218,7 @@
                         ((equal h "__xa_tgen_none")
                          (and (string-eq-at m 0 "(__xa_tgen_none ") (fx= (xal-list-len f) 3) (xal-tgen-name-p (nth 1 f))
                               (stringp (nth 2 f)) (fx> (len (nth 2 f)) 0)))
-                        ((equal h "__xa_xif_feat") (and (equal m "(__xa_xif_feat \"t15\")") (fx= (xal-list-len f) 2)))
+                        ((equal h "__xa_xif_feat") (and (xal-t18-feat-marker-p m) (fx= (xal-list-len f) 2)))
                         ((equal h "__xa_mod_meta")
                          (and (fx= (xal-list-len f) 6)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
@@ -1239,15 +1239,20 @@
      (xal-xif-sym-list-p (cdr xs)))
     (t nil)))
 
-;; Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
+;; Check one def header type-parameter entry: a bare `a`/`!e` symbol, a `(a Trait ...)` constraint, or a constraint with list effect args like `(Store a (!io !fs))`.
 (def xal-xif-hdr-tparam-p (x) -> bool
   (or (and (symbolp x) (not (null x)))
-      (and (pairp x) (xal-xif-proper-list-p x) (pairp (cdr x)) (xal-xif-sym-list-p x))))
+      (and (pairp x) (xal-xif-proper-list-p x) (pairp (cdr x))
+           (symbolp (car x)) (not (null (car x)))
+           (xal-t18-hdr-entry-args-p (cdr x)))))
 
-;; Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
+;; Check a def header's type-parameter list, accepting trait-constrained entries and Wave-T15/T18 `:where` tails beside plain tparams.
 (def xal-xif-hdr-tparam-list-p (xs) -> bool
   (cond
     ((null xs) t)
+    ((and (pairp xs) (symbolp (car xs)) (not (null (car xs)))
+          (equal (string-downcase (str (car xs))) ":where"))
+     (xal-t15-where-p (cdr xs)))
     ((and (pairp xs) (xal-xif-hdr-tparam-p (car xs)))
      (xal-xif-hdr-tparam-list-p (cdr xs)))
     (t nil)))
@@ -1405,6 +1410,9 @@
     ((xal-xif-rec-head-p (car (car stk)))
      (and (xal-xif-rec-items-ok-p (cdr (car stk)) nil)
           (xal-xif-records-ok-p (xal-xif-rec-push-types (cdr (car stk)) (cdr stk)) (fx+ n 1))))
+    ((xal-t18-dyn-head-p (car (car stk)))
+     (and (xal-t18-dyn-type-p (car stk))
+          (xal-xif-records-ok-p (xal-t18-dyn-push-types (car stk) (cdr stk)) (fx+ n 1))))
     (t (xal-xif-records-ok-p (xal-xif-push-elems (car stk) (cdr stk)) (fx+ n 1)))))
 
 ;; Pushes every element of list `xs` (and an improper tail atom) onto the walk stack `rem`.
@@ -1492,7 +1500,9 @@
 ;;; Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
 (def xal-xif-parse-loop ((text str) (pos i64) (n i64) (seen-t bool) (trigs xal-StrList) (metas xal-StrList) (sigs xal-VecList))
   (if (fx>= pos n)
-    (values (vec trigs (reverse metas) (reverse sigs)) nil)
+    (if (xal-t18-iface-meta-ok-p metas)
+      (values (vec trigs (reverse metas) (reverse sigs)) nil)
+      (values nil "Malformed interface metadata line"))
     (let* ((e (xal-xif-line-end text pos n))
            (nxt (fx+ e 1)))
       (if (fx= e pos)

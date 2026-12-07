@@ -693,6 +693,7 @@
   (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
          (items (if (pairp extforms) (car extforms) nil))
          (_ok (xa-xao-chk-ifitems items))
+         (_t18 (xa-tref-chk-items-t18 items nil nil))
          (ifm (xa-xif-pick-item-metas items nil)))
     (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) t)))
 

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B review: an effect parameter reached through a user struct type is invariant (the struct may use it
+;; contravariantly), so a pure instance cannot be packed at a larger effect set.
+
+(trait (Source s !e) (read-v ((x s)) -> i64 !e))
+(struct (Sink !e !f) (accept (fn ((dyn (Source !e))) i64 !f)))
+(trait (Maker s !e) (get-sink ((x s)) -> (Sink !e !pure)))
+(struct PureMaker (s (Sink !pure !pure)))
+(impl (Maker PureMaker) (def get-sink ((x PureMaker)) -> (Sink !pure !pure) (PureMaker-s x)))
+(def coerce-sink ((s (Sink !pure !pure))) -> (Sink !io !pure) (get-sink (pack-dyn (Maker !io) (make-PureMaker s))))
+(def main () -> i64 0)

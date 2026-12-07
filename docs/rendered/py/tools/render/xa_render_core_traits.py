@@ -361,6 +361,8 @@ def xar_infer_arg_ty(arg, stbl):
         args = tail(arg)
         if al_equal(hn, "__xar_t15_call"):
             return nth(5, head(tail(arg)))
+        elif al_truthy(xar_t18b_dyn_form_p(hn)):
+            return xar_t18b_marker_ty(arg)
         elif (al_equal(hn, "cdr") and pairp(args)):
             return xar_t15_pair_item_type(head(args), 1, stbl)
         elif ((al_equal(hn, "at") or
@@ -1122,24 +1124,9 @@ def xar_impl_form_p(f) -> bool:
         else None
     )
 
-# Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
+# Recognize the Wave-T11 constraint list `((a Ord) (b))` or Wave-T18B `(s !e :where ...)` that opens a parameterized impl.
 def xar_impl_cons_shape_p(x) -> bool:
-    return (
-        (
-            xar_all_p(
-                x,
-                (lambda c: (
-                    True
-                    if (symbolp(c) and (not al_truthy(xar_t15_keyword_p(c))))
-                    else ((xar_all_syms_p(tail(c)) if symbolp(head(c)) else None) if pairp(c) else None)
-                ))
-            )
-            if al_truthy(xar_proper_list_p(x))
-            else None
-        )
-        if pairp(x)
-        else None
-    )
+    return xar_t18b_impl_cons_shape_p(x)
 
 # True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
 def xar_impl_param_p(f) -> bool:
@@ -1155,7 +1142,7 @@ def xar_impl_hdr_form(f):
 
 # Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 def xar_impl_cons(f):
-    return xar_t15_impl_params(f)
+    return xar_t18b_impl_params(f)
 
 # Split an impl header into `(values trait-raw type-expr)`.
 def xar_impl_hdr(f):

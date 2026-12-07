@@ -1987,10 +1987,11 @@ pub fn xaf_run_self_test() -> Val {
         xaf_run_wave_t11_self_tests(),
         xaf_run_wave_t12_self_tests(),
         xaf_run_wave_t15_self_tests(),
-        xaf_run_wave_t18_self_tests()
+        xaf_run_wave_t18_self_tests(),
+        xaf_run_wave_t18b_self_tests()
     );
     if al_truthy(&(ok)) {
-        print("[PASS] alien-fmt self-test: 299/299 cases passed");
+        print("[PASS] alien-fmt self-test: 302/302 cases passed");
         0
     } else {
         print("[FAIL] alien-fmt self-test failed");

@@ -1623,7 +1623,7 @@ def xar_render_defstruct_env(form, env, stbl, lang):
         return ("export interface " + cname + tgen_br + " {\n" + flines + "}\n\n")
     else:
         flines = xar_pjtr_m_fmt_fields(fnames, ftypes, "Val", "    pub ", ",\n", "", None)
-        return ("pub struct " + cname + tgen_br + " {\n" + flines + "}\n\n" + xar_rust_struct_ctor(sname_raw, cname, tgen_br, fnames, ftypes, env, kw))
+        return (xar_t18b_rust_struct_derive(form, env, stbl) + "pub struct " + cname + tgen_br + " {\n" + flines + "}\n\n" + xar_rust_struct_ctor(sname_raw, cname, tgen_br, fnames, ftypes, env, kw))
 
 # Emit the Rust `make_*` struct constructor (the counterpart of the Go and Erlang ones) so rendered
 # `(make-X ...)` calls resolve, skipping it when the program defines that function itself.

@@ -686,7 +686,7 @@ func xaTrHasBangLoop(stk any) any {
 		if (x == nil) {
 			return xaTrHasBangLoop(rem)
 		} else if symbolp(x) {
-			if alTruthy(xaSymBangP(x)) {
+			if (alTruthy(xaSymBangP(x)) && (xaTrefEfftokP(x) == nil)) {
 				return true
 			} else {
 				return xaTrHasBangLoop(rem)
@@ -1263,7 +1263,15 @@ func xaTrAddTrait1(f any, ctx any) any {
 	_sp := xaRecChkDeclName(disp)
 	tps := alTail(hdr)
 	_np := func() any { if (pairp(tps) && (alTail(tps) == nil) && symbolp(alHead(tps))) { return true }; return func() any { panic(alCat("Trait error: trait ", alCat(disp, " expects exactly 1 type parameter"))) }() }()
-	_eff := func() any { if alTruthy(xaSymBangP(alHead(tps))) { return func() any { panic(alCat("Trait error: effect parameters are not supported in the header of trait ", disp)) }() }; return true }()
+	_eff := func() any {
+		if (xaSymBangP(alHead(tps)) == nil) {
+			return true
+		} else if alTruthy(xaTrefEvarName(alHead(tps))) {
+			panic(alCat("Trait error: trait ", alCat(disp, " expects at least 1 type parameter")))
+		} else {
+			panic(alCat("Trait error: invalid effect parameter ", alCat(alStr(alHead(tps)), alCat(" in the header of trait ", disp))))
+		}
+	}()
 	tpraw := alStr(alHead(tps))
 	tp := stringDowncase(tpraw)
 	_tpok := func() any { if (alTruthy(xaPrimTypeNameP(tp)) || (stringFind(tpraw, "/", 0) >= 0)) { return func() any { panic(alCat("Trait error: invalid type parameter ", alCat(tpraw, alCat(" in trait ", disp)))) }() }; return true }()
@@ -1283,6 +1291,7 @@ func xaTrAddTrait1(f any, ctx any) any {
 	_m0 := func() any { if pairp(ms) { return true }; return func() any { panic(alCat("Trait error: trait ", alCat(disp, " declares no methods"))) }() }()
 	recs := xaTrExpRecs(xaTrParseMethods(ms, disp, tp, ctx, nil, nil), tp, ctx, nil)
 	_mm := xaTrChkMethodMods(recs, xaTrNameMod(low), disp)
+	_ef := xaTrefChkTrait(recs, nil, disp)
 	ctx1 := xaAvlPut(alCat("t:", low), []any{disp, tp, recs, supers}, ctx)
 	return xaTrAddMethods(recs, low, ctx1)
 }
@@ -1525,7 +1534,16 @@ func xaTrLowerMethod(d any, trec any, tlow any, tdisp any, tycomp any, tydisp an
 	_p := xaTrChkParams(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx, tvs)
 	want := xaTrSubstTp(nth(3, mrec), tp, tysym)
 	_rt := func() any { if alEqual(xaTrTyKey(xaTrExpTy(rawret, tvs, ctx)), xaTrTyKey(want)) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" must return ", xaTrTyShow(want))))))))) }() }()
-	_ef := func() any { if alTruthy(xaTrEffSameP(xaTrNormEffs(hascap, rawcap), nth(4, mrec))) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " declares effects that differ from the trait"))))))) }() }()
+	_ef := func() any {
+		if alTruthy(xaTrefSetEqP(
+			xaTrefNorm(func() any { if alTruthy(hascap) { return rawcap }; return nil }(), nil),
+			xaTrefNorm(nth(4, mrec), nil),
+		)) {
+			return true
+		} else {
+			panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " declares effects that differ from the trait")))))))
+		}
+	}()
 	nm := xaTrMethodSym(tlow, tycomp, mlow, hps)
 	tctr := xaTrCarryCtrs(xaNthSafe(6, mrec), xaTrCtrBinds(nth(2, mrec), ips, nil), nil)
 	body2 := xaAppendFast(tctr, body)
@@ -2006,8 +2024,13 @@ func xaTrLowerPimpl(f any, ctx any) any {
 	trhit := xaAvlGet(alCat("t:", tlow), ctx)
 	_tk := func() any { if (trhit == nil) { return func() any { panic(alCat("Impl error: unknown trait ", tdisp)) }() }; return true }()
 	trec := alTail(trhit)
-	tps := xaTrPimplTps(tpsraw, tdisp, nil, nil)
-	_ct := xaTrChkPimplTps(tps, tdisp, ctx)
+	psplit := xaTrefPimplSplit(tpsraw, tdisp, nil, nil, nil)
+	tps0 := xaTrPimplTps(alHead(psplit), tdisp, nil, nil)
+	_ct := xaTrChkPimplTps(tps0, tdisp, ctx)
+	_cs := xaTrefChkShorthand(tps0, alCat("impl of trait ", tdisp), ctx)
+	wcons := xaTrefWcons(nth(2, psplit), nth(1, psplit), alCat("impl of trait ", tdisp), ctx, nil)
+	_dt := xaTrefChkDetermined(nth(1, psplit), wcons, tdisp)
+	tps := xaTrefMergeIvars(tps0, wcons, nil)
 	tysym := nth(1, hdr)
 	tydisp := xaTrTyShow(tysym)
 	_tc := func() any {
@@ -2027,7 +2050,7 @@ func xaTrLowerPimpl(f any, ctx any) any {
 	_ca := xaTrChkCtor(chead, xaListLen(targs), tdisp, tydisp, ctx)
 	pkey := alCat("p:", alCat(tlow, alCat("|", chead)))
 	_dup := func() any { if alTruthy(xaSbHasP(pkey, ctx)) { return func() any { panic(alCat("Impl error: overlapping impls of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " and for an earlier target of the same constructor"))))) }() }; return true }()
-	hps := xaTrPimplHps(tps, nil)
+	hps := xaTrefPimplHps(xaTrPimplHps(tps0, nil), nth(1, psplit), nth(2, psplit))
 	hcomp := xaTrZenc(chead)
 	ds := alTail(alTail(alTail(f)))
 	_d0 := func() any { if pairp(ds) { return true }; return func() any { panic(alCat("Impl error: impl of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " has no methods"))))) }() }()
@@ -2259,6 +2282,8 @@ func xaTrNeedsLoop(forms any) any {
 				alTruthy(xaTrCparamHdrP(nth(1, f)))) {
 				return true
 			} else if (!(xaTrFirstReserved(xaTrBinderNames(f)) == nil)) {
+				return true
+			} else if alTruthy(xaTrdynNeedsP([]any{f}, 0)) {
 				return true
 			} else {
 				return xaTrNeedsLoop(alTail(forms))
@@ -2512,7 +2537,10 @@ func xaTrChkSupers(notes any, ctx any) any {
 func xaTrPassA(forms any, seedctx any) any {
 	_rsv := xaTrChkReserved(forms)
 	ctx0 := xaTrAliasEnv(forms, seedctx)
-	r := xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), nil)
+	r := xaTrdynPassA(
+		forms,
+		xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), nil),
+	)
 	_sup := xaTrChkSupers(xaTrImplNotes(alTail(r)), alTail(r))
 	_msup := xaTrmpChkSupers(xaTrmpNotes(alTail(r)), alTail(r))
 	return xaTrxuPassAPost(forms, r)

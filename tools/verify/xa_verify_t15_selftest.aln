@@ -317,15 +317,16 @@
          (cnt (xan-verify-source (cat (xan-st-t15-cfg) " (def p ((c Config)) -> i64 (ensures (>= result 1)) (get c ':port))")))
          (cnt2 (xan-verify-source (cat (xan-st-t15-conv) " (def demo ((b bool)) -> i64 (ensures (>= result 0)) (convert b))")))
          (eqb (xan-verify-opt-equiv "(def f ((x any)) -> any (get (map ':a 1 ':b (car x)) ':a))" "(def f ((x any)) -> any 1)"))
-         (ok (and (car gr) (car br) (car cnt) (car cnt2) (null (car eqb)))))
-    (xan-st-report "t15-traits-records" ok
-      (cond
-        ((not (car gr)) (cat "positive suite failed: " (str (cdr gr))))
-        ((not (car br)) (cat "negative suite failed: " (str (cdr br))))
-        ((not (car cnt)) (cat "counted record positive failed: " (str (cdr cnt))))
-        ((not (car cnt2)) (cat "counted trait positive failed: " (str (cdr cnt2))))
-        ((car eqb) "an unsound literal-get fold was certified as equivalent")
-        (t (cat "positive=" (str (cdr gr)) " rejected=" (str (cdr br)) "/" (str (cdr br))
-                " record_vcs=" (str (at (cdr cnt) 3)) " record_kernel_certs=" (str (at (cdr cnt) 4))
-                " trait_vcs=" (str (at (cdr cnt2) 3)) " trait_kernel_certs=" (str (at (cdr cnt2) 4))
-                " equiv_unsound_rejected=1/1"))))))
+         (ok (and (car gr) (car br) (car cnt) (car cnt2) (null (car eqb))))
+         (ok15 (xan-st-report "t15-traits-records" ok
+                 (cond
+                   ((not (car gr)) (cat "positive suite failed: " (str (cdr gr))))
+                   ((not (car br)) (cat "negative suite failed: " (str (cdr br))))
+                   ((not (car cnt)) (cat "counted record positive failed: " (str (cdr cnt))))
+                   ((not (car cnt2)) (cat "counted trait positive failed: " (str (cdr cnt2))))
+                   ((car eqb) "an unsound literal-get fold was certified as equivalent")
+                   (t (cat "positive=" (str (cdr gr)) " rejected=" (str (cdr br)) "/" (str (cdr br))
+                           " record_vcs=" (str (at (cdr cnt) 3)) " record_kernel_certs=" (str (at (cdr cnt) 4))
+                           " trait_vcs=" (str (at (cdr cnt2) 3)) " trait_kernel_certs=" (str (at (cdr cnt2) 4))
+                           " equiv_unsound_rejected=1/1"))))))
+    (and ok15 (xan-st-t18b-eff-traits-dyn))))

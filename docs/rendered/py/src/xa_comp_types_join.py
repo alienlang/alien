@@ -2161,6 +2161,7 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
     arg0 = head(args_orig)
     idx = nth(1, args_orig)
     t0 = xa_gtyp_deref(head(arg_vals), head(dyn))
+    _dop = xa_trdyn_opaque_chk(hn, t0, state)
     if al_equal(t0, "__err__"):
         return cons("__err__", dyn)
     elif al_truthy(xa_gtyp_is_pvec_type_p(t0)):
@@ -2404,6 +2405,7 @@ def xa_gtyp_fits_all_slots(ts, tval, dyn):
 # element, slot, key or value type keeps its bottom slots filled from the stored value (`xa-gtyp-bot-keep`).
 def xa_gtyp_eval_vecset(hn, args_orig, arg_vals, state, dyn):
     t0 = xa_gtyp_deref(nth(0, arg_vals), head(dyn))
+    _dop = xa_trdyn_opaque_chk(hn, t0, state)
     _useal = xa_ref_vecset_or_seal(hn, t0, state[3])
     idx = nth(1, args_orig)
     t1 = nth(1, arg_vals)

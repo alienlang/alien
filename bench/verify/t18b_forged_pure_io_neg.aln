@@ -1,0 +1,24 @@
+;;; Wave-T18B Pillar B EXPECTED-FAILURE fixture (docs/WAVE-T18-DESIGN.md sections 10.1 and 12.2):
+;;; A forged pure instance of an effect-parameterized trait that invokes an !io helper must FAIL
+;;; alien-lean extraction with a purity violation. bench/verify/run_verify.aln runs this fixture
+;;; as an expected-failure job and fails `make verify` if extraction ever accepts it.
+
+(trait (Store s !e)
+  (store-get ((x s) (k str)) -> i64 !e))
+
+(struct ForgedMem (seed i64))
+
+;; Impure !io helper that no pure trait instance may invoke.
+(def io-helper ((n i64)) -> i64 !io
+  (print n)
+  n)
+
+(impl (Store ForgedMem)
+  ;; Forged pure method attempting to call the !io helper.
+  (def store-get ((x ForgedMem) (k str)) -> i64
+    (io-helper (ForgedMem-seed x))))
+
+;; Pure caller reaching the forged pure instance.
+(def demo ((m ForgedMem)) -> i64
+  (ensures (>= result 0))
+  (store-get m "k"))

@@ -673,7 +673,7 @@ def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
         else:
             _rn = xae_chk_reserved_name(string_to_symbol(mlow))
             _ct = xae_trait_chk_contracts(ctrs, mlow, tname)
-            _ef = (True if (eff is None) else xae_check_cap_spec(eff, {}))
+            _ef = xae_t18b_chk_method_eff(eff, {}, mlow, tname)
             _uq = xae_trait_chk_unique(params, ret, mlow, tname)
             _pc = xae_trait_chk_params(params, mlow, tname, smap, tpset)
             _rt = xae_validate_and_expand_ret_type(head(xae_split_ret_refinement(ret, smap, tpset)), smap, tpset, {})
@@ -913,6 +913,8 @@ def xae_trait_chk_defaults(ms, tname: str, tp: str, sups, smap) -> bool:
 def xae_eval_trait(args, genv):
     if ((not pairp(args)) or (not al_truthy(xae_proper_list_p(args)))):
         return xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+    elif al_truthy(xae_t18b_trait_has_eff_p(args)):
+        return xae_t18b_eval_trait(args, genv)
     elif al_truthy(xae_t15_trait_needs_mp_p(args)):
         return xae_t15_eval_trait(args, genv)
     else:
@@ -1343,6 +1345,8 @@ def xae_type_has_unique_p(texpr) -> bool:
         return al_or(xae_type_has_unique_p(head(texpr)), lambda: xae_type_has_unique_p(tail(texpr)))
     elif al_truthy(xae_sym_bang_p(head(texpr))):
         return True
+    elif al_truthy(xae_t18b_dyn_form_p(texpr)):
+        return xae_t18b_dyn_has_unique_p(texpr)
     elif (symbolp(head(texpr)) and
         (not (head(texpr) is None)) and
         al_truthy((lambda h: (al_equal(h, "fn") or al_equal(h, "function")))(string_downcase(str(head(texpr)))))):
@@ -2051,6 +2055,8 @@ def xae_impl_chk_complete(ms, tbl, tname: str, ty: str):
 def xae_eval_impl(args, genv):
     if al_truthy((xae_t15r_chk_rec_targets(args, xae_genv_structs(genv)), None)[-1]):
         return None
+    elif al_truthy(xae_t18b_impl_needs_p(args, xae_genv_structs(genv))):
+        return xae_t18b_eval_impl(args, genv)
     elif al_truthy(xae_t15_impl_needs_mp_p(args, xae_genv_structs(genv))):
         return xae_t15_eval_impl(args, genv)
     elif (al_truthy(xae_impl_par_form_p(args)) and
@@ -2565,6 +2571,11 @@ def xae_tcall_walk_one(f, pmap, smap):
         rest = tail(f)
         if al_equal(hn, "quote"):
             return True
+        elif al_equal(hn, "pack-dyn"):
+            if (pairp(rest) and pairp(tail(rest))):
+                return xae_tcall_walk_one(head(tail(rest)), pmap, smap)
+            else:
+                return True
         elif al_equal(hn, "quasiquote"):
             if pairp(rest):
                 return xae_tcall_walk_qq(head(rest), 0, pmap, smap)
@@ -3417,6 +3428,12 @@ def xae_xat_audit_form(f, sh, smap, chk_impls: bool) -> str:
         rest = tail(f)
         if al_equal(hn, "quote"):
             return xae_xat_quote_ty(rest)
+        elif al_equal(hn, "pack-dyn"):
+            if (pairp(rest) and pairp(tail(rest))):
+                xae_xat_audit_form(head(tail(rest)), sh, smap, chk_impls)
+            else:
+                ""
+            return ""
         elif (al_equal(hn, "__xa_vec_lit") or al_equal(hn, "ffi-callback")):
             return ""
         elif al_equal(hn, "quasiquote"):

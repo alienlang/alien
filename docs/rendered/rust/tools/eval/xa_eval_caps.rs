@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -139,7 +139,7 @@ pub fn xae_caps_clause(after1: Val) -> Val {
 /// #(concrete-mask effect-param-indices): a call narrows to the clause's concrete capabilities plus the effects of
 /// the arguments bound to its effect variables (`xae-caps-resolve`), or keeps the caller's context when the clause
 /// or an argument's effects are unknown.
-pub fn xae_caps_of_def(after1: Val, effset: Val, eps: Val, typed: bool, params: Val) -> Val {
+pub fn xae_caps_of_def(after1: Val, effset: Val, eps: Val, typed: bool, params: Val, wcons: Val) -> Val {
     let spec = xae_caps_clause(after1);
     if eps.is_none() {
         xae_caps_spec_mask(spec, HashMap::new(), typed)
@@ -148,11 +148,43 @@ pub fn xae_caps_of_def(after1: Val, effset: Val, eps: Val, typed: bool, params: 
         let idxs = xae_caps_eff_idxs(params, effset, 0, None);
         if (spec.is_none() || (conc < 0)) {
             -1
+        } else if al_truthy(&(xae_caps_unbound_var_p((if pairp(spec) { spec } else { vec![spec] }), params, effset))) {
+            vec![conc, idxs, xae_t18b_caps_wspec(wcons, params, effset, None)]
         } else if idxs.is_none() {
             conc
         } else {
             vec![conc, idxs]
         }
+    }
+}
+
+/// True when a clause names an effect variable no parameter annotation mentions: one a Wave-T18 `:where` constraint
+/// determines from the instance's effects (`(def (f a !e :where (Store a !e)) ...)`). The call then narrows to the
+/// clause's concrete capabilities plus the effects of the instances the constraints select for the arguments
+/// (`xae-t18b-caps-wspec-ub`), never to the caller's whole context.
+pub fn xae_caps_unbound_var_p(xs: Val, params: Val, effset: Val) -> bool {
+    if (!pairp(xs)) {
+        None
+    } else if (symbolp(head(xs)) &&
+        (!head(xs).is_none()) &&
+        effset.contains_key(string_downcase(head(xs).to_string())) &&
+        (!(al_truthy(&(xae_caps_params_mention_p(params, string_downcase(head(xs).to_string()))))))) {
+        true
+    } else {
+        xae_caps_unbound_var_p(tail(xs), params, effset)
+    }
+}
+
+/// True when some parameter annotation mentions the effect variable named `v`.
+pub fn xae_caps_params_mention_p(ps: Val, v: String) -> bool {
+    if (!pairp(ps)) {
+        None
+    } else if (pairp(head(ps)) &&
+        pairp(tail(head(ps))) &&
+        al_truthy(&(xae_caps_mentions_p(vec![head(tail(head(ps)))], map_put(HashMap::new(), v, true))))) {
+        true
+    } else {
+        xae_caps_params_mention_p(tail(ps), v)
     }
 }
 
@@ -258,6 +290,13 @@ pub fn xae_caps_keeps_p(ctx: i64, c: Val) -> bool {
 pub fn xae_caps_resolve(c: Val, arg_vals: Val, genv: Val) -> i64 {
     if (!vecp(c)) {
         c
+    } else if (c.len() > 2) {
+        let u = xae_caps_resolve_idxs(al_at(c, 1), arg_vals, 0, genv, al_at(c, 0));
+        if (u < 0) {
+            (al_at(c, 0) | xae_t18b_caps_wspec_ub(al_at(c, 2), arg_vals, genv))
+        } else {
+            (u | xae_t18b_caps_wspec_ub(al_at(c, 2), arg_vals, genv))
+        }
     } else {
         xae_caps_resolve_idxs(al_at(c, 1), arg_vals, 0, genv, al_at(c, 0))
     }

@@ -1244,6 +1244,8 @@ func xaFncapEffTrackedP(e any, bnd any, stypes any, depth any) any {
 		return nil
 	} else if (!(xaSbHasP(alStr(alHead(e)), bnd) == nil)) {
 		return nil
+	} else if alTruthy(xaTrdynDynmCalleeP(e)) {
+		return true
 	} else if (alEqual(alStr(alHead(e)), "__xa_uniq") && pairp(alTail(alTail(e)))) {
 		spec := xaGtypMfldSpec(alTail(e))
 		return alOr(
@@ -1319,7 +1321,7 @@ func xaFncapRetCtorP(hn any, bnd any) any {
 func xaFncapEffTrackedCtxP(rhs any, bnd any, effctx any) any {
 	idx := xaNthSafe(6, effctx)
 	if ((!(idx == nil)) && (alAt(idx, 3) == nil) && (xaSbHasP(" ?has_eff_bnd", bnd) == nil)) {
-		return nil
+		return xaTrdynDynmCalleeP(rhs)
 	} else {
 		return xaFncapEffTrackedP(rhs, bnd, nth(0, effctx), 0)
 	}
@@ -3088,7 +3090,7 @@ func xaFncapPushBody(bnd any, exprs any, effctx any) any {
 func xaFncapScanExprs(exprs any, bnd0 any, funs any, globs any, effctx any) any {
 	st0 := xaFncapScanLoop(xaFncapPushBody(bnd0, exprs, effctx), funs, xaFncapStNew(0), effctx)
 	if ((nth(6, st0) == nil) && (nth(8, st0) == nil) && (nth(11, st0) == nil)) {
-		prop0 := xaFncapUnionCaps(nth(5, st0), nth(2, st0))
+		prop0 := xaFncapUnionCaps(xaTrdynDropThunks(nth(5, st0), nil), nth(2, st0))
 		ownInd := xaFncapIndJoin(
 			nth(3, st0),
 			func() any { if alTruthy(xaFncapHasUnknownExtP(prop0, funs, globs)) { return true }; return nil }(),
@@ -3117,8 +3119,8 @@ func xaFncapScanExprs(exprs any, bnd0 any, funs any, globs any, effctx any) any 
 		allEscfns := xaFncapUnionCaps(nth(6, tr), nth(5, st0))
 		allEscbis := xaFncapUnionCaps(nth(7, tr), nth(9, st0))
 		prop0 := xaFncapUnionCaps(
-			nth(3, er),
-			xaFncapUnionCaps(nth(2, er), xaFncapUnionCaps(allEscfns, nth(2, st0))),
+			xaTrdynDropThunks(nth(3, er), nil),
+			xaFncapUnionCaps(nth(2, er), xaFncapUnionCaps(xaTrdynDropThunks(allEscfns, nil), nth(2, st0))),
 		)
 		ownInd := xaFncapIndJoin(
 			nth(3, st0),
@@ -3680,7 +3682,7 @@ func xaFncapTargMaskWork(stk any, info any, globs any, stypes any, acc any) any 
 			return xaFncapTargMaskWork(rem, info, globs, stypes, (acc | nth(1, aval)))
 		} else if alEq(kind, alSym("lamrec")) {
 			m1 := xaFncapMergeDeps(nth(3, aval), info, globs, nth(0, aval))
-			m2 := xaFncapMergeDeps(nth(4, aval), info, globs, m1)
+			m2 := xaFncapMergeDeps(xaTrdynDropThunks(nth(4, aval), nil), info, globs, m1)
 			nrem := xaAppendFast(nth(9, aval), rem)
 			return xaFncapTargMaskWork(nrem, info, globs, stypes, (acc | m2))
 		} else {
@@ -4104,7 +4106,9 @@ func xaFncapTargsHasPolyOrUnkP(stk any, funs any, info any, globs any) any {
 }
 
 // Decides whether a lambda record can perform or escape any side effect (directly or via callees,
-// polymorphic effect vars, nested typed-effect calls, or nested escapes).
+// polymorphic effect vars, nested typed-effect calls, or nested escapes). A dyn pack's thunks do not make the
+// lambda effectful (packing is a pure allocation), though an effectful one still marks the module's escape flag
+// in `xa-fncap-check-elams`.
 func xaFncapLamEffP(lam any, funs any, info any, globs any, fncaps any, stypes any) any {
 	return alOr(
 		(!(alEqual(nth(0, lam), 0))),
@@ -4128,7 +4132,7 @@ func xaFncapLamEffP(lam any, funs any, info any, globs any, fncaps any, stypes a
 														xaFncapAnyDepEffP(nth(3, lam), funs, info, globs, true, fncaps),
 														func() any {
 															return alOr(
-																xaFncapAnyDepEffP(nth(4, lam), funs, info, globs, true, fncaps),
+																xaFncapAnyDepEffP(xaTrdynDropThunks(nth(4, lam), nil), funs, info, globs, true, fncaps),
 																func() any {
 																	return xaFncapAnyDepEffP(nth(5, lam), funs, info, globs, true, fncaps)
 																},
@@ -4192,7 +4196,7 @@ func xaFncapCheckEscfns(fn any, hasdyn any, istop any, escfns any, funs any, inf
 		efn := alHead(escfns)
 		if ((!(alEqual(xaFncapFnMask(efn, info, globs), 0))) ||
 			alTruthy(xaFncapUnknownExtP(efn, funs, info, globs))) {
-			if ((istop == nil) && (hasdyn == nil)) {
+			if ((istop == nil) && (hasdyn == nil) && (xaTrdynThunkFnP(efn) == nil)) {
 				panic(alCat("Capability error in ", alCat(fn, alCat(": effectful function ", alCat(efn, " cannot escape as first-class value without !dyn")))))
 			} else {
 				return xaFncapCheckEscfns(fn, hasdyn, istop, alTail(escfns), funs, info, globs, true)
@@ -4214,7 +4218,30 @@ func xaFncapCheckElams(fn any, hasdyn any, istop any, elams any, funs any, info 
 			return xaFncapCheckElams(fn, hasdyn, istop, alTail(elams), funs, info, globs, fncaps, stypes, true)
 		}
 	} else {
-		return xaFncapCheckElams(fn, hasdyn, istop, alTail(elams), funs, info, globs, fncaps, stypes, hasEe)
+		return xaFncapCheckElams(
+			fn,
+			hasdyn,
+			istop,
+			alTail(elams),
+			funs,
+			info,
+			globs,
+			fncaps,
+			stypes,
+			alOr(
+				hasEe,
+				func() any {
+					return xaFncapAnyDepEffP(
+						xaTrdynKeepThunks(nth(4, alHead(elams)), nil),
+						funs,
+						info,
+						globs,
+						true,
+						fncaps,
+					)
+				},
+			),
+		)
 	}
 }
 

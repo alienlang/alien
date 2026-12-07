@@ -2451,7 +2451,7 @@ pub fn xal_mod_rw_type_eval(texpr: Val, tpset: Val, env: Val, kstk: Val) -> Val 
             xal_mod_rw_type_cont(cons(true, texpr), tpset, env, kstk)
         } else {
             let s = texpr.to_string();
-            if ((s.len() > 0) && (al_at(s, 0) == 33)) {
+            if (((s.len() > 0) && (al_at(s, 0) == 33)) || (string_downcase(s) == "dyn") || (s == "=")) {
                 xal_mod_rw_type_cont(cons(true, texpr), tpset, env, kstk)
             } else {
                 xal_mod_rw_type_cont(xal_mod_rw_sym(texpr, tpset, true, env), tpset, env, kstk)
@@ -2815,6 +2815,11 @@ pub fn xal_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 } else {
                     xal_mod_rw_expr_eval(head(args), lex, env, cons(vec![6, hd, tail(args), lex], kstk))
                 }
+            } else if ((hn == "pack-dyn") && (xal_proper_list_len(args) == 2)) {
+                xal_let_ok(
+                    (sp(xal_mod_rw_type(head(args), None, env)))(),
+                    xal_mod_rw_expr_list(tail(args), lex, env, cons(vec![1, vec![hd, sp]], kstk))
+                )
             } else if ((hn == "if") ||
                 (hn == "and") ||
                 (hn == "or") ||
@@ -3341,9 +3346,22 @@ pub fn xal_mod_rw_trait_spec(m: Val, curmod: Val, env2: Val) -> Val {
             ),
             {
                 let lex0 = tail(pr);
+                let tail0 = tail(tail(tail(tail(m))));
+                let has_cap = if pairp(tail0) {
+                    al_or(
+                        xal_sym_bang_p(head(tail0)),
+                        || (if pairp(head(tail0)) { xal_sym_bang_p(head(head(tail0))) } else { None })
+                    )
+                } else {
+                    None
+                };
+                let tail1 = (if al_truthy(&(has_cap)) { tail(tail0) } else { tail0 });
                 xal_let_ok(
-                    (rr(xal_mod_rw_ret_sig(nth(3, m), lex0, env2)))(cr(xal_mod_rw_contracts_body(tail(tail(tail(tail(m)))), lex0, env2, None))),
-                    cons(true, cons(nnm, cons(head(pr), cons(sym("->"), cons(rr, cr)))))
+                    (rr(xal_mod_rw_ret_sig(nth(3, m), lex0, env2)))(cr(xal_mod_rw_contracts_body(tail1, lex0, env2, None))),
+                    {
+                        let tail2 = (if al_truthy(&(has_cap)) { cons(head(tail0), cr) } else { cr });
+                        cons(true, cons(nnm, cons(head(pr), cons(sym("->"), cons(rr, tail2)))))
+                    }
                 )
             }
         )
@@ -3568,21 +3586,28 @@ pub fn xal_mod_rw_type_all(ts: Val, tpset: Val, env: Val, acc: Val) -> Val {
     }
 }
 
-/// Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained.
+/// Collects the type variables of a parameterized impl's `((a Ord) b !e :where ...)` parameter list.
 pub fn xal_mod_impl_cstr_tvs(cs: Val, acc: Val) -> Val {
     if (!pairp(cs)) {
         acc
+    } else if al_eq(head(cs), sym(":where")) {
+        acc
     } else {
-        xal_mod_impl_cstr_tvs(tail(cs), (if (pairp(head(cs)) && symbolp(head(head(cs)))) { map_put(acc, string_downcase(head(head(cs)).to_string()), true) } else { (if (symbolp(head(cs)) && (!head(cs).is_none())) { map_put(acc, string_downcase(head(cs).to_string()), true) } else { acc }) }))
+        xal_mod_impl_cstr_tvs(tail(cs), (if (pairp(head(cs)) && symbolp(head(head(cs)))) { map_put(acc, string_downcase(head(head(cs)).to_string()), true) } else { (if (symbolp(head(cs)) && (!head(cs).is_none()) && (!al_truthy(&(xal_sym_bang_p(head(cs)))))) { map_put(acc, string_downcase(head(cs).to_string()), true) } else { acc }) }))
     }
 }
 
-/// Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept.
+/// Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b !e :where ...)`.
 pub fn xal_mod_rw_impl_cstrs(cs: Val, env: Val, acc: Val) -> Val {
     if cs.is_none() {
         cons(true, reverse(acc))
     } else if (!pairp(cs)) {
         cons(None, "Trait error: malformed impl constraint list")
+    } else if al_eq(head(cs), sym(":where")) {
+        xal_let_ok(
+            (wr(xal_mod_rw_where_cons(tail(cs), env, None)))(),
+            cons(true, xal_mod_rev_onto(acc, cons(head(cs), wr)))
+        )
     } else if (symbolp(head(cs)) && (!head(cs).is_none()) && (!(al_eq(head(cs), true)))) {
         xal_mod_rw_impl_cstrs(tail(cs), env, cons(head(cs), acc))
     } else if (!(pairp(head(cs)) &&

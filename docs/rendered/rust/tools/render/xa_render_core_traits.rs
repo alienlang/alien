@@ -405,6 +405,8 @@ pub fn xar_infer_arg_ty(arg: Val, stbl: Val) -> Val {
         let args = tail(arg);
         if (hn == "__xar_t15_call") {
             nth(5, head(tail(arg)))
+        } else if al_truthy(&(xar_t18b_dyn_form_p(hn))) {
+            xar_t18b_marker_ty(arg)
         } else if ((hn == "cdr") && pairp(args)) {
             xar_t15_pair_item_type(head(args), 1, stbl)
         } else if (((hn == "at") ||
@@ -1310,26 +1312,9 @@ pub fn xar_impl_form_p(f: Val) -> bool {
     }
 }
 
-/// Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
+/// Recognize the Wave-T11 constraint list `((a Ord) (b))` or Wave-T18B `(s !e :where ...)` that opens a parameterized impl.
 pub fn xar_impl_cons_shape_p(x: Val) -> bool {
-    if pairp(x) {
-        if al_truthy(&(xar_proper_list_p(x))) {
-            xar_all_p(
-                x,
-                (|c| {
-                    if (symbolp(c) && (!al_truthy(&(xar_t15_keyword_p(c))))) {
-                        true
-                    } else {
-                        (if pairp(c) { (if symbolp(head(c)) { xar_all_syms_p(tail(c)) } else { None }) } else { None })
-                    }
-                })
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    xar_t18b_impl_cons_shape_p(x)
 }
 
 /// True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
@@ -1349,7 +1334,7 @@ fn xar_impl_hdr_form(f: Val) -> Val {
 
 /// Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 pub fn xar_impl_cons(f: Val) -> Val {
-    xar_t15_impl_params(f)
+    xar_t18b_impl_params(f)
 }
 
 /// Split an impl header into `(values trait-raw type-expr)`.

@@ -2553,6 +2553,7 @@ export function xaGtypEvalVecref(hn: unknown, args_orig: unknown, arg_vals: unkn
   const arg0 = head(args_orig);
   const idx = nth(1n, args_orig);
   const t0 = xaGtypDeref(head(arg_vals), head(dyn));
+  const _dop = xaTrdynOpaqueChk(hn, t0, state);
   if (al_equal(t0, "__err__")) {
     return cons("__err__", dyn);
   } else if (al_truthy(xaGtypIsPvecTypeP(t0))) {
@@ -2828,6 +2829,7 @@ export function xaGtypFitsAllSlots(ts: unknown, tval: unknown, dyn: unknown): un
  */
 export function xaGtypEvalVecset(hn: unknown, args_orig: unknown, arg_vals: unknown, state: unknown, dyn: unknown): unknown {
   const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn));
+  const _dop = xaTrdynOpaqueChk(hn, t0, state);
   const _useal = xaRefVecsetOrSeal(hn, t0, al_vec_ref(state, 3n));
   const idx = nth(1n, args_orig);
   const t1 = nth(1n, arg_vals);

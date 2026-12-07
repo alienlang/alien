@@ -410,22 +410,25 @@ end | al_cons(Bnds2, xar_compact_expr_list_ctx(al_cdr(Args), Bound2_1, Stbl, Mod
                                                         true -> [match | al_cons(xar_compact_expr_ctx(al_car(Args), Bound, Stbl, ModCtx), xar_compact_match_clauses_ctx(al_cdr(Args), Bound, Stbl, ModCtx, nil))];
                                                         false -> case ((Hn =:= "recv-match") andalso (is_list(Args) andalso Args =/= [])) of
                                                             true -> al_cons('recv-match', xar_compact_recv_clauses_ctx(Args, Bound, Stbl, ModCtx, nil));
-                                                            false -> case al_truthy(xar_str_eq2(Hn, "with-arena", "->>")) of
-                                                                true -> al_cons(Hd, xar_compact_expr_list_ctx(Args, Bound, Stbl, ModCtx, nil));
-                                                                false -> case ((Hn =:= "make-map") andalso (Args =:= nil orelse Args =:= [])) of
-                                                                    true -> case (maps:is_key("make-map", Bound) orelse maps:is_key("map", Bound)) of
-                                                                        true -> Expr;
-                                                                        false -> [map]
-                                                                    end;
-                                                                    false -> Ren = case maps:is_key(Hn, Bound) of
-                                                                        true -> nil;
-                                                                        false -> xar_compact_rename_builtin(Hn)
-                                                                    end,
-                                                                    Nhd = case ((not (Ren =:= nil orelse Ren =:= [])) andalso (not maps:is_key(al_str(Ren), Bound))) of
-                                                                        true -> Ren;
-                                                                        false -> Hd
-                                                                    end,
-                                                                    al_cons(Nhd, xar_compact_expr_list_ctx(Args, Bound, Stbl, ModCtx, nil))
+                                                            false -> case ((Hn =:= "pack-dyn") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                                true -> [Hd | al_cons(al_car(Args), xar_compact_expr_list_ctx(al_cdr(Args), Bound, Stbl, ModCtx, nil))];
+                                                                false -> case al_truthy(xar_str_eq2(Hn, "with-arena", "->>")) of
+                                                                    true -> al_cons(Hd, xar_compact_expr_list_ctx(Args, Bound, Stbl, ModCtx, nil));
+                                                                    false -> case ((Hn =:= "make-map") andalso (Args =:= nil orelse Args =:= [])) of
+                                                                        true -> case (maps:is_key("make-map", Bound) orelse maps:is_key("map", Bound)) of
+                                                                            true -> Expr;
+                                                                            false -> [map]
+                                                                        end;
+                                                                        false -> Ren = case maps:is_key(Hn, Bound) of
+                                                                            true -> nil;
+                                                                            false -> xar_compact_rename_builtin(Hn)
+                                                                        end,
+                                                                        Nhd = case ((not (Ren =:= nil orelse Ren =:= [])) andalso (not maps:is_key(al_str(Ren), Bound))) of
+                                                                            true -> Ren;
+                                                                            false -> Hd
+                                                                        end,
+                                                                        al_cons(Nhd, xar_compact_expr_list_ctx(Args, Bound, Stbl, ModCtx, nil))
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -819,7 +822,8 @@ xar_fmt_compact_defun(Hn, Node, Col) ->
     end,
     HasCap = case (is_list(Rest1) andalso Rest1 =/= []) of
         true ->
-            case al_truthy(xar_cap_spec_valid_ev_p(al_car(Rest1), Evset)) of
+            case (al_truthy(xar_cap_spec_valid_ev_p(al_car(Rest1), Evset)) orelse
+                al_truthy(xar_t18b_eff_arg_p(al_car(Rest1)))) of
                 true ->
                     al_pairp(al_cdr(Rest1));
                 false -> nil
@@ -1562,31 +1566,34 @@ xar_cs_push_open(Stk, Pending) ->
                                         true -> al_vec([expr, 0, 0, Fbound, nil, nil, Nqq_1]);
                                         false -> case ((Fk =:= defun) andalso (Fidx =:= 1)) of
                                             true -> al_vec([raw, 0, 1, Fbound, nil, nil, 0]);
-                                            false -> case (((Fk =:= defun) andalso (Fidx =:= 2)) orelse
-                                                ((Fk =:= lambda) andalso (Fidx =:= 1)) orelse
-                                                ((Fk =:= bind) andalso (Fidx =:= 1))) of
-                                                true -> al_vec([params, 0, 1, Fbound, Fbound, nil, 0]);
-                                                false -> case (((Fk =:= defun) orelse (Fk =:= lambda)) andalso (Fctx =:= 'ret-ty')) of
-                                                    true -> al_vec([raw, 0, 1, Fbound, nil, nil, 0]);
-                                                    false -> case (((Fk =:= 'let') orelse (Fk =:= 'par-let')) andalso (Fidx =:= 1)) of
-                                                        true -> al_vec([bnds, 0, 1, Fbound, Fbound, nil, 0]);
-                                                        false -> case ((Fk =:= 'let*') andalso (Fidx =:= 1)) of
-                                                            true -> al_vec(['bnds-star', 0, 1, Fbound, Fbound, nil, 0]);
-                                                            false -> case ((Fk =:= 'case') andalso (Fidx >= 2)) of
-                                                                true -> al_vec(['case-cl', 0, 0, Fbound, nil, nil, 0]);
-                                                                false -> case ((Fk =:= 'case-cl') andalso (Fidx =:= 0)) of
-                                                                    true -> al_vec([raw, 0, 1, Fbound, nil, nil, 0]);
-                                                                    false -> case ((Fk =:= match) andalso (Fidx >= 2)) of
-                                                                        true -> al_vec(['match-cl', 0, 0, Fbound, nil, nil, 0]);
-                                                                        false -> case ((Fk =:= 'recv-match') andalso (Fidx >= 1)) of
+                                            false -> case ((Fk =:= 'pack-dyn') andalso (Fidx =:= 1)) of
+                                                true -> al_vec([raw, 0, 1, Fbound, nil, nil, 0]);
+                                                false -> case (((Fk =:= defun) andalso (Fidx =:= 2)) orelse
+                                                    ((Fk =:= lambda) andalso (Fidx =:= 1)) orelse
+                                                    ((Fk =:= bind) andalso (Fidx =:= 1))) of
+                                                    true -> al_vec([params, 0, 1, Fbound, Fbound, nil, 0]);
+                                                    false -> case (((Fk =:= defun) orelse (Fk =:= lambda)) andalso (Fctx =:= 'ret-ty')) of
+                                                        true -> al_vec([raw, 0, 1, Fbound, nil, nil, 0]);
+                                                        false -> case (((Fk =:= 'let') orelse (Fk =:= 'par-let')) andalso (Fidx =:= 1)) of
+                                                            true -> al_vec([bnds, 0, 1, Fbound, Fbound, nil, 0]);
+                                                            false -> case ((Fk =:= 'let*') andalso (Fidx =:= 1)) of
+                                                                true -> al_vec(['bnds-star', 0, 1, Fbound, Fbound, nil, 0]);
+                                                                false -> case ((Fk =:= 'case') andalso (Fidx >= 2)) of
+                                                                    true -> al_vec(['case-cl', 0, 0, Fbound, nil, nil, 0]);
+                                                                    false -> case ((Fk =:= 'case-cl') andalso (Fidx =:= 0)) of
+                                                                        true -> al_vec([raw, 0, 1, Fbound, nil, nil, 0]);
+                                                                        false -> case ((Fk =:= match) andalso (Fidx >= 2)) of
                                                                             true -> al_vec(['match-cl', 0, 0, Fbound, nil, nil, 0]);
-                                                                            false -> case ((Fk =:= 'match-cl') andalso (Fidx =:= 0)) of
-                                                                                true -> al_vec([pat, 0, 1, Fbound, Fbound, nil, 0]);
-                                                                                false -> Ebound = case ((Fk =:= bind) andalso (Fidx >= 3)) of
-                                                                                    true -> Fextra;
-                                                                                    false -> Fbound
-                                                                                end,
-                                                                                al_vec([expr, 0, 0, Ebound, nil, nil, 0])
+                                                                            false -> case ((Fk =:= 'recv-match') andalso (Fidx >= 1)) of
+                                                                                true -> al_vec(['match-cl', 0, 0, Fbound, nil, nil, 0]);
+                                                                                false -> case ((Fk =:= 'match-cl') andalso (Fidx =:= 0)) of
+                                                                                    true -> al_vec([pat, 0, 1, Fbound, Fbound, nil, 0]);
+                                                                                    false -> Ebound = case ((Fk =:= bind) andalso (Fidx >= 3)) of
+                                                                                        true -> Fextra;
+                                                                                        false -> Fbound
+                                                                                    end,
+                                                                                    al_vec([expr, 0, 0, Ebound, nil, nil, 0])
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1723,84 +1730,87 @@ xar_cs_handle_atom(Src, I, End, N, Topfns, Stk, Pending, SpanStart, Out) ->
                                                         IsBar = xar_cs_bar_tok_p(Src, I, End),
                                                         case al_truthy(xar_pjtr_m_str_in(Hn_2, "quote", "export", "import", ":type")) of
                                                             true -> {values, al_cons(al_vec([Fk, 1, 1, Fbound, Fextra, nil, 0]), Rem), SpanStart, Out};
-                                                            false -> case (Hn_2 =:= "quasiquote") of
-                                                                true -> {values, al_cons(al_vec([qq, 1, 0, Fbound, Fextra, nil, 1]), Rem), SpanStart, Out};
-                                                                false -> case (Hn_2 =:= "make-map") of
-                                                                    true -> Nfr = al_vec([expr, 1, 0, Fbound, Fextra, nil, 0]),
-                                                                    case ((not al_truthy(IsBar)) andalso
-                                                                        (not maps:is_key("make-map", Fbound)) andalso
-                                                                        (not maps:is_key("make-map", Topfns)) andalso
-                                                                        (not maps:is_key("map", Fbound)) andalso
-                                                                        (not maps:is_key("map", Topfns)) andalso
-                                                                        al_truthy(begin
-                                                                            Nxt = xar_skip_ws(Src, End, N),
-                                                                            ((Nxt < N) andalso (al_at(Src, Nxt) =:= 41))
-                                                                        end)) of
-                                                                        true -> {values, al_cons(Nfr, Rem), End, xar_cs_emit(Src, SpanStart, I, "map", Out)};
-                                                                        false -> {values, al_cons(Nfr, Rem), SpanStart, Out}
-                                                                    end;
-                                                                    false -> case al_truthy(xar_pjtr_m_str_in(
-                                                                        Hn_2,
-                                                                        "defun",
-                                                                        "def",
-                                                                        "defun-local",
-                                                                        "def-",
-                                                                        "defmacro",
-                                                                        "lambda",
-                                                                        "let",
-                                                                        "par-let",
-                                                                        "let*",
-                                                                        "mv-let",
-                                                                        "bind",
-                                                                        "case",
-                                                                        "match",
-                                                                        "recv-match",
-                                                                        "defstruct",
-                                                                        "struct",
-                                                                        "data",
-                                                                        "type"
-                                                                    )) of
-                                                                        true -> Nfr_1 = xar_pjtr_m_str_case(
-                                                                            Hn_2,
-                                                                            (("defun")("def", "defun-local", "def-", "defmacro"))(al_vec([defun, 1, 0, Fbound, Fextra, nil, 0])),
-                                                                            ("lambda")(al_vec([lambda, 1, 0, Fbound, Fextra, nil, 0])),
-                                                                            ("let")(al_vec(['let', 1, 0, Fbound, Fextra, nil, 0])),
-                                                                            ("par-let")(al_vec(['par-let', 1, 0, Fbound, Fextra, nil, 0])),
-                                                                            ("let*")(al_vec(['let*', 1, 0, Fbound, Fextra, nil, 0])),
-                                                                            (("mv-let")("bind"))(al_vec([bind, 1, 0, Fbound, Fbound, nil, 0])),
-                                                                            ("case")(al_vec(['case', 1, 0, Fbound, Fextra, nil, 0])),
-                                                                            ("match")(al_vec([match, 1, 0, Fbound, Fextra, nil, 0])),
-                                                                            ("recv-match")(al_vec(['recv-match', 1, 0, Fbound, Fextra, nil, 0])),
-                                                                            else_(al_vec([struct, 1, 1, Fbound, Fextra, nil, 0]))
-                                                                        ),
-                                                                        Rep = case al_truthy(IsBar) of
-                                                                            true -> nil;
-                                                                            false ->
-                                                                                xar_pjtr_m_str_case(
-                                                                                    Hn_2,
-                                                                                    ("defun")("def"),
-                                                                                    ("defun-local")("def-"),
-                                                                                    ("mv-let")("bind"),
-                                                                                    ("defstruct")("struct"),
-                                                                                    else_(nil)
-                                                                                )
-                                                                        end,
-                                                                        case (Rep =:= nil orelse Rep =:= []) of
-                                                                            true -> {values, al_cons(Nfr_1, Rem), SpanStart, Out};
-                                                                            false -> {values, al_cons(Nfr_1, Rem), End, xar_cs_emit(Src, SpanStart, I, Rep, Out)}
+                                                            false -> case (Hn_2 =:= "pack-dyn") of
+                                                                true -> {values, al_cons(al_vec(['pack-dyn', 1, 0, Fbound, Fextra, nil, 0]), Rem), SpanStart, Out};
+                                                                false -> case (Hn_2 =:= "quasiquote") of
+                                                                    true -> {values, al_cons(al_vec([qq, 1, 0, Fbound, Fextra, nil, 1]), Rem), SpanStart, Out};
+                                                                    false -> case (Hn_2 =:= "make-map") of
+                                                                        true -> Nfr = al_vec([expr, 1, 0, Fbound, Fextra, nil, 0]),
+                                                                        case ((not al_truthy(IsBar)) andalso
+                                                                            (not maps:is_key("make-map", Fbound)) andalso
+                                                                            (not maps:is_key("make-map", Topfns)) andalso
+                                                                            (not maps:is_key("map", Fbound)) andalso
+                                                                            (not maps:is_key("map", Topfns)) andalso
+                                                                            al_truthy(begin
+                                                                                Nxt = xar_skip_ws(Src, End, N),
+                                                                                ((Nxt < N) andalso (al_at(Src, Nxt) =:= 41))
+                                                                            end)) of
+                                                                            true -> {values, al_cons(Nfr, Rem), End, xar_cs_emit(Src, SpanStart, I, "map", Out)};
+                                                                            false -> {values, al_cons(Nfr, Rem), SpanStart, Out}
                                                                         end;
-                                                                        false -> Nfr_2 = al_vec([expr, 1, 0, Fbound, Fextra, nil, 0]),
-                                                                        Rep_1 = case al_truthy(IsBar) of
-                                                                            true -> nil;
-                                                                            false -> xar_cs_rename_builtin(Hn_2)
-                                                                        end,
-                                                                        case ((not (Rep_1 =:= nil orelse Rep_1 =:= [])) andalso
-                                                                            (not maps:is_key(Hn_2, Fbound)) andalso
-                                                                            (not maps:is_key(Hn_2, Topfns)) andalso
-                                                                            (not maps:is_key(Rep_1, Fbound)) andalso
-                                                                            (not maps:is_key(Rep_1, Topfns))) of
-                                                                            true -> {values, al_cons(Nfr_2, Rem), End, xar_cs_emit(Src, SpanStart, I, Rep_1, Out)};
-                                                                            false -> {values, al_cons(Nfr_2, Rem), SpanStart, Out}
+                                                                        false -> case al_truthy(xar_pjtr_m_str_in(
+                                                                            Hn_2,
+                                                                            "defun",
+                                                                            "def",
+                                                                            "defun-local",
+                                                                            "def-",
+                                                                            "defmacro",
+                                                                            "lambda",
+                                                                            "let",
+                                                                            "par-let",
+                                                                            "let*",
+                                                                            "mv-let",
+                                                                            "bind",
+                                                                            "case",
+                                                                            "match",
+                                                                            "recv-match",
+                                                                            "defstruct",
+                                                                            "struct",
+                                                                            "data",
+                                                                            "type"
+                                                                        )) of
+                                                                            true -> Nfr_1 = xar_pjtr_m_str_case(
+                                                                                Hn_2,
+                                                                                (("defun")("def", "defun-local", "def-", "defmacro"))(al_vec([defun, 1, 0, Fbound, Fextra, nil, 0])),
+                                                                                ("lambda")(al_vec([lambda, 1, 0, Fbound, Fextra, nil, 0])),
+                                                                                ("let")(al_vec(['let', 1, 0, Fbound, Fextra, nil, 0])),
+                                                                                ("par-let")(al_vec(['par-let', 1, 0, Fbound, Fextra, nil, 0])),
+                                                                                ("let*")(al_vec(['let*', 1, 0, Fbound, Fextra, nil, 0])),
+                                                                                (("mv-let")("bind"))(al_vec([bind, 1, 0, Fbound, Fbound, nil, 0])),
+                                                                                ("case")(al_vec(['case', 1, 0, Fbound, Fextra, nil, 0])),
+                                                                                ("match")(al_vec([match, 1, 0, Fbound, Fextra, nil, 0])),
+                                                                                ("recv-match")(al_vec(['recv-match', 1, 0, Fbound, Fextra, nil, 0])),
+                                                                                else_(al_vec([struct, 1, 1, Fbound, Fextra, nil, 0]))
+                                                                            ),
+                                                                            Rep = case al_truthy(IsBar) of
+                                                                                true -> nil;
+                                                                                false ->
+                                                                                    xar_pjtr_m_str_case(
+                                                                                        Hn_2,
+                                                                                        ("defun")("def"),
+                                                                                        ("defun-local")("def-"),
+                                                                                        ("mv-let")("bind"),
+                                                                                        ("defstruct")("struct"),
+                                                                                        else_(nil)
+                                                                                    )
+                                                                            end,
+                                                                            case (Rep =:= nil orelse Rep =:= []) of
+                                                                                true -> {values, al_cons(Nfr_1, Rem), SpanStart, Out};
+                                                                                false -> {values, al_cons(Nfr_1, Rem), End, xar_cs_emit(Src, SpanStart, I, Rep, Out)}
+                                                                            end;
+                                                                            false -> Nfr_2 = al_vec([expr, 1, 0, Fbound, Fextra, nil, 0]),
+                                                                            Rep_1 = case al_truthy(IsBar) of
+                                                                                true -> nil;
+                                                                                false -> xar_cs_rename_builtin(Hn_2)
+                                                                            end,
+                                                                            case ((not (Rep_1 =:= nil orelse Rep_1 =:= [])) andalso
+                                                                                (not maps:is_key(Hn_2, Fbound)) andalso
+                                                                                (not maps:is_key(Hn_2, Topfns)) andalso
+                                                                                (not maps:is_key(Rep_1, Fbound)) andalso
+                                                                                (not maps:is_key(Rep_1, Topfns))) of
+                                                                                true -> {values, al_cons(Nfr_2, Rem), End, xar_cs_emit(Src, SpanStart, I, Rep_1, Out)};
+                                                                                false -> {values, al_cons(Nfr_2, Rem), SpanStart, Out}
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

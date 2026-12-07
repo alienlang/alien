@@ -1595,7 +1595,9 @@
      (if (or (null texpr) (eq texpr t))
        (xal-mod-rw-type-cont (cons t texpr) tpset env kstk)
        (let ((s (str texpr)))
-         (if (and (fx> (len s) 0) (fx= (at s 0) 33))
+         (if (or (and (fx> (len s) 0) (fx= (at s 0) 33))
+                 (equal (string-downcase s) "dyn")
+                 (equal s "="))
            (xal-mod-rw-type-cont (cons t texpr) tpset env kstk)
            (xal-mod-rw-type-cont (xal-mod-rw-sym texpr tpset t env) tpset env kstk)))))
     ((and (pairp texpr) (xal-proper-list-p texpr))
@@ -1850,6 +1852,9 @@
               (if (not (pairp args))
                 (xal-mod-rw-expr-cont (cons t expr) lex env kstk)
                 (xal-mod-rw-expr-eval (car args) lex env (cons (vec 6 hd (cdr args) lex) kstk))))
+             ((and (equal hn "pack-dyn") (fx= (xal-proper-list-len args) 2))
+              (xal-let-ok ((sp (xal-mod-rw-type (car args) nil env)))
+                (xal-mod-rw-expr-list (cdr args) lex env (cons (vec 1 (list hd sp)) kstk))))
              ((or (equal hn "if") (equal hn "and") (equal hn "or")
                   (equal hn "progn") (equal hn "while") (equal hn "with-arena")
                   (equal hn "values") (equal hn "future") (equal hn "->>"))
@@ -2159,10 +2164,15 @@
     (xal-let-ok ((_n (xal-mod-check-no-slash-sym (car m) "trait method"))
                  (nnm (xal-mod-check-trait-name (car m) curmod env2 "trait method"))
                  (pr (xal-mod-rw-params (cadr m) nil env2)))
-      (let ((lex0 (cdr pr)))
+      (let* ((lex0 (cdr pr))
+             (tail0 (cdr (cddr (cdr m))))
+             (has-cap (and (pairp tail0) (or (xal-sym-bang-p (car tail0))
+                                             (and (pairp (car tail0)) (xal-sym-bang-p (car (car tail0)))))))
+             (tail1 (if has-cap (cdr tail0) tail0)))
         (xal-let-ok ((rr (xal-mod-rw-ret-sig (nth 3 m) lex0 env2))
-                     (cr (xal-mod-rw-contracts-body (cdr (cddr (cdr m))) lex0 env2 nil)))
-          (cons t (cons nnm (cons (car pr) (cons '-> (cons rr cr))))))))))
+                     (cr (xal-mod-rw-contracts-body tail1 lex0 env2 nil)))
+          (let ((tail2 (if has-cap (cons (car tail0) cr) cr)))
+            (cons t (cons nnm (cons (car pr) (cons '-> (cons rr tail2)))))))))))
 
 ;; Rewrites a trait body: `:super` options, associated types, bodyless method specs and default-method `def` forms.
 (def xal-mod-rw-trait-body (xs curmod env2 acc)
@@ -2293,21 +2303,27 @@
     (xal-let-ok ((r (xal-mod-rw-type (car ts) tpset env)))
       (xal-mod-rw-type-all (cdr ts) tpset env (cons r acc)))))
 
-;; Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained.
+;; Collects the type variables of a parameterized impl's `((a Ord) b !e :where ...)` parameter list.
 (def xal-mod-impl-cstr-tvs (cs acc)
-  (if (not (pairp cs))
-    acc
-    (xal-mod-impl-cstr-tvs (cdr cs)
-      (cond
-        ((and (pairp (car cs)) (symbolp (car (car cs)))) (put acc (string-downcase (str (car (car cs)))) t))
-        ((and (symbolp (car cs)) (not (null (car cs)))) (put acc (string-downcase (str (car cs))) t))
-        (t acc)))))
+  (cond
+    ((not (pairp cs)) acc)
+    ((eq (car cs) ':where) acc)
+    (t
+     (xal-mod-impl-cstr-tvs (cdr cs)
+       (cond
+         ((and (pairp (car cs)) (symbolp (car (car cs)))) (put acc (string-downcase (str (car (car cs)))) t))
+         ((and (symbolp (car cs)) (not (null (car cs))) (not (xal-sym-bang-p (car cs))))
+          (put acc (string-downcase (str (car cs))) t))
+         (t acc))))))
 
-;; Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept.
+;; Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b !e :where ...)`.
 (def xal-mod-rw-impl-cstrs (cs env acc)
   (cond
     ((null cs) (cons t (reverse acc)))
     ((not (pairp cs)) (cons nil "Trait error: malformed impl constraint list"))
+    ((eq (car cs) ':where)
+     (xal-let-ok ((wr (xal-mod-rw-where-cons (cdr cs) env nil)))
+       (cons t (xal-mod-rev-onto acc (cons (car cs) wr)))))
     ((and (symbolp (car cs)) (not (null (car cs))) (not (eq (car cs) t)))
      (xal-mod-rw-impl-cstrs (cdr cs) env (cons (car cs) acc)))
     ((not (and (pairp (car cs)) (xal-proper-list-p (car cs))

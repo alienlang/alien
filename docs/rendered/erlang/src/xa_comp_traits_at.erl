@@ -1279,29 +1279,33 @@ xa_trmp_valid_assocs_p(As) ->
 xa_trmp_valid_trait2_p(M) ->
     case al_truthy(xa_proper_list_p(M)) of
         true ->
-            case (xa_list_len(M) =:= 8) of
+            case al_truthy(xa_str_in(al_str(xa_list_len(M)), "8", "9")) of
                 true ->
-                    case al_truthy(xa_trmp_meta_name_p(al_nth(1, M))) of
+                    case al_truthy(xa_tref_valid_trait_slot_p(M)) of
                         true ->
-                            case al_truthy(xa_tr_meta_str_p(al_nth(2, M))) of
+                            case al_truthy(xa_trmp_meta_name_p(al_nth(1, M))) of
                                 true ->
-                                    case al_pairp(al_nth(3, M)) of
+                                    case al_truthy(xa_tr_meta_str_p(al_nth(2, M))) of
                                         true ->
-                                            case al_truthy(xa_trmp_strs_p(al_nth(3, M))) of
+                                            case al_pairp(al_nth(3, M)) of
                                                 true ->
-                                                    case al_truthy(xa_trmp_fresh_p(xa_trmp_lows_of(al_nth(3, M), nil), nil)) of
+                                                    case al_truthy(xa_trmp_strs_p(al_nth(3, M))) of
                                                         true ->
-                                                            case al_pairp(al_nth(4, M)) of
+                                                            case al_truthy(xa_trmp_fresh_p(xa_trmp_lows_of(al_nth(3, M), nil), nil)) of
                                                                 true ->
-                                                                    case al_truthy(xa_trmp_valid_methods2_p(al_nth(4, M))) of
+                                                                    case al_pairp(al_nth(4, M)) of
                                                                         true ->
-                                                                            case al_truthy(xa_trmp_valid_smaps_p(al_nth(5, M), xa_list_len(al_nth(3, M)))) of
+                                                                            case al_truthy(xa_trmp_valid_methods2_p(al_nth(4, M))) of
                                                                                 true ->
-                                                                                    case al_null(xa_trmp_self_super_p(al_nth(5, M), al_nth(1, M))) of
+                                                                                    case al_truthy(xa_trmp_valid_smaps_p(al_nth(5, M), xa_list_len(al_nth(3, M)))) of
                                                                                         true ->
-                                                                                            case al_truthy(xa_trmp_valid_assocs_p(al_nth(6, M))) of
+                                                                                            case al_null(xa_trmp_self_super_p(al_nth(5, M), al_nth(1, M))) of
                                                                                                 true ->
-                                                                                                    xa_trmp_strs_p(al_nth(7, M));
+                                                                                                    case al_truthy(xa_trmp_valid_assocs_p(al_nth(6, M))) of
+                                                                                                        true ->
+                                                                                                            xa_trmp_strs_p(al_nth(7, M));
+                                                                                                        false -> nil
+                                                                                                    end;
                                                                                                 false -> nil
                                                                                             end;
                                                                                         false -> nil
@@ -1470,7 +1474,7 @@ xa_trmp_fresh_p(Vs, Seen) ->
 xa_trmp_valid_impl2_p(M) ->
     case al_truthy(xa_proper_list_p(M)) of
         true ->
-            case (xa_list_len(M) =:= 6) of
+            case al_truthy(xa_str_in(al_str(xa_list_len(M)), "6", "7")) of
                 true ->
                     case al_truthy(xa_trmp_meta_name_p(al_nth(1, M))) of
                         true ->
@@ -1482,15 +1486,23 @@ xa_trmp_valid_impl2_p(M) ->
                                                 true ->
                                                     case al_truthy(xa_trmp_valid_ivars_p(al_nth(4, M))) of
                                                         true ->
-                                                            case al_truthy(xa_trmp_valid_pats_p(al_nth(2, M), xa_trmp_ivar_names(al_nth(4, M), nil), nil, nil)) of
+                                                            case al_truthy(xa_tref_ivars_clean_p(al_nth(4, M))) of
                                                                 true ->
-                                                                    case al_truthy(xa_trmp_ivars_used_p(xa_trmp_ivar_names(al_nth(4, M), nil), al_nth(2, M))) of
+                                                                    case al_truthy(xa_tref_valid_impl_slot_p(M, xa_trmp_ivar_names(al_nth(4, M), nil))) of
                                                                         true ->
-                                                                            case al_truthy(xa_proper_list_p(al_nth(3, M))) of
+                                                                            case al_truthy(xa_trmp_valid_pats_p(al_nth(2, M), xa_trmp_ivar_names(al_nth(4, M), nil), nil, nil)) of
                                                                                 true ->
-                                                                                    case al_truthy(xa_tr_valid_impl_methods_p(al_nth(3, M))) of
+                                                                                    case al_truthy(xa_trmp_ivars_used_p(xa_trmp_ivar_names(al_nth(4, M), nil), al_nth(2, M))) of
                                                                                         true ->
-                                                                                            xa_trmp_valid_binds_p(al_nth(5, M));
+                                                                                            case al_truthy(xa_proper_list_p(al_nth(3, M))) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xa_tr_valid_impl_methods_p(al_nth(3, M))) of
+                                                                                                        true ->
+                                                                                                            xa_trmp_valid_binds_p(al_nth(5, M));
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
                                                                                         false -> nil
                                                                                     end;
                                                                                 false -> nil
@@ -1558,7 +1570,7 @@ xa_trmp_valid_meta_p(M) ->
             false -> case (H =:= "__xa_xif_feat") of
                 true -> case al_truthy(xa_proper_list_p(M)) of
                     true ->
-                        ((xa_list_len(M) =:= 2) andalso (al_nth(1, M) =:= "t15"));
+                        case (xa_list_len(M) =:= 2) of true -> xa_str_in(al_nth(1, M), "t15", "t18"); false -> nil end;
                     false -> nil
                 end;
                 false -> nil

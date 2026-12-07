@@ -733,7 +733,7 @@ pub fn xae_parse_trait_method(msig: Val, tname: String, tp: String, seen: Val, s
         } else {
             let _rn = xae_chk_reserved_name(string_to_symbol(mlow));
             let _ct = xae_trait_chk_contracts(ctrs, mlow, tname);
-            let _ef = (if eff.is_none() { true } else { xae_check_cap_spec(eff, HashMap::new()) });
+            let _ef = xae_t18b_chk_method_eff(eff, HashMap::new(), mlow, tname);
             let _uq = xae_trait_chk_unique(params, ret, mlow, tname);
             let _pc = xae_trait_chk_params(params, mlow, tname, smap, tpset);
             let _rt = xae_validate_and_expand_ret_type(
@@ -1018,6 +1018,8 @@ pub fn xae_trait_chk_defaults(ms: Val, tname: String, tp: String, sups: Val, sma
 pub fn xae_eval_trait(args: Val, genv: Val) -> Val {
     if ((!pairp(args)) || (!al_truthy(&(xae_proper_list_p(args))))) {
         xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+    } else if al_truthy(&(xae_t18b_trait_has_eff_p(args))) {
+        xae_t18b_eval_trait(args, genv)
     } else if al_truthy(&(xae_t15_trait_needs_mp_p(args))) {
         xae_t15_eval_trait(args, genv)
     } else {
@@ -1516,6 +1518,8 @@ pub fn xae_type_has_unique_p(texpr: Val) -> bool {
         al_or(xae_type_has_unique_p(head(texpr)), || xae_type_has_unique_p(tail(texpr)))
     } else if al_truthy(&(xae_sym_bang_p(head(texpr)))) {
         true
+    } else if al_truthy(&(xae_t18b_dyn_form_p(texpr))) {
+        xae_t18b_dyn_has_unique_p(texpr)
     } else if (symbolp(head(texpr)) &&
         (!head(texpr).is_none()) &&
         al_truthy(&({
@@ -2329,6 +2333,8 @@ pub fn xae_eval_impl(args: Val, genv: Val) -> Val {
         None
     })) {
         None
+    } else if al_truthy(&(xae_t18b_impl_needs_p(args, xae_genv_structs(genv)))) {
+        xae_t18b_eval_impl(args, genv)
     } else if al_truthy(&(xae_t15_impl_needs_mp_p(args, xae_genv_structs(genv)))) {
         xae_t15_eval_impl(args, genv)
     } else if (al_truthy(&(xae_impl_par_form_p(args))) &&
@@ -2931,6 +2937,12 @@ pub fn xae_tcall_walk_one(f: Val, pmap: Val, smap: Val) -> Val {
         let rest = tail(f);
         if (hn == "quote") {
             true
+        } else if (hn == "pack-dyn") {
+            if (pairp(rest) && pairp(tail(rest))) {
+                xae_tcall_walk_one(head(tail(rest)), pmap, smap)
+            } else {
+                true
+            }
         } else if (hn == "quasiquote") {
             if pairp(rest) {
                 xae_tcall_walk_qq(head(rest), 0, pmap, smap)
@@ -3929,6 +3941,13 @@ pub fn xae_xat_audit_form(f: Val, sh: Val, smap: Val, chk_impls: bool) -> String
         let rest = tail(f);
         if (hn == "quote") {
             xae_xat_quote_ty(rest)
+        } else if (hn == "pack-dyn") {
+            if (pairp(rest) && pairp(tail(rest))) {
+                xae_xat_audit_form(head(tail(rest)), sh, smap, chk_impls);
+            } else {
+                "";
+            }
+            ""
         } else if ((hn == "__xa_vec_lit") || (hn == "ffi-callback")) {
             ""
         } else if (hn == "quasiquote") {

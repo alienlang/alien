@@ -599,6 +599,8 @@ pub fn xao_optimize_expr_rec_k(expr: Val, laws: Val, max_iters: Val, node_cap: V
             (expr, None, true, None, None)
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) && (xao_proper_list_len(expr) >= 3)) {
             xao_opt_rec_let(hd, expr, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset)
+        } else if al_eq(hd, sym("pack-dyn")) {
+            xao_t18b_opt_pack(expr, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset)
         } else if al_eq(hd, sym("par-let")) {
             (expr, None, true, None, None)
         } else if (al_eq(hd, sym("future")) && al_truthy(&(xao_list_len_eq_fast(expr, 2)))) {
@@ -1503,7 +1505,7 @@ pub fn xao_collect_top_shadow(forms: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniq
                 let acc1: XaoUniqShadowSet = xao_shadow_prefix_all(map_keys(sub), sub, mpfx, acc);
                 xao_collect_top_shadow(tail(forms), acc1)
             } else if al_truthy(&(xao_opt_trait_form_p(f))) {
-                xao_collect_top_shadow(tail(forms), xao_shadow_trait_members(tail(tail(f)), xao_put_sym_type(acc, head(head(tail(f))))))
+                xao_collect_top_shadow(tail(forms), xao_shadow_trait_members(tail(tail(f)), xao_put_sym_type(xao_t18b_shadow_trait(f, acc), head(head(tail(f))))))
             } else if al_truthy(&(xao_opt_impl_form_p(f))) {
                 xao_collect_top_shadow(tail(forms), xao_collect_top_shadow(tail(tail(f)), acc))
             } else if al_truthy(&(xao_opt_param_impl_form_p(f))) {
@@ -2251,6 +2253,8 @@ pub fn xao_opt_one_top_form_a(f: Val, laws: Val, max_iters: Val, node_cap: Val, 
 ));
             (cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0), al_at(mcnts, 1), al_at(mcnts, 2), mcrecs)
         }
+    } else if al_truthy(&(xao_t18b_preserve_impl_p(f, top_shadow))) {
+        (f, xao_count_defuns(xao_impl_member_forms(f), 0), 0, 0, None)
     } else if al_truthy(&(xao_opt_impl_form_p(f))) {
         let impl_shadow = xao_shadow_merge(top_shadow, xao_collect_top_shadow(tail(tail(f)), HashMap::new()));
         let (ibody, icnts, icrecs) = xao_opt_impl_members_loop(tail(tail(f)), laws, max_iters, node_cap, impure_fns, impl_shadow, require_lean_cert, bmap, aliases, None, None, 0, 0, 0);

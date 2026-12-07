@@ -553,7 +553,7 @@ pub fn xa_tr_has_bang_loop(stk: Val) -> Val {
         if x.is_none() {
             xa_tr_has_bang_loop(rem)
         } else if symbolp(x) {
-            if al_truthy(&(xa_sym_bang_p(x))) {
+            if (al_truthy(&(xa_sym_bang_p(x))) && xa_tref_efftok_p(x).is_none()) {
                 true
             } else {
                 xa_tr_has_bang_loop(rem)
@@ -1140,11 +1140,7 @@ pub fn xa_tr_add_trait_1(f: Val, ctx: Val) -> Val {
     } else {
         panic!("{}", concat("Trait error: trait ", concat(disp, " expects exactly 1 type parameter")))
     };
-    let _eff = if al_truthy(&(xa_sym_bang_p(head(tps)))) {
-        panic!("{}", concat("Trait error: effect parameters are not supported in the header of trait ", disp))
-    } else {
-        true
-    };
+    let _eff = (if xa_sym_bang_p(head(tps)).is_none() { true } else { (if al_truthy(&(xa_tref_evar_name(head(tps)))) { panic!("{}", concat("Trait error: trait ", concat(disp, " expects at least 1 type parameter"))) } else { panic!("{}", concat("Trait error: invalid effect parameter ", concat(head(tps).to_string(), concat(" in the header of trait ", disp)))) }) });
     let tpraw = head(tps).to_string();
     let tp = string_downcase(tpraw);
     let _tpok = if (al_truthy(&(xa_prim_type_name_p(tp))) || (string_find(tpraw, "/", 0) >= 0)) {
@@ -1174,6 +1170,7 @@ pub fn xa_tr_add_trait_1(f: Val, ctx: Val) -> Val {
     };
     let recs = xa_tr_exp_recs(xa_tr_parse_methods(ms, disp, tp, ctx, None, None), tp, ctx, None);
     let _mm = xa_tr_chk_method_mods(recs, xa_tr_name_mod(low), disp);
+    let _ef = xa_tref_chk_trait(recs, None, disp);
     let ctx1 = xa_avl_put(concat("t:", low), vec![disp, tp, recs, supers], ctx);
     xa_tr_add_methods(recs, low, ctx1)
 }
@@ -1430,7 +1427,10 @@ pub fn xa_tr_lower_method(d: Val, trec: Val, tlow: Val, tdisp: Val, tycomp: Val,
     } else {
         panic!("{}", concat("Impl error: method ", concat(mdisp, concat(" of trait ", concat(tdisp, concat(" for ", concat(tydisp, concat(" must return ", xa_tr_ty_show(want)))))))))
     };
-    let _ef = if al_truthy(&(xa_tr_eff_same_p(xa_tr_norm_effs(hascap, rawcap), nth(4, mrec)))) {
+    let _ef = if al_truthy(&(xa_tref_set_eq_p(
+            xa_tref_norm((if al_truthy(&(hascap)) { rawcap } else { None }), None),
+            xa_tref_norm(nth(4, mrec), None)
+        ))) {
         true
     } else {
         panic!("{}", concat("Impl error: method ", concat(mdisp, concat(" of trait ", concat(tdisp, concat(" for ", concat(tydisp, " declares effects that differ from the trait")))))))
@@ -1877,8 +1877,13 @@ pub fn xa_tr_lower_pimpl(f: Val, ctx: Val) -> Val {
     let trhit = xa_avl_get(concat("t:", tlow), ctx);
     let _tk = (if trhit.is_none() { panic!("{}", concat("Impl error: unknown trait ", tdisp)) } else { true });
     let trec = tail(trhit);
-    let tps = xa_tr_pimpl_tps(tpsraw, tdisp, None, None);
-    let _ct = xa_tr_chk_pimpl_tps(tps, tdisp, ctx);
+    let psplit = xa_tref_pimpl_split(tpsraw, tdisp, None, None, None);
+    let tps0 = xa_tr_pimpl_tps(head(psplit), tdisp, None, None);
+    let _ct = xa_tr_chk_pimpl_tps(tps0, tdisp, ctx);
+    let _cs = xa_tref_chk_shorthand(tps0, concat("impl of trait ", tdisp), ctx);
+    let wcons = xa_tref_wcons(nth(2, psplit), nth(1, psplit), concat("impl of trait ", tdisp), ctx, None);
+    let _dt = xa_tref_chk_determined(nth(1, psplit), wcons, tdisp);
+    let tps = xa_tref_merge_ivars(tps0, wcons, None);
     let tysym = nth(1, hdr);
     let tydisp = xa_tr_ty_show(tysym);
     let _tc = if (pairp(tysym) &&
@@ -1904,7 +1909,7 @@ pub fn xa_tr_lower_pimpl(f: Val, ctx: Val) -> Val {
     } else {
         true
     };
-    let hps = xa_tr_pimpl_hps(tps, None);
+    let hps = xa_tref_pimpl_hps(xa_tr_pimpl_hps(tps0, None), nth(1, psplit), nth(2, psplit));
     let hcomp = xa_tr_zenc(chead);
     let ds = tail(tail(tail(f)));
     let _d0 = if pairp(ds) {
@@ -2109,6 +2114,8 @@ pub fn xa_tr_needs_loop(forms: Val) -> Val {
                 al_truthy(&(xa_tr_cparam_hdr_p(nth(1, f))))) {
                 true
             } else if (!xa_tr_first_reserved(xa_tr_binder_names(f)).is_none()) {
+                true
+            } else if al_truthy(&(xa_trdyn_needs_p(vec![f], 0))) {
                 true
             } else {
                 xa_tr_needs_loop(tail(forms))
@@ -2364,7 +2371,10 @@ pub fn xa_tr_chk_supers(notes: Val, ctx: Val) -> Val {
 pub fn xa_tr_pass_a(forms: Val, seedctx: Val) -> Val {
     let _rsv = xa_tr_chk_reserved(forms);
     let ctx0 = xa_tr_alias_env(forms, seedctx);
-    let r = xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None);
+    let r = xa_trdyn_pass_a(
+        forms,
+        xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None)
+    );
     let _sup = xa_tr_chk_supers(xa_tr_impl_notes(tail(r)), tail(r));
     let _msup = xa_trmp_chk_supers(xa_trmp_notes(tail(r)), tail(r));
     xa_trxu_pass_a_post(forms, r)

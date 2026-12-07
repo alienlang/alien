@@ -429,6 +429,7 @@
          (values expr nil t nil nil))
         ((and (or (eq hd 'let) (eq hd 'par-let)) (fx>= (xao-proper-list-len expr) 3))
          (xao-opt-rec-let hd expr laws max-iters node-cap impure-fns shadow int-vars has-setq epset))
+        ((eq hd 'pack-dyn) (xao-t18b-opt-pack expr laws max-iters node-cap impure-fns shadow int-vars has-setq epset))
         ((eq hd 'par-let)
          (values expr nil t nil nil))
         ((and (eq hd 'future) (xao-list-len-eq-fast expr 2))
@@ -1065,7 +1066,7 @@
             ;; A trait contributes its type name and its dispatchable method names.
             ((xao-opt-trait-form-p f)
              (xao-collect-top-shadow (cdr forms)
-               (xao-shadow-trait-members (cddr f) (xao-put-sym-type acc (car (cadr f))))))
+               (xao-shadow-trait-members (cddr f) (xao-put-sym-type (xao-t18b-shadow-trait f acc) (car (cadr f))))))
             ;; An impl member is callable only through its trait method name (it lowers to a mangled
             ;; `__xat_impl_<trait>_<type>_<method>` symbol), and alien-opt cannot resolve dispatch by type, so every
             ;; implemented method name shadows a same-named builtin for the whole file.
@@ -1537,6 +1538,7 @@
                                             (string-downcase (str (cadr f))) (xao-env-taints aliases) (at mar 1))))
              (values (cons 'module (cons (cadr f) mobody))
                      (at mcnts 0) (at mcnts 1) (at mcnts 2) mcrecs))))))
+    ((xao-t18b-preserve-impl-p f top-shadow) (values f (xao-count-defuns (xao-impl-member-forms f) 0) 0 0 nil))
     ;; Impl members are ordinary defs: optimize each one, and let the sibling member names shadow same-named builtins
     ;; inside the block the way a module body's own names do.
     ((xao-opt-impl-form-p f)

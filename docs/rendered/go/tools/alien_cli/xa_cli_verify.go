@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 25 effectful]
+// [Alien pure view (go) | 183 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 package alien
 
@@ -874,10 +874,22 @@ func xacIsImplFormP(f any) bool {
 		pairp(alHead(alTail(f))))
 }
 
-// Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
-// parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
-// `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
-// `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
+// Ignore symbol and grouped effect arguments when counting value type targets in an impl application.
+// local
+func xacImplHasTypeTargetP(args any) bool {
+	return (pairp(args) &&
+		alTruthy(func() any {
+			if ((alHead(args) == nil) ||
+				alTruthy(xacFnEffSymP(alHead(args), true)) ||
+				(pairp(alHead(args)) && alTruthy(xacFnEffListP(alHead(args))))) {
+				return xacImplHasTypeTargetP(alTail(args))
+			} else {
+				return true
+			}
+		}()))
+}
+
+// Require a value target in a proper trait application, ignoring its trailing effects.
 func xacImplConstrainedP(f any) bool {
 	return (alTruthy(xacIsImplFormP(f)) &&
 		pairp(alTail(f)) &&
@@ -894,16 +906,21 @@ func xacImplConstrainedP(f any) bool {
 								(!(alHead(y) == nil)),
 								func() any {
 									return alAnd(
-										(xacProperListLenLoop(y, 0) >= 1),
+										(xacProperListLenLoop(y, 0) >= 2),
 										func() any {
-											return func() any {
-												h := stringDowncase(alStr(alHead(y)))
-												return (!(alEqual(h, "def") ||
-													alEqual(h, "defun") ||
-													alEqual(h, "def-") ||
-													alEqual(h, "defun-local") ||
-													((alLen(h) > 0) && (alAt(h, 0) == 58))))
-											}()
+											return alAnd(
+												xacImplHasTypeTargetP(alTail(y)),
+												func() any {
+													return func() any {
+														h := stringDowncase(alStr(alHead(y)))
+														return (!(alEqual(h, "def") ||
+															alEqual(h, "defun") ||
+															alEqual(h, "def-") ||
+															alEqual(h, "defun-local") ||
+															((alLen(h) > 0) && (alAt(h, 0) == 58))))
+													}()
+												},
+											)
 										},
 									)
 								},

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 182 fns, 0 structs | 25 effectful]
+// [Alien pure view (rust) | 183 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -853,10 +853,23 @@ pub fn xac_is_impl_form_p(f: Val) -> bool {
     )
 }
 
-/// Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
-/// parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
-/// `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
-/// `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
+/// Ignore symbol and grouped effect arguments when counting value type targets in an impl application.
+// local
+fn xac_impl_has_type_target_p(args: Val) -> bool {
+    if pairp(args) {
+        if (head(args).is_none() ||
+                al_truthy(&(xac_fn_eff_sym_p(head(args), true))) ||
+                (pairp(head(args)) && al_truthy(&(xac_fn_eff_list_p(head(args)))))) {
+            xac_impl_has_type_target_p(tail(args))
+        } else {
+            true
+        }
+    } else {
+        None
+    }
+}
+
+/// Require a value target in a proper trait application, ignoring its trailing effects.
 pub fn xac_impl_constrained_p(f: Val) -> bool {
     if al_truthy(&(xac_is_impl_form_p(f))) {
         if pairp(tail(f)) {
@@ -866,14 +879,18 @@ pub fn xac_impl_constrained_p(f: Val) -> bool {
                     if pairp(y) {
                         if symbolp(head(y)) {
                             if (!head(y).is_none()) {
-                                if (xac_proper_list_len_loop(y, 0) >= 1) {
-                                    {
-                                        let h = string_downcase(head(y).to_string());
-                                        (!((h == "def") ||
-                                            (h == "defun") ||
-                                            (h == "def-") ||
-                                            (h == "defun-local") ||
-                                            ((h.len() > 0) && (al_at(h, 0) == 58))))
+                                if (xac_proper_list_len_loop(y, 0) >= 2) {
+                                    if al_truthy(&(xac_impl_has_type_target_p(tail(y)))) {
+                                        {
+                                            let h = string_downcase(head(y).to_string());
+                                            (!((h == "def") ||
+                                                (h == "defun") ||
+                                                (h == "def-") ||
+                                                (h == "defun-local") ||
+                                                ((h.len() > 0) && (al_at(h, 0) == 58))))
+                                        }
+                                    } else {
+                                        None
                                     }
                                 } else {
                                     None

@@ -1106,6 +1106,7 @@ pub fn xa_xao_iface_with_xme(forms0: Val, extforms: Val) -> Val {
     };
     let items = (if pairp(extforms) { head(extforms) } else { None });
     let _ok = xa_xao_chk_ifitems(items);
+    let _t18 = xa_tref_chk_items_t18(items, None, None);
     let ifm = xa_xif_pick_item_metas(items, None);
     xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), ifm.is_none(), true)
 }

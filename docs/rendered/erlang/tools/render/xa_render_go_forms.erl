@@ -877,9 +877,10 @@ xar_go_trait_methods(Ms, Env, Stbl, Kw, Tpset, Acc) ->
 %% struct its impls embed.
 xar_go_render_trait_env(F, Env, Stbl) ->
     case al_truthy(xar_t15_trait_p(F)) of
-        true -> xar_t15_go_render_trait(F, Env, Stbl);
-        false ->
-            {values, Traw, Tyvar} = xar_trait_hdr(F),
+        true -> (xar_t18b_trait_eff_comment(F, "// ") ++ xar_t15_go_render_trait(F, Env, Stbl) ++ xar_t18b_go_t15_dyn_iface(F, Env, Stbl));
+        false -> case al_truthy(xar_t18b_trait_is_dyn_p(F)) of
+            true -> xar_t18b_go_dyn_trait(F, Env, Stbl);
+            false -> {values, Traw, Tyvar} = xar_trait_hdr(F),
             Kw = xar_env_kw(Env),
             Tname = xar_go_trait_name_in(Traw, Env, Stbl, Kw),
             Tv = case (Tyvar =:= "") of
@@ -899,10 +900,11 @@ xar_go_render_trait_env(F, Env, Stbl) ->
                     false -> ("[" ++ Tv ++ "]")
                 end ++ "\n") end
             ),
-            ("// " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ "type " ++ Tname ++ case (Tv =:= "") of
+            ("// " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ xar_t18b_trait_eff_comment(F, "// ") ++ "type " ++ Tname ++ case (Tv =:= "") of
     true -> "";
     false -> ("[" ++ Tv ++ " any]")
 end ++ " interface {\n" ++ bytes_concat(Sups) ++ Body ++ "}\n\n" ++ xar_go_trait_defaults(F, Tname, Tv, Env, StblTp, Kw, Tpset))
+        end
     end.
 
 %% Go spelling of the reference a trait's defaults struct makes to one default's shared function,
@@ -1056,6 +1058,7 @@ end),
                 false -> ""
             end,
             {values, Params, _Hr, _Rt} = xar_def_sig_parts(D),
+            Pclause = xar_t18b_go_pstruct_fwd_clause(F, D, Tkey, Mlow, Fnames, Vn, Last, Ienv, Stbl, Kw),
             Call = (Fn ++ "(" ++ xar_go_assert_args(Fnames, Params, Ienv, StblA, Kw, nil) ++ ")"),
             xar_go_forwarder_clauses(
                 al_cdr(Recs),
@@ -1066,9 +1069,12 @@ end),
                 Env,
                 Stbl,
                 Kw,
-                al_cons(case al_truthy(Last) of
-                    true -> ("\treturn " ++ Call ++ "\n");
-                    false -> ("\tif _, ok := " ++ Vn ++ ".(" ++ Gty ++ "); ok" ++ Lchk ++ " {\n" ++ "\t\treturn " ++ Call ++ "\n\t}\n")
+                al_cons(case (not (Pclause =:= nil orelse Pclause =:= [])) of
+                    true -> Pclause;
+                    false -> case al_truthy(Last) of
+                        true -> ("\treturn " ++ Call ++ "\n");
+                        false -> ("\tif _, ok := " ++ Vn ++ ".(" ++ Gty ++ "); ok" ++ Lchk ++ " {\n" ++ "\t\treturn " ++ Call ++ "\n\t}\n")
+                    end
                 end, Acc)
             )
     end.
@@ -1190,7 +1196,7 @@ xar_go_impl_ty_label(Ty, Env, Stbl) ->
 %% impls of declared traits), and the monomorphic forwarders.
 xar_go_render_impl_env(F, Env, Stbl) ->
     case al_truthy(xar_t15_impl_p(F, Env, Stbl)) of
-        true -> xar_t15_go_render_impl(F, Env, Stbl);
+        true -> (xar_t15_go_render_impl(F, Env, Stbl) ++ xar_t18b_go_dyn_impl_extra(F, Env, Stbl));
         false ->
             {values, Traw, Ty} = xar_impl_hdr(F),
             Kw = xar_env_kw(Env),
@@ -1220,6 +1226,11 @@ xar_go_render_impl_env(F, Env, Stbl) ->
             ),
             Bodies = xar_go_render_impl_bodies(xar_impl_renamed_members_in(F, Tkey, Cm), Env, Stbl, nil),
             Tf = xar_trait_form_of(Tkey, Stbl),
+            IsDyn = case (not (Tf =:= nil orelse Tf =:= [])) of
+                true ->
+                    xar_t18b_trait_is_dyn_p(Tf);
+                false -> nil
+            end,
             Recs = xar_trait_impl_recs(Tkey, Stbl),
             Gen = case (Tf =:= nil orelse Tf =:= []) of
                 true -> nil;
@@ -1232,7 +1243,9 @@ xar_go_render_impl_env(F, Env, Stbl) ->
                 true -> nil;
                 false -> xar_go_impl_embeds(F, Tf, Ty, Tystr, Gen, Tpset, Env, Stbl, Kw)
             end,
-            Conf = case ((Tf =:= nil orelse Tf =:= []) orelse (not (Cs =:= nil orelse Cs =:= []))) of
+            Conf = case ((Tf =:= nil orelse Tf =:= []) orelse
+                (not (Cs =:= nil orelse Cs =:= [])) orelse
+                al_truthy(IsDyn)) of
                 true -> "";
                 false ->
                     ("var _ " ++ Tname ++ case al_truthy(Gen) of
@@ -1240,6 +1253,11 @@ xar_go_render_impl_env(F, Env, Stbl) ->
     false -> ""
 end ++ " = " ++ Recv0 ++ "{}\n\n")
             end,
+            DynExtra = case al_truthy(IsDyn) of
+                true -> xar_t18b_go_dyn_impl_extra(F, Env, Stbl);
+                false -> ""
+            end,
+            PstructExtra = xar_t18b_go_pstruct_methods(F, Tkey, Base, Tvars, StblIp, Env, Stbl, Kw),
             Fwd = case al_truthy(xar_impl_is_last_rec_p(F, Cm, Recs)) of
                 true ->
                     xar_go_trait_forwarders(
@@ -1254,13 +1272,17 @@ end ++ " = " ++ Recv0 ++ "{}\n\n")
                     );
                 false -> ""
             end,
-            (Bodies ++ "// " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ "type " ++ Recv0 ++ case (Tvars =:= nil orelse Tvars =:= []) of
+            (Bodies ++ PstructExtra ++ "// " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ case al_truthy(IsDyn) of
+    true -> "";
+    false ->
+        ("type " ++ Recv0 ++ case (Tvars =:= nil orelse Tvars =:= []) of
     true -> "";
     false -> ("[" ++ string_join(xar_map_list(Tvars, fun(V) -> (V ++ " any") end), ", ") ++ "]")
 end ++ case (Embeds =:= nil orelse Embeds =:= []) of
     true -> " struct{}\n\n";
     false -> (" struct {\n" ++ bytes_concat(xar_map_list(Embeds, fun(E) -> ("\t" ++ E ++ "\n") end)) ++ "}\n\n")
-end ++ xar_go_impl_methods(Ds, Recv, Base, Env, StblIp, Kw, nil) ++ Conf ++ Fwd)
+end ++ xar_go_impl_methods(Ds, Recv, Base, Env, StblIp, Kw, nil))
+end ++ Conf ++ DynExtra ++ Fwd)
     end.
 
 %% Map each lowercased parameterized-impl type parameter to its Go name.

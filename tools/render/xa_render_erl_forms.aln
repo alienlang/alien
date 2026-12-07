@@ -286,6 +286,7 @@
 (def xar-erl-tvar-used-p (tp ty)
   (cond
     ((xar-t15-record-p ty) (xar-t15-erl-record-tvar-used-p tp ty))
+    ((xar-t18b-dyn-type-p ty) nil)
     ((symbolp ty)
      (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
        (equal nm tp)))
@@ -341,6 +342,7 @@
 (def xar-erl-type-safe-p (ty env stbl tpset safe-set)
   (cond
     ((xar-t15-record-p ty) (xar-t15-erl-record-safe-p ty env stbl tpset safe-set))
+    ((xar-t18b-dyn-type-p ty) t)
     ((xar-t15-projection-trait ty stbl) t)
     ((symbolp ty)
      (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
@@ -791,6 +793,7 @@
            (stbl-tp (xar-stbl-with-tpset stbl tpset))
            (ann (if annotate (xar-erl-annotate-line f) "")))
       (cat doc ann "% " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
+        (xar-t18b-trait-eff-comment f "% ")
         (xar-erl-trait-supers-note f tname stbl)
         (xar-erl-trait-callbacks (xar-trait-methods f) env stbl-tp kw tpset nil)
         (xar-erl-trait-defaults-note f kw stbl) "\n")))))
@@ -1008,7 +1011,11 @@
 ;; last impl, the monomorphic forwarders under the trait's declaring module.
 (def xar-erl-render-impl (f env stbl doc annotate)
   (if (xar-t15-impl-p f env stbl)
-    (xar-t15-erl-render-impl f env stbl doc annotate)
+    (let* ((cm (xar-erl-env-curmod env))
+           (tkey (xar-resolve-trait-key-raw (str (xar-t15-impl-trait f)) cm (xar-erl-env-aliases env) (xar-erl-env-unqual env) stbl))
+           (recs (xar-trait-impl-recs tkey stbl))
+           (ddisp (if (xar-impl-is-last-rec-p f cm recs) (xar-t18b-erl-dyn-dispatchers tkey recs env stbl) "")))
+      (cat (xar-t15-erl-render-impl f env stbl doc annotate) ddisp))
     (bind (traw ty) (xar-impl-hdr f)
     (let* ((cm (xar-erl-env-curmod env))
            (kw (xar-erl-env-kw env))
@@ -1028,11 +1035,12 @@
            (disp (if is-last
                    (xar-erl-trait-dispatchers
                      (xar-trait-method-lows (xar-trait-form-of tkey stbl) impls) tkey recs env stbl nil)
-                   "")))
+                   ""))
+           (ddisp (if is-last (xar-t18b-erl-dyn-dispatchers tkey recs env stbl) "")))
       (cat doc ann "% " (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") nil) "\n"
         (xar-erl-render-impl-defs mems env stbl annotate nil)
         (xar-erl-render-impl-defs fwds fwd-env stbl annotate nil)
-        disp)))))
+        disp ddisp)))))
 
 ;; Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
 ;; single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.

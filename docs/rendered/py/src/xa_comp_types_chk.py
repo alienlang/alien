@@ -2389,14 +2389,15 @@ def xa_strict_check_data_vars(vars, st0, ctx):
         _ok = (xa_strict_check_fields(tail(v), st0, ctx) if pairp(v) else True)
         return xa_strict_check_data_vars(tail(vars), st0, ctx)
 
-# Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types`.
+# Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types` (the
+# compiler's metadata-only dyn structs, whose internal receiver slot is unnameable, are exempt).
 def xa_strict_check_user_types(names, st0):
     if (names is None):
         return True
     else:
         nm = head(names)
         tm = xa_sb_get_val((" ?typmeta:" + nm), st0)
-        if (tm is None):
+        if ((tm is None) or al_truthy(xa_trdyn_name_p(nm))):
             return xa_strict_check_user_types(tail(names), st0)
         else:
             _ok = (

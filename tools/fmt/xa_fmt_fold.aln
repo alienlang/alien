@@ -1150,7 +1150,7 @@
             (equal hn "struct") (equal hn "defstruct") (equal hn "data")
             (equal hn "module") (equal hn "import") (equal hn "export")
             (equal hn "extern-c") (equal hn "export-c")
-            (xaf-trait-impl-head-p hn)
+            (xaf-trait-impl-head-p hn) (equal hn "pack-dyn")
             (equal hn "quote") (equal hn "quasiquote")
             (equal hn "unquote") (equal hn "unquote-splicing")))))
 
@@ -2538,7 +2538,7 @@
       (bind (chg ms) (xaf-xform-trait-members members (equal hn "trait") b0
                        (if (xaf-t15-no-fold-trait-impl-p hn hdr members) (xaf-t15-flags-no-fold flags) flags)
                        nil nil)
-        (xaf-ret-list-if chg (cons (car items) (xaf-append hdr ms)) (at nd 2) nd)))))
+        (xaf-ret-list-if (or chg (xaf-t18b-trait-hdr-change-p hdr bound)) (cons (car items) (xaf-append hdr ms)) (at nd 2) nd)))))
 
 ;; Top-level CST node transformer; folds discovered templates in preorder before descending.
 (def xaf-xform-node (nd bound flags)
@@ -2724,9 +2724,10 @@
                                        (at nd 2) nd bound flags))))))))
                         (t (xaf-xform-call-default nd items bound flags))))
                      (112
-                      (if (and (equal hn "par-let") (fx>= (xaf-list-len items) 3))
-                        (xaf-xform-let-form nd hn bound flags)
-                        (xaf-xform-call-default nd items bound flags)))
+                      (cond
+                        ((equal hn "pack-dyn") (xaf-t18b-xform-pack nd items bound flags))
+                        ((and (equal hn "par-let") (fx>= (xaf-list-len items) 3)) (xaf-xform-let-form nd hn bound flags))
+                        (t (xaf-xform-call-default nd items bound flags))))
                      (98
                       (if (and (equal hn "bind")
                                (fx>= (xaf-list-len items) 4)

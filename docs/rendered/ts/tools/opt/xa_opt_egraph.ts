@@ -358,6 +358,10 @@ export function xaoSpecialOpaqueHeadP(sym_2: unknown): unknown {
     {
       return true;
     }
+    case sym("pack-dyn"):
+    {
+      return true;
+    }
     case sym("future"):
     {
       return true;

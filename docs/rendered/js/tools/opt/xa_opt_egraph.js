@@ -382,6 +382,10 @@ function xaoSpecialOpaqueHeadP(sym_2) {
     {
       return true;
     }
+    case sym("pack-dyn"):
+    {
+      return true;
+    }
     case sym("future"):
     {
       return true;

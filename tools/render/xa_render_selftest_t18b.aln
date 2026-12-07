@@ -1,0 +1,411 @@
+;;; xa_render_selftest_t18b.aln -- Wave-T18B renderer self-tests (effect-polymorphic traits & `dyn` existentials)
+;;;
+;;; Verifies all 10 targets (py, js, ts, rust, go, erl, cpp, swift, kotlin, compact),
+;;; live host execution across available toolchains, and fail-closed diagnostics for
+;;; non-object-safe traits, unbound associated types, `!dyn`, and unlowerable `pack-dyn`.
+
+;;; ============================================================================
+;;; Section 1: Shared Wave-T18B Self-Test Helpers
+;;; ============================================================================
+
+;; Render Alien source to one target, returning the rendered text or empty string on parse error.
+(def- xar-t18b-test-render ((src str) (lang str)) -> str
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      ""
+      (let ((forms (cdr pres)))
+        (cond
+          ((equal lang "compact-src") (xar-st-m-rcmp-src src forms (map)))
+          ((equal lang "compact-ast") (xar-st-m-rcmp forms "" (map)))
+          (t (xar-st-m-rs src forms lang nil)))))))
+
+;; Render Alien source inside `xa-try` so diagnostic checks can verify fail-closed errors.
+(def- xar-t18b-test-try-render ((src str) (lang str)) !try
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (values nil (cdr pres))
+      (let* ((forms (cdr pres))
+             (tr (xa-try
+                   (lambda ()
+                     (if (equal lang "compact")
+                       (xar-st-m-rcmp-src src forms (map))
+                       (xar-st-m-rs src forms lang nil))))))
+        (if (and (vecp tr) (eq (at tr 0) 'ok))
+          (values t (str (at tr 1)))
+          (values nil (str (if (vecp tr) (at tr 1) tr))))))))
+
+;; Check that no internal T18B markers or leaked `BangE` effect-parameter tokens appear in rendered code.
+(def- xar-t18b-test-clean-p ((out str)) -> bool
+  (and (fx> (len out) 0)
+       (xar-st-m-has-none out "__xar_t18b_dyn_pack" "__xar_t18b_dyn_call"
+         ":alien-eff-params" ":alien-t18b-dyn" "BangE" "bang_e")))
+
+;; Check that every substring in `needles` appears in `hay`.
+(def- xar-t18b-test-has-all ((hay str) needles) -> bool
+  (cond
+    ((null needles) t)
+    ((xar-str-contains-p hay (car needles)) (xar-t18b-test-has-all hay (cdr needles)))
+    (t nil)))
+
+;; Compile and run a rendered Rust view with a custom `main` tail via `rustc` (`[SKIP]` when absent).
+(def- xar-t18b-test-run-rust (td (stem str) (rs str) (tail str) (want str)) -> bool (!io !fs !exec)
+  (let ((rc (xar-which-cached "rustc" td)))
+    (if (equal rc "")
+      (progn (xar-skip "rustc" (cat stem " rust run") (cat td "/x")) t)
+      (let* ((src (xar-path-join td (cat stem ".rs")))
+             (exe (xar-path-join td (cat stem "_bin")))
+             (_w (write-file src (cat rs "\n" tail "\n")))
+             (cr (sys-exec (list rc "--edition=2021" "-o" exe src) "")))
+        (xar-safe-unlink src)
+        (if (not (fx= (car cr) 0))
+          (progn (print (cat "  " stem " rustc: " (xar-trim (nth 2 cr)))) nil)
+          (let ((rr (sys-exec (list exe) "")))
+            (xar-safe-unlink exe)
+            (if (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))
+              t
+              (progn (print (cat "  " stem " rust run: got=" (xar-trim (cadr rr)) " want=" want)) nil))))))))
+
+;; Build, vet, and execute a rendered Go view alongside a separate `main` driver (`[SKIP]` when absent).
+(def- xar-t18b-test-run-go (td (tag str) (go-src str) (driver-body str) (want str)) -> bool (!io !fs !exec)
+  (let ((gob (xar-which-cached "go" (cat td "/x"))))
+    (if (equal gob "")
+      (progn (xar-skip "go" (cat tag " go build+run") (cat td "/x")) t)
+      (let* ((dir (xar-path-join td (cat tag "_go")))
+             (_mk (sys-mkdir dir))
+             (pkg-line "package alien\n")
+             (pos (string-find go-src pkg-line 0))
+             (view (if (fx>= pos 0)
+                     (cat (sub go-src 0 pos) "package main\n" (sub go-src (fx+ pos (len pkg-line)) (len go-src)))
+                     go-src))
+             (drv (cat "package main\nimport \"fmt\"\nfunc main() {\n" driver-body "\n}\n"))
+             (_m (write-file (xar-path-join dir "go.mod") (cat "module " tag "\n\ngo 1.21\n")))
+             (_v (write-file (xar-path-join dir "view.go") view))
+             (_d (write-file (xar-path-join dir "driver_main.go") drv))
+             (sh "cd \"$2\" && export GOFLAGS=-mod=mod GOTOOLCHAIN=local GOPROXY=off && \"$1\" vet ./... && \"$1\" build -o run_bin ./... && ./run_bin")
+             (r (sys-exec (list "/bin/sh" "-c" sh "_" gob dir) "")))
+        (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+        (if (and (fx= (car r) 0) (equal (xar-trim (cadr r)) want))
+          t
+          (progn
+            (print (cat "  " tag " go run: rc=" (str (car r)) " out=" (xar-trim (cadr r)) " err=" (xar-trim (nth 2 r))))
+            nil))))))
+
+;; Run optional `tsc --noEmit --strict` on rendered TypeScript, emitting `[SKIP]` when `tsc` is absent.
+(def- xar-t18b-test-check-tsc (td (stem str) (ts str)) -> bool (!io !fs !exec)
+  (let ((tsc (xar-which-cached "tsc" td)))
+    (if (equal tsc "")
+      (progn (xar-skip "tsc" (cat stem " tsc --noEmit --strict") (cat td "/x")) t)
+      (let* ((tp (xar-path-join td (cat stem "_strict.ts")))
+             (_w (write-file tp ts))
+             (r (sys-exec (list tsc "--noEmit" "--strict" "--target" "ES2022" "--module" "ES2022" tp) "")))
+        (xar-safe-unlink tp)
+        (fx= (car r) 0)))))
+
+;; Run optional `swiftc -parse` syntax validation, emitting `[SKIP]` when `swiftc` is absent.
+(def- xar-t18b-test-swift-tool (td (stem str) (code str)) -> bool (!io !fs !exec)
+  (let ((swb (xar-which-cached "swiftc" td)))
+    (if (equal swb "")
+      (progn (xar-skip "swiftc" (cat stem " swift syntax check") (cat td "/x")) t)
+      (let* ((p (xar-path-join td (cat stem ".swift")))
+             (_w (write-file p code))
+             (r (sys-exec (list swb "-parse" p) "")))
+        (xar-safe-unlink p)
+        (fx= (car r) 0)))))
+
+;; Run optional `kotlinc` syntax validation, emitting `[SKIP]` when `kotlinc` is absent.
+(def- xar-t18b-test-kotlin-tool (td (stem str) (code str)) -> bool (!io !fs !exec)
+  (let ((ktb (xar-which-cached "kotlinc" td)))
+    (if (equal ktb "")
+      (progn (xar-skip "kotlinc" (cat stem " kotlin syntax check") (cat td "/x")) t)
+      (let* ((p (xar-path-join td (cat stem ".kt")))
+             (jar (xar-path-join td (cat stem ".jar")))
+             (_w (write-file p code))
+             (r (sys-exec (list ktb p "-d" jar) "")))
+        (xar-safe-unlink p)
+        (xar-safe-unlink jar)
+        (fx= (car r) 0)))))
+
+;; Verify Swift and Kotlin balance, determinism, clean markers, needles, and optional compiler checks (`[SKIP]` if absent).
+(def- xar-t18b-test-check-sk (td (stem str) (src str) (sw str) (kt str)) -> bool (!io !fs !exec)
+  (let* ((sw2 (xar-t18b-test-render src "swift"))
+         (kt2 (xar-t18b-test-render src "kotlin"))
+         (sw-ok (and (equal sw sw2) (xar-st-sk-balanced-p sw) (xar-t18b-test-swift-tool td stem sw)))
+         (kt-ok (and (equal kt kt2) (xar-st-sk-balanced-p kt) (xar-t18b-test-kotlin-tool td stem kt))))
+    (and sw-ok kt-ok)))
+
+;; Verify compact-src and compact-ast both preserve all expected syntax substrings and re-parse cleanly.
+(def- xar-t18b-test-check-compact ((src str) src-needles ast-needles) -> bool
+  (let* ((csrc (xar-t18b-test-render src "compact-src"))
+         (cast (xar-t18b-test-render src "compact-ast"))
+         (p1 (xar-parse-lisp csrc))
+         (p2 (xar-parse-lisp cast)))
+    (and (not (null (car p1))) (not (null (car p2)))
+         (xar-t18b-test-has-all csrc src-needles)
+         (xar-t18b-test-has-all cast ast-needles))))
+
+;;; ============================================================================
+;;; Section 2: Effect-Polymorphic Traits, Impls & `:where` Constraints (10 Views)
+;;; ============================================================================
+
+;; Executable effect-polymorphic trait fixture covering pure, `!io`, `(!io !fs)`, parameterized `:where`, and default methods.
+(def- xar-t18b-test-eff-src () -> str
+  (cat
+    "(struct Fixed (val i64))\n"
+    "(struct Adder (bias i64))\n"
+    "(struct Mult (fac i64))\n"
+    "(struct (Wrap s) (inner s))\n"
+    "(trait (Store s !e)\n"
+    "  (store-get ((x s) (k i64)) -> i64 !e)\n"
+    "  (def store-twice ((x s) (k i64)) -> i64 !e (+ (store-get x k) (store-get x k))))\n"
+    "(impl (Store Fixed)\n"
+    "  (def store-get ((x Fixed) (k i64)) -> i64 (Fixed-val x)))\n"
+    "(impl (Store Adder !io)\n"
+    "  (def store-get ((x Adder) (k i64)) -> i64 !io (+ (Adder-bias x) k)))\n"
+    "(impl (Store Mult (!io !fs))\n"
+    "  (def store-get ((x Mult) (k i64)) -> i64 (!io !fs) (* (Mult-fac x) k)))\n"
+    "(impl (s !e :where (Store s !e)) (Store (Wrap s) !e)\n"
+    "  (def store-get ((x (Wrap s)) (k i64)) -> i64 !e (+ (store-get (Wrap-inner x) k) 2)))\n"
+    "(def (lookup a !e :where (Store a !e)) ((st a) (k i64)) -> i64 !e (store-get st k))\n"
+    "(def run-concrete ((k i64)) -> i64 (!io !fs)\n"
+    "  (+ (lookup (make-Fixed 7) k)\n"
+    "     (lookup (make-Adder 10) k)\n"
+    "     (lookup (make-Mult 4) k)\n"
+    "     (store-twice (make-Fixed 5) k)))\n"
+    "(def run-eff () -> i64 (!io !fs)\n"
+    "  (+ (run-concrete 3)\n"
+    "     (lookup (make-Wrap (make-Adder 10)) 3)))\n"))
+
+;; Check rendered text across all 9 code views for effect-polymorphic traits.
+(def- xar-t18b-test-eff-text-ok ((py str) (js str) (ts str) (rs str) (go str) (erl str) (cpp str) (sw str) (kt str)) -> bool
+  (and (xar-t18b-test-clean-p py) (xar-t18b-test-clean-p js) (xar-t18b-test-clean-p ts)
+       (xar-t18b-test-clean-p rs) (xar-t18b-test-clean-p go) (xar-t18b-test-clean-p erl)
+       (xar-t18b-test-clean-p cpp) (xar-t18b-test-clean-p sw) (xar-t18b-test-clean-p kt)
+       (xar-has-all py "# Effects: !e" "class Store[S](Protocol):" "def lookup[A: Store](st: A, k: int) -> int:")
+       (xar-has-all js "Object.freeze({" "function lookup(st, k)")
+       (xar-has-all ts "export interface Store<S = unknown>" "export function lookup<A extends Store>(st: A, k: bigint): bigint")
+       (xar-has-all rs "pub trait Store {" "impl Store for Fixed" "impl<S: Store + Clone> Store for Wrap<S>" "pub fn lookup<A: Store + Clone>")
+       (xar-has-all go "type Store[S any] interface {" "func lookup[A any](st A, k int64) int64")
+       (xar-has-all erl "% Effects: !e" "% -callback store_get(" "lookup(St, K) ->")
+       (xar-has-all cpp "concept Store =" "template <Store A>" "int64_t lookup(A st, int64_t k)")
+       (xar-has-all sw "// Effects: !e" "protocol Store {" "func lookup<A>(_ st: A, _ k: Int64) -> Int64")
+       (xar-has-all kt "// Effects: !e" "interface Store<S> {" "fun <A> lookup(st: A, k: Long): Long")))
+
+;; Self-test: effect-polymorphic traits across all 10 targets with live py/js/ts/erl/go/cpp/rust execution.
+(def- xar-t18b-test-eff-run (td) -> bool (!io !fs !exec)
+  (let* ((src (xar-t18b-test-eff-src))
+         (py (xar-t18b-test-render src "py"))
+         (js (xar-t18b-test-render src "js"))
+         (ts (xar-t18b-test-render src "ts"))
+         (rs (xar-t18b-test-render src "rust"))
+         (go (xar-t18b-test-render src "go"))
+         (erl (xar-t18b-test-render src "erl"))
+         (cpp (xar-t18b-test-render src "cpp"))
+         (sw (xar-t18b-test-render src "swift"))
+         (kt (xar-t18b-test-render src "kotlin"))
+         ;; concrete: 7 + 13 + 12 + 10 = 42; with Wrap(Adder(10)): + 15 = 57
+         (want "57")
+         (py-shim (cat "make_fixed = Fixed; fixed_val = lambda x: x.val\n"
+                       "make_adder = Adder; adder_bias = lambda x: x.bias\n"
+                       "make_mult = Mult; mult_fac = lambda x: x.fac\n"
+                       "make_wrap = Wrap; wrap_inner = lambda x: x.inner\n"
+                       "print(run_eff())"))
+         (js-shim (cat "const makeFixed=(val)=>new Fixed(val), fixedVal=x=>x.val;\n"
+                       "const makeAdder=(bias)=>new Adder(bias), adderBias=x=>x.bias;\n"
+                       "const makeMult=(fac)=>new Mult(fac), multFac=x=>x.fac;\n"
+                       "const makeWrap=(inner)=>new Wrap(inner), wrapInner=x=>x.inner;\n"
+                       "console.log(String(runEff()));"))
+         (ts-shim (cat "const makeFixed=(val:bigint):Fixed=>({val}), fixedVal=(x:Fixed)=>x.val;\n"
+                       "const makeAdder=(bias:bigint):Adder=>({bias}), adderBias=(x:Adder)=>x.bias;\n"
+                       "const makeMult=(fac:bigint):Mult=>({fac}), multFac=(x:Mult)=>x.fac;\n"
+                       "const makeWrap=<S>(inner:S):Wrap<S>=>({inner}), wrapInner=<S>(x:Wrap<S>)=>x.inner;\n"
+                       "console.log(String(runEff()));"))
+         (rs-tail (cat "impl Clone for Fixed { fn clone(&self) -> Self { Fixed { val: self.val } } }\n"
+                       "impl Clone for Adder { fn clone(&self) -> Self { Adder { bias: self.bias } } }\n"
+                       "impl Clone for Mult { fn clone(&self) -> Self { Mult { fac: self.fac } } }\n"
+                       "impl<S: Clone> Clone for Wrap<S> { fn clone(&self) -> Self { Wrap { inner: self.inner.clone() } } }\n"
+                       "fn fixed_val(x: Fixed) -> i64 { x.val }\n"
+                       "fn adder_bias(x: Adder) -> i64 { x.bias }\n"
+                       "fn mult_fac(x: Mult) -> i64 { x.fac }\n"
+                       "fn wrap_inner<S>(x: Wrap<S>) -> S { x.inner }\n"
+                       "fn main() { println!(\"{}\", run_eff()); }\n"))
+         (go-with-acc (cat go "\nfunc fixedVal(x Fixed) int64 { return x.Val }\n"
+                           "func adderBias(x Adder) int64 { return x.Bias }\n"
+                           "func multFac(x Mult) int64 { return x.Fac }\n"
+                           "func wrapInner[S any](x Wrap[S]) S { return x.Inner }\n"))
+         (cpp-tail "#include <iostream>\nint main() { std::cout << run_eff() << \"\\n\"; return 0; }\n")
+         (ok-py (xar-st-run-py td "t18b-eff-py" py py-shim want))
+         (ok-js (xar-st-run-js td "t18b-eff-js" js js-shim want))
+         (ok-ts (xar-st-run-ts td "t18b-eff-ts" ts ts-shim want))
+         (ok-erl (xar-st-run-erl td "t18b-eff-erl" erl "alien_mod:run_eff()" want))
+         (ok-rs (xar-t18b-test-run-rust td "t18b_eff_rs" rs rs-tail want))
+         (ok-go (xar-t18b-test-run-go td "t18beff" go-with-acc "fmt.Println(runEff())" want))
+         (ok-cpp (xar-st-run-cpp-one td "t18b_eff_cpp" cpp cpp-tail want))
+         (ok-tsc (xar-t18b-test-check-tsc td "t18b_eff" ts))
+         (ok-sk (xar-t18b-test-check-sk td "t18b_eff" src sw kt))
+         (txt (xar-t18b-test-eff-text-ok py js ts rs go erl cpp sw kt))
+         (cmp (xar-t18b-test-check-compact src
+                (list "(trait (Store s !e)" "(impl (Store Adder !io)" "(impl (Store Mult (!io !fs))"
+                      "(impl (s !e :where (Store s !e)) (Store (Wrap s) !e)" "(def (lookup a !e :where (Store a !e))")
+                (list "(trait (store s !e)" "(impl (store adder !io)" "(impl (store mult (!io !fs))"
+                      "(impl (s !e :where (store s !e)) (store (wrap s) !e)" "(def (lookup a !e :where (store a !e))")))
+         (ok (and ok-py ok-js ok-ts ok-erl ok-rs ok-go ok-cpp ok-tsc ok-sk txt cmp)))
+    (xar-st-report "t18b-eff-traits" ok
+      (if ok
+        "effect-polymorphic traits (pure/!io/(!io !fs)/param :where/defaults) across all 10 targets + live py/js/ts/erl/rs/go/cpp ok"
+        (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("rs" ok-rs) ("go" ok-go) ("cpp" ok-cpp) ("tsc" ok-tsc) ("sk" ok-sk) ("txt" txt) ("cmp" cmp))))))
+
+;;; ============================================================================
+;;; Section 3: Object-Safe `dyn` Existentials, Supertraits & Assoc Types (10 Views)
+;;; ============================================================================
+
+;; Executable `dyn` fixture covering unary effect-polymorphic `dyn`, supertraits, defaults, and assoc types.
+(def- xar-t18b-test-dyn-src () -> str
+  (cat
+    "(struct Fixed (val i64))\n"
+    "(struct Bias (bias i64))\n"
+    "(struct Boxed (n i64))\n"
+    "(trait (Tagged s)\n"
+    "  (tag-id ((x s)) -> i64))\n"
+    "(trait (Source s !e) :super (Tagged s)\n"
+    "  (read-val ((x s) (k i64)) -> i64 !e)\n"
+    "  (def read-plus1 ((x s) (k i64)) -> i64 !e (+ (read-val x k) 1)))\n"
+    "(impl (Tagged Fixed) (def tag-id ((x Fixed)) -> i64 100))\n"
+    "(impl (Tagged Bias) (def tag-id ((x Bias)) -> i64 200))\n"
+    "(impl (Source Fixed) (def read-val ((x Fixed) (k i64)) -> i64 (Fixed-val x)))\n"
+    "(impl (Source Bias !fs) (def read-val ((x Bias) (k i64)) -> i64 !fs (+ (Bias-bias x) k)))\n"
+    "(def call-one ((d (dyn (Source !fs))) (k i64)) -> i64 !fs\n"
+    "  (+ (tag-id d) (read-val d k) (read-plus1 d k)))\n"
+    "(def sum-two ((a (dyn (Source !fs))) (b (dyn (Source !fs))) (k i64)) -> i64 !fs\n"
+    "  (+ (call-one a k) (call-one b k)))\n"
+    "(def sum-vec ((xs (vec (dyn (Source !fs)))) (k i64)) -> i64 !fs\n"
+    "  (+ (read-val (vec-ref xs 0) k) (read-val (vec-ref xs 1) k)))\n"
+    "(def run-vec () -> i64 !fs\n"
+    "  (sum-vec (vec (pack-dyn (Source !fs) (make-Fixed 10))\n"
+    "                (pack-dyn (Source !fs) (make-Bias 5))) 3))\n"
+    "(trait (Seq s !e)\n"
+    "  (:type Elem)\n"
+    "  (seq-head ((x s)) -> (Elem s) !e))\n"
+    "(impl (Seq Boxed !io)\n"
+    "  (:type Elem i64)\n"
+    "  (def seq-head ((x Boxed)) -> i64 !io (Boxed-n x)))\n"
+    "(def get-head ((d (dyn (Seq !io (= (Elem) i64))))) -> i64 !io (seq-head d))\n"
+    "(def run-dyn () -> i64 (!io !fs)\n"
+    "  (+ (sum-two (pack-dyn (Source !fs) (make-Fixed 10))\n"
+    "              (pack-dyn (Source !fs) (make-Bias 5)) 3)\n"
+    "     (get-head (pack-dyn (Seq !io (= (Elem) i64)) (make-Boxed 42)))))\n"))
+
+;; Check Section 10.2 spellings across all 9 non-compact views for `dyn` and `pack-dyn`.
+(def- xar-t18b-test-dyn-text-ok ((py str) (js str) (ts str) (rs str) (go str) (erl str) (cpp str) (sw str) (kt str)) -> bool
+  (and (xar-t18b-test-clean-p py) (xar-t18b-test-clean-p js) (xar-t18b-test-clean-p ts)
+       (xar-t18b-test-clean-p rs) (xar-t18b-test-clean-p go) (xar-t18b-test-clean-p erl)
+       (xar-t18b-test-clean-p cpp) (xar-t18b-test-clean-p sw) (xar-t18b-test-clean-p kt)
+       (xar-has-all py "d: Source" "class Source[S](Tagged[S], Protocol):" "make_fixed(10)")
+       (xar-has-all js "Source_fixed.readVal(__d, k)" "d.readVal(k)" "d.tagId()")
+       (xar-has-all ts "export interface SourceDyn" "export interface SeqDyn<Elem = unknown>" "d: SourceDyn" "d: SeqDyn<bigint>")
+       (xar-has-all rs "Box<dyn Source>" "Box::new(make_fixed(10)) as Box<dyn Source>" "Box<dyn Seq<Elem = i64>>" "fn read_val(&self, k: i64) -> i64")
+       (xar-has-all go "type Source interface {" "type SeqDyn[Elem any] interface {" "Source(makeFixed(10))" "d.readVal(k)")
+       (xar-has-all erl "{dyn, atom(), any()}" "{dyn, source_fixed," "{dyn, source_bias," "al_dyn_source_read_val(")
+       (xar-has-all cpp "struct SourceDyn {" "std::shared_ptr<SourceDyn>" "make_source_dyn(" "d->read_val(k)" "std::shared_ptr<SeqDyn<int64_t>>")
+       (xar-has-all sw "protocol Source: Tagged {" "any Source" "as any Source" "any Seq<Int64>" "d.readVal(k)")
+       (xar-has-all kt "interface Source : Tagged {" "d: Source" "as Source" "d: Seq<Long>" "d.readVal(k)")))
+
+;; Self-test: `dyn` existentials (unary, supertraits, defaults, assoc types) across all 10 targets + live execution.
+(def- xar-t18b-test-dyn-run (td) -> bool (!io !fs !exec)
+  (let* ((src (xar-t18b-test-dyn-src))
+         (py (xar-t18b-test-render src "py"))
+         (js (xar-t18b-test-render src "js"))
+         (ts (xar-t18b-test-render src "ts"))
+         (rs (xar-t18b-test-render src "rust"))
+         (go (xar-t18b-test-render src "go"))
+         (erl (xar-t18b-test-render src "erl"))
+         (cpp (xar-t18b-test-render src "cpp"))
+         (sw (xar-t18b-test-render src "swift"))
+         (kt (xar-t18b-test-render src "kotlin"))
+         ;; run-dyn: 380; run-vec: 10 + 8 = 18
+         (want-all "380|18")
+         (py-shim (cat "make_fixed = Fixed; fixed_val = lambda x: x.val\n"
+                       "make_bias = Bias; bias_bias = lambda x: x.bias\n"
+                       "make_boxed = Boxed; boxed_n = lambda x: x.n\n"
+                       "print(f\"{run_dyn()}|{run_vec()}\")"))
+         (js-shim (cat "const makeFixed=(val)=>new Fixed(val), fixedVal=x=>x.val;\n"
+                       "const makeBias=(bias)=>new Bias(bias), biasBias=x=>x.bias;\n"
+                       "const makeBoxed=(n)=>new Boxed(n), boxedN=x=>x.n;\n"
+                       "console.log(String(runDyn()) + '|' + String(runVec()));"))
+         (ts-shim (cat "const makeFixed=(val:bigint):Fixed=>({val}), fixedVal=(x:Fixed)=>x.val;\n"
+                       "const makeBias=(bias:bigint):Bias=>({bias}), biasBias=(x:Bias)=>x.bias;\n"
+                       "const makeBoxed=(n:bigint):Boxed=>({n}), boxedN=(x:Boxed)=>x.n;\n"
+                       "console.log(String(runDyn()) + '|' + String(runVec()));"))
+         (rs-tail (cat "fn fixed_val(x: Fixed) -> i64 { x.val }\n"
+                       "fn bias_bias(x: Bias) -> i64 { x.bias }\n"
+                       "fn boxed_n(x: Boxed) -> i64 { x.n }\n"
+                       "fn main() { println!(\"{}|{}\", run_dyn(), run_vec()); }\n"))
+         (go-with-acc (cat go "\nfunc fixedVal(x Fixed) int64 { return x.Val }\n"
+                           "func biasBias(x Bias) int64 { return x.Bias }\n"
+                           "func boxedN(x Boxed) int64 { return x.N }\n"))
+         (cpp-tail "#include <iostream>\nint main() { std::cout << run_dyn() << \"|\" << run_vec() << \"\\n\"; return 0; }\n")
+         (ok-py (xar-st-run-py td "t18b-dyn-py" py py-shim want-all))
+         (ok-js (xar-st-run-js td "t18b-dyn-js" js js-shim want-all))
+         (ok-ts (xar-st-run-ts td "t18b-dyn-ts" ts ts-shim want-all))
+         (ok-erl (xar-st-run-erl td "t18b-dyn-erl" erl "{alien_mod:run_dyn(), alien_mod:run_vec()}" "{380,18}"))
+         (ok-rs (xar-t18b-test-run-rust td "t18b_dyn_rs" rs rs-tail want-all))
+         (ok-go (xar-t18b-test-run-go td "t18bdyn" go-with-acc "fmt.Printf(\"%d|%d\\n\", runDyn(), runVec())" want-all))
+         (ok-cpp (xar-st-run-cpp-one td "t18b_dyn_cpp" cpp cpp-tail want-all))
+         (ok-tsc (xar-t18b-test-check-tsc td "t18b_dyn" ts))
+         (ok-sk (xar-t18b-test-check-sk td "t18b_dyn" src sw kt))
+         (txt (xar-t18b-test-dyn-text-ok py js ts rs go erl cpp sw kt))
+         (cmp (xar-t18b-test-check-compact src
+                (list "(dyn (Source !fs))" "(pack-dyn (Source !fs)" "(dyn (Seq !io (= (Elem) i64)))" "(pack-dyn (Seq !io (= (Elem) i64))")
+                (list "(dyn (source !fs))" "(pack-dyn (source !fs)" "(dyn (seq !io (= (elem) i64)))" "(pack-dyn (seq !io (= (elem) i64))")))
+         (ok (and ok-py ok-js ok-ts ok-erl ok-rs ok-go ok-cpp ok-tsc ok-sk txt cmp)))
+    (xar-st-report "t18b-dyn-existentials" ok
+      (if ok
+        "dyn existentials (unary/supertraits/defaults/assoc types) across all 10 targets + live py/js/ts/erl/rs/go/cpp ok"
+        (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("rs" ok-rs) ("go" ok-go) ("cpp" ok-cpp) ("tsc" ok-tsc) ("sk" ok-sk) ("txt" txt) ("cmp" cmp))))))
+
+;;; ============================================================================
+;;; Section 4: Fail-Closed Diagnostics (Object Safety, Assoc, `!dyn`, Unlowerable)
+;;; ============================================================================
+
+;; Assert that rendering `src` fails closed with an error containing `needle` for every language in `langs`.
+(def- xar-t18b-test-raises-all ((src str) langs (needle str)) -> bool !try
+  (if (null langs)
+    t
+    (bind (ok msg) (xar-t18b-test-try-render src (car langs))
+      (if (and (not ok) (xar-str-contains-p msg needle))
+        (xar-t18b-test-raises-all src (cdr langs) needle)
+        nil))))
+
+;; Self-test: fail-closed diagnostics for non-object-safe traits, unbound assoc types, `!dyn`, and unlowerable `pack-dyn`.
+(def- xar-t18b-test-diag-run () -> bool (!io !try)
+  (let* ((all9 (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin"))
+         (o1-src "(trait (Conv a b) (conv ((x a)) -> b))\n(def f ((d (dyn Conv))) -> i64 0)\n")
+         (o2-src "(trait (BadRecv s) (m ((k i64) (x s)) -> i64))\n(def f ((d (dyn BadRecv))) -> i64 0)\n")
+         (o3-src "(trait (Store s !e) (put-s ((x s) (k str)) -> s !e))\n(def f ((d (dyn (Store !io)))) -> i64 0)\n")
+         (assoc-src "(trait (Seq s) (:type Elem) (hd ((x s)) -> (Elem s)))\n(def f ((d (dyn Seq))) -> i64 0)\n")
+         (bdyn-src "(trait (Src s !e) (rd ((x s)) -> i64 !e))\n(def f ((d (dyn (Src !dyn)))) -> i64 0)\n")
+         (unk-pack-src "(trait (Seq s) (:type Elem) (hd ((x s)) -> (Elem s)))\n(def f (x) -> (dyn (Seq (= (Elem) i64))) (pack-dyn (Seq (= (Elem) i64)) x))\n")
+         (pimpl-src "(trait (Conv a b !e) (conv ((x a)) -> b !e))\n(impl (a b !e :where (Conv a b !e)) (Conv (list a) (list b) !e) (def conv ((x (list a))) -> (list b) !e x))\n")
+         (go-dep-src "(struct (Wrap s) (inner s))\n(trait (Put s !e) (put-v ((x s) (k i64)) -> s !e))\n(impl (s !e :where (Put s !e)) (Put (Wrap s) !e) (def put-v ((x (Wrap s)) (k i64)) -> (Wrap s) !e x))\n")
+         (go-pattern-src "(struct (Wrap s) (inner s))\n(trait (Read s !e) (rd ((x s)) -> i64 !e))\n(impl (s !e :where (Read s !e)) (Read (Wrap (list s)) !e) (def rd ((x (Wrap (list s)))) -> i64 !e 0))\n")
+         (ok-o1 (xar-t18b-test-raises-all o1-src all9 "not object safe"))
+         (ok-o2 (xar-t18b-test-raises-all o2-src all9 "not object safe"))
+         (ok-o3 (xar-t18b-test-raises-all o3-src all9 "not object safe"))
+         (ok-o3-cmp (bind (ok _o) (xar-t18b-test-try-render o3-src "compact") ok))
+         (ok-assoc (xar-t18b-test-raises-all assoc-src all9 "must bind associated type"))
+         (ok-bdyn (xar-t18b-test-raises-all bdyn-src all9 "!dyn is not a valid effect argument"))
+         (ok-unk (xar-t18b-test-raises-all unk-pack-src (list "py" "js" "ts" "go" "erl") "requires a statically known receiver type"))
+         (ok-pimpl (xar-t18b-test-raises-all pimpl-src all9 "non-unary :where constraint"))
+         (ok-godep (and (xar-t18b-test-raises-all go-dep-src (list "go") "parameterized generic struct impl")
+                        (xar-t18b-test-raises-all go-pattern-src (list "go") "parameterized generic struct impl")))
+         (ok (and ok-o1 ok-o2 ok-o3 ok-o3-cmp ok-assoc ok-bdyn ok-unk ok-pimpl ok-godep)))
+    (xar-st-report "t18b-diagnostics" ok
+      (if ok
+        "object safety (O1/O2/O3, compact kept), unbound assoc, !dyn, untyped assoc pack-dyn, non-unary impl :where, and Go generic-struct Self-returning impl fail closed"
+        (xar-st-m-flags ("o1" ok-o1) ("o2" ok-o2) ("o3" ok-o3) ("o3-cmp" ok-o3-cmp) ("assoc" ok-assoc) ("bdyn" ok-bdyn) ("unk" ok-unk) ("pimpl" ok-pimpl) ("godep" ok-godep))))))
+
+;; Run all Wave-T18B renderer self-tests.
+(def xar-t18b-test-run (td) -> bool (!io !fs !exec !try)
+  (let* ((ok1 (xar-t18b-test-eff-run td))
+         (ok2 (xar-t18b-test-dyn-run td))
+         (ok3 (xar-t18b-test-diag-run)))
+    (and ok1 ok2 ok3)))

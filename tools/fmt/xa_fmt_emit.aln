@@ -210,7 +210,7 @@
            (need-nl (or (fx< cur-col 0) (not (null tr))))
            (icol (if need-nl (fx+ col 2) (fx+ cur-col 1)))
            (pfx (if need-nl (cat "\n" (xaf-emit-triv tr icol nil) (xaf-spaces icol)) " "))
-           (bs (xaf-emit-item-body src it icol))
+           (bs (xaf-t18b-emit-trait-hdr-item src it icol))
            (next-col (if (or (fx> (len eol) 0) (xaf-has-nl bs)) -1 (fx+ icol (len bs)))))
       (xaf-emit-trait-hdr-rest src (cdr items) col next-col (cons (cat pfx bs) acc)))))
 
@@ -221,7 +221,7 @@
     (let* ((a0 (car hdr))
            (hdr-s (if (null (xaf-item-triv a0))
                     (let* ((a0-col (+ col (len hn) 2))
-                           (a0-s (xaf-emit-item-body src a0 a0-col))
+                           (a0-s (xaf-t18b-emit-trait-hdr-item src a0 a0-col))
                            (end-col (if (or (fx> (len (xaf-item-eol a0)) 0) (xaf-has-nl a0-s))
                                       -1
                                       (fx+ a0-col (len a0-s)))))

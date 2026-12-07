@@ -1991,7 +1991,7 @@ function xaXaoChkIfitems(xs) {
                                         (al_equal(mh, "__xa_tgen_none") ? xaTgxValidNoneP(m) : null),
                                         () => al_or(
                                           (al_truthy(xaTrxuMetaP(m)) ? xaTrxuValidMetaP(m) : null),
-                                          () => (al_equal(mh, "__xa_xif_feat") && al_equal(tail(m), ["t15"]))
+                                          () => (al_equal(mh, "__xa_xif_feat") && (al_equal(tail(m), ["t15"]) || al_equal(tail(m), ["t18"])))
                                         )
                                       )
                                     )
@@ -2079,6 +2079,7 @@ function xaXaoUnpackExtforms(extforms) {
   } else if ((pairp(tail(extforms)) && (tail(tail(extforms)) === null))) {
     const _ok1 = xaXaoChkExtalist(head(extforms));
     const _ok2 = xaXaoChkIfitems(head(tail(extforms)));
+    const _t18 = xaTrefChkItemsT18(head(tail(extforms)), null, null);
     return cons(head(extforms), head(tail(extforms)));
   } else {
     throw new Error("Malformed XAO extforms: unexpected trailing forms");

@@ -527,7 +527,9 @@ function xaMtySingClashP(as, bs, subst) {
 
 /** Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`. */
 function xaMtyTmMayP(tm, m, cls, cx) {
-  if ((tm === null)) {
+  if (al_truthy(xaTrdynMtyOpaqueP(tm, m))) {
+    return xaMtyErr(cx, ("dyn values are opaque; call a trait method of " + xaTrdynMtyTrait(m)));
+  } else if ((tm === null)) {
     return true;
   } else if (al_equal(cls, "ANY")) {
     return true;

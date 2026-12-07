@@ -644,7 +644,7 @@ function xaTrHasBangLoop(stk) {
     if ((x === null)) {
       return xaTrHasBangLoop(rem);
     } else if (symbolp(x)) {
-      if (al_truthy(xaSymBangP(x))) {
+      if ((al_truthy(xaSymBangP(x)) && (xaTrefEfftokP(x) === null))) {
         return true;
       } else {
         return xaTrHasBangLoop(rem);
@@ -1262,11 +1262,7 @@ function xaTrAddTrait1(f, ctx) {
       ? true
       : (() => { throw new Error(("Trait error: trait " + (disp + " expects exactly 1 type parameter"))); })()
   );
-  const _eff = (
-    al_truthy(xaSymBangP(head(tps)))
-      ? (() => { throw new Error(("Trait error: effect parameters are not supported in the header of trait " + disp)); })()
-      : true
-  );
+  const _eff = ((xaSymBangP(head(tps)) === null) ? true : (al_truthy(xaTrefEvarName(head(tps))) ? (() => { throw new Error(("Trait error: trait " + (disp + " expects at least 1 type parameter"))); })() : (() => { throw new Error(("Trait error: invalid effect parameter " + (al_str(head(tps)) + (" in the header of trait " + disp)))); })()));
   const tpraw = al_str(head(tps));
   const tp = stringDowncase(tpraw);
   const _tpok = (
@@ -1296,6 +1292,7 @@ function xaTrAddTrait1(f, ctx) {
   );
   const recs = xaTrExpRecs(xaTrParseMethods(ms, disp, tp, ctx, null, null), tp, ctx, null);
   const _mm = xaTrChkMethodMods(recs, xaTrNameMod(low), disp);
+  const _ef = xaTrefChkTrait(recs, null, disp);
   const ctx1 = xaAvlPut(("t:" + low), [disp, tp, recs, supers], ctx);
   return xaTrAddMethods(recs, low, ctx1);
 }
@@ -1549,7 +1546,7 @@ function xaTrLowerMethod(d, trec, tlow, tdisp, tycomp, tydisp, tysym, hps, seen,
       : (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must return " + xaTrTyShow(want))))))))); })()
   );
   const _ef = (
-    al_truthy(xaTrEffSameP(xaTrNormEffs(hascap, rawcap), nth(4n, mrec)))
+    al_truthy(xaTrefSetEqP(xaTrefNorm((al_truthy(hascap) ? rawcap : null), null), xaTrefNorm(nth(4n, mrec), null)))
       ? true
       : (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + " declares effects that differ from the trait"))))))); })()
   );
@@ -2029,8 +2026,13 @@ function xaTrLowerPimpl(f, ctx) {
       : true
   );
   const trec = tail(trhit);
-  const tps = xaTrPimplTps(tpsraw, tdisp, null, null);
-  const _ct = xaTrChkPimplTps(tps, tdisp, ctx);
+  const psplit = xaTrefPimplSplit(tpsraw, tdisp, null, null, null);
+  const tps0 = xaTrPimplTps(head(psplit), tdisp, null, null);
+  const _ct = xaTrChkPimplTps(tps0, tdisp, ctx);
+  const _cs = xaTrefChkShorthand(tps0, ("impl of trait " + tdisp), ctx);
+  const wcons = xaTrefWcons(nth(2n, psplit), nth(1n, psplit), ("impl of trait " + tdisp), ctx, null);
+  const _dt = xaTrefChkDetermined(nth(1n, psplit), wcons, tdisp);
+  const tps = xaTrefMergeIvars(tps0, wcons, null);
   const tysym = nth(1n, hdr);
   const tydisp = xaTrTyShow(tysym);
   const _tc = (
@@ -2056,7 +2058,7 @@ function xaTrLowerPimpl(f, ctx) {
       ? (() => { throw new Error(("Impl error: overlapping impls of trait " + (tdisp + (" for " + (tydisp + " and for an earlier target of the same constructor"))))); })()
       : true
   );
-  const hps = xaTrPimplHps(tps, null);
+  const hps = xaTrefPimplHps(xaTrPimplHps(tps0, null), nth(1n, psplit), nth(2n, psplit));
   const hcomp = xaTrZenc(chead);
   const ds = tail(tail(tail(f)));
   const _d0 = (
@@ -2277,6 +2279,8 @@ function xaTrNeedsLoop(forms) {
         al_truthy(xaTrCparamHdrP(nth(1n, f))))) {
         return true;
       } else if ((!(xaTrFirstReserved(xaTrBinderNames(f)) === null))) {
+        return true;
+      } else if (al_truthy(xaTrdynNeedsP([f], 0n))) {
         return true;
       } else {
         return xaTrNeedsLoop(tail(forms));
@@ -2543,7 +2547,10 @@ function xaTrChkSupers(notes, ctx) {
 function xaTrPassA(forms, seedctx) {
   const _rsv = xaTrChkReserved(forms);
   const ctx0 = xaTrAliasEnv(forms, seedctx);
-  const r = xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), null);
+  const r = xaTrdynPassA(
+    forms,
+    xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), null)
+  );
   const _sup = xaTrChkSupers(xaTrImplNotes(tail(r)), tail(r));
   const _msup = xaTrmpChkSupers(xaTrmpNotes(tail(r)), tail(r));
   return xaTrxuPassAPost(forms, r);

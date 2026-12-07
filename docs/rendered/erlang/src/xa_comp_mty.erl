@@ -537,39 +537,42 @@ xa_mty_sing_clash_p(As, Bs, Subst) ->
 
 %% Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`.
 xa_mty_tm_may_p(Tm, M, Cls, Cx) ->
-    case (Tm =:= nil orelse Tm =:= []) of
-        true -> true;
-        false -> case (Cls =:= "ANY") of
+    case al_truthy(xa_trdyn_mty_opaque_p(Tm, M)) of
+        true -> xa_mty_err(Cx, ("dyn values are opaque; call a trait method of " ++ xa_trdyn_mty_trait(M)));
+        false -> case (Tm =:= nil orelse Tm =:= []) of
             true -> true;
-            false -> case is_list(Tm) of
-                true -> xa_mty_str_may_p(Tm, M, Cls, Cx);
-                false -> case ((is_list(Tm) andalso Tm =/= []) andalso (al_car(Tm) =:= "g")) of
-                    true -> Nm = al_nth(1, Tm),
-                    case al_truthy(xa_gtrec_name_p(Nm)) of
-                        true -> ((Cls =:= "MAP") orelse ((Cls =:= "R") andalso al_null(xa_mty_recs_disjoint_p(Tm, M, Cx))));
-                        false -> case (Nm =:= "list") of
-                            true -> xa_str_in(Cls, "NIL", "PAIR");
-                            false -> case (Nm =:= "pair") of
-                                true -> (Cls =:= "PAIR");
-                                false -> case al_truthy(xa_str_in(Nm, "vec", "tuple")) of
-                                    true -> xa_mty_vecp_cls_p(Cls);
-                                    false -> case (Nm =:= "pvec") of
-                                        true -> (Cls =:= "PVEC");
-                                        false -> case (Nm =:= "map") of
-                                            true -> xa_str_in(Cls, "MAP", "R");
-                                            false -> case al_truthy(xa_str_in(Nm, "pid", "future")) of
-                                                true -> (Cls =:= ("K:" ++ Nm));
-                                                false -> xa_mty_nom_may_p(Nm, M, Cls, Cx)
+            false -> case (Cls =:= "ANY") of
+                true -> true;
+                false -> case is_list(Tm) of
+                    true -> xa_mty_str_may_p(Tm, M, Cls, Cx);
+                    false -> case ((is_list(Tm) andalso Tm =/= []) andalso (al_car(Tm) =:= "g")) of
+                        true -> Nm = al_nth(1, Tm),
+                        case al_truthy(xa_gtrec_name_p(Nm)) of
+                            true -> ((Cls =:= "MAP") orelse ((Cls =:= "R") andalso al_null(xa_mty_recs_disjoint_p(Tm, M, Cx))));
+                            false -> case (Nm =:= "list") of
+                                true -> xa_str_in(Cls, "NIL", "PAIR");
+                                false -> case (Nm =:= "pair") of
+                                    true -> (Cls =:= "PAIR");
+                                    false -> case al_truthy(xa_str_in(Nm, "vec", "tuple")) of
+                                        true -> xa_mty_vecp_cls_p(Cls);
+                                        false -> case (Nm =:= "pvec") of
+                                            true -> (Cls =:= "PVEC");
+                                            false -> case (Nm =:= "map") of
+                                                true -> xa_str_in(Cls, "MAP", "R");
+                                                false -> case al_truthy(xa_str_in(Nm, "pid", "future")) of
+                                                    true -> (Cls =:= ("K:" ++ Nm));
+                                                    false -> xa_mty_nom_may_p(Nm, M, Cls, Cx)
+                                                end
                                             end
                                         end
                                     end
                                 end
                             end
+                        end;
+                        false -> case ((is_list(Tm) andalso Tm =/= []) andalso (al_car(Tm) =:= "fn")) of
+                            true -> (Cls =:= "K:fn");
+                            false -> true
                         end
-                    end;
-                    false -> case ((is_list(Tm) andalso Tm =/= []) andalso (al_car(Tm) =:= "fn")) of
-                        true -> (Cls =:= "K:fn");
-                        false -> true
                     end
                 end
             end

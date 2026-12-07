@@ -474,6 +474,8 @@ export function xarCompactExprCtx(expr: unknown, bound: unknown, stbl: unknown, 
         );
       } else if ((al_equal(hn, "recv-match") && pairp(args))) {
         return cons(sym("recv-match"), xarCompactRecvClausesCtx(args, bound, stbl, modCtx, null));
+      } else if ((al_equal(hn, "pack-dyn") && pairp(args) && pairp(tail(args)))) {
+        return cons(hd, cons(head(args), xarCompactExprListCtx(tail(args), bound, stbl, modCtx, null)));
       } else if (al_truthy(xarStrEq2(hn, "with-arena", "->>"))) {
         return cons(hd, xarCompactExprListCtx(args, bound, stbl, modCtx, null));
       } else if ((al_equal(hn, "make-map") && (args === null))) {
@@ -878,7 +880,11 @@ export function xarFmtCompactDefun(hn: unknown, node: unknown, col: unknown): un
   const rest1 = (al_truthy(hasRet) ? tail(tail(rest)) : rest);
   const hasCap = (
     pairp(rest1)
-      ? (al_truthy(xarCapSpecValidEvP(head(rest1), evset)) ? pairp(tail(rest1)) : null)
+      ? (
+        al_truthy(al_or(xarCapSpecValidEvP(head(rest1), evset), () => xarT18bEffArgP(head(rest1))))
+          ? pairp(tail(rest1))
+          : null
+      )
       : null
   );
   const hdr = (al_truthy(hasCap) ? (hdr1 + " " + xarFmtCompactFlat(head(rest1))) : hdr1);
@@ -1526,12 +1532,12 @@ export function xarCsPushOpen(stk: unknown, pending: unknown): unknown {
     const child = (((!(pending === null)) && (nfq > 0n)) ? [sym("raw"), 0n, 1n, fbound, null, null, 0n] : (((pending === null) && al_eq(fk, sym("params"))) ? [sym("param-pair"), 0n, 1n, fbound, fextra, null, 0n] : (((pending === null) && (al_eq(fk, sym("bnds")) || al_eq(fk, sym("bnds-star")))) ? [sym("bnd"), 0n, 0n, fbound, fextra, null, 0n] : (((pending === null) && al_eq(fk, sym("bnd")) && (fidx === 0n)) ? [sym("param-pair"), 0n, 1n, fbound, fextra, null, 0n] : (((pending === null) &&
       al_eq(fk, sym("pat")) &&
       (!(al_eq(fctx, sym("no-bind")))) &&
-      (fidx >= 1n)) ? [sym("pat"), 0n, 1n, fbound, fextra, null, 0n] : ((nfq > 0n) ? [sym("raw"), 0n, 1n, fbound, null, null, 0n] : ((nqq > 0n) ? [sym("expr"), 0n, 0n, fbound, null, null, nqq] : ((al_eq(fk, sym("defun")) && (fidx === 1n)) ? [sym("raw"), 0n, 1n, fbound, null, null, 0n] : (((al_eq(fk, sym("defun")) && (fidx === 2n)) ||
+      (fidx >= 1n)) ? [sym("pat"), 0n, 1n, fbound, fextra, null, 0n] : ((nfq > 0n) ? [sym("raw"), 0n, 1n, fbound, null, null, 0n] : ((nqq > 0n) ? [sym("expr"), 0n, 0n, fbound, null, null, nqq] : ((al_eq(fk, sym("defun")) && (fidx === 1n)) ? [sym("raw"), 0n, 1n, fbound, null, null, 0n] : ((al_eq(fk, sym("pack-dyn")) && (fidx === 1n)) ? [sym("raw"), 0n, 1n, fbound, null, null, 0n] : (((al_eq(fk, sym("defun")) && (fidx === 2n)) ||
       (al_eq(fk, sym("lambda")) && (fidx === 1n)) ||
       (al_eq(fk, sym("bind")) && (fidx === 1n))) ? [sym("params"), 0n, 1n, fbound, fbound, null, 0n] : (((al_eq(fk, sym("defun")) || al_eq(fk, sym("lambda"))) && al_eq(fctx, sym("ret-ty"))) ? [sym("raw"), 0n, 1n, fbound, null, null, 0n] : (((al_eq(fk, sym("let")) || al_eq(fk, sym("par-let"))) && (fidx === 1n)) ? [sym("bnds"), 0n, 1n, fbound, fbound, null, 0n] : ((al_eq(fk, sym("let*")) && (fidx === 1n)) ? [sym("bnds-star"), 0n, 1n, fbound, fbound, null, 0n] : ((al_eq(fk, sym("case")) && (fidx >= 2n)) ? [sym("case-cl"), 0n, 0n, fbound, null, null, 0n] : ((al_eq(fk, sym("case-cl")) && (fidx === 0n)) ? [sym("raw"), 0n, 1n, fbound, null, null, 0n] : ((al_eq(fk, sym("match")) && (fidx >= 2n)) ? [sym("match-cl"), 0n, 0n, fbound, null, null, 0n] : ((al_eq(fk, sym("recv-match")) && (fidx >= 1n)) ? [sym("match-cl"), 0n, 0n, fbound, null, null, 0n] : ((al_eq(fk, sym("match-cl")) && (fidx === 0n)) ? [sym("pat"), 0n, 1n, fbound, fbound, null, 0n] : (() => {
       const ebound = ((al_eq(fk, sym("bind")) && (fidx >= 3n)) ? fextra : fbound);
       return [sym("expr"), 0n, 0n, ebound, null, null, 0n];
-    })())))))))))))))))));
+    })()))))))))))))))))));
     return cons(child, stk);
   }
 }
@@ -1647,6 +1653,8 @@ export function xarCsHandleAtom(src: unknown, i: unknown, end: unknown, n: unkno
         const isBar = xarCsBarTokP(src, i, end);
         if (al_truthy(xarPjtrMStrIn(hn, "quote", "export", "import", ":type"))) {
           return [cons([fk, 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
+        } else if (al_equal(hn, "pack-dyn")) {
+          return [cons([sym("pack-dyn"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
         } else if (al_equal(hn, "quasiquote")) {
           return [cons([sym("qq"), 1n, 0n, fbound, fextra, null, 1n], rem), spanStart, out];
         } else if (al_equal(hn, "make-map")) {

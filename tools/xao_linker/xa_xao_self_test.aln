@@ -274,7 +274,8 @@
       (xal-run-self-test-t14-tgen)
       (xal-run-self-test-t15)
       (xal-st-ref-marks)
-      (xal-run-self-test-xu)))
+      (xal-run-self-test-xu)
+      (xal-run-self-test-t18)))
 
 ;; Wave-T18D: slot 5 of `__xa_type_meta` carries a refined alias's predicate (`(refine (b pred ...) ...)`) or a refined
 ;; container alias's raw target (`(ctr T)`); the linker accepts exactly those shapes and the legacy `t` marker, and
@@ -399,6 +400,8 @@
      "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record")
     ((not (xal-xif-valid-meta-p "(__xa_xif_feat \"t15\")"))
      "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker")
+    ((not (xal-xif-valid-meta-p "(__xa_xif_feat \"t18\")"))
+     "Self-test failed: xal-xif-valid-meta-p rejected the t18 feature marker")
     ((xal-xif-valid-meta-p "(__xa_xif_feat \"t99\")")
      "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker")
     ((not (null (xal-xif-meta-dup-key "(__xa_xif_feat \"t15\")")))

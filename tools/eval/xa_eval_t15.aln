@@ -44,7 +44,7 @@
          (low (string-downcase raw))
          (base (cdr (xae-split-mod-prefix low))))
     (cond
-      ((or (equal base "record") (xae-t15-kw-sym-p base))
+      ((or (equal base "record") (equal base "dyn") (xae-t15-kw-sym-p base))
        (xae-raise (cat errpfx ": invalid type name " raw)))
       (t t))))
 
@@ -92,14 +92,10 @@
 (def xae-t15-merge-unary-wcons (wcons tpset cns)
   (if (not (pairp wcons))
     cns
-    (let ((w (car wcons)))
-      (if (and (eq (at w 0) 'trait) (pairp (at w 2)) (null (cdr (at w 2)))
-               (symbolp (car (at w 2))) (not (null (car (at w 2))))
-               (has tpset (string-downcase (str (car (at w 2))))))
-        (let ((tp (string-downcase (str (car (at w 2)))))
-              (tr (at w 1)))
-          (xae-t15-merge-unary-wcons (cdr wcons) tpset (xae-t15-add-cns-trait tp tr cns)))
-        (xae-t15-merge-unary-wcons (cdr wcons) tpset cns)))))
+    (let* ((w (car wcons))
+           (tp (xae-t18b-unary-wcon-tp w tpset)))
+      (xae-t15-merge-unary-wcons (cdr wcons) tpset
+        (if (null tp) cns (xae-t15-add-cns-trait tp (at w 1) cns))))))
 
 ;; Adds trait `tr` to `tp`'s constraint list inside `cns`.
 (def- xae-t15-add-cns-trait ((tp str) (tr str) cns)
@@ -457,7 +453,7 @@
 ;; qualifies both bare `Elem` and `(Elem c)` projections to `m/Elem` inside and outside the module.
 (def xae-t15-mod-add-trait-assocs (f typmap)
   (let* ((hdr (if (pairp (cdr f)) (cadr f) nil))
-         (ar (if (and (pairp hdr) (xae-proper-list-p hdr)) (fx- (xae-proper-list-len-loop hdr 0) 1) 1))
+         (ar (if (and (pairp hdr) (xae-proper-list-p hdr)) (xae-t18b-hdr-tp-count (cdr hdr)) 1))
          (items (if (pairp (cdr f)) (xae-trait-body-items (cddr f)) nil)))
     (xae-t15-mod-add-assocs-loop items ar typmap)))
 
@@ -587,7 +583,7 @@
       (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait")
                (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
         (let* ((tname (string-downcase (str (car (cadr f)))))
-               (ar (fx- (xae-proper-list-len-loop (cadr f) 0) 1))
+               (ar (xae-t18b-hdr-tp-count (cdr (cadr f))))
                (items (xae-trait-body-items (cddr f))))
           (xae-t15-prescan-assocs (cdr forms) (xae-t15-prescan-trait-assocs items tname ar smap)))
         (xae-t15-prescan-assocs (cdr forms) smap)))))
@@ -871,6 +867,7 @@
            (xae-raise (cat "Trait error: method " mlow " of trait " tname " may not name a parameter result")))
           (t
            (let* ((_rn (xae-chk-reserved-name (sym mlow)))
+                  (_ef (xae-t18b-chk-method-eff eff (map) mlow tname))
                   (params (xae-t15-expand-params-assoc params0 amap tps nil))
                   (ret (xae-t15-expand-bare-assoc ret0 amap tps))
                   (_pc (xae-trait-chk-params params mlow tname smap tpset))
@@ -1224,7 +1221,7 @@
                           (xae-opt-pts (xae-params-ptypes params-raw btp smap))
                           (if has-ret (xae-ret-marker rawret btp smap) nil)
                           (at pinfo 2)
-                          (xae-caps-of-def after1 (map) nil (or has-ret (xae-caps-typed-params-p params-raw)) params-raw)))
+                          (xae-caps-of-def after1 (map) nil (or has-ret (xae-caps-typed-params-p params-raw)) params-raw nil)))
                    (ng (xae-env-define-global (xae-impl-fn-sym tname key mnm) clo genv)))
               (xae-t15-install-impl-defs (cdr dfs) trec tname key btp abinds ng (put tbl (sym mnm) t)))))))))
 
@@ -1492,7 +1489,7 @@
       (cond
         ((and (equal h "trait") (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
          (let* ((tnm (string-downcase (str (car (cadr f)))))
-                (tps (xae-t15-syms-low (cdr (cadr f)) nil))
+                (tps (xae-t18b-strip-eff-syms (cdr (cadr f))))
                 (body (cddr f))
                 (has-sup (and (pairp body) (xae-super-kw-p (car body)) (pairp (cdr body))))
                 (sup-es (if has-sup (xae-super-spec-entries (cadr body)) nil))
@@ -1505,14 +1502,8 @@
         ((and (equal h "impl") (pairp (cdr f)))
          (let ((ni (xae-t15-scan-impl-rec (xae-t15r-chk-rec-targets (cdr f) smap) smap impls)))
            (xae-t15-collect-loop (cdr forms) smap traits ni methods fsigs)))
-        ((and (or (equal h "struct") (equal h "defstruct")) (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
-         (let* ((sn (string-downcase (str (cadr f))))
-                (mp (xae-split-mod-prefix sn))
-                (mk (cat (car mp) "make-" (cdr mp))))
-           (xae-t15-collect-loop (cdr forms) (xae-t15r-reg-struct f (put smap (sym (cat "__t15_ctor:" mk)) (sym sn)))
-             traits impls methods fsigs)))
-        ((and (or (equal h "struct") (equal h "defstruct")) (pairp (cdr f)) (pairp (cadr f)))
-         (xae-t15-collect-loop (cdr forms) (xae-t15r-reg-struct f smap) traits impls methods fsigs))
+        ((and (or (equal h "struct") (equal h "defstruct")) (pairp (cdr f)))
+         (xae-t15-collect-loop (cdr forms) (xae-t15r-reg-struct f (xae-t18b-reg-struct-ctor f smap)) traits impls methods fsigs))
         ((and (equal h "data") (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
          (let* ((dn (string-downcase (str (cadr f))))
                 (smap2 (xae-t15-reg-data-ctors (cddr f) dn smap)))
@@ -1600,7 +1591,7 @@
     (if (not (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))))
       impls
       (let* ((tnm (string-downcase (str (car hdr))))
-             (targs (cdr hdr))
+             (targs (xae-t18b-strip-eff-args (cdr hdr)))
              (abinds (xae-t15-scan-assoc-binds items (map)))
              (key (xae-t15-raw-impl-key targs itpset nil))
              (old (get-or impls tnm nil)))
@@ -1865,7 +1856,7 @@
          (has-ret (xae-return-arrow-p after))
          (want (if has-ret (xae-t15-static-ty (cadr after) smap tpset) nil))
          (after1 (if has-ret (cddr after) after))
-         (rem (xae-split-defun-cap after1 (at hinfo 4)))
+         (rem (if (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))) (cdr after1) after1))
          (cinfo (xae-split-contracts-loop rem nil nil nil))
          (body (at cinfo 3)))
     (let ((bty (xae-t15-rec-seq-ty body env0 want ctx)))
@@ -1941,6 +1932,7 @@
            (args (cdr e)))
        (cond
          ((equal h "quote") "sym")
+         ((equal h "pack-dyn") (progn (if (and (pairp args) (pairp (cdr args))) (xae-t15-rec-expr-ty (cadr args) env nil ctx) 'any) 'any))
          ((or (equal h "quasiquote") (equal h "__xa_vec_lit")) 'any)
          ((equal h "map")
           (let ((lt (xae-t15-infer-map-lit args env want ctx)))
@@ -2664,7 +2656,7 @@
                             (xae-format-sexp got-ty) ", but " fnm " requires " (xae-format-sexp want-ty)))
             (xae-t15-chk-where-call (cdr wcons) binds fnm ctx)))
         (let* ((tnm (at c 1))
-               (cargs (xae-t15-subst-proj-list (at c 2) binds ctx 0 nil))
+               (cargs (xae-t15-subst-proj-list (xae-t18b-strip-eff-args (at c 2)) binds ctx 0 nil))
                (hit (xae-t15-select-impl tnm cargs ctx)))
           (if (null hit)
             (xae-raise (cat "Type error: types " (xae-format-sexp cargs) " do not implement trait " tnm))
@@ -2876,6 +2868,8 @@
            (w (xae-t15-unwrap-opt-want want)))
       (cond
         ((or (equal h "quote") (equal h "quasiquote") (equal h "__xa_vec_lit")) e)
+        ((and (equal h "pack-dyn") (pairp args) (pairp (cdr args)))
+         (list (car e) (car args) (xae-t15-stamp-expr (cadr args) env nil scope ctx)))
         ((or (equal h "let") (equal h "let*") (equal h "par-let"))
          (if (pairp args)
            (bind (nb env2) (xae-t15-stamp-let-bnds (car args) env env (equal h "let*") scope ctx nil)

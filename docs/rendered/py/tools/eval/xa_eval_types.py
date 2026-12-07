@@ -131,6 +131,8 @@ def xae_alias_refs_loop(texpr, tpset: XaeStrSet, smap: XaeSymMap, acc: XaeStrLis
                 return cons(s, acc)
     elif al_truthy(xae_t12_quote_type_p(texpr)):
         return acc
+    elif al_truthy(xae_t18b_dyn_form_p(texpr)):
+        return xae_t18b_alias_refs_dyn(texpr, tpset, smap, acc)
     elif al_truthy(xae_t15_record_form_p(texpr)):
         return xae_t15_alias_refs_record(texpr, tpset, smap, acc)
     elif al_truthy(xae_t12_refine_p(texpr, smap, tpset)):
@@ -373,6 +375,8 @@ def xae_validate_type_expr(texpr, smap, tpset, effset, intarg, allow_val):
                     return xae_raise("Type error: invalid struct type specifier")
                 else:
                     return True
+            elif al_equal(s, "dyn"):
+                return xae_t18b_validate_dyn_type(args, smap, tpset, effset)
             elif (al_equal(s, "fn") or al_equal(s, "function")):
                 if (((not al_num_eq(n, 2)) and (not al_num_eq(n, 3))) or
                     (xae_proper_list_len_loop(head(args), 0) < 0)):
@@ -629,6 +633,8 @@ def xae_expand_type_in(texpr, smap, tpset, submap, visiting, budget):
                     return (([hd, et] if symbolp(et) else et), al_wrap((1 + esz)), b1)
                 else:
                     return (texpr, 1, b0)
+            elif al_equal(hs, "dyn"):
+                return xae_t18b_expand_dyn_in(texpr, smap, tpset, submap, visiting, b0)
             elif al_truthy(xae_eff_arg_shape_p(hd)):
                 se = xae_subst_eff_elems(texpr, submap, None)
                 sz = (al_wrap((1 + xae_proper_list_len_loop(se, 0))) if pairp(se) else 1)
@@ -893,6 +899,8 @@ def xae_validate_expr_types(expr, smap, tpset, effset):
                 return xae_t18_validate_some_types(hn, args, smap, tpset, effset)
             elif (al_equal(hn, "if-match") or al_equal(hn, "when-match")):
                 return xae_t18_validate_ifmatch_types(hn, args, smap, tpset, effset)
+            elif al_equal(hn, "pack-dyn"):
+                return xae_t18b_validate_pack_dyn_expr(args, smap, tpset, effset)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
@@ -1020,6 +1028,8 @@ def xae_type_expr_p(expr, smap, tpset):
             return (xae_type_expr_list_p(args, smap, tpset) if (n >= 1) else None)
         elif al_equal(s, "struct"):
             return (xae_type_expr_p(head(args), smap, tpset) if al_num_eq(n, 1) else None)
+        elif al_equal(s, "dyn"):
+            return xae_t18b_dyn_type_expr_p(args, smap, tpset)
         elif (al_equal(s, "fn") or al_equal(s, "function")):
             return (
                 (
@@ -1810,6 +1820,8 @@ def xae_norm_type(typ0, tpset, smap):
             return xae_norm_opt_type((xae_norm_type(head(tail(typ)), tpset, smap) if pairp(tail(typ)) else 0))
         elif (al_equal(hs, "struct") and pairp(tail(typ)) and symbolp(head(tail(typ)))):
             return xae_struct_pt(string_downcase(str(head(tail(typ)))))
+        elif al_equal(hs, "dyn"):
+            return xae_t18b_norm_dyn(typ, smap)
         else:
             return xae_struct_pt(hs)
     else:
@@ -1971,6 +1983,8 @@ def xae_type_expected_name(pt) -> str:
         return ("'" + al_sub(pt, 4, al_len(pt)))
     elif al_truthy(xae_str_pfx_p(pt, "rec:")):
         return al_sub(pt, 4, al_len(pt))
+    elif al_truthy(xae_str_pfx_p(pt, "dyn:")):
+        return ("(dyn " + al_sub(pt, 4, al_len(pt)) + ")")
     elif al_truthy(xae_t12_lenvar_pt_p(pt)):
         return xae_t12_lenvar_name(pt)
     elif stringp(pt):
@@ -2112,6 +2126,8 @@ def xae_type_ok_p(pt, v, smap):
         return xae_t12_singleton_ok_p(pt, v)
     elif al_truthy(xae_str_pfx_p(pt, "rec:")):
         return xae_t15_rec_ok_p(pt, v, smap)
+    elif al_truthy(xae_str_pfx_p(pt, "dyn:")):
+        return xae_t18b_dyn_ok_p(pt, v, smap)
     elif al_truthy(xae_t12_lenvar_pt_p(pt)):
         return xae_type_ok_p(xae_t12_lenvar_head(pt), v, smap)
     elif (stringp(pt) and (al_len(pt) > 4) and al_equal(al_sub(pt, 0, 4), "tup:")):
@@ -3135,6 +3151,8 @@ def xae_t15_infer_seq_raw_ty(es, env, ctx):
 def xae_t15_infer_call_raw_ty(h: str, args, env, ctx):
     if al_equal(h, "quote"):
         return xae_t15_quote_raw_ty(args)
+    elif (al_equal(h, "pack-dyn") and pairp(args)):
+        return [sym("dyn"), head(args)]
     elif al_equal(h, "__xa_vec_lit"):
         return sym("vec")
     elif (al_equal(h, "let") or al_equal(h, "let*") or al_equal(h, "par-let")):
@@ -3198,6 +3216,8 @@ def xae_t15_infer_call_raw_ty(h: str, args, env, ctx):
                 return None
         elif (not (smap.get(string_to_symbol(("__t15_ctor:" + h))) is None)):
             return smap.get(string_to_symbol(("__t15_ctor:" + h)))
+        elif (not (smap.get(string_to_symbol(("__t15_gctor:" + h))) is None)):
+            return xae_t18b_infer_t15_gctor(smap.get(string_to_symbol(("__t15_gctor:" + h))), args, env, ctx)
         elif ((al_len(h) > 5) and
             al_equal(al_sub(h, 0, 5), "make-") and
             (not (smap.get(string_to_symbol(("__stype:" + al_sub(h, 5, al_len(h))))) is None)) and

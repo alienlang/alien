@@ -132,7 +132,7 @@
        (cond
          ((xa-trmp-kw-p p) (error (cat "Type error: keyword " (cat raw " is not a type parameter"))))
          ((xa-sym-bang-p p)
-          (error (cat "Trait error: effect parameters are not supported in the header of trait " disp)))
+          (error (cat "Trait error: invalid effect parameter " (cat raw (cat " in the header of trait " disp)))))
          ((or (equal raw "") (xa-prim-type-name-p low) (>= (string-find raw "/" 0) 0) (equal (at raw 0) 32))
           (error (cat "Trait error: invalid type parameter " (cat (if (equal raw "") (format-sexp p) raw)
             (cat " in trait " disp)))))
@@ -173,8 +173,9 @@
      (xa-trmp-nonident-loop (cdr es) tp))
     (t t)))
 
-;; Validates one `(Super tpi ...)` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
-;; supertrait must be declared, applied at its own arity, to parameters of the declaring trait.
+;; Validates one `(Super tpi ... [E ...])` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
+;; supertrait must be declared, applied at its own arity, to parameters of the declaring trait (trailing effect
+;; arguments, Wave-T18 rule 15, are validated and recorded by `xa-tref-super-effs`).
 (def xa-trmp-super-entry (e disp low tps ctx)
   (let* ((_sh (if (and (pairp e) (xa-proper-list-p e) (symbolp (car e)) (not (null (car e))) (pairp (cdr e)))
                 t
@@ -185,8 +186,9 @@
          (srec (xa-trmp-trec slow ctx))
          (prov (and (null srec) (xa-sb-has-p " ?iface" ctx)))
          (_k (if (and (null srec) (null prov)) (error (cat "Trait error: unknown supertrait " (cat sdisp (cat " of trait " disp)))) t))
-         (_ar (if prov t (xa-trmp-chk-arity sdisp (xa-trmp-trec-n srec) (xa-list-len (cdr e)))))
-         (idx (xa-trmp-super-idxs (cdr e) tps sdisp disp nil))
+         (targs (cdr (xa-tref-strip-app e)))
+         (_ar (if prov t (xa-trmp-chk-arity sdisp (xa-trmp-trec-n srec) (xa-list-len targs))))
+         (idx (xa-trmp-super-idxs targs tps sdisp disp nil))
          (_cy (if (xa-tr-eff-member-p low (xa-trmp-super-names-close (list slow) ctx))
                 (error (cat "Trait error: supertrait cycle between " (cat disp (cat " and " sdisp))))
                 t)))
@@ -272,8 +274,10 @@
                       (xa-decl-name-bad-p (car hdr)))
                   (error (cat "Trait error: invalid trait name " disp))
                   t))
-         (_np (if (pairp (cdr hdr)) t (error (cat "Trait error: trait " (cat disp " expects at least 1 type parameter")))))
-         (tps (xa-trmp-chk-tparams (cdr hdr) disp nil nil))
+         (eps (xa-tref-hdr-eps (cdr hdr) disp nil nil))
+         (thdr (xa-tref-hdr-types (cdr hdr) nil))
+         (_np (if (pairp thdr) t (error (cat "Trait error: trait " (cat disp " expects at least 1 type parameter")))))
+         (tps (xa-trmp-chk-tparams thdr disp nil nil))
          (_dup (if (xa-sb-has-p (cat "t:" low) ctx) (error (cat "Trait error: duplicate trait " disp)) t))
          (sp (xa-tr-split-super (cdr (cdr f)) disp))
          (smaps (xa-trmp-super-entries (car sp) disp low tps ctx nil))
@@ -287,7 +291,8 @@
          (recs0 (xa-tr-exp-recs (xa-tr-parse-methods ms2 disp tp1 actx nil nil) tps actx nil))
          (recs (xa-trmp-method-dets recs0 tps disp actx nil))
          (_mm (xa-tr-chk-method-mods recs (xa-tr-name-mod low) disp))
-         (rec (list disp (car tps) recs (xa-trmp-ident-names smaps (xa-list-len tps) nil) tps smaps assocs))
+         (eff (xa-tref-with-super-effs (xa-tref-chk-trait recs eps disp) (xa-tref-super-effs (car sp) eps disp ctx nil)))
+         (rec (xa-tref-trec-with-eff (list disp (car tps) recs (xa-trmp-ident-names smaps (xa-list-len tps) nil) tps smaps assocs) eff))
          (ctx1 (xa-avl-put (cat "t:" low) rec actx)))
     (xa-tr-add-methods recs low ctx1)))
 
@@ -368,8 +373,8 @@
 ;; Trait application header of an impl form (`(Trait T ...)`), whichever of the two shapes it takes.
 (def xa-trmp-impl-hdr (f)
   (cond
-    ((xa-trmp-pimpl-form-p f) (nth 2 f))
-    ((pairp (cdr f)) (nth 1 f))
+    ((xa-trmp-pimpl-form-p f) (xa-tref-strip-app (nth 2 f)))
+    ((pairp (cdr f)) (xa-tref-strip-app (nth 1 f)))
     (t nil)))
 
 ;; Target types of an impl form, `(T1 ... Tn)`.
@@ -555,10 +560,15 @@
          (_tk (if (null trec) (error (cat "Impl error: unknown trait " tdisp)) t))
          (targets (cdr hdr))
          (_ar (xa-trmp-chk-arity tdisp (xa-trmp-trec-n trec) (xa-list-len targets)))
-         (ivars (if pimpl (xa-tr-pimpl-tps (nth 1 f) tdisp nil nil) nil))
-         (_ct (xa-tr-chk-pimpl-tps ivars tdisp ctx))
-         (ivs (xa-trmp-cars ivars nil))
+         (psplit (if pimpl (xa-tref-pimpl-split (nth 1 f) tdisp nil nil nil) nil))
+         (ivars0 (if pimpl (xa-tr-pimpl-tps (car psplit) tdisp nil nil) nil))
+         (_ct (xa-tr-chk-pimpl-tps ivars0 tdisp ctx))
+         (_cs (xa-tref-chk-shorthand ivars0 (cat "impl of trait " tdisp) ctx))
+         (ivs (xa-trmp-cars ivars0 nil))
          (tydisp (if (null (cdr targets)) (xa-tr-ty-show (car targets)) (xa-trmp-tuple-show targets)))
+         (ie (xa-tref-impl-eff f trec tdisp tydisp pimpl (nth 1 psplit) (nth 2 psplit) ctx))
+         (ivars (xa-tref-merge-ivars ivars0 (nth 3 ie) nil))
+         (srecs (if (null (nth 0 ie)) (nth 2 trec) (xa-tref-sigma-recs (nth 2 trec) (nth 0 ie) nil)))
          (pats (xa-trmp-parse-patterns targets ivs tdisp tydisp ctx nil))
          (pvs (xa-trmp-pattern-vars pats nil))
          (_ln (xa-trmp-chk-linear pvs nil tdisp))
@@ -570,14 +580,15 @@
          (ds (xa-trat-expand-bare-ms (cdr sa) (xa-trmp-trec-assocs trec) nil binds))
          (env (xa-trmp-impl-env (xa-trmp-trec-tps trec) targets tlow pats binds ctx))
          (tycomp (if pimpl (xa-trmp-patterns-comp pats nil) (xa-trmp-tuple-comp targets nil)))
-         (hps (if pimpl (xa-tr-pimpl-hps ivars nil) nil))
-         (lr (xa-tr-lower-methods ds (list tdisp nil (nth 2 trec)) tlow tdisp tycomp tydisp env hps nil nil ctx))
+         (hps (if pimpl (xa-tref-pimpl-hps (xa-tr-pimpl-hps ivars0 nil) (nth 1 psplit) (nth 2 psplit)) nil))
+         (lr (xa-tr-lower-methods ds (list tdisp nil srecs) tlow tdisp tycomp tydisp env hps nil nil ctx))
          (_sdf (xa-trmp-chk-seeded-defaults (xa-nth-safe 7 trec) (cdr lr) tdisp tlow ctx))
-         (inh (xa-tr-inherit-methods (nth 2 trec) (cdr lr) tlow nil tdisp tycomp tydisp env hps ctx nil))
+         (inh (xa-tr-inherit-methods srecs (cdr lr) tlow nil tdisp tycomp tydisp env hps ctx nil))
          (info (list tlow tdisp pats targets tydisp ivars binds tycomp)))
     (cons (xa-append-fast (car lr) inh)
       (xa-trmp-note-dc inh (xa-trmp-cons-of (cons tlow targets) ivars ctx)
-        (xa-tr-note-inherited inh (xa-tr-name-mod tlow) (xa-trmp-reg-impl info trec ctx))))))
+        (xa-tr-note-inherited inh (xa-tr-name-mod tlow)
+          (xa-tref-reg tlow trec pimpl (xa-trmp-tuple-ident targets) tycomp ie (xa-trmp-reg-impl info trec ctx)))))))
 
 ;; Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
 ;; `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
@@ -1029,6 +1040,7 @@
         ((or (null pat) (xa-trmp-wild-p ty)) (xa-trmp-match-loop rem tpset env ctx))
         ((and (numberp pat) (equal pat ty)) (xa-trmp-match-loop rem tpset env ctx))
         ((and (pairp pat) (xa-trat-proj-p pat ctx)) (xa-trmp-match-loop rem tpset env ctx))
+        ((xa-tref-effarg-p pat) (xa-trmp-match-loop rem tpset env ctx))
         ((symbolp pat) (xa-trmp-match-sym pat ty rem tpset env ctx))
         ((xa-tr-struct-ref-p pat) (xa-trmp-match-loop (cons (cons (nth 1 pat) ty) rem) tpset env ctx))
         ((and (xa-rec-type-p pat) (xa-rec-type-p ty))
@@ -1276,7 +1288,7 @@
       ((null (xa-trmp-tuple-open-p tuple tps)) (xa-trmp-rw-conc hn args tlow tdisp trec tuple rty ctx st))
       ((xa-tr-abs-p tps)
        (let ((_e (xa-trmp-chk-entailed tlow tdisp tuple tps ctx)))
-         (list (xa-trmp-stub-call mrec (xa-trmp-inst-ptys ps env2 tps ctx nil) rty args) rty st)))
+         (xa-tref-stub tlow trec mrec (xa-trmp-inst-ptys ps env2 tps ctx nil) rty args tuple tps ctx st)))
       (t (xa-trmp-rw-open-live hn args tlow tdisp trec tuple rty tps ctx st mdisp)))))
 
 ;; An open tuple in live code (an unconstrained generic, a row-polymorphic function, or a specialization that keeps
@@ -1424,7 +1436,8 @@
         ((null (and (pairp c) (xa-proper-list-p c) (symbolp (car c)) (not (null (car c))) (pairp (cdr c))))
          (error (cat "Type error: invalid constraint " (cat (format-sexp c) (cat " in " fname)))))
         (t
-         (let* ((tdisp (str (car c)))
+         (let* ((c (cons (car c) (car (xa-tref-split-args (cdr c)))))
+                (tdisp (str (car c)))
                 (tlow (string-downcase tdisp))
                 (trec (xa-trmp-trec tlow ctx))
                 (_k (if (null trec) (error (cat "Type error: unknown trait " (cat tdisp (cat " in constraint of " fname)))) t))
@@ -1654,7 +1667,7 @@
     (if (xa-tr-abs-p tps)
       (let* ((_en (xa-tr-chk-entail cps tyargs tps ctx hn))
              (_mu (xa-trmp-chk-gcons mu eqs benv tps ctx hn))
-             (call (cons (sym (xa-tr-chk-name hn)) args))
+             (call (xa-tref-wrap-charge (xa-tref-gen-charge g benv tps ctx) (cons (sym (xa-tr-chk-name hn)) args)))
              (need-ty (and rty (nth 3 g)
                         (not (and (pairp rty) (symbolp (car rty)) (equal (string-downcase (str (car rty))) "values")))
                         (xa-trmp-skolems-bound-p (list rty) tps)
@@ -1818,8 +1831,10 @@
 
 ;; Metadata record of a Wave-T15 trait the unit declares, from its validated trait table record.
 (def xa-trmp-meta2-trait (tlow trec)
-  (list '__xa_trait_meta2 tlow (nth 0 trec) (xa-trmp-trec-tps trec) (xa-trmp-meta2-methods (nth 2 trec) nil)
-    (xa-trmp-trec-smaps trec) (xa-trmp-meta2-assocs (xa-trmp-trec-assocs trec) nil) (xa-trmp-defaulted (nth 2 trec) nil)))
+  (xa-append-fast
+    (list '__xa_trait_meta2 tlow (nth 0 trec) (xa-trmp-trec-tps trec) (xa-trmp-meta2-methods (nth 2 trec) nil)
+      (xa-trmp-trec-smaps trec) (xa-trmp-meta2-assocs (xa-trmp-trec-assocs trec) nil) (xa-trmp-defaulted (nth 2 trec) nil))
+    (xa-tref-meta2-trait-slot trec)))
 
 ;; Method tuples of a meta2 trait record (the contract slot always present).
 (def xa-trmp-meta2-methods (recs acc)
@@ -1857,7 +1872,7 @@
   (let* ((pimpl (xa-trmp-pimpl-form-p f))
          (h (xa-trmp-impl-hdr f))
          (tlow (string-downcase (str (car h))))
-         (ivars (if pimpl (xa-trmp-iface-ivars (nth 1 f) nil) nil))
+         (ivars (if pimpl (xa-trmp-iface-ivars (xa-tref-pimpl-tparams (nth 1 f)) nil) nil))
          (ivs (xa-trmp-cars ivars nil))
          (pats (xa-trmp-iface-pats (cdr h) ivs nil))
          (comp (if pimpl (xa-trmp-iface-pcomp pats nil) (xa-trmp-tuple-comp (cdr h) nil)))
@@ -1865,9 +1880,11 @@
          (sa (xa-trmp-split-assocs body nil nil)))
     (if (null comp)
       nil
-      (list '__xa_impl_meta2 tlow pats
-        (xa-trmp-iface-inh-methods (xa-trmp-iface-methods (cdr sa) tlow comp pimpl nil) tlow comp pimpl ctx) ivars
-        (xa-trmp-iface-binds (car sa) nil)))))
+      (xa-append-fast
+        (list '__xa_impl_meta2 tlow pats
+          (xa-trmp-iface-inh-methods (xa-trmp-iface-methods (cdr sa) tlow comp pimpl nil) tlow comp pimpl ctx) ivars
+          (xa-trmp-iface-binds (car sa) nil))
+        (xa-tref-meta2-impl-slot f)))))
 
 ;; A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
 ;; helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
@@ -2026,7 +2043,8 @@
          (recs (xa-trmp-seed-methods2 (nth 4 f) tps nil))
          (smaps (nth 5 f))
          (assocs (xa-trmp-seed-assocs (nth 6 f) nil))
-         (rec (list (nth 2 f) (car tps) recs (xa-trmp-ident-names smaps (xa-list-len tps) nil) tps smaps assocs (nth 7 f))))
+         (rec (xa-tref-trec-with-eff (list (nth 2 f) (car tps) recs (xa-trmp-ident-names smaps (xa-list-len tps) nil) tps smaps assocs (nth 7 f))
+                (if (pairp (xa-nth-safe 8 f)) (cdr (nth 8 f)) nil))))
     (xa-trat-add-names assocs tlow (xa-tr-add-methods recs tlow (xa-avl-put (cat "t:" tlow) rec ctx)))))
 
 ;; Method records of a seeded meta2 trait.
@@ -2076,7 +2094,7 @@
          (tys (xa-trmp-pat-types (nth 2 f) nil))
          (tydisp (if (null (cdr tys)) (xa-tr-ty-show (car tys)) (xa-trmp-tuple-show tys)))
          (binds (xa-trmp-seed-binds (nth 5 f) nil))
-         (ctx1 (xa-trmp-note-ip tlow pats tydisp ctx)))
+         (ctx1 (xa-tref-seed-impl f tlow trec pats tys (xa-trmp-note-ip tlow pats tydisp ctx))))
     (cond
       ((null trec) ctx1)
       ((pairp (nth 4 f))

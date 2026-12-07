@@ -420,93 +420,96 @@ xar_infer_arg_ty(Arg, Stbl) ->
                                 Args = al_cdr(Arg),
                                 case (Hn =:= "__xar_t15_call") of
                                     true -> al_nth(5, al_car(al_cdr(Arg)));
-                                    false -> case ((Hn =:= "cdr") andalso (is_list(Args) andalso Args =/= [])) of
-                                        true -> xar_t15_pair_item_type(al_car(Args), 1, Stbl);
-                                        false -> case (((Hn =:= "at") orelse
-                                                (Hn =:= "vec-ref") orelse
-                                                (Hn =:= "pvec-ref") orelse
-                                                (Hn =:= "vec-get-or") orelse
-                                                (Hn =:= "pvec-get-or") orelse
-                                                (Hn =:= "car") orelse
-                                                (Hn =:= "list-head-or")) andalso
-                                            (is_list(Args) andalso Args =/= [])) of
-                                            true -> Cty = xar_infer_arg_ty(al_car(Args), Stbl),
-                                            case ((is_list(Cty) andalso Cty =/= []) andalso is_atom(al_car(Cty)) andalso al_pairp(al_cdr(Cty))) of
-                                                true ->
-                                                    {values, _Isb, Chn} = xar_strip_bang(string:lowercase(al_str(al_car(Cty)))),
-                                                    case (((Hn =:= "car") andalso (Chn =:= "pair")) orelse
-                                                        (Chn =:= "vec") orelse
-                                                        (Chn =:= "pvec") orelse
-                                                        (Chn =:= "list")) of
-                                                        true -> al_car(al_cdr(Cty));
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                            false -> case ((Hn =:= "if") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                true -> T1 = xar_infer_arg_ty(al_car(al_cdr(Args)), Stbl),
-                                                case (not (T1 =:= nil orelse T1 =:= [])) of
-                                                    true -> T1;
-                                                    false -> case al_pairp(al_cdr(al_cdr(Args))) of
-                                                        true -> xar_infer_arg_ty(al_car(al_cdr(al_cdr(Args))), Stbl);
-                                                        false -> nil
-                                                    end
+                                    false -> case al_truthy(xar_t18b_dyn_form_p(Hn)) of
+                                        true -> xar_t18b_marker_ty(Arg);
+                                        false -> case ((Hn =:= "cdr") andalso (is_list(Args) andalso Args =/= [])) of
+                                            true -> xar_t15_pair_item_type(al_car(Args), 1, Stbl);
+                                            false -> case (((Hn =:= "at") orelse
+                                                    (Hn =:= "vec-ref") orelse
+                                                    (Hn =:= "pvec-ref") orelse
+                                                    (Hn =:= "vec-get-or") orelse
+                                                    (Hn =:= "pvec-get-or") orelse
+                                                    (Hn =:= "car") orelse
+                                                    (Hn =:= "list-head-or")) andalso
+                                                (is_list(Args) andalso Args =/= [])) of
+                                                true -> Cty = xar_infer_arg_ty(al_car(Args), Stbl),
+                                                case ((is_list(Cty) andalso Cty =/= []) andalso is_atom(al_car(Cty)) andalso al_pairp(al_cdr(Cty))) of
+                                                    true ->
+                                                        {values, _Isb, Chn} = xar_strip_bang(string:lowercase(al_str(al_car(Cty)))),
+                                                        case (((Hn =:= "car") andalso (Chn =:= "pair")) orelse
+                                                            (Chn =:= "vec") orelse
+                                                            (Chn =:= "pvec") orelse
+                                                            (Chn =:= "list")) of
+                                                            true -> al_car(al_cdr(Cty));
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
                                                 end;
-                                                false -> case ((Hn =:= "progn") andalso (is_list(Args) andalso Args =/= [])) of
-                                                    true -> xar_infer_arg_ty(xar_list_last(Args), Stbl);
-                                                    false -> case ((Hn =:= "fx+") orelse
-                                                        (Hn =:= "fx-") orelse
-                                                        (Hn =:= "fx*") orelse
-                                                        (Hn =:= "fx/") orelse
-                                                        (Hn =:= "fxmod") orelse
-                                                        (Hn =:= "fxand") orelse
-                                                        (Hn =:= "fxor") orelse
-                                                        (Hn =:= "fxxor") orelse
-                                                        (Hn =:= "fxshl") orelse
-                                                        (Hn =:= "fxshr") orelse
-                                                        (Hn =:= "+") orelse
-                                                        (Hn =:= "-") orelse
-                                                        (Hn =:= "*") orelse
-                                                        (Hn =:= "/") orelse
-                                                        (Hn =:= "mod") orelse
-                                                        (Hn =:= "len") orelse
-                                                        (Hn =:= "str-len") orelse
-                                                        (Hn =:= "vec-len") orelse
-                                                        (Hn =:= "pvec-len") orelse
-                                                        (Hn =:= "int")) of
-                                                        true -> i64;
-                                                        false -> case ((Hn =:= "f64+") orelse
-                                                            (Hn =:= "f64-") orelse
-                                                            (Hn =:= "f64*") orelse
-                                                            (Hn =:= "f64/") orelse
-                                                            (Hn =:= "f64-sqrt") orelse
-                                                            (Hn =:= "f64")) of
-                                                            true -> f64;
-                                                            false -> case ((Hn =:= "cat") orelse
-                                                                (Hn =:= "str") orelse
-                                                                (Hn =:= "sub") orelse
-                                                                (Hn =:= "string-append") orelse
-                                                                (Hn =:= "substring")) of
-                                                                true -> str;
-                                                                false -> case ((Hn =:= "not") orelse
-                                                                    (Hn =:= "=") orelse
-                                                                    (Hn =:= "<") orelse
-                                                                    (Hn =:= ">") orelse
-                                                                    (Hn =:= "<=") orelse
-                                                                    (Hn =:= ">=") orelse
-                                                                    (Hn =:= "fx=") orelse
-                                                                    (Hn =:= "fx<") orelse
-                                                                    (Hn =:= "fx>") orelse
-                                                                    (Hn =:= "fx<=") orelse
-                                                                    (Hn =:= "fx>=") orelse
-                                                                    (Hn =:= "f64=") orelse
-                                                                    (Hn =:= "f64<") orelse
-                                                                    (Hn =:= "f64>") orelse
-                                                                    (Hn =:= "equal") orelse
-                                                                    (Hn =:= "eq") orelse
-                                                                    (Hn =:= "null")) of
-                                                                    true -> bool;
-                                                                    false -> nil
+                                                false -> case ((Hn =:= "if") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                    true -> T1 = xar_infer_arg_ty(al_car(al_cdr(Args)), Stbl),
+                                                    case (not (T1 =:= nil orelse T1 =:= [])) of
+                                                        true -> T1;
+                                                        false -> case al_pairp(al_cdr(al_cdr(Args))) of
+                                                            true -> xar_infer_arg_ty(al_car(al_cdr(al_cdr(Args))), Stbl);
+                                                            false -> nil
+                                                        end
+                                                    end;
+                                                    false -> case ((Hn =:= "progn") andalso (is_list(Args) andalso Args =/= [])) of
+                                                        true -> xar_infer_arg_ty(xar_list_last(Args), Stbl);
+                                                        false -> case ((Hn =:= "fx+") orelse
+                                                            (Hn =:= "fx-") orelse
+                                                            (Hn =:= "fx*") orelse
+                                                            (Hn =:= "fx/") orelse
+                                                            (Hn =:= "fxmod") orelse
+                                                            (Hn =:= "fxand") orelse
+                                                            (Hn =:= "fxor") orelse
+                                                            (Hn =:= "fxxor") orelse
+                                                            (Hn =:= "fxshl") orelse
+                                                            (Hn =:= "fxshr") orelse
+                                                            (Hn =:= "+") orelse
+                                                            (Hn =:= "-") orelse
+                                                            (Hn =:= "*") orelse
+                                                            (Hn =:= "/") orelse
+                                                            (Hn =:= "mod") orelse
+                                                            (Hn =:= "len") orelse
+                                                            (Hn =:= "str-len") orelse
+                                                            (Hn =:= "vec-len") orelse
+                                                            (Hn =:= "pvec-len") orelse
+                                                            (Hn =:= "int")) of
+                                                            true -> i64;
+                                                            false -> case ((Hn =:= "f64+") orelse
+                                                                (Hn =:= "f64-") orelse
+                                                                (Hn =:= "f64*") orelse
+                                                                (Hn =:= "f64/") orelse
+                                                                (Hn =:= "f64-sqrt") orelse
+                                                                (Hn =:= "f64")) of
+                                                                true -> f64;
+                                                                false -> case ((Hn =:= "cat") orelse
+                                                                    (Hn =:= "str") orelse
+                                                                    (Hn =:= "sub") orelse
+                                                                    (Hn =:= "string-append") orelse
+                                                                    (Hn =:= "substring")) of
+                                                                    true -> str;
+                                                                    false -> case ((Hn =:= "not") orelse
+                                                                        (Hn =:= "=") orelse
+                                                                        (Hn =:= "<") orelse
+                                                                        (Hn =:= ">") orelse
+                                                                        (Hn =:= "<=") orelse
+                                                                        (Hn =:= ">=") orelse
+                                                                        (Hn =:= "fx=") orelse
+                                                                        (Hn =:= "fx<") orelse
+                                                                        (Hn =:= "fx>") orelse
+                                                                        (Hn =:= "fx<=") orelse
+                                                                        (Hn =:= "fx>=") orelse
+                                                                        (Hn =:= "f64=") orelse
+                                                                        (Hn =:= "f64<") orelse
+                                                                        (Hn =:= "f64>") orelse
+                                                                        (Hn =:= "equal") orelse
+                                                                        (Hn =:= "eq") orelse
+                                                                        (Hn =:= "null")) of
+                                                                        true -> bool;
+                                                                        false -> nil
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -1393,29 +1396,10 @@ xar_impl_form_p(F) ->
         false -> nil
     end.
 
-%% Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
+%% Recognize the Wave-T11 constraint list `((a Ord) (b))` or Wave-T18B `(s !e :where ...)` that opens a parameterized impl.
 % -spec xar_impl_cons_shape_p(any()) -> boolean().
 xar_impl_cons_shape_p(X) ->
-    case (is_list(X) andalso X =/= []) of
-        true ->
-            case al_truthy(xar_proper_list_p(X)) of
-                true ->
-                    xar_all_p(
-                        X,
-                        fun(C) -> case (is_atom(C) andalso (not al_truthy(xar_t15_keyword_p(C)))) of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                _ ->
-                                    case (is_list(C) andalso C =/= []) of
-                                        true ->
-                                            case is_atom(al_car(C)) of true -> xar_all_syms_p(al_cdr(C)); false -> nil end;
-                                        false -> nil
-                                    end
-                            end end
-                    );
-                false -> nil
-            end;
-        false -> nil
-    end.
+    xar_t18b_impl_cons_shape_p(X).
 
 %% True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
 % -spec xar_impl_param_p(any()) -> boolean().
@@ -1432,7 +1416,7 @@ xar_impl_hdr_form(F) ->
 
 %% Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 xar_impl_cons(F) ->
-    xar_t15_impl_params(F).
+    xar_t18b_impl_params(F).
 
 %% Split an impl header into `(values trait-raw type-expr)`.
 xar_impl_hdr(F) ->

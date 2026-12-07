@@ -559,6 +559,8 @@ def xao_optimize_expr_rec_k(expr, laws, max_iters, node_cap, impure_fns, shadow,
             return (expr, None, True, None, None)
         elif ((al_eq(hd, sym("let")) or al_eq(hd, sym("par-let"))) and (xao_proper_list_len(expr) >= 3)):
             return xao_opt_rec_let(hd, expr, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset)
+        elif al_eq(hd, sym("pack-dyn")):
+            return xao_t18b_opt_pack(expr, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset)
         elif al_eq(hd, sym("par-let")):
             return (expr, None, True, None, None)
         elif (al_eq(hd, sym("future")) and al_truthy(xao_list_len_eq_fast(expr, 2))):
@@ -1356,7 +1358,7 @@ def xao_collect_top_shadow(forms: list[Any], acc: XaoUniqShadowSet) -> XaoUniqSh
                 acc1: XaoUniqShadowSet = xao_shadow_prefix_all(map_keys(sub), sub, mpfx, acc)
                 return xao_collect_top_shadow(tail(forms), acc1)
             elif al_truthy(xao_opt_trait_form_p(f)):
-                return xao_collect_top_shadow(tail(forms), xao_shadow_trait_members(tail(tail(f)), xao_put_sym_type(acc, head(head(tail(f))))))
+                return xao_collect_top_shadow(tail(forms), xao_shadow_trait_members(tail(tail(f)), xao_put_sym_type(xao_t18b_shadow_trait(f, acc), head(head(tail(f))))))
             elif al_truthy(xao_opt_impl_form_p(f)):
                 return xao_collect_top_shadow(tail(forms), xao_collect_top_shadow(tail(tail(f)), acc))
             elif al_truthy(xao_opt_param_impl_form_p(f)):
@@ -2001,6 +2003,8 @@ def xao_opt_one_top_form_a(f, laws, max_iters, node_cap, impure_fns, top_shadow,
     xao_collect_module_taints_al(tail(tail(f)), string_downcase(str(head(tail(f)))), xao_env_taints(aliases), al_at(mar, 1))
 ))
             return (cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0), al_at(mcnts, 1), al_at(mcnts, 2), mcrecs)
+    elif al_truthy(xao_t18b_preserve_impl_p(f, top_shadow)):
+        return (f, xao_count_defuns(xao_impl_member_forms(f), 0), 0, 0, None)
     elif al_truthy(xao_opt_impl_form_p(f)):
         impl_shadow = xao_shadow_merge(top_shadow, xao_collect_top_shadow(tail(tail(f)), {}))
         ibody, icnts, icrecs = xao_opt_impl_members_loop(tail(tail(f)), laws, max_iters, node_cap, impure_fns, impl_shadow, require_lean_cert, bmap, aliases, None, None, 0, 0, 0)

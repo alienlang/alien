@@ -2274,6 +2274,7 @@ func xaBuiltinTypeNameP(s any) any {
 		"future",
 		"or",
 		"record",
+		"dyn",
 	)
 }
 

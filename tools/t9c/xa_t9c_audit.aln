@@ -15,10 +15,10 @@
 (def- xat9-all-compatible-p ((d any) (as any)) -> bool
   (or (not (pairp as)) (and (xat9-compatible-p d (car as)) (xat9-all-compatible-p d (cdr as)))))
 
-;; True for a compound user-defined record/ADT type, which shares vector layout in Alien.
+;; True for a compound user-defined record/ADT type, which shares vector layout in Alien (excludes opaque dyn).
 (def- xat9-user-compound-p ((a any)) -> bool
   (and (pairp a) (symbolp (car a)) (car a)
-       (not (member (car a) '(list pair map pvec future pid fn function ? or values quote
+       (not (member (car a) '(list pair map pvec future pid fn function ? or values quote dyn
                               __xat9_het_list __xat9_het_vec __xat9_tp_vec __xat9_lit_map __xat9_lit_map_ref
                               __xat9_het_val __xat9_lam_uv i64-vec f64-vec f32-vec i32-vec u8-vec)))))
 
@@ -112,12 +112,29 @@
       (and (car pr) (car (xat9-unify-lam-uv dret aret (cdr pr)))))
     (and (xat9-compatible-list-p aps dps) (xat9-compatible-p dret aret))))
 
+;; Checks that every associated-type binding of expected dyn map `da` is compatibly bound in actual map `aa`.
+(def- xat9-dyn-assocs-compat-p ((ks (list sym)) (da (map sym any)) (aa (map sym any))) -> bool
+  (if (null ks)
+    t
+    (let ((k (car ks)))
+      (and (has aa k) (xat9-compatible-p (get da k) (get aa k))
+           (xat9-dyn-assocs-compat-p (cdr ks) da aa)))))
+
+;; Checks structural compatibility of two `(dyn spec)` types: same trait and compatible associated-type bindings.
+(def- xat9-dyn-compatible-p ((dspec any) (aspec any)) -> bool
+  (let ((dt (xat9-dyn-trait dspec)) (at0 (xat9-dyn-trait aspec)))
+    (and (not (null dt)) (equal dt at0)
+         (let ((da (xat9-dyn-assocs dspec)) (aa (xat9-dyn-assocs aspec)))
+           (xat9-dyn-assocs-compat-p (map-keys da) da aa)))))
+
 ;; Gradual consistency over source types. A dynamic leaf accepts a TV only at the same structural position.
 (def- xat9-compatible-p ((d any) (a any)) -> bool
   (cond
     ((or (xat9-budget-err-p d) (xat9-budget-err-p a)) nil)
     ((or (null d) (null a) (eq d 'any) (eq a 'any) (eq a '__xat9_err) (equal d a)
          (xat9-lam-uv-p d) (xat9-lam-uv-p a)) t)
+    ((and (xat9-form-p d 'dyn) (xat9-form-p a 'dyn) (pairp (cdr d)) (pairp (cdr a)))
+     (xat9-dyn-compatible-p (cadr d) (cadr a)))
     ((xat9-form-p a '__xat9_tp_vec)
      (or (xat9-compatible-p d (cadr a)) (eq d 'vec) (eq d '__xat9_idx) (eq d '__xat9_seq)))
     ((xat9-form-p d '__xat9_tp_vec) (xat9-compatible-p (cadr d) a))
@@ -683,6 +700,15 @@
 (def- xat9-join-st ((a any) (b any) (strict bool) (st (vec any))) -> (pair any (vec any))
   (xat9-join-st-b a b strict st 256))
 
+;; Unifies matching associated-type bindings between two `(dyn spec)` types while threading live map refs.
+(def- xat9-unify-dyn-m ((ks (list sym)) (pa (map sym any)) (aa (map sym any))
+                        (vs (map sym bool)) (sol (map sym any)) (mref (map i64 any))) -> (map sym any)
+  (if (null ks)
+    sol
+    (let ((k (car ks)))
+      (xat9-unify-dyn-m (cdr ks) pa aa vs
+        (if (has aa k) (xat9-unify-m (get pa k) (get aa k) vs sol mref) sol) mref))))
+
 ;; Unifies callee parameters `p` against live actuals `a` using `mref`, keeping live map refs intact on type variables.
 (def- xat9-unify-m ((p any) (a any) (vs (map sym bool)) (sol (map sym any)) (mref (map i64 any))) -> (map sym any)
   (cond
@@ -691,6 +717,10 @@
     ((and p (symbolp p) (has vs p)) (if (has sol p) sol (put sol p a)))
     ((and (xat9-form-p p '?) (not (xat9-form-p a '?)) (not (eq a '__xat9_nil)))
      (xat9-unify-m (cadr p) a vs sol mref))
+    ((and (xat9-form-p p 'dyn) (xat9-form-p a 'dyn) (pairp (cdr p)) (pairp (cdr a))
+          (equal (xat9-dyn-trait (cadr p)) (xat9-dyn-trait (cadr a))))
+     (let ((pa (xat9-dyn-assocs (cadr p))) (aa (xat9-dyn-assocs (cadr a))))
+       (xat9-unify-dyn-m (map-keys pa) pa aa vs sol mref)))
     ((and (xat9-form-p p 'list) (xat9-form-p a 'pair) (pairp (cdr p)) (pairp (cdr a)))
      (xat9-unify-m (cadr p) (cadr a) vs sol mref))
     ((and (or (xat9-form-p p 'fn) (xat9-form-p p 'function))
@@ -1562,6 +1592,11 @@
        (cond
          ((eq h 'quote) (xat9-finish (if (pairp args) (xat9-quote-type (car args)) nil) expected pos ctx st b1))
          ((eq h '__xan_float) (xat9-finish 'f64 expected pos ctx st b1))
+         ((and (eq h 'pack-dyn) (pairp args) (pairp (cdr args)))
+          (let ((pr (xat9-check (cadr args) nil "pack-dyn operand" env ctx st b1)))
+            (if (at pr 0)
+              pr
+              (xat9-finish (xat9-expand (list 'dyn (car args)) sigs vars) expected pos ctx (at pr 2) (at pr 3)))))
          ((or (eq h 'quasiquote) (eq h '__xa_vec_lit)) (xat9-finish nil expected pos ctx st b1))
          ((and (eq h 'lambda) (pairp args)) (xat9-check-lambda-form e expected pos env ctx st b1))
          ((and (eq h 'if) (pairp args) (pairp (cdr args))) (xat9-check-if args expected pos env ctx st b1))

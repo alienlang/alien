@@ -905,6 +905,8 @@ function xaoCollectSetqVarsLoop(stk, acc) {
       const hd = head(e);
       if ((!symbolp(hd))) {
         return xaoCollectSetqVarsLoop(xaoPushVecOrPair(e, rem), acc);
+      } else if ((al_eq(hd, sym("pack-dyn")) && pairp(tail(e)))) {
+        return xaoCollectSetqVarsLoop(xaoPushVecOrPair(tail(tail(e)), rem), acc);
       } else if ((al_eq(hd, sym("setq")) && pairp(tail(e)) && symbolp(head(tail(e))))) {
         return xaoCollectSetqVarsLoop(xaoPushVecOrPair(tail(tail(e)), rem), cons(head(tail(e)), acc));
       } else {
@@ -2139,7 +2141,15 @@ function xaoReservedTypeAliasNameP(s) {
                   : (
                     al_equal(s, "import")
                       ? true
-                      : (al_equal(s, "type") ? true : (al_equal(s, "record") ? true : xaoT15SpaceNameP(s)))
+                      : (
+                        al_equal(s, "type")
+                          ? true
+                          : (
+                            al_equal(s, "record")
+                              ? true
+                              : (al_equal(s, "dyn") ? true : (al_equal(s, "pack-dyn") ? true : xaoT15SpaceNameP(s)))
+                          )
+                      )
                   )
               )
           )
@@ -2284,6 +2294,13 @@ function xaoTypeExprAppStep(expr, intarg, subst, visiting, depth, curAl, rem, tp
     } else {
       return null;
     }
+  } else if (al_equal(s, "dyn")) {
+    const payload = xaoT18bDynTypes(args);
+    return (
+      (!(al_eq(payload, sym("bad"))))
+        ? xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(payload, sym("field"), subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases)
+        : null
+    );
   } else if (al_truthy(xaoT15RecHeadP(hd))) {
     const fts = xaoT15RecAppFields(expr, intarg, tpset);
     if (al_eq(fts, sym("bad"))) {

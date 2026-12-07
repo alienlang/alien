@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 200 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 201 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2681,6 +2681,7 @@ func xanModRewriteSym(sym any, curMod any, localDefs any, localTyps any, impenv 
 func xanModRwType(ty any, curMod any, localTyps any, impenv any, mods any, tparams any) any {
 	if symbolp(ty) {
 		if (alHas(tparams, ty) ||
+			alTruthy(xanSymBangP(ty)) ||
 			alTruthy(xanKnownPrimTypeP(ty)) ||
 			alTruthy(func() any {
 				s := stringDowncase(alStr(ty))
@@ -2692,7 +2693,9 @@ func xanModRwType(ty any, curMod any, localTyps any, impenv any, mods any, tpara
 					alEqual(s, "or") ||
 					alEqual(s, "nil") ||
 					alEqual(s, "tuple") ||
-					alEqual(s, "future"))
+					alEqual(s, "future") ||
+					alEqual(s, "dyn") ||
+					alEqual(s, "="))
 			}())) {
 			return alCons(true, ty)
 		} else {
@@ -3173,6 +3176,11 @@ func xanModRwExpr(expr any, curMod any, ldefs any, ltyps any, impenv any, mods a
 					alCons(true, alCons(alSym("match"), alCons(s1, c1))),
 				)
 			}
+		} else if (alEq(hd, alSym("pack-dyn")) && (!(alHas(bnd, hd))) && (xanProperListLen(expr) == 3)) {
+			return xanLetOk(
+				(sp(xanModRwType(alHead(alTail(expr)), curMod, ltyps, impenv, mods, tparams)))(v1(xanModRwExpr(nth(2, expr), curMod, ldefs, ltyps, impenv, mods, tparams, bnd))),
+				alCons(true, []any{alSym("pack-dyn"), sp, v1}),
+			)
 		} else {
 			hs := stringDowncase(alStr(hd))
 			shadowRes := alAnd(
@@ -3764,23 +3772,15 @@ func xanModRwMethodSpec(m any, curMod any, ldefs any, ltyps any, impenv any, mod
 			(nm(xanModRewriteSym(alHead(m), curMod, ldefs, map[any]any{}, impenv, mods, map[any]any{})))(pr(xanModRwParams(alHead(alTail(m)), curMod, ldefs, ltyps, impenv, mods, tps, map[any]any{}, nil))),
 			func() any {
 				bnd := alTail(pr)
+				tail0 := alTail(alTail(alTail(alTail(m))))
+				hasCap := alAnd(pairp(tail0), func() any { return xanCapFormP(alHead(tail0)) })
+				tail1 := func() any { if alTruthy(hasCap) { return alTail(tail0) }; return tail0 }()
 				return xanLetOk(
-					(rr(xanModRwRetSpec(nth(3, m), curMod, ldefs, ltyps, impenv, mods, tps, bnd)))(
-						cr(
-							xanModRwClausesAndBody(
-								alTail(alTail(alTail(alTail(m)))),
-								curMod,
-								ldefs,
-								ltyps,
-								impenv,
-								mods,
-								tps,
-								bnd,
-								nil,
-							),
-						),
-					),
-					alCons(true, alCons(nm, alCons(alHead(pr), alCons(alSym("->"), alCons(rr, cr))))),
+					(rr(xanModRwRetSpec(nth(3, m), curMod, ldefs, ltyps, impenv, mods, tps, bnd)))(cr(xanModRwClausesAndBody(tail1, curMod, ldefs, ltyps, impenv, mods, tps, bnd, nil))),
+					func() any {
+						tail2 := func() any { if alTruthy(hasCap) { return alCons(alHead(tail0), cr) }; return cr }()
+						return alCons(true, alCons(nm, alCons(alHead(pr), alCons(alSym("->"), alCons(rr, tail2)))))
+					}(),
 				)
 			}(),
 		)
@@ -3816,23 +3816,20 @@ func xanModRwTraitDef(d any, curMod any, ldefs any, ltyps any, impenv any, mods 
 						return alAnd(xanArrowSymP(alHead(rest0)), func() any { return pairp(alTail(rest0)) })
 					},
 				)
+				rest1 := func() any { if alTruthy(hasRet) { return alTail(alTail(rest0)) }; return rest0 }()
+				hasCap := alAnd(
+					pairp(rest1),
+					func() any {
+						return alAnd(xanCapFormP(alHead(rest1)), func() any { return pairp(alTail(rest1)) })
+					},
+				)
+				rest2 := func() any { if alTruthy(hasCap) { return alTail(rest1) }; return rest1 }()
 				return xanLetOk(
-					(rr(func() any { if alTruthy(hasRet) { return xanModRwRetSpec(alHead(alTail(rest0)), curMod, ldefs, ltyps, impenv, mods, tps, bnd) }; return alCons(true, nil) }()))(
-						br(
-							xanModRwClausesAndBody(
-								func() any { if alTruthy(hasRet) { return alTail(alTail(rest0)) }; return rest0 }(),
-								curMod,
-								ldefs,
-								ltyps,
-								impenv,
-								mods,
-								tps,
-								bnd,
-								nil,
-							),
-						),
-					),
-					alCons(true, alCons(alHead(d), alCons(nm, alCons(alHead(pr), func() any { if alTruthy(hasRet) { return alCons(alSym("->"), alCons(rr, br)) }; return br }())))),
+					(rr(func() any { if alTruthy(hasRet) { return xanModRwRetSpec(alHead(alTail(rest0)), curMod, ldefs, ltyps, impenv, mods, tps, bnd) }; return alCons(true, nil) }()))(br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, tps, bnd, nil))),
+					func() any {
+						br2 := func() any { if alTruthy(hasCap) { return alCons(alHead(rest1), br) }; return br }()
+						return alCons(true, alCons(alHead(d), alCons(nm, alCons(alHead(pr), func() any { if alTruthy(hasRet) { return alCons(alSym("->"), alCons(rr, br2)) }; return br2 }()))))
+					}(),
 				)
 			}(),
 		)
@@ -3973,10 +3970,14 @@ func xanModRwImpl(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 		((!alTruthy(parm)) || alTruthy(xanProperListP(consPs))))) {
 		return alCons(nil, "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)")
 	} else {
-		tps := xanModBindSyms(xanModImplTyvars(consPs, nil), map[any]any{})
+		sw := xanModSplitImplWhere(consPs, nil)
+		prePs := alHead(sw)
+		wtail := alTail(sw)
+		tps := xanModBindSyms(xanModImplTyvars(prePs, nil), map[any]any{})
 		return xanLetOk(
 			(trn(xanModRewriteSym(alHead(hdr), curMod, map[any]any{}, ltyps, impenv, mods, map[any]any{})))(
-				cps(xanModRwHdrParams(consPs, curMod, ltyps, impenv, mods, nil)),
+				cps0(xanModRwHdrParams(prePs, curMod, ltyps, impenv, mods, nil)),
+				wcs(func() any { if (wtail == nil) { return alCons(true, nil) }; return xanModRwWhereCons(alTail(wtail), curMod, ltyps, impenv, mods, tps, nil) }()),
 				tyr(xanModRwTypeList(alTail(hdr), curMod, ltyps, impenv, mods, tps, nil)),
 				dr(
 					xanModRwImplDefs(
@@ -3992,8 +3993,23 @@ func xanModRwImpl(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 					),
 				),
 			),
-			alCons(true, []any{alCons(alSym("impl"), func() any { if alTruthy(parm) { return alCons(cps, alCons(alCons(trn, tyr), dr)) }; return alCons(alCons(trn, tyr), dr) }())}),
+			func() any {
+				cps := func() any { if (wtail == nil) { return cps0 }; return xanAppendFast(cps0, alCons(alHead(wtail), wcs)) }()
+				return alCons(true, []any{alCons(alSym("impl"), func() any { if alTruthy(parm) { return alCons(cps, alCons(alCons(trn, tyr), dr)) }; return alCons(alCons(trn, tyr), dr) }())})
+			}(),
 		)
+	}
+}
+
+// Split a parameterized impl parameter list at `:where` into `(cons pre-params where-tail-or-nil)`.
+// local
+func xanModSplitImplWhere(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return alCons(reverse(acc), nil)
+	} else if alEq(alHead(ps), alSym(":where")) {
+		return alCons(reverse(acc), ps)
+	} else {
+		return xanModSplitImplWhere(alTail(ps), alCons(alHead(ps), acc))
 	}
 }
 

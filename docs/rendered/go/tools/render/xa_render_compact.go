@@ -559,6 +559,8 @@ func xarCompactExprCtx(expr any, bound any, stbl any, modCtx any) any {
 				return alCons(alSym("match"), alCons(xarCompactExprCtx(alHead(args), bound, stbl, modCtx), xarCompactMatchClausesCtx(alTail(args), bound, stbl, modCtx, nil)))
 			} else if (alEqual(hn, "recv-match") && pairp(args)) {
 				return alCons(alSym("recv-match"), xarCompactRecvClausesCtx(args, bound, stbl, modCtx, nil))
+			} else if (alEqual(hn, "pack-dyn") && pairp(args) && pairp(alTail(args))) {
+				return alCons(hd, alCons(alHead(args), xarCompactExprListCtx(alTail(args), bound, stbl, modCtx, nil)))
 			} else if alTruthy(xarStrEq2(hn, "with-arena", "->>")) {
 				return alCons(hd, xarCompactExprListCtx(args, bound, stbl, modCtx, nil))
 			} else if (alEqual(hn, "make-map") && (args == nil)) {
@@ -914,7 +916,17 @@ func xarFmtCompactDefun(hn any, node any, col any) any {
 	hasCap := alAnd(
 		pairp(rest1),
 		func() any {
-			return alAnd(xarCapSpecValidEvP(alHead(rest1), evset), func() any { return pairp(alTail(rest1)) })
+			return alAnd(
+				alOr(
+					xarCapSpecValidEvP(alHead(rest1), evset),
+					func() any {
+						return xarT18bEffArgP(alHead(rest1))
+					},
+				),
+				func() any {
+					return pairp(alTail(rest1))
+				},
+			)
 		},
 	)
 	hdr := func() any { if alTruthy(hasCap) { return alCat(hdr1, " ", xarFmtCompactFlat(alHead(rest1))) }; return hdr1 }()
@@ -1607,6 +1619,8 @@ func xarCsPushOpen(stk any, pending any) any {
 				return []any{alSym("expr"), 0, 0, fbound, nil, nil, nqq}
 			} else if (alEq(fk, alSym("defun")) && (fidx == 1)) {
 				return []any{alSym("raw"), 0, 1, fbound, nil, nil, 0}
+			} else if (alEq(fk, alSym("pack-dyn")) && (fidx == 1)) {
+				return []any{alSym("raw"), 0, 1, fbound, nil, nil, 0}
 			} else if ((alEq(fk, alSym("defun")) && (fidx == 2)) ||
 				(alEq(fk, alSym("lambda")) && (fidx == 1)) ||
 				(alEq(fk, alSym("bind")) && (fidx == 1))) {
@@ -1741,6 +1755,8 @@ func xarCsHandleAtom(src any, i any, end any, n any, topfns any, stk any, pendin
 				isBar := xarCsBarTokP(src, i, end)
 				if alTruthy(xarPjtrMStrIn(hn, "quote", "export", "import", ":type")) {
 					return alCons([]any{fk, 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
+				} else if alEqual(hn, "pack-dyn") {
+					return alCons([]any{alSym("pack-dyn"), 1, 0, fbound, fextra, nil, 0}, rem), spanStart, out
 				} else if alEqual(hn, "quasiquote") {
 					return alCons([]any{alSym("qq"), 1, 0, fbound, fextra, nil, 1}, rem), spanStart, out
 				} else if alEqual(hn, "make-map") {

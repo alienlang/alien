@@ -663,6 +663,7 @@
       ((or (equal h "case") (equal h "match"))
        (bind (e _ty) (xar-t15-expr (cadr x) nil st)
          (values (cons (car x) (cons e (xar-t15-walk-clauses (cddr x) want st h nil))) want)))
+      ((xar-t18b-dyn-form-p h) (xar-t18b-walk-t15-dyn x (lambda (e) (bind (e2 _t) (xar-t15-expr e nil st) e2))))
       (t (xar-t15-ordinary-expr x want st)))))
 ;; Carry the same expected result into both branch values.
 (def- xar-t15-walk-branches (xs want st acc ty)

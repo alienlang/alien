@@ -2898,14 +2898,17 @@ function xaStrictCheckDataVars(vars, st0, ctx) {
   }
 }
 
-/** Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types`. */
+/**
+ * Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types` (the
+ * compiler's metadata-only dyn structs, whose internal receiver slot is unnameable, are exempt).
+ */
 function xaStrictCheckUserTypes(names, st0) {
   if ((names === null)) {
     return true;
   } else {
     const nm = head(names);
     const tm = xaSbGetVal((" ?typmeta:" + nm), st0);
-    if ((tm === null)) {
+    if (((tm === null) || al_truthy(xaTrdynNameP(nm)))) {
       return xaStrictCheckUserTypes(tail(names), st0);
     } else {
       const _ok = (

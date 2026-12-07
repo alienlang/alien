@@ -70,7 +70,7 @@ pub fn xae_t15_chk_decl_type_name(raw: String, errpfx: String) -> bool {
     let _sp = xae_t15_chk_no_lead_space(raw);
     let low = string_downcase(raw);
     let base = tail(xae_split_mod_prefix(low));
-    if ((base == "record") || al_truthy(&(xae_t15_kw_sym_p(base)))) {
+    if ((base == "record") || (base == "dyn") || al_truthy(&(xae_t15_kw_sym_p(base)))) {
         xae_raise(concat(errpfx, ": invalid type name ", raw))
     } else {
         true
@@ -170,18 +170,8 @@ pub fn xae_t15_merge_unary_wcons(wcons: Val, tpset: Val, cns: Val) -> Val {
         cns
     } else {
         let w = head(wcons);
-        if (al_eq(al_at(w, 0), sym("trait")) &&
-            pairp(al_at(w, 2)) &&
-            (tail(al_at(w, 2))).is_none() &&
-            symbolp(head(al_at(w, 2))) &&
-            (!(head(al_at(w, 2))).is_none()) &&
-            tpset.contains_key(string_downcase((head(al_at(w, 2))).to_string()))) {
-            let tp = string_downcase((head(al_at(w, 2))).to_string());
-            let tr = al_at(w, 1);
-            xae_t15_merge_unary_wcons(tail(wcons), tpset, xae_t15_add_cns_trait(tp, tr, cns))
-        } else {
-            xae_t15_merge_unary_wcons(tail(wcons), tpset, cns)
-        }
+        let tp = xae_t18b_unary_wcon_tp(w, tpset);
+        xae_t15_merge_unary_wcons(tail(wcons), tpset, (if tp.is_none() { cns } else { xae_t15_add_cns_trait(tp, al_at(w, 1), cns) }))
     }
 }
 
@@ -711,7 +701,7 @@ pub fn xae_t15_rec_refine_preds(texpr: Val, smap: Val, tpset: Val, to: Val) -> V
 pub fn xae_t15_mod_add_trait_assocs(f: Val, typmap: Val) -> Val {
     let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
     let ar = if (pairp(hdr) && al_truthy(&(xae_proper_list_p(hdr)))) {
-        al_wrap((xae_proper_list_len_loop(hdr, 0) - 1))
+        xae_t18b_hdr_tp_count(tail(hdr))
     } else {
         1
     };
@@ -959,7 +949,7 @@ pub fn xae_t15_prescan_assocs(forms: Val, smap: Val) -> Val {
             pairp(head(tail(f))) &&
             symbolp(head(head(tail(f))))) {
             let tname = string_downcase(head(head(tail(f))).to_string());
-            let ar = al_wrap((xae_proper_list_len_loop(head(tail(f)), 0) - 1));
+            let ar = xae_t18b_hdr_tp_count(tail(head(tail(f))));
             let items = xae_trait_body_items(tail(tail(f)));
             xae_t15_prescan_assocs(tail(forms), xae_t15_prescan_trait_assocs(items, tname, ar, smap))
         } else {
@@ -1397,6 +1387,7 @@ fn xae_t15_parse_trait_method(item: Val, tname: String, tps: Val, tpset: Val, am
             xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " may not name a parameter result"))
         } else {
             let _rn = xae_chk_reserved_name(string_to_symbol(mlow));
+            let _ef = xae_t18b_chk_method_eff(eff, HashMap::new(), mlow, tname);
             let params = xae_t15_expand_params_assoc(params0, amap, tps, None);
             let ret = xae_t15_expand_bare_assoc(ret0, amap, tps);
             let _pc = xae_trait_chk_params(params, mlow, tname, smap, tpset);
@@ -1929,7 +1920,8 @@ fn xae_t15_install_impl_defs(dfs: Val, trec: Val, tname: String, key: String, bt
                         HashMap::new(),
                         None,
                         (if al_truthy(&(has_ret)) { has_ret } else { xae_caps_typed_params_p(params_raw) }),
-                        params_raw
+                        params_raw,
+                        None
                     )
                 );
                 let ng = xae_env_define_global(xae_impl_fn_sym(tname, key, mnm), clo, genv);
@@ -2341,7 +2333,7 @@ fn xae_t15_collect_loop(forms: Val, smap: Val, traits: Val, impls: Val, methods:
         };
         if ((h == "trait") && pairp(tail(f)) && pairp(head(tail(f))) && symbolp(head(head(tail(f))))) {
             let tnm = string_downcase(head(head(tail(f))).to_string());
-            let tps = xae_t15_syms_low(tail(head(tail(f))), None);
+            let tps = xae_t18b_strip_eff_syms(tail(head(tail(f))));
             let body = tail(tail(f));
             let has_sup = if pairp(body) {
                 (if al_truthy(&(xae_super_kw_p(head(body)))) { pairp(tail(body)) } else { None })
@@ -2358,19 +2350,8 @@ fn xae_t15_collect_loop(forms: Val, smap: Val, traits: Val, impls: Val, methods:
         } else if ((h == "impl") && pairp(tail(f))) {
             let ni = xae_t15_scan_impl_rec(xae_t15r_chk_rec_targets(tail(f), smap), smap, impls);
             xae_t15_collect_loop(tail(forms), smap, traits, ni, methods, fsigs)
-        } else if (((h == "struct") || (h == "defstruct")) &&
-            pairp(tail(f)) &&
-            symbolp(head(tail(f))) &&
-            (!head(tail(f)).is_none())) {
-            let sn = string_downcase(head(tail(f)).to_string());
-            let mp = xae_split_mod_prefix(sn);
-            let mk = concat(head(mp), "make-", tail(mp));
-            xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(
-                f,
-                map_put(smap, string_to_symbol(concat("__t15_ctor:", mk)), string_to_symbol(sn))
-            ), traits, impls, methods, fsigs)
-        } else if (((h == "struct") || (h == "defstruct")) && pairp(tail(f)) && pairp(head(tail(f)))) {
-            xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, smap), traits, impls, methods, fsigs)
+        } else if (((h == "struct") || (h == "defstruct")) && pairp(tail(f))) {
+            xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, xae_t18b_reg_struct_ctor(f, smap)), traits, impls, methods, fsigs)
         } else if ((h == "data") && pairp(tail(f)) && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
             let dn = string_downcase(head(tail(f)).to_string());
             let smap2 = xae_t15_reg_data_ctors(tail(tail(f)), dn, smap);
@@ -2510,7 +2491,7 @@ fn xae_t15_scan_impl_rec(args: Val, smap: Val, impls: Val) -> Val {
         impls
     } else {
         let tnm = string_downcase(head(hdr).to_string());
-        let targs = tail(hdr);
+        let targs = xae_t18b_strip_eff_args(tail(hdr));
         let abinds = xae_t15_scan_assoc_binds(items, HashMap::new());
         let key = xae_t15_raw_impl_key(targs, itpset, None);
         let old = al_map_get_or(impls, tnm, None);
@@ -2912,7 +2893,11 @@ fn xae_t15_rec_audit_def(f: Val, ctx: Val) -> bool {
     let has_ret = xae_return_arrow_p(after);
     let want = (if al_truthy(&(has_ret)) { xae_t15_static_ty(head(tail(after)), smap, tpset) } else { None });
     let after1 = (if al_truthy(&(has_ret)) { tail(tail(after)) } else { after });
-    let rem = xae_split_defun_cap(after1, al_at(hinfo, 4));
+    let rem = if (pairp(after1) && pairp(tail(after1)) && al_truthy(&(xae_trait_cap_form_p(head(after1))))) {
+        tail(after1)
+    } else {
+        after1
+    };
     let cinfo = xae_split_contracts_loop(rem, None, None, None);
     let body = al_at(cinfo, 3);
     {
@@ -3041,6 +3026,13 @@ fn xae_t15_rec_expr_ty(e: Val, env: Val, want: Val, ctx: Val) -> Val {
         let args = tail(e);
         if (h == "quote") {
             "sym"
+        } else if (h == "pack-dyn") {
+            if (pairp(args) && pairp(tail(args))) {
+                xae_t15_rec_expr_ty(head(tail(args)), env, None, ctx);
+            } else {
+                sym("any");
+            }
+            sym("any")
         } else if ((h == "quasiquote") || (h == "__xa_vec_lit")) {
             sym("any")
         } else if (h == "map") {
@@ -4186,7 +4178,7 @@ fn xae_t15_chk_where_call(wcons: Val, binds: Val, fnm: String, ctx: Val) -> bool
             }
         } else {
             let tnm = al_at(c, 1);
-            let cargs = xae_t15_subst_proj_list(al_at(c, 2), binds, ctx, 0, None);
+            let cargs = xae_t15_subst_proj_list(xae_t18b_strip_eff_args(al_at(c, 2)), binds, ctx, 0, None);
             let hit = xae_t15_select_impl(tnm, cargs, ctx);
             if hit.is_none() {
                 xae_raise(concat("Type error: types ", xae_format_sexp(cargs), " do not implement trait ", tnm))
@@ -4531,6 +4523,8 @@ fn xae_t15_stamp_expr(e: Val, env: Val, want: Val, scope: Val, ctx: Val) -> Val 
         let w = xae_t15_unwrap_opt_want(want);
         if ((h == "quote") || (h == "quasiquote") || (h == "__xa_vec_lit")) {
             e
+        } else if ((h == "pack-dyn") && pairp(args) && pairp(tail(args))) {
+            vec![head(e), head(args), xae_t15_stamp_expr(head(tail(args)), env, None, scope, ctx)]
         } else if ((h == "let") || (h == "let*") || (h == "par-let")) {
             if pairp(args) {
                 let (nb, env2) = xae_t15_stamp_let_bnds(head(args), env, env, (h == "let*"), scope, ctx, None);

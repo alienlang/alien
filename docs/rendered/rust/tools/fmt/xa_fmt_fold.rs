@@ -2072,7 +2072,10 @@ pub fn xaf_t2_bad_tmpl_head_p(hd: Val) -> Val {
                                                                             } else {
                                                                                 al_or(
                                                                                     xaf_trait_impl_head_p(hn),
-                                                                                    || ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || (hn == "unquote-splicing"))))
+                                                                                    || (
+                                                                                        (hn == "pack-dyn") ||
+                                                                                        ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || (hn == "unquote-splicing"))))
+                                                                                    )
                                                                                 )
                                                                             }
                                                                         }
@@ -4084,7 +4087,12 @@ fn xaf_xform_trait_impl_form(nd: Val, hn: Val, items: Val, bound: Val, flags: Va
 } else {
     flags
 }, None, None);
-    xaf_ret_list_if(chg, cons(head(items), xaf_append(hdr, ms)), al_at(nd, 2), nd)
+    xaf_ret_list_if(
+        (if al_truthy(&(chg)) { chg } else { xaf_t18b_trait_hdr_change_p(hdr, bound) }),
+        cons(head(items), xaf_append(hdr, ms)),
+        al_at(nd, 2),
+        nd
+    )
 }
 
 /// Top-level CST node transformer; folds discovered templates in preorder before descending.
@@ -4378,7 +4386,9 @@ pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
                             }
                         }
                         112 => {
-                            if ((hn == "par-let") && (xaf_list_len(items) >= 3)) {
+                            if (hn == "pack-dyn") {
+                                xaf_t18b_xform_pack(nd, items, bound, flags)
+                            } else if ((hn == "par-let") && (xaf_list_len(items) >= 3)) {
                                 xaf_xform_let_form(nd, hn, bound, flags)
                             } else {
                                 xaf_xform_call_default(nd, items, bound, flags)

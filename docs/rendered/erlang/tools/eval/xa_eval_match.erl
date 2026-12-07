@@ -1719,71 +1719,77 @@ xae_smv_walk(E, Ctx) ->
                     Hn = string:lowercase(al_str(al_car(E))),
                     case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                         true -> true;
-                        false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
-                            true -> case (is_list(Args) andalso Args =/= []) of
-                                true ->
-                                    xae_smv_walk_bnds(al_car(Args), Ctx),
-                                    xae_smv_walk_list(al_cdr(Args), Ctx);
+                        false -> case (Hn =:= "pack-dyn") of
+                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                true -> xae_smv_walk(al_car(al_cdr(Args)), Ctx);
                                 false -> true
                             end;
-                            false -> case (Hn =:= "par-let") of
+                            false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
                                 true -> case (is_list(Args) andalso Args =/= []) of
                                     true ->
-                                        xae_smv_chk_bnds(al_car(Args)),
-                                        xae_smv_walk_bnd_inits(al_car(Args), Ctx),
+                                        xae_smv_walk_bnds(al_car(Args), Ctx),
                                         xae_smv_walk_list(al_cdr(Args), Ctx);
                                     false -> true
                                 end;
-                                false -> case (Hn =:= "quasiquote") of
+                                false -> case (Hn =:= "par-let") of
                                     true -> case (is_list(Args) andalso Args =/= []) of
-                                        true -> xae_smv_walk_qq(al_car(Args), 0, Ctx);
+                                        true ->
+                                            xae_smv_chk_bnds(al_car(Args)),
+                                            xae_smv_walk_bnd_inits(al_car(Args), Ctx),
+                                            xae_smv_walk_list(al_cdr(Args), Ctx);
                                         false -> true
                                     end;
-                                    false -> case (Hn =:= "cond") of
-                                        true -> xae_smv_walk_cond(Args, Ctx);
-                                        false -> case (Hn =:= "lambda") of
-                                            true -> xae_smv_walk_list(xae_smv_lambda_body(Args), Ctx);
-                                            false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind") orelse (Hn =:= "__xa_setq")) of
-                                                true -> case (is_list(Args) andalso Args =/= []) of
-                                                    true -> xae_smv_walk_list(al_cdr(Args), Ctx);
-                                                    false -> true
-                                                end;
-                                                false -> case (Hn =:= "case") of
+                                    false -> case (Hn =:= "quasiquote") of
+                                        true -> case (is_list(Args) andalso Args =/= []) of
+                                            true -> xae_smv_walk_qq(al_car(Args), 0, Ctx);
+                                            false -> true
+                                        end;
+                                        false -> case (Hn =:= "cond") of
+                                            true -> xae_smv_walk_cond(Args, Ctx);
+                                            false -> case (Hn =:= "lambda") of
+                                                true -> xae_smv_walk_list(xae_smv_lambda_body(Args), Ctx);
+                                                false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind") orelse (Hn =:= "__xa_setq")) of
                                                     true -> case (is_list(Args) andalso Args =/= []) of
-                                                        true ->
-                                                            xae_smv_walk(al_car(Args), Ctx),
-                                                            xae_smv_walk_bodies(al_cdr(Args), Ctx);
+                                                        true -> xae_smv_walk_list(al_cdr(Args), Ctx);
                                                         false -> true
                                                     end;
-                                                    false -> case (Hn =:= "match") of
+                                                    false -> case (Hn =:= "case") of
                                                         true -> case (is_list(Args) andalso Args =/= []) of
                                                             true ->
                                                                 xae_smv_walk(al_car(Args), Ctx),
-                                                                xae_t18_walk_cls_dflts(al_cdr(Args), fun(X) -> xae_smv_walk(X, Ctx) end),
-                                                                xae_smv_walk_bodies(al_cdr(Args), Ctx),
-                                                                xae_smv_match(al_car(Args), al_cdr(Args), Ctx);
+                                                                xae_smv_walk_bodies(al_cdr(Args), Ctx);
                                                             false -> true
                                                         end;
-                                                        false -> case (Hn =:= "recv-match") of
-                                                            true -> Pr = xae_smv_parse_recv(Args, nil, nil, nil),
-                                                            Rtbl = al_put(al_at(Ctx, 0), " fntps", al_at(Ctx, 1)),
-                                                            xae_t18_walk_cls_dflts(Args, fun(X_1) -> xae_smv_walk(X_1, Ctx) end),
-                                                            xae_smv_walk_recv_bodies(al_at(Pr, 0), Ctx),
-                                                            xae_smv_walk_list(al_at(Pr, 2), Ctx),
-                                                            xae_smv_recv_loop(
-                                                                lists:reverse(al_at(Pr, 0)),
-                                                                case (not al_null(xae_smv_detect_recv(al_at(Pr, 0), Rtbl))) of
-                                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                                    _ ->
-                                                                        xae_smv_any_adt_recv(al_at(Pr, 0), Rtbl)
-                                                                end,
-                                                                Rtbl
-                                                            );
-                                                            false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
-                                                                true -> xae_t18_smv_walk_some(Hn, Args, Ctx);
-                                                                false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
-                                                                    true -> xae_t18_smv_walk_ifmatch(Hn, Args, Ctx);
-                                                                    false -> xae_smv_walk_list(Args, Ctx)
+                                                        false -> case (Hn =:= "match") of
+                                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                                true ->
+                                                                    xae_smv_walk(al_car(Args), Ctx),
+                                                                    xae_t18_walk_cls_dflts(al_cdr(Args), fun(X) -> xae_smv_walk(X, Ctx) end),
+                                                                    xae_smv_walk_bodies(al_cdr(Args), Ctx),
+                                                                    xae_smv_match(al_car(Args), al_cdr(Args), Ctx);
+                                                                false -> true
+                                                            end;
+                                                            false -> case (Hn =:= "recv-match") of
+                                                                true -> Pr = xae_smv_parse_recv(Args, nil, nil, nil),
+                                                                Rtbl = al_put(al_at(Ctx, 0), " fntps", al_at(Ctx, 1)),
+                                                                xae_t18_walk_cls_dflts(Args, fun(X_1) -> xae_smv_walk(X_1, Ctx) end),
+                                                                xae_smv_walk_recv_bodies(al_at(Pr, 0), Ctx),
+                                                                xae_smv_walk_list(al_at(Pr, 2), Ctx),
+                                                                xae_smv_recv_loop(
+                                                                    lists:reverse(al_at(Pr, 0)),
+                                                                    case (not al_null(xae_smv_detect_recv(al_at(Pr, 0), Rtbl))) of
+                                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                        _ ->
+                                                                            xae_smv_any_adt_recv(al_at(Pr, 0), Rtbl)
+                                                                    end,
+                                                                    Rtbl
+                                                                );
+                                                                false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                                                    true -> xae_t18_smv_walk_some(Hn, Args, Ctx);
+                                                                    false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                                                        true -> xae_t18_smv_walk_ifmatch(Hn, Args, Ctx);
+                                                                        false -> xae_smv_walk_list(Args, Ctx)
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -2851,6 +2857,7 @@ end);
         true -> xae_xat_audit_program(ExpandedT15, Smap2);
         false -> true
     end,
+    xae_t18b_audit_program(ExpandedT15, Smap2),
     {values, V, Ng}.
 
 %% Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.

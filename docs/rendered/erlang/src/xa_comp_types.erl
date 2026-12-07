@@ -1263,29 +1263,32 @@ xa_typ_eval(Expr, Env, Kstk, State) ->
                                                 false -> case (Hn =:= "__xa_uniq") of
                                                     true -> case al_truthy(xa_mty_marker_spec(Args)) of
                                                         true -> xa_typ_eval_mty_marker(Args, Env, Kstk, State);
-                                                        false -> case al_truthy(xa_typ_mfld_hint(Args, Env, State)) of
-                                                            true -> xa_typ_cont(xa_typ_mfld_hint(Args, Env, State), Kstk, State);
-                                                            false -> case al_truthy(xa_typ_mfld_call(Args, Env)) of
-                                                                true -> xa_typ_eval(xa_typ_mfld_call(Args, Env), Env, Kstk, State);
-                                                                false -> case (al_pairp(al_cdr(Args)) andalso
-                                                                    al_pairp(al_cdr(al_cdr(Args))) andalso
-                                                                    al_truthy(xa_cc_copy_tag_p(al_nth(2, Args)))) of
-                                                                    true -> xa_typ_eval(al_nth(1, al_nth(2, Args)), Env, Kstk, State);
-                                                                    false -> case al_pairp(al_cdr(Args)) of
-                                                                        true -> D = case al_pairp(al_cdr(al_cdr(Args))) of
-                                                                            true -> xa_typ_ann_num_name(al_nth(2, Args), State);
-                                                                            false -> nil
-                                                                        end,
-                                                                        xa_typ_eval(
-                                                                            al_nth(1, Args),
-                                                                            Env,
-                                                                            case (D =:= nil orelse D =:= []) of
-                                                                                true -> Kstk;
-                                                                                false -> al_cons([14, D], Kstk)
+                                                        false -> case al_truthy(xa_trdyn_mspec(Args)) of
+                                                            true -> xa_typ_cont(0, Kstk, State);
+                                                            false -> case al_truthy(xa_typ_mfld_hint(Args, Env, State)) of
+                                                                true -> xa_typ_cont(xa_typ_mfld_hint(Args, Env, State), Kstk, State);
+                                                                false -> case al_truthy(xa_typ_mfld_call(Args, Env)) of
+                                                                    true -> xa_typ_eval(xa_typ_mfld_call(Args, Env), Env, Kstk, State);
+                                                                    false -> case (al_pairp(al_cdr(Args)) andalso
+                                                                        al_pairp(al_cdr(al_cdr(Args))) andalso
+                                                                        al_truthy(xa_cc_copy_tag_p(al_nth(2, Args)))) of
+                                                                        true -> xa_typ_eval(al_nth(1, al_nth(2, Args)), Env, Kstk, State);
+                                                                        false -> case al_pairp(al_cdr(Args)) of
+                                                                            true -> D = case al_pairp(al_cdr(al_cdr(Args))) of
+                                                                                true -> xa_typ_ann_num_name(al_nth(2, Args), State);
+                                                                                false -> nil
                                                                             end,
-                                                                            State
-                                                                        );
-                                                                        false -> xa_typ_cont(0, Kstk, State)
+                                                                            xa_typ_eval(
+                                                                                al_nth(1, Args),
+                                                                                Env,
+                                                                                case (D =:= nil orelse D =:= []) of
+                                                                                    true -> Kstk;
+                                                                                    false -> al_cons([14, D], Kstk)
+                                                                                end,
+                                                                                State
+                                                                            );
+                                                                            false -> xa_typ_cont(0, Kstk, State)
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -2697,18 +2700,21 @@ xa_typ_chk_loop(Stk, State) ->
                                                             true -> xa_typ_chk_loop(al_cons([al_nth(1, Args), Env, Exp], Rem), State);
                                                             false -> xa_typ_chk_loop(Rem, State)
                                                         end;
-                                                        false -> case (not al_null(xa_gtyp_mfld_spec(Args))) of
-                                                            true -> case al_truthy(xa_typ_chk_ret(Expr, Env, Exp, State)) of
-                                                                true -> xa_typ_chk_loop(Rem, State);
-                                                                false -> nil
-                                                            end;
-                                                            false -> case (al_pairp(al_cdr(Args)) andalso
-                                                                al_pairp(al_cdr(al_cdr(Args))) andalso
-                                                                al_truthy(xa_cc_copy_tag_p(al_nth(2, Args)))) of
-                                                                true -> xa_typ_chk_loop(al_cons([al_nth(1, al_nth(2, Args)), Env, Exp], Rem), State);
-                                                                false -> case al_pairp(al_cdr(Args)) of
-                                                                    true -> xa_typ_chk_loop(al_cons([al_nth(1, Args), Env, Exp], Rem), State);
-                                                                    false -> xa_typ_chk_loop(Rem, State)
+                                                        false -> case al_truthy(xa_trdyn_mspec(Args)) of
+                                                            true -> xa_typ_chk_loop(Rem, State);
+                                                            false -> case (not al_null(xa_gtyp_mfld_spec(Args))) of
+                                                                true -> case al_truthy(xa_typ_chk_ret(Expr, Env, Exp, State)) of
+                                                                    true -> xa_typ_chk_loop(Rem, State);
+                                                                    false -> nil
+                                                                end;
+                                                                false -> case (al_pairp(al_cdr(Args)) andalso
+                                                                    al_pairp(al_cdr(al_cdr(Args))) andalso
+                                                                    al_truthy(xa_cc_copy_tag_p(al_nth(2, Args)))) of
+                                                                    true -> xa_typ_chk_loop(al_cons([al_nth(1, al_nth(2, Args)), Env, Exp], Rem), State);
+                                                                    false -> case al_pairp(al_cdr(Args)) of
+                                                                        true -> xa_typ_chk_loop(al_cons([al_nth(1, Args), Env, Exp], Rem), State);
+                                                                        false -> xa_typ_chk_loop(Rem, State)
+                                                                    end
                                                                 end
                                                             end
                                                         end

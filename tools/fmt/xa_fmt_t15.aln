@@ -53,7 +53,7 @@
          (and (not (null h1))
               (not (xaf-defun-head-p h1))
               (not (xaf-t15-kw-sym-p h1))
-              (or (xaf-impl-cons-shape-p a0)
+              (or (xaf-t18b-impl-prefix-p a0) (xaf-impl-cons-shape-p a0)
                   (and (eq (at a0 0) 'list)
                        (pairp (at a0 1))
                        (pairp (cdr (at a0 1)))
@@ -147,7 +147,8 @@
     (bind (_pre w-it ctrs) (xaf-t15-split-where (at hdr-nd 1) nil)
       (if (and (not (null w-it))
                (pairp ctrs)
-               (xaf-node-over-col-p hdr-nd (get bound "__xaf_src__") 80))
+               (or (xaf-node-over-col-p hdr-nd (get bound "__xaf_src__") 80)
+                   (xaf-t18b-trait-hdr-change-p ctrs bound)))
         (values t (xaf-t15-mk-where-hdr-node (at hdr-nd 1) (at hdr-nd 2)))
         (values nil hdr-nd)))))
 
@@ -196,7 +197,7 @@
     (bytes-concat (reverse acc))
     (let* ((it (car ctrs))
            (tr (xaf-emit-triv (xaf-item-triv it) ccol nil))
-           (bs (xaf-emit-item-body src it ccol)))
+           (bs (xaf-t18b-emit-trait-hdr-item src it ccol)))
       (xaf-t15-emit-where-ctrs src (cdr ctrs) ccol (cons (cat "\n" tr (xaf-spaces ccol) bs) acc)))))
 
 ;; Pretty-print a generic `def` header `(name tp ... :where c1 c2 ...)` inline when <= 80 cols, else one
@@ -204,10 +205,13 @@
 (def xaf-t15-emit-where-hdr (src nd col)
   (let* ((items (at nd 1))
          (trail (at nd 2))
+         (flat (xaf-t18b-flat-effect-header src nd col))
          (inl (if (null trail) (xaf-emit-inline-args src items (fx+ col 1) nil) nil)))
-    (if (and (not (null inl)) (fx<= (+ col 1 (len inl)) 80))
-      (cat "(" (sub inl 1 (len inl)) ")")
-      (bind (pre w-it ctrs) (xaf-t15-split-where items nil)
+    (cond
+      ((and (not (null flat)) (fx<= (fx+ col (len flat)) 80)) flat)
+      ((and (not (null inl)) (fx<= (+ col 1 (len inl)) 80)) (cat "(" (sub inl 1 (len inl)) ")"))
+      (t
+        (bind (pre w-it ctrs) (xaf-t15-split-where items nil)
         (let* ((pre-inl (xaf-emit-inline-args src pre (fx+ col 1) nil))
                (pre-s (if (not (null pre-inl))
                         (sub pre-inl 1 (len pre-inl))
@@ -217,7 +221,7 @@
                (on-same-col (+ col 3 (len pre-s) (len w-s)))
                (c0-same (if (and (not (null pre-inl)) (null (xaf-item-triv w-it)) (null (xaf-item-triv c0))
                                  (fx= (len (xaf-item-eol w-it)) 0))
-                          (xaf-emit-item-body src c0 on-same-col)
+                          (xaf-t18b-emit-trait-hdr-item src c0 on-same-col)
                           nil))
                (same-ok (and (not (null c0-same)) (not (xaf-has-nl c0-same))
                              (fx<= (fx+ on-same-col (len c0-same)) 80))))
@@ -227,9 +231,9 @@
             (let* ((wcol (fx+ col 2))
                    (wtr (xaf-emit-triv (xaf-item-triv w-it) wcol nil))
                    (ccol (fx+ wcol (fx+ (len w-s) 1)))
-                   (c0-s (xaf-emit-item-body src c0 ccol))
+                   (c0-s (xaf-t18b-emit-trait-hdr-item src c0 ccol))
                    (rest-s (xaf-t15-emit-where-ctrs src (cdr ctrs) ccol nil)))
-              (xaf-emit-close (cat "(" pre-s "\n" wtr (xaf-spaces wcol) w-s " " c0-s rest-s) trail ccol))))))))
+              (xaf-emit-close (cat "(" pre-s "\n" wtr (xaf-spaces wcol) w-s " " c0-s rest-s) trail ccol)))))))))
 
 ;;; ============================================================================
 ;;; Wave-T15 self-test suite

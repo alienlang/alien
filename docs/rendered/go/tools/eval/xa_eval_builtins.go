@@ -3326,6 +3326,8 @@ func xaeModRwType(texpr any, tpset any, env any) any {
 		}
 	} else if alTruthy(xaeT12QuoteTypeP(texpr)) {
 		return texpr
+	} else if alTruthy(xaeT18bDynFormP(texpr)) {
+		return xaeT18bModRwDynType(texpr, tpset, env)
 	} else if alTruthy(xaeT15RecordFormP(texpr)) {
 		return xaeT15ModRwRecord(texpr, tpset, env)
 	} else if (alTruthy(xaeT12RefineShapeP(texpr)) &&

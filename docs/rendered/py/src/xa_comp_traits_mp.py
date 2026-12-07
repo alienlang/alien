@@ -189,7 +189,7 @@ def xa_trmp_chk_tparams(xs, disp, seen, acc):
         if al_truthy(xa_trmp_kw_p(p)):
             raise RuntimeError(("Type error: keyword " + (raw + " is not a type parameter")))
         elif al_truthy(xa_sym_bang_p(p)):
-            raise RuntimeError(("Trait error: effect parameters are not supported in the header of trait " + disp))
+            raise RuntimeError(("Trait error: invalid effect parameter " + (raw + (" in the header of trait " + disp))))
         elif (al_equal(raw, "") or
             al_truthy(xa_prim_type_name_p(low)) or
             (string_find(raw, "/", 0) >= 0) or
@@ -265,8 +265,9 @@ def xa_trmp_nonident_loop(es, tp):
     else:
         return True
 
-# Validates one `(Super tpi ...)` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
-# supertrait must be declared, applied at its own arity, to parameters of the declaring trait.
+# Validates one `(Super tpi ... [E ...])` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
+# supertrait must be declared, applied at its own arity, to parameters of the declaring trait (trailing effect
+# arguments, Wave-T18 rule 15, are validated and recorded by `xa-tref-super-effs`).
 def xa_trmp_super_entry(e, disp, low, tps, ctx):
     _sh = (
         True
@@ -291,12 +292,13 @@ def xa_trmp_super_entry(e, disp, low, tps, ctx):
         if ((srec is None) and (prov is None))
         else True
     )
+    targs = tail(xa_tref_strip_app(e))
     _ar = (
         True
         if al_truthy(prov)
-        else xa_trmp_chk_arity(sdisp, xa_trmp_trec_n(srec), xa_list_len(tail(e)))
+        else xa_trmp_chk_arity(sdisp, xa_trmp_trec_n(srec), xa_list_len(targs))
     )
-    idx = xa_trmp_super_idxs(tail(e), tps, sdisp, disp, None)
+    idx = xa_trmp_super_idxs(targs, tps, sdisp, disp, None)
     _cy = (
         raise_err(("Trait error: supertrait cycle between " + (disp + (" and " + sdisp))))
         if al_truthy(xa_tr_eff_member_p(low, xa_trmp_super_names_close([slow], ctx)))
@@ -405,12 +407,14 @@ def xa_trmp_add_trait(f, ctx):
             al_truthy(xa_decl_name_bad_p(head(hdr))))
         else True
     )
+    eps = xa_tref_hdr_eps(tail(hdr), disp, None, None)
+    thdr = xa_tref_hdr_types(tail(hdr), None)
     _np = (
         True
-        if pairp(tail(hdr))
+        if pairp(thdr)
         else raise_err(("Trait error: trait " + (disp + " expects at least 1 type parameter")))
     )
-    tps = xa_trmp_chk_tparams(tail(hdr), disp, None, None)
+    tps = xa_trmp_chk_tparams(thdr, disp, None, None)
     _dup = (
         raise_err(("Trait error: duplicate trait " + disp))
         if al_truthy(xa_sb_has_p(("t:" + low), ctx))
@@ -428,7 +432,14 @@ def xa_trmp_add_trait(f, ctx):
     recs0 = xa_tr_exp_recs(xa_tr_parse_methods(ms2, disp, tp1, actx, None, None), tps, actx, None)
     recs = xa_trmp_method_dets(recs0, tps, disp, actx, None)
     _mm = xa_tr_chk_method_mods(recs, xa_tr_name_mod(low), disp)
-    rec = [disp, head(tps), recs, xa_trmp_ident_names(smaps, xa_list_len(tps), None), tps, smaps, assocs]
+    eff = xa_tref_with_super_effs(
+        xa_tref_chk_trait(recs, eps, disp),
+        xa_tref_super_effs(head(sp), eps, disp, ctx, None)
+    )
+    rec = xa_tref_trec_with_eff(
+        [disp, head(tps), recs, xa_trmp_ident_names(smaps, xa_list_len(tps), None), tps, smaps, assocs],
+        eff
+    )
     ctx1 = xa_avl_put(("t:" + low), rec, actx)
     return xa_tr_add_methods(recs, low, ctx1)
 
@@ -565,9 +576,9 @@ def xa_trmp_pimpl_form_p(f):
 # Trait application header of an impl form (`(Trait T ...)`), whichever of the two shapes it takes.
 def xa_trmp_impl_hdr(f):
     if al_truthy(xa_trmp_pimpl_form_p(f)):
-        return nth(2, f)
+        return xa_tref_strip_app(nth(2, f))
     elif pairp(tail(f)):
-        return nth(1, f)
+        return xa_tref_strip_app(nth(1, f))
     else:
         return None
 
@@ -803,10 +814,15 @@ def xa_trmp_lower_impl(f, ctx):
     _tk = (raise_err(("Impl error: unknown trait " + tdisp)) if (trec is None) else True)
     targets = tail(hdr)
     _ar = xa_trmp_chk_arity(tdisp, xa_trmp_trec_n(trec), xa_list_len(targets))
-    ivars = (xa_tr_pimpl_tps(nth(1, f), tdisp, None, None) if al_truthy(pimpl) else None)
-    _ct = xa_tr_chk_pimpl_tps(ivars, tdisp, ctx)
-    ivs = xa_trmp_cars(ivars, None)
+    psplit = (xa_tref_pimpl_split(nth(1, f), tdisp, None, None, None) if al_truthy(pimpl) else None)
+    ivars0 = (xa_tr_pimpl_tps(head(psplit), tdisp, None, None) if al_truthy(pimpl) else None)
+    _ct = xa_tr_chk_pimpl_tps(ivars0, tdisp, ctx)
+    _cs = xa_tref_chk_shorthand(ivars0, ("impl of trait " + tdisp), ctx)
+    ivs = xa_trmp_cars(ivars0, None)
     tydisp = (xa_tr_ty_show(head(targets)) if (tail(targets) is None) else xa_trmp_tuple_show(targets))
+    ie = xa_tref_impl_eff(f, trec, tdisp, tydisp, pimpl, nth(1, psplit), nth(2, psplit), ctx)
+    ivars = xa_tref_merge_ivars(ivars0, nth(3, ie), None)
+    srecs = (nth(2, trec) if (nth(0, ie) is None) else xa_tref_sigma_recs(nth(2, trec), nth(0, ie), None))
     pats = xa_trmp_parse_patterns(targets, ivs, tdisp, tydisp, ctx, None)
     pvs = xa_trmp_pattern_vars(pats, None)
     _ln = xa_trmp_chk_linear(pvs, None, tdisp)
@@ -818,10 +834,14 @@ def xa_trmp_lower_impl(f, ctx):
     ds = xa_trat_expand_bare_ms(tail(sa), xa_trmp_trec_assocs(trec), None, binds)
     env = xa_trmp_impl_env(xa_trmp_trec_tps(trec), targets, tlow, pats, binds, ctx)
     tycomp = (xa_trmp_patterns_comp(pats, None) if al_truthy(pimpl) else xa_trmp_tuple_comp(targets, None))
-    hps = (xa_tr_pimpl_hps(ivars, None) if al_truthy(pimpl) else None)
+    hps = (
+        xa_tref_pimpl_hps(xa_tr_pimpl_hps(ivars0, None), nth(1, psplit), nth(2, psplit))
+        if al_truthy(pimpl)
+        else None
+    )
     lr = xa_tr_lower_methods(
         ds,
-        [tdisp, None, nth(2, trec)],
+        [tdisp, None, srecs],
         tlow,
         tdisp,
         tycomp,
@@ -833,23 +853,23 @@ def xa_trmp_lower_impl(f, ctx):
         ctx
     )
     _sdf = xa_trmp_chk_seeded_defaults(xa_nth_safe(7, trec), tail(lr), tdisp, tlow, ctx)
-    inh = xa_tr_inherit_methods(
-        nth(2, trec),
-        tail(lr),
-        tlow,
-        None,
-        tdisp,
-        tycomp,
-        tydisp,
-        env,
-        hps,
-        ctx,
-        None
-    )
+    inh = xa_tr_inherit_methods(srecs, tail(lr), tlow, None, tdisp, tycomp, tydisp, env, hps, ctx, None)
     info = [tlow, tdisp, pats, targets, tydisp, ivars, binds, tycomp]
     return cons(
         xa_append_fast(head(lr), inh),
-        xa_trmp_note_dc(inh, xa_trmp_cons_of(cons(tlow, targets), ivars, ctx), xa_tr_note_inherited(inh, xa_tr_name_mod(tlow), xa_trmp_reg_impl(info, trec, ctx)))
+        xa_trmp_note_dc(inh, xa_trmp_cons_of(cons(tlow, targets), ivars, ctx), xa_tr_note_inherited(
+            inh,
+            xa_tr_name_mod(tlow),
+            xa_tref_reg(
+                tlow,
+                trec,
+                pimpl,
+                xa_trmp_tuple_ident(targets),
+                tycomp,
+                ie,
+                xa_trmp_reg_impl(info, trec, ctx)
+            )
+        ))
     )
 
 # Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
@@ -1453,6 +1473,8 @@ def xa_trmp_match_loop(stk, tpset, env, ctx):
             return xa_trmp_match_loop(rem, tpset, env, ctx)
         elif (pairp(pat) and al_truthy(xa_trat_proj_p(pat, ctx))):
             return xa_trmp_match_loop(rem, tpset, env, ctx)
+        elif al_truthy(xa_tref_effarg_p(pat)):
+            return xa_trmp_match_loop(rem, tpset, env, ctx)
         elif symbolp(pat):
             return xa_trmp_match_sym(pat, ty, rem, tpset, env, ctx)
         elif al_truthy(xa_tr_struct_ref_p(pat)):
@@ -1778,7 +1800,18 @@ def xa_trmp_rw_method(hn, args, tys, tps, ctx, st):
         return xa_trmp_rw_conc(hn, args, tlow, tdisp, trec, tuple_2, rty, ctx, st)
     elif al_truthy(xa_tr_abs_p(tps)):
         _e = xa_trmp_chk_entailed(tlow, tdisp, tuple_2, tps, ctx)
-        return [xa_trmp_stub_call(mrec, xa_trmp_inst_ptys(ps, env2, tps, ctx, None), rty, args), rty, st]
+        return xa_tref_stub(
+            tlow,
+            trec,
+            mrec,
+            xa_trmp_inst_ptys(ps, env2, tps, ctx, None),
+            rty,
+            args,
+            tuple_2,
+            tps,
+            ctx,
+            st
+        )
     else:
         return xa_trmp_rw_open_live(hn, args, tlow, tdisp, trec, tuple_2, rty, tps, ctx, st, mdisp)
 
@@ -1975,7 +2008,8 @@ def xa_trmp_where_cons(cs, fname, alltp, ctx, un, mu, eqs):
         ) is None):
             raise RuntimeError(("Type error: invalid constraint " + (format_sexp(c) + (" in " + fname))))
         else:
-            tdisp = str(head(c))
+            c_2 = cons(head(c), head(xa_tref_split_args(tail(c))))
+            tdisp = str(head(c_2))
             tlow = string_downcase(tdisp)
             trec = xa_trmp_trec(tlow, ctx)
             _k = (
@@ -1983,21 +2017,21 @@ def xa_trmp_where_cons(cs, fname, alltp, ctx, un, mu, eqs):
                 if (trec is None)
                 else True
             )
-            _a = xa_trmp_chk_arity(tdisp, xa_trmp_trec_n(trec), xa_list_len(tail(c)))
-            a1 = nth(1, c)
+            _a = xa_trmp_chk_arity(tdisp, xa_trmp_trec_n(trec), xa_list_len(tail(c_2)))
+            a1 = nth(1, c_2)
             unary = (
                 (
                     (xa_str_in_list_p(string_downcase(str(a1)), alltp) if (not (a1 is None)) else None)
                     if symbolp(a1)
                     else None
                 )
-                if (tail(tail(c)) is None)
+                if (tail(tail(c_2)) is None)
                 else None
             )
             if al_truthy(unary):
                 return xa_trmp_where_cons(tail(cs), fname, alltp, ctx, cons([string_downcase(str(a1)), tdisp], un), mu, eqs)
             else:
-                return xa_trmp_where_cons(tail(cs), fname, alltp, ctx, un, cons(cons(tlow, tail(c)), mu), eqs)
+                return xa_trmp_where_cons(tail(cs), fname, alltp, ctx, un, cons(cons(tlow, tail(c_2)), mu), eqs)
 
 # Header type variables a constraint list mentions (anywhere in its arguments).
 def xa_trmp_cons_vars(cs, alltp, acc):
@@ -2274,7 +2308,10 @@ def xa_trmp_rw_generic(hn, args, tys, tps, ctx, st):
     if al_truthy(xa_tr_abs_p(tps)):
         _en = xa_tr_chk_entail(cps, tyargs, tps, ctx, hn)
         _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn)
-        call = cons(string_to_symbol(xa_tr_chk_name(hn)), args)
+        call = xa_tref_wrap_charge(
+            xa_tref_gen_charge(g, benv, tps, ctx),
+            cons(string_to_symbol(xa_tr_chk_name(hn)), args)
+        )
         need_ty = (
             (
                 (
@@ -2503,16 +2540,19 @@ def xa_trmp_subst_all(tys, env, acc):
 
 # Metadata record of a Wave-T15 trait the unit declares, from its validated trait table record.
 def xa_trmp_meta2_trait(tlow, trec):
-    return [
-        sym("__xa_trait_meta2"),
-        tlow,
-        nth(0, trec),
-        xa_trmp_trec_tps(trec),
-        xa_trmp_meta2_methods(nth(2, trec), None),
-        xa_trmp_trec_smaps(trec),
-        xa_trmp_meta2_assocs(xa_trmp_trec_assocs(trec), None),
-        xa_trmp_defaulted(nth(2, trec), None)
-    ]
+    return xa_append_fast(
+        [
+            sym("__xa_trait_meta2"),
+            tlow,
+            nth(0, trec),
+            xa_trmp_trec_tps(trec),
+            xa_trmp_meta2_methods(nth(2, trec), None),
+            xa_trmp_trec_smaps(trec),
+            xa_trmp_meta2_assocs(xa_trmp_trec_assocs(trec), None),
+            xa_trmp_defaulted(nth(2, trec), None)
+        ],
+        xa_tref_meta2_trait_slot(trec)
+    )
 
 # Method tuples of a meta2 trait record (the contract slot always present).
 def xa_trmp_meta2_methods(recs, acc):
@@ -2574,7 +2614,7 @@ def xa_trmp_meta2_impl(f, ctx):
     pimpl = xa_trmp_pimpl_form_p(f)
     h = xa_trmp_impl_hdr(f)
     tlow = string_downcase(str(head(h)))
-    ivars = (xa_trmp_iface_ivars(nth(1, f), None) if al_truthy(pimpl) else None)
+    ivars = (xa_trmp_iface_ivars(xa_tref_pimpl_tparams(nth(1, f)), None) if al_truthy(pimpl) else None)
     ivs = xa_trmp_cars(ivars, None)
     pats = xa_trmp_iface_pats(tail(h), ivs, None)
     comp = (xa_trmp_iface_pcomp(pats, None) if al_truthy(pimpl) else xa_trmp_tuple_comp(tail(h), None))
@@ -2583,14 +2623,17 @@ def xa_trmp_meta2_impl(f, ctx):
     if (comp is None):
         return None
     else:
-        return [
-            sym("__xa_impl_meta2"),
-            tlow,
-            pats,
-            xa_trmp_iface_inh_methods(xa_trmp_iface_methods(tail(sa), tlow, comp, pimpl, None), tlow, comp, pimpl, ctx),
-            ivars,
-            xa_trmp_iface_binds(head(sa), None)
-        ]
+        return xa_append_fast(
+            [
+                sym("__xa_impl_meta2"),
+                tlow,
+                pats,
+                xa_trmp_iface_inh_methods(xa_trmp_iface_methods(tail(sa), tlow, comp, pimpl, None), tlow, comp, pimpl, ctx),
+                ivars,
+                xa_trmp_iface_binds(head(sa), None)
+            ],
+            xa_tref_meta2_impl_slot(f)
+        )
 
 # A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
 # helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
@@ -2816,16 +2859,19 @@ def xa_trmp_seed_trait2(f, ctx):
     recs = xa_trmp_seed_methods2(nth(4, f), tps, None)
     smaps = nth(5, f)
     assocs = xa_trmp_seed_assocs(nth(6, f), None)
-    rec = [
-        nth(2, f),
-        head(tps),
-        recs,
-        xa_trmp_ident_names(smaps, xa_list_len(tps), None),
-        tps,
-        smaps,
-        assocs,
-        nth(7, f)
-    ]
+    rec = xa_tref_trec_with_eff(
+        [
+            nth(2, f),
+            head(tps),
+            recs,
+            xa_trmp_ident_names(smaps, xa_list_len(tps), None),
+            tps,
+            smaps,
+            assocs,
+            nth(7, f)
+        ],
+        (tail(nth(8, f)) if pairp(xa_nth_safe(8, f)) else None)
+    )
     return xa_trat_add_names(assocs, tlow, xa_tr_add_methods(recs, tlow, xa_avl_put(("t:" + tlow), rec, ctx)))
 
 # Method records of a seeded meta2 trait.
@@ -2899,7 +2945,7 @@ def xa_trmp_seed_impl2(f, ctx):
     tys = xa_trmp_pat_types(nth(2, f), None)
     tydisp = (xa_tr_ty_show(head(tys)) if (tail(tys) is None) else xa_trmp_tuple_show(tys))
     binds = xa_trmp_seed_binds(nth(5, f), None)
-    ctx1 = xa_trmp_note_ip(tlow, pats, tydisp, ctx)
+    ctx1 = xa_tref_seed_impl(f, tlow, trec, pats, tys, xa_trmp_note_ip(tlow, pats, tydisp, ctx))
     if (trec is None):
         return ctx1
     elif pairp(nth(4, f)):

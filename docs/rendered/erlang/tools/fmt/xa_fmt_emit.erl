@@ -302,7 +302,7 @@ xaf_emit_trait_hdr_rest(Src, Items, Col, CurCol, Acc) ->
                 true -> ("\n" ++ xaf_emit_triv(Tr, Icol, nil) ++ xaf_spaces(Icol));
                 false -> " "
             end,
-            Bs = xaf_emit_item_body(Src, It, Icol),
+            Bs = xaf_t18b_emit_trait_hdr_item(Src, It, Icol),
             NextCol = case ((al_len(Eol) > 0) orelse al_truthy(xaf_has_nl(Bs))) of
                 true -> -1;
                 false -> al_wrap((Icol + al_len(Bs)))
@@ -318,7 +318,7 @@ xaf_emit_trait_impl(Src, Hn, Args, HdS, Trail, Col) ->
     HdrS = case al_null(xaf_item_triv(A0)) of
         true ->
             A0Col = ((Col + al_len(Hn)) + 2),
-            A0S = xaf_emit_item_body(Src, A0, A0Col),
+            A0S = xaf_t18b_emit_trait_hdr_item(Src, A0, A0Col),
             EndCol = case ((al_len(xaf_item_eol(A0)) > 0) orelse al_truthy(xaf_has_nl(A0S))) of
                 true -> -1;
                 false -> al_wrap((A0Col + al_len(A0S)))

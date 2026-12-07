@@ -972,6 +972,7 @@
               (xae-t18-mod-rw-some hd hn args lex env))
              ((and (or (equal hn "if-match") (equal hn "when-match")) (pairp args) (pairp (cdr args)) (pairp (cddr args)))
               (xae-t18-mod-rw-ifmatch hd hn args lex env))
+             ((equal hn "pack-dyn") (xae-t18b-mod-rw-pack-dyn hd args lex env))
              ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
                   (equal hn "catch-return") (equal hn "return-val")
                   (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>")
@@ -1061,6 +1062,7 @@
             (n (xae-proper-list-len-loop args 0)))
        (cond
          ((xae-t15-record-head-p s) t)
+         ((equal s "dyn") (fx= n 1))
          ((and is-bang (equal s "vec"))
           (and (fx= n 1) (xae-mod-type-expr-p (car args) typs aliases modmap tpset)))
          ((and is-bang (equal s "map"))
@@ -1101,7 +1103,7 @@
              (t0-non-atomic (and (symbolp t0) (not (null t0))
                                  (let ((ts (string-downcase (str t0))))
                                    (or (equal ts "values") (equal ts "fn") (equal ts "function")
-                                       (equal ts "struct") (equal ts "?") (equal ts "tuple")))))
+                                       (equal ts "struct") (equal ts "dyn") (equal ts "?") (equal ts "tuple")))))
              (has-res (and (not res-tp) (xae-ret-mentions-result-p p0))))
         (cond
           ((and (not res-tp) (not res-ty) (not t0-non-atomic) (eq p0 'result))
@@ -1112,7 +1114,7 @@
            (let ((ts (string-downcase (str t0))))
              (cond
                ((or (equal ts "values") (equal ts "fn") (equal ts "function") (equal ts "struct")
-                    (equal ts "?") (equal ts "tuple"))
+                    (equal ts "dyn") (equal ts "?") (equal ts "tuple"))
                 (xae-mod-rw-type rawret tpset env))
                ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                     (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
@@ -1407,14 +1409,16 @@
 
 ;; Type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
 (def xae-mod-cs-tp-set (cs (acc xae-str-set)) -> xae-str-set
-  (if (not (pairp cs))
-    acc
-    (xae-mod-cs-tp-set (cdr cs)
-      (cond
-        ((and (symbolp (car cs)) (not (null (car cs)))) (put acc (string-downcase (str (car cs))) t))
-        ((and (pairp (car cs)) (symbolp (car (car cs))) (not (null (car (car cs)))))
-         (put acc (string-downcase (str (car (car cs)))) t))
-        (t acc)))))
+  (cond
+    ((not (pairp cs)) acc)
+    ((and (symbolp (car cs)) (not (null (car cs))) (equal (string-downcase (str (car cs))) ":where")) acc)
+    (t
+     (xae-mod-cs-tp-set (cdr cs)
+       (cond
+         ((and (symbolp (car cs)) (not (null (car cs)))) (put acc (string-downcase (str (car cs))) t))
+         ((and (pairp (car cs)) (symbolp (car (car cs))) (not (null (car (car cs)))))
+          (put acc (string-downcase (str (car (car cs)))) t))
+         (t acc))))))
 
 ;; Qualifies a parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: constraint and trait names resolve
 ;; in the module's scope, the target and method signatures keep the impl's type parameters unqualified.

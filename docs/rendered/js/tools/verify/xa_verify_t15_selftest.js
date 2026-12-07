@@ -465,10 +465,11 @@ function xanStT15TraitsRecords() {
       )
       : null
   );
-  return xanStReport(
+  const ok15 = xanStReport(
     "t15-traits-records",
     ok,
     ((!al_truthy(head(gr))) ? ("positive suite failed: " + al_str(tail(gr))) : ((!al_truthy(head(br))) ? ("negative suite failed: " + al_str(tail(br))) : ((!al_truthy(head(cnt))) ? ("counted record positive failed: " + al_str(tail(cnt))) : ((!al_truthy(head(cnt2))) ? ("counted trait positive failed: " + al_str(tail(cnt2))) : (al_truthy(head(eqb)) ? "an unsound literal-get fold was certified as equivalent" : ("positive=" + al_str(tail(gr)) + " rejected=" + al_str(tail(br)) + "/" + al_str(tail(br)) + " record_vcs=" + al_str(al_at(tail(cnt), 3n)) + " record_kernel_certs=" + al_str(al_at(tail(cnt), 4n)) + " trait_vcs=" + al_str(al_at(tail(cnt2), 3n)) + " trait_kernel_certs=" + al_str(al_at(tail(cnt2), 4n)) + " equiv_unsound_rejected=1/1"))))))
   );
+  return (al_truthy(ok15) ? xanStT18bEffTraitsDyn() : null);
 }
 

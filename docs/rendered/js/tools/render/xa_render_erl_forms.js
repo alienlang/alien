@@ -546,6 +546,8 @@ function xarErlTvarUsedListP(tp, xs) {
 function xarErlTvarUsedP(tp, ty) {
   if (al_truthy(xarT15RecordP(ty))) {
     return xarT15ErlRecordTvarUsedP(tp, ty);
+  } else if (al_truthy(xarT18bDynTypeP(ty))) {
+    return null;
   } else if (symbolp(ty)) {
     const [_isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     return al_equal(nm, tp);
@@ -621,6 +623,8 @@ function xarErlTypeSafeListP(xs, env, stbl, tpset, safeSet) {
 function xarErlTypeSafeP(ty, env, stbl, tpset, safeSet) {
   if (al_truthy(xarT15RecordP(ty))) {
     return xarT15ErlRecordSafeP(ty, env, stbl, tpset, safeSet);
+  } else if (al_truthy(xarT18bDynTypeP(ty))) {
+    return true;
   } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
     return true;
   } else if (symbolp(ty)) {
@@ -1183,7 +1187,7 @@ function xarErlRenderTrait(f, env, stbl, doc, annotate) {
     const tpset = (al_equal(tyvar, "") ? null : xarTparamStrsToSet([tyvar], new Map()));
     const stblTp = xarStblWithTpset(stbl, tpset);
     const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
-    return (doc + ann + "% " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + xarErlTraitSupersNote(f, tname, stbl) + xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, null) + xarErlTraitDefaultsNote(f, kw, stbl) + "\n");
+    return (doc + ann + "% " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + xarT18bTraitEffComment(f, "% ") + xarErlTraitSupersNote(f, tname, stbl) + xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, null) + xarErlTraitDefaultsNote(f, kw, stbl) + "\n");
   }
 }
 
@@ -1527,7 +1531,21 @@ function xarErlStubDefP(d, stbl) {
  */
 function xarErlRenderImpl(f, env, stbl, doc, annotate) {
   if (al_truthy(xarT15ImplP(f, env, stbl))) {
-    return xarT15ErlRenderImpl(f, env, stbl, doc, annotate);
+    const cm = xarErlEnvCurmod(env);
+    const tkey = xarResolveTraitKeyRaw(
+      al_str(xarT15ImplTrait(f)),
+      cm,
+      xarErlEnvAliases(env),
+      xarErlEnvUnqual(env),
+      stbl
+    );
+    const recs = xarTraitImplRecs(tkey, stbl);
+    const ddisp = (
+      al_truthy(xarImplIsLastRecP(f, cm, recs))
+        ? xarT18bErlDynDispatchers(tkey, recs, env, stbl)
+        : ""
+    );
+    return (xarT15ErlRenderImpl(f, env, stbl, doc, annotate) + ddisp);
   } else {
     const [traw, ty] = xarImplHdr(f);
     const cm = xarErlEnvCurmod(env);
@@ -1552,7 +1570,8 @@ function xarErlRenderImpl(f, env, stbl, doc, annotate) {
         ? xarErlTraitDispatchers(xarTraitMethodLows(xarTraitFormOf(tkey, stbl), impls), tkey, recs, env, stbl, null)
         : ""
     );
-    return (doc + ann + "% " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarErlRenderImplDefs(mems, env, stbl, annotate, null) + xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, null) + disp);
+    const ddisp = (al_truthy(isLast) ? xarT18bErlDynDispatchers(tkey, recs, env, stbl) : "");
+    return (doc + ann + "% " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarErlRenderImplDefs(mems, env, stbl, annotate, null) + xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, null) + disp + ddisp);
   }
 }
 

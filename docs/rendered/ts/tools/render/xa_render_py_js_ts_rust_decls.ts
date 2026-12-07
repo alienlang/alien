@@ -282,8 +282,10 @@ export function xarTsExtFwdDecls(mlows: unknown, tkey: string, stbl: unknown, kw
  * TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
  */
 export function xarRenderTraitEnv(f: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
-  if (al_truthy(xarT15TraitP(f))) {
-    return xarT15PjtrTrait(f, env, stbl, lang);
+  if ((al_equal(lang, "rust") && al_truthy(xarT18bTraitIsDynP(f)))) {
+    return xarT18bRustDynTrait(f, env, stbl);
+  } else if (al_truthy(xarT15TraitP(f))) {
+    return (xarT18bTraitEffComment(f, (al_equal(lang, "py") ? "# " : "// ")) + xarT15PjtrTrait(f, env, stbl, lang) + (al_equal(lang, "ts") ? xarT18bTsDynIface(f, env, stbl) : ""));
   } else {
     const [traw, tyvar] = xarTraitHdr(f);
     const kw = xarEnvKw(env);
@@ -310,9 +312,9 @@ export function xarRenderTraitEnv(f: unknown, env: unknown, stbl: unknown, lang:
     });
     const dcomp = xarTraitDefaultsCompanion(f, tname, env, stbl, lang, kw);
     if (al_equal(lang, "py")) {
-      return ("# " + note + "\n" + "class " + tname + (al_equal(tv, "") ? "" : ("[" + tv + "]")) + "(" + ((sups === null) ? "" : (stringJoin(xarMapList(sups, supApp), ", ") + ", ")) + "Protocol):\n" + ((al_len(body) === 0n) ? "    pass\n" : body) + "\n");
+      return ("# " + note + "\n" + xarT18bTraitEffComment(f, "# ") + "class " + tname + (al_equal(tv, "") ? "" : ("[" + tv + "]")) + "(" + ((sups === null) ? "" : (stringJoin(xarMapList(sups, supApp), ", ") + ", ")) + "Protocol):\n" + ((al_len(body) === 0n) ? "    pass\n" : body) + "\n");
     } else if (al_equal(lang, "js")) {
-      return ("/**\n * " + note + "\n" + (al_equal(tv, "") ? "" : (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytesConcat(
+      return ("/**\n * " + note + "\n" + xarT18bTraitEffComment(f, " * ") + (al_equal(tv, "") ? "" : (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytesConcat(
         xarMapList(
           sups,
           ((s) => {
@@ -328,7 +330,7 @@ export function xarRenderTraitEnv(f: unknown, env: unknown, stbl: unknown, lang:
           ? xarTsExtFwdDecls(xarTraitMethodLows(f, xarTraitImpls(tkey, stbl)), tkey, stbl, kw, null)
           : ""
       );
-      return ("/** " + note + " */\n" + "export interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + " = unknown>")) + ((sups === null) ? "" : (" extends " + stringJoin(xarMapList(sups, supApp), ", "))) + " {\n" + body + "}\n\n" + dcomp + ((al_len(extDecls) === 0n) ? "" : (extDecls + "\n")));
+      return ("/** " + note + " */\n" + xarT18bTraitEffComment(f, "// ") + "export interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + " = unknown>")) + ((sups === null) ? "" : (" extends " + stringJoin(xarMapList(sups, supApp), ", "))) + " {\n" + body + "}\n\n" + xarT18bTsDynIface(f, env, stbl) + dcomp + ((al_len(extDecls) === 0n) ? "" : (extDecls + "\n")));
     } else {
       const recs = xarTraitImplRecs(tkey, stbl);
       const fwd = (
@@ -336,7 +338,7 @@ export function xarRenderTraitEnv(f: unknown, env: unknown, stbl: unknown, lang:
           ? xarRustTraitForwarders(tkey, env, stbl)
           : ""
       );
-      return ("// " + note + "\n" + "pub trait " + tname + ((sups === null) ? "" : (": " + stringJoin(sups, " + "))) + " {\n" + body + "}\n\n" + fwd);
+      return ("// " + note + "\n" + xarT18bTraitEffComment(f, "// ") + "pub trait " + tname + ((sups === null) ? "" : (": " + stringJoin(sups, " + "))) + " {\n" + body + "}\n\n" + fwd);
     }
   }
 }
@@ -1547,7 +1549,7 @@ export function xarRustGenericForwarder(mlow: string, decl: unknown, tf: unknown
   return ("// " + xarSanitizeComment(
     ("Alien resolves trait method " + mlow + " statically; this view forwards through the trait bound."),
     true
-  ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + (al_truthy(xarStrInListP(mlow, xarTraitDefaultLows(tf))) ? " + Clone" : "") + ">(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", null) + ") -> " + (al_truthy(hasRet) ? xarRenderTypeIn(ret, "rust", kw, env, stblTp) : "Val") + " {\n    " + tv + "::" + nm + "(" + stringJoin(pn, ", ") + ")\n}\n\n");
+  ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + (al_truthy(xarStrInListP(mlow, xarTraitDefaultLows(tf))) ? " + Clone" : "") + ">(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", null) + ") -> " + (al_truthy(hasRet) ? xarRenderTypeIn(ret, "rust", kw, env, stblTp) : "Val") + " {\n    " + xarT18bRustFwdCall(tf, tv, nm, pn) + "\n}\n\n");
 }
 
 /**
@@ -1610,7 +1612,10 @@ export function xarTrimTrailingBlank(s: string): string {
  * constrained generic classes, factories or `impl<...>` blocks.
  */
 export function xarRenderImplEnv(f: unknown, env: unknown, stbl: unknown, lang: unknown): unknown {
-  if (al_truthy(xarT15ImplP(f, env, stbl))) {
+  if ((al_equal(lang, "rust") &&
+    al_truthy(xarT18bTkeyIsDynP(xarResolveTraitKeyEnv(al_str(xarT15ImplTrait(f)), env, stbl), stbl)))) {
+    return xarT18bRustDynImpl(f, env, stbl);
+  } else if (al_truthy(xarT15ImplP(f, env, stbl))) {
     return xarT15PjtrImpl(f, env, stbl, lang);
   } else {
     const [traw, ty] = xarImplHdr(f);
