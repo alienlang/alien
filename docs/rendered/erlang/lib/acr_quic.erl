@@ -495,11 +495,12 @@ quic_unprotect(Pkt, H, K, Largest) ->
         false -> make_qpacket(al_car(R), al_car(al_cdr(R)), al_cdr(al_cdr(R)))
     end.
 
-%% Header protection removal and AEAD authentication leaving the reserved bits to the caller.
+%% Header protection removal and AEAD authentication under negotiated suite cs, leaving reserved bits to the caller.
 % local
-% -spec unprotect_any(string(), qhdr(), qkeys(), integer()) -> qpacket() | nil.
-unprotect_any(Pkt, H, K, Largest) ->
-    R = acr_quic_crypto:unprotect_raw_any(
+% -spec unprotect_any(integer(), string(), qhdr(), qkeys(), integer()) -> qpacket() | nil.
+unprotect_any(Cs, Pkt, H, K, Largest) ->
+    R = acr_quic_crypto:unprotect_raw_any_for(
+        Cs,
         Pkt,
         qhdr_pnoff(H),
         qhdr_end(H),
@@ -1873,7 +1874,7 @@ on_packet(C, Pkt, H, Now) ->
                 false -> case ((I =:= 2) andalso al_truthy(keys_ok(qspace_rx(Sp)))) of
                     true -> on_1rtt_packet(C, Pkt, H, Now);
                     false -> case al_truthy(keys_ok(qspace_rx(Sp))) of
-                        true -> Up = unprotect_any(Pkt, H, qspace_rx(Sp), qspace_largest_rx(Sp)),
+                        true -> Up = unprotect_any(qhs_cipher(qconn_hs(C)), Pkt, H, qspace_rx(Sp), qspace_largest_rx(Sp)),
                         case (Up =:= nil orelse Up =:= []) of
                             true -> C;
                             false -> accept_packet(C, I, H, Up, Now)
@@ -3879,7 +3880,7 @@ quic_listener_close(L) ->
     (quiclistener_pid(L) ! {qstop, self(), Tag}),
     quic_await(Tag, 60000, {qrbool, tg, ok}, ok, nil).
 
-%% Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
+%% Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301, 0x1302 or 0x1303) OR qc/kex-* bits.
 % !caps: (!io !actors !fs-ro)
 % -spec quic_connect_cipher(string(), integer(), quicconfig(), integer(), integer()) -> quicconn() | nil.
 quic_connect_cipher(Host, Port, Cfg, Tmo, CipherPref) ->

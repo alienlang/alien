@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 83 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 103 fns, 2 structs | 0 effectful]
 -module(acr_quic_crypto).
--export([cipher_aes_128_gcm/0, cipher_aes_256_gcm/0, cipher_chacha20_poly1305/0, group_x25519/0, group_x25519_mlkem768/0, kex_pq_flag/0, kex_pq_only_flag/0, kex_classic_flag/0, aes128_ecb_block/2, aes256_ecb_block/2, aes128_hp_mask/2, aes256_hp_mask/2, quic_key_len/1, quic_hp_mask_for/3, quic_aead_seal/5, quic_aead_open/5, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, quic_packet_keys/2, quic_ku_secret/1, quic_next_app_secret/1, quic_aead_conf_limit/1, quic_aead_integ_limit/1, unmask_short_cipher/6, open_short_unmasked/6, protect_short_cipher/9, protect_short_raw/7, protect_long_cipher/11, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw/8, unprotect_cipher/9, quic_ed25519_cert/2, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_build_cv/1, tls_parse_cv/1, quic_hybrid_client_share/1, quic_srv_kex/2, quic_cli_kex/2, quic_build_ch/5]).
+-export([cipher_aes_128_gcm/0, cipher_aes_256_gcm/0, cipher_chacha20_poly1305/0, group_x25519/0, group_x25519_mlkem768/0, kex_pq_flag/0, kex_pq_only_flag/0, kex_classic_flag/0, aes128_ecb_block/2, aes256_ecb_block/2, aes128_hp_mask/2, aes256_hp_mask/2, quic_key_len/1, quic_hp_mask_for/3, quic_aead_seal/5, quic_aead_open/5, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, quic_hkdf_label/3, quic_secret_len_ok/1, quic_transcript_hash/2, quic_suite_for_key/2, quic_packet_keys/2, quic_ku_secret/1, quic_next_app_secret/1, quic_aead_conf_limit/1, quic_aead_integ_limit/1, unmask_short_cipher/6, open_short_unmasked/6, protect_short_cipher/9, protect_short_raw/7, protect_long_cipher/11, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw_any_for/9, unprotect_raw/8, unprotect_cipher/9, quic_ed25519_cert/2, quic_mldsa_cert/2, quic_mldsa_id_blob/3, quic_id_mldsa_level/1, quic_server_cert/2, quic_server_scheme/2, quic_server_cv/4, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_parse_cert_key/1, tls_build_cv/1, tls_build_cv_scheme/2, sig_ed25519/0, sig_mldsa_for_key/1, quic_cv_verify/4, tls_ch_sig_offered/2, tls_parse_cv/1, quic_hybrid_client_share/1, quic_srv_kex/2, quic_cli_kex/2, quic_build_ch/5]).
 
 %% Unmasked 1-RTT short header ready for AEAD verification under current, previous, or next-generation keys.
 -record(unmaskedshort, {pn, hdr, ct_off, b0}).
@@ -16,7 +16,7 @@
 cipher_aes_128_gcm() ->
     4865.
 
-%% RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): packet protection helpers only (the handshake does not negotiate it).
+%% RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): AES-256-GCM packets under the SHA-384 key schedule (48-byte secrets).
 % -spec cipher_aes_256_gcm() -> integer().
 cipher_aes_256_gcm() ->
     4866.
@@ -228,22 +228,66 @@ quic_aead_encrypt(Key, Nonce, Aad, Pt) ->
 quic_aead_decrypt(Key, Nonce, Aad, Ct) ->
     quic_aead_open(cipher_for_key(Key), Key, Nonce, Aad, Ct).
 
-%% RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret with the SHA-256
-%% HKDF-Expand-Label schedule; AES-256-GCM keys derived here serve local helper round trips only (the
-%% TLS_AES_256_GCM_SHA384 schedule would use SHA-384).
+%% HKDF-Expand-Label(secret, label, "", n) under the hash the secret came from: HKDF-SHA384 for a 48-byte
+%% TLS_AES_256_GCM_SHA384 traffic secret, HKDF-SHA256 for any other (RFC 9001 Section 5.1).
+% -spec quic_hkdf_label(string(), string(), integer()) -> string().
+quic_hkdf_label(Secret, Label, N) ->
+    acr_tls_crypto:hkdf_expand_label_h(
+        case (al_len(Secret) =:= 48) of
+            true -> 48;
+            false -> 32
+        end,
+        Secret,
+        Label,
+        "",
+        N
+    ).
+
+%% True when secret has a 1-RTT traffic secret length this stack derives: 32 (SHA-256 suites) or 48 (SHA-384).
+% -spec quic_secret_len_ok(string()) -> boolean().
+quic_secret_len_ok(Secret) ->
+    ((al_len(Secret) =:= 32) orelse (al_len(Secret) =:= 48)).
+
+%% TLS 1.3 Transcript-Hash of msgs under the suite's hash (SHA-384 for TLS_AES_256_GCM_SHA384, else SHA-256).
+% -spec quic_transcript_hash(integer(), string()) -> string().
+quic_transcript_hash(Cipher, Msgs) ->
+    acr_tls_crypto:tls_th(Cipher, Msgs).
+
+%% Packet protection suite for keys of key's length negotiated as cipher: a 16-byte key is AES-128-GCM (Initial
+%% keys are always AES-128-GCM), a 32-byte key AES-256-GCM when that suite was negotiated, else ChaCha20-Poly1305.
+% -spec quic_suite_for_key(integer(), string()) -> integer().
+quic_suite_for_key(Cipher, Key) ->
+    case (al_len(Key) =:= 16) of
+        true -> cipher_aes_128_gcm();
+        false -> case (Cipher =:= cipher_aes_256_gcm()) of
+            true -> cipher_aes_256_gcm();
+            false -> cipher_chacha20_poly1305()
+        end
+    end.
+
+%% RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret; a 48-byte SHA-384 secret
+%% (TLS_AES_256_GCM_SHA384) uses HKDF-SHA384, any other the SHA-256 HKDF-Expand-Label schedule.
 % -spec quic_packet_keys(integer(), string()) -> list(string()).
 quic_packet_keys(Cipher, Secret) ->
     N = quic_key_len(Cipher),
     [
-        acr_tls:hkdf_expand_label(Secret, "quic key", "", N),
-        acr_tls:hkdf_expand_label(Secret, "quic iv", "", 12),
-        acr_tls:hkdf_expand_label(Secret, "quic hp", "", N)
+        quic_hkdf_label(Secret, "quic key", N),
+        quic_hkdf_label(Secret, "quic iv", 12),
+        quic_hkdf_label(Secret, "quic hp", N)
     ].
 
-%% RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated.
+%% RFC 9001 Section 6.1 next-generation traffic secret of the same length and hash as secret (32-byte SHA-256 or
+%% 48-byte SHA-384); the header protection key is never updated.
 % -spec quic_ku_secret(string()) -> string().
 quic_ku_secret(Secret) ->
-    acr_tls:hkdf_expand_label(Secret, "quic ku", "", 32).
+    quic_hkdf_label(
+        Secret,
+        "quic ku",
+        case (al_len(Secret) =:= 48) of
+            true -> 48;
+            false -> 32
+        end
+    ).
 
 %% Alias of quic-ku-secret: RFC 9001 Section 6.1 next-generation 1-RTT application traffic secret.
 % -spec quic_next_app_secret(string()) -> string().
@@ -475,6 +519,15 @@ unprotect_raw_any(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
         false -> unprotect_core(cipher_for_key(Key), Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest, nil)
     end.
 
+%% unprotect-raw-any with the suite chosen by quic-suite-for-key from the negotiated cipher (Initial and Handshake
+%% spaces under AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305 keys).
+% -spec unprotect_raw_any_for(integer(), string(), integer(), integer(), boolean(), string(), string(), string(), integer()) -> {integer(), {string(), integer()}} | nil.
+unprotect_raw_any_for(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
+    case ((not (al_len(Key) =:= 16)) andalso (not (al_len(Key) =:= 32))) of
+        true -> nil;
+        false -> unprotect_core(quic_suite_for_key(Cipher, Key), Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest, nil)
+    end.
+
 %% Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
 % -spec unprotect_raw(string(), integer(), integer(), boolean(), string(), string(), string(), integer()) -> {integer(), {string(), integer()}} | nil.
 unprotect_raw(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
@@ -539,6 +592,79 @@ quic_ed25519_cert(Seed, Pub) ->
     Sig = acr_tls:ed25519_sign(Seed, Tbs),
     der_seq((Tbs ++ SigAlg ++ der_bits(Sig))).
 
+%% Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
+%% ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+% -spec quic_mldsa_cert(integer(), string()) -> {string(), string()} | nil.
+quic_mldsa_cert(Level, Xi) ->
+    case exp_x509_pqc:mldsa_key_from_seed(Level, Xi) of
+        _ -> nil;
+        _ -> case exp_x509_pqc:mldsa_spki_encode(Level, exp_x509_pqc:mldsaprivkey_pk(k)) of
+            _ -> nil;
+            _ -> Alg = exp_x509_pqc:mldsa_alg_id_der(Level),
+            Name = der_seq(der_wrap(49, der_seq((der_wrap(6, acr_quic_wire:hexc("550403")) ++ der_wrap(12, "localhost"))))),
+            Val = der_seq((der_wrap(23, "240101000000Z") ++ der_wrap(23, "340101000000Z"))),
+            Tbs = der_seq((der_wrap(160, der_wrap(2, bytes_byte(2))) ++ der_wrap(2, bytes_byte(Level)) ++ Alg ++ Name ++ Val ++ Name ++ spki)),
+            case exp_x509_pqc:mldsa_sign_tbs(k, Tbs, "") of
+                _ -> al_cons(der_seq((Tbs ++ Alg ++ der_bits(sig))), exp_x509_pqc:mldsaprivkey_pk(k));
+                _ -> nil;
+                _ -> nil
+            end;
+            _ -> nil
+        end;
+        _ -> nil
+    end.
+
+%% QuicConfig seed of an ML-DSA server identity: "mldsa:", the level byte, the 32-byte seed xi, then the DER
+%% certificate (a plain 32-byte seed stays an Ed25519 identity).
+% -spec quic_mldsa_id_blob(integer(), string(), string()) -> string().
+quic_mldsa_id_blob(Level, Xi, Cert) ->
+    ("mldsa:" ++ bytes_byte(Level) ++ Xi ++ Cert).
+
+%% ML-DSA level (44, 65 or 87) of a server identity seed made by quic-mldsa-id-blob, else 0 (Ed25519).
+% -spec quic_id_mldsa_level(string()) -> integer().
+quic_id_mldsa_level(Seed) ->
+    case ((al_len(Seed) < 40) orelse (not (al_sub(Seed, 0, 6) =:= "mldsa:"))) of
+        true -> 0;
+        false ->
+            L = al_at(Seed, 6),
+            case ((L =:= 44) orelse (L =:= 65) orelse (L =:= 87)) of
+                true -> L;
+                false -> 0
+            end
+    end.
+
+%% Leaf certificate DER a server identity presents: the ML-DSA blob's certificate or the Ed25519 self-signed one.
+% -spec quic_server_cert(string(), string()) -> string().
+quic_server_cert(Seed, Pub) ->
+    case (quic_id_mldsa_level(Seed) > 0) of
+        true -> al_sub(Seed, 39, al_len(Seed));
+        false -> quic_ed25519_cert(Seed, Pub)
+    end.
+
+%% SignatureScheme a server identity signs CertificateVerify with: ML-DSA for an ML-DSA blob, else Ed25519.
+% -spec quic_server_scheme(string(), string()) -> integer().
+quic_server_scheme(Seed, Pub) ->
+    case (quic_id_mldsa_level(Seed) > 0) of
+        true -> sig_mldsa_for_key(Pub);
+        false -> sig_ed25519()
+    end.
+
+%% Server CertificateVerify message over transcript hash th: Ed25519, or hedged pure ML-DSA (empty context) with
+%% the 32-byte rnd; "" when signing fails.
+% -spec quic_server_cv(string(), string(), string(), string()) -> string().
+quic_server_cv(Seed, Pub, Th, Rnd) ->
+    Msg = acr_quic_wire:cv_content(Th),
+    Scheme = quic_server_scheme(Seed, Pub),
+    case (Scheme =:= sig_ed25519()) of
+        true -> tls_build_cv(acr_tls:ed25519_sign(Seed, Msg));
+        false ->
+            Sig = acr_tls_pqc:tls_mldsa_sign(acr_tls_pqc:tls_mldsa_scheme_kind(Scheme), al_sub(Seed, 7, 39), Msg, Rnd),
+            case (Sig =:= nil orelse Sig =:= []) of
+                true -> "";
+                false -> tls_build_cv_scheme(Scheme, Sig)
+            end
+    end.
+
 make_tlschparsed(SessionId, Cipher, PeerPub, Alpn, Tp, Err) -> #tlschparsed{session_id = SessionId, cipher = Cipher, peer_pub = PeerPub, alpn = Alpn, tp = Tp, err = Err}.
 tlschparsed_p(X) -> is_record(X, tlschparsed).
 tlschparsed_session_id(#tlschparsed{session_id = Val}) -> Val.
@@ -561,30 +687,35 @@ build_ch(Random, Ks, Groups, Alpn, Tp, CipherPref) ->
     Cp = pref_cipher(CipherPref),
     Suites = case (Cp =:= cipher_aes_128_gcm()) of
         true -> u16be(cipher_aes_128_gcm());
-        false -> case (Cp =:= cipher_chacha20_poly1305()) of
-            true -> u16be(cipher_chacha20_poly1305());
-            false -> (u16be(cipher_aes_128_gcm()) ++ u16be(cipher_chacha20_poly1305()))
+        false -> case (Cp =:= cipher_aes_256_gcm()) of
+            true -> u16be(cipher_aes_256_gcm());
+            false -> case (Cp =:= cipher_chacha20_poly1305()) of
+                true -> u16be(cipher_chacha20_poly1305());
+                false -> (u16be(cipher_aes_128_gcm()) ++ u16be(cipher_aes_256_gcm()) ++ u16be(cipher_chacha20_poly1305()))
+            end
         end
     end,
     EVer = tls_ext(43, (bytes_byte(2) ++ u16be(772))),
     EGrp = tls_ext(10, vec16(Groups)),
-    ESig = tls_ext(13, vec16(u16be(2055))),
+    ESig = tls_ext(13, vec16((u16be(2055) ++ u16be(2308) ++ u16be(2309) ++ u16be(2310)))),
     EKs = tls_ext(51, vec16(Ks)),
     EAlpn = tls_ext(16, vec16(acr_quic_wire:alpn_bytes(Alpn))),
     ETp = tls_ext(57, Tp),
     Body = (u16be(771) ++ Random ++ bytes_byte(0) ++ vec16(Suites) ++ bytes_byte(1) ++ bytes_byte(0) ++ vec16((EVer ++ EGrp ++ ESig ++ EKs ++ EAlpn ++ ETp))),
     acr_quic_wire:hs_wrap(1, Body).
 
-%% Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters.
-%% cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
+%% Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters,
+%% offering Ed25519 and ML-DSA-44/65/87 signatures. cipher-pref 0 offers AES-128-GCM, AES-256-GCM (SHA-384) and
+%% ChaCha20-Poly1305; 0x1301, 0x1302 or 0x1303 offers only that suite.
 % -spec tls_build_ch(string(), string(), string(), string(), integer()) -> string().
 tls_build_ch(Random, Pub, Alpn, Tp, CipherPref) ->
     build_ch(Random, (u16be(29) ++ vec16(Pub)), u16be(29), Alpn, Tp, CipherPref).
 
-%% Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list.
+%% Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list: the pinned suite of
+%% a non-zero pref, else AES-128-GCM, then AES-256-GCM (SHA-384), then ChaCha20-Poly1305.
 % local
-% -spec pick_cipher(string(), integer(), integer(), integer(), boolean(), boolean()) -> integer().
-pick_cipher(S, P, End, Pref, HasAes, HasCc) ->
+% -spec pick_cipher(string(), integer(), integer(), integer(), boolean(), boolean(), boolean()) -> integer().
+pick_cipher(S, P, End, Pref, HasAes, HasCc, Has256) ->
     case (P >= End) of
         true ->
             case (Pref =:= cipher_aes_128_gcm()) of
@@ -592,16 +723,25 @@ pick_cipher(S, P, End, Pref, HasAes, HasCc) ->
                     true -> cipher_aes_128_gcm();
                     false -> 0
                 end;
-                false -> case (Pref =:= cipher_chacha20_poly1305()) of
-                    true -> case al_truthy(HasCc) of
-                        true -> cipher_chacha20_poly1305();
+                false -> case (Pref =:= cipher_aes_256_gcm()) of
+                    true -> case al_truthy(Has256) of
+                        true -> cipher_aes_256_gcm();
                         false -> 0
                     end;
-                    false -> case al_truthy(HasAes) of
-                        true -> cipher_aes_128_gcm();
-                        false -> case al_truthy(HasCc) of
+                    false -> case (Pref =:= cipher_chacha20_poly1305()) of
+                        true -> case al_truthy(HasCc) of
                             true -> cipher_chacha20_poly1305();
                             false -> 0
+                        end;
+                        false -> case al_truthy(HasAes) of
+                            true -> cipher_aes_128_gcm();
+                            false -> case al_truthy(Has256) of
+                                true -> cipher_aes_256_gcm();
+                                false -> case al_truthy(HasCc) of
+                                    true -> cipher_chacha20_poly1305();
+                                    false -> 0
+                                end
+                            end
                         end
                     end
                 end
@@ -622,6 +762,11 @@ pick_cipher(S, P, End, Pref, HasAes, HasCc) ->
                     AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                     _ ->
                         (Cs =:= cipher_chacha20_poly1305())
+                end,
+                case Has256 of
+                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                    _ ->
+                        (Cs =:= cipher_aes_256_gcm())
                 end
             )
     end.
@@ -669,6 +814,24 @@ find_shares(S, P, End, X, H) ->
         end
     end.
 
+%% True when a signature_algorithms list in s[p..end) offers Ed25519 or any ML-DSA scheme this stack signs with.
+% local
+% -spec sig_any(string(), integer(), integer()) -> boolean().
+sig_any(S, P, End) ->
+    case has_u16(S, P, End, sig_ed25519()) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case has_u16(S, P, End, 2308) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case has_u16(S, P, End, 2309) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            has_u16(S, P, End, 2310)
+                    end
+            end
+    end.
+
 %% Scan result for a ClientHello rejected with marker m (E decode, I duplicate, S sig_alg, P key share).
 % local
 % -spec ch_err(string()) -> list(string()).
@@ -677,7 +840,8 @@ ch_err(M) ->
 
 %% Walk ClientHello extensions extracting supported_versions, key shares, supported_groups, ALPN, sig_algs and
 %% QUIC TP as (v13 x25519 alpn tp got-tp hybrid hybrid-listed). Rejects duplicate extension types (RFC 8446
-%% Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and missing Ed25519 sig_alg.
+%% Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and a sig_alg list with
+%% neither Ed25519 nor ML-DSA (the server checks its own scheme with tls-ch-sig-offered).
 % local
 % -spec scan_ch_exts(string(), integer(), integer(), string(), #{integer() => boolean()}, integer(), boolean(), string(), string(), string(), boolean(), string(), boolean()) -> list(string()).
 scan_ch_exts(S, P, End, WantAlpn, Seen, Cnt, V13, Pub, Alpn, Tp, GotTp, Hyb, Ghyb) ->
@@ -740,7 +904,7 @@ scan_ch_exts(S, P, End, WantAlpn, Seen, Cnt, V13, Pub, Alpn, Tp, GotTp, Hyb, Ghy
                         false -> case (Et =:= 13) of
                             true -> case ((El < 4) orelse (not ((El band 1) =:= 0)) orelse (not (al_wrap((2 + rd16(S, B0))) =:= El))) of
                                 true -> ch_err("E");
-                                false -> case (not al_truthy(has_u16(S, al_wrap((B0 + 2)), Nxt, 2055))) of
+                                false -> case (not al_truthy(sig_any(S, al_wrap((B0 + 2)), Nxt))) of
                                     true -> ch_err("S");
                                     false -> scan_ch_exts(S, Nxt, End, WantAlpn, Sn, C1, V13, Pub, Alpn, Tp, GotTp, Hyb, Ghyb)
                                 end
@@ -901,7 +1065,7 @@ tls_parse_ch(Body, WantAlpn, CipherPref) ->
                     case ((Csl < 2) orelse (not ((Csl band 1) =:= 0)) orelse (al_wrap((P2 + 1)) > N)) of
                         true -> make_tlschparsed("", 0, "", "", "", 306);
                         false ->
-                            Cipher = pick_cipher(Body, al_wrap((P1 + 2)), P2, pref_cipher(CipherPref), nil, nil),
+                            Cipher = pick_cipher(Body, al_wrap((P1 + 2)), P2, pref_cipher(CipherPref), nil, nil, nil),
                             Cml = al_at(Body, P2),
                             P3 = al_wrap((al_wrap((P2 + 1)) + Cml)),
                             case ((not (Cml =:= 1)) orelse
@@ -1028,7 +1192,9 @@ tls_parse_sh(Body, CipherPref) ->
                     Comp = al_at(Body, al_wrap((P1 + 2))),
                     Extl = rd16(Body, al_wrap((P1 + 3))),
                     E0 = al_wrap((P1 + 5)),
-                    CsOk = (((Cs =:= cipher_aes_128_gcm()) orelse (Cs =:= cipher_chacha20_poly1305())) andalso
+                    CsOk = (((Cs =:= cipher_aes_128_gcm()) orelse
+                            (Cs =:= cipher_aes_256_gcm()) orelse
+                            (Cs =:= cipher_chacha20_poly1305())) andalso
                         ((Cp =:= 0) orelse (Cs =:= Cp))),
                     case ((not al_truthy(CsOk)) orelse (not (Comp =:= 0)) orelse (not (al_wrap((E0 + Extl)) =:= N))) of
                         true -> nil;
@@ -1149,6 +1315,16 @@ walk_cert_entries(Body, P, End) ->
 %% Parse a standard RFC 8446 Certificate body and return the leaf certificate's Ed25519 public key, or nil.
 % -spec tls_parse_cert(string()) -> string() | nil.
 tls_parse_cert(Body) ->
+    Leaf = cert_leaf(Body),
+    case (Leaf =:= nil orelse Leaf =:= []) of
+        true -> nil;
+        false -> acr_tls:acr_tls_cert_pubkey(Leaf)
+    end.
+
+%% Leaf certificate DER of a strictly framed RFC 8446 Certificate body, or nil.
+% local
+% -spec cert_leaf(string()) -> string() | nil.
+cert_leaf(Body) ->
     N = al_len(Body),
     case (N < 7) of
         true -> nil;
@@ -1173,8 +1349,34 @@ tls_parse_cert(Body) ->
                                     Nxt = al_wrap((al_wrap((C1 + 2)) + Extl)),
                                     case ((Nxt > N) orelse (not al_truthy(walk_cert_entries(Body, Nxt, N)))) of
                                         true -> nil;
-                                        false -> acr_tls:acr_tls_cert_pubkey(al_sub(Body, C0, C1))
+                                        false -> al_sub(Body, C0, C1)
                                     end
+                            end
+                    end
+            end
+    end.
+
+%% Leaf public key of a Certificate body as (kind . key): ('ed25519 . 32-byte key) for an Ed25519 leaf, or
+%% ('mldsa44 / 'mldsa65 / 'mldsa87 . FIPS 204 key) for an ML-DSA leaf parsed by lib/acr_tls_asn1.aln; nil otherwise.
+% -spec tls_parse_cert_key(string()) -> {atom(), string()} | nil.
+tls_parse_cert_key(Body) ->
+    Leaf = cert_leaf(Body),
+    case (Leaf =:= nil orelse Leaf =:= []) of
+        true -> nil;
+        false ->
+            Ed = acr_tls:acr_tls_cert_pubkey(Leaf),
+            case ((not (Ed =:= nil orelse Ed =:= [])) andalso (al_len(Ed) =:= 32)) of
+                true -> al_cons(ed25519, Ed);
+                false ->
+                    Cs = acr_tls_asn1:x509_parse_list([Leaf], nil),
+                    case ((Cs =:= nil orelse Cs =:= []) orelse al_null(al_car(Cs))) of
+                        true -> nil;
+                        false ->
+                            Pk = acr_tls_asn1:x509certificate_public_key(al_car(Cs)),
+                            Kind = acr_tls_asn1:x509publickey_kind(Pk),
+                            case (acr_tls_pqc:tls_mldsa_level(Kind) > 0) of
+                                true -> al_cons(Kind, acr_tls_asn1:x509publickey_key(Pk));
+                                false -> nil
                             end
                     end
             end
@@ -1183,7 +1385,69 @@ tls_parse_cert(Body) ->
 %% Build a standard RFC 8446 CertificateVerify for Ed25519 (signature scheme 0x0807).
 % -spec tls_build_cv(string()) -> string().
 tls_build_cv(Sig) ->
-    acr_quic_wire:hs_wrap(15, (u16be(2055) ++ vec16(Sig))).
+    tls_build_cv_scheme(sig_ed25519(), Sig).
+
+%% Build a standard RFC 8446 CertificateVerify carrying sig under SignatureScheme scheme.
+% -spec tls_build_cv_scheme(integer(), string()) -> string().
+tls_build_cv_scheme(Scheme, Sig) ->
+    acr_quic_wire:hs_wrap(15, (u16be(Scheme) ++ vec16(Sig))).
+
+%% RFC 8032 Ed25519 SignatureScheme (0x0807).
+% -spec sig_ed25519() -> integer().
+sig_ed25519() ->
+    2055.
+
+%% ML-DSA SignatureScheme (0x0904 / 0x0905 / 0x0906) for a FIPS 204 public key of 1312 / 1952 / 2592 bytes, else 0.
+% -spec sig_mldsa_for_key(string()) -> integer().
+sig_mldsa_for_key(Pk) ->
+    case (al_len(Pk) =:= 1312) of
+        true -> 2308;
+        false -> case (al_len(Pk) =:= 1952) of
+            true -> 2309;
+            false -> case (al_len(Pk) =:= 2592) of
+                true -> 2310;
+                false -> 0
+            end
+        end
+    end.
+
+%% Verify a server CertificateVerify (scheme . sig) over the content for transcript hash th against the
+%% certificate key pk: Ed25519 (32-byte key, 0x0807) or the pure ML-DSA level matching pk's length (empty context).
+% -spec quic_cv_verify(string(), integer(), string(), string()) -> boolean().
+quic_cv_verify(Pk, Scheme, Sig, Th) ->
+    Msg = acr_quic_wire:cv_content(Th),
+    case ((Scheme =:= sig_ed25519()) andalso (al_len(Pk) =:= 32) andalso (al_len(Sig) =:= 64)) of
+        true -> acr_tls:ed25519_verify(Pk, Msg, Sig);
+        false -> case ((Scheme > 0) andalso (Scheme =:= sig_mldsa_for_key(Pk))) of
+            true -> acr_tls_pqc:tls_mldsa_verify(acr_tls_pqc:tls_mldsa_scheme_kind(Scheme), Pk, Msg, Sig);
+            false -> nil
+        end
+    end.
+
+%% True when a ClientHello body that tls-parse-ch accepted lists scheme in signature_algorithms.
+% -spec tls_ch_sig_offered(string(), integer()) -> boolean().
+tls_ch_sig_offered(Body, Scheme) ->
+    P1 = al_wrap((35 + al_at(Body, 34))),
+    P2 = al_wrap((al_wrap((P1 + 2)) + rd16(Body, P1))),
+    P3 = al_wrap((al_wrap((P2 + 1)) + al_at(Body, P2))),
+    ch_sig_scan(Body, al_wrap((P3 + 2)), al_len(Body), Scheme).
+
+%% Walk ClientHello extensions in s[p..end) for signature_algorithms (13) and check it lists scheme.
+% local
+% -spec ch_sig_scan(string(), integer(), integer(), integer()) -> boolean().
+ch_sig_scan(S, P, End, Scheme) ->
+    case (al_wrap((P + 4)) > End) of
+        true -> nil;
+        false ->
+            Nxt = al_wrap((al_wrap((P + 4)) + rd16(S, al_wrap((P + 2))))),
+            case (Nxt > End) of
+                true -> nil;
+                false -> case ((rd16(S, P) =:= 13) andalso (al_wrap((Nxt - P)) >= 6)) of
+                    true -> has_u16(S, al_wrap((P + 6)), Nxt, Scheme);
+                    false -> ch_sig_scan(S, Nxt, End, Scheme)
+                end
+            end
+    end.
 
 %% Parse a standard RFC 8446 CertificateVerify body as (sig-scheme . sig-bytes), or nil.
 % -spec tls_parse_cv(string()) -> {integer(), string()} | nil.
@@ -1352,6 +1616,13 @@ al_nth(_, _) -> nil.
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
 
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

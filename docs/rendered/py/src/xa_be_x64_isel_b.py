@@ -3132,6 +3132,8 @@ def xa_be_x64_sys_num(sname):
         return 11
     elif al_equal(sname, "madvise"):
         return 28
+    elif al_equal(sname, "mlock"):
+        return 149
     elif al_equal(sname, "brk"):
         return 12
     elif al_equal(sname, "rt_sigaction"):
