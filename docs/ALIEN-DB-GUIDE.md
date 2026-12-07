@@ -582,7 +582,7 @@ The same module builds as AOT `--lib` objects for 6 targets (gzip; recorded run 
   - 8-shard distributed AQL parity against a single-snapshot reference, Cahill cross-shard SSI anomalies (write skew, committed pivot, write-write), pinned MVCC snapshots, and live split / merge / rebalance.
 - **Wave 10 Cycle 6 AQL Property & Chaos Swarm**
   - **Artifact**: `tests/db/w10_aql_chaos_c6_test.aln`
-  - **Scope & Guarantee (**1,600/1,600 trials, 0 failures**)**:
+  - **Scope & Guarantee (1,600/1,600 trials, 0 failures):**
     - 500 `cidx` composite-key ordering, NUL-freedom, `-0.0 == +0.0` and prefix / range-scan trials.
     - 500 `aql` differential trials (hash == sort-merge == nested-loop `INNER` / `LEFT` joins, `aql-sum-ge`, `aql-agg-group`, windows, materialized-view refresh parity).
     - 300 `acr_dist_aql` 4-8 shard schedules (Cahill cross-shard SSI write skew and cycles, online split / merge row conservation) and 300 adversarial pager / WAL / JSONB / FTS / HNSW inputs (torn WAL frames, corrupt page CRCs, edge-case Unicode / empty / huge documents, malformed vector queries).
