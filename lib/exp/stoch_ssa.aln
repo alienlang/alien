@@ -436,8 +436,17 @@
   (def- hill-prop ((rt f64) (km f64) (n f64) (x f64)) -> f64
     (let* ((xn (m/pow x n)) (kn (m/pow km n)) (top (f64* rt xn)) (den (f64+ kn xn)))
       (if (and (sde/stoch-finite? top) (sde/stoch-finite? den)) (f64/ top den)
-        (let ((q (m/pow (f64/ x km) n)))
-          (f64* rt (if (f64> q 1.0) (f64/ 1.0 (f64+ 1.0 (f64/ 1.0 q))) (f64/ q (f64+ 1.0 q))))))))
+        (let* ((r (f64/ x km)) (q (m/pow r n)))
+          (cond
+            ((f64> q 1.0) (f64* rt (f64/ 1.0 (f64+ 1.0 (f64/ 1.0 q)))))
+            ((f64< q 1e-150) (hill-tail rt r n))
+            (t (f64* rt (f64/ q (f64+ 1.0 q)))))))))
+
+  ;; vmax r^n once q = r^n < 1e-150 (1 + q rounds to 1): four factors h = r^(n/4) applied to vmax in turn never
+  ;; underflow while the propensity is representable (h >= 4e-158 then), so a positive Hill rate (vmax 1e307,
+  ;; km 1e21, n 16, x 1: 1e-29) is never flushed to zero and reported as absorbing.
+  (def- hill-tail ((rt f64) (r f64) (n f64)) -> f64
+    (let ((h (m/pow r (f64* 0.25 n)))) (f64* (f64* (f64* (f64* rt h) h) h) h)))
 
   ;; Initializes propensities directly into fw and enters direct-sum-step while keeping iw and fw unique.
   (def- direct-init-loop ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (i i64) (ns i64) (m i64)
