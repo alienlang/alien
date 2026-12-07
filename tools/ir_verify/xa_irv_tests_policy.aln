@@ -109,9 +109,44 @@
               (list 4 7 0) (list 4 6 0) (list 9 "rt_ffi_read_u8")
               (list 1 4 5) (list 19 5) (list 21))))))
 
+;; Jump-table fixture (Opus R107): `pre` leaves the index in rax, then `cmp r11, 2; jae` bounds r11 and the table load
+;; indexes with rax. The x86-64 peephole leaves this shape after forwarding a spilled switch scrutinee into
+;; `mov rax, r11` (mat_hyper -O2): rax is bounded only while it is a same-block copy of r11.
+(def- xav-pol-jtbl-copy-dump ((p str) (pre list)) -> list
+  (let ((f (cat "xfn_" p)) (jt (cat "xjtbl_" p)) (ja (cat "xjta_" p)) (jd (cat "xjtd_" p)))
+    (xav-pol-jtbl-dump f 0
+      (append (list (list 0 f) (list 18 5) (list 1 5 4) (list 20 0))
+        (append pre
+          (list (list 10 11 2) (list 5 "ae" jd) (list 15 11 jt) (list 44 11 11 0) (list 60 11)
+                (list 0 ja) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 jd) (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))))
+      (list (list jt ja jd)))))
+
+;; Jump-table index copies (Opus R107): the bound of a compared register also covers its same-block copy.
+(def- xav-pol-pos-jtbl-copy-cases () -> list
+  (list
+    ;; r11 = rax >> 3, rax = r11, `cmp r11` (the compiled shape: the compare reads the copy source).
+    (list "v1-pos-jtbl-copy-of-compared" t
+      (xav-pol-jtbl-copy-dump "v1cp1" (list (list 1 11 0) (list 36 11 3) (list 1 0 11))))
+    ;; rax = rax >> 3, r11 = rax, `cmp r11` (the compare reads the copy).
+    (list "v1-pos-jtbl-compared-is-copy" t (xav-pol-jtbl-copy-dump "v1cp2" (list (list 36 0 3) (list 1 11 0))))))
+
 ;; Negative Phase V1.1 jump-table bounds fixtures: `(name strict-only-p dump expected-substr)`.
 (def- xav-pol-neg-jtbl-cases () -> list
   (list
+    ;; Opus R107: the index copy rax is rewritten after `mov rax, r11`, so `cmp r11` no longer bounds it.
+    (list "v1-neg-jtbl-copy-index-rewritten" nil
+      (xav-pol-jtbl-copy-dump "v1cn1" (list (list 1 11 0) (list 36 11 3) (list 1 0 11) (list 36 0 1)))
+      "not proven in [0, 2)")
+    ;; ... or the compared register is (r11 + 1 wraps to 0 when rax = r11 = 2^64 - 1).
+    (list "v1-neg-jtbl-copy-source-rewritten" nil
+      (xav-pol-jtbl-copy-dump "v1cn2" (list (list 1 11 0) (list 36 11 3) (list 1 0 11) (list 11 11 1)))
+      "not proven in [0, 2)")
+    ;; ... or the copy sits before a label that a path with rax != r11 also enters.
+    (list "v1-neg-jtbl-copy-before-join" nil
+      (xav-pol-jtbl-copy-dump "v1cn3"
+        (list (list 1 11 0) (list 36 11 3) (list 10 0 0) (list 5 "ne" 7201) (list 1 0 11) (list 0 7201)))
+      "not proven in [0, 2)")
     ;; N1: test-ri (op 13) is flag-only and MUST NOT grant an upper bound (Codex/Opus/Neon #1 PoC)
     (list "v1-neg-jtbl-test-ri" nil
       (xav-pol-jtbl-dump "xfn_v1n1" 0
@@ -1816,7 +1851,7 @@
                   (append (xav-pol-pos-v2-cases)
                     (append (xav-pol-pos-v3-cases)
                       (append (xav-pol-pos-arity-cases)
-                        (append (xav-pol-pos-clo-cases) (xav-pol-pos-s1-cases))))))))
+                        (append (xav-pol-pos-clo-cases) (append (xav-pol-pos-s1-cases) (xav-pol-pos-jtbl-copy-cases)))))))))
         (negs (xav-pol-acr-neg (xav-pol-acr-internal)
                 (append (xav-pol-neg-jtbl-cases)
                   (append (xav-pol-neg-call-cases)
