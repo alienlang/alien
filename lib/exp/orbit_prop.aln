@@ -13,14 +13,19 @@
   ;; One evaluation of an IEEE finiteness test, including subnormal acceptance.
   (defmacro fin (x) `(let ((t# ,x)) (f64= (f64- t# t#) 0.0)))
 
+  ;; Finiteness test on an already-bound variable without introducing a let-binding that boxes raw f64 params.
+  (defmacro fin-v (x) `(f64= (f64- ,x ,x) 0.0))
+
   ;; Square a scalar without contracting subsequent additions.
   (defmacro sq (x) `(let ((t# ,x)) (f64* t# t#)))
 
   ;; Read one checked lane of a packed state or workspace.
   (defmacro lane (v i) `(f64-vec-ref ,v ,i))
 
-  ;; Build a packed Cartesian state from independently computed lanes.
-  (defmacro state6 (x y z u v w) `(f64-vec-from-list (list ,x ,y ,z ,u ,v ,w)))
+  ;; Build a packed Cartesian state from independently computed lanes without cons-list allocation.
+  (defmacro state6 (x y z u v w)
+    `(f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+        0 ,x) 1 ,y) 2 ,z) 3 ,u) 4 ,v) 5 ,w))
 
   ;; Refine a type only after checking the runtime tag, arity, and element representation.
   (def- (narrow a b) ((v a)) -> b (let ((k 1)) (at (vec 0 v) k)))
@@ -47,22 +52,25 @@
     (let ((body (make-orbitbody mu radius j2 j3 j4 j5 j6 drag height)))
       (if (orbit-body-valid? body) (r/Ok body) (r/Err "orbit: invalid central body"))))
 
-  ;; Absolute value of real magnitudes in the force and error controller.
+  ;; Absolute value of real magnitudes, keeping raw f64 parameter unboxed.
   (def- ab ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
 
   ;; Evaluate the greater argument without calling a platform libm routine.
   (def- max2 ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
 
-  ;; Euclidean norm in the normal range, scaled when squares overflow or underflow.
-  (def- norm ((x f64) (y f64) (z f64)) -> f64
-    (let ((q (f64+ (f64+ (sq x) (sq y)) (sq z))))
-      (if (and (f64> q 1.0e-280) (fin q)) (f64sqrt q)
-        (let ((m (max2 (max2 (ab x) (ab y)) (ab z))))
-          (if (or (f64= m 0.0) (not (fin m))) m
-            (f64* m (f64sqrt (f64+ (f64+ (sq (f64/ x m)) (sq (f64/ y m))) (sq (f64/ z m))))))))))
-
   ;; Evaluate the smaller argument without calling a platform libm routine.
   (def- min2 ((x f64) (y f64)) -> f64 (if (f64< x y) x y))
+
+  ;; Cold rescaled Euclidean norm when direct sum of squares underflows or overflows (raw f64 CC).
+  (def- norm-slow ((x f64) (y f64) (z f64)) -> f64
+    (let ((m (max2 (max2 (ab x) (ab y)) (ab z))))
+      (if (or (f64= m 0.0) (not (fin-v m))) m
+        (f64* m (f64sqrt (f64+ (f64+ (sq (f64/ x m)) (sq (f64/ y m))) (sq (f64/ z m))))))))
+
+  ;; Inline fast-path Euclidean norm for already-bound variables without boxing raw f64 parameters.
+  (defmacro norm3-v (x y z)
+    `(let ((nq# (f64+ (f64+ (f64* ,x ,x) (f64* ,y ,y)) (f64* ,z ,z))))
+       (if (and (f64> nq# 1.0e-280) (f64= (f64- nq# nq#) 0.0)) (f64sqrt nq#) (norm-slow ,x ,y ,z))))
 
   ;; A domain test that performs no packed read before the length is known.
   (def- finite-lanes? ((v f64-vec) (i i64) (n i64)) -> bool
@@ -83,33 +91,26 @@
     (case n (2 (orbitbody-j2 b)) (3 (orbitbody-j3 b)) (4 (orbitbody-j4 b)) (5 (orbitbody-j5 b))
       (t (orbitbody-j6 b))))
 
-  ;; Legendre polynomials and their derivatives via recurrence, valid at both poles.
-  ;; Returns potential sum, (n+1) weighted sum, and derivative sum.
-  (def- zonal-sums ((b OrbitBody) (order i64) (n i64) (s f64) (rr f64) (rp f64) (p0 f64) (p1 f64) (d0 f64) (d1 f64)
-                    (u f64) (v f64) (w f64)) -> (values f64 f64 f64)
+  ;; Bit-exact Legendre potential recurrence used only by orbit-potential.
+  (def- zonal-u-loop ((b OrbitBody) (order i64) (n i64) (s f64) (rr f64) (rp f64) (p0 f64) (p1 f64) (u f64)) -> f64
     (let* ((j (f64 n)) (a (f64- (f64* 2.0 j) 1.0)) (c (f64- j 1.0))
            (p (f64/ (f64- (f64* a (f64* s p1)) (f64* c p0)) j))
-           (d (f64/ (f64- (f64* a (f64+ p1 (f64* s d1))) (f64* c d0)) j))
            (coef (coeff b n)) (q (if (f64= coef 0.0) 0.0 (f64* rp coef)))
-           (term (f64* q p)) (next-u (f64+ u term))
-           (next-v (f64+ v (f64* (f64+ j 1.0) term))) (next-w (f64+ w (f64* q d))))
-      (if (fx= n order) (values next-u next-v next-w)
-        (zonal-sums b order (fx+ n 1) s rr (f64* rp rr) p1 p d1 d next-u next-v next-w))))
-
-  ;; Shared zonal sums in U=-mu/r(1-sum Jn (R/r)^n Pn), and its radial/polar derivatives.
-  (def- field ((b OrbitBody) (order i64) (rho f64) (s f64)) -> (values f64 f64 f64)
-    (if (fx>= order 2)
-      (let ((rr (f64/ (orbitbody-radius b) rho)))
-        (zonal-sums b order 2 s rr (sq rr) 1.0 s 0.0 1.0 0.0 0.0 0.0))
-      (values 0.0 0.0 0.0)))
+           (next-u (f64+ u (f64* q p))))
+      (if (fx= n order) next-u
+        (zonal-u-loop b order (fx+ n 1) s rr (f64* rp rr) p1 p next-u))))
 
   ;; Calculate the exact specific potential from a checked body and nonzero radius.
   (def- potential ((b OrbitBody) (x f64) (y f64) (z f64)) -> (r/Result f64 str)
-    (let ((rho (norm x y z)))
-      (if (not (and (fin rho) (f64> rho 0.0))) (r/Err "orbit: invalid radius")
-        (bind ((u f64) (v f64) (w f64)) (field b (z-degree b) rho (f64/ z rho))
-          (let ((phi (f64* (f64/ (orbitbody-mu b) rho) (f64- u 1.0))))
-            (if (fin phi) (r/Ok phi) (r/Err "orbit: potential out of range")))))))
+    (let ((rho (norm3-v x y z)))
+      (if (not (and (fin-v rho) (f64> rho 0.0))) (r/Err "orbit: invalid radius")
+        (let* ((order (z-degree b))
+               (u (if (fx>= order 2)
+                    (let ((rr (f64/ (orbitbody-radius b) rho)) (s (f64/ z rho)))
+                      (zonal-u-loop b order 2 s rr (sq rr) 1.0 s 0.0))
+                    0.0))
+               (phi (f64* (f64/ (orbitbody-mu b) rho) (f64- u 1.0))))
+          (if (fin-v phi) (r/Ok phi) (r/Err "orbit: potential out of range"))))))
 
   ;; Return gravitational potential per unit mass; the dissipative term has no potential.
   (def (orbit-potential a) ((pos f64-vec) (raw a)) -> (r/Result f64 str)
@@ -117,25 +118,146 @@
       (potential (narrow raw) (lane pos 0) (lane pos 1) (lane pos 2))
       (r/Err "orbit: invalid position or central body")))
 
-  ;; Computes the negative Cartesian potential gradient, adding drag against a stationary atmosphere.
-  (def- accel ((b OrbitBody) (order i64) (x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64)) -> (values f64 f64 f64)
-    (let* ((rho (norm x y z)) (s (f64/ z rho)) (mu-r2 (f64/ (f64/ (f64* -1.0 (orbitbody-mu b)) rho) rho)))
-      (bind ((phi f64) (radial f64) (polar f64)) (field b order rho s)
+  ;; Cold degree 5..6 radial zonal continuation matching the exact Legendre recurrence bit-for-bit.
+  (def- zonal-hi-rad ((cfg f64-vec) (base i64) (order i64) (s f64) (rr f64) (rp4 f64)
+                      (p3 f64) (p4 f64) (v4 f64)) -> f64
+    (let* ((rp5 (f64* rp4 rr))
+           (p5 (f64/ (f64- (f64* 9.0 (f64* s p4)) (f64* 4.0 p3)) 5.0))
+           (j5 (lane cfg (fx+ base 5)))
+           (q5 (if (f64= j5 0.0) 0.0 (f64* rp5 j5)))
+           (v5 (f64+ v4 (f64* 6.0 (f64* q5 p5)))))
+      (if (fx= order 5) v5
+        (let* ((rp6 (f64* rp5 rr))
+               (p6 (f64/ (f64- (f64* 11.0 (f64* s p5)) (f64* 5.0 p4)) 6.0))
+               (j6 (lane cfg (fx+ base 6)))
+               (q6 (if (f64= j6 0.0) 0.0 (f64* rp6 j6))))
+          (f64+ v5 (f64* 7.0 (f64* q6 p6)))))))
+
+  ;; Cold degree 5..6 polar zonal continuation matching the exact Legendre recurrence bit-for-bit.
+  (def- zonal-hi-pol ((cfg f64-vec) (base i64) (order i64) (s f64) (rr f64) (rp4 f64)
+                      (p3 f64) (p4 f64) (d3 f64) (d4 f64) (w4 f64)) -> f64
+    (let* ((rp5 (f64* rp4 rr))
+           (d5 (f64/ (f64- (f64* 9.0 (f64+ p4 (f64* s d4))) (f64* 4.0 d3)) 5.0))
+           (j5 (lane cfg (fx+ base 5)))
+           (q5 (if (f64= j5 0.0) 0.0 (f64* rp5 j5)))
+           (w5 (f64+ w4 (f64* q5 d5))))
+      (if (fx= order 5) w5
+        (let* ((rp6 (f64* rp5 rr))
+               (p5 (f64/ (f64- (f64* 9.0 (f64* s p4)) (f64* 4.0 p3)) 5.0))
+               (d6 (f64/ (f64- (f64* 11.0 (f64+ p5 (f64* s d5))) (f64* 5.0 d4)) 6.0))
+               (j6 (lane cfg (fx+ base 6)))
+               (q6 (if (f64= j6 0.0) 0.0 (f64* rp6 j6))))
+          (f64+ w5 (f64* q6 d6))))))
+
+  ;; Bit-exact unrolled Legendre J2..J4 recurrence (with cold J5..J6 branch) bound to rad-var and pol-var.
+  ;; Body parameters live in cfg starting at base: [mu, radius, j2, j3, j4, j5, j6, drag, height].
+  (defmacro with-zonal-force (cfg base order rho s rad-var pol-var &rest body)
+    `(let* ((zord# ,order)
+            (zrr# (if (fx>= zord# 2) (f64/ (lane ,cfg (fx+ ,base 1)) ,rho) 0.0))
+            (zrp2# (f64* zrr# zrr#))
+            (zp2# (f64* 0.5 (f64- (f64* 3.0 (f64* ,s ,s)) 1.0)))
+            (zd2# (f64* 0.5 (f64* 3.0 (f64+ ,s ,s))))
+            (zj2# (lane ,cfg (fx+ ,base 2)))
+            (zq2# (if (or (fx< zord# 2) (f64= zj2# 0.0)) 0.0 (f64* zrp2# zj2#)))
+            (zv2# (if (fx>= zord# 2) (f64+ 0.0 (f64* 3.0 (f64* zq2# zp2#))) 0.0))
+            (zw2# (if (fx>= zord# 2) (f64+ 0.0 (f64* zq2# zd2#)) 0.0))
+            (zrp3# (if (fx>= zord# 3) (f64* zrp2# zrr#) 0.0))
+            (zp3# (if (fx>= zord# 3) (f64/ (f64- (f64* 5.0 (f64* ,s zp2#)) (f64* 2.0 ,s)) 3.0) 0.0))
+            (zd3# (if (fx>= zord# 3) (f64/ (f64- (f64* 5.0 (f64+ zp2# (f64* ,s zd2#))) 2.0) 3.0) 0.0))
+            (zj3# (lane ,cfg (fx+ ,base 3)))
+            (zq3# (if (or (fx< zord# 3) (f64= zj3# 0.0)) 0.0 (f64* zrp3# zj3#)))
+            (zv3# (if (fx>= zord# 3) (f64+ zv2# (f64* 4.0 (f64* zq3# zp3#))) zv2#))
+            (zw3# (if (fx>= zord# 3) (f64+ zw2# (f64* zq3# zd3#)) zw2#))
+            (zrp4# (if (fx>= zord# 4) (f64* zrp3# zrr#) 0.0))
+            (zp4# (if (fx>= zord# 4) (f64* 0.25 (f64- (f64* 7.0 (f64* ,s zp3#)) (f64* 3.0 zp2#))) 0.0))
+            (zd4# (if (fx>= zord# 4) (f64* 0.25 (f64- (f64* 7.0 (f64+ zp3# (f64* ,s zd3#))) (f64* 3.0 zd2#))) 0.0))
+            (zj4# (lane ,cfg (fx+ ,base 4)))
+            (zq4# (if (or (fx< zord# 4) (f64= zj4# 0.0)) 0.0 (f64* zrp4# zj4#)))
+            (zv4# (if (fx>= zord# 4) (f64+ zv3# (f64* 5.0 (f64* zq4# zp4#))) zv3#))
+            (zw4# (if (fx>= zord# 4) (f64+ zw3# (f64* zq4# zd4#)) zw3#))
+            (,rad-var (if (fx<= zord# 4) zv4# (zonal-hi-rad ,cfg ,base zord# ,s zrr# zrp4# zp3# zp4# zv4#)))
+            (,pol-var (if (fx<= zord# 4) zw4# (zonal-hi-pol ,cfg ,base zord# ,s zrr# zrp4# zp3# zp4# zd3# zd4# zw4#))))
+       ,@body))
+
+  ;; Packs body parameters [mu, radius, j2, j3, j4, j5, j6, drag, height] into dst starting at base.
+  (def- pack-body! ((dst !f64-vec) (base i64) (b OrbitBody)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+        base (orbitbody-mu b)) (fx+ base 1) (orbitbody-radius b))
+        (fx+ base 2) (orbitbody-j2 b)) (fx+ base 3) (orbitbody-j3 b))
+        (fx+ base 4) (orbitbody-j4 b)) (fx+ base 5) (orbitbody-j5 b))
+        (fx+ base 6) (orbitbody-j6 b)) (fx+ base 7) (orbitbody-drag b))
+        (fx+ base 8) (orbitbody-height b)))
+
+  ;; Zero-division exact dyadic Legendre J2..J4 sums (degrees 2..order, order <= 4) bound to rad-var and pol-var.
+  ;; Keeps bit-exact J2 parity with the recurrence while eliminating all polynomial divisions on J3..J4.
+  (defmacro with-zonal4 (cfg base order rho s rad-var pol-var &rest body)
+    `(let* ((zord# ,order)
+            (zrr# (if (fx>= zord# 2) (f64/ (lane ,cfg (fx+ ,base 1)) ,rho) 0.0))
+            (zs2# (f64* ,s ,s))
+            (zrp2# (f64* zrr# zrr#))
+            (zj2# (lane ,cfg (fx+ ,base 2)))
+            (zq2# (if (or (fx< zord# 2) (f64= zj2# 0.0)) 0.0 (f64* zrp2# zj2#)))
+            (zv2# (if (fx>= zord# 2) (f64+ 0.0 (f64* 3.0 (f64* zq2# (f64* 0.5 (f64- (f64* 3.0 zs2#) 1.0))))) 0.0))
+            (zw2# (if (fx>= zord# 2) (f64+ 0.0 (f64* zq2# (f64* 0.5 (f64* 3.0 (f64+ ,s ,s))))) 0.0))
+            (,rad-var
+              (if (fx<= zord# 2) zv2#
+                (let* ((zrp3# (f64* zrp2# zrr#)) (zj3# (lane ,cfg (fx+ ,base 3)))
+                       (zq3# (if (f64= zj3# 0.0) 0.0 (f64* zrp3# zj3#)))
+                       (zv3# (f64+ zv2# (f64* (f64* 2.0 zq3#) (f64* ,s (f64- (f64* 5.0 zs2#) 3.0))))))
+                  (if (fx= zord# 3) zv3#
+                    (let* ((zrp4# (f64* zrp3# zrr#)) (zj4# (lane ,cfg (fx+ ,base 4)))
+                           (zq4# (if (f64= zj4# 0.0) 0.0 (f64* zrp4# zj4#))))
+                      (f64+ zv3# (f64* (f64* 0.625 zq4#) (f64+ (f64* (f64- (f64* 35.0 zs2#) 30.0) zs2#) 3.0))))))))
+            (,pol-var
+              (if (fx<= zord# 2) zw2#
+                (let* ((zrp3# (f64* zrp2# zrr#)) (zj3# (lane ,cfg (fx+ ,base 3)))
+                       (zq3# (if (f64= zj3# 0.0) 0.0 (f64* zrp3# zj3#)))
+                       (zw3# (f64+ zw2# (f64* (f64* 1.5 zq3#) (f64- (f64* 5.0 zs2#) 1.0)))))
+                  (if (fx= zord# 3) zw3#
+                    (let* ((zrp4# (f64* zrp3# zrr#)) (zj4# (lane ,cfg (fx+ ,base 4)))
+                           (zq4# (if (f64= zj4# 0.0) 0.0 (f64* zrp4# zj4#))))
+                      (f64+ zw3# (f64* (f64* 2.5 zq4#) (f64* ,s (f64- (f64* 7.0 zs2#) 3.0))))))))))
+       ,@body))
+
+  ;; Cold degree 5..6 radial and polar acceleration into out[off..off+2] (also handles drag and extreme radii).
+  (def- accel-store-slow! ((out !f64-vec) (off i64) (cfg f64-vec) (bbase i64) (order i64)
+                           (x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64)) -> !f64-vec
+    (let* ((rho (norm3-v x y z)) (s (f64/ z rho))
+           (mu-r2 (f64/ (f64/ (f64* -1.0 (lane cfg bbase)) rho) rho))
+           (drag (lane cfg (fx+ bbase 7))))
+      (with-zonal-force cfg bbase order rho s radial polar
         (let* ((q (f64* mu-r2 (f64- (f64- 1.0 radial) (f64* s polar))))
-               (ax (f64* q (f64/ x rho))) (ay (f64* q (f64/ y rho))) (az (f64+ (f64* q s) (f64* mu-r2 polar)))
-               (drag (orbitbody-drag b)))
-          (if (and (f64= drag 0.0) (fin rho)) (values ax ay az)
-            (let* ((base (f64* (f64* -1.0 drag) (norm vx vy vz)))
-                   (mag (f64* base (math/exp (f64/ (f64- (orbitbody-radius b) rho) (orbitbody-height b))))))
-              (values (f64+ ax (f64* mag vx)) (f64+ ay (f64* mag vy)) (f64+ az (f64* mag vz)))))))))
+               (ax (f64* q (f64/ x rho))) (ay (f64* q (f64/ y rho)))
+               (az (f64+ (f64* q s) (f64* mu-r2 polar))))
+          (if (and (f64= drag 0.0) (fin-v rho))
+            (f64-vec-set (f64-vec-set (f64-vec-set out off ax) (fx+ off 1) ay) (fx+ off 2) az)
+            (let* ((base (f64* (f64* -1.0 drag) (norm3-v vx vy vz)))
+                   (mag (f64* base (math/exp (f64/ (f64- (lane cfg (fx+ bbase 1)) rho) (lane cfg (fx+ bbase 8)))))))
+              (f64-vec-set (f64-vec-set (f64-vec-set out off (f64+ ax (f64* mag vx)))
+                (fx+ off 1) (f64+ ay (f64* mag vy))) (fx+ off 2) (f64+ az (f64* mag vz)))))))))
+
+  ;; Call-free fast path writing zero-drag J0..J4 acceleration into out[off..off+2], tail-dispatching cold cases.
+  (def- accel-store! ((out !f64-vec) (off i64) (cfg f64-vec) (bbase i64) (order i64)
+                      (x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64)) -> !f64-vec
+    (let ((nq (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))))
+      (if (and (fx<= order 4) (f64= (lane cfg (fx+ bbase 7)) 0.0) (f64> nq 1.0e-280) (fin-v nq))
+        (let* ((rho (f64sqrt nq)) (s (f64/ z rho))
+               (mu-r2 (f64/ (f64/ (f64* -1.0 (lane cfg bbase)) rho) rho)))
+          (with-zonal4 cfg bbase order rho s radial polar
+            (let ((q (f64* mu-r2 (f64- (f64- 1.0 radial) (f64* s polar)))))
+              (f64-vec-set (f64-vec-set (f64-vec-set out off (f64* q (f64/ x rho)))
+                (fx+ off 1) (f64* q (f64/ y rho))) (fx+ off 2) (f64+ (f64* q s) (f64* mu-r2 polar))))))
+        (accel-store-slow! out off cfg bbase order x y z vx vy vz))))
 
   ;; Returns gravitational plus optional drag acceleration for a packed position/velocity state.
   (def (orbit-acceleration a) ((s f64-vec) (raw a)) -> (r/Result f64-vec str)
     (if (and (fx= (len s) 6) (finite-lanes? s 0 6) (orbit-body-valid? raw))
-      (let (((b OrbitBody) (narrow raw)))
-        (bind ((x f64) (y f64) (z f64)) (accel b (z-degree b) (lane s 0) (lane s 1) (lane s 2) (lane s 3) (lane s 4) (lane s 5))
-          (if (and (fin x) (fin y) (fin z)) (r/Ok (f64-vec-from-list (list x y z)))
-            (r/Err "orbit: acceleration out of range"))))
+      (let* (((b OrbitBody) (narrow raw))
+             (cfg (pack-body! (f64-vec-make 9 0.0) 0 b))
+             (out (accel-store! (f64-vec-make 3 0.0) 0 cfg 0 (z-degree b)
+                    (lane s 0) (lane s 1) (lane s 2) (lane s 3) (lane s 4) (lane s 5))))
+        (if (finite-lanes? out 0 3) (r/Ok out) (r/Err "orbit: acceleration out of range")))
       (r/Err "orbit: invalid state or central body")))
 
   ;; Pack immutable coefficient table literals once per flight, outside the integration loop.
@@ -159,73 +281,108 @@
       0.01312004499419488 0.0 0.0 0.0 0.0 -1.2251564463762044 -0.4957589496572502 1.6643771824549864 -0.35032884874997366 0.3341791187130175 0.08192320648511571 -0.022355307863886294
       -0.18980075407240762 0.0 0.0 0.0 0.0 4.450312892752409 1.8915178993145003 -5.801203960010585 -0.4226823213237919 -0.1521609496625161 0.20136540080403034 0.02265179219836082))
 
-  ;; Weighted sum of a single lane across derivatives. The table's structural zeros skip loads.
-  (def- weighted ((tab f64-vec) (off i64) (work &f64-vec) (j i64) (i i64) (n i64) (sum f64)) -> f64
-    (if (fx= i n) sum
+  ;; Single-pass 6-lane weighted sum over stages 0..n-1, storing s[0..5] + h*sum into work[dst..dst+5].
+  (def- predict6! ((tab f64-vec) (off i64) (work !f64-vec) (dst i64) (i i64) (n i64) (o i64)
+                   (h f64) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)) -> !f64-vec
+    (if (fx= i n)
+      (let ((x0 (f64+ (lane work 72) (f64* h s0))) (x1 (f64+ (lane work 73) (f64* h s1)))
+            (x2 (f64+ (lane work 74) (f64* h s2))) (x3 (f64+ (lane work 75) (f64* h s3)))
+            (x4 (f64+ (lane work 76) (f64* h s4))) (x5 (f64+ (lane work 77) (f64* h s5))))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set work
+          dst x0) (fx+ dst 1) x1) (fx+ dst 2) x2) (fx+ dst 3) x3) (fx+ dst 4) x4) (fx+ dst 5) x5))
       (let ((c (lane tab (fx+ off i))))
-        (weighted tab off work j (fx+ i 1) n
-          (if (f64= c 0.0) sum (f64+ sum (f64* c (lane work (fx+ (fx* i 6) j)))))))))
+        (if (f64= c 0.0)
+          (predict6! tab off work dst (fx+ i 1) n (fx+ o 6) h s0 s1 s2 s3 s4 s5)
+          (let ((r0 (f64+ s0 (f64* c (lane work o)))) (r1 (f64+ s1 (f64* c (lane work (fx+ o 1)))))
+                (r2 (f64+ s2 (f64* c (lane work (fx+ o 2))))) (r3 (f64+ s3 (f64* c (lane work (fx+ o 3)))))
+                (r4 (f64+ s4 (f64* c (lane work (fx+ o 4))))) (r5 (f64+ s5 (f64* c (lane work (fx+ o 5))))))
+            (predict6! tab off work dst (fx+ i 1) n (fx+ o 6) h r0 r1 r2 r3 r4 r5))))))
 
-  ;; Predict one state lane from derivatives without building an intermediate vector.
-  (defmacro predict (s h tab off work n j)
-    `(f64+ (lane ,s ,j) (f64* ,h (weighted ,tab ,off ,work ,j 0 ,n 0.0))))
+  ;; Evaluates all 12 explicit DOP853 stages and writes the 8th-order candidate into work[78..83].
+  (def- dop-stages! ((work !f64-vec) (tab f64-vec) (cfg f64-vec) (order i64) (h f64) (i i64) (off i64)) -> !f64-vec
+    (if (fx= i 12)
+      (predict6! tab 66 work 78 0 12 0 h 0.0 0.0 0.0 0.0 0.0 0.0)
+      (let* (((w1 !f64-vec) (if (fx= i 0) work (predict6! tab off work 78 0 i 0 h 0.0 0.0 0.0 0.0 0.0 0.0)))
+             (src (if (fx= i 0) 72 78)) (o (fx* i 6))
+             (x (lane w1 src)) (y (lane w1 (fx+ src 1))) (z (lane w1 (fx+ src 2)))
+             (vx (lane w1 (fx+ src 3))) (vy (lane w1 (fx+ src 4))) (vz (lane w1 (fx+ src 5)))
+             ((w2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w1 o vx) (fx+ o 1) vy) (fx+ o 2) vz))
+             ((w3 !f64-vec) (accel-store! w2 (fx+ o 3) cfg 0 order x y z vx vy vz)))
+        (dop-stages! w3 tab cfg order h (fx+ i 1) (fx+ off i)))))
 
-  ;; Stage derivatives are laid out in one contiguous 12x6 scratch buffer.
-  (def- store-stage ((work !f64-vec) (i i64) (vx f64) (vy f64) (vz f64) (ax f64) (ay f64) (az f64)) -> !f64-vec
-    (let ((o (fx* i 6)))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set work o vx)
-        (fx+ o 1) vy) (fx+ o 2) vz) (fx+ o 3) ax) (fx+ o 4) ay) (fx+ o 5) az)))
+  ;; Weighted sum over non-zero embedded error stages (0, 5..11) for one lane j, preserving exact summation order.
+  (def- err-lane ((tab f64-vec) (off i64) (work &f64-vec) (j i64)) -> f64
+    (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+
+      (f64+ 0.0 (f64* (lane tab off) (lane work j)))
+      (f64* (lane tab (fx+ off 5)) (lane work (fx+ 30 j))))
+      (f64* (lane tab (fx+ off 6)) (lane work (fx+ 36 j))))
+      (f64* (lane tab (fx+ off 7)) (lane work (fx+ 42 j))))
+      (f64* (lane tab (fx+ off 8)) (lane work (fx+ 48 j))))
+      (f64* (lane tab (fx+ off 9)) (lane work (fx+ 54 j))))
+      (f64* (lane tab (fx+ off 10)) (lane work (fx+ 60 j))))
+      (f64* (lane tab (fx+ off 11)) (lane work (fx+ 66 j)))))
 
-  ;; Populate the lower-triangular explicit Runge-Kutta stages from an immutable initial state.
-  (def- stages ((work !f64-vec) (tab f64-vec) (s f64-vec) (b OrbitBody) (order i64) (h f64) (i i64) (off i64)) -> !f64-vec
-    (if (fx= i 12) work
-      (let ((x (predict s h tab off work i 0)) (y (predict s h tab off work i 1)) (z (predict s h tab off work i 2))
-            (vx (predict s h tab off work i 3)) (vy (predict s h tab off work i 4)) (vz (predict s h tab off work i 5)))
-        (bind ((ax f64) (ay f64) (az f64)) (accel b order x y z vx vy vz)
-          (stages (store-stage work i vx vy vz ax ay az) tab s b order h (fx+ i 1) (fx+ off i))))))
-
-  ;; Combines the squared embedded defects without cancellation at zero error.
-  (def- error-norm ((tab f64-vec) (work f64-vec) (s f64-vec) (next f64-vec) (h f64) (rtol f64) (atol f64)
+  ;; Combines the squared embedded defects over work[72..77] (s) and work[78..83] (next).
+  (def- error-norm ((tab f64-vec) (work &f64-vec) (h f64) (rtol f64) (atol f64)
                    (j i64) (e5 f64) (e3 f64)) -> f64
     (if (fx= j 6)
       (let ((scale (f64* 6.0 (f64+ e5 (f64* 0.01 e3)))))
         (cond
-          ((not (and (fin e5) (fin e3) (fin scale))) (f64/ 1.0 0.0))
+          ((not (and (fin-v e5) (fin-v e3) (fin-v scale))) (f64/ 1.0 0.0))
           ((and (f64= e5 0.0) (f64= e3 0.0)) 0.0)
           (t (f64/ (f64* (ab h) e5) (f64sqrt scale)))))
-      (let* ((scale (f64+ atol (f64* rtol (max2 (ab (lane s j)) (ab (lane next j))))))
-             (a (f64/ (weighted tab 78 work j 0 12 0.0) scale)) (b (f64/ (weighted tab 90 work j 0 12 0.0) scale)))
-        (error-norm tab work s next h rtol atol (fx+ j 1) (f64+ e5 (sq a)) (f64+ e3 (sq b))))))
+      (let* ((scale (f64+ atol (f64* rtol (max2 (ab (lane work (fx+ 72 j))) (ab (lane work (fx+ 78 j)))))))
+             (a (f64/ (err-lane tab 78 work j) scale)) (b (f64/ (err-lane tab 90 work j) scale)))
+        (error-norm tab work h rtol atol (fx+ j 1) (f64+ e5 (sq a)) (f64+ e3 (sq b))))))
 
-  ;; Try one step, using the common eighth-order tableau and 5(3) embedded controller.
-  (def- dop-step ((tab f64-vec) (s f64-vec) (b OrbitBody) (order i64) (h f64) (rtol f64) (atol f64)) -> (values f64-vec f64)
-    (let* ((work (stages (f64-vec-make 72 0.0) tab s b order h 0 0))
-           (next (state6 (predict s h tab 66 work 12 0) (predict s h tab 66 work 12 1) (predict s h tab 66 work 12 2)
-                   (predict s h tab 66 work 12 3) (predict s h tab 66 work 12 4) (predict s h tab 66 work 12 5))))
-      (values next (error-norm tab work s next h rtol atol 0 0.0 0.0))))
+  ;; Copies 6 lanes from src[soff..soff+5] into a distinct destination dst[doff..doff+5] in place.
+  (def- copy6! ((src &f64-vec) (soff i64) (dst !f64-vec) (doff i64)) -> !f64-vec
+    (let ((x0 (lane src soff)) (x1 (lane src (fx+ soff 1))) (x2 (lane src (fx+ soff 2)))
+          (x3 (lane src (fx+ soff 3))) (x4 (lane src (fx+ soff 4))) (x5 (lane src (fx+ soff 5))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+        doff x0) (fx+ doff 1) x1) (fx+ doff 2) x2) (fx+ doff 3) x3) (fx+ doff 4) x4) (fx+ doff 5) x5)))
 
-  ;; Grab a step within the caller's ceiling. Kahan compensation limits flight-time drift across long integrations.
-  (def- dop-loop ((tab f64-vec) (s f64-vec) (b OrbitBody) (order i64) (dt f64) (sign f64) (max-h f64) (h0 f64)
+  ;; Promotes accepted candidate state work[78..83] into current state work[72..77] in place.
+  (def- accept-work! ((work !f64-vec)) -> !f64-vec
+    (let ((x0 (lane work 78)) (x1 (lane work 79)) (x2 (lane work 80))
+          (x3 (lane work 81)) (x4 (lane work 82)) (x5 (lane work 83)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set work
+        72 x0) 73 x1) 74 x2) 75 x3) 76 x4) 77 x5)))
+
+  ;; Checks finiteness and strictly positive radius of candidate state in work[off..off+5].
+  (def- work-state-ok? ((work &f64-vec) (off i64)) -> bool
+    (let ((x (lane work off)) (y (lane work (fx+ off 1))) (z (lane work (fx+ off 2)))
+          (vx (lane work (fx+ off 3))) (vy (lane work (fx+ off 4))) (vz (lane work (fx+ off 5))))
+      (and (fin-v x) (fin-v y) (fin-v z) (fin-v vx) (fin-v vy) (fin-v vz)
+           (let ((rho (norm3-v x y z))) (and (fin-v rho) (f64> rho 0.0))))))
+
+  ;; Adaptive DOP853 loop reusing a single flat 84-lane workspace with Kahan time compensation.
+  (def- dop-loop! ((tab f64-vec) (work !f64-vec) (cfg f64-vec) (order i64) (dt f64) (sign f64) (max-h f64) (h0 f64)
                    (elapsed f64) (lost f64) (rtol f64) (atol f64) (budget i64)) -> (r/Result f64-vec str)
     (let* ((left (f64+ (f64- dt elapsed) lost)) (h (min2 left h0))
            (inc (f64- h lost)) (next (f64+ elapsed inc)))
       (cond
-        ((not (f64> left 0.0)) (r/Ok s))
+        ((not (f64> left 0.0)) (r/Ok (copy6! work 72 (f64-vec-make 6 0.0) 0)))
         ((or (fx= budget 0) (not (f64> h 0.0)) (and (f64= next elapsed) (f64< h left)))
          (r/Err "orbit: DOP853 step budget or time resolution exhausted"))
-        (t (bind ((state f64-vec) (err f64)) (dop-step tab s b order (f64* sign h) rtol atol)
-             (let ((factor (cond ((not (fin err)) 0.2) ((f64= err 0.0) 5.0)
-                                 (t (max2 0.2 (min2 5.0 (f64* 0.9 (math/pow err -0.125))))))))
-               (if (and (fin err) (not (f64> err 1.0)) (valid-state? state))
-                 (if (f64= h left) (r/Ok state)
-                   (dop-loop tab state b order dt sign max-h (min2 max-h (f64* h factor)) next
-                     (f64- (f64- next elapsed) inc) rtol atol (fx- budget 1)))
-                 (dop-loop tab s b order dt sign max-h (f64* h (min2 factor 0.5)) elapsed lost rtol atol (fx- budget 1)))))))))
+        (t
+         (let* ((sh (f64* sign h))
+                ((w1 !f64-vec) (dop-stages! work tab cfg order sh 0 0))
+                (err (error-norm tab w1 sh rtol atol 0 0.0 0.0))
+                (factor (cond ((not (fin-v err)) 0.2) ((f64= err 0.0) 5.0)
+                              (t (max2 0.2 (min2 5.0 (f64* 0.9 (math/pow err -0.125))))))))
+           (if (and (fin-v err) (not (f64> err 1.0)) (work-state-ok? w1 78))
+             (if (f64= h left)
+               (r/Ok (copy6! w1 78 (f64-vec-make 6 0.0) 0))
+               (dop-loop! tab (accept-work! w1) cfg order dt sign max-h (min2 max-h (f64* h factor)) next
+                 (f64- (f64- next elapsed) inc) rtol atol (fx- budget 1)))
+             (dop-loop! tab w1 cfg order dt sign max-h (f64* h (min2 factor 0.5)) elapsed lost rtol atol (fx- budget 1))))))))
 
   ;; Initial-state predicate includes strict finite radius, not just element finiteness.
   (def- valid-state? ((s f64-vec)) -> bool
     (and (fx= (len s) 6) (finite-lanes? s 0 6)
-         (let ((rho (norm (lane s 0) (lane s 1) (lane s 2)))) (and (fin rho) (f64> rho 0.0)))))
+         (let* ((x (lane s 0)) (y (lane s 1)) (z (lane s 2)) (rho (norm3-v x y z)))
+           (and (fin-v rho) (f64> rho 0.0)))))
 
   ;; Propagates an autonomous state with separate relative and absolute tolerances and a maximum step.
   (def (orbit-prop-dop853 a l) ((s f64-vec) (raw a) (dt f64) (rtol f64) (atol f64) (max-h f64) (limits l))
@@ -234,8 +391,10 @@
       (if (and (fixnump budget) (fx> budget 0) (orbit-body-valid? raw) (valid-state? s) (fin dt)
                (fin rtol) (f64> rtol 0.0) (not (f64> rtol 1.0)) (fin atol) (f64> atol 0.0)
                (fin max-h) (f64> max-h 0.0))
-        (let (((b OrbitBody) (narrow raw)))
-          (dop-loop (dop-table) s b (z-degree b) (ab dt) (if (f64< dt 0.0) -1.0 1.0) max-h max-h 0.0 0.0
+        (let* (((b OrbitBody) (narrow raw))
+               (cfg (pack-body! (f64-vec-make 9 0.0) 0 b))
+               ((work !f64-vec) (copy6! s 0 (f64-vec-make 84 0.0) 72)))
+          (dop-loop! (dop-table) work cfg (z-degree b) (ab dt) (if (f64< dt 0.0) -1.0 1.0) max-h max-h 0.0 0.0
             rtol atol (fx+ budget 0)))
         (r/Err "orbit: invalid DOP853 state, body, tolerance, time or budget"))))
 
@@ -244,23 +403,59 @@
     (table 1.04242620869991 1.82020630970714 0.157739928123617 2.44002732616735
       -0.00716989419708120 -2.44699182370524 -1.61582374150097 -1.780828626589451))
 
-  ;; Adjacent half kicks are merged so fifteen drifts require only sixteen force evaluations.
-  (def- sym-stage ((tab f64-vec) (b OrbitBody) (order i64) (h f64) (i i64) (prev f64)
-                    (x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64)) -> f64-vec
-    (let* ((w (if (fx= i 15) 0.0 (lane tab (if (fx> i 7) (fx- 14 i) i))))
-           (kick (f64* (f64* h 0.5) (f64+ prev w))) (drift (f64* h w)))
-      (bind ((ax f64) (ay f64) (az f64)) (accel b order x y z vx vy vz)
-        (let ((u (f64+ vx (f64* kick ax))) (v (f64+ vy (f64* kick ay))) (q (f64+ vz (f64* kick az))))
-          (if (fx= i 15) (state6 x y z u v q)
-            (sym-stage tab b order h (fx+ i 1) w (f64+ x (f64* drift u)) (f64+ y (f64* drift v))
-              (f64+ z (f64* drift q)) u v q))))))
+  ;; Precomputes the 16 Yoshida kick factors [0..15] and 15 drift factors [16..30] for step h.
+  (def- fill-sym-cfg! ((cfg !f64-vec) (tab f64-vec) (h f64) (i i64) (prev f64)) -> !f64-vec
+    (if (fx= i 16) cfg
+      (let* ((w (if (fx= i 15) 0.0 (lane tab (if (fx> i 7) (fx- 14 i) i))))
+             (kick (f64* (f64* h 0.5) (f64+ prev w)))
+             (drift (f64* h w))
+             ((c1 !f64-vec) (f64-vec-set cfg i kick)))
+        (fill-sym-cfg! (if (fx< i 15) (f64-vec-set c1 (fx+ 16 i) drift) c1) tab h (fx+ i 1) w))))
 
-  ;; Advances equal signed macro steps and rejects overflow at the first non-finite state.
-  (def- sym-loop ((s f64-vec) (tab f64-vec) (b OrbitBody) (order i64) (h f64) (left i64)) -> (r/Result f64-vec str)
-    (if (fx= left 0) (r/Ok s)
-      (let ((next (sym-stage tab b order h 0 0.0 (lane s 0) (lane s 1) (lane s 2) (lane s 3) (lane s 4) (lane s 5))))
-        (if (finite-lanes? next 0 6) (sym-loop next tab b order h (fx- left 1))
-          (r/Err "orbit: symplectic step out of range")))))
+  ;; Cold Yoshida-8 fallback for extreme radii (r^2 <= 1e-280 or overflow) and degree 5..6 bodies.
+  (def- sym-run-slow! ((cfg f64-vec) (order i64) (left i64) (i i64)
+                        (x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64)) -> (r/Result f64-vec str)
+    (if (fx= left 0)
+      (r/Ok (state6 x y z vx vy vz))
+      (let* ((kick (lane cfg i))
+             (rho (norm3-v x y z)) (s (f64/ z rho))
+             (mu-r2 (f64/ (f64/ (f64* -1.0 (lane cfg 32)) rho) rho)))
+        (with-zonal-force cfg 32 order rho s radial polar
+          (let* ((q (f64* mu-r2 (f64- (f64- 1.0 radial) (f64* s polar))))
+                 (u (f64+ vx (f64* kick (f64* q (f64/ x rho)))))
+                 (v (f64+ vy (f64* kick (f64* q (f64/ y rho)))))
+                 (w (f64+ vz (f64* kick (f64+ (f64* q s) (f64* mu-r2 polar))))))
+            (if (fx= i 15)
+              (if (and (fin-v x) (fin-v y) (fin-v z) (fin-v u) (fin-v v) (fin-v w))
+                (sym-run-slow! cfg order (fx- left 1) 0 x y z u v w)
+                (r/Err "orbit: symplectic step out of range"))
+              (let ((drift (lane cfg (fx+ 16 i))))
+                (sym-run-slow! cfg order left (fx+ i 1)
+                  (f64+ x (f64* drift u)) (f64+ y (f64* drift v)) (f64+ z (f64* drift w)) u v w))))))))
+
+  ;; Zero-allocation, call-free leaf Yoshida-8 loop for J0..J4 keeping all 6 state scalars in FP registers.
+  ;; cfg layout: [0..15]=kicks, [16..30]=drifts, [32..40]=body params.
+  (def- sym-run! ((cfg f64-vec) (order i64) (left i64) (i i64)
+                   (x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64)) -> (r/Result f64-vec str)
+    (if (fx= left 0)
+      (r/Ok (state6 x y z vx vy vz))
+      (let ((nq (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))))
+        (if (and (f64> nq 1.0e-280) (fin-v nq))
+          (let* ((kick (lane cfg i)) (rho (f64sqrt nq)) (s (f64/ z rho))
+                 (mu-r2 (f64/ (f64/ (f64* -1.0 (lane cfg 32)) rho) rho)))
+            (with-zonal4 cfg 32 order rho s radial polar
+              (let* ((q (f64* mu-r2 (f64- (f64- 1.0 radial) (f64* s polar))))
+                     (u (f64+ vx (f64* kick (f64* q (f64/ x rho)))))
+                     (v (f64+ vy (f64* kick (f64* q (f64/ y rho)))))
+                     (w (f64+ vz (f64* kick (f64+ (f64* q s) (f64* mu-r2 polar))))))
+                (if (fx= i 15)
+                  (if (and (fin-v x) (fin-v y) (fin-v z) (fin-v u) (fin-v v) (fin-v w))
+                    (sym-run! cfg order (fx- left 1) 0 x y z u v w)
+                    (r/Err "orbit: symplectic step out of range"))
+                  (let ((drift (lane cfg (fx+ 16 i))))
+                    (sym-run! cfg order left (fx+ i 1)
+                      (f64+ x (f64* drift u)) (f64+ y (f64* drift v)) (f64+ z (f64* drift w)) u v w))))))
+          (sym-run-slow! cfg order left i x y z vx vy vz)))))
 
   ;; Yoshida's symmetric eighth-order integration for separable conservative dynamics only.
   (def (orbit-prop-symplectic a l) ((s f64-vec) (raw a) (dt f64) (steps int) (limits l)) -> (r/Result f64-vec str)
@@ -272,5 +467,13 @@
             ((not (f64= (orbitbody-drag b) 0.0)) (r/Err "orbit: symplectic integration requires zero drag"))
             ((f64= dt 0.0) (r/Ok s))
             ((f64= h 0.0) (r/Err "orbit: symplectic step below time resolution"))
-            (t (sym-loop s (sym-table) b (z-degree b) h (fx+ steps 0)))))
+            (t
+             (let* (((c0 !f64-vec) (fill-sym-cfg! (f64-vec-make 41 0.0) (sym-table) h 0 0.0))
+                    (cfg (pack-body! c0 32 b))
+                    (ord (z-degree b)))
+               (if (fx<= ord 4)
+                 (sym-run! cfg ord (fx+ steps 0) 0
+                   (lane s 0) (lane s 1) (lane s 2) (lane s 3) (lane s 4) (lane s 5))
+                 (sym-run-slow! cfg ord (fx+ steps 0) 0
+                   (lane s 0) (lane s 1) (lane s 2) (lane s 3) (lane s 4) (lane s 5)))))))
         (r/Err "orbit: invalid symplectic state, body, time or step budget")))))
