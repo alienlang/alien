@@ -2864,6 +2864,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/ssm/alien_arm.aln",
+		"bench/ssm/run.aln",
 		"bench/orbital/alien_arm.aln",
 		"bench/orbital/run.aln",
 		"bench/cas_poly/alien_arm.aln",
@@ -3014,6 +3016,9 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_ssm_kalman_test.aln",
+		"tests/exp_ssm_kalman_edge_test.aln",
+		"tests/exp_ssm_kalman_review_test.aln",
 		"tests/exp_orbital_test.aln",
 		"tests/exp_orbital_edge_test.aln",
 		"tests/exp_orbital_review_test.aln",
@@ -4042,6 +4047,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 // local
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
+		xrtCmdJob(
+			"exp-ssm-kalman-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"ssm"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"exp-geodesy-test",
 			"",
