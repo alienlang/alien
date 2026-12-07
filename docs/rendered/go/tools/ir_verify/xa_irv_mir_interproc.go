@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -55,6 +55,8 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1582,11 +1584,12 @@ func xavScloRoots(refs []any, pairs bool, fns any, readers XaiStrSet, env string
 
 // Module-wide Analysis 1 bounds check fused with the inter-procedural summaries of a dump whose shape and labels
 // passed (xav-amir-dump-pre; `llmaps` its local label maps, `bx` = `(fn-entries code-lbls strict-p)`): (values berr
-// fn-amasks fn-mv-min icache env-callers env-roots), berr nil or the first bounds error (then no summary is used),
-// `icache` each function's xav-index-fn result, reused by xav-amir-verify-fn instead of indexing the function twice,
-// `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded,
-// value t) plus the functions materializing a refused static closure record (xav-sclo-roots, value its diagnostic).
-func xavAmirComputeInterproc(fents []any, llmaps []any, bx []any) (*string, XaiStrIntMap, XaiStrIntMap, map[any]any, XaiStrSet, map[any]any) {
+// fn-amasks fn-mv-min icache env-callers env-roots env-ext), berr nil or the first bounds error (then no summary is
+// used), `icache` each function's xav-index-fn result, reused by xav-amir-verify-fn instead of indexing the function
+// twice, `env-callers` (xav-amir-env-callers), `env-roots` the r10 readers with no verified producer
+// (xav-env-ungrounded, value t) plus the functions materializing a refused static closure record (xav-sclo-roots,
+// value its diagnostic), and `env-ext` each r10 reader's capture extent (xav-amir-env-extents).
+func xavAmirComputeInterproc(fents []any, llmaps []any, bx []any) (*string, XaiStrIntMap, XaiStrIntMap, map[any]any, XaiStrSet, map[any]any, XaiStrIntMap) {
 	berr, masks0, cfgs, mvmap, edges, icache, xrefs := xavAmirInterprocInit(
 	fents,
 	llmaps,
@@ -1599,7 +1602,7 @@ func xavAmirComputeInterproc(fents []any, llmaps []any, bx []any) (*string, XaiS
 	nil,
 )
 	if (!(berr == nil)) {
-		return berr, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}
+		return berr, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}
 	} else {
 		nf := xavListLen(fents)
 		masks := func() any { if (cfgs == nil) { return masks0 }; return xavAmirArgMasksFix(cfgs, masks0, alWrap((2 + alWrap((16 * nf))))) }()
@@ -1612,7 +1615,7 @@ func xavAmirComputeInterproc(fents []any, llmaps []any, bx []any) (*string, XaiS
 			"r10",
 			nth(2, bx),
 			xavEnvUngrounded(xavAmirEnvAdjl(fents, xavAmirXrefsMap(xrefs, map[any]any{}), nil), readers),
-		)
+		), func() any { if (alLen(readers) == 0) { return map[any]any{} }; return xavAmirEnvExtents(fents, readers, icache, masks, map[any]any{}) }()
 	}
 }
 
@@ -1630,12 +1633,1093 @@ func xavAmirScloRefs(xrefs []any, acc []any) []any {
 	}
 }
 
+// Capture extent no allocation satisfies (an environment read at an unknown offset, or escaping): fail closed.
+func xavEnvUnbounded() int64 {
+	return 1073741824
+}
+
+// Byte offset of an environment-derived pointer whose offset is unknown (xav-env-acc-ext makes any access unbounded).
+// local
+func xavEnvUnk() int64 {
+	return 1099511627776
+}
+
+// Extent `ext` widened by an access of `w` bytes at byte offset `a` from the tagged environment pointer: the head
+// `[env - 4, env + 36)` holds no captured slot and slot k covers `[env + 36 + 8k, env + 44 + 8k)`; an access below the
+// head or at an unknown or huge offset is unbounded.
+// local
+func xavEnvAccExt(ext int64, a int64, w int64) int64 {
+	if ((a < -4) || (a >= 1000000000)) {
+		return xavEnvUnbounded()
+	} else if (alWrap((a + w)) <= 36) {
+		return ext
+	} else {
+		k := alShr(alWrap((alWrap((a + w)) + -29)), 3)
+		if (k > ext) {
+			return k
+		} else {
+			return ext
+		}
+	}
+}
+
+// Environment byte offset of GPR `r` in extent state `s` (`(vec mask offsets)` over x0..x30 / rax..r15), or nil.
+// local
+func xavEnvOff(s []any, r any) any {
+	if (alTruthy(fixnump(r)) && (r >= 0) && (r < 31) && (!((alAt(s, 0) & xavBit(r)) == 0))) {
+		return alGet(alAt(s, 1), r)
+	} else {
+		return nil
+	}
+}
+
+// Extent state `s` with GPR `r` holding an environment pointer at offset `o` (none when `o` is nil); `s` itself when
+// nothing changes, so a join that adds nothing is recognized by identity (xav-env-prop).
+// local
+func xavEnvPut(s []any, r int64, o any) []any {
+	b := xavBit(r)
+	if (!(o == nil)) {
+		if alEqual(xavEnvOff(s, r), o) {
+			return s
+		} else {
+			return []any{(alAt(s, 0) | b), alPut(alAt(s, 1), r, o)}
+		}
+	} else if ((alAt(s, 0) & b) == 0) {
+		return s
+	} else {
+		return []any{(alAt(s, 0) & (b ^ -1)), alDel(alAt(s, 1), r)}
+	}
+}
+
+// Extent state `s` with no environment pointer left in the GPRs of mask `k`.
+// local
+func xavEnvKill(s []any, k int64) []any {
+	hit := (alAt(s, 0) & k)
+	if (hit == 0) {
+		return s
+	} else {
+		return []any{(alAt(s, 0) & (hit ^ -1)), xavA64DelMaskLoop(alAt(s, 1), hit, 0)}
+	}
+}
+
+// Extent state `s` with every GPR of mask `m` (from bit `r` up) holding an environment pointer of unknown offset.
+// local
+func xavEnvUnkMask(s []any, m int64, r int64) []any {
+	if ((m == 0) || (r >= 31)) {
+		return s
+	} else if ((m & 1) == 0) {
+		return xavEnvUnkMask(s, alShr(m, 1), alWrap((r + 1)))
+	} else {
+		return xavEnvUnkMask(xavEnvPut(s, r, xavEnvUnk()), alShr(m, 1), alWrap((r + 1)))
+	}
+}
+
+// Environment offset `o` (nil: none) shifted by the immediate `k`: unknown once it leaves [-10^9, 10^9] (an access there
+// is unbounded anyway, xav-env-acc-ext) or `k` is no fixnum, so no chain of shifts walks an unknown offset back.
+// local
+func xavEnvShift(o any, k any) any {
+	if (o == nil) {
+		return nil
+	} else if (!(alTruthy(fixnump(k)) && (k < 1000000000) && (k > -1000000000))) {
+		return xavEnvUnk()
+	} else {
+		r := alWrap((o + k))
+		if ((r > 1000000000) || (r < -1000000000)) {
+			return xavEnvUnk()
+		} else {
+			return r
+		}
+	}
+}
+
+// Join of two environment offsets (a CFG merge or a conditional move): one side's when the other holds none, else
+// the common offset or unknown.
+// local
+func xavEnvJoinOff(a any, b any) any {
+	if (a == nil) {
+		return b
+	} else if (b == nil) {
+		return a
+	} else if (a == b) {
+		return a
+	} else {
+		return xavEnvUnk()
+	}
+}
+
+// Extent state `a` joined with `b` from GPR `r` up (xav-env-join-off per register of `b`); `a` itself when it already
+// covers `b`.
+// local
+func xavEnvJoin(a []any, b []any, r int64) []any {
+	if ((r >= 31) || (alShr(alAt(b, 0), r) == 0)) {
+		return a
+	} else if ((alAt(b, 0) & xavBit(r)) == 0) {
+		return xavEnvJoin(a, b, alWrap((r + 1)))
+	} else {
+		return xavEnvJoin(xavEnvPut(a, r, xavEnvJoinOff(xavEnvOff(a, r), xavEnvOff(b, r))), b, alWrap((r + 1)))
+	}
+}
+
+// Merge the post-block state `s` into the in-states `ins-m` of successors `succs`, pushing each that grew onto `wl`.
+// local
+func xavEnvProp(succs []any, s []any, insM map[any]any, wl []any) (map[any]any, []any) {
+	if (succs == nil) {
+		return insM, wl
+	} else {
+		sb := alHead(succs)
+		old := alMapGetOr(insM, sb, nil)
+		j := func() any { if (old == nil) { return s }; return xavEnvJoin(old, s, 0) }()
+		if alEq(j, old) {
+			return xavEnvProp(alTail(succs), s, insM, wl)
+		} else {
+			return xavEnvProp(alTail(succs), s, alPut(insM, sb, j), alCons(sb, wl))
+		}
+	}
+}
+
+// Extent step of a call (9 call / 59 call-r at `imap[i]`) from `s` (`masks` the live-on-entry masks of the dump's
+// functions): the caller-saved GPRs lose their environment pointers, and one passed in a register the callee reads (a
+// runtime routine's arguments, xav-amir-rt-use-mask; a user function's live-on-entry mask; a closure call's arguments,
+// xav-amir-clo-arity-mask, all six unless an arity guard proves fewer; never r10, whose closure environment only the
+// reader itself reads) may come back in the result registers rax, rcx, rdx and r8 at an unknown offset. A call
+// through an environment pointer is unbounded.
+// local
+func xavEnvXCall(ins []any, s []any, ext int64, masks XaiStrIntMap, imap XaiInstVec, i int64) ([]any, int64) {
+	tgt := func() any { if (alHead(ins) == 9) { return xavI1(ins) }; return nil }()
+	use := func() any {
+		if (!stringp(tgt)) {
+			if alTruthy(fixnump(xavI1(ins))) {
+				return xavAmirCloArityMask(imap, alWrap((i - 1)), xavI1(ins))
+			} else {
+				return 966
+			}
+		} else if alTruthy(stringEqAt(tgt, 0, "rt_")) {
+			return xavAmirRtUseMask(tgt)
+		} else {
+			return (alMapGetOr(masks, tgt, 3015) & 3015)
+		}
+	}()
+	if ((alHead(ins) == 59) && (!(xavEnvOff(s, xavI1(ins)) == nil))) {
+		return s, xavEnvUnbounded()
+	} else if ((alAt(s, 0) & use) == 0) {
+		return xavEnvKill(s, 4039), ext
+	} else {
+		return xavEnvUnkMask(xavEnvKill(s, 4039), 263, 0), ext
+	}
+}
+
+// Environment registers written by non-memory instruction `ins` that reads one: `mov` copies the source's offset,
+// `lea d, [b + k]` and `add` / `sub d, imm` shift it, `cmov` joins both sides, and any other write (ALU, setcc,
+// partial or implicit, over the fail-closed write superset) may hold an environment-derived word of unknown offset.
+// local
+func xavEnvXDef(ins []any, op int64, s []any) []any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 1:
+		return xavEnvPut(s, xavI1(ins), xavEnvOff(s, xavI2(ins)))
+	case 14:
+		return xavEnvPut(s, xavI1(ins), xavEnvShift(xavEnvOff(s, xavI2(ins)), xavI3(ins)))
+	case 11:
+		return xavEnvPut(s, xavI1(ins), xavEnvShift(xavEnvOff(s, xavI1(ins)), xavI2(ins)))
+	case 12:
+		return xavEnvPut(
+			s,
+			xavI1(ins),
+			xavEnvShift(
+				xavEnvOff(s, xavI1(ins)),
+				func() any { if alTruthy(fixnump(xavI2(ins))) { return alWrap((0 - xavI2(ins))) }; return nil }(),
+			),
+		)
+	case 76:
+		return xavEnvPut(s, xavI2(ins), xavEnvJoinOff(xavEnvOff(s, xavI2(ins)), xavEnvOff(s, xavI3(ins))))
+	default:
+		return xavEnvUnkMask(s, xavGprWriteSuperset(ins), 0)
+	}
+}
+
+// GPR mask of the value operand x86-64 store `ins` (opcode `op`, xav-amir-mem-info kinds 3 and 4) writes to memory:
+// the source of a qword, partial, exchange or add store, rax too for cmpxchg, so a store of the base register itself
+// (`mov [r10 + 36], r10`) still stores that value.
+// local
+func xavEnvXStoreSrc(ins []any, op int64) int64 {
+	src := func() any { if alTruthy(fixnump(xavI3(ins))) { return xavBit(xavI3(ins)) }; return 0 }()
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 3, 39, 136, 144, 72, 73:
+		return src
+	case 74:
+		return (1 | src)
+	default:
+		return 0
+	}
+}
+
+// xav-env-x-step for an instruction reading an environment register (GPR read mask `rm`, write mask `wm`, XMM write
+// mask `xw`): an access through one widens the extent (indexed: unbounded), an environment value stored (its own
+// base register included, xav-env-x-store-src), pushed, copied block-wise or moved into a vector register is
+// unbounded, a memory access defines its destinations with loaded words, and any other instruction derives its writes
+// (xav-env-x-def).
+// local
+func xavEnvXRead(ins []any, op int64, s []any, ext int64, rm int64, wm int64, xw int64) ([]any, int64) {
+	mk, base, disp, w := xavAmirMemInfo(ins)
+	bd := alAnd((mk >= 1), func() any { return alAnd((mk <= 5), func() any { return fixnump(base) }) })
+	bo := func() any { if alTruthy(bd) { return xavEnvOff(s, base) }; return nil }()
+	vt := (alAt(s, 0) & ((rm & (func() any { if alTruthy(bd) { return xavBit(base) }; return 0 }() ^ -1)) | func() any { if ((mk == 3) || (mk == 4)) { return xavEnvXStoreSrc(ins, op) }; return 0 }()))
+	ext1 := func() any {
+		if ((mk == 6) || (mk == 7)) {
+			return xavEnvUnbounded()
+		} else if (bo == nil) {
+			return ext
+		} else {
+			return xavEnvAccExt(ext, xavEnvShift(bo, disp), w)
+		}
+	}()
+	if ((!(vt == 0)) &&
+		((mk == 3) ||
+			(mk == 4) ||
+			(mk == 5) ||
+			(op == 17) ||
+			(op == 18) ||
+			(op == 71) ||
+			(op == 54) ||
+			(op == 55) ||
+			(!(xw == 0)))) {
+		return s, xavEnvUnbounded()
+	} else if (mk >= 1) {
+		return xavEnvKill(s, wm), ext1
+	} else {
+		return xavEnvXDef(ins, op, s), ext1
+	}
+}
+
+// Extent step of x86-64 instruction `ins` = `imap[i]` from state `s` with extent `ext`: (values state extent).
+// local
+func xavEnvXStep(ins []any, s []any, ext int64, masks XaiStrIntMap, imap XaiInstVec, i int64) ([]any, int64) {
+	op := alHead(ins)
+	if ((op == 9) || (op == 59)) {
+		return xavEnvXCall(ins, s, ext, masks, imap, i)
+	} else if (op == 53) {
+		if ((alAt(s, 0) & 1989) == 0) {
+			return xavEnvKill(s, 2051), ext
+		} else {
+			return s, xavEnvUnbounded()
+		}
+	} else {
+		rm, wm, _, xw := xavAmirRwMasks(ins)
+		if ((alAt(s, 0) & rm) == 0) {
+			return xavEnvKill(s, wm), ext
+		} else {
+			return xavEnvXRead(ins, op, s, ext, rm, wm, xw)
+		}
+	}
+}
+
+// xav-env-x-step over the instructions `imap[i..e)` of one block; a state without environment pointers stays so.
+// local
+func xavEnvXBlk(imap XaiInstVec, i int64, e int64, s []any, ext int64, masks XaiStrIntMap) ([]any, int64) {
+	if ((i >= e) || (alAt(s, 0) == 0) || (ext >= xavEnvUnbounded())) {
+		return s, ext
+	} else {
+		s2, e2 := xavEnvXStep(alAt(imap, i), s, ext, masks, imap, i)
+		return xavEnvXBlk(imap, alWrap((i + 1)), e, s2, e2, masks)
+	}
+}
+
+// Worklist of the x86-64 capture extent over the blocks of `cx` = `(vec imap bmap nb l2b llist fn-name has-jtbl
+// jtbl-map masks)` (in-states `ins-m`): the extent, unbounded when a reached block's successors are unresolved or `steps`
+// runs out.
+// local
+func xavEnvXWl(wl []any, insM map[any]any, ext int64, cx []any, steps int64) int64 {
+	if (wl == nil) {
+		return ext
+	} else if ((steps <= 0) || (ext >= xavEnvUnbounded())) {
+		return xavEnvUnbounded()
+	} else {
+		b := alHead(wl)
+		br := alAt(alAt(cx, 1), b)
+		s2, e2 := xavEnvXBlk(alAt(cx, 0), alHead(br), alTail(br), alGet(insM, b), ext, alAt(cx, 8))
+		if (alAt(s2, 0) == 0) {
+			return xavEnvXWl(alTail(wl), insM, e2, cx, alWrap((steps - 1)))
+		} else {
+			succs, _, err, _ := xavAmirBlockSuccs(
+	b,
+	alAt(cx, 2),
+	alAt(cx, 1),
+	alAt(cx, 0),
+	alAt(cx, 4),
+	alAt(cx, 3),
+	alAt(cx, 5),
+	alAt(cx, 6),
+	alAt(cx, 7),
+)
+			if (!(err == nil)) {
+				return xavEnvUnbounded()
+			} else {
+				m2, wl2 := xavEnvProp(succs, s2, insM, alTail(wl))
+				return xavEnvXWl(wl2, m2, e2, cx, alWrap((steps - 1)))
+			}
+		}
+	}
+}
+
+// Capture extent of the x86-64 r10 reader `fe` (its xav-index-fn result `idx-res`, `masks` the dump's live-on-entry
+// masks): r10 holds the environment at offset 0 on entry.
+// local
+func xavAmirEnvExtent(fe any, idxRes any, masks XaiStrIntMap) int64 {
+	fnName := alStr(nth(0, fe))
+	nb := nth(3, idxRes)
+	l2b := nth(4, idxRes)
+	hasJtbl := (xavListLen(fe) == 6)
+	jmap := func() any {
+		if alTruthy(hasJtbl) {
+			jok, _, jm, _ := xavAmirBuildJtblMap(nth(5, fe), l2b, fnName, map[any]any{}, map[any]any{})
+			if alTruthy(jok) {
+				return jm
+			} else {
+				return map[any]any{}
+			}
+		} else {
+			return map[any]any{}
+		}
+	}()
+	if (nb <= 0) {
+		return xavEnvUnbounded()
+	} else {
+		return xavEnvXWl(
+			[]any{0},
+			alPut(map[any]any{}, 0, []any{xavBit(10), alPut(map[any]any{}, 10, 0)}),
+			0,
+			[]any{nth(1, idxRes), nth(2, idxRes), nb, l2b, nth(5, idxRes), fnName, hasJtbl, jmap, masks},
+			alWrap((64 + alWrap((40 * nb)))),
+		)
+	}
+}
+
+// Capture extents of the r10 readers `readers` among the function entries `fents` (their xav-index-fn results in
+// `icache`, `masks` the live-on-entry masks), folded into `acc`: rt-tbls slot 12, read by xav-amir-alloc-clo-err.
+// local
+func xavAmirEnvExtents(fents []any, readers XaiStrSet, icache map[any]any, masks XaiStrIntMap, acc XaiStrIntMap) XaiStrIntMap {
+	if (!pairp(fents)) {
+		return acc
+	} else {
+		fn := func() any { if pairp(alHead(fents)) { return alStr(nth(0, alHead(fents))) }; return "" }()
+		return xavAmirEnvExtents(
+			alTail(fents),
+			readers,
+			icache,
+			masks,
+			func() any { if (alHas(readers, fn) && alHas(icache, fn)) { return alPut(acc, fn, xavAmirEnvExtent(alHead(fents), alGet(icache, fn), masks)) }; return acc }(),
+		)
+	}
+}
+
+// AArch64 memory operand of `ins` for the capture extent: (values base off width wb), `base` -1 when no GPR addresses
+// memory, `width` -1 for a register-offset, acquire / release, exclusive or atomic access (unbounded through an
+// environment pointer) and `wb` the base writeback of `ldp-post` / `stp-pre` (else 0).
+// local
+func xavEnvAMem(ins []any) (int64, int64, int64, int64) {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldr-q"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldur-q"):
+		return xavI2(ins), xavI3(ins), xavA64LoadWidth(op), 0
+	case alSym("ldp-off"), alSym("ldp-d-off"), alSym("ldp-q-off"):
+		return xavI3(ins), xavA64LoadOff(ins), xavA64LoadWidth(op), 0
+	case alSym("ldp-post"):
+		return xavI3(ins), 0, 16, alWrap((8 * xavI4(ins)))
+	case alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"):
+		return xavI2(ins), 0, -1, 0
+	case alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"), alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
+		return xavI3(ins), 0, -1, 0
+	default:
+		isSt, base, lo, hi := xavA64StoreSpan(ins)
+		if alTruthy(isSt) {
+			return base, lo, alWrap((hi - lo)), func() any { if alEq(op, alSym("stp-pre")) { return lo }; return 0 }()
+		} else {
+			return -1, 0, 0, 0
+		}
+	}
+}
+
+// AArch64 argument registers x0..x7 a direct call to `tgt` may read: the arguments of a runtime routine (its SysV
+// mask, xav-amir-rt-use-mask, mapped to x0..x5; a rax or r11 operand stands for all eight), else all eight.
+// local
+func xavEnvAUseMask(tgt any) int64 {
+	if (!(stringp(tgt) && alTruthy(stringEqAt(tgt, 0, "rt_")))) {
+		return 255
+	} else {
+		m := xavAmirRtUseMask(tgt)
+		if (!((m & 2049) == 0)) {
+			return 255
+		} else {
+			return ((func() any { if ((m & 128) == 0) { return 0 }; return 1 }() | func() any { if ((m & 64) == 0) { return 0 }; return 2 }()) | ((func() any { if ((m & 4) == 0) { return 0 }; return 4 }() | func() any { if ((m & 2) == 0) { return 0 }; return 8 }()) | (func() any { if ((m & 256) == 0) { return 0 }; return 16 }() | func() any { if ((m & 512) == 0) { return 0 }; return 32 }())))
+		}
+	}
+}
+
+// Argument registers x0..x(K-1) of the closure call through `r` (code word phase `code`) before `imap[i + 1]`, the
+// analog of xav-amir-clo-arity-mask: `r` last written by the code-word load `ldur-x r c 4`, then `c` (followed through
+// `mov-rr` copies) past the arity guard `ldur-x t c 12; cmp-i t K; bcond ne` (K 0..8) or the zero-arity guard
+// `ldur-x t c 12; cbnz t` proves K arguments; a label, call, other write or the scan limit `rem` first leaves all
+// eight (255).
+// local
+func xavEnvACloUse(imap []any, i int64, rem int64, r int64, code bool) int64 {
+	if ((i < 0) || (rem < 0)) {
+		return 255
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if (alEq(op, alSym("lbl")) || alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
+			return 255
+		} else if ((!alTruthy(code)) && alEq(op, alSym("bcond")) && alEqual(xavI1(ins), "ne") && (i >= 2)) {
+			cmp := alAt(imap, alWrap((i - 1)))
+			ld := alAt(imap, alWrap((i - 2)))
+			if (alEq(alHead(cmp), alSym("cmp-i")) &&
+				alEq(alHead(ld), alSym("ldur-x")) &&
+				alEqual(xavI1(cmp), xavI1(ld)) &&
+				alEqual(xavI2(ld), r) &&
+				alEqual(xavI3(ld), 12) &&
+				(!(alEqual(xavI1(ld), r))) &&
+				alTruthy(fixnump(xavI2(cmp))) &&
+				(xavI2(cmp) >= 0) &&
+				(xavI2(cmp) <= 8)) {
+				return alWrap((xavBit(xavI2(cmp)) - 1))
+			} else {
+				return xavEnvACloUse(imap, alWrap((i - 1)), alWrap((rem - 1)), r, code)
+			}
+		} else if ((!alTruthy(code)) &&
+			alEq(op, alSym("cbnz")) &&
+			(i >= 1) &&
+			alTruthy(func() any {
+				ld := alAt(imap, alWrap((i - 1)))
+				return (alEq(alHead(ld), alSym("ldur-x")) &&
+					alEqual(xavI1(ld), xavI1(ins)) &&
+					alEqual(xavI2(ld), r) &&
+					alEqual(xavI3(ld), 12) &&
+					(!(alEqual(xavI1(ld), r))))
+			}())) {
+			return 0
+		} else if ((xavA64GprWriteMask(ins) & xavBit(r)) == 0) {
+			return xavEnvACloUse(imap, alWrap((i - 1)), alWrap((rem - 1)), r, code)
+		} else if (alTruthy(code) &&
+			alEq(op, alSym("ldur-x")) &&
+			alEqual(xavI1(ins), r) &&
+			alEqual(xavI3(ins), 4) &&
+			alTruthy(fixnump(xavI2(ins))) &&
+			(xavI2(ins) < 31) &&
+			(!(alEqual(xavI2(ins), r)))) {
+			return xavEnvACloUse(imap, alWrap((i - 1)), alWrap((rem - 1)), xavI2(ins), nil)
+		} else if ((!alTruthy(code)) &&
+			alEq(op, alSym("mov-rr")) &&
+			alEqual(xavI1(ins), r) &&
+			alTruthy(fixnump(xavI2(ins))) &&
+			(xavI2(ins) < 31)) {
+			return xavEnvACloUse(imap, alWrap((i - 1)), alWrap((rem - 1)), xavI2(ins), nil)
+		} else {
+			return 255
+		}
+	}
+}
+
+// AArch64 analog of xav-env-x-call for `bl` / `blr` at `imap[i]`: the call clobbers its write mask, an environment
+// pointer in an argument register the callee may read (a runtime routine's arguments, a closure call's guarded arity,
+// else all eight; never x9) comes back in x0..x7 at an unknown offset, and a `blr` through one is unbounded.
+// local
+func xavEnvACall(ins []any, s []any, ext int64, imap []any, i int64) ([]any, int64) {
+	use := func() any {
+		if alEq(alHead(ins), alSym("bl")) {
+			return xavEnvAUseMask(xavI1(ins))
+		} else if alTruthy(fixnump(xavI1(ins))) {
+			return xavEnvACloUse(imap, alWrap((i - 1)), 32, xavI1(ins), true)
+		} else {
+			return 255
+		}
+	}()
+	k := xavEnvKill(s, xavA64GprWriteMask(ins))
+	if (alEq(alHead(ins), alSym("blr")) && (!(xavEnvOff(s, xavI1(ins)) == nil))) {
+		return s, xavEnvUnbounded()
+	} else if ((alAt(s, 0) & use) == 0) {
+		return k, ext
+	} else {
+		return xavEnvUnkMask(k, 255, 0), ext
+	}
+}
+
+// Environment registers written by AArch64 instruction `ins` that reads one as a value and accesses no memory:
+// `mov-rr` copies, `add` / `sub` immediates shift (x31 is sp, never an environment pointer), `csel` joins both
+// sources, and any other write may hold an environment-derived word of unknown offset.
+// local
+func xavEnvADef(ins []any, s []any) []any {
+	op := alHead(ins)
+	d := xavI1(ins)
+	if (!(alTruthy(fixnump(d)) && (d >= 0) && (d < 31))) {
+		return xavEnvUnkMask(s, xavA64GprWriteMask(ins), 0)
+	} else if alEq(op, alSym("mov-rr")) {
+		return xavEnvPut(s, d, xavEnvOff(s, xavI2(ins)))
+	} else if (alEq(op, alSym("add-i")) ||
+		alEq(op, alSym("sub-i")) ||
+		alEq(op, alSym("add-i12")) ||
+		alEq(op, alSym("sub-i12"))) {
+		k := xavI3(ins)
+		mag := func() any { if (alTruthy(fixnump(k)) && (alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12")))) { return alWrap((k * 4096)) }; return k }()
+		return xavEnvPut(
+			s,
+			d,
+			xavEnvShift(
+				xavEnvOff(s, xavI2(ins)),
+				func() any {
+					if (!alTruthy(fixnump(mag))) {
+						return nil
+					} else if (alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) {
+						return mag
+					} else {
+						return alWrap((0 - mag))
+					}
+				}(),
+			),
+		)
+	} else if alEq(op, alSym("csel")) {
+		return xavEnvPut(s, d, xavEnvJoinOff(xavEnvOff(s, xavI2(ins)), xavEnvOff(s, xavI3(ins))))
+	} else {
+		return xavEnvUnkMask(s, xavA64GprWriteMask(ins), 0)
+	}
+}
+
+// Extent step of AArch64 instruction `ins` = `imap[i]` from state `s` (xav-env-x-step's analog): an access through an
+// environment pointer widens the extent (register-offset, ordered or atomic ones: unbounded), one stored, moved to a
+// global or into an FP/SIMD register is unbounded, a memory access defines its destinations with loaded words (a
+// writeback base keeps its pointer, shifted), and a value read defines through xav-env-a-def.
+// local
+func xavEnvAStep(ins []any, s []any, ext int64, imap []any, i int64) ([]any, int64) {
+	op := alHead(ins)
+	if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
+		return xavEnvACall(ins, s, ext, imap, i)
+	} else {
+		base, off, w, wb := xavEnvAMem(ins)
+		tv := (alAt(s, 0) & xavA64GprValReadMask(ins))
+		bo := xavEnvOff(s, base)
+		ti := xavEnvOff(s, xavA64DynIndex(ins))
+		if ((tv == 0) && (bo == nil) && (ti == nil)) {
+			return xavEnvKill(s, xavA64GprWriteMask(ins)), ext
+		} else if ((w < 0) || (!(ti == nil))) {
+			return s, xavEnvUnbounded()
+		} else if ((!(tv == 0)) &&
+			((base >= 0) ||
+				alEq(op, alSym("adr-str-x")) ||
+				alEq(op, alSym("fmov-dx")) ||
+				alEq(op, alSym("fmov-sx")) ||
+				alEq(op, alSym("scvtf-dx")) ||
+				alEq(op, alSym("v-dup-gpr")))) {
+			return s, xavEnvUnbounded()
+		} else if (base >= 0) {
+			k := xavEnvKill(s, xavA64GprWriteMask(ins))
+			return func() any { if ((wb == 0) || (bo == nil) || (base == 31)) { return k }; return xavEnvPut(k, base, xavEnvShift(bo, wb)) }(), func() any { if (bo == nil) { return ext }; return xavEnvAccExt(ext, xavEnvShift(bo, off), w) }()
+		} else {
+			return xavEnvADef(ins, s), ext
+		}
+	}
+}
+
+// xav-env-a-step over `imap[i..e)` of one AArch64 block (a state without environment pointers stays so).
+// local
+func xavEnvABlk(imap []any, i int64, e int64, s []any, ext int64) ([]any, int64) {
+	if ((i >= e) || (alAt(s, 0) == 0) || (ext >= xavEnvUnbounded())) {
+		return s, ext
+	} else {
+		s2, e2 := xavEnvAStep(alAt(imap, i), s, ext, imap, i)
+		return xavEnvABlk(imap, alWrap((i + 1)), e, s2, e2)
+	}
+}
+
+// Worklist of the AArch64 capture extent over liveness CFG `cfg` (xav-a64-x9-cfg; its successors xav-a64-x9-succs,
+// every address-taken handler block included, so a handler sees what any block may hold).
+// local
+func xavEnvAWl(wl []any, insM map[any]any, ext int64, cfg []any, steps int64) int64 {
+	if (wl == nil) {
+		return ext
+	} else if ((steps <= 0) || (ext >= xavEnvUnbounded())) {
+		return xavEnvUnbounded()
+	} else {
+		b := alHead(wl)
+		imap := nth(0, cfg)
+		bmap := nth(1, cfg)
+		br := alAt(bmap, b)
+		s2, e2 := xavEnvABlk(imap, alHead(br), alTail(br), alGet(insM, b), ext)
+		if (alAt(s2, 0) == 0) {
+			return xavEnvAWl(alTail(wl), insM, e2, cfg, alWrap((steps - 1)))
+		} else {
+			m2, wl2 := xavEnvProp(
+	xavA64X9Succs(imap, bmap, b, nth(2, cfg), nth(3, cfg), nth(4, cfg), nth(5, cfg)),
+	s2,
+	insM,
+	alTail(wl),
+)
+			return xavEnvAWl(wl2, m2, e2, cfg, alWrap((steps - 1)))
+		}
+	}
+}
+
+// Capture extents of the x9 readers of `cfgs` (`(name . cfg)` pairs; `env` marks the readers, xav-a64-env-fn-p),
+// folded into `acc`: x9 holds the environment at offset 0 on entry.
+func xavA64EnvExtents(cfgs []any, env XaiStrSet, acc XaiStrIntMap) XaiStrIntMap {
+	if (cfgs == nil) {
+		return acc
+	} else {
+		nm := alHead(alHead(cfgs))
+		cfg := alTail(alHead(cfgs))
+		return xavA64EnvExtents(
+			alTail(cfgs),
+			env,
+			func() any {
+				if (pairp(cfg) && alTruthy(xavA64EnvFnP(nm, env)) && (nth(2, cfg) > 0)) {
+					return alPut(acc, nm, xavEnvAWl(
+						[]any{0},
+						alPut(map[any]any{}, 0, []any{xavBit(9), alPut(map[any]any{}, 9, 0)}),
+						0,
+						cfg,
+						alWrap((64 + alWrap((40 * nth(2, cfg))))),
+					))
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// The value the last same-block write of GPR `r` before `imap[i]` gave it (scanning back at most `rem` instructions,
+// following `mov-rr` copies): the label of an `adr-lbl` (`want-lbl`) or the constant of a `movz`, else nil (a label,
+// branch, call, any other write or the limit first).
+// local
+func xavA64BlkRegSrc(imap []any, i int64, r int64, rem int64, wantLbl bool) any {
+	if ((i < 0) || (rem < 0)) {
+		return nil
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if (alEq(op, alSym("lbl")) ||
+			alEq(op, alSym("bl")) ||
+			alEq(op, alSym("blr")) ||
+			alTruthy(xavA64TermOpP(op))) {
+			return nil
+		} else if ((xavA64GprWriteMask(ins) & xavBit(r)) == 0) {
+			return xavA64BlkRegSrc(imap, alWrap((i - 1)), r, alWrap((rem - 1)), wantLbl)
+		} else if (alEq(op, alSym("mov-rr")) && alTruthy(fixnump(xavI2(ins))) && (xavI2(ins) < 31)) {
+			return xavA64BlkRegSrc(imap, alWrap((i - 1)), xavI2(ins), alWrap((rem - 1)), wantLbl)
+		} else if (alTruthy(wantLbl) && alEq(op, alSym("adr-lbl")) && stringp(xavI2(ins))) {
+			return xavI2(ins)
+		} else if ((!alTruthy(wantLbl)) &&
+			alEq(op, alSym("movz")) &&
+			alTruthy(fixnump(xavI2(ins))) &&
+			alTruthy(fixnump(xavI3(ins)))) {
+			return alWrap(alShl(xavI2(ins), alWrap((16 * xavI3(ins)))))
+		} else {
+			return nil
+		}
+	}
+}
+
+// GPR mask (x0..x30) of the registers AArch64 `ins` reads: its value operands plus its memory base and index.
+// local
+func xavA64ArgReadMask(ins []any) int64 {
+	base, _, _, _ := xavEnvAMem(ins)
+	di := xavA64DynIndex(ins)
+	return (xavA64GprValReadMask(ins) | (func() any { if ((base >= 0) && (base < 31)) { return xavBit(base) }; return 0 }() | func() any { if ((di >= 0) && (di < 31)) { return xavBit(di) }; return 0 }()))
+}
+
+// Argument registers (x0..x7 mask) the transfer `ins` = `imap[i]` of the block starting at `s` passes beyond its value
+// operands to a non-user target: a runtime routine's arguments (rt_tail_guard: the arity guard of the code word in
+// x10), a closure call or tail its guarded arity (a verified jump-table `br` none), `ret` x0, a multi-value count
+// store [x28 + 216] of an adjacent `movz` count K x1..x(K-1) (else x1..x7); 0 for anything else.
+// local
+func xavA64ArgXferUse(imap []any, s int64, i int64, ins []any, op any, tgt any, rt bool) int64 {
+	if (alTruthy(rt) && alEqual(tgt, "rt_tail_guard")) {
+		return xavEnvACloUse(imap, alWrap((i - 1)), 32, 10, true)
+	} else if alTruthy(rt) {
+		return xavEnvAUseMask(tgt)
+	} else if alEq(op, alSym("blr")) {
+		if alTruthy(fixnump(xavI1(ins))) {
+			return xavEnvACloUse(imap, alWrap((i - 1)), 32, xavI1(ins), true)
+		} else {
+			return 255
+		}
+	} else if alEq(op, alSym("br")) {
+		jt, _, _ := xavA64MatchJtblBr(imap, s, i, xavI1(ins))
+		if alTruthy(jt) {
+			return 0
+		} else if alTruthy(fixnump(xavI1(ins))) {
+			return xavEnvACloUse(imap, alWrap((i - 1)), 32, xavI1(ins), true)
+		} else {
+			return 255
+		}
+	} else if alEq(op, alSym("ret")) {
+		return 1
+	} else if ((alEq(op, alSym("str-x")) || alEq(op, alSym("stur-x"))) &&
+		alEqual(xavI2(ins), 28) &&
+		alEqual(xavI3(ins), 216)) {
+		pv := func() any { if (i > 0) { return alAt(imap, alWrap((i - 1))) }; return nil }()
+		if (pairp(pv) &&
+			alEq(alHead(pv), alSym("movz")) &&
+			alEqual(xavI1(pv), xavI1(ins)) &&
+			alEqual(xavI3(pv), 0) &&
+			alTruthy(fixnump(xavI2(pv))) &&
+			(xavI2(pv) >= 1) &&
+			(xavI2(pv) <= 8)) {
+			return alWrap((xavBit(xavI2(pv)) - 2))
+		} else {
+			return 254
+		}
+	} else {
+		return 0
+	}
+}
+
+// Argument summary of AArch64 block `imap[i..e)` (start `s`): (values use def callees), `use` the x0..x7 it reads before
+// writing them, `def` those it writes (a call all eight) and `callees` its `(user-target . available-mask)` calls and
+// tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one).
+// local
+func xavA64ArgBlk(imap []any, s int64, i int64, e int64, l2b XaiStrIntMap, use int64, def_2 int64, cs []any) (int64, int64, []any) {
+	if (i >= e) {
+		return use, def_2, cs
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		avail := (255 & (def_2 ^ -1))
+		tgt := func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("b"), alSym("bl"):
+				return xavI1(ins)
+			case alSym("bcond"), alSym("cbz"), alSym("cbnz"):
+				return xavI2(ins)
+			case alSym("tbz"), alSym("tbnz"):
+				return xavI3(ins)
+			default:
+				return nil
+			}
+		}()
+		far := (stringp(tgt) && (!(alHas(l2b, xavLblKey(tgt)))))
+		rt := alAnd(far, func() any { return stringEqAt(tgt, 0, "rt_") })
+		tg := func() any { if (alTruthy(rt) && alEqual(tgt, "rt_tail_guard")) { return xavA64BlkRegSrc(imap, alWrap((i - 1)), 10, 256, true) }; return nil }()
+		tgu := (stringp(tg) && (!(alTruthy(stringEqAt(tg, 0, "rt_")))))
+		xu := func() any { if alTruthy(tgu) { return 0 }; return xavA64ArgXferUse(imap, s, i, ins, op, tgt, rt) }()
+		u1 := (use | (((xavA64ArgReadMask(ins) & 255) | xu) & avail))
+		return xavA64ArgBlk(
+			imap,
+			s,
+			alWrap((i + 1)),
+			e,
+			l2b,
+			u1,
+			func() any { if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) { return (def_2 | 255) }; return (def_2 | (xavA64GprWriteMask(ins) & 255)) }(),
+			func() any {
+				if alTruthy(tgu) {
+					return alCons(alCons(tg, avail), cs)
+				} else if (alTruthy(far) && (!alTruthy(rt))) {
+					return alCons(alCons(tgt, avail), cs)
+				} else {
+					return cs
+				}
+			}(),
+		)
+	}
+}
+
+// Block summaries `(vec use def succs callees)` of liveness CFG `cfg` (xav-a64-x9-cfg) from block `b` up, consed onto
+// `acc` in reverse block order.
+// local
+func xavA64ArgSums(cfg []any, b int64, acc []any) []any {
+	if (b >= nth(2, cfg)) {
+		return acc
+	} else {
+		imap := nth(0, cfg)
+		br := alAt(nth(1, cfg), b)
+		u, d, cs := xavA64ArgBlk(imap, alHead(br), alHead(br), alTail(br), nth(3, cfg), 0, 0, nil)
+		return xavA64ArgSums(
+			cfg,
+			alWrap((b + 1)),
+			alCons([]any{
+				u,
+				d,
+				xavA64X9Succs(imap, nth(1, cfg), b, nth(2, cfg), nth(3, cfg), nth(4, cfg), nth(5, cfg)),
+				cs,
+			}, acc),
+		)
+	}
+}
+
+// Union of the argument masks of successors `succs` in `lin` (catch handlers of `addr` excluded: the unwinder enters
+// them with its own x0..x7) and of the `(callee . available)` contributions `cs` under the callee masks `masks`.
+// local
+func xavA64ArgOut(succs []any, addr []any, lin map[any]any, cs []any, masks XaiStrIntMap) int64 {
+	return (xavListFold(
+		func(acc int64, sb int64) int64 {
+			if alTruthy(xavAmirHasBlkP(addr, sb)) {
+				return acc
+			} else {
+				return (acc | alMapGetOr(lin, sb, 0))
+			}
+		},
+		0,
+		succs,
+	) | xavListFold(
+		func(acc int64, c any) int64 {
+			return (acc | (alMapGetOr(masks, alHead(c), 255) & alTail(c)))
+		},
+		0,
+		cs,
+	))
+}
+
+// One backward pass over the summaries `bs` (block `b` down to 0): (values lin changed).
+// local
+func xavA64ArgPass(bs []any, b int64, addr []any, masks XaiStrIntMap, lin map[any]any, chg bool) (map[any]any, bool) {
+	if (b < 0) {
+		return lin, chg
+	} else {
+		v := alAt(bs, b)
+		out := xavA64ArgOut(alAt(v, 2), addr, lin, nil, masks)
+		nv := (alAt(v, 0) | (xavA64ArgOut(nil, addr, lin, alAt(v, 3), masks) | (out & (alAt(v, 1) ^ -1))))
+		if ((nv & 255) == alMapGetOr(lin, b, 0)) {
+			return xavA64ArgPass(bs, alWrap((b - 1)), addr, masks, lin, chg)
+		} else {
+			return xavA64ArgPass(bs, alWrap((b - 1)), addr, masks, alPut(lin, b, (nv & 255)), true)
+		}
+	}
+}
+
+// Entry argument mask of one function's summaries `bs` (`addr` its handler blocks) under callee masks `masks`: the
+// iterated backward passes, all eight when `k` passes do not converge.
+// local
+func xavA64ArgFn(bs []any, addr []any, masks XaiStrIntMap, lin map[any]any, k int64) int64 {
+	l2, chg := xavA64ArgPass(bs, alWrap((alLen(bs) - 1)), addr, masks, lin, nil)
+	if (!alTruthy(chg)) {
+		return alNarrow[int64](alMapGetOr(l2, 0, 0))
+	} else if (k > 0) {
+		return xavA64ArgFn(bs, addr, masks, l2, alWrap((k - 1)))
+	} else {
+		return 255
+	}
+}
+
+// One round of the dump's argument masks over `sums` (`(name bs addr)`): (values masks changed).
+// local
+func xavA64ArgRound(sums []any, masks XaiStrIntMap, chg bool) (XaiStrIntMap, bool) {
+	if (sums == nil) {
+		return masks, chg
+	} else {
+		e := alHead(sums)
+		ov := alMapGetOr(masks, nth(0, e), 0)
+		nv := (ov | xavA64ArgFn(nth(1, e), nth(2, e), masks, map[any]any{}, alWrap((2 + alLen(nth(1, e))))))
+		if (nv == ov) {
+			return xavA64ArgRound(alTail(sums), masks, chg)
+		} else {
+			return xavA64ArgRound(alTail(sums), alPut(masks, nth(0, e), nv), true)
+		}
+	}
+}
+
+// Iterate xav-a64-arg-round to the least fixed point; unconverged after `k` rounds, every function reads all eight.
+// local
+func xavA64ArgFix(sums []any, masks XaiStrIntMap, k int64) XaiStrIntMap {
+	m2, chg := xavA64ArgRound(sums, masks, nil)
+	if (!alTruthy(chg)) {
+		return m2
+	} else if (k > 0) {
+		return xavA64ArgFix(sums, m2, alWrap((k - 1)))
+	} else {
+		return xavListFold(
+			func(acc XaiStrIntMap, e any) XaiStrIntMap {
+				return alNarrow[XaiStrIntMap](alPut(acc, nth(0, e), 255))
+			},
+			m2,
+			sums,
+		)
+	}
+}
+
+// Entry argument masks (x0..x7) of every function of the liveness CFGs `cfgs` (`(name . cfg)` pairs).
+func xavA64ArgMasks(cfgs []any) XaiStrIntMap {
+	sums := xavListFold(
+		func(acc []any, c any) []any {
+			if pairp(alTail(c)) {
+				return alCons([]any{alHead(c), alApply(vec, reverse(xavA64ArgSums(alTail(c), 0, nil))), nth(4, alTail(c))}, acc)
+			} else {
+				return acc
+			}
+		},
+		nil,
+		cfgs,
+	)
+	return xavA64ArgFix(
+		sums,
+		xavListFold(
+			func(acc XaiStrIntMap, e any) XaiStrIntMap {
+				return alNarrow[XaiStrIntMap](alPut(acc, nth(0, e), 0))
+			},
+			map[any]any{},
+			sums,
+		),
+		alWrap((2 + alWrap((8 * xavListLen(sums))))),
+	)
+}
+
+// Number of argument registers x0..x(K-1) up to the last one x0..x7 mask `m` holds.
+// local
+func xavA64ArityNeed(m int64) int64 {
+	if ((m & 255) == 0) {
+		return 0
+	} else {
+		return alWrap((1 + xavA64HiBit((m & 255), 7)))
+	}
+}
+
+// Index of the highest set bit of `m` at or below `b` (`m` non-zero).
+// local
+func xavA64HiBit(m int64, b int64) int64 {
+	if ((b <= 0) || (!((m & xavBit(b)) == 0))) {
+		return b
+	} else {
+		return xavA64HiBit(m, alWrap((b - 1)))
+	}
+}
+
+// Why the transfer to rt_alloc_clo at `imap[i]` may not allocate its closure (xav-amir-alloc-clo-err's AArch64 analog
+// over the dump's x9 readers `env`, their extents `ext` and the entry argument masks `am`), or nil: x0 must be a
+// same-block `adr-lbl` of a function entry, x1 (arity) a same-block constant covering the argument registers its body
+// reads, and x2 (nenv) a same-block constant covering the captured slots it reads.
+// local
+func xavA64AllocCloErr(imap []any, i int64, env XaiStrSet, ext XaiStrIntMap, am XaiStrIntMap, strictP bool) *string {
+	l := xavA64BlkRegSrc(imap, alWrap((i - 1)), 0, 256, true)
+	k := func() any { if stringp(l) { return alMapGetOr(ext, l, 0) }; return 0 }()
+	need := func() any { if (stringp(l) && alHas(am, l)) { return xavA64ArityNeed(alGet(am, l)) }; return 0 }()
+	arity := func() any { if (need > 0) { return xavA64BlkRegSrc(imap, alWrap((i - 1)), 1, 256, nil) }; return 0 }()
+	nenv := func() any { if (k > 0) { return xavA64BlkRegSrc(imap, alWrap((i - 1)), 2, 256, nil) }; return 0 }()
+	if (!stringp(l)) {
+		return alCat("@", alStr(i), ": rt_alloc_clo code pointer x0 is not a same-block adr-lbl of a function entry")
+	} else if ((!(alHas(env, l))) && (alTruthy(strictP) || alTruthy(xavAmirFnSameUnitP(l)))) {
+		return alCat("@", alStr(i), ": rt_alloc_clo of ", l, ", a closure body this dump does not define (its captured slots are unknown)")
+	} else if ((need > 0) && ((!alTruthy(fixnump(arity))) || (arity < need))) {
+		return alCat("@", alStr(i), ": rt_alloc_clo of ", l, " declares arity ", func() any { if alTruthy(fixnump(arity)) { return alStr(arity) }; return "<no same-block constant>" }(), " in x1, but its body reads ", alStr(need), " argument registers")
+	} else if (k == 0) {
+		return nil
+	} else if (k >= xavEnvUnbounded()) {
+		return alCat("@", alStr(i), ": rt_alloc_clo of ", l, ", whose closure environment escapes or is read at an unknown offset")
+	} else if (!alTruthy(fixnump(nenv))) {
+		return alCat("@", alStr(i), ": rt_alloc_clo of ", l, " (its body reads ", alStr(k), " captured slots) with no same-block constant nenv in x2")
+	} else if (nenv < k) {
+		return alCat("@", alStr(i), ": rt_alloc_clo of ", l, " allocates ", alStr(nenv), " captured slots, but its body reads ", alStr(k))
+	} else {
+		return nil
+	}
+}
+
+// First refusal (xav-a64-alloc-clo-err) among the rt_alloc_clo transfer sites of a function's `scl` list (the fixnum
+// instruction indexes xav-a64-addr-tgts records next to its static closure labels), or nil.
+// local
+func xavA64AllocFirstErr(scl []any, imap []any, env XaiStrSet, ext XaiStrIntMap, am XaiStrIntMap, strictP bool) *string {
+	if (scl == nil) {
+		return nil
+	} else if (!alTruthy(fixnump(alHead(scl)))) {
+		return xavA64AllocFirstErr(alTail(scl), imap, env, ext, am, strictP)
+	} else {
+		e := xavA64AllocCloErr(imap, alHead(scl), env, ext, am, strictP)
+		if (e == nil) {
+			return xavA64AllocFirstErr(alTail(scl), imap, env, ext, am, strictP)
+		} else {
+			return e
+		}
+	}
+}
+
+// Loop of xav-a64-alloc-roots over the remaining `cfgs` with the entry argument masks `am`.
+// local
+func xavA64AllocRootsLoop(cfgs []any, env XaiStrSet, ext XaiStrIntMap, am XaiStrIntMap, strictP bool, roots any) map[any]any {
+	if (cfgs == nil) {
+		return roots
+	} else {
+		nm := alHead(alHead(cfgs))
+		cfg := alTail(alHead(cfgs))
+		e := func() any { if ((!pairp(cfg)) || alHas(roots, nm)) { return nil }; return xavA64AllocFirstErr(nth(8, cfg), nth(0, cfg), env, ext, am, strictP) }()
+		return xavA64AllocRootsLoop(
+			alTail(cfgs),
+			env,
+			ext,
+			am,
+			strictP,
+			func() any { if (e == nil) { return roots }; return alPut(roots, nm, e) }(),
+		)
+	}
+}
+
+// Environment roots `roots` (xav-a64-env-roots) plus every function of `cfgs` whose rt_alloc_clo under-declares the
+// arity or the captured slots of its closure body (xav-a64-alloc-first-err), mapped to the diagnostic suffix; reported
+// like a root once the function's own body verifies (xav-a64-verify-fns-loop). The argument masks are computed only
+// for a dump with an rt_alloc_clo site.
+func xavA64AllocRoots(cfgs []any, env XaiStrSet, ext XaiStrIntMap, strictP bool, roots any) map[any]any {
+	if (!(alTruthy(xavListFold(
+		func(acc bool, c any) bool {
+			return (alTruthy(acc) ||
+				(pairp(alTail(c)) &&
+					alTruthy(xavListFold(
+						func(a bool, x any) bool {
+							return (alTruthy(a) || alTruthy(fixnump(x)))
+						},
+						nil,
+						nth(8, alTail(c)),
+					))))
+		},
+		nil,
+		cfgs,
+	)))) {
+		return roots
+	} else {
+		return xavA64AllocRootsLoop(cfgs, env, ext, xavA64ArgMasks(cfgs), strictP, roots)
+	}
+}
+
+// True when function label `lbl` must name a function of the dump itself: a lifted lambda (`xfn_lam_*`, private to
+// its unit behind any object prefix) or an unprefixed `xfn_*` function; only another unit's exports may be missing.
+func xavAmirFnSameUnitP(lbl string) bool {
+	p := xavAmirObjpfxLen(lbl)
+	return (alTruthy(stringEqAt(lbl, p, "xfn_")) &&
+		((p == 0) || alTruthy(stringEqAt(lbl, alWrap((p + 4)), "lam_"))))
+}
+
 // True when transfer target `lbl` is a function of the dump that reads x9 on entry: fn-entries holds the key
 // newline + `lbl` (xav-a64-env-cfgs; no function label starts with a newline, and a stray key could only add checks).
 // Only a function entry of the dump can carry the mark, so other labels skip building the key.
 // local
 func xavA64EnvFnP(lbl any, env XaiStrSet) bool {
 	return (stringp(lbl) && alHas(env, lbl) && alHas(env, alCat("\n", lbl)))
+}
+
+// True when x9 of `st` still holds the closure this x9 reader was entered with (env-w EN, slot 30).
+// local
+func xavA64EnvEnP(st []any) bool {
+	return (!((alAt(st, 30) & 288230376151711744) == 0))
+}
+
+// Why state `st` may not enter an x9 reader (xav-a64-sink-err; `self-p` a self transfer): guard, static record, then
+// identity (another closure, even a guarded one, may hold fewer captured slots than the body reads).
+// local
+func xavA64EnvEntryWhy(st []any, selfP bool) string {
+	if ((alAt(st, 11) & 512) == 0) {
+		return "with an x9 that is not a guarded closure"
+	} else if (!((alAt(st, 25) & 512) == 0)) {
+		return "with a static closure record in x9 (no captured slots)"
+	} else if alTruthy(selfP) {
+		return "again with an x9 other than its unmodified entry closure"
+	} else {
+		return "directly, not through the code word of its own closure (another closure may hold fewer captured slots)"
+	}
+}
+
+// Marker value in `consts` of a register holding the address of the current x9 reader's own entry (xav-a64-step-consts):
+// a rt_tail_guard target only while x9 is still its unmodified entry closure (xav-a64-env-en-p).
+// local
+func xavA64SelfEntryMark() int64 {
+	return -1152921504606846967
 }
 
 // True when `ins` may read GPR x9: as a value operand (xav-a64-gpr-val-read-mask), a memory base or index register, or
@@ -2032,7 +3116,8 @@ func xavA64X9Cfg(fe any) []any {
 // `adr-lbl` / `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs), `tgts` the labels other than `fn`
 // that the transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change
 // this function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
-// (xav-a64-env-roots), and `scl` the static closure records (`xclo_*` / `xclo:*`) the `adr-lbl`s name (xav-sclo-roots).
+// (xav-a64-env-roots), and `scl` the static closure records (`xclo_*` / `xclo:*`) the `adr-lbl`s name (xav-sclo-roots)
+// and the indexes of the transfers to rt_alloc_clo (xav-a64-alloc-roots).
 // local
 func xavA64AddrTgts(imap []any, i int64, n int64, l2b XaiStrIntMap, fn string, addr []any, tgts []any, scl []any) (any, any, any) {
 	if (i >= n) {
@@ -2062,7 +3147,15 @@ func xavA64AddrTgts(imap []any, i int64, n int64, l2b XaiStrIntMap, fn string, a
 			fn,
 			func() any { if (alTruthy(adr) && alHas(l2b, xavLblKey(l))) { return alCons(alGet(l2b, xavLblKey(l)), addr) }; return addr }(),
 			func() any { if (stringp(l) && (!(alEqual(l, fn)))) { return alCons(l, tgts) }; return tgts }(),
-			func() any { if (alTruthy(adr) && stringp(l) && (stringFind(l, "xclo", 0) >= 0)) { return alCons(l, scl) }; return scl }(),
+			func() any {
+				if (alTruthy(adr) && stringp(l) && (stringFind(l, "xclo", 0) >= 0)) {
+					return alCons(l, scl)
+				} else if ((!alTruthy(adr)) && alEqual(l, "rt_alloc_clo")) {
+					return alCons(i, scl)
+				} else {
+					return scl
+				}
+			}(),
 		)
 	}
 }

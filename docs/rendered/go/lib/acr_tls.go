@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 3 structs | 70 effectful]
+// [Alien pure view (go) | 163 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -729,210 +729,31 @@ func sha512(msg string) string {
 	return sha512Impl(msg)
 }
 
-// Compute v^((p-5)/8) using 251 squares and 11 general products.
-// local
-func edPow22523(v Field) Field {
-	return fpMul(fpSquares(alHead(fpChain250(v)), 2), v)
-}
-
-// Ed25519 base point in extended coordinates (x, y, z, t).
-// local
-func edB() []Field {
-	return []any{edBx(), edBy(), fpSmall(1), fpMul(edBx(), edBy())}
-}
-
-// Ed25519 extended point addition.
-// local
-func edPointAdd(p1 []Field, p2 []Field) []Field {
-	x1 := nth(0, p1)
-	y1 := nth(1, p1)
-	z1 := nth(2, p1)
-	t1 := nth(3, p1)
-	x2 := nth(0, p2)
-	y2 := nth(1, p2)
-	z2 := nth(2, p2)
-	t2 := nth(3, p2)
-	a := fpMul(fpSub(y1, x1), fpSub(y2, x2))
-	b := fpMul(fpAdd(y1, x1), fpAdd(y2, x2))
-	c := fpMul(edD2(), fpMul(t1, t2))
-	zz := fpMul(z1, z2)
-	dd := fpAdd(zz, zz)
-	e := fpSub(b, a)
-	f := fpSub(dd, c)
-	g := fpAdd(dd, c)
-	hv := fpAdd(b, a)
-	x3 := fpMul(e, f)
-	y3 := fpMul(g, hv)
-	t3 := fpMul(e, hv)
-	z3 := fpMul(f, g)
-	return []any{x3, y3, z3, t3}
-}
-
-// Double an extended Edwards point (a = -1) using four squares and four products.
-// local
-func edPointDouble(p []Field) []Field {
-	x := nth(0, p)
-	y := nth(1, p)
-	z := nth(2, p)
-	a := fpSquare(x)
-	b := fpSquare(y)
-	z2 := fpSquare(z)
-	c := fpAdd(z2, z2)
-	d := fpSub(fpSmall(0), a)
-	e := fpSub(fpSub(fpSquare(fpAdd(x, y)), a), b)
-	g := fpAdd(d, b)
-	f := fpSub(g, c)
-	h := fpSub(d, b)
-	return []any{fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)}
-}
-
-// Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
-// local
-func edTableFill(tbl []int64 /* len=320 */, p []Field, prev []Field, j int64) []int64 /* len=320 */ {
-	if (j == 16) {
-		return tbl
-	} else {
-		cur := func() any { if (j == 2) { return edPointDouble(p) }; return edPointAdd(prev, p) }()
-		var tbl_2 []int64 /* len=320 */ = edTableStore(tbl, cur, alWrap((j * 20)))
-		return edTableFill(tbl_2, p, cur, alWrap((j + 1)))
-	}
-}
-
-// Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
-// local
-func edTable(p []Field) []int64 /* len=320 */ {
-	var tbl []int64 /* len=320 */ = edTableStore(i64VecMake(320, 0), edIdentity(), 0)
-	var tbl_2 []int64 /* len=320 */ = edTableStore(tbl, p, 20)
-	return edTableFill(tbl_2, p, p, 2)
-}
-
-// Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
-// local
-func edWindowLoop(scalar string, tbl []int64 /* len=320 */, secret bool, w int64, acc []Field) []Field {
-	if (w < 0) {
-		return acc
-	} else {
-		d := (alShr(alAt(scalar, alShr(w, 1)), alWrap(alShl((w & 1), 2))) & 15)
-		acc_2 := edPointDouble(edPointDouble(edPointDouble(edPointDouble(acc))))
-		return edWindowLoop(
-			scalar,
-			tbl,
-			secret,
-			alWrap((w - 1)),
-			edPointAdd(acc_2, edTableEntry(tbl, d, secret)),
-		)
-	}
-}
-
-// Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
-// local
-func edScalarmult(scalar string, tbl []int64 /* len=320 */, secret bool) []Field {
-	return edWindowLoop(scalar, tbl, secret, 63, edIdentity())
-}
-
-// Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
-// local
-func edScalarmultBase(s string) []Field {
-	st := edCombMul5(s)
-	return []any{
-		makeField(alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), alAt(st, 4)),
-		makeField(alAt(st, 5), alAt(st, 6), alAt(st, 7), alAt(st, 8), alAt(st, 9)),
-		makeField(alAt(st, 10), alAt(st, 11), alAt(st, 12), alAt(st, 13), alAt(st, 14)),
-		makeField(alAt(st, 15), alAt(st, 16), alAt(st, 17), alAt(st, 18), alAt(st, 19)),
-	}
-}
-
-// The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
-// [L]B = identity.
+// The fixed-base comb and flat-limb Straus verifier must agree, including [L]B = identity and non-zero k.
 // local
 func edWindowSelfCheck() bool {
-	tbl := edTable(edB())
 	k := alCat(bytesU64(-1), bytesU64(81985529216486895), zeroBytes(15), bytesByte(15))
-	k2 := alCat(bytesU64(-1), bytesU64(-1), bytesU64(-1), bytesU64(9223372036854775807))
 	lb := decimalToLe32("7237005577332262213973186563042994240857116359379907606001950938285454250989")
-	kb := edEncodePoint(edScalarmult(k, tbl, true))
-	return (alEqual(kb, edEncodePoint(edScalarmult(k, tbl, nil))) &&
-		alEqual(kb, edEncodePoint(edScalarmultBase(k))) &&
-		alEqual(edEncodePoint(edScalarmult(k2, tbl, nil)), edEncodePoint(edScalarmultBase(k2))) &&
-		alEqual(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity())) &&
-		alEqual(edEncodePoint(edScalarmultBase(lb)), edEncodePoint(edIdentity())))
+	idEnc := alCat(bytesByte(1), zeroBytes(31))
+	one := alCat(bytesByte(1), zeroBytes(31))
+	bEnc := edBaseEncode5(one)
+	kbEnc := edBaseEncode5(k)
+	bPt := edDecodeValid5(bEnc)
+	kbPt := edDecodeValid5(kbEnc)
+	return ((!(bPt == nil)) &&
+		(!(kbPt == nil)) &&
+		alEqual(edBaseEncode5(lb), idEnc) &&
+		alTruthy(edVerifyFlat5(kbPt, bPt, k, zeroBytes(32))) &&
+		alTruthy(edVerifyFlat5(bPt, kbPt, alCat(bytesByte(1), zeroBytes(31)), zeroBytes(32))))
 }
 
-// ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+// ed-point-status5 accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
 // y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
 // or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
 // local
 func edDecodeSelfCheck() bool {
-	return ((!(edDecodePoint(alCat(bytesByte(3), zeroBytes(31))) == nil)) &&
-		(edDecodePoint(decimalToLe32("57896044618658097711785492504343953926634992332820282019728792003956564819952")) == nil))
-}
-
-// Encode Ed25519 point to 32 bytes.
-// local
-func edEncodePoint(pt []Field) string {
-	x := nth(0, pt)
-	y := nth(1, pt)
-	z := nth(2, pt)
-	zi := fpInv(z)
-	xn := fpToBytes(fpMul(x, zi))
-	yn := fpMul(y, zi)
-	enc := fpToBytes(yn)
-	return alCat(alSub(enc, 0, 31), bytesByte((alAt(enc, 31) | alWrap(alShl((alAt(xn, 0) & 1), 7)))))
-}
-
-// Only public point validation uses this field equality helper.
-// local
-func fpEq(a Field, b Field) bool {
-	return alEqual(fpToBytes(a), fpToBytes(b))
-}
-
-// Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
-// local
-func edDecodePoint(s string) P {
-	result := func() P {
-		rawY := alCat(alSub(s, 0, 31), bytesByte((alAt(s, 31) & 127)))
-		y := fpLoad(rawY)
-		xSign := (alAt(s, 31) & 128)
-		if (!(alEqual(rawY, fpToBytes(y)))) {
-			return nil
-		} else {
-			y2 := fpMul(y, y)
-			num := fpSub(y2, fpSmall(1))
-			den := fpAdd(fpMul(edD(), y2), fpSmall(1))
-			v2 := fpMul(den, den)
-			v3 := fpMul(v2, den)
-			v7 := fpMul(fpMul(v3, v3), den)
-			x := fpMul(fpMul(num, v3), edPow22523(fpMul(num, v7)))
-			check := fpMul(den, fpMul(x, x))
-			x_2 := func() any {
-				if alTruthy(fpEq(check, num)) {
-					return x
-				} else if alTruthy(fpEq(check, fpSub(fpSmall(0), num))) {
-					return fpMul(x, edSqrtMinusOne())
-				} else {
-					return nil
-				}
-			}()
-			if (x_2 == nil) {
-				return nil
-			} else if (alTruthy(fpEq(x_2, fpSmall(0))) && (!(xSign == 0))) {
-				return nil
-			} else {
-				x_3 := func() any {
-					if (((alAt(fpToBytes(x_2), 0) & 1) == 0) && (!(xSign == 0))) {
-						return fpSub(fpSmall(0), x_2)
-					} else if (((alAt(fpToBytes(x_2), 0) & 1) == 1) && (xSign == 0)) {
-						return fpSub(fpSmall(0), x_2)
-					} else {
-						return x_2
-					}
-				}()
-				return []any{x_3, y, fpSmall(1), fpMul(x_3, y)}
-			}
-		}
-	}()
-	alAssert(alTruthy([]any{field}), "ensures")
-	return result
+	return ((!(alEq(edPointStatus5(alCat(bytesByte(3), zeroBytes(31))), alSym("invalid")))) &&
+		alEq(edPointStatus5(decimalToLe32("57896044618658097711785492504343953926634992332820282019728792003956564819952")), alSym("invalid")))
 }
 
 // Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
@@ -953,8 +774,8 @@ func ed25519Sign(seed string, msg string) string {
 }
 
 // Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
-// (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-// table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+// (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
+// masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
 // constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
 // local
 func edSignCore(seed string, pub *string, msg string) string {
@@ -971,24 +792,6 @@ func edSignCore(seed string, pub *string, msg string) string {
 	return alCat(rEnc, sv)
 }
 
-// Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
-// local
-func edSmallOrder(p []Field) bool {
-	q := edPointDouble(p)
-	q_2 := edPointDouble(q)
-	q_3 := edPointDouble(q_2)
-	return (alTruthy(fpEq(nth(0, q_3), fpSmall(0))) && alTruthy(fpEq(nth(1, q_3), nth(2, q_3))))
-}
-
-// Compare two extended points projectively without computing two field inverses.
-// local
-func edPointEq(a []Field, b []Field) bool {
-	az := nth(2, a)
-	bz := nth(2, b)
-	return (alTruthy(fpEq(fpMul(nth(0, a), bz), fpMul(nth(0, b), az))) &&
-		alTruthy(fpEq(fpMul(nth(1, a), bz), fpMul(nth(1, b), az))))
-}
-
 // Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points.
 func ed25519Verify(pub string, msg string, sig string) bool {
 	if ((!(alLen(pub) == 32)) || (!(alLen(sig) == 64))) {
@@ -999,15 +802,13 @@ func ed25519Verify(pub string, msg string, sig string) bool {
 			return nil
 		} else {
 			rBytes := alSub(sig, 0, 32)
-			r := edDecodePoint(rBytes)
-			a := edDecodePoint(pub)
-			if ((r == nil) || (a == nil) || alTruthy(edSmallOrder(r)) || alTruthy(edSmallOrder(a))) {
+			r := edDecodeValid5(rBytes)
+			a := edDecodeValid5(pub)
+			if ((r == nil) || (a == nil)) {
 				return nil
 			} else {
 				k := edHashToScalar(sha512(alCat(rBytes, pub, msg)))
-				sb := edScalarmultBase(sv)
-				ka := edScalarmult(k, edTable(a), nil)
-				return edPointEq(sb, edPointAdd(r, ka))
+				return edVerifyFlat5(r, a, sv, k)
 			}
 		}
 	}

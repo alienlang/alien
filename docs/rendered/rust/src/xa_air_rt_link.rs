@@ -606,6 +606,7 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["ffi_write_zigzag", 4, "rt_ffi_write_zigzag"],
         vec!["ffi_write_zigzag_from", 5, "rt_ffi_write_zigzag_from"],
         vec!["ffi_write_zigzag_array", 5, "rt_ffi_write_zigzag_array"],
+        vec!["ffi_write_i64_dec", 4, "rt_ffi_write_i64_dec"],
         vec!["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
         vec!["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
         vec!["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],

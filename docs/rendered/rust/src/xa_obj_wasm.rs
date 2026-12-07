@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -592,6 +592,11 @@ pub fn xa_obj_wasm_emit(spec: Val) -> Val {
     let elems = xa_obj_wasm_spec_get(spec, sym("elems"));
     let datas = xa_obj_wasm_spec_get(spec, sym("datas"));
     let names = xa_obj_wasm_spec_get(spec, sym("names"));
+    let __2 = if (xa_obj_wasm_len(names) > al_wrap((xa_obj_wasm_len(imports) + xa_obj_wasm_len(funcs)))) {
+        panic!("{}", "wasm name section: function index out of range")
+    } else {
+        true
+    };
     let customs = xa_obj_wasm_spec_get(spec, sym("customs"));
     let a0 = xa_obj_wasm_bs(vec![0, 97, 115, 109, 1, 0, 0, 0], None);
     let a1 = xa_obj_wasm_section(1, xa_obj_wasm_enc_types(types, xa_obj_wasm_uleb(xa_obj_wasm_len(types), None)), (!types.is_none()), a0);
@@ -1059,18 +1064,27 @@ pub fn xa_obj_wasm_pp_rw(xs: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, c
                 } else {
                     xa_obj_wasm_pp_rw_get(tail(r), (if src.is_none() { head(r) } else { src }), lp, d, w, pend, lc, cs, acc)
                 }
-            } else if (op == 33) {
-                let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-                xa_obj_wasm_pp_rw(tail(r), lp, d, w, head(r), (if al_truthy(&(lc)) { (pend < 0) } else { None }), cs, xa_obj_wasm_pp_flush(pend, acc))
-            } else if (op == 34) {
-                let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-                xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
+            } else if ((op == 33) || (op == 34)) {
+                xa_obj_wasm_pp_rw_set(op, xa_obj_wasm_pp_uleb(tail(xs), 0, 1), lp, d, w, pend, lc, cs, acc)
             } else if ((op == 69) && al_truthy(&(lc)) && (pend < 0)) {
                 xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
             } else {
                 xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
             }
         }
+    }
+}
+
+/// Elide write-only locals while preserving the producer and its stack effect.
+pub fn xa_obj_wasm_pp_rw_set(op: Val, r: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
+    let v = head(r);
+    let a = xa_obj_wasm_pp_flush(pend, acc);
+    if ((nth(0, lp)).get(v).is_none() && (nth(2, lp)).get(v).is_none()) {
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, (if (op == 33) { xa_obj_wasm_drop(a) } else { a }))
+    } else if (op == 33) {
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, v, (if al_truthy(&(lc)) { (pend < 0) } else { None }), cs, a)
+    } else {
+        xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, a))
     }
 }
 
@@ -1433,6 +1447,54 @@ pub fn xa_obj_wasm_pp_shake(fs: Val, nimp: Val, roots: Val) -> Val {
     }
 }
 
+/// Mark signature indices referenced by surviving functions or imports.
+pub fn xa_obj_wasm_pp_type_uses(recs: Val, col: Val, m: Val) -> Val {
+    if recs.is_none() {
+        m
+    } else {
+        xa_obj_wasm_pp_type_uses(tail(recs), col, map_put(m, nth(col, head(recs)), true))
+    }
+}
+
+/// Retain live signatures, recording the old-to-new index map in declaration order.
+pub fn xa_obj_wasm_pp_type_plan(types: Val, uses: Val, i: Val, j: Val, m: Val, acc: Val) -> Val {
+    if types.is_none() {
+        cons(reverse(acc), m)
+    } else if (!uses.contains_key(i)) {
+        xa_obj_wasm_pp_type_plan(tail(types), uses, al_wrap((i + 1)), j, m, acc)
+    } else {
+        xa_obj_wasm_pp_type_plan(tail(types), uses, al_wrap((i + 1)), al_wrap((j + 1)), map_put(m, i, j), cons(head(types), acc))
+    }
+}
+
+/// Rewrite imports or defined functions, preserving all non-signature fields.
+pub fn xa_obj_wasm_pp_type_recs(recs: Val, imports_p: Val, m: Val, acc: Val) -> Val {
+    if recs.is_none() {
+        reverse(acc)
+    } else {
+        let r = head(recs);
+        xa_obj_wasm_pp_type_recs(tail(recs), imports_p, m, cons(
+            if al_truthy(&(imports_p)) {
+                vec![head(r), nth(1, r), m.get(nth(2, r))]
+            } else {
+                cons(m.get(head(r)), tail(r))
+            },
+            acc
+        ))
+    }
+}
+
+/// Compact backend signatures after shaking; call_indirect and tags reserve indices 0 and 1.
+pub fn xa_obj_wasm_pp_types(types: Val, imports: Val, funcs: Val) -> Val {
+    let uses = xa_obj_wasm_pp_type_uses(imports, 2, xa_obj_wasm_pp_type_uses(funcs, 0, map_put(map_put(HashMap::new(), 0, true), 1, true)));
+    let plan = xa_obj_wasm_pp_type_plan(types, uses, 0, 0, HashMap::new(), None);
+    vec![
+        head(plan),
+        xa_obj_wasm_pp_type_recs(imports, true, tail(plan), None),
+        xa_obj_wasm_pp_type_recs(funcs, None, tail(plan), None)
+    ]
+}
+
 /// Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
 pub fn xa_obj_wasm_pp_run(body: Val, rv: Val) -> Val {
     let r = xa_obj_wasm_pp_body(body, 64, None, rv, 7);
@@ -1466,6 +1528,7 @@ pub fn xa_obj_wasm_pp_selftest() -> Val {
         xa_obj_wasm_pp_rec(vec![16, 0])
     ], 1, vec![1]);
     let rl = xa_obj_wasm_pp_body(vec![32, 3, 32, 3, 124, 32, 2, 26, 34, 0, 26], 1, vec![126, 127, 126, 126], None, 0);
+    let ts = xa_obj_wasm_pp_types(vec![sym("closure"), sym("tag"), sym("dead"), sym("live")], vec![vec!["env", "f", 3]], vec![vec![3, None, None]]);
     xa_obj_wasm_pp_check(vec![
         vec![
             "tee-and-elide",
@@ -1501,11 +1564,20 @@ pub fn xa_obj_wasm_pp_selftest() -> Val {
         vec!["shake-calls", nth(2, head(head(sh))), vec![16, 2]],
         vec!["shake-import", nth(2, nth(1, head(sh))), vec![16, 0]],
         vec!["shake-dead", tail(sh).get(2), None],
+        vec![
+            "compact-types-keeps-implicit-indices",
+            ts,
+            vec![
+                vec![sym("closure"), sym("tag"), sym("live")],
+                vec![vec!["env", "f", 2]],
+                vec![vec![2, None, None]]
+            ]
+        ],
         vec!["relocal-decls", nth(2, rl), vec![126, 127]],
         vec![
             "relocal-body",
             xa_obj_wasm_pp_fix(nth(0, rl), HashMap::new(), nth(3, rl), None),
-            vec![32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26]
+            vec![32, 1, 32, 1, 124, 32, 2, 26, 26]
         ],
         vec![
             "spg-add",
@@ -1544,8 +1616,8 @@ pub fn xa_obj_wasm_pp_selftest() -> Val {
         ],
         vec![
             "spg-neg-tee",
-            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26], None),
-            vec![32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26]
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 32, 2, 124, 26], None),
+            vec![32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 32, 2, 124, 26]
         ],
         vec![
             "simd-const",
@@ -1634,7 +1706,7 @@ pub fn xa_obj_wasm_pp_copy_selftest() -> Val {
 pub fn xa_obj_wasm_pp_selftest_cli() -> Val {
     let bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest());
     if bad.is_none() {
-        print("[PASS] wasm body post-pass self-test (34 cases)");
+        print("[PASS] wasm body post-pass self-test (35 cases)");
         0
     } else {
         panic!("{}", concat("wasm body post-pass self-test failed: ", format_sexp(bad)));

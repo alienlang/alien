@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 111 fns, 2 structs | 22 effectful]
+// [Alien pure view (js) | 110 fns, 2 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
@@ -114,16 +114,6 @@ function AcrHttpParse__TlsBufTooLarge(conn, detail) { return { tag: "AcrHttpPars
 /** @param {tls.Tlsconnection} conn @param {string} detail @returns {AcrHttpParse__TlsBufRes} */
 function AcrHttpParse__TlsBufErr(conn, detail) { return { tag: "AcrHttpParse__TlsBufErr", conn, detail }; }
 
-/** Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF). */
-// local
-/** @param {bigint} b @returns {boolean} */
-function acr_http_parse__owsByteP(b) {
-  return (
-    al_bool((b === 32n)) ||
-    (al_bool((b === 9n)) || (al_bool((b === 13n)) || al_bool((b === 10n))))
-  );
-}
-
 /** Lowercase field bytes without building and concatenating intermediate lists of chunks. */
 // local
 /** @param {string} s @returns {string} */
@@ -131,14 +121,14 @@ function acr_http_parse__asciiLower(s) {
   return bytesAsciiDowncase(s);
 }
 
-/** Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops). */
+/** Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once). */
 // local
 /** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function acr_http_parse__trimLeftIdx(s, i, n) {
   if (((i >= n) ||
     al_truthy((() => {
       const b = al_at(s, i);
-      return (al_bool((b > 32n)) || al_bool((!al_truthy(acr_http_parse__owsByteP(b)))));
+      return (al_bool((b > 32n)) || al_bool((!((b === 32n) || (b === 9n) || (b === 13n) || (b === 10n)))));
     })()))) {
     return i;
   } else {
@@ -146,14 +136,14 @@ function acr_http_parse__trimLeftIdx(s, i, n) {
   }
 }
 
-/** Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx). */
+/** Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips. */
 // local
 /** @param {string} s @param {bigint} lo @param {bigint} hi @returns {bigint} */
 function acr_http_parse__trimRightIdx(s, lo, hi) {
   if (((hi <= lo) ||
     al_truthy((() => {
       const b = al_at(s, al_wrap((hi - 1n)));
-      return (al_bool((b > 32n)) || al_bool((!al_truthy(acr_http_parse__owsByteP(b)))));
+      return (al_bool((b > 32n)) || al_bool((!((b === 32n) || (b === 9n) || (b === 13n) || (b === 10n)))));
     })()))) {
     return hi;
   } else {

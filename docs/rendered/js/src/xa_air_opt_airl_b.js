@@ -4435,7 +4435,15 @@ function xaAirOptLKindGuardFold(fn) {
  * and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
  */
 function xaAirOptLFn(fn0) {
-  return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))))))));
+  const f0 = xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))));
+  const f1 = xaAirOptLicmFn(f0);
+  const caps1 = xaAirFnCaps(f1);
+  const f2 = (
+    ((!(al_eq(f1, f0))) && numberp(caps1) && (!((caps1 & 512n) === 0n)))
+      ? xaAirOptLFnCore(f1)
+      : f1
+  );
+  return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(f2)));
 }
 
 /**
@@ -4483,12 +4491,21 @@ function xaAirOptLFnCore(fn0) {
       ? xaAirOptLSbPosCore(spBlks, blkidx1, null, hasHnd, hasHcase)
       : cons(spBlks, null)
   );
-  const spBlks2 = head(sp2);
-  const sp2Nb = al_len(spBlks2);
-  const sp2Grown = al_bool((!(sp2Nb === spNb)));
-  const blkidx2 = (al_truthy(sp2Grown) ? xaAirOptLBuildBlkidx(spBlks2, 0n, sp2Nb, new Map()) : blkidx1);
-  const valtbl2 = (
+  const spBlks2a = head(sp2);
+  const sp2aNb = al_len(spBlks2a);
+  const sp2Grown = al_bool((!(sp2aNb === spNb)));
+  const blkidx2a = (al_truthy(sp2Grown) ? xaAirOptLBuildBlkidx(spBlks2a, 0n, sp2aNb, new Map()) : blkidx1);
+  const sp3 = (
     al_truthy(sp2Grown)
+      ? xaAirOptLSbPosCore(spBlks2a, blkidx2a, null, hasHnd, hasHcase)
+      : cons(spBlks2a, null)
+  );
+  const spBlks2 = head(sp3);
+  const sp2Nb = al_len(spBlks2);
+  const sp3Grown = al_bool((!(sp2Nb === sp2aNb)));
+  const blkidx2 = (al_truthy(sp3Grown) ? xaAirOptLBuildBlkidx(spBlks2, 0n, sp2Nb, new Map()) : blkidx2a);
+  const valtbl2 = (
+    (al_truthy(sp2Grown) || al_truthy(sp3Grown))
       ? (() => {
         const vr2 = xaAirOptRebuildVtLoop(spBlks2, 0n, sp2Nb, new Map(), null, 0n);
         if ((vr2 === null)) {
@@ -4500,11 +4517,11 @@ function xaAirOptLFnCore(fn0) {
       : valtbl1
   );
   const tr0 = (
-    (al_truthy(tail(sp)) || al_truthy(tail(sp2)))
+    (al_truthy(tail(sp)) || al_truthy(tail(sp2)) || al_truthy(tail(sp3)))
       ? xaAirOptLJumpThreadCoreOpt(spBlks2, hasHcase)
       : cons(spBlks2, null)
   );
-  const rr1 = ((al_truthy(tail(sp)) || al_truthy(tail(sp2))) ? null : rr0);
+  const rr1 = ((al_truthy(tail(sp)) || al_truthy(tail(sp2)) || al_truthy(tail(sp3))) ? null : rr0);
   const sc = (
     (sp2Nb <= 1n)
       ? [head(tr0), blkidx2, null, ((sp2Nb === 1n) ? cons([0n], mapPut(new Map(), 0n, 0n)) : null)]

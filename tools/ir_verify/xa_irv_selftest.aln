@@ -619,17 +619,21 @@
             (list
               (list 0 "xfn_lam_w7p13") (list 2 7 10 36) (list 10 7 7) (list 5 "e" ".Lw7q") (list 2 7 7 15)
               (list 7 "xfn_lam_w7p13") (list 0 ".Lw7q") (list 21))))))
-    ;; a closure body called directly with a guarded closure in r10
-    (cons "air-mir-pos-w7-env-direct-guarded"
+    ;; a closure body built on the heap with its one captured slot, called through its code word, that calls itself
+    ;; directly with its unmodified entry r10 (W9-3: the one direct entry into a reader that stays legal)
+    (cons "air-mir-pos-w9-env-self-call"
       (list 'xa-air-mir-dump "pos" nil nil
         (list
           (list "xfn_w7p_14" 0 80 t
             (list
-              (list 0 "xfn_w7p_14") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7)
-              (list 7 "xfn_lam_w7p14") (list 0 ".Lw7x") (list 21)))
+              (list 0 "xfn_w7p_14") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 15 7 "xfn_lam_w7p14")
+              (list 4 6 8) (list 4 2 1) (list 4 1 7) (list 9 "rt_alloc_clo") (list 14 11 0 -4) (list 13 11 7)
+              (list 5 "ne" ".Lw7x") (list 1 10 0) (list 4 7 8) (list 2 11 10 4) (list 59 11) (list 0 ".Lw7x") (list 1 4 5)
+              (list 19 5) (list 21)))
           (list "xfn_lam_w7p14" 0 80 t
             (list
-              (list 0 "xfn_lam_w7p14") (list 2 0 10 36) (list 21))))))
+              (list 0 "xfn_lam_w7p14") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 2 0 10 36) (list 10 0 0)
+              (list 5 "e" ".Lw7q") (list 9 "xfn_lam_w7p14") (list 0 ".Lw7q") (list 1 4 5) (list 19 5) (list 21))))))
     ;; a clean closure delivered by `call rt_unwind_return` may be called by the handler (the delivery reads the pre-call rdi)
     (cons "air-mir-pos-w7-unwind-call-clean"
       (list 'xa-air-mir-dump "pos" nil nil
@@ -762,13 +766,53 @@
               (list "o12ab_2_xfn:r" 0 80 t (list (list 0 "o12ab_2_xfn:r") (list 4 0 7) (list 21)))
               (list "xfn:q" 0 80 t (list (list 0 "xfn:q") (list 4 0 7) (list 21))))))))
 
+;; Positive group 10 (W9-3): closure bodies entered through their own closure that re-enter themselves keeping their
+;; entry r10 (a self rt_tail_guard, a jump back after a copy round trip), and rt_alloc_clo calls whose slot count covers
+;; every captured slot the body reads (directly, through a derived pointer, or none beyond the closure head).
+(def- xav-air-mir-pos-group-10 () -> list
+  (list
+    ;; a body allocated with exactly the three captured slots it reads
+    (cons "air-mir-pos-w93-alloc-exact"
+      (cdr (xav-w93-heap "" "xfn_w93p_1" "xfn_lam_9351" 3 (list (list 2 11 10 4) (list 59 11))
+             (list (xav-w93-fn "xfn_lam_9351" (list (list 2 0 10 36) (list 2 1 10 44) (list 2 2 10 52) (list 21)))))))
+    ;; a body that reads only its closure head (code word and self slot) needs no captured slot
+    (cons "air-mir-pos-w93-alloc-head-only"
+      (cdr (xav-w93-heap "" "xfn_w93p_2" "xfn_lam_9352" 0 (list (list 2 11 10 4) (list 59 11))
+             (list (xav-w93-fn "xfn_lam_9352" (list (list 2 0 10 4) (list 2 1 10 28) (list 21)))))))
+    ;; a body reading its second slot through `lea rax, [r10+8]`, allocated with both slots
+    (cons "air-mir-pos-w93-alloc-derived"
+      (cdr (xav-w93-heap "" "xfn_w93p_3" "xfn_lam_9353" 2 (list (list 2 11 10 4) (list 59 11))
+             (list (xav-w93-fn "xfn_lam_9353" (list (list 14 0 10 8) (list 2 1 0 36) (list 21)))))))
+    ;; a body tail-calling its own entry through rt_tail_guard with its unmodified entry r10
+    (cons "air-mir-pos-w93-self-tailguard"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list (xav-w93-fn "xfn_lam_9354" (list (list 2 0 10 36) (list 10 0 0) (list 5 "e" ".Lw93q") (list 15 11 "xfn_lam_9354")
+                                               (list 4 0 1) (list 7 "rt_tail_guard") (list 0 ".Lw93q") (list 21))))))
+    ;; a body with a stale copy of r10 in rsi that calls an arity-1 closure (rsi is no argument) and dereferences the
+    ;; result needs only the slot it reads (compiled lambdas copy r10 to rsi on entry)
+    (cons "air-mir-pos-w93-stale-env-copy-closure-call"
+      (cdr (xav-w93-heap "" "xfn_w93p_6" "xfn_lam_9356" 1 (list (list 2 11 10 4) (list 59 11))
+             (list (xav-w93-clo-reader "xfn_lam_9356" 1)))))
+    ;; rt_alloc_clo declaring exactly the two argument registers its body reads
+    (cons "air-mir-pos-w93-alloc-arity-exact"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list (xav-w93-fn "xfn_w93p_7" (list (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 15 7 "xfn_lam_9357")
+                                             (list 4 6 2) (list 4 2 0) (list 4 1 7) (list 9 "rt_alloc_clo") (list 1 4 5) (list 19 5)
+                                             (list 21)))
+              (xav-w93-fn "xfn_lam_9357" (list (list 1 0 7) (list 23 0 6) (list 21))))))
+    ;; a body that copies r10 away and back before jumping to its own entry still holds its entry closure
+    (cons "air-mir-pos-w93-copy-round-trip-back-edge"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list (xav-w93-fn "xfn_lam_9355" (list (list 1 1 10) (list 2 0 10 36) (list 1 10 1) (list 10 0 0) (list 5 "e" ".Lw93q")
+                                               (list 7 "xfn_lam_9355") (list 0 ".Lw93q") (list 21))))))))
+
 ;; Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 ;; --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 (def xav-air-mir-positive-tests ()
   (xav-amir-cat-segs
     (list (xav-air-mir-pos-group-01) (xav-air-mir-pos-group-02) (xav-air-mir-pos-group-03)
       (xav-air-mir-pos-group-04) (xav-air-mir-pos-group-05) (xav-air-mir-pos-group-06) (xav-air-mir-pos-group-07)
-      (xav-air-mir-pos-group-08) (xav-air-mir-pos-group-09)) nil))
+      (xav-air-mir-pos-group-08) (xav-air-mir-pos-group-09) (xav-air-mir-pos-group-10)) nil))
 
 ;; Verify every positive MIR fixture, failing on the first false rejection.
 (def xav-run-air-pos-rt-loop ((tests xai-neg-case-list) (rt-tbls list) verbose (logs-rev xai-str-list))
@@ -1769,7 +1813,8 @@
     (cons "air-mir-neg-w8-pop-env" "xfn_w8c_8@11: jmp-r through r11 with a closure environment r10 that is not a guarded closure")
     (cons "air-mir-neg-w8-lea-env" "xfn_w8c_9@9: jmp-r through r11 with a closure environment r10 that is not a guarded closure")
     (cons "air-mir-neg-w8-root-reads-r10" "xfn_w8c_10: root entrypoint reads r10 as its closure environment on entry")
-    (cons "air-mir-neg-w8-root-forward" "xfn_w8c_11: root entrypoint reads r10 as its closure environment on entry")
+    (cons "air-mir-neg-w8-root-forward"
+      "xfn_w8c_11@1: function xfn_lam_w8c11 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
     (cons "air-mir-neg-w8-root-top-init" "xfn___air_top_init: root entrypoint reads r10 as its closure environment on entry")
     (cons "air-mir-neg-w8-root-callr-own-env" "xfn_w8c_13: root entrypoint reads r10 as its closure environment on entry")
     (cons "air-mir-neg-w8-fuel-stub-branch-back" "xfn_w8c_14@8: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick")
@@ -1857,7 +1902,7 @@
     (cons "air-mir-neg-r85-ext-xfn-colon-reader"
       "xfn:r85e1: externally callable entry reads r10 as its closure environment on entry; another unit can enter it without a verified environment")
     (cons "air-mir-neg-r85-ext-xfn-colon-fwd"
-      "xfn:r85e2: externally callable entry reads r10 as its closure environment on entry; another unit can enter it without a verified environment")
+      "xfn:r85e2@1: function xfn_lam_8502 reads r10 as its closure environment but is entered directly, not through the code word of its own closure (another closure may hold fewer captured slots)")
     (cons "air-mir-neg-r85b-lrip-bare-xfn"
       "xfn_r85b1@2: forbidden lea-rip of a label outside the user code and static data namespaces: xfn_evil")
     (cons "air-mir-neg-r85b-lrip-lam"
@@ -1877,7 +1922,68 @@
     (cons "air-mir-neg-r85d-wp-top-reader"
       "xfn_r85d1e: top-level function reads r10 as its closure environment on entry; the host enters it through its static closure record")
     (cons "air-mir-neg-r85d-wp-top-fwd"
-      "xfn_r85d2e: top-level function reads r10 as its closure environment on entry; the host enters it through its static closure record")))
+      "xfn_r85d2e@1: function xfn_lam_85d2 reads r10 as its closure environment but is entered directly, not through the code word of its own closure (another closure may hold fewer captured slots)")))
+
+;; Expected rejection reasons of the W9-3 negative group 47 (a closure body is entered only through its own closure,
+;; and rt_alloc_clo allocates at least the captured slots its body reads).
+(def- xav-air-neg-expected-group-15 () -> xai-str-pair-list
+  (list
+    (cons "air-mir-neg-w93-heap-other-direct-jmp"
+      "xfn_w93c_1@17: function xfn_lam_9301 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-heap-other-direct-call"
+      "xfn_w93c_2@15: function xfn_lam_9302 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-heap-other-tailguard-entry"
+      "xfn_w93c_3@19: function xfn_lam_9303 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-heap-other-callr-entry"
+      "xfn_w93c_4@16: function xfn_lam_9304 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-heap-other-jcc"
+      "xfn_w93c_5@18: function xfn_lam_9305 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-param-direct-jmp"
+      "xfn_w93c_6@5: function xfn_lam_9306 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-launder-call-return"
+      "xfn_w93c_7@10: function xfn_lam_9307 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-launder-heap-store"
+      "xfn_w93c_8@9: function xfn_lam_9308 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-back-edge-other-closure"
+      "xfn_lam_9309@6: jump back to the entry of a function that reads r10 as its closure environment with an r10 other than its unmodified entry closure")
+    (cons "air-mir-neg-w93-self-call-other-closure"
+      "xfn_lam_9310@10: function xfn_lam_9310 reads r10 as its closure environment but is entered again with an r10 other than its unmodified entry closure")
+    (cons "air-mir-neg-w93-self-tailguard-other-closure"
+      "xfn_lam_9311@8: function xfn_lam_9311 reads r10 as its closure environment but is entered again with an r10 other than its unmodified entry closure")
+    (cons "air-mir-neg-w93-alloc-short"
+      "xfn_w93c_12@9: rt_alloc_clo of xfn_lam_9312 allocates 1 captured slots, but its body reads 2")
+    (cons "air-mir-neg-w93-alloc-zero"
+      "xfn_w93c_13@9: rt_alloc_clo of xfn_lam_9313 allocates 0 captured slots, but its body reads 1")
+    (cons "air-mir-neg-w93-alloc-nonconst-nenv"
+      "xfn_w93c_14@9: rt_alloc_clo of xfn_lam_9314 (its body reads 1 captured slots) with no same-block constant nenv in rdx")
+    (cons "air-mir-neg-w93-alloc-indexed-env"
+      "xfn_w93c_15@9: rt_alloc_clo of xfn_lam_9315, whose closure environment escapes or is read at an unknown offset")
+    (cons "air-mir-neg-w93-alloc-env-escape"
+      "xfn_w93c_16@9: rt_alloc_clo of xfn_lam_9316, whose closure environment escapes or is read at an unknown offset")
+    (cons "air-mir-neg-w93-alloc-env-launder-call"
+      "xfn_w93c_17@9: rt_alloc_clo of xfn_lam_9317, whose closure environment escapes or is read at an unknown offset")
+    (cons "air-mir-neg-w93-alloc-derived-offset"
+      "xfn_w93c_18@9: rt_alloc_clo of xfn_lam_9318 allocates 1 captured slots, but its body reads 2")
+    (cons "air-mir-neg-w93-alloc-copy-read"
+      "xfn_w93c_19@9: rt_alloc_clo of xfn_lam_9319 allocates 2 captured slots, but its body reads 3")
+    (cons "air-mir-neg-w93-alloc-loop-pointer"
+      "xfn_w93c_20@9: rt_alloc_clo of xfn_lam_9320, whose closure environment escapes or is read at an unknown offset")
+    (cons "air-mir-neg-w93-alloc-undefined"
+      "xfn_w93c_21@5: forbidden lea-rip of a label outside the user code and static data namespaces: xfn_lam_9321")
+    (cons "air-mir-neg-w93-alloc-env-closure-arg"
+      "xfn_w93c_23@9: rt_alloc_clo of xfn_lam_9323, whose closure environment escapes or is read at an unknown offset")
+    (cons "air-mir-neg-w93-alloc-env-self-store"
+      "xfn_w93c_24@9: rt_alloc_clo of xfn_lam_9324, whose closure environment escapes or is read at an unknown offset")
+    (cons "air-mir-neg-w93-alloc-env-copy-self-store"
+      "xfn_w93c_25@9: rt_alloc_clo of xfn_lam_9325, whose closure environment escapes or is read at an unknown offset")
+    (cons "air-mir-neg-w93-alloc-arity-short"
+      "xfn_w93c_26@9: rt_alloc_clo of xfn_lam_9326 declares arity 1 in rsi, but its body reads 2 argument registers")
+    (cons "air-mir-neg-w93-alloc-arity-nonconst"
+      "xfn_w93c_27@9: rt_alloc_clo of xfn_lam_9327 declares arity <no same-block constant> in rsi, but its body reads 1 argument registers")
+    (cons "air-mir-neg-w93-head-only-reader-callr-entry"
+      "xfn_w93c_28@16: function xfn_lam_9328 reads r10 as its closure environment but is entered directly, not through the code word of its own closure")
+    (cons "air-mir-neg-w93-alloc-tail-short"
+      "xfn_w93c_22@5: rt_alloc_clo of xfn_lam_9322 allocates 0 captured slots, but its body reads 1")))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
@@ -1887,7 +1993,7 @@
       (xav-air-neg-expected-group-04) (xav-air-neg-expected-group-05) (xav-air-neg-expected-group-06)
       (xav-air-neg-expected-group-07) (xav-air-neg-expected-group-08) (xav-air-neg-expected-group-09)
       (xav-air-neg-expected-group-10) (xav-air-neg-expected-group-11) (xav-air-neg-expected-group-12)
-      (xav-air-neg-expected-group-13) (xav-air-neg-expected-group-14)) nil))
+      (xav-air-neg-expected-group-13) (xav-air-neg-expected-group-14) (xav-air-neg-expected-group-15)) nil))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
@@ -2030,7 +2136,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 110)
+(def- xav-air-mir-pos-count () -> i64 117)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)

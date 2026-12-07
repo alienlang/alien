@@ -1853,10 +1853,12 @@ def xav_amir_jtbl_lrip_p(lrip: list[Any], r: int) -> bool:
 
 # Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 # still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
-# transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
-# a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+# transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a closure body
+# is entered only through its own closure or a self transfer keeping its entry r10 (xav-amir-cfi-env-err), rt_alloc_clo
+# allocates at least the captured slots its closure body reads (xav-amir-alloc-clo-err), and a decremented fuel store
 # has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
-# Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) the closure-environment check cannot fire.
+# Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) neither closure check can fire: every transfer to
+# rt_alloc_clo is a static CFI sink (xav-inst-needs-cfi-p).
 # local
 def xav_amir_pre_step_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiInstVec, lrip: list[Any], jspan_map: XaiStrIntMap, rt_tbls: list[Any], fn_name: str, idx: int, cfi_p: bool) -> str:
     if (al_num_eq(op, 44) and (not (lrip is None))):
@@ -1879,16 +1881,18 @@ def xav_amir_pre_step_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiInstV
         (not al_num_eq(xav_cd_dead(al_at(st, 13)), 0)) and
         (not al_equal(xav_amir_tg_clob_err(st, imap, rt_tbls, fn_name, idx), ""))):
         return xav_amir_tg_clob_err(st, imap, rt_tbls, fn_name, idx)
-    elif (al_truthy(cfi_p) and
-        (al_num_eq(op, 5) or
-            al_num_eq(op, 6) or
-            al_num_eq(op, 7) or
-            al_num_eq(op, 8) or
-            al_num_eq(op, 9) or
-            al_num_eq(op, 59) or
-            al_num_eq(op, 60)) and
-        (not al_equal(xav_amir_cfi_env_err(ins, st, imap, rt_tbls, idx), ""))):
-        return (fn_name + "@" + str(idx) + ": " + xav_amir_cfi_env_err(ins, st, imap, rt_tbls, idx))
+    elif (al_truthy(cfi_p) and (((op >= 5) and (op <= 9)) or al_num_eq(op, 59) or al_num_eq(op, 60))):
+        ce = xav_amir_cfi_env_err(ins, st, imap, rt_tbls, idx, fn_name)
+        if (not al_equal(ce, "")):
+            return (fn_name + "@" + str(idx) + ": " + ce)
+        elif (not al_equal((xav_i2(ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else xav_i1(ins)), "rt_alloc_clo")):
+            return ""
+        else:
+            ae = xav_amir_alloc_clo_err(st, imap, idx, rt_tbls)
+            if al_equal(ae, ""):
+                return ""
+            else:
+                return (fn_name + "@" + str(idx) + ": " + ae)
     elif (al_num_eq(op, 71) and
         al_equal(xav_i1(ins), 328) and
         al_truthy(xav_cfi_has_p(al_at(st, 15), 48, xav_i2(ins))) and
@@ -2447,10 +2451,13 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiBlkVec, imap: XaiInstVec,
                     )(xav_amir_cempty_blk(imap, s, e, l2b, nb1, out_st))
                 )
                 ok_p, is2, wl2, err_p = (
-    (None, in_states, rem, (fn_name + "@" + str(al_wrap((e - 1))) + ": jump back to the entry of a function that reads r10 as its closure" + " environment with an r10 that is not a guarded closure (or is a static closure record)"))
-    if ((not al_num_eq((need & 4), 0)) and (not al_truthy(xav_amir_entry_edges_ok_p(all_edges))))
-    else xav_amir_prop_edges(all_edges, in_states, rem, fn_name)
-)
+    lambda ee:
+        (
+            xav_amir_prop_edges(all_edges, in_states, rem, fn_name)
+            if al_equal(ee, "")
+            else (None, in_states, rem, (fn_name + "@" + str(al_wrap((e - 1))) + ": " + ee))
+        )
+)(("" if al_num_eq((need & 4), 0) else xav_amir_entry_edges_err(all_edges)))
                 if (ok_p is None):
                     return (None, err_p)
                 else:
@@ -2567,7 +2574,9 @@ def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet
 # or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
 # once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
 # (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
-# runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
+# runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
+# with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
+# (xav-cfe-en-p; only a reader's self transfers consult it).
 def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbls: XaiStrSet):
     flen = (xav_list_len(fent) if pairp(fent) else -1)
     if (not (al_num_eq(flen, 5) or al_num_eq(flen, 6))):
@@ -2591,13 +2600,15 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
         cd0 = (72057594037927936 if al_truthy(need_ptr60) else 0)
         cfi_p = (al_bool((not (nth(8, idx_res) is None))) or al_bool((fn_name in xav_rt_tbl(rt_tbls, 10, {}))))
         root_v = al_map_get_or(xav_rt_tbl(rt_tbls, 11, {}), fn_name, None)
-        need = (((1 if al_truthy(nth(6, idx_res)) else 0) | (2 if al_truthy(cfi_p) else 0)) | (4 if al_truthy(xav_amir_env_reader_p(fn_name, rt_tbls)) else 0))
+        reader_p = xav_amir_env_reader_p(fn_name, rt_tbls)
+        need = (((1 if al_truthy(nth(6, idx_res)) else 0) | (2 if al_truthy(cfi_p) else 0)) | (4 if al_truthy(reader_p) else 0))
         in0 = map_put({}, 0, (
-            xav_amir_st_cfi(
+            xav_amir_st_cfie(
                 xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, None, 0, 0, {}, {}, 0, cd0),
                 2049,
                 1024,
-                None
+                None,
+                (4294967296 if al_truthy(reader_p) else 0)
             )
             if al_truthy(cfi_p)
             else xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, None, 0, 0, {}, {}, 0, cd0)
@@ -2830,8 +2841,8 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
                 else:
                     fn_entries = xav_amir_collect_entries(mir_fns, {})
                     strict_p = xav_rt_strict_unpriv_p(rt_tbls)
-                    b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots = (
-    (None, {}, {}, {}, {}, {})
+                    b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext = (
+    (None, {}, {}, {}, {}, {}, {})
     if ((mir_fns is None) or (not (dup_err is None)))
     else xav_amir_compute_interproc(mir_fns, llmaps, [fn_entries, code_lbls, strict_p])
 )
@@ -2852,7 +2863,8 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
     fn_mvmin,
     icache,
     env_callers,
-    env_roots
+    env_roots,
+    env_ext
 ], code_lbls, 0, 0))))
                     if (ok_m is None):
                         return (None, ("[" + str(mode) + " MIR] " + msg_m), al_wrap((nf_h + nf_l)), m_fns, m_insts)

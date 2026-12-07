@@ -1,0 +1,233 @@
+;;; Unsaturated flow and one-dimensional immiscible displacement in homogeneous media.
+(module exp.hydro_porous
+  (import result :as r)
+  (import exp.ml.math_pure :as m)
+  (import exp.hydro_pipe :as h)
+  (export HydroSoil hydro-soil hydro-vg-mualem HydroRetention hydroretention-theta hydroretention-k hydroretention-capacity
+    HydroRichards hydrorichards-pressure hydrorichards-flux hydrorichards-balance hydrorichards-local
+    hydro-richards-1d HydroFlood hydroflood-saturation hydroflood-shock hydroflood-speed
+    hydroflood-breakthrough hydroflood-oil hydro-buckley-leverett hydro-fractional-flow)
+
+  ;; Saturated conductivity and inverse air-entry scale, with Mualem pore-connectivity exponent 1/2.
+  (struct HydroSoil (residual f64) (saturated f64) (alpha f64) (n f64) (ks f64))
+
+  ;; Volumetric water content, conductivity, and analytic pressure capacity.
+  (struct HydroRetention (theta f64) (k f64) (capacity f64))
+
+  ;; Pressure in cell order (bottom to top), upward face fluxes, and signed/maximum volume residuals.
+  (struct HydroRichards (pressure f64-vec) (flux f64-vec) (balance f64) (local f64))
+
+  ;; Normalized column coordinates and injected pore volumes; oil is produced volume per column pore volume.
+  (struct HydroFlood (saturation f64) (shock f64) (speed f64) (breakthrough f64) (oil f64))
+
+  ;; A flux is positive upward even on the top face; a prescribed head is pressure head at that face.
+  (struct Column (soil HydroSoil) (dz f64) (dt f64) (lo-kind sym) (lo f64) (hi-kind sym) (hi f64) (tol f64))
+
+  ;; Exclude both infinities, as well as NaNs.
+  (defmacro fin (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Evaluate the operand once before taking its magnitude.
+  (defmacro abs (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; Evaluate the operand once before squaring.
+  (defmacro sq (x) `(let ((v# ,x)) (f64* v# v#)))
+
+  ;; Read packed vectors without generic arithmetic.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Reify a value already checked against the actual raw struct representation.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Soil fraction and conductivity ranges for the restricted retention law.
+  (def- soil-fields? ((tr f64) (ts f64) (alpha f64) (n f64) (ks f64)) -> bool
+    (and (fin tr) (fin ts) (fin alpha) (fin n) (fin ks)
+      (not (f64< tr 0.0)) (f64> ts tr) (not (f64> ts 1.0)) (f64> alpha 0.0) (f64> n 1.0) (f64> ks 0.0)))
+
+  ;; Construct an admissible van Genuchten-Mualem parameter set; m = 1 - 1/n.
+  (def hydro-soil ((tr f64) (ts f64) (alpha f64) (n f64) (ks f64)) -> (r/Result HydroSoil str)
+    (if (soil-fields? tr ts alpha n ks) (r/Ok (make-hydrosoil tr ts alpha n ks)) (r/Err "hydro: invalid soil")))
+
+  ;; The generated predicate requires the actual raw-f64 layout, not a vector with a copied tag.
+  (def- (soil? a) ((x a)) -> bool
+    (if (hydrosoil-p x)
+      (let (((s HydroSoil) (narrow x)))
+        (soil-fields? (hydrosoil-residual s) (hydrosoil-saturated s) (hydrosoil-alpha s) (hydrosoil-n s) (hydrosoil-ks s))) nil))
+
+  ;; Compensated log1p for x in [0,1]; this keeps conductivity finite near complete saturation.
+  (def- log1p ((x f64)) -> f64
+    (let ((y (f64+ 1.0 x))) (if (f64= y 1.0) x (f64* (m/log y) (f64/ x (f64- y 1.0))))))
+
+  ;; Cancellation-free 1-exp(-x) for small x, with a sixth-degree expansion.
+  (def- one-minus-exp ((x f64)) -> f64
+    (if (f64< x 0.001)
+      (f64* x (f64- 1.0 (f64* x (f64- 0.5 (f64* x (f64- 0.16666666666666666
+        (f64* x (f64- 0.041666666666666664 (f64* x (f64- 0.008333333333333333 (f64* x 0.001388888888888889)))))))))))
+      (f64- 1.0 (m/exp (f64- 0.0 x)))))
+
+  ;; Use stable log-space sigmoid terms when direct exponentiation would overflow or cancel.
+  (def- retention ((s HydroSoil) (psi f64)) -> (values f64 f64 f64)
+    (let ((ts (hydrosoil-saturated s)) (ks (hydrosoil-ks s)))
+      (if (not (f64< psi 0.0)) (values ts ks 0.0)
+        (let* ((p (f64- 0.0 psi)) (n (hydrosoil-n s)) (vgm (f64/ (f64- n 1.0) n))
+               (lp (m/log p)) (u (f64* n (f64+ (m/log (hydrosoil-alpha s)) lp)))
+               (z (log1p (m/exp (f64- 0.0 (abs u))))) (wet (if (f64> u 0.0) (f64+ u z) z))
+               (dry (if (f64< u 0.0) (f64- z u) z)) (lse (f64* (f64* -1.0 vgm) wet)) (se (m/exp lse))
+               (tr (hydrosoil-residual s)) (d (f64- ts tr))
+               (shape (one-minus-exp (f64* vgm dry)))
+               (k (f64* (f64* ks (f64sqrt se)) (sq shape)))
+               (c (f64* d (m/exp (f64- (f64+ (m/log (f64- n 1.0)) lse) (f64+ dry lp))))))
+          (values (f64+ tr (f64* d se)) k c)))))
+
+  ;; Evaluate the same retention and capacity law used by the mixed Richards solver.
+  (def (hydro-vg-mualem a) ((soil a) (psi f64)) -> (r/Result HydroRetention str)
+    (if (and (soil? soil) (fin psi))
+      (bind (theta k c) (retention (narrow soil) psi)
+        (if (and (fin theta) (fin k) (fin c)) (r/Ok (make-hydroretention theta k c)) (r/Err "hydro: nonfinite retention")))
+      (r/Err "hydro: invalid retention input")))
+
+  ;; Pack retention coefficients once per iterate; no extra evaluation in assembly or audit.
+  (def- properties ((s HydroSoil) (x f64-vec) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx= i (len x)) out
+      (bind (theta k c) (retention s (v x i))
+        (let ((p (fx* i 3)))
+          (properties s x (f64-vec-set (f64-vec-set (f64-vec-set out p theta) (fx+ p 1) k) (fx+ p 2) c) (fx+ i 1))))))
+
+  ;; Darcy flux and frozen conductance. Reordering the difference keeps exact hydrostatics for exact increments.
+  (def- face ((ka f64) (kb f64) (ha f64) (hb f64) (dz f64)) -> (values f64 f64)
+    (let ((g (f64/ (f64+ (f64* 0.5 ka) (f64* 0.5 kb)) dz)))
+      (values (f64* (f64* -1.0 g) (f64+ (f64- hb ha) dz)) g)))
+
+  ;; Boundary pressure is half a cell from its neighbor; a flux boundary has zero Jacobian contribution.
+  (def- exterior ((p Column) (x f64) (k f64) (lower bool)) -> (values f64 f64)
+    (let ((kind (if lower (column-lo-kind p) (column-hi-kind p))) (b (if lower (column-lo p) (column-hi p))))
+      (if (eq kind 'flux) (values b 0.0)
+        (bind (_theta kb _capacity) (retention (column-soil p) b)
+          (if lower (face kb k b x (f64* 0.5 (column-dz p))) (face k kb x b (f64* 0.5 (column-dz p))))))))
+
+  ;; Pack one flux and one conductance per face, shared by the adjacent cells.
+  (def- faces ((p Column) (x f64-vec) (prop f64-vec) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx> i (len x)) out
+      (bind (q g)
+        (cond ((fx= i 0) (exterior p (v x 0) (v prop 1) t))
+              ((fx= i (len x)) (exterior p (v x (fx- i 1)) (v prop (fx- (fx* i 3) 2)) nil))
+              (else (face (v prop (fx- (fx* i 3) 2)) (v prop (fx+ (fx* i 3) 1))
+                      (v x (fx- i 1)) (v x i) (column-dz p))))
+        (let ((off (fx* i 2))) (faces p x prop (f64-vec-set (f64-vec-set out off q) (fx+ off 1) g) (fx+ i 1))))))
+
+  ;; State the global balance in volume per unit plan area and enforce local cell balances separately.
+  (def- residual ((p Column) (base f64-vec) (prop f64-vec) (f f64-vec) (i i64) (n i64)
+                  (stored f64) (carry f64) (local f64)) -> (values f64 f64)
+    (if (fx= i n) (values (f64- stored (f64* (column-dt p) (f64- (v f 0) (v f (fx* n 2))))) local)
+      (let* ((t0 (fx* i 3)) (j (fx* i 2))
+             (dv (f64* (f64- (v prop t0) (v base t0)) (column-dz p)))
+             (v0 (abs (f64- dv (f64* (column-dt p) (f64- (v f j) (v f (fx+ j 2)))))))
+             (y (f64- dv carry)) (tot (f64+ stored y)))
+        (if (not (fin v0)) (values (f64/ 1.0 0.0) (f64/ 1.0 0.0))
+          (residual p base prop f (fx+ i 1) n tot (f64- (f64- tot stored) y) (if (f64> v0 local) v0 local))))))
+
+  ;; Thomas forward pass for C*dz/dt and the frozen face conductances of modified Picard.
+  (def- forward ((p Column) (base f64-vec) (prop f64-vec) (f f64-vec) (out !f64-vec)
+                 (i i64) (n i64) (last-g f64) (last-x f64)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let* ((j (fx* 2 i)) (k (fx* 3 i)) (g0 (v f (fx+ j 1))) (g1 (v f (fx+ j 3)))
+             (scale (f64/ (column-dz p) (column-dt p)))
+             (rhs (f64- (f64- (v f j) (v f (fx+ j 2))) (f64* scale (f64- (v prop k) (v base k)))))
+             (d (f64+ (f64+ (f64* scale (v prop (fx+ k 2))) g1) (f64* g0 (f64- 1.0 last-g))))
+             (x (f64/ (f64+ rhs (if (fx= i 0) 0.0 (f64* g0 last-x))) d))
+             (g (if (fx= (fx+ i 1) n) 0.0 (f64/ g1 d))))
+        (if (and (fin d) (f64> d 0.0) (fin x) (fin g))
+          (forward p base prop f (f64-vec-set (f64-vec-set out j g) (fx+ j 1) x) (fx+ i 1) n g x)
+          (r/Err "hydro: singular or nonfinite Richards Jacobian")))))
+
+  ;; Back-substitute the step and construct the next pressure iterate.
+  (def- reverse-step ((x f64-vec) (tri f64-vec) (out !f64-vec) (i i64) (last f64)) -> f64-vec
+    (if (fx< i 0) out
+      (let* ((k (fx* i 2)) (step (f64+ (v tri (fx+ k 1)) (f64* (v tri k) last))))
+        (reverse-step x tri (f64-vec-set out i (f64+ (v x i) step)) (fx- i 1) step))))
+
+  ;; Copy the physical face fluxes without retaining solver coefficients.
+  (def- fluxes ((f f64-vec) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx= i (len out)) out (fluxes f (f64-vec-set out i (v f (fx* i 2))) (fx+ i 1))))
+
+  ;; Never allow a nonfinite pressure lane to enter retention or escape in a successful result.
+  (def- finite-vector? ((x f64-vec) (i i64)) -> bool
+    (or (fx= i (len x)) (and (fin (v x i)) (finite-vector? x (fx+ i 1)))))
+
+  ;; Bounded modified Picard iteration, with independent checks on the converged nonlinear equations.
+  (def- picard ((p Column) (base f64-vec) (x f64-vec) (n i64) (left i64)) -> (r/Result HydroRichards str)
+    (if (not (finite-vector? x 0)) (r/Err "hydro: nonfinite pressure iterate")
+      (let* ((prop (properties (column-soil p) x (f64-vec-make (fx* n 3) 0.0) 0))
+             (nf (fx+ n 1)) (f (faces p x prop (f64-vec-make (fx* nf 2) 0.0) 0)))
+        (bind (err local) (residual p base prop f 0 n 0.0 0.0 0.0)
+          (cond ((not (and (fin err) (fin local))) (r/Err "hydro: nonfinite water balance"))
+                ((and (f64< (abs err) (column-tol p)) (f64< local (column-tol p)))
+                 (r/Ok (make-hydrorichards x (fluxes f (f64-vec-make nf 0.0) 0) err local)))
+                ((fx= left 0) (r/Err "hydro: Richards iteration did not converge"))
+                (else (match (forward p base prop f (f64-vec-make (fx* n 2) 0.0) 0 n 0.0 0.0)
+                        ((r/Err why) (r/Err why))
+                        ((r/Ok tri) (picard p base (reverse-step x tri (f64-vec-make n 0.0) (fx- n 1) 0.0) n (fx- left 1))))))))))
+
+  ;; Advance one implicit finite-volume step. Callers choose time steps and can retry with smaller dt after Err.
+  (def (hydro-richards-1d a b) ((initial f64-vec) (soil a) (dz f64) (dt f64) (lo-kind sym) (lo f64)
+                               (hi-kind sym) (hi f64) (tol f64) (limits b)) -> (r/Result HydroRichards str)
+    (bind (cap items iters) (h/hydro-budget limits)
+      (let ((n (len initial)))
+        (if (and (fx> n 0) (fx<= n items) (fx<= n (fx/ cap 3)) (fx< n (fx/ cap 2)) (soil? soil)
+              (fin dz) (f64> dz 0.0) (f64> (f64* 0.5 dz) 0.0) (fin dt) (f64> dt 0.0) (fin tol) (f64> tol 0.0)
+              (fin lo) (fin hi) (or (eq lo-kind 'flux) (eq lo-kind 'head)) (or (eq hi-kind 'flux) (eq hi-kind 'head))
+              (finite-vector? initial 0))
+          (let* (((s HydroSoil) (narrow soil)) (p (make-column s dz dt lo-kind lo hi-kind hi tol)))
+            (picard p (properties s initial (f64-vec-make (fx* n 3) 0.0) 0) initial n iters))
+          (r/Err "hydro: invalid column, boundary, or limits")))))
+
+  ;; Water and oil fractions and derivative with respect to effective water saturation.
+  (def- flow ((x f64) (ratio f64)) -> (values f64 f64 f64)
+    (let* ((y (f64- 1.0 x)) (a (sq x)) (b (f64* (f64* ratio y) y)) (d (f64+ a b)))
+      (values (f64/ a d) (f64/ b d) (f64* (f64* 2.0 (f64/ x d)) (f64/ (f64* ratio y) d)))))
+
+  ;; Subtract the symmetric saturation sum so the two residual endpoints have the same guard.
+  (def- mobile-width ((swc f64) (sor f64)) -> f64 (f64- 1.0 (f64+ swc sor)))
+
+  ;; The Corey model here uses unit relative-permeability endpoints and quadratic exponents.
+  (def- fluids? ((swc f64) (sor f64) (ratio f64)) -> bool
+    (and (fin swc) (fin sor) (fin ratio) (not (f64< swc 0.0)) (not (f64< sor 0.0))
+      (f64> (mobile-width swc sor) 0.0) (f64> ratio 0.0)))
+
+  ;; Evaluate water fractional flow and its physical derivative (per unit water saturation).
+  (def hydro-fractional-flow ((sw f64) (swc f64) (sor f64) (ratio f64)) -> (r/Result (pair f64 f64) str)
+    (if (and (fluids? swc sor ratio) (fin sw) (not (f64< sw swc)) (not (f64> sw (f64- 1.0 sor))))
+      (let* ((w (mobile-width swc sor)) (d0 (f64- sw swc))
+             (x (if (or (f64= sw (f64- 1.0 sor)) (f64> d0 w)) 1.0 (f64/ d0 w))))
+        (bind (fw _ d) (flow x ratio)
+          (let ((g (f64/ d w))) (if (and (fin fw) (fin g)) (r/Ok (cons fw g)) (r/Err "hydro: nonfinite fractional flow")))))
+      (r/Err "hydro: invalid saturation or viscosity ratio")))
+
+  ;; The rarefaction branch has decreasing characteristic speed from the shock state to the injection state.
+  (def- invert ((lo f64) (hi f64) (target f64) (ratio f64) (k i64)) -> f64
+    (let ((x (if (f64< lo (f64* 0.25 hi)) (f64* (f64sqrt lo) (f64sqrt hi)) (f64* 0.5 (f64+ lo hi)))))
+      (if (or (fx= k 0) (f64= x lo) (f64= x hi)) x
+        (bind (_water _oil g) (flow x ratio)
+          (if (f64> g target) (invert x hi target ratio (fx- k 1)) (invert lo x target ratio (fx- k 1)))))))
+
+  ;; Welge tangent has the closed form x_f=sqrt(ratio/(1+ratio)); below the front is connate water.
+  (def- flood-state ((x f64) (pv f64) (w f64) (xf f64) (front f64) (ratio f64)) -> f64
+    (cond ((f64= pv 0.0) 0.0)
+          ((f64= x 0.0) 1.0)
+          ((f64> x front) 0.0)
+          (else (f64+ 0.0 (invert xf 1.0 (f64* (f64/ x pv) w) ratio 64)))))
+
+  ;; Exact self-similar solution and oil recovery for constant-rate injection into a connate-water column.
+  (def hydro-buckley-leverett ((x f64) (pv f64) (swc f64) (sor f64) (ratio f64)) -> (r/Result HydroFlood str)
+    (if (and (fluids? swc sor ratio) (fin x) (fin pv) (not (f64< x 0.0)) (not (f64> x 1.0)) (not (f64< pv 0.0)))
+      (let* ((w (mobile-width swc sor)) (xf (if (f64> ratio 1.0) (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64/ 1.0 ratio))))
+                                               (f64sqrt (f64/ ratio (f64+ 1.0 ratio)))))
+             (shock (f64+ swc (f64* w xf))))
+        (bind (fw _oil _grad) (flow xf ratio)
+          (let* ((speed (f64/ fw (f64* w xf))) (front (f64* pv speed)) (b (f64/ 1.0 speed))
+                 (sat (f64+ swc (f64* w (flood-state x pv w xf front ratio))))
+                 (prod (flood-state 1.0 pv w xf front ratio)))
+            (bind (_water fo _grad) (flow prod ratio)
+              (let ((oil (if (f64< pv b) pv (f64+ (f64* w prod) (f64* pv fo)))))
+                (if (and (fin speed) (f64> speed 0.0) (fin b) (fin sat) (fin oil) (f64> xf 0.0) (f64< xf 1.0))
+                  (r/Ok (make-hydroflood sat shock speed b oil)) (r/Err "hydro: unresolved flood scaling")))))))
+      (r/Err "hydro: invalid flood input"))))
