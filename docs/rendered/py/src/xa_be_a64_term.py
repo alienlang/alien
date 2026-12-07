@@ -2389,9 +2389,10 @@ def xa_be_a64_emit_fused_cmp_select(m, ins0, air_fn, ctx, st):
     st1 = tail(cres)
     return xa_be_a64_emit_select_csel(dg, eff_cc, kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
 
-# Match 64-bit `l.shr` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
+# Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
 def xa_be_a64_match_ubfx(ins0, ins1, use_cnt_m, loc_map, vmap, fr):
-    if (not (al_equal(str(xa_air_inst_op(ins0)), "l.shr") and al_equal(str(xa_air_inst_op(ins1)), "l.and"))):
+    if (not (al_truthy((lambda o0: (al_equal(o0, "l.shr") or al_equal(o0, "l.sar")))(str(xa_air_inst_op(ins0)))) and
+        al_equal(str(xa_air_inst_op(ins1)), "l.and"))):
         return None
     else:
         d0s = xa_air_inst_dsts(ins0)
@@ -2863,7 +2864,7 @@ def xa_be_a64_lower_blk_insts_fuse(insts, i, n, bstart, air_fn, ctx, st, ins, op
                     return xa_be_a64_lower_blk_insts_op(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st1, ins1, op1, c01)
             elif (al_num_eq(c20, 115) and
                 al_num_eq(c21, 97) and
-                al_equal(op0, "l.shr") and
+                (al_equal(op0, "l.shr") or al_equal(op0, "l.sar")) and
                 al_equal(op1, "l.and")):
                 ub_m = xa_be_a64_match_ubfx(ins, ins1, use_cnt_m, loc_map, vmap, fr)
                 if (not (ub_m is None)):

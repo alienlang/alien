@@ -1,7 +1,8 @@
-;;; examples/alienpic/playground/warehouse_wasm.aln -- Browser wasm32-web AlienDW OLAP Warehouse Engine
-;;; Runs real pure AlienDW (ALNDW1 DEFLATE stripes under TrustUntrusted, pre-optimization AST join policy,
-;;; pre-execution DwPlan cardinality/projection/sort/GROUP BY byte guards, direct DwColChunk vectorized
-;;; summaries & leak-free ML feature extraction, and incremental 512 KiB JSON result serialization).
+;;; examples/alienpic/playground/warehouse_wasm.aln -- Browser wasm32-web AlienDW Wave 7 AlienQL Engine
+;;; Runs real pure AlienDW (ALNDW1 DEFLATE stripes under TrustUntrusted, pre-optimization AlienQL join
+;;; policy, pre-execution DwPlan cardinality/projection/sort/GROUP BY byte guards, Wave 7 vectorized
+;;; aql_exec_vec execution, render-only exp.dw.sql_render SQL export, direct DwColChunk summaries &
+;;; leak-free ML feature extraction, and incremental 512 KiB JSON result serialization).
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alienpic_warehouse.wasm
 
 (import result :as res)
@@ -11,9 +12,9 @@
 (import exp.dw.column :as dwc)
 (import exp.dw.format :as dwf)
 (import exp.dw.plan :as dwp)
-(import exp.dw.sql_parser :as sp)
-(import exp.dw.sql_bridge :as sqlb)
-(import exp.dw.ref_eval :as re)
+(import exp.dw.aql :as aql)
+(import exp.dw.aql_exec_vec :as av)
+(import exp.dw.sql_render :as dwsr)
 (import exp.ml.math_pure :as mp)
 (import wh_schema :as whs)
 (import wh_guard :as whg)
@@ -457,55 +458,146 @@
                 ",\"rows\":" (str (dwc/dwstripe-rows (cdr pr))) "}")
            out-buf out-cap))))))
 
-;; Execute one bounded AlienDW SQL query (parse -> AST join guard -> bind -> DwPlan guard -> ref_eval -> bounded JSON).
-(def wh-query-sql ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+;; Convert a list of DwVal bind params to a list of display strings.
+(def- dwvals-str-list ((vs (list dws/DwVal)) (acc (list str))) -> (list str)
+  (if (null vs) (reverse acc) (dwvals-str-list (cdr vs) (cons (s-dwval-str (car vs)) acc))))
+
+;; Format one DwVal as plain display string.
+(def- s-dwval-str ((v dws/DwVal)) -> str
+  (dws/dw-val-to-str v))
+
+;; Extract lowercase atom text from an SAtom only (strictly excludes string literals for keywords/verbs).
+(def- sx-head-lc ((x aql/AqlSexp)) -> str
+  (match x
+    ((aql/SAtom s) (string-downcase s))
+    (_ "")))
+
+;; Parse optional external SQL dialect for (render-sql ...).
+(def- parse-dw-dialect ((x aql/AqlSexp)) -> (? dwsr/SqlDialect)
+  (let ((w (sx-head-lc x)))
+    (cond
+      ((or (equal w ":postgres") (equal w "postgres")) (dwsr/DialectPostgres))
+      ((or (equal w ":duckdb") (equal w "duckdb")) (dwsr/DialectDuckDb))
+      ((or (equal w ":sqlite") (equal w "sqlite")) (dwsr/DialectSqlite))
+      (t nil))))
+
+;; Render best-effort export-only SQL + params + EXPLAIN for an optimized DwPlan.
+(def- render-plan-export ((d dwsr/SqlDialect) (tables (map str dwc/DwTable)) (plan dwp/DwPlan)) -> (vec any)
+  (let ((expl (dwsr/dw-render-explain plan)))
+    (match (dwsr/dw-render-query d tables plan)
+      ((res/Err _) (vec "" nil expl))
+      ((res/Ok rs) (vec (dwsr/renderedsql-sql rs) (dwvals-str-list (dwsr/renderedsql-params rs) nil) expl)))))
+
+;; Run one validated (query ...) AqlSexp against catalog (execute vectorized or render-only SQL export).
+(def- run-wh-query-sexp ((tables (map str dwc/DwTable)) (qsx aql/AqlSexp)
+                         (dialect dwsr/SqlDialect) (render-only bool)) -> str
+  (match (whg/guard-aql-sexp qsx)
+    ((res/Err msg) (err-json msg))
+    ((res/Ok _)
+      (match (aql/dw-aql-bind-sexp tables qsx)
+        ((res/Err e) (err-json (dws/dw-err-msg e)))
+        ((res/Ok bound)
+          (let ((plan (aql/dwaqlbound-plan bound))
+                (cnms (aql/dwaqlbound-col-names bound)))
+            (match (whg/guard-dw-plan tables plan)
+              ((res/Err msg) (err-json msg))
+              ((res/Ok _)
+                (let* ((rv (render-plan-export dialect tables plan))
+                       (rsql (at rv 0))
+                       (rparams (at rv 1))
+                       (rexpl (at rv 2))
+                       (rp-js (strs-json rparams t (strbuf-push-str! (strbuf-new 64) "["))))
+                  (if render-only
+                    (cat "{\"ok\":true,\"cols\":[\"rendered_sql\",\"explain\"],\"rows\":[["
+                         (json/quote-str rsql) "," (json/quote-str rexpl)
+                         "]],\"total_rows\":1,\"truncated\":false,\"rendered_sql\":" (json/quote-str rsql)
+                         ",\"rendered_params\":" rp-js ",\"explain\":" (json/quote-str rexpl) "}")
+                    (let ((cfg (dws/make-dwexecconfig 65536 67108864 2000000 100000 1337 nil nil 1)))
+                      (match (av/dw-vec-eval-plan cfg tables plan)
+                        ((res/Err e) (err-json (dws/dw-err-msg e)))
+                        ((res/Ok rows)
+                          (let* ((tot (len rows))
+                                 (cols
+                                   (cond
+                                     ((fx> (pvec-len cnms) 0)
+                                      (pvec-str-to-list cnms 0 (pvec-len cnms) nil))
+                                     ((null rows) nil)
+                                     (t
+                                      (fallback-cols 0 (pvec-len (car rows)) nil))))
+                                 (rpr (rows-to-json-bounded rows 0 (max-json-rows-bytes)
+                                        (strbuf-push-str! (strbuf-new 256) "["))))
+                            (cat "{\"ok\":true,\"cols\":"
+                                 (strs-json cols t (strbuf-push-str! (strbuf-new 64) "["))
+                                 ",\"rows\":" (car rpr)
+                                 ",\"total_rows\":" (str tot)
+                                 ",\"truncated\":" (if (cdr rpr) "true" "false")
+                                 ",\"rendered_sql\":" (json/quote-str rsql)
+                                 ",\"rendered_params\":" rp-js
+                                 ",\"explain\":" (json/quote-str rexpl) "}")))))))))))))))
+
+;; Execute one bounded AlienDW AlienQL query: (query ...), (render-sql ...), (explain ...), or (tables).
+(def wh-query-aql ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
     (let* ((raw (ffi-read-str in-ptr in-len))
            (pr (json/parse-unique raw)))
       (if (or (not (car pr)) (not (mapp (cdr pr))))
-        (write-out (err-json "wh_query_sql: invalid request JSON") out-buf out-cap)
+        (write-out (err-json "wh_query_aql: invalid request JSON") out-buf out-cap)
         (let* ((obj (cdr pr))
-               (sql (json/json-get-str obj "sql" "")))
+               (qstr (json/json-get-str obj "aql" "")))
           (cond
-            ((or (fx= (len sql) 0) (fx> (len sql) (whg/WH-MAX-SQL-BYTES)))
-             (write-out (err-json "wh_guard: SQL text must be 1..16384 bytes") out-buf out-cap))
+            ((or (fx= (len qstr) 0) (fx> (len qstr) (whg/WH-MAX-AQL-BYTES)))
+             (write-out (err-json "wh_guard: AlienQL text must be 1..16384 bytes") out-buf out-cap))
             (t
-             (match (sp/dw-sql-parse sql)
-               ((res/Err e) (write-out (err-json (dws/dw-err-msg e)) out-buf out-cap))
-               ((res/Ok ast)
-                 (match (whg/guard-sql-ast ast)
-                   ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
-                   ((res/Ok _)
-                     (match (load-catalog obj)
-                       ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
-                       ((res/Ok tables)
-                         (match (sqlb/dw-sql-bind-plan tables ast)
-                           ((res/Err e) (write-out (err-json (dws/dw-err-msg e)) out-buf out-cap))
-                           ((res/Ok plan)
-                             (match (whg/guard-dw-plan tables plan)
-                               ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
-                               ((res/Ok _)
-                                 (let ((cfg (dws/make-dwexecconfig 65536 67108864 2000000 100000 1337 nil nil 1)))
-                                   (match (re/dw-ref-eval-plan cfg tables plan)
-                                     ((res/Err e) (write-out (err-json (dws/dw-err-msg e)) out-buf out-cap))
-                                     ((res/Ok rows)
-                                       (let* ((tot (len rows))
-                                              (c0 (plan-col-names plan))
-                                              (cols
-                                                (cond
-                                                  ((not (null c0)) c0)
-                                                  ((null rows) nil)
-                                                  (t
-                                                   (fallback-cols 0 (pvec-len (car rows)) nil))))
-                                              (rpr (rows-to-json-bounded rows 0 (max-json-rows-bytes)
-                                                     (strbuf-push-str! (strbuf-new 256) "[")))
-                                              (out (cat "{\"ok\":true,\"cols\":"
-                                                        (strs-json cols t (strbuf-push-str! (strbuf-new 64) "["))
-                                                        ",\"rows\":" (car rpr)
-                                                        ",\"total_rows\":" (str tot)
-                                                        ",\"truncated\":" (if (cdr rpr) "true" "false") "}")))
-                                         (write-out out out-buf out-cap))))))))))))))))))))))
+             (match (aql/dw-aql-parse-sexp qstr)
+               ((res/Err _)
+                (write-out
+                  (err-json "wh_guard: AlienDW executes AlienQL (AQL) only (SQL execution removed); use (query :from engagement_events ...)")
+                  out-buf out-cap))
+               ((res/Ok sx)
+                (match sx
+                  ((aql/SList xs)
+                   (if (null xs)
+                     (write-out (err-json "wh_guard: empty AlienQL form") out-buf out-cap)
+                     (let ((head (sx-head-lc (car xs)))
+                           (args (cdr xs)))
+                       (match (load-catalog obj)
+                         ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+                         ((res/Ok tables)
+                          (cond
+                            ((equal head "tables")
+                             (let* ((u-n (if (has tables "users_dim") (dwc/dwtable-total-rows (get tables "users_dim")) 0))
+                                    (a-n (if (has tables "account_events") (dwc/dwtable-total-rows (get tables "account_events")) 0))
+                                    (e-n (if (has tables "engagement_events") (dwc/dwtable-total-rows (get tables "engagement_events")) 0)))
+                               (write-out
+                                 (cat "{\"ok\":true,\"cols\":[\"table\",\"rows\"],\"rows\":[[\"users_dim\"," (str u-n)
+                                      "],[\"account_events\"," (str a-n) "],[\"engagement_events\"," (str e-n)
+                                      "]],\"total_rows\":3,\"truncated\":false,\"rendered_sql\":\"\",\"rendered_params\":[],\"explain\":\"\"}")
+                                 out-buf out-cap)))
+                            ((equal head "query")
+                             (write-out (run-wh-query-sexp tables sx (dwsr/DialectDuckDb) nil) out-buf out-cap))
+                            ((equal head "render-sql")
+                             (cond
+                               ((fx= (len args) 1)
+                                (write-out (run-wh-query-sexp tables (car args) (dwsr/DialectDuckDb) t) out-buf out-cap))
+                               ((fx= (len args) 2)
+                                (let ((d (parse-dw-dialect (car args))))
+                                  (if (null d)
+                                    (write-out (err-json "wh_query_aql: dialect must be :postgres, :duckdb, or :sqlite") out-buf out-cap)
+                                    (write-out (run-wh-query-sexp tables (car (cdr args)) d t) out-buf out-cap))))
+                               (t (write-out (err-json "wh_query_aql: render-sql expects (render-sql [:duckdb|:postgres|:sqlite] (query ...))") out-buf out-cap))))
+                            ((equal head "explain")
+                             (if (not (fx= (len args) 1))
+                               (write-out (err-json "wh_query_aql: explain expects (explain (query ...))") out-buf out-cap)
+                               (write-out (run-wh-query-sexp tables (car args) (dwsr/DialectDuckDb) t) out-buf out-cap)))
+                            (t
+                             (write-out
+                               (err-json (cat "wh_guard: AlienDW executes AlienQL (AQL) only; unsupported form (" head " ...)"))
+                               out-buf out-cap))))))))
+                  (_
+                   (write-out
+                     (err-json "wh_guard: AlienDW executes AlienQL (AQL) only (SQL execution removed); use (query :from engagement_events ...)")
+                     out-buf out-cap))))))))))))
 
 ;; Run direct vectorized DwColChunk summary over loaded Warehouse stripes (zero row materialization).
 (def wh-summary-fast ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -648,7 +740,7 @@
 (export-c "wh_validate_import" wh-validate-import
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
-(export-c "wh_query_sql" wh-query-sql
+(export-c "wh_query_aql" wh-query-aql
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "wh_summary_fast" wh-summary-fast

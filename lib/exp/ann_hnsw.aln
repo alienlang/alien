@@ -1560,54 +1560,55 @@
              (if (fx> l 0) (fx= o cur) (fx= o -1))
              (check-levels-uoff lvls uoff (fx+ i 1) n maxl (fx+ cur l) want-us)))))
 
-  ;; True iff candidate v already appears in g[base..base+j).
-  (def- dup-neighbor? ((g i32-vec) (base i64) (j i64) (v i64)) -> bool
-    (cond
-      ((fx<= j 0) nil)
-      ((fx= (i32-vec-ref g (fx+ base (fx- j 1))) v) t)
-      (t (dup-neighbor? g base (fx- j 1) v))))
-
   ;; Verifies all unused padding slots g[base+j .. base+max-deg) are zero.
   (def- check-adj-pad ((g i32-vec) (base i64) (j i64) (max-deg i64)) -> bool
     (or (fx>= j max-deg)
         (and (fx= (i32-vec-ref g (fx+ base j)) 0)
              (check-adj-pad g base (fx+ j 1) max-deg))))
 
-  ;; Validates cnt neighbor ids at layer l: in [0, n), v != u, levels[v] >= l, no duplicates.
+  ;; Validates cnt neighbor ids at layer l (in [0, n), v != u, levels[v] >= l) and rejects duplicates in O(1)
+  ;; each by stamping st[v] with the block's unique generation gen; a failure sets the flag lane st[n].
   (def- check-adj-ids ((g i32-vec) (lvls i32-vec) (base i64) (j i64) (cnt i64)
-                       (u i64) (n i64) (layer i64)) -> bool
+                       (u i64) (n i64) (layer i64) (gen i64) (st !i32-vec)) -> !i32-vec
     (if (fx>= j cnt)
-      t
+      st
       (let ((v (i32-vec-ref g (fx+ base j))))
-        (and (fx>= v 0) (fx< v n) (not (fx= v u))
-             (fx>= (i32-vec-ref lvls v) layer)
-             (not (dup-neighbor? g base j v))
-             (check-adj-ids g lvls base (fx+ j 1) cnt u n layer)))))
+        (if (and (fx>= v 0) (fx< v n) (not (fx= v u))
+                 (fx>= (i32-vec-ref lvls v) layer)
+                 (not (fx= (i32-vec-ref st v) gen)))
+          (check-adj-ids g lvls base (fx+ j 1) cnt u n layer gen (i32-vec-set st v gen))
+          (i32-vec-set st n 1)))))
 
   ;; Validates one adjacency block g[blk..blk+max-deg] at layer l including zeroed trailing padding slots.
   (def- check-adj-block ((g i32-vec) (lvls i32-vec) (blk i64) (u i64) (n i64)
-                         (max-deg i64) (layer i64)) -> bool
+                         (max-deg i64) (layer i64) (gen i64) (st !i32-vec)) -> !i32-vec
     (let ((cnt (i32-vec-ref g blk)))
-      (and (fx>= cnt 0) (fx<= cnt max-deg)
-           (check-adj-ids g lvls (fx+ blk 1) 0 cnt u n layer)
-           (check-adj-pad g (fx+ blk 1) cnt max-deg))))
+      (if (and (fx>= cnt 0) (fx<= cnt max-deg) (check-adj-pad g (fx+ blk 1) cnt max-deg))
+        (check-adj-ids g lvls (fx+ blk 1) 0 cnt u n layer gen st)
+        (i32-vec-set st n 1))))
 
-  ;; Validates all upper-layer adjacency blocks of node u (layers 1..ulvl), enforcing levels[v] >= l and zero padding.
+  ;; Validates all upper-layer adjacency blocks of node u (layers 1..ulvl); each block's generation is
+  ;; n + its upper slot index + 1, distinct from every layer-0 generation u + 1.
   (def- check-node-upper ((g i32-vec) (lvls i32-vec) (n i64) (b0 i64) (bu i64) (uoff i32-vec)
-                          (u i64) (l i64) (ulvl i64) (m i64)) -> bool
-    (if (fx> l ulvl)
-      t
-      (and (check-adj-block g lvls (graph-blk n b0 bu uoff u l) u n m l)
-           (check-node-upper g lvls n b0 bu uoff u (fx+ l 1) ulvl m))))
+                          (u i64) (l i64) (ulvl i64) (m i64) (st !i32-vec)) -> !i32-vec
+    (if (or (fx> l ulvl) (not (fx= (i32-vec-ref st n) 0)))
+      st
+      (let ((gen (fx+ (fx+ n 1) (fx+ (i32-vec-ref uoff u) (fx- l 1)))))
+        (check-node-upper g lvls n b0 bu uoff u (fx+ l 1) ulvl m
+          (check-adj-block g lvls (graph-blk n b0 bu uoff u l) u n m l gen st)))))
 
-  ;; Validates layer-0 and upper-layer adjacency blocks for all nodes [u..n).
+  ;; Validates layer-0 and upper-layer adjacency blocks for all nodes [u..n), stopping at the first failure.
   (def- check-all-graph ((g i32-vec) (lvls i32-vec) (uoff i32-vec) (u i64) (n i64)
-                         (b0 i64) (bu i64) (m i64) (m0 i64)) -> bool
-    (if (fx>= u n)
-      t
-      (and (check-adj-block g lvls (fx* u b0) u n m0 0)
-           (check-node-upper g lvls n b0 bu uoff u 1 (i32-vec-ref lvls u) m)
-           (check-all-graph g lvls uoff (fx+ u 1) n b0 bu m m0))))
+                         (b0 i64) (bu i64) (m i64) (m0 i64) (st !i32-vec)) -> !i32-vec
+    (if (or (fx>= u n) (not (fx= (i32-vec-ref st n) 0)))
+      st
+      (let* (((s1 !i32-vec) (check-adj-block g lvls (fx* u b0) u n m0 0 (fx+ u 1) st)))
+        (check-all-graph g lvls uoff (fx+ u 1) n b0 bu m m0
+          (check-node-upper g lvls n b0 bu uoff u 1 (i32-vec-ref lvls u) m s1)))))
+
+  ;; True iff the whole graph is valid; one n+1 lane stamp array keeps duplicate detection linear in edges.
+  (def- graph-valid? ((g i32-vec) (lvls i32-vec) (uoff i32-vec) (n i64) (b0 i64) (bu i64) (m i64) (m0 i64)) -> bool
+    (fx= (i32-vec-ref (check-all-graph g lvls uoff 0 n b0 bu m m0 (i32-vec-make (fx+ n 1) 0)) n) 0))
 
   ;; Validates decoded vectors and norms2, rebuilding the padded augmented slab with norm lane at dim.
   (def- rebuild-decoded-slab ((smc i64) (vecs f32-vec) (norms2 f64-vec) (i i64) (n i64)
@@ -1622,7 +1623,9 @@
           ((or (f64> sq 1.0e34) (and (fx= smc 0) (f64> n2 1.0e34)))
            (res/Err "hnsw: vector norm out of f32 range in encoded index"))
           (t
-           (let* ((nlane (if (fx= smc 0) sq 0.0))
+           ;; The encoder stores exactly the norm the builder wrote into the lane; recomputing it from the
+           ;; rounded centered rows changed lanes, so decoded indexes searched differently.
+           (let* ((nlane (if (fx= smc 0) n2 0.0))
                   ((slab1 !f32-vec) (copy-row-scaled! vecs (fx* i d) slab (fx* i stride) 0 d 1.0 nlane)))
              (rebuild-decoded-slab smc vecs norms2 (fx+ i 1) n d stride slab1)))))))
 
@@ -1736,7 +1739,7 @@
                  (res/Err "hnsw: inconsistent levels or upper-layer offsets"))
                 ((and (fx> n 0) (not (fx= (i32-vec-ref lvls ep) maxl)))
                  (res/Err "hnsw: entry-point level disagrees with max-layer"))
-                ((not (check-all-graph graph lvls uoff 0 n b0 bu m m0))
+                ((not (graph-valid? graph lvls uoff n b0 bu m m0))
                  (res/Err "hnsw: corrupt graph adjacency (OOB, self-loop, level mismatch, dup, or non-zero padding)"))
                 (t
                  (match (rebuild-decoded-slab smc vecs norms2 0 n d stride (f32-vec-make (fx* n stride) 0.0))

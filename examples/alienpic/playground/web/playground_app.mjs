@@ -755,7 +755,7 @@ export async function bootPlayground() {
   function renderTableInto(target, parsed) {
     target.replaceChildren();
     if (!parsed.ok) {
-      target.append(mkEl(doc, "div", "", `SQL error: ${parsed.error}`));
+      target.append(mkEl(doc, "div", "", `AlienQL error: ${parsed.error}`));
       return;
     }
     const tbl = mkEl(doc, "table", "pg-sql-table");
@@ -771,6 +771,18 @@ export async function bootPlayground() {
     }
     tbl.append(thead, tbody);
     target.append(tbl);
+    if (parsed.rendered_sql) {
+      const det = mkEl(doc, "details", "pg-sql-export");
+      det.append(mkEl(doc, "summary", "", "Rendered SQL (Export Only via sql_render)"));
+      det.append(mkEl(doc, "pre", "pg-sql-export-code", parsed.rendered_sql));
+      const parts = [];
+      if (Array.isArray(parsed.rendered_params) && parsed.rendered_params.length > 0) {
+        parts.push(`params=[${parsed.rendered_params.join(", ")}]`);
+      }
+      if (parsed.explain) parts.push(`plan: ${parsed.explain.replace(/\n/g, " -> ")}`);
+      if (parts.length > 0) det.append(mkEl(doc, "div", "pg-sql-export-meta", parts.join(" · ")));
+      target.append(det);
+    }
   }
 
   function renderDbCards(stats) {
@@ -858,7 +870,8 @@ export async function bootPlayground() {
       "/apps/alienpic/ui.aln": presets.default.ui,
       "/apps/alienpic/backend.aln": presets.default.backend,
       "/apps/alienpic/model.aln": presets.default.ml,
-      "/apps/alienpic/sql/warehouse.sql": presets.default.wh,
+      "/apps/alienpic/aql/console.aql": presets.default.aql,
+      "/apps/alienpic/aql/warehouse.aql": presets.default.wh,
       "/data/packs/manifest.json": packsManifestText,
     },
     onStateChange: (snap) => osUi?.refresh(snap),
@@ -956,7 +969,7 @@ export async function bootPlayground() {
   const files = {
     ui: presets.default.ui,
     backend: presets.default.backend,
-    sql: presets.default.sql,
+    aql: presets.default.aql,
     wh: presets.default.wh,
     ml: presets.default.ml,
   };
@@ -1108,32 +1121,33 @@ export async function bootPlayground() {
         await refreshSsr(lastSsrPostId);
         setStatus("ok", `Applied backend.aln live (${chk.routes} custom routes, like_step=+${chk.like_step})`,
           `${chk.ms.toFixed(1)} ms · sort=${chk.default_sort} · ml=${mlRankMode}`);
-      } else if (tab === "sql") {
-        setStatus("busy", "Running OLTP SQL on AlienDB Wasm...");
-        const r = await engine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: source.trim() }) });
+      } else if (tab === "aql") {
+        setStatus("busy", "Running OLTP AlienQL (AQL) on AlienDB Wasm...");
+        if (!framed) osHost.vfsWrite("workbench", "/apps/alienpic/aql/console.aql", source);
+        const r = await engine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: source.trim() }) });
         const parsed = JSON.parse(r.body);
         switchInsp("db");
         renderTableInto(sqlOut, parsed);
         if (!parsed.ok) {
-          setStatus("err", `SQL error: ${parsed.error}`, `${r.ms.toFixed(1)} ms`);
+          setStatus("err", `AlienQL error: ${parsed.error}`, `${r.ms.toFixed(1)} ms`);
           return;
         }
         if (r.sseEvent) await host?.pushFeedToVm?.();
-        setStatus("ok", `AlienDB SQL OK (${parsed.affected} row(s), tx=#${r.txId})`, `${r.ms.toFixed(1)} ms`);
+        setStatus("ok", `AlienDB AlienQL OK (${parsed.affected} row(s), tx=#${r.txId})`, `${r.ms.toFixed(1)} ms`);
       } else if (tab === "wh") {
         if (!whReady) { setStatus("busy", "Warehouse Worker still booting..."); return; }
-        setStatus("busy", "Running SQL-99 on AlienDW Worker (5 s watchdog)...");
+        setStatus("busy", "Running Wave 7 AlienQL on AlienDW Worker (5 s watchdog)...");
         switchInsp("wh");
         try {
-          // Running read-only Warehouse SQL succeeds even if o_vfs W is revoked; VFS save is best-effort for query buffer
-          if (!framed) osHost.vfsWrite("workbench", "/apps/alienpic/sql/warehouse.sql", source);
-          const res = await whClient.querySql(source.trim());
+          // Running read-only Warehouse AlienQL succeeds even if o_vfs W is revoked; VFS save is best-effort for query buffer
+          if (!framed) osHost.vfsWrite("workbench", "/apps/alienpic/aql/warehouse.aql", source);
+          const res = await whClient.queryAql(source.trim());
           renderTableInto(whOut, res);
           if (!res.ok) {
-            setStatus("err", `Warehouse SQL error: ${res.error}`, `${(res.ms || 0).toFixed(1)} ms`);
+            setStatus("err", `Warehouse AlienQL error: ${res.error}`, `${(res.ms || 0).toFixed(1)} ms`);
             return;
           }
-          setStatus("ok", `AlienDW SQL-99 OK (${(res.rows || []).length} rows)`, `${(res.ms || 0).toFixed(1)} ms`);
+          setStatus("ok", `AlienDW AlienQL OK (${(res.rows || []).length} rows)`, `${(res.ms || 0).toFixed(1)} ms`);
         } catch (e) {
           setStatus("err", `Warehouse query failed: ${e?.message || e}`);
         }
@@ -1202,11 +1216,11 @@ export async function bootPlayground() {
     files[activeTab] = editor.getValue();
     activeTab = tab;
     if (tab === "ui" || tab === "backend") activeStack = "web";
-    else if (tab === "sql") activeStack = "db";
+    else if (tab === "aql") activeStack = "db";
     else if (tab === "wh") activeStack = "warehouse";
     else if (tab === "ml") activeStack = "ml";
     syncSubtabVisibility();
-    editor.setValue(files[tab], (tab === "sql" || tab === "wh") ? "sql" : "aln");
+    editor.setValue(files[tab], "aln");
   }
 
   function switchInsp(name) {
@@ -1222,7 +1236,7 @@ export async function bootPlayground() {
     b.addEventListener("click", () => {
       const s = b.dataset.stack;
       if (s === "web") switchTab(activeTab === "backend" ? "backend" : "ui");
-      else if (s === "db") { switchTab("sql"); switchInsp("db"); }
+      else if (s === "db") { switchTab("aql"); switchInsp("db"); }
       else if (s === "warehouse") { switchTab("wh"); switchInsp("wh"); }
       else if (s === "ml") { switchTab("ml"); switchInsp("ml"); }
     });
@@ -1235,20 +1249,20 @@ export async function bootPlayground() {
   }
   for (const b of doc.querySelectorAll("[data-db-preset]")) {
     b.addEventListener("click", () => {
-      const sql = DB_PRESETS[b.dataset.dbPreset];
-      if (!sql) return;
-      switchTab("sql");
-      editor.setValue(sql, "sql");
-      applyActiveTab(sql);
+      const aql = DB_PRESETS[b.dataset.dbPreset];
+      if (!aql) return;
+      switchTab("aql");
+      editor.setValue(aql, "aln");
+      applyActiveTab(aql);
     });
   }
   for (const b of doc.querySelectorAll("[data-wh-preset]")) {
     b.addEventListener("click", () => {
-      const sql = WAREHOUSE_PRESETS[b.dataset.whPreset];
-      if (!sql) return;
+      const aql = WAREHOUSE_PRESETS[b.dataset.whPreset];
+      if (!aql) return;
       switchTab("wh");
-      editor.setValue(sql, "sql");
-      applyActiveTab(sql);
+      editor.setValue(aql, "aln");
+      applyActiveTab(aql);
     });
   }
 
@@ -1536,16 +1550,16 @@ export async function bootPlayground() {
       await host?.pushFeedToVm?.(q);
       appendAiMsg(`Executed read-only tool: ${validated.summary}`);
     } else if (a === "query_warehouse_preset") {
-      const sql = WAREHOUSE_PRESETS[args.preset] || WAREHOUSE_PRESETS.funnel;
+      const aql = WAREHOUSE_PRESETS[args.preset] || WAREHOUSE_PRESETS.funnel;
       switchTab("wh");
-      editor.setValue(sql, "sql");
-      await applyActiveTab(sql);
+      editor.setValue(aql, "aln");
+      await applyActiveTab(aql);
       appendAiMsg(`Executed read-only tool: ${validated.summary}`);
     } else if (a === "query_db_preset") {
-      const sql = DB_PRESETS[args.preset] || DB_PRESETS.summary;
-      switchTab("sql");
-      editor.setValue(sql, "sql");
-      await applyActiveTab(sql);
+      const aql = DB_PRESETS[args.preset] || DB_PRESETS.summary;
+      switchTab("aql");
+      editor.setValue(aql, "aln");
+      await applyActiveTab(aql);
       appendAiMsg(`Executed read-only tool: ${validated.summary}`);
     } else if (a === "inspect_ml") {
       switchTab("ml");
@@ -1670,7 +1684,7 @@ export async function bootPlayground() {
   doc.getElementById("pg-run-btn").addEventListener("click", () => applyActiveTab(editor.getValue()));
   doc.getElementById("pg-revert-tab-btn").addEventListener("click", () => {
     files[activeTab] = presets.default[activeTab];
-    editor.setValue(files[activeTab], (activeTab === "sql" || activeTab === "wh") ? "sql" : "aln");
+    editor.setValue(files[activeTab], "aln");
     applyActiveTab(files[activeTab]);
   });
   doc.getElementById("pg-reset-db-btn").addEventListener("click", async () => {
@@ -1725,7 +1739,7 @@ export async function bootPlayground() {
     if (!p) return;
     files.ui = p.ui;
     files.backend = p.backend;
-    files.sql = p.sql;
+    files.aql = p.aql;
     files.wh = p.wh;
     files.ml = p.ml;
     engine.setBackendSrc(files.backend);
@@ -1831,7 +1845,8 @@ export async function bootPlayground() {
       if (vfsPath === "/apps/alienpic/ui.aln") { files.ui = r.content; switchTab("ui"); }
       else if (vfsPath === "/apps/alienpic/backend.aln") { files.backend = r.content; switchTab("backend"); }
       else if (vfsPath === "/apps/alienpic/model.aln") { files.ml = r.content; switchTab("ml"); }
-      else if (vfsPath === "/apps/alienpic/sql/warehouse.sql") { files.wh = r.content; switchTab("wh"); }
+      else if (vfsPath === "/apps/alienpic/aql/console.aql") { files.aql = r.content; switchTab("aql"); }
+      else if (vfsPath === "/apps/alienpic/aql/warehouse.aql") { files.wh = r.content; switchTab("wh"); }
       setStatus("ok", `Opened ${vfsPath} from AlienOS canonical VFS`);
     },
     onCrashDomain: (dom) => handleCrashDomain(dom),

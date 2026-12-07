@@ -1,0 +1,124 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; x86-64 loop-exit cold safepoints and register-only parallel-copy cycles. A loop keeps 8 f64, 6 i64 and 8 list
+;; values live across its per-iteration allocations while rotating them through 2- and 3-cycles at the back-edge, and
+;; the collecting calls after the loop (cold safepoints) save and restore them; f64, i64 and list cycles also run
+;; through call and tail-call argument setup, multiple-value results and spilled slot-to-slot swaps. Every checksum
+;; matches across -O1, -O2, a 64 KiB heap, the evaluator and AArch64.
+
+;; Fresh list of k boxed f64 values consed onto `acc`: churns the nursery so a 64 KiB heap collects inside the call.
+(def- churn ((k i64) (acc list)) -> list
+  (if (fx<= k 0) acc (churn (fx- k 1) (cons (f64 k) acc))))
+
+;; Position-weighted checksum of a list of numbers, so a misplaced or lost element changes it.
+(def- wsum ((xs list) (w i64) (acc i64)) -> i64
+  (if (null xs) acc (wsum (cdr xs) (fx+ w 1) (fx+ acc (fx* w (int (car xs)))))))
+
+;; Non-inlinable integer helper called inside the swap loops, which forces their live values into stack slots.
+(def- spin ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (spin (fx- k 1) (fx+ acc k))))
+
+;; Position-weighted sum of eight f64 values, truncated to an integer.
+(def- fw8 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)) -> i64
+  (int (f64+ (f64+ (f64+ a (f64* b 2.0)) (f64+ (f64* c 3.0) (f64* d 4.0)))
+             (f64+ (f64+ (f64* e 5.0) (f64* f 6.0)) (f64+ (f64* g 7.0) (f64* h 8.0))))))
+
+;; Folds the hot loop's final state into checksums after `k` extra rounds (a self call keeps it out of line, so the
+;; loop exit holds a single call).
+(def- finish ((k i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)
+              (i1 i64) (i2 i64) (i3 i64) (i4 i64) (i5 i64) (i6 i64)
+              (l1 list) (l2 list) (l3 list) (l4 list) (l5 list) (l6 list) (l7 list) (l8 list) (junk list)) -> list
+  (if (fx> k 0)
+    (finish (fx- k 1) a b c d e f g h i1 i2 i3 i4 i5 i6 l1 l2 l3 l4 l5 l6 l7 l8 junk)
+    (list (fw8 a b c d e f g h)
+          (fx+ (fx+ i1 (fx* 2 i2)) (fx+ (fx+ (fx* 3 i3) (fx* 4 i4)) (fx+ (fx* 5 i5) (fx* 6 i6))))
+          (wsum l1 1 0) (wsum l2 1 0) (wsum l3 1 0) (wsum l4 1 0)
+          (wsum l5 1 0) (wsum l6 1 0) (wsum l7 1 0) (wsum l8 1 0) (len junk))))
+
+;; Hot loop: each iteration boxes an f64 and conses onto three lists with all 22 values live, rotates a/b/c, i1/i2/i3
+;; and l1/l2/l3 through 3-cycles and swaps e/f, i4/i5 and l4/l5 at the back-edge. Its exit calls `churn` (a cold
+;; safepoint) with every value live across that collecting call.
+(def- hot ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)
+           (i1 i64) (i2 i64) (i3 i64) (i4 i64) (i5 i64) (i6 i64)
+           (l1 list) (l2 list) (l3 list) (l4 list) (l5 list) (l6 list) (l7 list) (l8 list)) -> list
+  (if (fx= n 0)
+    (finish 1 a b c d e f g h i1 i2 i3 i4 i5 i6 l1 l2 l3 l4 l5 l6 l7 l8 (churn 4000 nil))
+    (hot (fx- n 1) b c a (f64+ d 0.5) f e (f64* g 0.5) (f64+ h 1.0)
+         i2 i3 i1 i5 i4 (fx+ i6 n)
+         l2 l3 l1 l5 l4 (cons (f64+ a d) l6) (if (fx= (fxand n 63) 0) nil (cons i6 l7)) (cons n l8))))
+
+;; Two-call loop exit: the first collecting call's list stays live across the second one with the loop values.
+(def- hot2 ((n i64) (x f64) (y f64) (i i64) (j i64) (l list) (m list)) -> list
+  (if (fx= n 0)
+    (let* ((p (churn 900 nil))
+           (q (churn 700 l)))
+      (list (int (f64+ x (f64* y 3.0))) (fx- (fx* 5 i) j) (len p) (len q) (wsum p 1 0) (wsum m 1 0)))
+    (hot2 (fx- n 1) y x j (fx+ i 1) m (cons (f64 i) l))))
+
+;; Minimal f64 swap loop: its back-edge exchanges two XMM registers (a register cycle, no frame).
+(def- swap2 ((n i64) (a f64) (b f64)) -> f64
+  (if (fx= n 0) (f64- (f64* a 3.0) b) (swap2 (fx- n 1) (f64+ b 1.0) a)))
+
+;; Out-of-line callee whose three f64 parameters must arrive rotated.
+(def- mix3 ((x f64) (y f64) (z f64) (k i64)) -> f64
+  (if (fx<= k 0) (f64- (f64* x 4.0) (f64+ (f64* y 2.0) z)) (mix3 (f64+ x 0.5) y z (fx- k 1))))
+
+;; Calls mix3 with its arguments rotated from the registers they arrived in (a 3-cycle in the call setup), and
+;; i64 arguments swapped too.
+(def- rot3c ((n i64) (a f64) (b f64) (c f64) (i i64) (j i64) (acc f64)) -> f64
+  (if (fx= n 0)
+    (f64+ acc (f64* (f64 (fx- i j)) 0.25))
+    (let ((r (mix3 c a b 1)))
+      (rot3c (fx- n 1) (f64+ b 1.0) (f64+ c 0.5) a j (fx+ i 3) (f64+ acc r)))))
+
+;; Mutually tail-recursive pair passing f64 and i64 arguments rotated (cycles in tail-call argument setup).
+(def- ping ((n i64) (a f64) (b f64) (c f64) (i i64) (j i64)) -> i64
+  (if (fx<= n 0) (fx+ (fw8 a b c 0.0 0.0 0.0 0.0 0.0) (fx- (fx* 7 i) j)) (pong (fx- n 1) c a b j (fx+ i 2))))
+
+;; Partner of ping, rotating the other way.
+(def- pong ((n i64) (a f64) (b f64) (c f64) (i i64) (j i64)) -> i64
+  (if (fx<= n 0) (fx+ (fw8 0.0 a b c 0.0 0.0 0.0 0.0) (fx* 3 (fx- i j))) (ping (fx- n 1) b (f64+ c 1.0) a (fx+ j 1) i)))
+
+;; Multiple f64 results returned swapped.
+(def- swapv ((a f64) (b f64)) -> (values f64 f64)
+  (values b a))
+
+;; Receives swapped multiple results every iteration (cycles in the return and receive copies).
+(def- mvloop ((n i64) (a f64) (b f64)) -> i64
+  (if (fx= n 0)
+    (int (f64- (f64* a 10.0) b))
+    (bind (x y) (swapv a b) (mvloop (fx- n 1) (f64+ x 1.0) y))))
+
+;; 16 i64 values swapped in pairs at every back-edge around a call, so the swaps run between stack slots.
+(def- gpairs ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)
+              (i i64) (j i64) (k i64) (l i64) (m i64) (o i64) (p i64) (q i64) (acc i64)) -> i64
+  (if (fx= n 0)
+    (fx+ (fx+ (fx+ (fx+ a (fx* 2 b)) (fx+ (fx* 3 c) (fx* 4 d))) (fx+ (fx+ (fx* 5 e) (fx* 6 f)) (fx+ (fx* 7 g) (fx* 8 h))))
+         (fx+ (fx+ (fx+ (fx* 9 i) (fx* 10 j)) (fx+ (fx* 11 k) (fx* 12 l)))
+              (fx+ (fx+ (fx* 13 m) (fx* 14 o)) (fx+ (fx+ (fx* 15 p) (fx* 16 q)) acc))))
+    (gpairs (fx- n 1) b a d c f e h g j i l k o m q p (fx+ acc (spin 2 n)))))
+
+;; 8 f64 values swapped in pairs around a call (slot-to-slot f64 swaps) plus an f64 3-cycle.
+(def- fpairs ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (acc i64)) -> i64
+  (if (fx= n 0)
+    (fx+ acc (fw8 a b c d e f g h))
+    (fpairs (fx- n 1) b a d c f e (f64+ h 0.5) g (fx+ acc (spin 1 n)))))
+
+;; 8 lists swapped in pairs while every iteration allocates and calls (GC-slot swaps across collections).
+(def- vpairs ((n i64) (a list) (b list) (c list) (d list) (e list) (f list) (g list) (h list) (acc list)) -> list
+  (if (fx= n 0)
+    (list (wsum a 1 0) (wsum b 1 0) (wsum c 1 0) (wsum d 1 0) (wsum e 1 0) (wsum f 1 0) (wsum g 1 0) (wsum h 1 0)
+          (len acc))
+    (vpairs (fx- n 1) b a d c f e h g (cons (spin 1 n) (churn 2 (if (fx= (fxand n 255) 0) nil acc))))))
+
+;; Entry point: one checksum list per scenario.
+(def main () -> list
+  (list (hot 3001 1.0 2.0 3.0 0.0 5.0 6.0 1024.0 0.0 1 2 3 4 5 0
+             (list 1 2) (list 3) (list 4 5 6) (list 7) (list 8 9) nil nil nil)
+        (hot2 1501 0.5 2.0 1 2 nil (list 1 2 3))
+        (int (swap2 100001 1.0 2.0))
+        (int (rot3c 2001 1.0 2.0 3.0 1 2 0.0))
+        (ping 3001 1.0 2.0 3.0 1 2)
+        (mvloop 2001 1.0 2.0)
+        (gpairs 2001 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 0)
+        (fpairs 2001 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 0)
+        (vpairs 1201 (list 1) (list 2 2) (list 3) (list 4 4) (list 5) (list 6 6) (list 7) (list 8 8) nil)))

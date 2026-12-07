@@ -2,6 +2,8 @@
  * all virtio MMIO/queue operations execute the verified Typed Alien-S leaves. */
 #include <stddef.h>
 #include <stdint.h>
+#include "alienfs.h"
+#include "user_domain.h"
 
 #define SLOTS 8u
 #define PAGE 4096u
@@ -25,10 +27,14 @@ extern int64_t boot_ipc(void *, size_t, uint64_t, uint64_t, uint64_t);
 extern int64_t boot_pte_map(void *, size_t, uintptr_t);
 extern int64_t boot_blk_init(void *, size_t, void *, size_t, uintptr_t);
 extern int64_t boot_blk_request(void *, size_t, void *, size_t, uintptr_t, uint64_t);
+extern uint64_t boot_blk_capacity(const void *, size_t);
 extern void enter_probe(void), isr_ud(void), isr_gp(void), isr_pf(void), isr_df(void), isr_bad(void);
+extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_7(void),
+            isr_10(void), isr_11(void), isr_12(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void), isr_21(void);
 extern _Noreturn void kernel_stack_fault(uintptr_t sp);
 extern uint8_t probe_pf[], probe_gp[], probe_ud[], probe_end[], exception_stack_top[];
-extern uint8_t pf_ist_top[], df_ist_top[], __image_end[];
+extern uint8_t pf_ist_top[], df_ist_top[], db_ist_top[], nmi_ist_top[], mc_ist_top[], __image_end[];
+extern void os_syscall_entry(void);
 extern uint64_t tss_descriptor[2], user_pt[512];
 extern uint32_t boot_magic, boot_info;
 
@@ -67,6 +73,8 @@ static _Alignas(PAGE) uint8_t frames[SLOTS][PAGE], dma[DMA_PAYLOAD + PAGE];
 _Static_assert(sizeof(dma) == DMA_PAYLOAD + PAGE, "DMA buffer holds the ring and a 4 KiB payload");
 static struct domain domains[SLOTS];
 static void *blk;
+static uint64_t blk_sectors;
+static int fs_status, fs_attempted, fs_deferred;
 static const char *boot_proto;
 static uint64_t boot_ram;
 static unsigned boot_memmap_entries;
@@ -161,6 +169,17 @@ static _Noreturn void panic(const char *detail) {
     poweroff(1);
 }
 
+/* The process module uses serial and the TSS without sharing platform state. */
+void os_print(const char *s) { print(s); }
+void os_write(const char *s, size_t n) { uart_write(s, n); }
+void os_number(uint64_t n) { number(n); }
+_Noreturn void os_panic(const char *s) { panic(s); }
+void os_rsp0(uintptr_t sp) {
+    if (!sp || (sp & 15u)) panic("invalid TSS stack");
+    tss.rsp[0] = sp;
+}
+void os_rsp0_reset(void) { os_rsp0((uintptr_t)exception_stack_top); }
+
 /* A nonzero ist selects a TSS IST stack, which the CPU loads even for a CPL0 fault. */
 static void set_gate(unsigned vector, void (*isr)(void), uint8_t ist) {
     uintptr_t addr = (uintptr_t)isr;
@@ -169,20 +188,25 @@ static void set_gate(unsigned vector, void (*isr)(void), uint8_t ist) {
 }
 static void init_traps(void) {
     const struct table_ptr idtr = {sizeof(idt) - 1, (uintptr_t)idt};
-    const uint16_t selector = 0x30;
+    const uint16_t selector = 0x38;
     const uintptr_t base = (uintptr_t)&tss;
-    tss.rsp[0] = (uintptr_t)exception_stack_top;
+    os_rsp0_reset();
     tss.ist[0] = (uintptr_t)pf_ist_top;
     tss.ist[1] = (uintptr_t)df_ist_top;
+    tss.ist[2] = (uintptr_t)db_ist_top;
+    tss.ist[3] = (uintptr_t)nmi_ist_top;
+    tss.ist[4] = (uintptr_t)mc_ist_top;
     tss.iomap = sizeof(tss);
     tss_descriptor[0] = (sizeof(tss) - 1) | ((base & 0xffffffu) << 16)
                         | UINT64_C(0x890000000000) | ((base & 0xff000000u) << 32);
     tss_descriptor[1] = base >> 32;
     for (unsigned i = 0; i < 256; ++i) set_gate(i, isr_bad, 0);
-    set_gate(6, isr_ud, 0);
-    set_gate(8, isr_df, 2);
-    set_gate(13, isr_gp, 0);
-    set_gate(14, isr_pf, 1);
+    set_gate(0, isr_0, 0); set_gate(1, isr_1, 3); set_gate(2, isr_2, 4); set_gate(3, isr_3, 0);
+    set_gate(4, isr_4, 0); set_gate(5, isr_5, 0); set_gate(6, isr_ud, 0);
+    set_gate(7, isr_7, 0); set_gate(8, isr_df, 2); set_gate(10, isr_10, 0);
+    set_gate(11, isr_11, 0); set_gate(12, isr_12, 0); set_gate(13, isr_gp, 0);
+    set_gate(14, isr_pf, 1); set_gate(16, isr_16, 0); set_gate(17, isr_17, 0);
+    set_gate(18, isr_18, 5); set_gate(19, isr_19, 0); set_gate(21, isr_21, 0);
     __asm__ volatile("ltr %0; lidt %1" :: "r"(selector), "m"(idtr) : "memory");
 }
 
@@ -225,10 +249,36 @@ static _Noreturn void kernel_trap(uint64_t vector, uint64_t error, uintptr_t fau
     poweroff(1);
 }
 
-/* Ring-3 faults run on the TSS rsp0 stack (#PF on IST1), never on the probe/shell stack. */
-void kernel_fault(uint64_t vector, uint64_t error, uint64_t cs, uintptr_t fault_addr, uintptr_t rip) {
+/* A deferred user debug trap can arrive at the first SYSCALL instruction, when
+ * CS is already privileged but GS has not yet been swapped and RSP is untrusted. */
+static int debug_at_syscall_entry(uint64_t vector, uint64_t cs, uintptr_t rip) {
+    return vector == 1 && (uint16_t)cs == 0x18 && rip == (uintptr_t)os_syscall_entry;
+}
+int os_debug_gate_ok(void) {
+    static const unsigned vectors[] = {14, 8, 1, 2, 18};
+    const uintptr_t tops[] = {(uintptr_t)pf_ist_top, (uintptr_t)df_ist_top, (uintptr_t)db_ist_top,
+                             (uintptr_t)nmi_ist_top, (uintptr_t)mc_ist_top};
+    uintptr_t entry = (uintptr_t)os_syscall_entry, prior = (uintptr_t)exception_stack_top;
+    uint16_t tr;
+    __asm__ volatile("str %0" : "=r"(tr));
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
+        if (idt[vectors[i]].ist != i + 1 || tss.ist[i] != tops[i] ||
+            (tops[i] & 15u) || tops[i] < prior + PAGE) return 0;
+        prior = tops[i];
+    }
+    return tr == 0x38 && tss.rsp[0] == (uintptr_t)exception_stack_top &&
+           debug_at_syscall_entry(1, 0x18, entry) && !debug_at_syscall_entry(1, 0x18, entry + 1) &&
+           !debug_at_syscall_entry(14, 0x18, entry);
+}
+
+/* User traps use the TSS or a dedicated IST, never an untrusted or shell stack. */
+int kernel_fault(uint64_t vector, uint64_t error, uint64_t cs, uintptr_t fault_addr, uintptr_t rip) {
     if (vector == 8) panic("double fault"); /* #DF leaves the saved CS:RIP undefined. */
+    if (vector == 2 || vector == 18) kernel_trap(vector, error, fault_addr);
+    /* Neither branch uses GS. Only the exact pre-SWAPGS boundary is a user #DB. */
+    if (debug_at_syscall_entry(vector, cs, rip)) return os_user_debug_entry_fault();
     if ((cs & 3) != 3) kernel_trap(vector, error, fault_addr);
+    if (os_user_fault(vector, error, fault_addr, cs)) return 1;
     if (!probe_running || vector != probe_vector || probe_slot >= SLOTS ||
         !domains[probe_slot].active || rip != USER_VA) panic("unexpected trap");
     if (vector == 14 ? (error != 5 || fault_addr != 0x100000) : error != 0)
@@ -241,6 +291,7 @@ void kernel_fault(uint64_t vector, uint64_t error, uint64_t cs, uintptr_t fault_
     probe_running = 0;
     print(vector == 14 ? "fault #PF" : vector == 13 ? "fault #GP" : "fault #UD");
     print(" slot="); number(slot); print(" reclaimed frame="); number(frame); print("\n");
+    return 0;
 }
 
 static void run_probe(unsigned slot, unsigned vector) {
@@ -350,6 +401,33 @@ static void memory(void) {
     print("mem used="); number(used); print(" free="); number(SLOTS - used); print("\n");
 }
 
+/* Both the raw console and AlienFS go through the checked S2 transport. */
+static int64_t disk_request(uint32_t sector, unsigned wr, unsigned big) {
+    if (!blk) return -1;
+    uint64_t req = ((uint64_t)sector << 2) | (big << 1) | wr;
+    int64_t rc = boot_blk_request(blk, VIRTIO_REG_BYTES, BUF_ARGS(dma), (uintptr_t)dma, req);
+    if (rc == -2 || rc == -3) blk = NULL; /* The leaf attempted device reset. */
+    return rc;
+}
+
+int os_block_sector(uint32_t sector, int write, void *buf) {
+    if (!blk) return -5;
+    uint8_t *payload = dma + DMA_PAYLOAD;
+    if (write) memcpy(payload, buf, 512);
+    if (disk_request(sector, write != 0, 0)) return -5;
+    if (!write) memcpy(buf, payload, 512);
+    return 0;
+}
+
+/* A benchmark/quirk boot can exclude replay from startup, but not from any FS access. */
+int os_fs_ensure(void) {
+    if (!fs_attempted) {
+        fs_attempted = 1;
+        fs_status = alienfs_mount(blk ? blk_sectors : 0);
+    }
+    return fs_status;
+}
+
 static void disk_command(char *args, unsigned wr, unsigned big) {
     uint32_t sector;
     const size_t len = big ? PAGE : 512;
@@ -359,14 +437,14 @@ static void disk_command(char *args, unsigned wr, unsigned big) {
     }
     if (!blk) { err("no virtio-mmio block device"); return; }
     if (wr) {
+        if (blk_sectors >= 256 && sector < 256 && (uint64_t)sector + (big ? 8 : 1) > 128) {
+            err("reserved AlienFS sectors"); return;
+        }
         zero(payload, len);
         for (size_t i = 0; args[i]; ++i) payload[i] = (uint8_t)args[i];
     }
-    const uint64_t req = ((uint64_t)sector << 2) | (big << 1) | wr;
-    int64_t rc = boot_blk_request(blk, VIRTIO_REG_BYTES, BUF_ARGS(dma), (uintptr_t)dma, req);
-    /* -2: the leaf reset the device after a timeout or bad completion; -3: reset failed too. */
+    int64_t rc = disk_request(sector, wr, big);
     if (rc == -2 || rc == -3) {
-        blk = NULL;
         err(rc == -2 ? "virtio queue stopped" : "virtio queue stopped; reset failed");
         return;
     }
@@ -417,6 +495,95 @@ static void bootinfo(void) {
     print("\n");
 }
 
+static void storage_error(int64_t status) {
+    if (status == -2) err("key not found");
+    else { print("error: filesystem status="); signed_number(status); print("\n"); }
+}
+
+static int storage_payload_ok(const struct kv_request *r) {
+    return r->result >= 0 && r->result <= USER_VALUE_BYTES &&
+           r->key_len <= USER_KEY_BYTES && r->value_len <= USER_VALUE_BYTES;
+}
+
+static void storage_bytes(const struct kv_request *r, int list) {
+    if (!storage_payload_ok(r)) { err("invalid filesystem reply"); return; }
+    char safe[USER_VALUE_BYTES];
+    size_t n = (size_t)r->result;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char b = (unsigned char)r->value[i];
+        safe[i] = (b >= ' ' && b <= '~') || (list && b == '\n') ? (char)b : '?';
+    }
+    uart_write(safe, n);
+}
+
+static void storage_list(const char *cmd, int svc) {
+    struct kv_request r = {0};
+    for (unsigned page = 0; page < ALIENFS_RECORDS; ++page) {
+        uint64_t cursor = r.cursor;
+        if (svc) {
+            if (!os_kv_call(SYS_FS_LIST, &r)) { err("kv-svc is not ready"); return; }
+        } else r.result = alienfs_list_from(r.cursor, r.value, sizeof(r.value), &r.cursor);
+        if (r.result < 0) { storage_error(r.result); return; }
+        if (!storage_payload_ok(&r) || (r.cursor && (!r.result || r.cursor <= cursor || r.cursor >= ALIENFS_RECORDS))) {
+            err("invalid filesystem reply"); return;
+        }
+        if (!page) { print(cmd); print(":\n"); }
+        storage_bytes(&r, 1);
+        if (!r.cursor) return;
+    }
+    err("filesystem list did not terminate");
+}
+
+/* Console adapters share a request format; kv-* dispatches through the live user ELF. */
+static int storage_command(const char *cmd, char *args) {
+    int svc = cmd[0] == 'k' && cmd[1] == 'v' && cmd[2] == '-';
+    if (!svc && !(cmd[0] == 'f' && cmd[1] == 's' && cmd[2] == '-')) return 0;
+    const char *sub = cmd + 3;
+    if (!svc && eq(sub, "status") && !*args) {
+        if (os_fs_ensure() < 0 || !blk) print("fs unavailable\n");
+        else if (alienfs_write_failed()) print("fs write-failed\n");
+        else if (alienfs_recovered() == ALIENFS_RECOVERED_FORMAT) print("fs ready: recovered torn superblock\n");
+        else print(alienfs_recovered() == ALIENFS_RECOVERED_TAIL ? "fs ready: recovered torn tail\n" : "fs ready\n");
+        return 1;
+    }
+    unsigned op = eq(sub, "put") ? SYS_FS_PUT : eq(sub, "get") ? SYS_FS_GET :
+                  eq(sub, "ls") ? SYS_FS_LIST : eq(sub, "del") ? SYS_FS_DEL : 0;
+    if (!op) return 0;
+    if (!svc) (void)os_fs_ensure();
+    if (op == SYS_FS_LIST) {
+        if (*args) err("invalid filesystem arguments");
+        else storage_list(cmd, svc);
+        return 1;
+    }
+    struct kv_request r = {0};
+    char *key = word(&args);
+    size_t key_len = 0, value_len = 0;
+    while (key_len <= sizeof(r.key) && key[key_len]) ++key_len;
+    while (value_len <= sizeof(r.value) && args[value_len]) ++value_len;
+    if (!key_len || key_len > sizeof(r.key) || value_len > sizeof(r.value) ||
+        (op == SYS_FS_PUT ? !value_len : value_len != 0)) {
+        err("invalid filesystem arguments"); return 1;
+    }
+    r.key_len = key_len;
+    r.value_len = value_len;
+    memcpy(r.key, key, key_len);
+    memcpy(r.value, args, value_len);
+    if (svc) {
+        if (!os_kv_call(op, &r)) { err("kv-svc is not ready"); return 1; }
+    } else if (op == SYS_FS_PUT) r.result = alienfs_put(r.key, r.key_len, r.value, r.value_len);
+    else if (op == SYS_FS_GET) r.result = alienfs_get(r.key, r.key_len, r.value, sizeof(r.value));
+    else r.result = alienfs_del(r.key, r.key_len);
+    if (r.result < 0) storage_error(r.result);
+    else if (!storage_payload_ok(&r) || (op != SYS_FS_GET && r.result)) err("invalid filesystem reply");
+    else if (op != SYS_FS_GET) { print(cmd); print(" ok\n"); }
+    else {
+        print(cmd); print(":\n");
+        storage_bytes(&r, 0);
+        print("\n");
+    }
+    return 1;
+}
+
 static void dispatch(char *args) {
     const char *cmd = word(&args);
     if (!*cmd) return;
@@ -429,6 +596,7 @@ static void dispatch(char *args) {
     else if (eq(cmd, "blk-read")) disk_command(args, 0, 0);
     else if (eq(cmd, "blk-write4k")) disk_command(args, 1, 1);
     else if (eq(cmd, "blk-read4k")) disk_command(args, 0, 1);
+    else if (storage_command(cmd, args) || os_user_command(cmd, args)) return;
     else if (*args) err("unexpected arguments");
     else if (eq(cmd, "ps")) ps();
     else if (eq(cmd, "mem")) memory();
@@ -436,7 +604,9 @@ static void dispatch(char *args) {
     else if (eq(cmd, "bootinfo")) bootinfo();
     else if (eq(cmd, "help"))
         print("help uname bootinfo ps spawn send revoke fault kfault blk-write blk-read blk-write4k "
-              "blk-read4k mem halt\n");
+              "blk-read4k mem elf-start elf-ps elf-pcid elf-wx elf-invalid elf-arch elf-kv-bounds elf-pointer-check "
+              "elf-move elf-move-write elf-rogue elf-bench-sys elf-bench-move "
+              "fs-status fs-put fs-get fs-ls fs-del kv-put kv-get kv-ls kv-del halt\n");
     else if (eq(cmd, "halt")) { print("halt\n"); poweroff(0); }
     else err("unknown command");
 }
@@ -448,6 +618,14 @@ static void *probe_window(uintptr_t base, uintptr_t step) {
         if (boot_blk_init(regs, VIRTIO_REG_BYTES, BUF_ARGS(dma), (uintptr_t)dma) == 0) return regs;
     }
     return NULL;
+}
+
+static int defer_replay(uint64_t ptr) {
+    static const char option[] = ALIENFS_DEFER_CMDLINE;
+    if (!ptr || ptr > BOOT_RAM_LIMIT - sizeof(option)) return 0;
+    const char *s = (const void *)(uintptr_t)ptr;
+    for (size_t i = 0; i < sizeof(option); ++i) if (s[i] != option[i]) return 0;
+    return 1;
 }
 
 /* Accepts Multiboot2, or a PVH start_info whose RAM map covers the loaded kernel image. */
@@ -473,6 +651,7 @@ static void check_boot_info(void) {
     boot_proto = "pvh";
     boot_ram = ram;
     boot_memmap_entries = (unsigned)n;
+    fs_deferred = defer_replay(si->cmdline_paddr);
 }
 
 _Noreturn void kernel_main(void) {
@@ -489,12 +668,15 @@ _Noreturn void kernel_main(void) {
     zero(dma, DMA_PAYLOAD);
     active_count = probe_running = 0;
     init_traps();
+    os_user_init();
     /* Exactly eight real frames backed by the kernel's reserved physical pool. */
     for (size_t i = 1; i < sizeof(bitmap); ++i) bitmap[i] = 255;
     if (boot_ipc(BUF_ARGS(ring), 0, 0, 0) != 0) panic("boot IPC");
     /* Custom KVM and QEMU microvm use 512 B strides; Firecracker uses 4 KiB strides. */
     blk = probe_window(0xfeb00000, 0x200);
     if (!blk) blk = probe_window(0xd0000000, 0x1000);
+    blk_sectors = blk ? boot_blk_capacity(blk, VIRTIO_REG_BYTES) : 0;
+    if (!fs_deferred) (void)os_fs_ensure();
     print(blk ? "AlienOS x86-64 blk=ok\n" : "AlienOS x86-64 blk=none\n");
     for (;;) {
         print("os> ");

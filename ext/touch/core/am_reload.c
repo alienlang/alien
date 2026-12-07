@@ -191,16 +191,20 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     rc = am_vm_load_slot(app, ns, ambc, len);
     if (rc != AM_OK) {
         ns->loaded = false;
+        am_arena_reset(&ns->str_arena);
         return rc;
     }
     am_turn_begin(app, AM_TK_RELOAD);
     AmTurn *t = &app->turn;
     t->staged_code_slot = ns_idx;
     t->staged_code_epoch = app->committed_code_epoch + 1U;
+    bool same_schema = desc_equal(old, ns);
+    bool has_migrate = (ns->is_aot && ns->aot->fn_migrate != NULL) ||
+                       (!ns->is_aot && ns->hdr.entry_migrate != AM_BC_ENTRY_ABSENT);
     /* Differential hot reload: preserve mounted native views and emit minimal
      * AMBP diff ops when schema is unchanged and a live shadow tree exists. */
     bool can_diff = allow_diff && app->has_tree && !app->force_full_reset &&
-                    opt_vp_len == 0U && desc_equal(old, ns);
+                    opt_vp_len == 0U && same_schema;
     t->want_full_reset = !can_diff;
     t->is_reload = true;
     t->pending_async_count = 0;
@@ -213,21 +217,25 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
             rc = am_viewport_admit(app, &app->ev_recs[i]);
         }
     }
+    /* When differential hot reload encounters a schema change without an
+     * explicit migrate() entrypoint, fall back to a clean init() state reset
+     * plus FULL_RESET patch (matching diff_hot_reload_state_and_rollback_safety). */
+    bool reset_state = allow_diff && !same_schema && !has_migrate;
     /* 1. serialize committed State under the old schema (old spaces) */
     uint32_t amst_len = 0;
-    if (rc == AM_OK) {
+    if (rc == AM_OK && !reset_state) {
         am_ctx_setup(app, &app->ctx, old);
         rc = am_amst_encode(&app->ctx, app->committed_state, old->desc, old->desc_len,
                             app->reload_buf, app->cfg.reload_amst_bytes, &amst_len);
     }
-    /* 2. decode directly (identical descriptor) or migrate(amst, old_hex) */
+    /* 2. decode directly (identical descriptor), migrate(amst, old_hex), or
+     *    reset via init() on unmigrated differential schema change. */
     AmVal st = AM_NIL;
     if (rc == AM_OK) {
         am_ctx_setup(app, &app->ctx, ns);
-        if (desc_equal(old, ns)) {
+        if (same_schema) {
             rc = am_amst_decode_direct(&app->ctx, app->reload_buf, amst_len, ns->desc, ns->desc_len, &st);
-        } else if ((ns->is_aot && ns->aot->fn_migrate != NULL) ||
-                   (!ns->is_aot && ns->hdr.entry_migrate != AM_BC_ENTRY_ABSENT)) {
+        } else if (has_migrate) {
             AmVal amst = AM_NIL, hex = AM_NIL;
             int err = 0;
             rc = am_amst_decode_amstval(&app->ctx, app->reload_buf, amst_len, &amst);
@@ -236,6 +244,8 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
                 rc = err;
             }
             if (rc == AM_OK) rc = am_engine_migrate(app, ns, amst, hex, &st);
+        } else if (reset_state) {
+            rc = am_engine_init(app, ns, &st);
         } else {
             rc = AM_ERR_SCHEMA_MISMATCH;
         }
@@ -243,11 +253,17 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
     if (rc != AM_OK) {
         am_turn_rollback(app);
+        am_arena_reset(&ns->str_arena);
+        app->ctx.trap = 0;
         am_ctx_setup(app, &app->ctx, old);
         return rc;
     }
     rc = am_turn_view_and_pipeline(app, st, true, out_patch, out_measure);
-    if (rc < 0) am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
+    if (rc < 0) {
+        am_arena_reset(&ns->str_arena);
+        app->ctx.trap = 0;
+        am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
+    }
     return rc;
 }
 
