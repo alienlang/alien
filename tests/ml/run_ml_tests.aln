@@ -2079,6 +2079,15 @@
     (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_8gpu_mega_bin" "tests/ml/m11_8gpu_mega_serve_test.aln"
       "cuda 8-GPU serving: 8-rank one/two-shot SHM all-reduce, TP=8 Llama-3 & Qwen3-MoE (m11)"
       "M11_8GPU_MEGA_SERVE_PASSED" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_twin_bin" "tests/ml/m11_llama3_twin_test.aln"
+      "cuda 4-GPU Llama-3 share-twin chunked prefill + RESUME + sharded argmax (W7, m11)"
+      "M11_LLAMA3_TWIN_PASS" "4 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_overlap_bin" "tests/ml/m11_llama3_overlap_test.aln"
+      "cuda 4-GPU Llama-3 mb=2 compute / all-reduce overlap, bit-exact decode + spec twin (W7 R2, m11)"
+      "M11_LLAMA3_OVERLAP_PASS" "4 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_pp_prefill_bin" "tests/ml/m11_llama3_pp_prefill_test.aln"
+      "cuda 4-GPU Llama-3 pipeline-parallel prefill twin + KV hand-off, bit-exact vs TP (W7 R2, m11)"
+      "M11_LLAMA3_PP_PREFILL_PASS" "4 CUDA GPUs required" env)
     (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_pd_disagg_bin" "tests/ml/m11_pd_disagg_70b_test.aln"
       "cuda 8-GPU 4P+4D Prefill/Decode disaggregated Llama-3 70B serving (m11)"
       "M11_PD_DISAGG_70B_PASS" "8 CUDA GPUs required" env)
@@ -2165,6 +2174,13 @@
     (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_elastic_ft_bin" "tests/ml/m11_elastic_ft_8gpu_test.aln"
       "cuda 8-GPU Elastic FT: Async DCP, 4<->8 reshard, 3x SIGKILL hot-spare recovery (m11)"
       "M11_ELASTIC_FT_8GPU_PASSED" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_elastic_giant_tbe_bin" "tests/ml/m11_elastic_giant_tbe_8gpu_test.aln"
+      "cuda 8-GPU Elastic Giant-TBE: 200+GB CR5 Warp-TBE, DLRM+Wukong8L, live SIGKILL 7+1 & 8->7->8 (m11)"
+      "M11_ELASTIC_GIANT_TBE_8GPU_PASSED" "requires 8 CUDA GPUs" env)
+    (run-marker-check repo-dir
+      "cuda ETBE adversarial: hostile RPCs, per-context isolation, ASan+UBSan/TSan, compute-sanitizer (m11)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m11_etbe_adversarial_test.aln") env
+      "M11_ETBE_ADVERSARIAL_PASSED")
     (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_ep8_moe_tr_bin" "tests/ml/m11_ep8_moe_train_test.aln"
       "cuda 8-GPU EP=8 128E MoE QLoRA/PEFT training + hot-reload consensus (m11)"
       "M11_EP8_MOE_TRAIN_PASSED" "no CUDA GPUs" env)))
@@ -2198,7 +2214,13 @@
       (run-m11-openai-server repo-dir alien tmp-dir env)
       (run-w56-slice3-suites repo-dir alien tmp-dir env)
       (run-w56-slice4-suites repo-dir alien tmp-dir env)
-      (run-w56-slice5-suites repo-dir alien tmp-dir env))))
+      (run-w56-slice5-suites repo-dir alien tmp-dir env)
+      (run-marker-check repo-dir "cuda multimodal generative HSTU recsys (m11)"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_multimodal_hstu_recsys_test.aln" "--run" "main")
+        env "M11_MULTIMODAL_HSTU_RECSYS_ALL_TESTS_PASSED")
+      (run-marker-check repo-dir "cuda RecSys W8A8/Wanda-2:4 overarch serving v3 (m11)"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_recsys_quant_overarch_test.aln" "--run" "xa-cli-main")
+        env "M11_RECSYS_QUANT_OVERARCH_PASSED"))))
 
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)

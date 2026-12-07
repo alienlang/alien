@@ -7,6 +7,7 @@
 ;;;   2. Q3_QKNORM_ROPE_KV_WRITE_BF16 fused kernel vs f64 host reference (Q, K cache, V cache, idle slot skip)
 ;;;   3. Q3_MOE_ROUTE_TOPK (128 experts, top-8, tie-breaking, exact softmax + top-K renormalization)
 ;;;   4. Q3_MOE_W4_GATE_UP_SILU + Q3_MOE_W4_DOWN_ACC (direct vs grouped parity & BF16 dequant reference parity)
+;;;   4b. Chunk-scheduled grouped MoE kernels (Q3_MOE_WIDE on) bit-identical to the 64-row grouped kernels
 ;;;   5. End-to-end synthetic Qwen3 Dense (QK-Norm) checkpoint: prefill + CUDA Graph == eager parity, 0 leaks
 ;;;   6. End-to-end synthetic Qwen3 128-Expert top-8 MoE checkpoint: Q3_LOAD_MOE_LAYER_W4 + prefill +
 ;;;      CUDA Graph (B=1 direct & B=8 grouped) == eager parity, 0 leaks
@@ -342,6 +343,170 @@
     (must "close" (st/st-close! sess fid))))
 
 ;; ---------------------------------------------------------------------------
+;; 4b. Chunk-scheduled grouped MoE kernels (Q3_MOE_WIDE): bit-identity with the 64-row grouped kernels
+;; ---------------------------------------------------------------------------
+
+;; Count of positions in [0, n) where two f32-vecs differ (exact compare; NaN equals NaN).
+(def count-bit-diff (a b i n acc)
+  (if (fx>= i n)
+    acc
+    (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i))
+           (same (or (f64= x y) (and (not (f64= x x)) (not (f64= y y))))))
+      (count-bit-diff a b (fx+ i 1) n (if same acc (fx+ acc 1))))))
+
+;; Allocates n u32 words of pseudo-random W4 codes (RANDN f32 bit patterns copied into a u32 slot).
+(def random-codes! (sess n seed) (!io !net !try)
+  (let ((f (l3/l3-alloc! sess "f32" n)) (u (l3/l3-alloc! sess "u32" n)))
+    (l3/l3-call! sess (jn (list "L3_RANDN" f seed 0 0.0 1.0)))
+    (l3/l3-call! sess (jn (list "SV_COPY" u f n)))
+    u))
+
+;; Runs gate+up+SiLU and down once on the grouped path under the given Q3_MOE_WIDE mode: (inter . out) f32-vecs.
+(def moe-grouped-run! (sess mode x gup gus dnp dns ids wts t-n d mf ne tk) (!io !fs !fs-ro !net !try)
+  (let* ((offs (l3/l3-alloc! sess "u32" (fx+ ne 1)))
+         (pairs (l3/l3-alloc! sess "u32" (fx* t-n tk)))
+         (inter (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (dtmp (l3/l3-alloc! sess "f32" (fx* (fx* t-n tk) d)))
+         (out (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_m (l3/l3-call! sess (cat "Q3_MOE_WIDE " mode)))
+         (_z (l3/l3-call! sess (jn (list "XFORM_ZERO" inter (fx* (fx* t-n tk) mf)))))
+         (_g (l3/l3-call! sess (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs inter t-n mf d ne tk))))
+         (_d (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp out t-n d mf ne tk))))
+         (_a (l3/l3-call! sess "Q3_MOE_WIDE auto")))
+    (cons (download-bf16-as-f32! sess inter (fx* (fx* t-n tk) mf)) (download-bf16-as-f32! sess out (fx* t-n d)))))
+
+;; Checks that the chunk kernels reproduce the 64-row grouped kernels bit for bit (inter and out) for one T / routing.
+(def check-moe-wide-bitident! (sess gup gus dnp dns d mf ne tk t-n skewed label) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (x (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_rx (l3/l3-call! sess (jn (list "L3_RANDN" x (fx+ 188 t-n) 0 0.0 0.5))))
+         (rlog (l3/l3-alloc! sess "f32" (fx* t-n ne)))
+         (_rr (if skewed
+                (l3/l3-call! sess (jn (list "XFORM_ZERO" rlog (fx* t-n ne))))
+                (l3/l3-call! sess (jn (list "L3_RANDN" rlog (fx+ 189 t-n) 0 0.0 1.0)))))
+         (ids (l3/l3-alloc! sess "i32" (fx* t-n tk)))
+         (wts (l3/l3-alloc! sess "f32" (fx* t-n tk)))
+         (_rt (l3/l3-call! sess (jn (list "Q3_MOE_ROUTE_TOPK" rlog ids wts t-n ne tk 1))))
+         (r64 (moe-grouped-run! sess "off" x gup gus dnp dns ids wts t-n d mf ne tk))
+         (rw (moe-grouped-run! sess "on" x gup gus dnp dns ids wts t-n d mf ne tk))
+         (di (count-bit-diff (car r64) (car rw) 0 (fx* (fx* t-n tk) mf) 0))
+         (dout (count-bit-diff (cdr r64) (cdr rw) 0 (fx* t-n d) 0)))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "kernel: " label " wide vs 64-row grouped bit-identical (inter diffs=" (str di) ", out diffs=" (str dout) ")")
+            (and (fx= di 0) (fx= dout 0)))))
+
+;; Gate+up-only bit-identity on random codes with a partial last CTA (I / 8 not a multiple of 8).
+(def check-moe-wide-gu-tail! (sess t-n) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (d 256) (mf 200) (ne 8) (tk 2)
+         (gup (random-codes! sess (fx* ne (fx/ (fx* (fx* 2 mf) d) 8)) 301))
+         (gus (l3/l3-alloc! sess "f32" (fx* ne (fx* (fx* 2 mf) (fx/ d 128)))))
+         (_s (l3/l3-call! sess (jn (list "L3_RANDN" gus 302 0 0.01 0.002))))
+         (x (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_rx (l3/l3-call! sess (jn (list "L3_RANDN" x 303 0 0.0 0.5))))
+         (rlog (l3/l3-alloc! sess "f32" (fx* t-n ne)))
+         (_rr (l3/l3-call! sess (jn (list "L3_RANDN" rlog 304 0 0.0 1.0))))
+         (ids (l3/l3-alloc! sess "i32" (fx* t-n tk)))
+         (wts (l3/l3-alloc! sess "f32" (fx* t-n tk)))
+         (_rt (l3/l3-call! sess (jn (list "Q3_MOE_ROUTE_TOPK" rlog ids wts t-n ne tk 1))))
+         (offs (l3/l3-alloc! sess "u32" (fx+ ne 1)))
+         (pairs (l3/l3-alloc! sess "u32" (fx* t-n tk)))
+         (ia (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (ib (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (_m0 (l3/l3-call! sess "Q3_MOE_WIDE off"))
+         (_g0 (l3/l3-call! sess (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs ia t-n mf d ne tk))))
+         (_m1 (l3/l3-call! sess "Q3_MOE_WIDE on"))
+         (_g1 (l3/l3-call! sess (jn (list "Q3_MOE_W4_GATE_UP_SILU" x gup gus ids offs pairs ib t-n mf d ne tk))))
+         (_ma (l3/l3-call! sess "Q3_MOE_WIDE auto"))
+         (n (fx* (fx* t-n tk) mf))
+         (df (count-bit-diff (download-bf16-as-f32! sess ia n) (download-bf16-as-f32! sess ib n) 0 n 0)))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "kernel: wide GU tail I=200 T=" (str t-n) " bit-identical (diffs=" (str df) ")") (fx= df 0))))
+
+;; Down-only bit-identity on random codes with a partial last CTA (D / 8 = 26 tiles, not a multiple of 16).
+(def check-moe-wide-dn-tail! (sess t-n) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (d 208) (mf 256) (ne 8) (tk 2)
+         (dnp (random-codes! sess (fx* ne (fx/ (fx* d mf) 8)) 401))
+         (dns (l3/l3-alloc! sess "f32" (fx* ne (fx* d (fx/ mf 128)))))
+         (_s (l3/l3-call! sess (jn (list "L3_RANDN" dns 402 0 0.01 0.002))))
+         (inter (l3/l3-alloc! sess "bf16" (fx* (fx* t-n tk) mf)))
+         (_ri (l3/l3-call! sess (jn (list "L3_RANDN" inter 403 0 0.0 0.5))))
+         (rlog (l3/l3-alloc! sess "f32" (fx* t-n ne)))
+         (_rr (l3/l3-call! sess (jn (list "L3_RANDN" rlog 404 0 0.0 1.0))))
+         (ids (l3/l3-alloc! sess "i32" (fx* t-n tk)))
+         (wts (l3/l3-alloc! sess "f32" (fx* t-n tk)))
+         (_rt (l3/l3-call! sess (jn (list "Q3_MOE_ROUTE_TOPK" rlog ids wts t-n ne tk 1))))
+         (offs (l3/l3-alloc! sess "u32" (fx+ ne 1)))
+         (pairs (l3/l3-alloc! sess "u32" (fx* t-n tk)))
+         (dtmp (l3/l3-alloc! sess "f32" (fx* (fx* t-n tk) d)))
+         (oa (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (ob (l3/l3-alloc! sess "bf16" (fx* t-n d)))
+         (_m0 (l3/l3-call! sess "Q3_MOE_WIDE off"))
+         (_d0 (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp oa t-n d mf ne tk))))
+         (_m1 (l3/l3-call! sess "Q3_MOE_WIDE on"))
+         (_d1 (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp ob t-n d mf ne tk))))
+         (_ma (l3/l3-call! sess "Q3_MOE_WIDE auto"))
+         (n (fx* t-n d))
+         (fa (download-bf16-as-f32! sess oa n))
+         (df (count-bit-diff fa (download-bf16-as-f32! sess ob n) 0 n 0))
+         ;; The workspace is never zeroed: poisoned down_tmp (|x| ~ 1e30) must not change a single output bit, on both
+         ;; kernel families, and a pair with an out-of-range expert id contributes exactly zero.
+         (pz (poisoned-down! sess "off" inter dnp dns ids wts offs pairs dtmp ob t-n d mf ne tk))
+         (pw (poisoned-down! sess "on" inter dnp dns ids wts offs pairs dtmp ob t-n d mf ne tk))
+         (dp (fx+ (count-bit-diff fa pz 0 n 0) (count-bit-diff fa pw 0 n 0)))
+         (_bad (l3/l3-call! sess (jn (list "SV_SET_I32" ids "9999"))))
+         (_z (l3/l3-call! sess (jn (list "XFORM_ZERO" dtmp (fx* (fx* t-n tk) d)))))
+         (_dz (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp oa t-n d mf ne tk))))
+         (bz (download-bf16-as-f32! sess oa n))
+         (bp (poisoned-down! sess "auto" inter dnp dns ids wts offs pairs dtmp ob t-n d mf ne tk))
+         (db (count-bit-diff bz bp 0 n 0)))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! (cat "kernel: wide DN tail D=208 T=" (str t-n) " bit-identical (diffs=" (str df) ")") (fx= df 0))
+    (check! (cat "kernel: DN T=" (str t-n) " output independent of poisoned down_tmp (diffs=" (str dp)
+                 ", invalid expert id diffs=" (str db) ")")
+            (and (fx= dp 0) (fx= db 0)))))
+
+;; Runs Q3_MOE_W4_DOWN_ACC under a Q3_MOE_WIDE mode after filling down_tmp with huge random values: the out f32-vec.
+(def poisoned-down! (sess mode inter dnp dns ids wts offs pairs dtmp out t-n d mf ne tk) (!io !fs !fs-ro !net !try)
+  (let* ((_p (l3/l3-call! sess (jn (list "L3_RANDN" dtmp 405 0 1e30 1e30))))
+         (_m (l3/l3-call! sess (cat "Q3_MOE_WIDE " mode)))
+         (_d (l3/l3-call! sess (jn (list "Q3_MOE_W4_DOWN_ACC" inter dnp dns ids wts offs pairs dtmp out t-n d mf ne tk))))
+         (_a (l3/l3-call! sess "Q3_MOE_WIDE auto")))
+    (download-bf16-as-f32! sess out (fx* t-n d))))
+
+;; Verifies the chunk-scheduled kernels against the 64-row grouped kernels (single-token experts, partial and multi-chunk
+;; 64-token tiles, skewed routing, partial CTAs) and the Q3_MOE_WIDE mode verb's hostile-input rejection.
+(def test-moe-wide-bitident! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((cfg (q3/q3-config-tiny-moe 1 128 8))
+         (ckpt (cat dir "/moe_wide_parity.safetensors"))
+         (_mk (must "mk moe ckpt" (q3/q3-make-random-checkpoint! sess cfg ckpt 78 0.02)))
+         (o (must "open" (st/st-open! sess ckpt)))
+         (fid (car o))
+         (_e (must "epoch" (rt/rt-epoch-push sess)))
+         (d 256) (mf 128) (ne 128) (tk 8)
+         (gup (l3/l3-alloc! sess "u32" (fx* ne (fx/ (fx* (fx* 2 mf) d) 8))))
+         (gus (l3/l3-alloc! sess "f32" (fx* ne (fx* (fx* 2 mf) (fx/ d 128)))))
+         (dnp (l3/l3-alloc! sess "u32" (fx* ne (fx/ (fx* d mf) 8))))
+         (dns (l3/l3-alloc! sess "f32" (fx* ne (fx* d (fx/ mf 128)))))
+         (_ld (l3/l3-call! sess (jn (list "Q3_LOAD_MOE_LAYER_W4" fid 0 ne mf d gup gus dnp dns))))
+         (_sv (l3/l3-call! sess "SV_PREPARE")))
+    (check-moe-wide-bitident! sess gup gus dnp dns d mf ne tk 40 nil "T=40 diverse (single-token experts)")
+    (check-moe-wide-bitident! sess gup gus dnp dns d mf ne tk 80 t "T=80 skewed (T_exp=80 > 64)")
+    (check-moe-wide-bitident! sess gup gus dnp dns d mf ne tk 600 nil "T=600 diverse (auto threshold)")
+    (check-moe-wide-bitident! sess gup gus dnp dns d mf ne tk 1100 nil "T=1100 diverse (multi-chunk experts)")
+    (check-moe-wide-gu-tail! sess 64)
+    (check-moe-wide-gu-tail! sess 300)
+    (check-moe-wide-dn-tail! sess 12)
+    (check-moe-wide-dn-tail! sess 24)
+    (check-moe-wide-dn-tail! sess 64)
+    (check-moe-wide-dn-tail! sess 300)
+    (expect-err! sess "Q3_MOE_WIDE bad mode" "Q3_MOE_WIDE sometimes")
+    (expect-err! sess "Q3_MOE_WIDE missing mode" "Q3_MOE_WIDE")
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (must "close" (st/st-close! sess fid))))
+
+;; ---------------------------------------------------------------------------
 ;; 5 & 6. End-to-end synthetic Qwen3 Dense & Qwen3 128-Expert MoE serving tests
 ;; ---------------------------------------------------------------------------
 
@@ -420,6 +585,7 @@
           (test-qknorm-rope-kv! sess)
           (test-moe-route! sess)
           (test-moe-direct-vs-grouped! sess dir)
+          (test-moe-wide-bitident! sess dir)
           (test-e2e-synth! sess "Qwen3-Dense-QK-Norm" (q3/q3-config-tiny-dense 2) (cat dir "/q3_dense.safetensors") 1)
           (test-e2e-synth! sess "Qwen3-128E-MoE-B1" (q3/q3-config-tiny-moe 2 128 8) (cat dir "/q3_moe_b1.safetensors") 1)
           (test-e2e-synth! sess "Qwen3-128E-MoE-B8" (q3/q3-config-tiny-moe 2 128 8) (cat dir "/q3_moe_b8.safetensors") 8)

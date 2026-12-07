@@ -40,7 +40,7 @@
           gpuengine-hits gpuengine-padded gpuengine-rejected gpuengine-last-out gpuengine-zeros
           default-buckets serve-gpu-buckets parse-buckets pick-bucket bucket-index csr-cap
           wire-source parsed-source source-items source-nnz pack-dense pack-csr pack-hstu hstu-last-rows
-          legalize-plan hstu-jagged-plan engine-from-string
+          legalize-plan hstu-jagged-plan engine-from-string overarch-mode-from-string
           f32-raw-to-bf16 parse-plan-info
           sg-write-launcher! sg-start-daemon! sg-load-bundle! sg-warm! sg-engine-new
           sg-run-batch! sg-predict-reqs! sg-plan-stats! sg-info! sg-unload! sg-metrics-json!
@@ -131,6 +131,35 @@
       ((equal s "int8") 'int8)
       ((equal s "int4") 'int4)
       (t nil)))
+
+  ;; Maps an opt-in overarch quantization mode string to its symbol ('bf16, 'w8a8, 'sp24, 'fp8_w8a8), or nil.
+  (def overarch-mode-from-string ((s str)) -> (? sym)
+    (cond
+      ((equal s "bf16") 'bf16)
+      ((equal s "w8a8") 'w8a8)
+      ((or (equal s "sp24") (equal s "wanda24")) 'sp24)
+      ((or (equal s "fp8_w8a8") (equal s "mixed")) 'fp8_w8a8)
+      (t nil)))
+
+  ;; Appends n zero bytes from a shared zero block (slices, never per-byte pushes).
+  (def- sb-zeros ((sb !strbuf) (zeros str) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (let* ((k (if (fx> n (len zeros)) (len zeros) n))
+             ((s1 !strbuf) (strbuf-push-slice! sb zeros 0 k)))
+        (sb-zeros s1 zeros (fx- n k)))))
+
+  ;; Appends the 8-byte little-endian value v n times.
+  (def- sb-repeat-u64 ((sb !strbuf) (v i64) (n i64)) -> !strbuf
+    (sb-repeat-str sb (bytes-u64 v) n))
+
+  ;; Appends chunk n times.
+  (def- sb-repeat-str ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (let (((s1 !strbuf) (strbuf-push-str! sb chunk))) (sb-repeat-str s1 chunk (fx- n 1)))))
+
+  ;; Appends an i64 id list as little-endian u64 words.
+  (def- sb-push-ids ((sb !strbuf) (ids (list i64))) -> !strbuf
+    (if (null ids) sb (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 (car ids))))) (sb-push-ids s1 (cdr ids)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Request packing (pure, exp.ml.serve_gpu_pack)

@@ -763,7 +763,7 @@
 
   ;; Paged-KV slot ids of positions p..sl-1 of one block list.
   (def- seq-slots ((bl (list i64)) (p i64) (sl i64) (acc (list i64))) -> (list i64)
-    (if (fx>= p sl) (reverse acc) (seq-slots bl (fx+ p 1) sl (cons (pa/pa-slot bl p 16) acc))))
+    (reverse (pa/pa-slots-onto bl p sl 16 acc)))
 
   ;; Prefill body inside an open epoch: (first-token rope-delta). The last row's logits land in row 0 of the
   ;; engine's logits buffer (so a B = 1 caller can read the prefill distribution).

@@ -156,6 +156,7 @@ typedef struct {
     uint32_t fx_lane_cnt;
     uint32_t fx_lane_k;
     uint32_t fx_lane_gen;
+    const void *owner; /* creating in-process context (g_rt_reg_owner), NULL in the daemon */
     bool abort_graceful;
     int8_t graph_req;
     uint32_t fx_graph_ok;
@@ -179,6 +180,7 @@ typedef struct {
 static bool rt_streams_comm_idle(RtState *st);
 static bool rt_streams_comm_wedged(void);
 static void rt_os_group_closing(int pg_id);
+static void rt_hr_group_closing(int pg_id); /* Wave 7 host-reduce channel teardown (rt_dist_hostred.h) */
 static bool rt_dist_graph_capture_allreduce(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
                                             uint64_t in_h, uint64_t into_h, uint64_t *out_h,
                                             char *errcode, char *errbuf, size_t errsz);
@@ -970,7 +972,9 @@ static bool dist_host_to_slot(RtState *st, RtSlot *s, const void *src, size_t nb
 
 static void rt_dist_close_group(RtDistGroup *pg) {
     if (!pg->active) return;
+    pg->owner = NULL;
     if (pg->is_nccl) rt_os_group_closing((int)(pg - g_dist_groups));
+    if (pg->is_nccl) rt_hr_group_closing((int)(pg - g_dist_groups));
     if (pg->send_fd >= 0) { close(pg->send_fd); pg->send_fd = -1; }
     if (pg->recv_fd >= 0) { close(pg->recv_fd); pg->recv_fd = -1; }
     if (pg->is_nccl && pg->nccl_comm && g_nccl.loaded) {
@@ -999,8 +1003,25 @@ static void rt_dist_cleanup_all(RtState *st) {
     rt_p2p_ar_unload_mod(st);
 }
 
+/* Releases the process groups one in-process context created (its destroy while other contexts stay live). */
+static void rt_dist_cleanup_owner(RtState *st) {
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+        if (g_dist_groups[i].active && g_dist_groups[i].owner == (const void *)st) {
+            char ec[64] = {0}, eb[256] = {0};
+            (void)rt_p2p_ar_free_group(st, &g_dist_groups[i], true, 2000, ec, eb, sizeof(eb));
+            rt_dist_close_group(&g_dist_groups[i]);
+        }
+    }
+}
+
+/* True when pg_id names an active group the calling context owns (another context's group reads as inactive). */
+static bool rt_dist_group_live(int pg_id) {
+    return pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS && g_dist_groups[pg_id].active &&
+           g_dist_groups[pg_id].owner == g_rt_reg_owner;
+}
+
 static RtDistGroup *rt_dist_get_group(int pg_id, char *errcode, char *errbuf, size_t errsz) {
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || !g_dist_groups[pg_id].active) {
+    if (!rt_dist_group_live(pg_id)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
         return NULL;
@@ -1162,6 +1183,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
 
     RtDistGroup *pg = &g_dist_groups[pg_id];
     memset(pg, 0, sizeof(*pg));
+    pg->owner = g_rt_reg_owner;
     pg->pg_id = pg_id;
     pg->rank = rank;
     pg->world_size = world_size;
@@ -1537,7 +1559,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
  * caller drains the comm stream first, and ncclCommDestroy waits for device work. */
 static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf, size_t errsz) {
     if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || !g_dist_groups[pg_id].active) {
+    if (!rt_dist_group_live(pg_id)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
         return false;
@@ -1553,6 +1575,10 @@ static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf,
 /* -------------------------------------------------------------------------
  * Collectives: ALLREDUCE, ALLGATHER, REDUCESCATTER, BROADCAST, BARRIER
  * ------------------------------------------------------------------------- */
+
+/* Wave 7 host-reduced eager all-reduce (rt_dist_hostred.h): 0 = not taken, 1 = done, -1 = failed. */
+static int rt_hr_allreduce(RtState *st, RtDistGroup *pg, DistPreflight *npf, RtSlot *in, RtSlot *out, int red_op,
+                           char *errcode, char *errbuf, size_t errsz);
 
 static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
                                    uint64_t in_h, uint64_t into_h, uint64_t *out_h,
@@ -1617,6 +1643,15 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
         void *rb = out->is_cuda ? (void *)(uintptr_t)out->dev_ptr : out->host_ptr;
         CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
         DistPreflight npf = { pg_id, 1, seq_num, in->numel, (int32_t)in->dtype, red_op };
+        /* Wave 7: large f32 / bf16 sums on the opt-in host-reduced path (ALIEN_ML_DIST_HOSTRED_BYTES). */
+        int hr = rt_hr_allreduce(st, pg, &npf, in, out, red_op, errcode, errbuf, errsz);
+        if (hr != 0) {
+            if (hr < 0) {
+                if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
+                if (st->poisoned) strcpy(errcode, "ERR_SESSION_POISONED");
+            }
+            return hr > 0;
+        }
         int fx = rt_fx_allreduce(st, pg, &npf, in, out, ndt, nop, errcode, errbuf, errsz);
         if (fx != 0) {
             if (fx < 0 && out_slot >= 0) rt_free_slot_idx(st, out_slot);

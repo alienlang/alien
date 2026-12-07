@@ -17169,7 +17169,7 @@ static int rt_w8a8_gemm_s8(RtState *st, char **a, int nargs, char *errcode, char
                       (xq->dev_ptr % 256u) == 0u && (wq->dev_ptr % 256u) == 0u);
         if (mode == 0 && lt_ok &&
             ((uM >= 25u && uM <= 96u) || (uM <= 128u && tiles_128 < 64u) ||
-             (uM <= 256u && tiles_128 <= 64u && uK >= 8192u))) {
+             (uM <= 256u && tiles_128 <= 64u))) {
             return rt_w8a8_gemm_cublaslt(st, ws, xq, wq, xsc, wsc, res, out, M, N, K, errcode, errbuf, errsz);
         }
         if (uM <= 64u || (uM <= 256u && tiles_128 < 64u)) {

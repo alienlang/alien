@@ -17,6 +17,9 @@
 ;;;   replicated BF16 embedding, RMSNorm gains, router and the W4 LM head, so every rank samples the same token.
 ;;; Decode is one CUDA Graph per engine with the 2 x layers all-reduces captured (one-/two-shot host channel or NCCL,
 ;;; chosen by the runtime from agreed state). Prefill runs eagerly in equal-length chunks with eager all-reduces.
+;;; Opt-in tcmoe engines (q8-engine-new-tc!, Wave 7) run the expert-local MoE of batched decode (B >= 6) and of prefill
+;;; on the zero-repack tensor-core grouped W4 kernels of ext/ml/rt_cuda_moe_w4_tc.h (DSTC_MOE_GU / DSTC_MOE_DN, the
+;;; grouped Q3 contract on the same W4T stacks); B <= 5 decode keeps the direct active-expert kernels.
 
 (module exp.ml.qwen3_tp8
   (import exp.str :as s)
@@ -34,7 +37,8 @@
           q8shard-el q8shard-e0 q8shard-etp q8shard-il q8shard-i0 q8-shard
           Q8Model q8model-cfg q8model-shard q8model-load-ms q8model-weight-bytes q8-load! q8-load-dir! q8-model-free!
           Q8Engine q8engine-max-batch q8engine-max-ctx q8engine-logits q8engine-kv-bytes q8engine-gid
-          q8-engine-new! q8-engine-free! q8-decode-step! q8-prefill! q8-start! q8-generate! q8-bench-preseed!)
+          q8-engine-new! q8-engine-new-tc! q8engine-tc q8-engine-free! q8-decode-step! q8-prefill! q8-start! q8-generate!
+          q8-bench-preseed! q8-bench-preseed-ex! q8-bench-prefill!)
 
   ;; ---------------------------------------------------------------------------
   ;; Helpers
@@ -285,6 +289,7 @@
     (h i64) (h2 i64) (part i64) (xn i64) (qkv i64) (q i64) (attn i64)
     (rlogits i64) (tk-ids i64) (tk-loc i64) (tk-wts i64) (inter i64)
     (logits i64) (ws i64) (sem i64) (wbuf i64)
+    (offs i64) (pairs i64) (dtmp i64) (tc bool)
     (gid i64)
     (handles (list i64))
     (kv-bytes i64))
@@ -314,7 +319,28 @@
   ;; Expert-local MoE of one decode step into part: the direct active-expert kernels (one weight pass per local
   ;; token-expert pair, zero for a token with no local expert). The grouped kernels (one pass per 4 tokens of an expert)
   ;; measured slower here at every decode batch (Qwen3-235B, 8 ranks: B = 8 179 vs 241 tok/s, B = 32 212 vs 347).
+  ;; A tcmoe engine at B >= 6 instead groups the pairs by expert and runs the tensor-core kernels (tc-moe!).
   (def- decode-moe! ((sess rt/RtSession) (e Q8Engine) (ly Q8Layer) (b i64) (d i64) (mf i64) (el i64) (tk i64) (e0 i64))
+    -> bool (!io !net !try)
+    (if (and (q8engine-tc e) (fx>= b 6))
+      (tc-moe! sess ly (q8engine-xn e) (q8engine-tk-ids e) (q8engine-tk-loc e) (q8engine-tk-wts e) (q8engine-inter e)
+               (list (q8engine-offs e) (q8engine-pairs e) (q8engine-dtmp e)) (q8engine-part e) b d mf el tk e0)
+      (direct-moe! sess e ly b d mf el tk e0)))
+
+  ;; Expert-local MoE through the zero-repack tensor-core grouped kernels (DSTC_MOE_GU / DSTC_MOE_DN) into out:
+  ;; localize (zeroing dtmp's rows), group + gate / up + SiLU, then the down projection and the top-k sum. ws holds the
+  ;; grouping workspaces (offs [el + 1] u32, pairs [t * tk] u32, dtmp [t * tk, d] f32).
+  (def- tc-moe! ((sess rt/RtSession) (ly Q8Layer) (xn i64) (ids i64) (loc i64) (wts i64) (inter i64) (ws (list i64))
+                 (out i64) (n i64) (d i64) (mf i64) (el i64) (tk i64) (e0 i64)) -> bool (!io !net !try)
+    (let ((offs (nth 0 ws)) (pairs (nth 1 ws)) (dtmp (nth 2 ws)))
+      (l3/l3-call! sess (j (list "Q3_EP_LOCALIZE" ids loc dtmp n tk e0 el d)))
+      (l3/l3-call! sess (j (list "DSTC_MOE_GU" xn (q8layer-gu-p ly) (q8layer-gu-s ly) loc offs pairs inter n mf d el tk)))
+      (l3/l3-call! sess (j (list "DSTC_MOE_DN" inter (q8layer-dn-p ly) (q8layer-dn-s ly) loc wts offs pairs dtmp out n d mf
+                                 el tk)))
+      t))
+
+  ;; Direct active-expert MoE of one decode step into part (see decode-moe!).
+  (def- direct-moe! ((sess rt/RtSession) (e Q8Engine) (ly Q8Layer) (b i64) (d i64) (mf i64) (el i64) (tk i64) (e0 i64))
     -> bool (!io !net !try)
     (l3/l3-call! sess (j (list "Q3_EP_LOCALIZE" (q8engine-tk-ids e) (q8engine-tk-loc e) 0 b tk e0 el d)))
     (l3/l3-call! sess (j (list "Q3_MOE_W4_GATE_UP_SILU" (q8engine-xn e) (q8layer-gu-p ly) (q8layer-gu-s ly)
@@ -383,7 +409,7 @@
       t))
 
   ;; Allocates engine buffers; returns the engine with gid 0 (no graph yet).
-  (def- engine-alloc ((sess rt/RtSession) (m Q8Model) (b i64) (max-ctx i64)) -> Q8Engine (!io !fs !net !try)
+  (def- engine-alloc ((sess rt/RtSession) (m Q8Model) (b i64) (max-ctx i64) (tc bool)) -> Q8Engine (!io !fs !net !try)
     (let* ((c (q8model-cfg m)) (d (q3/q3config-dim c)) (hd (q3/q3config-head-dim c)) (half (fx/ hd 2))
            (v (q3/q3config-vocab c)) (nl (q3/q3config-n-layers c)) (wd (widths m)) (nq (car wd))
            (qw (fx+ nq (fx* 2 (cdr wd)))) (hkv (q8shard-hkv (q8model-shard m)))
@@ -405,10 +431,15 @@
            (wsn (ws-need sess b (list (list qw d) (list d nq) (list v d)) 1))
            (ws (l3/l3-alloc! sess "f32" wsn)) (sem (zalloc! sess "i32" (fx+ 1 (fx/ v 64))))
            (wbuf (l3/l3-alloc! sess "bf16" (if (fx> (fx* qw d) (fx* d nq)) (fx* qw d) (fx* d nq))))
-           (hs (append kc (append vc (list tok ctx bt pos slots alen err ct stb cr sr h h2 part xn qkv q attn rl tid tloc
-                                           tw inter logits ws sem wbuf)))))
+           (tcw (if tc (list (l3/l3-alloc! sess "u32" (fx+ ne 1)) (l3/l3-alloc! sess "u32" (fx* b tk))
+                             (zalloc! sess "f32" (fx* (fx* b tk) d)))
+                    (list 0 0 0)))
+           (hs (append kc (append vc (append (list tok ctx bt pos slots alen err ct stb cr sr h h2 part xn qkv q attn rl tid
+                                                   tloc tw inter logits ws sem wbuf)
+                                             (if tc tcw nil))))))
       (make-q8engine m b max-ctx mbps nblocks kc vc tok ctx bt pos slots alen err ct stb cr sr h h2 part xn qkv q attn
-                     rl tid tloc tw inter logits ws sem wbuf 0 hs (fx* 4 (fx* nl pool)))))
+                     rl tid tloc tw inter logits ws sem wbuf (nth 0 tcw) (nth 1 tcw) (nth 2 tcw) tc 0 hs
+                     (fx* 4 (fx* nl pool)))))
 
   ;; Returns e with graph id gid.
   (def- with-gid ((e Q8Engine) (gid i64)) -> Q8Engine
@@ -418,15 +449,18 @@
                    (q8engine-cos-tab e) (q8engine-sin-tab e) (q8engine-cos-rows e) (q8engine-sin-rows e)
                    (q8engine-h e) (q8engine-h2 e) (q8engine-part e) (q8engine-xn e) (q8engine-qkv e) (q8engine-q e)
                    (q8engine-attn e) (q8engine-rlogits e) (q8engine-tk-ids e) (q8engine-tk-loc e) (q8engine-tk-wts e)
-                   (q8engine-inter e) (q8engine-logits e) (q8engine-ws e) (q8engine-sem e) (q8engine-wbuf e) gid
+                   (q8engine-inter e) (q8engine-logits e) (q8engine-ws e) (q8engine-sem e) (q8engine-wbuf e)
+                   (q8engine-offs e) (q8engine-pairs e) (q8engine-dtmp e) (q8engine-tc e) gid
                    (q8engine-handles e) (q8engine-kv-bytes e)))
 
   ;; Allocates, warms up (one eager step: lazy modules, the group's graph-collective negotiation and channel setup)
   ;; and, with use-graph, captures the decode step. Collective: call on every rank in the same order.
-  (def- engine-new ((sess rt/RtSession) (m Q8Model) (b i64) (max-ctx i64) (use-graph bool)) -> Q8Engine
+  (def- engine-new ((sess rt/RtSession) (m Q8Model) (b i64) (max-ctx i64) (use-graph bool) (tc bool)) -> Q8Engine
     (!io !fs !net !try)
     (if (or (fx< b 1) (fx> b 64) (fx< max-ctx 16)) (error "qwen3_tp8: max-batch must be 1..64 and max-ctx >= 16") nil)
-    (let ((e0 (engine-alloc sess m b max-ctx)))
+    (if (and tc (not (tc-shape-p m))) (error "qwen3_tp8: tcmoe needs I % 128 == D % 128 == 0 and <= 512 local experts") nil)
+    (if tc (l3/l3-call! sess "DSTC_PREPARE") nil)
+    (let ((e0 (engine-alloc sess m b max-ctx tc)))
       (ok! "flash prepare" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE"))
       (decode-step-ops! sess e0)
       (l3/l3-call! sess "SYNC")
@@ -439,11 +473,21 @@
                       (progn (cg/cg-end! sess) (error (cat "qwen3_tp8: decode capture failed: " (str (at cap 1))))))))
           (with-gid e0 gid)))))
 
+  ;; True when the rank's expert slices fit the tensor-core kernels (I % 128 == 0, D % 128 == 0, <= 512 local experts).
+  (def- tc-shape-p ((m Q8Model)) -> bool
+    (let ((il (q8shard-il (q8model-shard m))) (d (q3/q3config-dim (q8model-cfg m))))
+      (and (fx>= il 128) (fx= (fxmod il 128) 0) (fx= (fxmod d 128) 0) (fx<= (q8shard-el (q8model-shard m)) 512))))
+
   ;; Builds an engine for up to b sequences of max-ctx tokens: (ok . Q8Engine). Collective over the model's group.
   (def q8-engine-new! ((sess rt/RtSession) (m Q8Model) (b i64) (max-ctx i64) (use-graph bool)) -> (pair sym any)
     (!io !fs !net !try)
+    (q8-engine-new-tc! sess m b max-ctx use-graph nil))
+
+  ;; q8-engine-new! with the opt-in tcmoe mode (tc): tensor-core grouped MoE for B >= 6 decode and for prefill.
+  (def q8-engine-new-tc! ((sess rt/RtSession) (m Q8Model) (b i64) (max-ctx i64) (use-graph bool) (tc bool))
+    -> (pair sym any) (!io !fs !net !try)
     (let* ((_e (rt/rt-epoch-push sess))
-           (r (xa-try (lambda () (engine-new sess m b max-ctx use-graph)))))
+           (r (xa-try (lambda () (engine-new sess m b max-ctx use-graph tc)))))
       (if (eq (at r 0) 'ok)
         (let ((p (rt/rt-epoch-pop sess (q8engine-handles (at r 1))))) (if (eq (car p) 'err) p (cons 'ok (at r 1))))
         (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
@@ -508,7 +552,8 @@
       (l3/l3-call! sess (j (list "LT_GEMM" "none" attn wb proj tt d nq 0 1 0 0)))
       (allreduce! sess e (fx+ 100000 (fx* 2 li)) proj (nth 14 bufs))))
 
-  ;; Expert-local MoE of one prefill layer (grouped kernels) into proj, then all-reduce into bufs[14].
+  ;; Expert-local MoE of one prefill layer (grouped kernels; tensor-core ones on a tcmoe engine) into proj, then all-reduce
+  ;; into bufs[14].
   (def- prefill-moe! ((sess rt/RtSession) (e Q8Engine) (ly Q8Layer) (li i64) (bufs (list i64)) (mbufs (list i64))
                       (tt i64)) -> bool (!io !net !try)
     (let* ((m (q8engine-model e)) (c (q8model-cfg m)) (sh (q8model-shard m)) (d (q3/q3config-dim c))
@@ -518,11 +563,14 @@
            (inter (nth 5 mbufs)) (dtmp (nth 6 mbufs)) (tloc (nth 7 mbufs)) (grouped (fx> tt 2)))
       (ok! "prefill router" (xf/xf-gemm! sess xn (q8layer-router ly) rlog 1 tt ne d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
       (l3/l3-call! sess (j (list "Q3_MOE_ROUTE_TOPK" rlog tids twts tt ne tk ntk)))
-      (l3/l3-call! sess (j (list "Q3_EP_LOCALIZE" tids tloc (if grouped dtmp 0) tt tk (q8shard-e0 sh) el d)))
-      (l3/l3-call! sess (j (list "Q3_MOE_W4_GATE_UP_SILU" xn (q8layer-gu-p ly) (q8layer-gu-s ly) tloc
-                                 (if grouped offs 0) (if grouped pairs 0) inter tt mf d el tk)))
-      (l3/l3-call! sess (j (list "Q3_MOE_W4_DOWN_ACC" inter (q8layer-dn-p ly) (q8layer-dn-s ly) tloc twts
-                                 (if grouped offs 0) (if grouped pairs 0) (if grouped dtmp 0) proj tt d mf el tk)))
+      (if (and grouped (q8engine-tc e))
+        (tc-moe! sess ly xn tids tloc twts inter (list offs pairs dtmp) proj tt d mf el tk (q8shard-e0 sh))
+        (progn
+          (l3/l3-call! sess (j (list "Q3_EP_LOCALIZE" tids tloc (if grouped dtmp 0) tt tk (q8shard-e0 sh) el d)))
+          (l3/l3-call! sess (j (list "Q3_MOE_W4_GATE_UP_SILU" xn (q8layer-gu-p ly) (q8layer-gu-s ly) tloc
+                                     (if grouped offs 0) (if grouped pairs 0) inter tt mf d el tk)))
+          (l3/l3-call! sess (j (list "Q3_MOE_W4_DOWN_ACC" inter (q8layer-dn-p ly) (q8layer-dn-s ly) tloc twts
+                                     (if grouped offs 0) (if grouped pairs 0) (if grouped dtmp 0) proj tt d mf el tk)))))
       (allreduce! sess e (fx+ 100001 (fx* 2 li)) proj (nth 14 bufs))))
 
   ;; All prefill layers: h (bufs[0]) carries the residual, xn (bufs[2]) the normed input.
@@ -543,7 +591,7 @@
 
   ;; Paged-KV slot ids of positions p..sl-1 of one block list (reversed onto acc).
   (def- seq-slots ((bl (list i64)) (p i64) (sl i64) (acc (list i64))) -> (list i64)
-    (if (fx>= p sl) acc (seq-slots bl (fx+ p 1) sl (cons (pa/pa-slot bl p 16) acc))))
+    (pa/pa-slots-onto bl p sl 16 acc))
 
   ;; Slot ids of every prompt position, prompt-major.
   (def- prefill-slots ((blocks (list any)) (sl i64) (acc (list i64))) -> (list i64)
@@ -658,6 +706,12 @@
   ;; graph run: (ok . (decode-ns tokens)). Collective.
   (def q8-bench-preseed! ((sess rt/RtSession) (e Q8Engine) (ctx i64) (warmup i64) (steps i64)) -> (pair sym any)
     (!io !fs !fs-ro !net !try)
+    (q8-bench-preseed-ex! sess e ctx warmup steps (rep 9 (q8engine-max-batch e) nil)))
+
+  ;; q8-bench-preseed! with explicit start tokens (one per row): identical tokens route every row to the same experts,
+  ;; distinct ones give realistic batched expert traffic (Wave 7 benches seed distinct tokens).
+  (def q8-bench-preseed-ex! ((sess rt/RtSession) (e Q8Engine) (ctx i64) (warmup i64) (steps i64) (seed (list i64)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((r (xa-try (lambda ()
                        (let* ((b (q8engine-max-batch e))
                               (_c (if (fx> (fx+ ctx (fx+ warmup (fx+ steps 1))) (q8engine-max-ctx e))
@@ -666,9 +720,36 @@
                                                   (pa/pa-blocks-needed (fx+ ctx (fx+ warmup (fx+ steps 1))) 16) nil)))
                          (update-i32! sess (q8engine-bt e) (block-table blocks (q8engine-mbps e)))
                          (update-i32! sess (q8engine-ctx e) (rep ctx b nil))
-                         (update-i32! sess (q8engine-tok e) (rep 9 b nil))
+                         (update-i32! sess (q8engine-tok e) seed)
                          (q8-decode-step! sess e warmup)
                          (let* ((t0 (sys-time-ns))
                                 (toks (q8-decode-step! sess e steps)))
                            (list (fx- (sys-time-ns) t0) toks)))))))
-      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1)))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Deterministic synthetic prompt i of length sl (token IDs spread over [100, 140100)).
+  (def- synth-prompt ((i i64) (p i64) (sl i64) (acc (list i64))) -> (list i64)
+    (if (fx>= p sl) (reverse acc)
+      (synth-prompt i (fx+ p 1) sl (cons (fx+ 100 (fxmod (fx* (fx+ (fx* i sl) p) 7919) 140000)) acc))))
+
+  ;; n synthetic prompts of length sl.
+  (def- synth-prompts ((n i64) (sl i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (synth-prompts (fx- n 1) sl (cons (synth-prompt (fx- n 1) 0 sl nil) acc))))
+
+  ;; Prefill throughput: bp synthetic prompts of sl tokens (fresh blocks), best wall ns of reps q8-prefill! calls
+  ;; (each one is a whole TTFT: uploads, every layer, the LM head and the first-token download): (ok . ns). Collective.
+  (def q8-bench-prefill! ((sess rt/RtSession) (e Q8Engine) (bp i64) (sl i64) (reps i64)) -> (pair sym any)
+    (!io !fs !fs-ro !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((prompts (synth-prompts bp sl nil))
+                              (blocks (alloc-seqs (pa/pa-bm-new (q8engine-nblocks e)) bp (pa/pa-blocks-needed sl 16) nil)))
+                         (best-prefill sess e prompts blocks reps -1))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Smallest wall ns over reps prefills of the same prompts.
+  (def- best-prefill ((sess rt/RtSession) (e Q8Engine) (prompts (list any)) (blocks (list any)) (reps i64) (best i64))
+    -> i64 (!io !fs !fs-ro !net !try)
+    (if (fx<= reps 0)
+      best
+      (let* ((t0 (sys-time-ns)) (_f (q8-prefill! sess e prompts blocks)) (dt (fx- (sys-time-ns) t0)))
+        (best-prefill sess e prompts blocks (fx- reps 1) (if (or (fx< best 0) (fx< dt best)) dt best))))))

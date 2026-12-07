@@ -774,11 +774,14 @@ static bool rt_os_twoshot(const RtDistGroup *pg, const RtOsChan *c, size_t bytes
            c->two != 0u && bytes >= (size_t)c->two && bytes % 16u == 0 && bytes <= (size_t)c->bytes;
 }
 
-/* Wave 6: block count of a two-shot launch, a pure function of bytes: one block per 16 KiB, 1 to 32. */
-static unsigned rt_ts_blocks(size_t bytes) {
-    size_t nb = bytes / 16384u;
+/* Wave 6 / W7 R2: block count of a two-shot launch, a pure function of bytes (and of the session's agreed ts_cap,
+ * 0 = default 32): one block per 16 KiB, 1 to cap. A narrow grid keeps an all-reduce that runs concurrently with
+ * GEMMs (Llama-3 mb=2 comm branch) from stalling them; the capture folds ts_cap into RtDgRec.aux, and keeping it on
+ * RtState avoids cross-session data races when multiple contexts capture concurrently. */
+static unsigned rt_ts_blocks(size_t bytes, unsigned ts_cap) {
+    size_t nb = bytes / 16384u, cap = ts_cap ? ts_cap : 32u;
     if (nb < 1) nb = 1;
-    if (nb > 32) nb = 32;
+    if (nb > cap) nb = cap;
     return (unsigned)nb;
 }
 
@@ -792,7 +795,7 @@ static bool rt_ts_launch(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdevi
     CUdeviceptr base = c->shm_dev, ctl = c->ctl, hctl = c->hctl_dev;
     void *params[15] = { &in, &out, &base, &ctl, &hctl, &units, &slot, &cslot, &foff, &roff, &f2off, &tmo,
                          &rank, &W, &op };
-    if (st->cu.cuLaunchKernel(fn, rt_ts_blocks(bytes), 1u, 1u, 256u, 1u, 1u, 0, s, params, NULL) != CUDA_SUCCESS)
+    if (st->cu.cuLaunchKernel(fn, rt_ts_blocks(bytes, st->cu.ts_cap), 1u, 1u, 256u, 1u, 1u, 0, s, params, NULL) != CUDA_SUCCESS)
         return false;
     g_osg.n_ts_captured++;
     return true;
@@ -956,5 +959,7 @@ static int rt_os_try_dispatch(RtState *st, const char *verb, char **toks, int nt
     if (payload[0] == ' ') memmove(payload, payload + 1, strlen(payload));
     return 1;
 }
+
+#include "rt_dist_hostred.h" /* Wave 7: host-reduced eager all-reduce (opt-in) */
 
 #endif /* ALIEN_ML_RT_DIST_ONESHOT_H */

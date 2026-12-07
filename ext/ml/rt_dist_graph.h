@@ -640,6 +640,7 @@ static bool rt_dg_capture_allreduce_core(RtState *st, RtDistGraph *dg, RtDistGro
     memset(&rec, 0, sizeof(rec));
     rec.pg = pg_id; rec.op = 1; rec.seq = seq_num; rec.numel = numel; rec.dtype = (int32_t)dtype;
     rec.meta = red_op; rec.kind = rt_dg_rec_kind(dg, pg_id, kind);
+    if (kind == 2 && st->cu.ts_cap) rec.aux = st->cu.ts_cap; /* W7 R2: a narrowed two-shot grid is part of the schedule */
     rt_dg_capture_commit(dg, pg_id, &rec);
     return true;
 }
@@ -1309,7 +1310,7 @@ static int rt_dist_graph_try_dispatch(RtState *st, const char *verb, char **toks
         snprintf(errbuf, errsz, "DIST_GRAPH_ENABLE expects pg 0|1");
         return -1;
     }
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || !g_dist_groups[pg_id].active) {
+    if (!rt_dist_group_live(pg_id)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
         return -1;

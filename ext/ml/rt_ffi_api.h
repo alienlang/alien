@@ -302,6 +302,66 @@ RT_FFI_API int32_t alien_ml_ffi_paged_attn_step(RtFfiState *st, const uint64_t *
 RT_FFI_API int32_t alien_ml_ffi_qgemm_step(RtFfiState *st, const char *mode, uint64_t a, uint64_t qw, uint64_t s,
                                      int64_t m, int64_t n, int64_t k, uint64_t *out_h);
 
+/* -------------------------------------------------------------------------
+ * Unified In-Process Zero-IPC GPU / CUDA Graph / Multi-IO / EXT_MULTI API
+ * ------------------------------------------------------------------------- */
+
+/* Maximum simultaneous per-context in-process sessions created via alien_ml_ffi_gpu_create. */
+#define RT_FFI_MAX_CONTEXTS 64
+/* Maximum tensors per alien_ml_ffi_{upload,download}_multi* call. */
+#define RT_FFI_MULTI_MAX 1024
+
+/* Creates an independent per-context in-process runtime (up to RT_FFI_MAX_CONTEXTS live at once).
+ * backend: "cuda", "cpu", "vulkan", or "auto" (NULL = "auto").
+ * device_id: CUDA device ordinal (>= 0 binds explicitly; < 0 uses ALIEN_ML_DEVICE_ID or 0).
+ * threads: CPU worker pool cap (<= 0 keeps the default).
+ * Destroy with alien_ml_ffi_destroy(). */
+RT_FFI_API RtFfiState *alien_ml_ffi_gpu_create(const char *backend, int32_t device_id, int32_t threads);
+
+/* Returns 1 if CUDA is active on st, 0 if non-CUDA, or negative RT_FFI_E_* if st is invalid/closed. */
+RT_FFI_API int32_t alien_ml_ffi_gpu_is_cuda(RtFfiState *st);
+
+/* Zero-IPC raw command dispatcher: accepts either a full "V1 <id> <VERB> ..." line or a bare
+ * "<VERB> ..." command (auto-framed as "V1 1 ..."), runs on st's RtState, and writes the response
+ * line into resp_buf[0..resp_cap) (NUL-terminated when space permits).
+ * Returns >= 0 (byte length written) on OK or SHUTDOWN, or negative RT_FFI_E_* on error. */
+RT_FFI_API int64_t alien_ml_ffi_exec_cmd(RtFfiState *st, const char *cmd, uint64_t cmd_len, char *resp_buf,
+                                         uint64_t resp_cap);
+
+/* Direct zero-string stream synchronization on CUDA (drains all streams; no-op OK on CPU). */
+RT_FFI_API int32_t alien_ml_ffi_cuda_sync(RtFfiState *st);
+
+/* Direct zero-string CUDA Graph lifecycle: begin capture, end capture (returning graph_id),
+ * ultra-low-latency async launch (1 replay, no sync, no event overhead), configurable launch,
+ * and free. */
+RT_FFI_API int32_t alien_ml_ffi_cgraph_begin(RtFfiState *st);
+RT_FFI_API int32_t alien_ml_ffi_cgraph_end(RtFfiState *st, int32_t *out_graph_id);
+RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_fast(RtFfiState *st, int32_t graph_id);
+RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_ex(RtFfiState *st, int32_t graph_id, int32_t do_sync, int32_t repeat);
+RT_FFI_API int32_t alien_ml_ffi_cgraph_free(RtFfiState *st, int32_t graph_id);
+
+/* Zero-IPC direct in-place upload into an existing GPU or CPU tensor slot (nbytes must match slot size). */
+RT_FFI_API int32_t alien_ml_ffi_upload_direct(RtFfiState *st, uint64_t handle, const void *host_ptr, uint64_t nbytes);
+
+/* Batched multi-tensor allocate + upload in one lock and one CUDA context bind.
+ * On any error, all handles allocated in this call are rolled back (0 leaks). */
+RT_FFI_API int32_t alien_ml_ffi_upload_multi(RtFfiState *st, int32_t count, const int32_t *dtypes,
+                                             const void *const *ptrs, const int64_t *numels, uint64_t *out_handles);
+
+/* Batched multi-tensor in-place upload into existing slots in one lock and one CUDA context bind.
+ * All handles, sizes, and capture constraints are validated before any transfer begins. */
+RT_FFI_API int32_t alien_ml_ffi_upload_multi_into(RtFfiState *st, int32_t count, const uint64_t *handles,
+                                                  const void *const *ptrs, const uint64_t *nbytes);
+
+/* Batched multi-tensor download in one lock, one CUDA stream sync, and N transfers.
+ * Validates all handles and capacities before copying; writes required sizes to out_nbytes when non-NULL. */
+RT_FFI_API int32_t alien_ml_ffi_download_multi(RtFfiState *st, int32_t count, const uint64_t *handles,
+                                               void *const *dsts, const uint64_t *caps, uint64_t *out_nbytes);
+
+/* Zero-IPC batched extension command dispatch (';'-separated GPU/extension verbs, up to 4096 ops).
+ * Writes the executed op count to *out_count when non-NULL. */
+RT_FFI_API int32_t alien_ml_ffi_ext_multi(RtFfiState *st, const char *cmds, uint64_t cmds_len, int32_t *out_count);
+
 #ifdef __cplusplus
 }
 #endif
