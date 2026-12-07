@@ -1808,7 +1808,8 @@
                          "bench/wavelet/alien_arm.aln" "bench/wavelet/run.aln"
                          "bench/nurbs/alien_arm.aln" "bench/nurbs/run.aln"
                          "bench/stoch/alien_arm.aln" "bench/stoch/run.aln"
-                         "bench/quantum/alien_arm.aln" "bench/quantum/run.aln"))
+                         "bench/quantum/alien_arm.aln" "bench/quantum/run.aln"
+                         "bench/netflow/alien_arm.aln" "bench/netflow/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
@@ -1943,7 +1944,8 @@
                         "tests/exp_wavelet_test.aln" "tests/exp_wavelet_edge_test.aln"
                         "tests/exp_quantum_test.aln" "tests/exp_quantum_edge_test.aln"
                         "tests/exp_ecc_coding_test.aln" "tests/exp_ecc_coding_edge_test.aln"
-                        "tests/exp_nurbs_test.aln" "tests/exp_nurbs_edge_test.aln" "tests/exp_nurbs_review_test.aln"))
+                        "tests/exp_nurbs_test.aln" "tests/exp_nurbs_edge_test.aln" "tests/exp_nurbs_review_test.aln"
+                        "tests/exp_netflow_test.aln" "tests/exp_netflow_edge_test.aln"))
 
 ;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 (def xrt-fmt-check-files (repo-root) !fs-ro
@@ -2252,7 +2254,8 @@
     (xrt-cmd-job "exp-control-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "control")) env-s wd nil)
     (xrt-cmd-job "exp-wavelet-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wavelet")) env-s wd nil)
     (xrt-cmd-job "exp-stoch-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stoch")) env-s wd nil)
-    (xrt-cmd-job "exp-quantum-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quantum")) env-s wd nil)))
+    (xrt-cmd-job "exp-quantum-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quantum")) env-s wd nil)
+    (xrt-cmd-job "exp-netflow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "netflow")) env-s wd nil)))
 
 ;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
 (def- xrt-wave1-exp-jobs (repo env-s wd)
