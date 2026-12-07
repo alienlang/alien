@@ -8,8 +8,8 @@
   (import exp.ml.gpu_fe :as fe)
   (import exp.ml.gpu_verify :as gv)
   (import exp.ml.cuda_ln_warp :as lw)
-  (export cuda-recsys-wire-op-p cuda-recsys-dtype-ok-p layernorm-launch-spec
-          layernorm-ast layernorm-bwd-kernel layernorm-bwd-kernels layernorm-tile-rows
+  (export cuda-recsys-wire-op-p cuda-recsys-dtype-ok-p layernorm-launch-spec layernorm-launch-spec-dt
+          layernorm-ast layernorm-ast-dt layernorm-bwd-kernel layernorm-bwd-kernels layernorm-tile-rows
           concat-launch-spec concat-ast concat-width
           fuse-cuda-gemm-epilogues cuda-gemm-epi-line
           TbeUpdate make-tbeupdate tbeupdate-weights-pos tbe-update-line tbe-wire-input-pos tbe-scalars-valid-p)
@@ -91,21 +91,30 @@
   ;; Returns (grid-x cols eps rows rows-per-block lanes-per-row) for a nonempty f32 LayerNorm (grid-x
   ;; one-warp blocks; the rest are the kernel's scalar arguments), or nil to use normal lowering.
   (def layernorm-launch-spec ((n gr/MlNode) (nodes vec)) -> any
-    (if (and (eq (gr/mlnode-op n) 'layer-norm) (eq (gr/mlnode-dtype n) 'f32))
+    (if (eq (gr/mlnode-dtype n) 'f32) (layernorm-launch-spec-dt n nodes) nil))
+
+  ;; CR8-W3: the same launch spec for an f32, bf16 or f16 LayerNorm (16-bit rows need an even width), or nil. The
+  ;; kernel comes from layernorm-ast-dt with the node's dtype.
+  (def layernorm-launch-spec-dt ((n gr/MlNode) (nodes vec)) -> any
+    (if (eq (gr/mlnode-op n) 'layer-norm)
       (let* ((w (at nodes (cadr (gr/mlnode-input-idxs n))))
              (cols (sh/shape-numel (gr/mlnode-shape w)))
              (numel (sh/shape-numel (gr/mlnode-shape n)))
              (rows (if (fx> cols 0) (fx/ numel cols) 0)))
-        (if (and (fx> rows 0) (fx<= rows 2147483647) (fx<= cols 2147483647))
-          (let ((rpb (lw/ln-warp-fwd-rows-per-block rows cols)))
+        (if (and (fx> rows 0) (fx<= rows 2147483647) (fx<= cols 2147483647) (lw/ln-warp-dt-ok-p (gr/mlnode-dtype n) cols))
+          (let* ((dt (gr/mlnode-dtype n)) (rpb (lw/ln-warp-fwd-rows-per-block-dt dt rows cols)))
             (list (fx/ (fx+ rows (fx- rpb 1)) rpb) cols (car (gr/mlnode-attrs n)) rows rpb
-                  (lw/ln-warp-fwd-lanes cols)))
+                  (lw/ln-warp-fwd-lanes-dt dt cols)))
           nil))
       nil))
 
   ;; Synthesizes the warp-parallel forward kernel (8 or 32 lanes per row, f64 statistics).
   (def layernorm-ast ((biased bool)) -> any
     (lw/ln-warp-fwd-ast biased))
+
+  ;; CR8-W3: the forward kernel for dtype dt (f32: layernorm-ast; bf16 / f16: packed 16-bit rows, f64 statistics).
+  (def layernorm-ast-dt ((biased bool) (dt sym)) -> any
+    (lw/ln-warp-fwd-ast-dt biased dt))
 
   ;; Rows per affine dW/dB tile (about sqrt(rows), at most 512 tiles of f64 partial scratch).
   (def layernorm-tile-rows ((rows i64)) -> i64
