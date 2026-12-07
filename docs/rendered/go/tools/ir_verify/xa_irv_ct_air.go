@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -620,7 +620,8 @@ func xctTz(v any, i int64) int64 {
 	}
 }
 
-// Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum).
+// Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum;
+// 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative).
 func xctShlK(a any, k int64) any {
 	if (k <= 0) {
 		return a
@@ -628,6 +629,17 @@ func xctShlK(a any, k int64) any {
 		return xctMk(xctS(a), 65535, 0, nil, nil, xctRs(a), nil)
 	} else {
 		hzNn := alAnd(xctHz(a), func() any { return ((xctRs(a) == nil) && (xctSo(a) == nil)) })
+		fxNn := alAnd(
+			(k <= 3),
+			func() any {
+				return alAnd(
+					xctNn(a),
+					func() any {
+						return alAnd(xctFx(a), func() any { return ((xctRs(a) == nil) && (xctSo(a) == nil)) })
+					},
+				)
+			},
+		)
 		r := xctMk(
 			xctS(a),
 			((alWrap(alShl(xctKz(a), k)) | xctLomask(k)) & 65535),
@@ -637,7 +649,7 @@ func xctShlK(a any, k int64) any {
 			xctRs(a),
 			nil,
 		)
-		if alTruthy(hzNn) {
+		if (alTruthy(hzNn) || alTruthy(fxNn)) {
 			return xctWithNn(r)
 		} else {
 			return r
@@ -950,6 +962,11 @@ func xctMetaLoadP(c XaiCfgMap, base any, objrel any) bool {
 			},
 			mapKeys(xctRs(base)),
 		)))
+}
+
+// Tag a metadata load as non-negative, and as a fixnum when reading a length/capacity word (objrel >= 8).
+func xctMetaAv(v any, objrel any) any {
+	return xctWithNn(func() any { if (numberp(objrel) && (objrel >= 8)) { return alPut(v, 4, true) }; return v }())
 }
 
 // Region ids of a base value; a non-pointer base is unattributed.
@@ -2014,7 +2031,7 @@ func xctEvalLoad(c XaiCfgMap, op string, dsts []any, args []any) any {
 		return xctDefDsts(
 			c2,
 			dsts,
-			func() any { if ((!alTruthy(indexed)) && alTruthy(xctMetaLoadP(c2, base, orel))) { return xctWithNn(v) }; return v }(),
+			func() any { if ((!alTruthy(indexed)) && alTruthy(xctMetaLoadP(c2, base, orel))) { return xctMetaAv(v, orel) }; return v }(),
 		)
 	}
 }
