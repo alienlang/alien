@@ -646,7 +646,7 @@
   ;; one the multipliers admit (see admitted).
   (def- certified? ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec) (prim f64) (dual f64) (comp f64) (l1 f64)) -> bool
     (let ((g (grade prim dual comp l1 (fx+ (f64-vec-len lc) (f64-vec-len zl)) (env-tol env) (env-sf env))))
-      (and (fx< g 2) (fx<= g (admitted env it lc zl zu)))))
+      (and (fx< g 2) (fx<= g (admitted env it lc zl zu g dual comp)))))
 
   ;; Accumulates sum_i |J_ij| |y_i| down Jacobian column j.
   (def- weighted-col ((jac &f64-vec) (y &f64-vec) (i i64) (j i64) (m i64) (n i64) (acc f64)) -> f64
@@ -668,10 +668,16 @@
   ;; Highest residual grade the multipliers admit. Difference-derivative multipliers that cancel (ratio above 1e6) come
   ;; from nearly parallel rows, valid ones or dependent rows made to look independent by difference noise, and the noise
   ;; they amplify can pass a multiplier-scaled stationarity test at a non-KKT point: they admit only the unscaled test
-  ;; (grade 0), and above 1e8 or nonfinite nothing (-1). Exact first derivatives admit every grade.
-  (def- admitted ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> i64
-    (if (c/parts-exact-first (env-p env)) 1
-      (let ((k (cancellation env it lc zl zu))) (cond ((not (f64<= k 1.0e8)) -1) ((f64> k 1.0e6) 0) (t 1)))))
+  ;; (grade 0), and above 1e8 or nonfinite nothing (-1). Exact first derivatives always admit the unscaled test, and the
+  ;; multiplier-scaled one (grade g = 1, user-unit dual and comp) only within c/cert-cap's cancellation and residual limits.
+  (def- admitted ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec) (g i64) (dual f64) (comp f64)) -> i64
+    (cond
+      ((not (c/parts-exact-first (env-p env)))
+       (let ((k (cancellation env it lc zl zu))) (cond ((not (f64<= k 1.0e8)) -1) ((f64> k 1.0e6) 0) (t 1))))
+      ((fx< g 1) 0)
+      (t (let ((sf (env-sf env)))
+           (c/cert-cap t (f64/ (weighted-max (it-jac it) lc zl zu 0 (f64-vec-len lc) (env-n env) 0.0) sf) (inf-norm (it-g it))
+             dual comp (env-tol env) sf)))))
   ;; State with B reset to the identity (fresh, so the next update rescales it).
   (def- with-eye ((st St) (n i64)) -> St
     (make-st (st-it st) (scaled-eye n 1.0 (f64-vec-make (fx* n n) 0.0) 0) (st-lam st) (st-zl st) (st-zu st) (st-nu st) (st-k st)
