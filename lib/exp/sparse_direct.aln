@@ -517,14 +517,139 @@
         ((res/Err e) (res/Err e))
         ((res/Ok xi) (chol-multi-loop perm lp li lx bs (fx+ i 1) m n (cons xi acc))))))
 
-  ;; Solves A X = B for a vector of right-hand sides reusing one SparseCholFactor.
+  ;; ---------------------------------------------------------------------------
+  ;; Batched multi-RHS Cholesky solve: one RHS-interleaved block Y[i*m + r] keeps every inner loop contiguous
+  ;; (bounds-check-free versioned loops) while each RHS sees exactly the sequential solve's operation order.
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when every RHS has length n and finite lanes, i.e. when the sequential loop would reject none of them.
+  (def- multi-rhs-ok ((bs (vec f64-vec)) (i i64) (m i64) (n i64)) -> bool
+    (cond
+      ((fx>= i m) t)
+      ((not (fx= (f64-vec-len (vec-ref bs i)) n)) nil)
+      ((not (amd/sparse-vec-finite-p (vec-ref bs i))) nil)
+      (t (multi-rhs-ok bs (fx+ i 1) m n))))
+
+  ;; Gathers block column r: y[i*m + r] = b[perm[i]], with o tracking i*m + r.
+  (def- block-gather ((perm i32-vec) (b f64-vec) (y !f64-vec) (i i64) (n i64) (m i64) (o i64)) -> !f64-vec
+    (if (fx>= i n) y (block-gather perm b (put y o (f64-vec-ref b (i32-vec-ref perm i))) (fx+ i 1) n m (fx+ o m))))
+
+  ;; Gathers every RHS r in [r, m) into the interleaved block.
+  (def- block-gather-all ((perm i32-vec) (bs (vec f64-vec)) (y !f64-vec) (r i64) (n i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y (block-gather-all perm bs (block-gather perm (vec-ref bs r) y 0 n m r) (fx+ r 1) n m)))
+
+  ;; Divides block row s..s+m by the factor diagonal for every RHS (the sequential solve's yj / L[j,j]).
+  (def- block-div ((y !f64-vec) (s i64) (dv f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y (block-div (put y (fx+ s r) (f64/ (f64-vec-ref y (fx+ s r)) dv)) s dv (fx+ r 1) m)))
+
+  ;; Forward scatter y[d + r] -= l * y[s + r], rewriting the old value where that RHS's y_j is zero (the
+  ;; sequential solve skips such a column entirely, so a signed zero is never touched).
+  (def- block-axpy ((y !f64-vec) (d i64) (s i64) (l f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m)
+      y
+      (let* ((yj (f64-vec-ref y (fx+ s r))) (yv (f64-vec-ref y (fx+ d r))))
+        (block-axpy (put y (fx+ d r) (if (f64= yj 0.0) yv (f64- yv (f64* l yj)))) d s l (fx+ r 1) m))))
+
+  ;; Two block-axpy scatters of one column per pass (two stores keep the loop small enough to version).
+  (def- block-axpy2 ((y !f64-vec) (d1 i64) (d2 i64) (s i64) (l1 f64) (l2 f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m)
+      y
+      (let* ((yj (f64-vec-ref y (fx+ s r))) (z (f64= yj 0.0))
+             (v1 (f64-vec-ref y (fx+ d1 r))) (v2 (f64-vec-ref y (fx+ d2 r))))
+        (block-axpy2 (put (put y (fx+ d1 r) (if z v1 (f64- v1 (f64* l1 yj)))) (fx+ d2 r) (if z v2 (f64- v2 (f64* l2 yj))))
+          d1 d2 s l1 l2 (fx+ r 1) m))))
+
+  ;; Applies the strictly-lower entries p in [p, end) of column j (block row s) to every RHS, two at a time when their
+  ;; rows differ (a caller-built factor may repeat a row index, which must stay two sequential updates).
+  (def- block-lcol ((li i32-vec) (lx f64-vec) (y !f64-vec) (p i64) (end i64) (s i64) (m i64)) -> !f64-vec
+    (cond
+      ((and (fx<= (fx+ p 2) end) (not (fx= (i32-vec-ref li p) (i32-vec-ref li (fx+ p 1)))))
+       (block-lcol li lx
+         (block-axpy2 y (fx* (i32-vec-ref li p) m) (fx* (i32-vec-ref li (fx+ p 1)) m) s
+           (f64-vec-ref lx p) (f64-vec-ref lx (fx+ p 1)) 0 m)
+         (fx+ p 2) end s m))
+      ((fx< p end)
+       (block-lcol li lx (block-axpy y (fx* (i32-vec-ref li p) m) s (f64-vec-ref lx p) 0 m) (fx+ p 1) end s m))
+      (t y)))
+
+  ;; Forward solve L Y = Y over columns j..n-1 of the interleaved block.
+  (def- block-lsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (j i64) (n i64) (m i64)) -> !f64-vec
+    (if (fx>= j n)
+      y
+      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m))
+             ((y1 !f64-vec) (block-div y s (f64-vec-ref lx p0) 0 m)))
+        (block-lsolve lp li lx (block-lcol li lx y1 (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) s m) (fx+ j 1) n m))))
+
+  ;; Backward accumulation y[s + r] -= l * y[d + r], in memory so each RHS keeps the sequential dot's rounding.
+  (def- block-dot ((y !f64-vec) (s i64) (d i64) (l f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m)
+      y
+      (block-dot (put y (fx+ s r) (f64- (f64-vec-ref y (fx+ s r)) (f64* l (f64-vec-ref y (fx+ d r))))) s d l (fx+ r 1) m)))
+
+  ;; Four consecutive block-dot terms per pass, subtracted in entry order (six accesses keep it versionable).
+  (def- block-dot4 ((y !f64-vec) (s i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (l1 f64) (l2 f64) (l3 f64) (l4 f64)
+                    (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m)
+      y
+      (let* ((a1 (f64- (f64-vec-ref y (fx+ s r)) (f64* l1 (f64-vec-ref y (fx+ d1 r)))))
+             (a2 (f64- a1 (f64* l2 (f64-vec-ref y (fx+ d2 r)))))
+             (a3 (f64- a2 (f64* l3 (f64-vec-ref y (fx+ d3 r))))))
+        (block-dot4 (put y (fx+ s r) (f64- a3 (f64* l4 (f64-vec-ref y (fx+ d4 r))))) s d1 d2 d3 d4 l1 l2 l3 l4 (fx+ r 1) m))))
+
+  ;; Accumulates the strictly-lower entries p in [p, end) of column j into block row s for every RHS.
+  (def- block-ltcol ((li i32-vec) (lx f64-vec) (y !f64-vec) (p i64) (end i64) (s i64) (m i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ p 4) end)
+       (block-ltcol li lx
+         (block-dot4 y s (fx* (i32-vec-ref li p) m) (fx* (i32-vec-ref li (fx+ p 1)) m)
+           (fx* (i32-vec-ref li (fx+ p 2)) m) (fx* (i32-vec-ref li (fx+ p 3)) m)
+           (f64-vec-ref lx p) (f64-vec-ref lx (fx+ p 1)) (f64-vec-ref lx (fx+ p 2)) (f64-vec-ref lx (fx+ p 3)) 0 m)
+         (fx+ p 4) end s m))
+      ((fx< p end)
+       (block-ltcol li lx (block-dot y s (fx* (i32-vec-ref li p) m) (f64-vec-ref lx p) 0 m) (fx+ p 1) end s m))
+      (t y)))
+
+  ;; Backward solve L^T Y = Y over columns j down to 0 of the interleaved block.
+  (def- block-ltsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (if (fx< j 0)
+      y
+      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m))
+             ((y1 !f64-vec) (block-ltcol li lx y (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) s m)))
+        (block-ltsolve lp li lx (block-div y1 s (f64-vec-ref lx p0) 0 m) (fx- j 1) m))))
+
+  ;; Scatters block column r back to natural order: x[perm[i]] = y[i*m + r].
+  (def- block-scatter ((perm i32-vec) (y f64-vec) (x !f64-vec) (i i64) (n i64) (m i64) (o i64)) -> f64-vec
+    (if (fx>= i n) x (block-scatter perm y (put x (i32-vec-ref perm i) (f64-vec-ref y o)) (fx+ i 1) n m (fx+ o m))))
+
+  ;; Unpermutes every RHS in order, failing on the first non-finite solution like the sequential loop.
+  (def- block-unperm ((perm i32-vec) (y f64-vec) (r i64) (n i64) (m i64) (acc (list f64-vec)))
+      -> (res/Result (vec f64-vec) str)
+    (if (fx>= r m)
+      (res/Ok (apply vec (reverse acc)))
+      (let ((x (block-scatter perm y (f64-vec-make n 0.0) 0 n m r)))
+        (if (amd/sparse-vec-finite-p x)
+          (block-unperm perm y (fx+ r 1) n m (cons x acc))
+          (res/Err "sparse_direct: numeric overflow in Cholesky solve")))))
+
+  ;; Solves m >= 2 validated, finite length-n RHS at once; bit-identical to chol-multi-loop on such inputs.
+  (def- chol-multi-block ((perm i32-vec) (lp i32-vec) (li i32-vec) (lx f64-vec) (bs (vec f64-vec)) (m i64) (n i64))
+      -> (res/Result (vec f64-vec) str)
+    (let* (((y0 !f64-vec) (block-gather-all perm bs (f64-vec-make (fx* n m) 0.0) 0 n m))
+           ((y1 !f64-vec) (block-lsolve lp li lx y0 0 n m)))
+      (block-unperm perm (block-ltsolve lp li lx y1 (fx- n 1) m) 0 n m nil)))
+
+  ;; Solves A X = B for a vector of right-hand sides reusing one SparseCholFactor. Inputs the sequential loop
+  ;; would accept in full take the batched block solve; any rejected RHS keeps the sequential error order.
   (def sparse-chol-solve-multi ((fac SparseCholFactor) (bs (vec f64-vec))) -> (res/Result (vec f64-vec) str)
     (match (validate-chol-factor fac)
       ((res/Err e) (res/Err e))
       ((res/Ok n)
-       (let ((lcsc (sparsecholfactor-l fac)))
-         (chol-multi-loop (sparsecholfactor-perm fac) (sp/cscmatrix-indptr lcsc)
-                          (sp/cscmatrix-indices lcsc) (sp/cscmatrix-data lcsc) bs 0 (len bs) n nil)))))
+       (let* ((lcsc (sparsecholfactor-l fac)) (m (len bs))
+              (perm (sparsecholfactor-perm fac)) (lp (sp/cscmatrix-indptr lcsc))
+              (li (sp/cscmatrix-indices lcsc)) (lx (sp/cscmatrix-data lcsc)))
+         (if (and (fx> m 1) (fx> n 0) (fx<= (fx* n m) (hard-max-nnz)) (multi-rhs-ok bs 0 m n))
+           (chol-multi-block perm lp li lx bs m n)
+           (chol-multi-loop perm lp li lx bs 0 m n nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Up-Looking Sparse L D L^T Factorization (Tim Davis LDL algorithm)
