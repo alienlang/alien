@@ -2974,7 +2974,7 @@ xa_air_opt_lv_st_unforce_ok(M, Fname) ->
 %% Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
 %% verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
 %% dispatch of an `lv-wfh` header that ACR revocation removes, and a sqrt(x) / x two-latch map becomes one `v.sqrt`
-%% and one `v.div`. Returns nil or the failing check names.
+%% and one `v.div`; then the window self-test (xa-air-opt-bw-selftest). Returns nil or the failing check names.
 xa_air_opt_lv_selftest() ->
     Src = ("(air-module lv_st (attrs privileged)\n" ++ xa_air_opt_lv_st_ptr_src() ++ xa_air_opt_lv_st_warm("lv_wcp2", nil, nil) ++ xa_air_opt_lv_st_wrem() ++ xa_air_opt_lv_st_warm("lv_wrev2", true, nil) ++ xa_air_opt_lv_st_wrem() ++ xa_air_opt_lv_st_warm("lv_wdiv2", nil, true) ++ xa_air_opt_lv_st_wrem() ++ ")\n"),
     Pr = xa_air_parse_str(Src),
@@ -3010,7 +3010,7 @@ xa_air_opt_lv_selftest() ->
                     ),
                     xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(M, "lv_wdiv2"), "lv-wdiv2-unforce")
                 ],
-                nil
+                xa_air_opt_bw_selftest()
             )
     end.
 
