@@ -2417,13 +2417,14 @@ pub fn xae_t12_fv_push_lam_refs(ps: Val, rest: Val, sc: Val, smap: Val, stk: Val
     let s1 = (if rr.is_none() { stk } else { (if (pairp(rr) &&
         al_truthy(&(xae_proper_list_p(rr))) &&
         (xae_proper_list_len_loop(rr, 0) == 2) &&
-        symbolp(head(rr)) &&
-        (!head(rr).is_none()) &&
-        al_truthy(&({
-            let ar = xae_lookup_tdecl_arity(string_downcase(head(rr).to_string()), smap);
-            ((!ar.is_none()) && (ar == 0))
-        })) &&
-        al_truthy(&(xae_t12_ret_pred_form_p(head(tail(rr)), smap, HashMap::new())))) { cons(cons(head(tail(rr)), map_put(sc, "result", true)), stk) } else { xae_t12_fv_push_spec(rr, sc, smap, stk) }) });
+        (pairp(head(rr)) ||
+            (symbolp(head(rr)) &&
+                (!head(rr).is_none()) &&
+                al_truthy(&({
+                    let ar = xae_lookup_tdecl_arity(string_downcase(head(rr).to_string()), smap);
+                    ((!ar.is_none()) && (ar == 0))
+                })))) &&
+        al_truthy(&(xae_t12_ret_pred_form_p(head(tail(rr)), smap, HashMap::new())))) { xae_t12_fv_push_spec(head(rr), sc, smap, cons(cons(head(tail(rr)), map_put(sc, "result", true)), stk)) } else { xae_t12_fv_push_spec(rr, sc, smap, stk) }) });
     xae_t12_fv_push_param_refs(ps, sc, smap, s1)
 }
 
