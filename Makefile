@@ -656,7 +656,9 @@ build/xa_run_all.aln: $(RUN_MODULES) Makefile | build
 build/alien-run: build/xa_run_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-RUNNER_SRCS := tools/xa_run_tests.aln lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
+# The CLI resolves the sibling manifest import for both native and direct script runs.
+RUNNER_SRCS := tools/xa_run_tests.aln tools/xa_run_tests_exp.aln \
+	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
 build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 	@$(call cached-tool,alien-runner,$(RUNNER_SRCS) build/alien,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" --file tools/xa_run_tests.aln --bin "$$staging/tool")
