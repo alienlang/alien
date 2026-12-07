@@ -1330,18 +1330,19 @@ static int rt_tbe_fast_select(RtState *st, bool eligible, bool half, RtTbeFastFn
 static int rt_tbe_fast_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, const RtSlot *idx, const RtSlot *bo,
                            const RtSlot *psw, int64_t B, int64_t T, int64_t D, int mode, CUdeviceptr pout,
                            char *errcode, char *errbuf, size_t errsz) {
-    int64_t R = D > 0 ? w->numel / D : 0, tb = B * T;
+    int64_t R = D > 0 ? w->numel / D : 0, tb = 0;
+    bool tb_ok = B > 0 && T > 0 && !__builtin_mul_overflow(B, T, &tb);
     int lg = rt_tbe_fast_lg(D);
-    uint64_t gpb = 256u >> lg, ngx = ((uint64_t)tb + gpb - 1) / gpb;
+    uint64_t gpb = 256u >> lg, ngx = tb_ok ? (((uint64_t)tb + gpb - 1) / gpb) : 0u;
     int hi = rt_tbe_fast_hidx(w);
     /* 16-bit rows: one 128-bit load covers 8 columns, so the lane group is nextpow2(D / 8) wide. */
     if (hi >= 0) {
         lg = rt_tbe_fast_lg(D / 2);
         gpb = 256u >> lg;
-        ngx = ((uint64_t)tb + gpb - 1) / gpb;
+        ngx = tb_ok ? (((uint64_t)tb + gpb - 1) / gpb) : 0u;
     }
-    bool eligible = rt_tbe_fast_shape_ok(st, w, D, R) && rt_tbe_fast_al16(pout) && ngx <= (uint64_t)INT32_MAX &&
-                    (hi < 0 || (D & 7) == 0);
+    bool eligible = tb_ok && rt_tbe_fast_shape_ok(st, w, D, R) && rt_tbe_fast_al16(pout) &&
+                    ngx >= 1u && ngx <= (uint64_t)INT32_MAX && (hi < 0 || (D & 7) == 0);
     RtTbeFastFns fn;
     int sel = rt_tbe_fast_select(st, eligible, hi >= 0, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
@@ -1458,9 +1459,12 @@ static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const Rt
  * Returns 1 when handled, 0 when the scalar kernels must run, -1 on error. */
 static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch *ps, uint64_t *cnt_h,
                            char *errcode, char *errbuf, size_t errsz) {
-    int64_t L = a->idx->numel, tb = a->B * a->T;
-    bool eligible = rt_tbe_fast_shape_ok(st, a->w, a->D, a->R) && rt_tbe_fast_al16(a->dout->dev_ptr) &&
-                    L < (int64_t)INT32_MAX - 8192 && tb <= (int64_t)UINT32_MAX;
+    int64_t L = a->idx->numel, tb = 0;
+    /* B==0 or T==0 is allowed here (unlike fwd, where out_n==0 returns early) and handled below as an empty no-op. */
+    bool tb_ok = a->B >= 0 && a->T >= 0 && !__builtin_mul_overflow(a->B, a->T, &tb);
+    bool eligible = tb_ok && L >= 0 && rt_tbe_fast_shape_ok(st, a->w, a->D, a->R) &&
+                    rt_tbe_fast_al16(a->dout->dev_ptr) && L < (int64_t)INT32_MAX - 8192 &&
+                    tb <= (int64_t)UINT32_MAX;
     if (!eligible || rt_tbe_fast_mode() == 0) return 0;
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return -1;
     RtTbeFastFns fn;
