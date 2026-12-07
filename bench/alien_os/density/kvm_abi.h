@@ -50,6 +50,12 @@
 #define K4_MSR_FMASK        0xC0000084u
 #define K4_STAR_VALUE       ((UINT64_C(0x0010) << 48) | (UINT64_C(0x0008) << 32))
 #define K4_FMASK_VALUE      UINT64_C(0x57700) /* TF|IF|DF|IOPL|NT|RF|AC */
+#define K4_CR4_UMIP         (UINT64_C(1) << 11)
+#define K4_CR4_SMEP         (UINT64_C(1) << 20)
+#define K4_CR4_SMAP         (UINT64_C(1) << 21)
+#define K4_FEAT_SMEP        UINT64_C(1)
+#define K4_FEAT_SMAP        UINT64_C(2)
+#define K4_FEAT_UMIP        UINT64_C(4)
 #define K4_LAYOUT_MAGIC UINT64_C(0x4b344c41594f5554) /* "K4LAYOUT" */
 #define K4_LAYOUT_VERSION UINT64_C(3)
 #define K4_PAGE_ALIGN_UP(x) (((uint64_t)(x) + K4_PAGE - 1) & ~(uint64_t)(K4_PAGE - 1))
@@ -58,7 +64,7 @@
 #define K4_HEAP_MAX_DENSITY_BYTES ((uint64_t)K4_NDOMAIN * K4_DOMAIN_PAGES * K4_PAGE)
 #define K4_HEAP_MAX_RPC_BYTES ((uint64_t)K4_RPC_DOMAINS * K4_DOMAIN_PAGES * K4_PAGE)
 
-enum { K4_PROBE, K4_DENSITY, K4_RPC, K4_STORM };
+enum { K4_PROBE, K4_DENSITY, K4_RPC, K4_STORM, K4_WITNESS, K4_IO_TEST };
 
 struct k4_map_range {
     uint64_t gpa, size;
@@ -86,6 +92,13 @@ struct k4_shared {
     uint64_t cr3_domain_loads;
     uint64_t map_count;
     struct k4_map_range map_ranges[K4_MAX_MAP_RANGES];
+    uint64_t io_case;
+    uint64_t idt_vectors;
+    uint64_t dirty_traps;
+    uint64_t flag_leaks;
+    uint64_t cr4_features;
+    uint64_t umip_gp;
+    uint64_t umip_vec;
 };
 _Static_assert(sizeof(struct k4_guest_layout) == 11 * sizeof(uint64_t), "host guest-layout ABI");
 _Static_assert((K4_USER_BASE >> 12) == K4_USER_BASE_PFN, "user code PFN assembly ABI");
