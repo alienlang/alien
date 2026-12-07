@@ -658,12 +658,49 @@
       (list 'xa-air-mir-dump "pos" nil nil
         (list (list "xfn_lam_w8p6" 0 80 t (list (list 0 "xfn_lam_w8p6") (list 2 0 10 36) (list 21))))))))
 
+;; Positive group 07: AIR tail calls the result-typing rules keep accepting (paired with negatives 756-766): a guarded or
+;; tagged-val tail call from a val caller, a module-defined tailcall.rt callee returning the caller's raw type or fewer
+;; vals, and the never-returning rt_b_error from a function with no results.
+(def- xav-air-mir-pos-group-07 () -> list
+  (list
+    (cons "air-pos-tcclo-guard-val-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> (val)
+           (block entry ((c val) (x val))
+             (tailcall.clo c x (attr ret-guard "f64") (attr pure t))))))
+    (cons "air-pos-tcrt-funcall-val-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> (val)
+           (block entry ((c val) (x val))
+             (tailcall.rt (sym rt_b_funcall) c x)))))
+    (cons "air-pos-tcrt-module-raw-f64-callee-raw-f64-ret"
+      '(air-module m
+         (func rt_raw_f64 ((y f64)) -> (f64)
+           (block entry ((y f64))
+             (ret y)))
+         (func f ((x f64)) -> (f64)
+           (block entry ((x f64))
+             (tailcall.rt (sym rt_raw_f64) x)))))
+    (cons "air-pos-tcrt-module-val-callee-val2-ret"
+      '(air-module m
+         (func g ((y val)) -> (val)
+           (block entry ((y val))
+             (ret y)))
+         (func f ((x val)) -> (val val)
+           (block entry ((x val))
+             (tailcall.rt (sym g) x)))))
+    (cons "air-pos-tcrt-error-void-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> ()
+           (block entry ((c val) (x val))
+             (tailcall.rt (sym rt_b_error) c x)))))))
+
 ;; Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 ;; --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 (def xav-air-mir-positive-tests ()
   (xav-amir-cat-segs
     (list (xav-air-mir-pos-group-01) (xav-air-mir-pos-group-02) (xav-air-mir-pos-group-03)
-      (xav-air-mir-pos-group-04) (xav-air-mir-pos-group-05) (xav-air-mir-pos-group-06)) nil))
+      (xav-air-mir-pos-group-04) (xav-air-mir-pos-group-05) (xav-air-mir-pos-group-06) (xav-air-mir-pos-group-07)) nil))
 
 ;; Verify every positive MIR fixture, failing on the first false rejection.
 (def xav-run-air-pos-rt-loop ((tests xai-neg-case-list) (rt-tbls list) verbose (logs-rev xai-str-list))
@@ -1685,6 +1722,26 @@
     (cons "air-mir-neg-w8-jtbls-not-list" "xfn_w8c_21: malformed AIR MIR jump-table metadata (expected proper list)")
     (cons "air-mir-neg-w8-jtbls-bad-entry" "xfn_w8c_22: malformed AIR MIR jump-table entry: (1 2)")))
 
+;; Expected rejection reasons of negative group 45 (tail-call result typing).
+(def- xav-air-neg-expected-group-13 () -> xai-str-pair-list
+  (list
+    (cons "air-neg-tcclo-guard-raw-f64-ret" "f/entry: tailcall.clo ret-guard requires single val return signature")
+    (cons "air-neg-tcclo-raw-f64-ret" "f/entry: tailcall.clo requires an all-val caller return signature")
+    (cons "air-neg-tcrt-funcall-raw-f64-ret" "f/entry: tailcall.rt to rt_b_funcall requires an all-val caller return signature")
+    (cons "air-neg-tcrt-apply-guard-raw-f64-ret" "f/entry: tailcall.rt ret-guard requires single val return signature")
+    (cons "air-neg-tc-val-callee-raw-f64-ret" "f/entry: tailcall to g return types do not match the caller's result types")
+    (cons "air-neg-tc-raw-f64-callee-val-ret" "f/entry: tailcall to g return types do not match the caller's result types")
+    (cons "air-neg-tcrt-module-raw-f64-callee-val-ret"
+      "f/entry: tailcall.rt to rt_raw_f64 return types do not match the caller's result types")
+    (cons "air-neg-tcrt-module-raw-i64-callee-f64-ret"
+      "f/entry: tailcall.rt to rt_raw_i64 return types do not match the caller's result types")
+    (cons "air-neg-tcrt-module-val2-callee-val-ret"
+      "f/entry: tailcall.rt to rt_val2 return types do not match the caller's result types")
+    (cons "air-neg-tcclo-void-ret"
+      "f/entry: tailcall.clo requires an all-val caller return signature (the caller returns no values)")
+    (cons "air-neg-tcrt-funcall-void-ret"
+      "f/entry: tailcall.rt to rt_b_funcall requires an all-val caller return signature (the caller returns no values)")))
+
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 (def xav-air-neg-expected () -> xai-str-pair-list
@@ -1692,7 +1749,8 @@
     (list (xav-air-neg-expected-group-01) (xav-air-neg-expected-group-02) (xav-air-neg-expected-group-03)
       (xav-air-neg-expected-group-04) (xav-air-neg-expected-group-05) (xav-air-neg-expected-group-06)
       (xav-air-neg-expected-group-07) (xav-air-neg-expected-group-08) (xav-air-neg-expected-group-09)
-      (xav-air-neg-expected-group-10) (xav-air-neg-expected-group-11) (xav-air-neg-expected-group-12)) nil))
+      (xav-air-neg-expected-group-10) (xav-air-neg-expected-group-11) (xav-air-neg-expected-group-12)
+      (xav-air-neg-expected-group-13)) nil))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
@@ -1787,6 +1845,11 @@
 ;; Regression source for R63 MED-1: arena catch-handler paths that spill delivered values in rax must verify clean.
 (def xav-air-arena-hnd-path () -> str
   "tests/regress/w9_arena_handler_def_gc64k.aln")
+
+;; Regression source shared with the runtime corpus: `def-` helpers returning a raw `f64` that end in closure,
+;; `funcall`, `apply` and `dyn` calls (each a call, a return check and an unbox before `ret`, never a tail jump).
+(def xav-air-tcclo-path () -> str
+  "tests/regress/r16_air_tailcall_unboxed_clo.aln")
 
 ;; Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 (def xav-air-self-test-targets () -> xai-str-pair-list
@@ -2137,7 +2200,8 @@
 ;; Tags of the positive AIR regression sources verified as AIR, M4b and AIR -O2 (reg_gql and reg_tailfall, AIR and M4b
 ;; only, are collected afterwards).
 (def xav-air-reg3-tags () -> xai-str-list
-  (list "reg_n22" "reg_r3" "reg_mulfx" "reg_wordfx" "reg_tri" "reg_bits" "reg_cr_loop" "reg_arena_hnd"))
+  (list "reg_n22" "reg_r3" "reg_mulfx" "reg_wordfx" "reg_tri" "reg_bits" "reg_cr_loop" "reg_arena_hnd"
+    "reg_tcclo"))
 
 ;; Collect all positive AIR regression sources (xav-air-reg3-tags, then reg_gql and reg_tailfall) into the totals.
 (def xav-collect-air-regs (rmap (af i64) (mf i64) (mi i64) verbose) !io
@@ -2310,9 +2374,9 @@
         (xav-run-sh-units-rt-loop (cdr cases) comp rt-tbls (fx+ cnt 1) verbose
           (if verbose (cons (cat "  [OK] " (nth 0 (car cases)) " -> output verifies") logs-rev) logs-rev))))))
 
-;; Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tailfall
-;; regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the
-;; encoder cross-check in parallel LPT order.
+;; Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
+;; tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
+;; and the encoder cross-check in parallel LPT order.
 (def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
          (n22-lp (xav-write-n22-reg td))
@@ -2363,6 +2427,9 @@
                      (vec 'air "air:reg_arena_hnd:air" (xav-air-arena-hnd-path) "reg_arena_hnd_air" nil)
                      (vec 'air "air:reg_arena_hnd:m4b" (xav-air-arena-hnd-path) "reg_arena_hnd_m4b" t)
                      (vec 'air-o2 "air:reg_arena_hnd:o2" (xav-air-arena-hnd-path) "reg_arena_hnd_air_o2")
+                     (vec 'air "air:reg_tcclo:air" (xav-air-tcclo-path) "reg_tcclo_air" nil)
+                     (vec 'air "air:reg_tcclo:m4b" (xav-air-tcclo-path) "reg_tcclo_m4b" t)
+                     (vec 'air-o2 "air:reg_tcclo:o2" (xav-air-tcclo-path) "reg_tcclo_air_o2")
                      (vec 'air "air:funcall_mv:air" (xav-air-funcall-mv-path) "funcall_mv_air" nil)
                      (vec 'air "air:funcall_mv:m4b" (xav-air-funcall-mv-path) "funcall_mv_m4b" t)
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")

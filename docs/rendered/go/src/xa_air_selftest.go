@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4887,7 +4887,108 @@ func xaAirM4aMmioStage(errs any) any {
 	return xaAirM4aCheckRejectAll(bad, nil, xaAirM4aCheckPassAll(good, nil, errs))
 }
 
-// End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
+// Tail calls hand the callee's results to the caller's caller unchanged, so a closure or `rt_b_*` target (tagged
+// `val`s) and a direct or module-defined `tailcall.rt` callee must match the caller's return types: a raw `f64` return
+// (the unboxed convention) or no results take neither a `ret-guard` nor a `val` result, while `val` callers, matching
+// raw tail calls and the never-returning `rt_b_error` stay legal.
+func xaAirM4aTailcallStage(errs any) any {
+	eff := "(attrs (effects read write alloc move hp trap div noreturn))"
+	gVal := alCat("(func g ((y val)) -> (val) ", eff, " (block entry ((y val)) (ret y)))")
+	gF64 := alCat("(func g ((y f64)) -> (f64) ", eff, " (block entry ((y f64)) (ret y)))")
+	rF64 := alCat("(func rt_raw_f64 ((y f64)) -> (f64) ", eff, " (block entry ((y f64)) (ret y)))")
+	rI64 := alCat("(func rt_raw_i64 ((y i64)) -> (i64) ", eff, " (block entry ((y i64)) (ret y)))")
+	rVal2 := alCat("(func rt_val2 ((y val)) -> (val val) ", eff, " (block entry ((y val)) (ret y y)))")
+	fv := alCat("(func f ((c val) (x val)) -> (f64) ", eff, " (block entry ((c val) (x val)) ")
+	vv := alCat("(func f ((c val) (x val)) -> (val) ", eff, " (block entry ((c val) (x val)) ")
+	v0 := alCat("(func f ((c val) (x val)) -> () ", eff, " (block entry ((c val) (x val)) ")
+	bad := []any{
+		[]any{
+			"tcclo-guard-raw-f64-ret",
+			alCat("(air-module m ", fv, "(tailcall.clo c x (attr ret-guard \"f64\") (attr pure t)))))"),
+			"tailcall.clo ret-guard requires single val return signature",
+		},
+		[]any{
+			"tcclo-raw-f64-ret",
+			alCat("(air-module m ", fv, "(tailcall.clo c x (attr pure t)))))"),
+			"tailcall.clo requires an all-val caller return signature",
+		},
+		[]any{
+			"tcclo-void-ret",
+			alCat("(air-module m ", v0, "(tailcall.clo c x (attr pure t)))))"),
+			"tailcall.clo requires an all-val caller return signature (the caller returns no values)",
+		},
+		[]any{
+			"tcrt-funcall-raw-f64-ret",
+			alCat("(air-module m ", fv, "(tailcall.rt (sym rt_b_funcall) c x))))"),
+			"tailcall.rt to rt_b_funcall requires an all-val caller return signature",
+		},
+		[]any{
+			"tcrt-funcall-void-ret",
+			alCat("(air-module m ", v0, "(tailcall.rt (sym rt_b_funcall) c x))))"),
+			"tailcall.rt to rt_b_funcall requires an all-val caller return signature (the caller returns no values)",
+		},
+		[]any{
+			"tcrt-apply-guard-raw-f64-ret",
+			alCat("(air-module m ", fv, "(tailcall.rt (sym rt_b_apply) c x (attr ret-guard \"f64\")))))"),
+			"tailcall.rt ret-guard requires single val return signature",
+		},
+		[]any{
+			"tcrt-module-raw-f64-callee-val-ret",
+			alCat("(air-module m ", rF64, " (func f ((x f64)) -> (val) ", eff, " (block entry ((x f64)) (tailcall.rt (sym rt_raw_f64) x))))"),
+			"tailcall.rt to rt_raw_f64 ret #0 does not match caller return type",
+		},
+		[]any{
+			"tcrt-module-raw-i64-callee-f64-ret",
+			alCat("(air-module m ", rI64, " (func f ((x i64)) -> (f64) ", eff, " (block entry ((x i64)) (tailcall.rt (sym rt_raw_i64) x))))"),
+			"tailcall.rt to rt_raw_i64 ret #0 does not match caller return type",
+		},
+		[]any{
+			"tcrt-module-val2-callee-val-ret",
+			alCat("(air-module m ", rVal2, " (func f ((x val)) -> (val) ", eff, " (block entry ((x val)) (tailcall.rt (sym rt_val2) x))))"),
+			"tailcall.rt to rt_val2 return arity does not match caller",
+		},
+		[]any{
+			"tc-val-callee-raw-f64-ret",
+			alCat("(air-module m ", gVal, " ", fv, "(tailcall (sym g) x))))"),
+			"tailcall to g ret #0 does not match caller return type",
+		},
+		[]any{
+			"tc-raw-f64-callee-val-ret",
+			alCat("(air-module m ", gF64, " (func f ((x f64)) -> (val) ", eff, " (block entry ((x f64)) (tailcall (sym g) x))))"),
+			"tailcall to g ret #0 does not match caller return type",
+		},
+	}
+	good := []any{
+		[]any{
+			"tcclo-guard-val-ret",
+			alCat("(air-module m ", vv, "(tailcall.clo c x (attr ret-guard \"f64\") (attr pure t)))))"),
+		},
+		[]any{
+			"tcrt-funcall-val-ret",
+			alCat("(air-module m ", vv, "(tailcall.rt (sym rt_b_funcall) c x))))"),
+		},
+		[]any{
+			"tcrt-error-void-ret",
+			alCat("(air-module m ", v0, "(tailcall.rt (sym rt_b_error) c x))))"),
+		},
+		[]any{
+			"tcrt-module-raw-f64-callee-raw-f64-ret",
+			alCat("(air-module m ", rF64, " (func f ((x f64)) -> (f64) ", eff, " (block entry ((x f64)) (tailcall.rt (sym rt_raw_f64) x))))"),
+		},
+		[]any{
+			"tcrt-module-val-callee-val2-ret",
+			alCat("(air-module m ", gVal, " (func f ((x val)) -> (val val) ", eff, " (block entry ((x val)) (tailcall.rt (sym g) x))))"),
+		},
+		[]any{
+			"tc-raw-f64-callee-raw-f64-ret",
+			alCat("(air-module m ", gF64, " (func f ((x f64)) -> (f64) ", eff, " (block entry ((x f64)) (tailcall (sym g) x))))"),
+		},
+	}
+	return xaAirM4aCheckPassAll(good, nil, xaAirM4aCheckRejectMsg(bad, nil, errs))
+}
+
+// End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
+// and tail-call return signatures.
 func xaAirM4aSelftest() any {
 	e0 := xaAirM4aCheckTcSlots(
 		[]any{
@@ -4911,7 +5012,7 @@ func xaAirM4aSelftest() any {
 		nil,
 	)
 	e8 := xaAirM4aOwStage(xaAirM4aR1Stage(xaAirM4aDataStage(xaAirM4aPrivNegStage(xaAirM4aUnprivStage(xaAirM4aPrivStage(e0))))))
-	e9 := xaAirM4aMmioStage(e8)
+	e9 := xaAirM4aTailcallStage(xaAirM4aMmioStage(e8))
 	if (e9 == nil) {
 		return []any{true, "xa-air-m4a-selftest"}
 	} else {
