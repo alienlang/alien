@@ -6,6 +6,7 @@
 
   (import exp.str :as s)
   (import exp.os :as os)
+  (import exp.os_sys :as y)
   (import os_kernel :as k)
   (import os_app_driver :as drv)
   (import os_apps :as apps)
@@ -140,17 +141,25 @@
             "  mir-demo jtbl-ok | jtbl-test-ri | jtbl-signed-jge | rt-pal-mprotect | strict-ffi | staged-overrun"))))
 
   ;; One-shot linear IPC + use-after-move demonstration: allocate frame, transfer shell->ramfs, trigger ERR_MOVED.
+  ;; Stops and rolls back `st` on any earlier step failure so errors propagate cleanly instead of being masked.
   (def- run-uam-demo ((st (map str any))) -> (vec any)
-    (let* ((r1 (k/os-frame-alloc st "shell" "linear-demo-msg" "zero-copy-secret-packet"))
-           (st1 (at r1 0))
-           (fid (cat "f" (str (fx- (k/os-as-i64 (get-or st1 "next_frame" 9) 9) 1))))
-           (r2 (k/os-ipc-send-move st1 "shell" "ramfs" fid))
-           (st2 (at r2 0))
-           (r3 (k/os-frame-read st2 "ramfs" fid))
-           (st3 (at r3 0))
-           (r4 (k/os-frame-read st3 "shell" fid))
-           (st4 (at r4 0)))
-      (vec st4 (cat "1. " (at r1 1) "\n2. " (at r2 1) "\n3. " (at r3 1) "\n4. " (at r4 1)))))
+    (let ((r1 (k/os-frame-alloc st "shell" "linear-demo-msg" "zero-copy-secret-packet")))
+      (if (not (s/starts-with (at r1 1) "ALLOC "))
+        (vec st (cat "UAM-DEMO FAILED (step 1): " (at r1 1)))
+        (let* ((st1 (at r1 0))
+               (fid (cat "f" (str (fx- (k/os-as-i64 (get-or st1 "next_frame" 9) 9) 1))))
+               (r2 (k/os-ipc-send-move st1 "shell" "ramfs" fid)))
+          (if (not (s/starts-with (at r2 1) "IPC MOVE #"))
+            (vec st (cat "UAM-DEMO FAILED (step 2, rolled back): " (at r2 1)))
+            (let* ((st2 (at r2 0))
+                   (r3 (k/os-frame-read st2 "ramfs" fid)))
+              (if (not (s/starts-with (at r3 1) "READ OK"))
+                (vec st (cat "UAM-DEMO FAILED (step 3, rolled back): " (at r3 1)))
+                (let* ((st3 (at r3 0))
+                       (r4 (k/os-frame-read st3 "shell" fid)))
+                  (if (not (s/starts-with (at r4 1) "TRAP ERR_MOVED:"))
+                    (vec st (cat "UAM-DEMO FAILED (step 4, rolled back): " (at r4 1)))
+                    (vec (at r4 0) (cat "1. " (at r1 1) "\n2. " (at r2 1) "\n3. " (at r3 1) "\n4. " (at r4 1))))))))))))
 
   ;; Listing of registered SDK apps with roles and help.
   (def- apps-text () -> str
@@ -175,18 +184,33 @@
   (def os-run-app ((st (map str any)) (name str) (args (list str))) -> (vec any)
     (let ((r (run-app-fx st name args))) (vec (at r 0) (at r 1))))
 
+  ;; Collect the unique principal domain names present in `rows` whose role is in `declared`.
+  (def- launch-doms ((rows (list any)) (declared (list str)) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc)
+      (let* ((row (car rows))
+             (rname (if (mapp row) (get-or row "role" nil) nil))
+             (p (if (mapp row) (get-or row "principal" nil) nil)))
+        (if (and (stringp rname) (not (null (member rname declared))) (y/principal-p p))
+          (let ((dom (y/principal-dom p)))
+            (launch-doms (cdr rows) declared (if (null (member dom acc)) (cons dom acc) acc)))
+          (launch-doms (cdr rows) declared acc)))))
+
   ;; Run an app and also return its effects and exit code: `(vec new-state output effects code)`.
   (def- run-app-fx ((st (map str any)) (name str) (args (list str))) -> (vec any)
     (let ((spec (apps/os-app-find name)))
-      (if (null spec) (vec st (cat "ERR_ARG: unknown app " name " (type 'apps')") (vec) 1)
-        (let* ((d (drv/aod-driver)) (start (k/os-as-i64 (get st "next_cap") 8))
-               (la (os/os-launch d (drv/aod-wrap st (list "shell" "ramfs")) (drv/aod-launch-rows st (os/appspec-roles spec)))))
-          (if (not (at la 1)) (vec st (cat "LAUNCH DENIED: " (at la 2)) (vec) 1)
-            (let* ((out (os/os-run d (at la 0) (at la 2) spec args 2000))
-                   (st1 (drv/aod-unwrap (os/runout-kst out)))
-                   (st2 (revoke-since st1 start (k/os-as-i64 (get st1 "next_cap") 8))))
-              (vec st2 (cat (os/runout-console out) "[exit " (str (os/runout-code out)) "] " (os/runout-msg out))
-                   (os/runout-effects out) (os/runout-code out))))))))
+      (cond ((null spec) (vec st (cat "ERR_ARG: unknown app " name " (type 'apps')") (vec) 1))
+            ((null (os/appspec-roles spec)) (vec st "LAUNCH DENIED: ERR_ARG: app spec lacks an entry role" (vec) 1))
+            (t (let* ((d (drv/aod-driver)) (start (k/os-as-i64 (get st "next_cap") 8))
+                      (roles (os/appspec-roles spec))
+                      (rows (drv/aod-launch-rows st roles))
+                      (doms (launch-doms rows roles nil))
+                      (la (os/os-launch-for d (drv/aod-wrap st doms) rows spec)))
+                 (if (not (at la 1)) (vec st (cat "LAUNCH DENIED: " (at la 2)) (vec) 1)
+                   (let* ((out (os/os-run d (at la 0) (at la 2) spec args 2000))
+                          (st1 (drv/aod-unwrap (os/runout-kst out)))
+                          (st2 (revoke-since st1 start (k/os-as-i64 (get st1 "next_cap") 8))))
+                     (vec st2 (cat (os/runout-console out) "[exit " (str (os/runout-code out)) "] " (os/runout-msg out))
+                          (os/runout-effects out) (os/runout-code out)))))))))
 
   ;; Help text summarizing available interactive AlienOS shell commands.
   (def- help-text () -> str

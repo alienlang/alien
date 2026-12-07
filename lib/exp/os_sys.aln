@@ -116,10 +116,13 @@
   (def- trap-result-p ((r any)) -> bool
     (and (vecp r) (fx= (len r) 3) (or (eq (at r 1) t) (and (null (at r 1)) (stringp (at r 2))))))
 
-  ;; Invoke a driver trap; a malformed driver result becomes ERR_STATE with the input state kept.
+  ;; Invoke a driver trap; malformed results become ERR_STATE and failed traps preserve the input state.
   (def os-trap ((drv OsDriver) (kst any) (p Principal) (op str) (args (vec any))) -> (vec any)
     (let ((r (funcall (osdriver-trap drv) kst p op args)))
-      (if (trap-result-p r) r (os-fail kst "ERR_STATE" (cat "driver " (osdriver-name drv) " returned malformed result")))))
+      (cond ((not (trap-result-p r))
+             (os-fail kst "ERR_STATE" (cat "driver " (osdriver-name drv) " returned malformed result")))
+            ((null (at r 1)) (vec kst nil (at r 2)))
+            (t r))))
 
   ;; Drain pending effects through the driver; a malformed result yields no effects and the input state.
   (def os-drain ((drv OsDriver) (kst any)) -> (vec any)

@@ -12,12 +12,14 @@
 ;; Maximum incoming JSON envelope size accepted from the Wasm host (2 MiB).
 (def- max-req-bytes () -> i64 2097152)
 
-;; Write byte string `s` into caller linear-memory output buffer; returns length or `-1 - len` if resize needed.
+;; Write byte string `s` into caller linear-memory output buffer; returns length, `-1` on null non-empty buffer, or `-1 - len` on resize.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((n (len s)))
-    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
-      (fx- -1 n)
-      (progn (ffi-write-bytes out-buf out-cap s) n))))
+    (cond
+      ((fx< out-cap 0) -1)
+      ((and (fx> out-cap 0) (ffi-ptr-null? out-buf)) -1)
+      ((or (ffi-ptr-null? out-buf) (fx< out-cap n)) (fx- -1 n))
+      (t (progn (ffi-write-bytes out-buf out-cap s) n)))))
 
 ;; Report errors without returning a state that the browser would adopt.
 (def- state-error ((out-buf any) (out-cap i64)) -> i64 !ffi
@@ -32,7 +34,7 @@
 
 ;; Boot a fresh AlienOS snapshot with a fixed response prefix.
 (def os-boot-json ((out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (fx< out-cap 0) -1
+  (if (or (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-buf))) -1
     (with-arena
       (write-response
         "{\"ok\":true,\"output\":\"AlienOS booted in WebAssembly (zero server, pure Alien microkernel core). Type 'help' or click a scenario.\",\"state\":"
@@ -56,7 +58,7 @@
 ;; Execute one pure, resize-idempotent snapshot transition with a bounded input read.
 (def os-step-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< in-len 0) (fx< out-cap 0)) -1)
+    ((or (fx< in-len 0) (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-buf))) -1)
     ((or (fx> in-len (max-req-bytes)) (fx= in-len 0)) (state-error out-buf out-cap))
     ((ffi-ptr-null? in-ptr) -1)
     (t (with-arena (step-request (ffi-read-str in-ptr in-len) out-buf out-cap)))))
