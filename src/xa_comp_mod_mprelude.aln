@@ -1633,7 +1633,7 @@
   (if (null fns)
     (reverse acc)
     (xa-air-opt-hl-fns-loop (cdr fns) data-kinds
-      (cons (xa-air-opt-l-fn (xa-air-h2l-fn-with-data (xa-air-opt-h-fn (car fns)) data-kinds)) acc))))
+      (cons (xa-air-opt-l-fn (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (car fns) data-kinds) data-kinds)) acc))))
 
 ;; Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
 (def xa-air-opt-hl-par-chunk (task)

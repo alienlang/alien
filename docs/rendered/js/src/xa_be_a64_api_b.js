@@ -5134,7 +5134,7 @@ function xaBeA64ParFusedChunkLoop(hfuncs, dataKinds, funs, topFn, prof, svM, fnL
   if ((hfuncs === null)) {
     return [mod, sst, jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
-    const afn1 = xaAirOptHFn(head(hfuncs));
+    const afn1 = xaAirOptHFnDk(head(hfuncs), dataKinds);
     const afn2 = xaAirH2lFnWithData(afn1, dataKinds);
     const afn3 = xaAirOptLFn(afn2);
     const afn4 = ((prof === null) ? afn3 : xaAirAttachProfFidOne(afn3, funs, topFn));

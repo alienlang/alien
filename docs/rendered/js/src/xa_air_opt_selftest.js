@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 113 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2269,5 +2269,199 @@ function xaAirOptStW6cChecks() {
     xaAirOptStCheck((al_truthy(fnPu) ? al_equal(xaAirOptStBrArmTarget(fnPu, "pa", 2n), "j") : null), "w6c-jt-param-use-no-bypass"),
     xaAirOptStCheck((al_truthy(fnOk) ? al_equal(xaAirOptStBrArmTarget(fnOk, "pa", 2n), "pos") : null), "w6c-jt-param-ok-threaded")
   ];
+}
+
+/**
+ * Box-forwarding fixtures, part 1: unboxes of a raw parameter's box in two blocks (forwarded, box deleted), a
+ * value-only re-box of a proven `f64` join parameter (replaced), the same re-box returned, consed or `eq`-compared
+ * (kept), and a re-box of a parameter not proven `f64` (kept with its unbox). Each re-boxed value is a parameter of a
+ * block the entry jumps to, so only the identity and proof rules can keep its box.
+ */
+function xaAirSroaStBxSrcA() {
+  const hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  const rb = "      (= (u f64) (h.f64.unbox v))\n      (= (b val) (h.f64.box u) (facts (kind f64)))\n";
+  const e1 = ("    (block entry ((v0 val ((kind f64))))\n      (jump k v0))\n    (block k ((v val ((kind f64))))\n" + rb);
+  const e2 = "      (jump k v0))\n    (block k ((v val";
+  return ("  (func bx_fwd ((x f64) (c b1)) -> (f64)\n" + hd + "    (block entry ((x f64) (c b1))\n" + "      (= (b val) (h.f64.box x) (facts (kind f64)))\n      (br c l r))\n" + "    (block l ()\n      (= (u f64) (h.f64.unbox b))\n      (ret u))\n" + "    (block r ()\n      (= (u2 f64) (h.f64.unbox b))\n      (ret u2)))\n" + "  (func bx_rebox ((v0 val ((kind f64))) (w val ((kind f64)))) -> (val)\n" + hd + "    (block entry ((v0 val ((kind f64))) (w val ((kind f64))))\n" + e2 + " ((kind f64))))\n" + rb + "      (= (r val) (call.rt (sym rt_b_f64_add) b w))\n      (ret r)))\n" + "  (func bx_ret ((v0 val ((kind f64)))) -> (val)\n" + hd + e1 + "      (ret b)))\n" + "  (func bx_cons ((v0 val ((kind f64)))) -> (val)\n" + hd + e1 + "      (= (p val) (h.cons b v))\n      (ret p)))\n" + "  (func bx_eq ((v0 val ((kind f64)))) -> (val)\n" + hd + e1 + "      (= (e b1) (h.eq b v))\n      (br e y n))\n" + "    (block y ()\n      (= (t1 val) (h.const t))\n      (ret t1))\n" + "    (block n ()\n      (= (n1 val) (h.const nil))\n      (ret n1)))\n" + "  (func bx_unproven ((v0 val) (w val ((kind f64)))) -> (val)\n" + hd + "    (block entry ((v0 val) (w val ((kind f64))))\n" + e2 + "))\n" + rb + "      (= (r val) (call.rt (sym rt_b_f64_add) b w))\n      (ret r)))\n");
+}
+
+/**
+ * Box-forwarding fixtures, part 2: re-boxes merged at a join whose parameter only feeds an `f64` multiply (replaced)
+ * or is returned (kept), an unbox through an `h.check` alias (forwarded), a two-level box chain (forwarded to the raw
+ * value), an unbox of a re-box re-targeted to the boxed source in its own block, the re-box of a checked field read
+ * (not raw-available: kept, its unbox not re-targeted), and the same chain without `loop-opt` (untouched).
+ */
+function xaAirSroaStBxSrcB() {
+  const hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  const arms = ("    (block entry ((v0 val ((kind f64))) (w0 val ((kind f64))) (c b1))\n      (jump k v0 w0))\n" + "    (block k ((v val ((kind f64))) (w val ((kind f64))))\n      (br c l r))\n" + "    (block l ()\n      (= (u1 f64) (h.f64.unbox v))\n      (= (b1 val) (h.f64.box u1))\n      (jump j b1))\n" + "    (block r ()\n      (= (u2 f64) (h.f64.unbox w))\n      (= (b2 val) (h.f64.box u2))\n      (jump j b2))\n");
+  const chain = ("    (block entry ((x f64))\n      (= (b1 val) (h.f64.box x))\n      (= (u1 f64) (h.f64.unbox b1))\n" + "      (= (b2 val) (h.f64.box u1))\n      (jump j))\n" + "    (block j ()\n      (= (u2 f64) (h.f64.unbox b2))\n      (ret u2)))\n");
+  return ("  (func bx_join ((v0 val ((kind f64))) (w0 val ((kind f64))) (c b1)) -> (f64)\n" + hd + arms + "    (block j ((p val))\n      (= (s val) (call.rt (sym rt_b_f64_mul) p p))\n      (= (o f64) (h.f64.unbox s))\n" + "      (ret o)))\n" + "  (func bx_join_ret ((v0 val ((kind f64))) (w0 val ((kind f64))) (c b1)) -> (val)\n" + hd + arms + "    (block j ((p val))\n      (ret p)))\n" + "  (func bx_alias ((x f64)) -> (f64)\n" + hd + "    (block entry ((x f64))\n" + "      (= (b val) (h.f64.box x) (facts (kind f64)))\n      (= (c val) (h.check (kind f64) b))\n" + "      (= (u f64) (h.f64.unbox c))\n      (ret u)))\n" + "  (func bx_chain ((x f64)) -> (f64)\n" + hd + chain + "  (func bx_retarget ((v0 val) (c b1)) -> (f64)\n" + hd + "    (block entry ((v0 val) (c b1))\n      (jump k v0))\n" + "    (block k ((v val))\n      (= (u f64) (h.f64.unbox v))\n      (= (b val) (h.f64.box u))\n      (br c l r))\n" + "    (block l ()\n      (= (u2 f64) (h.f64.unbox b))\n      (ret u2))\n    (block r ()\n      (ret u)))\n" + "  (func bx_loaded ((p val) (w val ((kind f64))) (c b1)) -> (f64)\n" + hd + "    (block entry ((p val) (w val ((kind f64))) (c b1))\n" + "      (= (f val) (l.load (type val) p (i 19)))\n      (= (g val) (h.check (kind f64) f))\n" + "      (= (u f64) (h.f64.unbox g))\n      (= (b val) (h.f64.box u) (facts (kind f64)))\n      (br c l r))\n" + "    (block l ()\n      (= (s val) (call.rt (sym rt_b_f64_add) b w))\n      (= (o f64) (h.f64.unbox s))\n      (ret o))\n" + "    (block r ()\n      (= (u2 f64) (h.f64.unbox b))\n      (ret u2)))\n" + "  (func bx_noattr ((x f64)) -> (f64)\n    (attrs (effects read write alloc move hp trap div))\n" + chain);
+}
+
+/** Text of the chained value-only re-boxes `u_i = unbox b_(i-1)`, `b_i = box u_i` for `i` from `i` to `n`. */
+function xaAirSroaStBxChain(i, n, acc) {
+  if ((i > n)) {
+    return acc;
+  } else {
+    return xaAirSroaStBxChain(al_wrap((i + 1n)), n, (acc + "      (= (u" + al_str(i) + " f64) (h.f64.unbox b" + al_str(al_wrap((i - 1n))) + "))\n      (= (b" + al_str(i) + " val) (h.f64.box u" + al_str(i) + ") (facts (kind f64)))\n"));
+  }
+}
+
+/**
+ * Box-forwarding fixtures, part 3: a chain of 65 value-only re-boxes (every use resolves to the chain's root, not to a
+ * deleted link), and `unique` re-boxes merged into a `unique` join parameter (kept: the parameter's edges must stay
+ * unique).
+ */
+function xaAirSroaStBxSrcC() {
+  const hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+  return ("  (func bx_deep ((v0 val ((kind f64))) (w val ((kind f64)))) -> (val)\n" + hd + "    (block entry ((v0 val ((kind f64))) (w val ((kind f64))))\n      (jump k v0))\n    (block k ((b0 val ((kind f64))))\n" + xaAirSroaStBxChain(1n, 65n, "") + "      (= (r val) (call.rt (sym rt_b_f64_add) b65 w))\n      (ret r)))\n" + "  (func bx_unique ((v0 val ((kind f64))) (c b1)) -> (val)\n" + hd + "    (block entry ((v0 val ((kind f64))) (c b1))\n      (jump k v0))\n    (block k ((v val ((kind f64))))\n      (br c l r))\n" + "    (block l ()\n      (= (u1 f64) (h.f64.unbox v))\n      (= (b1 val) (h.f64.box u1) (facts (kind f64) unique))\n      (jump j b1))\n" + "    (block r ()\n      (= (u2 f64) (h.f64.unbox v))\n      (= (b2 val) (h.f64.box u2) (facts (kind f64) unique))\n      (jump j b2))\n" + "    (block j ((p val ((kind f64) unique)))\n      (= (s val) (call.rt (sym rt_b_f64_add) p p))\n      (ret s)))\n");
+}
+
+/** Instruction `op` of function `fname` reads variable `vn` in some operand. */
+function xaAirSroaStReadsP(m, fname, op, vn) {
+  const fn = xaAirOptLicmStFindFn(m, fname);
+  return (
+    (!(fn === null))
+      ? xaAirSroaStReadsBlks(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), op, vn)
+      : null
+  );
+}
+
+/** Block walk of `xa-air-sroa-st-reads-p`. */
+function xaAirSroaStReadsBlks(blocks, b, nb, op, vn) {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy(xaAirSroaStReadsInsts(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n, op, vn))) {
+    return true;
+  } else {
+    return xaAirSroaStReadsBlks(blocks, al_wrap((b + 1n)), nb, op, vn);
+  }
+}
+
+/** Instruction walk of `xa-air-sroa-st-reads-p`. */
+function xaAirSroaStReadsInsts(insts, i, op, vn) {
+  if ((i >= al_len(insts))) {
+    return null;
+  } else if ((al_equal(al_str(xaAirInstOp(al_vec_ref(insts, i))), op) &&
+    al_truthy(xaAirVInListP([sym("var"), vn], xaAirInstArgs(al_vec_ref(insts, i)))))) {
+    return true;
+  } else {
+    return xaAirSroaStReadsInsts(insts, al_wrap((i + 1n)), op, vn);
+  }
+}
+
+/** Runs the box-forwarding self-test over the three fixture parts. Returns the failing check names. */
+function xaAirSroaBxSelftest() {
+  const pr = xaAirParseStr(("(air-module st_bx\n" + xaAirSroaStBxSrcA() + xaAirSroaStBxSrcB() + xaAirSroaStBxSrcC() + ")\n"));
+  if (al_truthy(xaAirErrP(pr))) {
+    return [("bx-parse: " + al_str(tail(pr)))];
+  } else {
+    const m0 = tail(pr);
+    const m = xaAirMkMod(
+      xaAirModName(m0),
+      xaAirModData(m0),
+      xaAirSroaStMap(xaAirModFuncs(m0), null),
+      xaAirModAttrs(m0)
+    );
+    const v0 = xaAirVerifyMod(m0);
+    const v1 = xaAirVerifyMod(m);
+    return xaAirOptLicmStFails(
+      [
+        xaAirOptLicmStCheck(al_bool((!(head(v0) === null))), "bx-fixture-verify"),
+        xaAirOptLicmStCheck(al_bool((!(head(v1) === null))), "bx-out-verify"),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "bx_fwd", "h.f64.box") === 0n)) &&
+            al_bool((xaAirSroaStN(m, "bx_fwd", "h.f64.unbox") === 0n))
+          ),
+          "bx-unbox-forwarded"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_rebox", "h.f64.box") === 0n)
+              ? (
+                (xaAirSroaStN(m, "bx_rebox", "h.f64.unbox") === 0n)
+                  ? xaAirSroaStReadsP(m, "bx_rebox", "call.rt", "v")
+                  : null
+              )
+              : null
+          ),
+          "bx-rebox-replaced"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirSroaStN(m, "bx_ret", "h.f64.box") === 1n)), "bx-returned-kept"),
+        xaAirOptLicmStCheck(al_bool((xaAirSroaStN(m, "bx_cons", "h.f64.box") === 1n)), "bx-consed-kept"),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_eq", "h.f64.box") === 1n)
+              ? xaAirSroaStReadsP(m, "bx_eq", "h.eq", "b")
+              : null
+          ),
+          "bx-identity-kept"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "bx_unproven", "h.f64.box") === 1n)) &&
+            al_bool((xaAirSroaStN(m, "bx_unproven", "h.f64.unbox") === 1n))
+          ),
+          "bx-unproven-kept"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirSroaStN(m, "bx_join", "h.f64.box") === 0n)), "bx-join-replaced"),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_join_ret", "h.f64.box") === 2n)),
+          "bx-join-escape-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_alias", "h.f64.unbox") === 0n)),
+          "bx-alias-forwarded"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "bx_chain", "h.f64.box") === 0n)) &&
+            al_bool((xaAirSroaStN(m, "bx_chain", "h.f64.unbox") === 0n))
+          ),
+          "bx-chain-forwarded"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            al_bool((xaAirSroaStN(m, "bx_retarget", "h.f64.box") === 0n)) &&
+            (
+              al_bool((xaAirSroaStN(m, "bx_retarget", "h.f64.unbox") === 2n)) &&
+              al_bool((!(al_truthy(xaAirSroaStReadsP(m, "bx_retarget", "h.f64.unbox", "b")))))
+            )
+          ),
+          "bx-unbox-retargeted"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_loaded", "h.f64.box") === 1n)
+              ? (
+                al_truthy(xaAirSroaStReadsP(m, "bx_loaded", "h.f64.unbox", "b"))
+                  ? xaAirSroaStReadsP(m, "bx_loaded", "call.rt", "b")
+                  : null
+              )
+              : null
+          ),
+          "bx-loaded-rebox-kept"
+        ),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "bx_deep", "h.f64.box") === 0n)
+              ? xaAirSroaStReadsP(m, "bx_deep", "call.rt", "b0")
+              : null
+          ),
+          "bx-deep-chain-resolved"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirSroaStN(m, "bx_unique", "h.f64.box") === 2n)),
+          "bx-unique-param-kept"
+        ),
+        xaAirOptLicmStCheck(
+          al_eq(xaAirOptLicmStFindFn(m, "bx_noattr"), xaAirOptLicmStFindFn(m0, "bx_noattr")),
+          "bx-no-attr-untouched"
+        )
+      ],
+      null
+    );
+  }
 }
 

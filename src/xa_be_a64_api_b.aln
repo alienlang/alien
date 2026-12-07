@@ -2672,7 +2672,7 @@
                                      jit-p bclo-seen bclo-acc rt-seen rt-acc)
   (if (null hfuncs)
     (list mod sst jit-p bclo-seen bclo-acc rt-acc)
-    (let* ((afn1 (xa-air-opt-h-fn (car hfuncs)))
+    (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
            (afn2 (xa-air-h2l-fn-with-data afn1 data-kinds))
            (afn3 (xa-air-opt-l-fn afn2))
            (afn4 (if (null prof) afn3 (xa-air-attach-prof-fid-one afn3 funs top-fn)))
