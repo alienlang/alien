@@ -5,9 +5,9 @@
 ;;; with OUT it writes the full encoded output instead, for the harness's SHA-256 check. The three workloads are
 ;;; specified in bench/h2_ws/README.md and implemented identically by every baseline.
 
-(import exp.hpack :as hp)
-(import exp.http2_frame :as fr)
-(import exp.websocket :as ws)
+(import hpack :as hp)
+(import http2_frame :as fr)
+(import websocket :as ws)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------

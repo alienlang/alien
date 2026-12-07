@@ -33,9 +33,9 @@
   (import acr_tls_pqc :as tpq)
   (import acr_quic_wire :as w)
   (import result :as res)
-  (import exp.crypto_mlkem :as kem)
-  (import exp.crypto_aes_ct :as aesct)
-  (import exp.x509_pqc :as pqc)
+  (import crypto_mlkem :as kem)
+  (import crypto_aes_ct :as aesct)
+  (import x509_pqc :as pqc)
 
   ;; ==========================================================================
   ;; 1. Cipher suite, group and preference identifiers and byte helpers
@@ -107,7 +107,7 @@
       (error "acr_quic_crypto: AES-128-ECB requires 16-byte key and block")
       (bytes-aes128-ecb-block key block)))
 
-  ;; AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+  ;; AES-256 single block on the constant-time bitsliced crypto_aes_ct (no table lookups, no secret
   ;; branches); other key or block lengths are fatal.
   (def aes256-ecb-block ((key str) (block str)) -> str
     (if (or (not (fx= (len key) 32)) (not (fx= (len block) 16)))
@@ -373,7 +373,7 @@
       (der-seq (cat tbs sig-alg (der-bits sig)))))
 
   ;; Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
-  ;; ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+  ;; ML-DSA signature with x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
   (def quic-mldsa-cert ((level i64) (xi str)) -> (? (pair str str))
     (match (pqc/mldsa-key-from-seed level xi)
       ((res/Err _) nil)
@@ -813,7 +813,7 @@
   (def- kex-derive ((priv str) (label str) (n i64)) -> str (tls/hkdf-expand-label priv label "" n))
 
   ;; True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
-  ;; constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+  ;; constant time; crypto already rejects low-order points, this guards the combined value too).
   (def- hybrid-ss-ok ((ss str)) -> bool
     (and (fx= (len ss) 64) (not (w/ct-eq (sub ss 32 64) (w/zeros 32))) (not (w/ct-eq (sub ss 0 32) (w/zeros 32)))))
 

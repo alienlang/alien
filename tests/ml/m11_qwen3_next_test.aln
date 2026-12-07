@@ -15,12 +15,12 @@
 ;;;   7. Optional live --ckpt-dir 4-layer real-weight smoke & live PyTorch 2.17 BF16 cosine >= 0.985
 ;;; Prints M11_QWEN3_NEXT_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.qwen3_next_serve :as qn)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_next_serve :as qn)
 
 ;; Unwraps an (ok . v) pair or raises with context.
 (def must (name res)

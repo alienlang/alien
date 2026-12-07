@@ -5,11 +5,11 @@
 ;;; loop that is timed is the loop that is cross-checked bit-for-bit against OpenSSL and Go.
 
 (import result :as res)
-(import exp.crypto :as c)
-(import exp.crypto_sha3 :as sha3)
-(import exp.x509_crypto :as x5)
-(import exp.crypto_mlkem :as kem)
-(import exp.crypto_mldsa :as dsa)
+(import crypto :as c)
+(import crypto_sha3 :as sha3)
+(import x509_crypto :as x5)
+(import crypto_mlkem :as kem)
+(import crypto_mldsa :as dsa)
 
 ;; Unwrap a Result or abort on an unexpected benchmark error.
 (def- (ok! a) ((r (res/Result a str))) -> a

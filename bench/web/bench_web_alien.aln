@@ -3,14 +3,14 @@
 ;;; Compile with: build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/bench_web_alien.aln --out-elf ...
 
 (import result :as res)
-(import exp.web.types :as wt)
-(import exp.web.router :as wr)
-(import exp.web.html :as wh)
-(import exp.web.mw :as mw)
-(import exp.web.aln_rpc :as alnr)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.server :as srv)
-(import exp.web.rpc_net :as rnet)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.html :as wh)
+(import web.mw :as mw)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.server :as srv)
+(import web.rpc_net :as rnet)
 
 ;; Build the compiled two-tier radix router for W1, W4, and W8a.
 (def- make-bench-router () -> wr/Router

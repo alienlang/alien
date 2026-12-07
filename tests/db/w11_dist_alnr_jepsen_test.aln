@@ -5,8 +5,8 @@
 ;;; with its own durable WAL directory under one mktemp -d root, which is removed on exit together with every
 ;;; process (graceful stdin-EOF shutdown, then pkill -9 as a safety net).
 (import result :as res)
-(import exp.db.acr_dist_alnr :as da)
-(import exp.db.acr_dist_alnr_node :as dn)
+(import db.acr_dist_alnr :as da)
+(import db.acr_dist_alnr_node :as dn)
 
 ;; Abort on a failed assertion, keeping the invariant name in the error.
 (def- check ((label str) (ok bool)) -> bool !io

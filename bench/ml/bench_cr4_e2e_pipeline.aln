@@ -10,11 +10,11 @@
 ;;;   ./build/alien-run --lib-dir lib bench/ml/bench_cr4_e2e_pipeline.aln -- --self-test
 ;;;   ./build/alien-run --lib-dir lib bench/ml/bench_cr4_e2e_pipeline.aln -- --quick --json /tmp/cr4_e2e.json
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.soak_chaos :as sc)
-(import exp.ml.soak_chaos_rt :as scrt)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.soak_chaos :as sc)
+(import ml.soak_chaos_rt :as scrt)
 
 ;; Unwraps (ok . val) or exits with a descriptive error.
 (def- must-ok ((label str) (r (pair sym any))) -> any

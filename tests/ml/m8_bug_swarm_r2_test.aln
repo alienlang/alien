@@ -16,22 +16,22 @@
 ;;;  10. perf(ml) 9e480be audit: copy_strided overlapping transpose + size-1 max-stride overflow,
 ;;;      AVX-512F tanh(-0.0f) sign bit, alien_exp2f [127.5,128.0) & NaN/Inf, inline RPC boundaries
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.lora :as lora)
-(import exp.ml.hf_llama :as llama)
-(import exp.ml.triton :as tr)
-(import exp.ml.triton_autotune :as ta)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.ptx_emit :as pe)
-(import exp.ml.ptx_interp :as pi)
-(import exp.ml.runtime :as rt)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.ckpt :as ckpt)
+(import ml.lora :as lora)
+(import ml.hf_llama :as llama)
+(import ml.triton :as tr)
+(import ml.triton_autotune :as ta)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+(import ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and test utilities
@@ -493,7 +493,7 @@
          (tr (xa-try
                (lambda ()
                  (let* ((r (sh/exec-cmd (list "./build/alien-render" "--lang" "cpp"
-                                              "--file" "lib/exp/ml/tensor.aln" "--out" out-p) ""))
+                                              "--file" "lib/ml/tensor.aln" "--out" out-p) ""))
                         (_rc (assert-eq "alien-render --lang cpp succeeds" 0 (at r 0)))
                         (txt (sh/read-file-or out-p ""))
                         (_i1 (assert-true "emits #include <cstddef>" (s/contains txt "#include <cstddef>")))

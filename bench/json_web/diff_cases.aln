@@ -5,15 +5,15 @@
 ;;; against two library trees (each beside its own jwdiff_compat module) in several modes and compares the output.
 ;;; Usage: alien-run --lib-dir lib bench/json_web/diff_cases.aln [CASES-PER-FAMILY] (default 600, ten families)
 
-(import exp.json :as json)
-(import exp.sjson :as sjson)
-(import exp.jsonl :as jsonl)
-(import exp.jsonrpc :as rpc)
-(import exp.sse :as sse)
-(import exp.webauth :as wa)
-(import exp.semver :as sv)
-(import exp.glob :as glob)
-(import exp.crypto :as crypto)
+(import json :as json)
+(import sjson :as sjson)
+(import jsonl :as jsonl)
+(import jsonrpc :as rpc)
+(import sse :as sse)
+(import webauth :as wa)
+(import semver :as sv)
+(import glob :as glob)
+(import crypto :as crypto)
 (import result :as r)
 (import jwdiff_compat :as compat)
 
@@ -306,7 +306,7 @@
 ;; Families
 ;; ---------------------------------------------------------------------------
 
-;; exp.json parsers on generated and damaged texts, including the range parser on a random window.
+;; json parsers on generated and damaged texts, including the range parser on a random window.
 (def- case-json-parse ((s i64) (i i64)) -> i64 (!io !try)
   (let* ((text (mutate (kid s 1) (gen-text (kid s 2) 0)))
          (n (len text))
@@ -319,7 +319,7 @@
                    (fx+ (emit (cat id "d") (lambda () (show (json/parse-unique-array-item text))))
                         (emit (cat id "e") (lambda () (show (compat/xparse-range (cat "  " text " ]") (fx+ a 2) (fx+ b 2)))))))))))
 
-;; exp.json serializers on generated values, at random starting depths, and as JSON Lines.
+;; json serializers on generated values, at random starting depths, and as JSON Lines.
 (def- case-json-write ((s i64) (i i64)) -> i64 (!io !try)
   (let* ((v (gen-val (kid s 1) 0))
          (vs (gen-vals (kid s 2) 0 (pick (kid s 3) 5) 0 nil))
@@ -330,7 +330,7 @@
               (fx+ (emit (cat id "c") (lambda () (show (compat/xstringify-lines (cons v vs)))))
                    (emit (cat id "d") (lambda () (show (json/quote-str (concat-n (kid s 5) 4 raw-piece 0 nil))))))))))
 
-;; exp.sjson decoder and both encoders.
+;; sjson decoder and both encoders.
 (def- case-sjson ((s i64) (i i64)) -> i64 (!io !try)
   (let ((text (mutate (kid s 1) (gen-text (kid s 2) 0)))
         (v (gen-val (kid s 3) 0))
@@ -354,7 +354,7 @@
                  (choose (kid s (fx+ i 300)) (list "\n" "\n" "\r\n" "")))
             acc))))
 
-;; exp.jsonl batch, recovering and streaming parsers, and the encoder.
+;; jsonl batch, recovering and streaming parsers, and the encoder.
 (def- case-jsonl ((s i64) (i i64)) -> i64 (!io !try)
   (let ((text (gen-lines (kid s 1) (pick (kid s 2) 9) 0 nil))
         (vs (gen-vals (kid s 3) 0 (pick (kid s 4) 6) 0 nil))
@@ -387,7 +387,7 @@
       ((equal m "sum") (rpc/encode-result id 6))
       (t (rpc/encode-error id -32601 "Method not found")))))
 
-;; exp.jsonrpc frame parser, dispatcher and encoders.
+;; jsonrpc frame parser, dispatcher and encoders.
 (def- case-jsonrpc ((s i64) (i i64)) -> i64 (!io !try)
   (let ((line (gen-frame (kid s 1)))
         (id (cat "rp" (str i)))
@@ -415,7 +415,7 @@
                 (t (cat "bogus line" eol)))
               acc)))))
 
-;; exp.sse event parser and OpenAI stream accumulator.
+;; sse event parser and OpenAI stream accumulator.
 (def- case-sse ((s i64) (i i64)) -> i64 (!io !try)
   (let ((text (gen-sse (kid s 1) (pick (kid s 2) 10) 0 nil))
         (id (cat "ss" (str i))))
@@ -431,7 +431,7 @@
 (def- path-piece ((s i64)) -> str
   (choose s (list "src" "/" "lib" "a" "b" "test_x" ".aln" ".py" "node_modules" "README.md" "x.json" "*" "C" "deep" "/" "/")))
 
-;; exp.glob matching across options, and gitignore rules.
+;; glob matching across options, and gitignore rules.
 (def- case-glob ((s i64) (i i64)) -> i64 (!io !try)
   (let* ((pat (concat-n (kid s 1) (fx+ 1 (pick (kid s 2) 6)) glob-piece 0 nil))
          (path (concat-n (kid s 3) (pick (kid s 4) 24) path-piece 0 nil))
@@ -455,7 +455,7 @@
     (4 (cat (str (pick (kid s 7) 3)) "." (str (pick (kid s 8) 3)) "." (str (pick (kid s 9) 3)) "-" (str (pick (kid s 10) 3))))
     (t (cat "2.0.0-rc." (str (pick (kid s 11) 12)) "+meta"))))
 
-;; exp.semver parsing, formatting, ordering and requirements.
+;; semver parsing, formatting, ordering and requirements.
 (def- case-semver ((s i64) (i i64)) -> i64 (!io !try)
   (let ((a (gen-version (kid s 1)))
         (b (gen-version (kid s 2)))
@@ -486,7 +486,7 @@
       (let ((p (pick (kid s 1) n)))
         (cat (sub tok 0 p) (if (fx= (byte tok p) 65) "B" "A") (sub tok (fx+ p 1) n))))))
 
-;; exp.webauth HS256 and EdDSA JWT sign/verify, including tampered and expired tokens.
+;; webauth HS256 and EdDSA JWT sign/verify, including tampered and expired tokens.
 (def- case-jwt ((s i64) (i i64)) -> i64 (!io !try)
   (let* ((claims (gen-claims (kid s 1)))
          (key (cat "secret-key-" (str (pick (kid s 2) 4))))
@@ -504,7 +504,7 @@
                                    ((r/Err e) (cat "Err:" e))))
                                 ((r/Err e) (cat "Err:" e))))))))
 
-;; exp.crypto Ed25519 public keys, signatures and verification of good, damaged and non-canonical signatures.
+;; crypto Ed25519 public keys, signatures and verification of good, damaged and non-canonical signatures.
 (def- case-ed25519 ((s i64) (i i64)) -> i64 (!io !try)
   (let* ((seed (sub (sha256 (cat "seed" (str i))) 0 32))
          (msg (sub (sha256 (str (mix (kid s 1)))) 0 (pick (kid s 2) 33)))

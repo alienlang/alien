@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
-;;; Pinned, interleaved benchmark for the pure exp.parquet reader and independent Parquet decoders.
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.str :as s)
+;;; Pinned, interleaved benchmark for the pure parquet reader and independent Parquet decoders.
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
 
 ;; A timed worker, its CPU count, and whether it uses Alien's --call convention.
 (struct Arm (label str) (argv (list str)) (cores i64) (alien bool))

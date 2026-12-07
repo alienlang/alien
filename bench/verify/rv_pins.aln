@@ -9,8 +9,8 @@
 ;;;   6. Complete Wave 7 headline theorem manifest (W7-M1..W7-M4, 133 obligations).
 
 (module rv_pins
-  (import exp.str :as s)
-  (import exp.crypto :as crypto)
+  (import str :as s)
+  (import crypto :as crypto)
   (import rv_w7_vectors :as w7v)
   (export wave7-required-theorems
           prefix-sha256

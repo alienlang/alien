@@ -1,10 +1,10 @@
 ;;; Request decoding conformance through the pure middleware seam and typed outcome API.
 (import result :as res)
-(import exp.compress_bytes :as b)
-(import exp.deflate :as df)
-(import exp.web.types :as wt)
-(import exp.web.http_cond :as hc)
-(import exp.web.compress_req :as dec)
+(import compress_bytes :as b)
+(import deflate :as df)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.compress_req :as dec)
 
 ;; Preserve case-specific failure labels without granting IO capabilities.
 (def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))

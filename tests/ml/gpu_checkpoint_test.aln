@@ -6,19 +6,19 @@
 ;;; Set CUDA_VISIBLE_DEVICES=1 and take /tmp/alien-swarm/gpu1.lock on the benchmark GPU host.
 ;;; Large eager DAGs can exceed the runtime's batch op limit.
 
-(import exp.bench :as bench)
-(import exp.sjson :as j)
-(import exp.str :as s)
-(import exp.ml.autograd :as ag)
-(import exp.ml.cuda_checkpoint :as ck)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.nn :as nn)
-(import exp.ml.num :as num)
-(import exp.ml.ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.ml.shape :as sh)
-(import exp.ml.tensor :as ten)
+(import bench :as bench)
+(import sjson :as j)
+(import str :as s)
+(import ml.autograd :as ag)
+(import ml.cuda_checkpoint :as ck)
+(import ml.cuda_graph :as cg)
+(import ml.exec_rt :as xrt)
+(import ml.nn :as nn)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.shape :as sh)
+(import ml.tensor :as ten)
 
 ;; Raises a named failure at the point a CUDA or numerical invariant is violated.
 (def- require ((label str) (pass bool)) -> bool

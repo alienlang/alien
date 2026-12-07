@@ -1,6 +1,6 @@
 // Node.js (V8) baseline for bench/html5: parse, 200 querySelectorAll queries, and allowlist sanitize + serialize.
 // Port of baseline.go: benchmark document profile parser, arena DOM, right-to-left CSS selector matcher and the
-// same allowlist rules as exp.html5_sanitize. Works on V8 strings; output is UTF-8 encoded once at the end.
+// same allowlist rules as html5_sanitize. Works on V8 strings; output is UTF-8 encoded once at the end.
 // Usage: node baseline.cjs <dir> <parse|query|sanitize> <verify|time>
 'use strict';
 const fs = require('fs');

@@ -6,10 +6,10 @@
 ;;; Run from repo root: build/alien --lib-dir lib --file bench/ml/cpu_recsys/bench_featprep.aln --run xa-cli-main
 ;;; Run under the same memory cap for both variants; the baseline is a child of
 ;;; this driver. Inputs are resident; timings exclude setup, fixture I/O, and verification.
-(import exp.ml.featprep_rt :as fp)
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.featprep_rt :as fp)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
 
 ;; Keeps pre-uploaded columns alive across interleaved variant rounds.
 (struct Inputs

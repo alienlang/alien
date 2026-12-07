@@ -1,12 +1,12 @@
-;;; tests/crypto/scalar25519_test.aln -- Exact BigInt differential & edge-case suite for exp.crypto_scalar25519
+;;; tests/crypto/scalar25519_test.aln -- Exact BigInt differential & edge-case suite for crypto_scalar25519
 ;;;
 ;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
 ;;; Checks ed-reduce64-ct, ed-scalar-muladd-ct, and ed-scalar-lt-l-ct against exact arbitrary-precision
 ;;; BigInt references on boundary values (0, 1, L-1, L, L+1, 2L-1, 2L, 2^256-1, 2^512-1, 2^512-L,
 ;;; (L-1)*(L-1)+(L-1), (2^256-1)*(2^256-1)+(2^256-1)) plus 1,000 randomized 64-byte and 32x32+32 cases.
 
-(import exp.crypto :as c)
-(import exp.crypto_scalar25519 :as sc)
+(import crypto :as c)
+(import crypto_scalar25519 :as sc)
 (import result :as res)
 
 ;; Tally of checks executed and failure messages (newest first).

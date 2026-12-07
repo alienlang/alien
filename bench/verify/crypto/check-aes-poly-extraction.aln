@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
-;;; Regenerate or compare the alien-lean extractions of the bitsliced AES core (lib/exp/crypto_aes_ct.aln) and the
-;;; Poly1305 limb arithmetic (lib/exp/crypto.aln) checked in as AesCtExtracted.lean and Poly1305Extracted.lean.
-(import exp.sh :as sh)
-(import exp.str :as s)
+;;; Regenerate or compare the alien-lean extractions of the bitsliced AES core (lib/crypto_aes_ct.aln) and the
+;;; Poly1305 limb arithmetic (lib/crypto.aln) checked in as AesCtExtracted.lean and Poly1305Extracted.lean.
+(import sh :as sh)
+(import str :as s)
 
 ;; One extraction target: Lean module, checked-in file, source module, alien-lean roots and the source declaration
 ;; heads to slice (nil extracts the whole module). Kept equal to the rv-crypto-modules table of run_verify.aln.
@@ -11,9 +11,9 @@
 ;; The two extracted bridges: the AES S-box circuit and plane helpers, and the Poly1305 clamp, multiply-reduce
 ;; and freeze limbs (crypto.aln as a whole is outside the extractor's subset, so only those blocks are read).
 (def- targets () -> (list Target)
-  (list (make-target "AesCtExtracted" "bench/verify/crypto/AesCtExtracted.lean" "lib/exp/crypto_aes_ct.aln"
+  (list (make-target "AesCtExtracted" "bench/verify/crypto/AesCtExtracted.lean" "lib/crypto_aes_ct.aln"
           "aes-ct-sub-word,shift-rows,rot-r1,rot-r2,mix-out,rcon-next" nil)
-        (make-target "Poly1305Extracted" "bench/verify/crypto/Poly1305Extracted.lean" "lib/exp/crypto.aln"
+        (make-target "Poly1305Extracted" "bench/verify/crypto/Poly1305Extracted.lean" "lib/crypto.aln"
           "poly1305-clamp-limb,poly1305-mulred-limb,poly1305-freeze-limb"
           (list "  (def- poly1305-clamp-limb " "  (defmacro poly1305-mulred " "  (def- poly1305-mulred-limb "
                 "  (def- poly1305-freeze-limb "))))

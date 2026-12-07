@@ -5,8 +5,8 @@
 ;;; jwdiff_compat adapter (bench/json_web/diffcompat/{ref,new}), runs -O1, -O2 and -O2 GC64K, plus AArch64 -O2 and
 ;;; -O2 GC64K under qemu-aarch64 ([SKIP] without it), and requires every candidate output to equal the reference
 ;;; output of the same mode byte for byte and every mode to agree. Run from the repository root.
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 (struct Mode (name str) (cmd (list str)) (flags (list str)))
 

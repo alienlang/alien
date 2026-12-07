@@ -1,0 +1,211 @@
+;;; lib/ml/cuda_graph.aln -- Native NVIDIA CUDA Graphs & Fused GPU RecSys/Optimizer Client
+;;;
+;;; Provides CUDA Graph capture/replay (CGRAPH_BEGIN/END/RUN/FREE),
+;;; in-place stream-ordered cuBLAS GEMM_INTO/BMM_INTO & COPY_INTO, and fused GPU PTX
+;;; RecSys & Optimizer primitives (TBE_FWD, sparse TBE_BWD_ADAGRAD, DLRM_INTERACT_FWD/BWD,
+;;; BIAS_RELU_FWD, RELU_BIAS_BWD, BCE_FWD_BWD, HINGE_FWD_BWD, ADAM_ADVANCE, ADAM_STEP).
+
+(module ml.cuda_graph
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export cg-enable-fast-ipc! cg-begin! cg-end! cg-run! cg-run-async! cg-run-many! cg-free!
+          cg-alloc! cg-copy-into! cg-gemm-into! cg-bmm-into!
+          cg-tbe-fwd! cg-tbe-bwd-adagrad!
+          cg-dlrm-interact-fwd! cg-dlrm-interact-bwd!
+          cg-bias-relu-fwd! cg-relu-bias-bwd!
+          cg-bce-fwd-bwd! cg-hinge-fwd-bwd!
+          cg-adam-advance! cg-adam-step!
+          cg-copy-2d-to-3d! cg-copy-3d-to-2d! cg-copy-2d-slice! cg-copy-2d-slice-scaled!)
+
+  ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends a single V1 RPC command over the runtime socket and returns (ok . payload) or (err . msg).
+  (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let* ((resp (cdr rr))
+               (ack (cat "OK " rid))
+               (n (len ack)))
+          (cond
+            ((equal resp ack) (cons 'ok ""))
+            ((and (fx> (len resp) n) (fx= (byte resp n) 32) (string-eq-at resp 0 ack))
+             (cons 'ok (sub resp (fx+ n 1) (len resp))))
+            ((s/starts-with resp "OK ") (cons 'err (cat "cg rpc id mismatch: " rid " vs " resp)))
+            (t (cons 'err resp)))))))
+
+  ;; Parses an opaque positive handle within the runtime's signed 61-bit range.
+  (def- rpc-i64! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let ((r (rpc! sess cmd)))
+      (if (eq (car r) 'err)
+        r
+        (let* ((payload (cdr r))
+               (v (if (fx<= (len payload) 19) (s/parse-int-strict payload) nil)))
+          (if (and (not (null v)) (> v 0) (<= v 1152921504606846975))
+            (cons 'ok v)
+            (cons 'err (cat "expected positive handle, got: " payload)))))))
+
+  ;; Formats a boolean flag as "1" or "0" for the runtime wire protocol.
+  (def- bool-s ((b bool)) -> str (if b "1" "0"))
+
+  ;; Begins CUDA stream capture for a CUDA Graph.
+  (def cg-begin! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (rpc! sess "CGRAPH_BEGIN"))
+
+  ;; Returns an opaque graph ID. Keep the slots live at capture end until the last replay.
+  (def cg-end! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (rpc-i64! sess "CGRAPH_END"))
+
+  ;; Enables shared-memory replay for this session (POSIX SHM SPSC ring is active from rt-start).
+  (def cg-enable-fast-ipc! ((sess rt/RtSession)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-enable-fast-ipc! sess))
+
+  ;; Launches a captured CUDA Graph (repeat times, optional sync).
+  (def cg-run! ((sess rt/RtSession) (gid i64) (do-sync bool) (repeat i64)) -> (pair sym any) (!io !net !try)
+    (if (and (fx> gid 0) (fx<= gid 2147483647) (fx> repeat 0) (fx<= repeat 2147483647))
+      (rpc! sess (cat "CGRAPH_RUN " (str gid) " " (bool-s do-sync) " " (str repeat)))
+      (cons 'err "CGRAPH_RUN requires positive graph id and repeat within int32")))
+
+  ;; CGRAPH_RUN_ASYNC: queue repeat replays on the session stream and return without joining. Overlapped
+  ;; uploads fence on the replays, async downloads and SYNC order behind them, and a fault surfaces at the
+  ;; next join.
+  (def cg-run-async! ((sess rt/RtSession) (gid i64) (repeat i64)) -> (pair sym any) (!io !net !try)
+    (cg-run! sess gid nil repeat))
+
+  ;; Enqueues repeated graph launches with optional final sync and no event timing.
+  (def cg-run-many! ((sess rt/RtSession) (gid i64) (do-sync bool) (repeat i64)) -> (pair sym any) (!io !net !try)
+    (if (and (fx> gid 0) (fx<= gid 2147483647) (fx> repeat 0) (fx<= repeat 2147483647))
+      (rpc! sess (cat "CGRAPH_RUN_MANY " (str gid) " " (bool-s do-sync) " " (str repeat)))
+      (cons 'err "CGRAPH_RUN_MANY requires positive graph id and repeat within int32")))
+
+  ;; Destroys a captured CUDA Graph executable.
+  (def cg-free! ((sess rt/RtSession) (gid i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "CGRAPH_FREE " (str gid))))
+
+  ;; Allocates an uninitialized device slot (returns handle).
+  (def cg-alloc! ((sess rt/RtSession) (dt str) (numel i64)) -> (pair sym any) (!io !net !try)
+    (if (and (fx>= numel 0)
+             (or (equal dt "f32") (equal dt "f64") (equal dt "f16") (equal dt "bf16")
+                 (equal dt "i32") (equal dt "u32") (equal dt "i64") (equal dt "u64")
+                 (equal dt "bool") (equal dt "u8")))
+      (rpc-i64! sess (cat "ALLOC " dt " " (str numel)))
+      (cons 'err "ALLOC requires a known dtype and nonnegative numel")))
+
+  ;; Stream-ordered async D2D copy from src handle into dst handle (CUDA-Graph-capturable).
+  (def cg-copy-into! ((sess rt/RtSession) (src i64) (dst i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "COPY_INTO " (str src) " " (str dst))))
+
+  ;; In-place cuBLAS GEMM: C = op(A) @ op(B) into pre-allocated slot C (CUDA-Graph-capturable).
+  (def cg-gemm-into! ((sess rt/RtSession) (a i64) (b i64) (c i64)
+                      (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "GEMM_INTO" " " (str a) " " (str b) " " (str c) " "
+                    (str m) " " (str n) " " (str k) " " (bool-s ta) " " (bool-s tb))))
+
+  ;; In-place cuBLAS StridedBatched GEMM into pre-allocated slot C (CUDA-Graph-capturable).
+  (def cg-bmm-into! ((sess rt/RtSession) (a i64) (b i64) (c i64)
+                     (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "BMM_INTO" " " (str a) " " (str b) " " (str c) " "
+                    (str batch) " " (str m) " " (str n) " " (str k) " " (bool-s ta) " " (bool-s tb))))
+
+  ;; Fused Table-Batched EmbeddingBag Forward (T tables x B bags in 1 GPU launch).
+  (def cg-tbe-fwd! ((sess rt/RtSession) (tables i64) (row-offs i64) (indices i64)
+                    (offsets i64) (out i64)
+                    (b i64) (t-cnt i64) (d i64) (out-f i64) (out-f-off i64) (mean-p bool))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "TBE_FWD" " " (str tables) " " (str row-offs) " " (str indices) " "
+                    (str offsets) " " (str out) " " (str b) " " (str t-cnt) " " (str d) " "
+                    (str out-f) " " (str out-f-off) " " (bool-s mean-p))))
+
+  ;; Fused Sparse Active-Row-Only TBE Backward + Exact RowWiseAdagrad Update (finite lr >= 0, eps > 0).
+  (def cg-tbe-bwd-adagrad! ((sess rt/RtSession) (tables i64) (row-acc i64)
+                            (row-offs i64) (indices i64) (offsets i64) (dout i64)
+                            (ht-keys i64) (ht-slots i64) (active-rows i64)
+                            (active-cnt i64) (nnz-slot i64) (active-grads i64)
+                            (b i64) (t-cnt i64) (d i64) (out-f i64) (out-f-off i64)
+                            (mean-p bool) (ht-cap i64) (max-active i64)
+                            (lr f64) (eps f64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "TBE_BWD_ADAGRAD" " "
+                    (str tables) " " (str row-acc) " " (str row-offs) " "
+                    (str indices) " " (str offsets) " " (str dout) " "
+                    (str ht-keys) " " (str ht-slots) " " (str active-rows) " "
+                    (str active-cnt) " " (str nnz-slot) " " (str active-grads) " "
+                    (str b) " " (str t-cnt) " " (str d) " " (str out-f) " " (str out-f-off) " "
+                    (bool-s mean-p) " " (str ht-cap) " " (str max-active) " "
+                    (str lr) " " (str eps))))
+
+  ;; Fused DLRM Dot-Interaction Forward: [B, F, D] -> [B, D + P].
+  (def cg-dlrm-interact-fwd! ((sess rt/RtSession) (all-f i64) (pair-i i64) (pair-j i64) (out i64)
+                              (b i64) (f-cnt i64) (d i64) (p-cnt i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "DLRM_INTERACT_FWD" " " (str all-f) " " (str pair-i) " " (str pair-j) " "
+                    (str out) " " (str b) " " (str f-cnt) " " (str d) " " (str p-cnt))))
+
+  ;; Fused DLRM Dot-Interaction Backward: [B, F, D], [B, D + P] -> [B, F, D].
+  (def cg-dlrm-interact-bwd! ((sess rt/RtSession) (all-f i64) (dout i64) (d-all-f i64)
+                              (b i64) (f-cnt i64) (d i64) (p-cnt i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "DLRM_INTERACT_BWD" " " (str all-f) " " (str dout) " " (str d-all-f) " "
+                    (str b) " " (str f-cnt) " " (str d) " " (str p-cnt))))
+
+  ;; Fused Bias + optional ReLU Forward: out = relu ? max(0, x + bias) : x + bias.
+  (def cg-bias-relu-fwd! ((sess rt/RtSession) (x i64) (bias i64) (out i64)
+                          (b i64) (c i64) (do-relu bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "BIAS_RELU_FWD" " " (str x) " " (str bias) " " (str out) " "
+                    (str b) " " (str c) " " (bool-s do-relu))))
+
+  ;; Fused ReLU Backward + Bias Gradient Reduction.
+  (def cg-relu-bias-bwd! ((sess rt/RtSession) (y i64) (dy i64) (dx i64) (dbias i64)
+                          (b i64) (c i64) (do-relu bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "RELU_BIAS_BWD" " " (str y) " " (str dy) " " (str dx) " " (str dbias) " "
+                    (str b) " " (str c) " " (bool-s do-relu))))
+
+  ;; Fused Weighted BCEWithLogits Forward + Backward (finite pos-weight >= 0).
+  (def cg-bce-fwd-bwd! ((sess rt/RtSession) (logits i64) (labels i64) (dlogits i64) (loss-out i64)
+                        (b i64) (pos-weight f64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "BCE_FWD_BWD" " " (str logits) " " (str labels) " " (str dlogits) " " (str loss-out) " "
+                    (str b) " " (str pos-weight))))
+
+  ;; Fused Within-Session Pairwise Hinge Forward + Backward (accumulates into dlogits & loss).
+  (def cg-hinge-fwd-bwd! ((sess rt/RtSession) (logits i64) (labels i64) (sess-ids i64)
+                          (dlogits i64) (loss-out i64) (b i64) (inv-pairs f64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "HINGE_FWD_BWD" " " (str logits) " " (str labels) " " (str sess-ids) " "
+                    (str dlogits) " " (str loss-out) " " (str b) " " (str inv-pairs))))
+
+  ;; Advances on-device Adam/AdamW bias-correction buffer (1 thread, CUDA-Graph-safe).
+  (def cg-adam-advance! ((sess rt/RtSession) (step-buf i64) (beta1 f64) (beta2 f64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "ADAM_ADVANCE" " " (str step-buf) " " (str beta1) " " (str beta2))))
+
+  ;; Fused in-place Adam (coupled=t) or AdamW (coupled=nil) step (CUDA-Graph-safe): param, grad, m, v and
+  ;; step-buf are distinct buffers (the first four of one size), and lr, eps and wd are finite.
+  (def cg-adam-step! ((sess rt/RtSession) (param i64) (grad i64) (m i64) (v i64) (step-buf i64)
+                      (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64) (coupled bool))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "ADAM_STEP" " " (str param) " " (str grad) " " (str m) " " (str v) " " (str step-buf) " "
+                    (str lr) " " (str beta1) " " (str beta2) " " (str eps) " " (str wd) " " (bool-s coupled))))
+
+  ;; Copies [B, D] into [B, F, D] at slice fidx.
+  (def cg-copy-2d-to-3d! ((sess rt/RtSession) (src i64) (dst i64) (b i64) (f-cnt i64) (d i64) (fidx i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "COPY_2D_TO_3D" " " (str src) " " (str dst) " " (str b) " " (str f-cnt) " " (str d) " " (str fidx))))
+
+  ;; Copies slice fidx of [B, F, D] into [B, D].
+  (def cg-copy-3d-to-2d! ((sess rt/RtSession) (src i64) (dst i64) (b i64) (f-cnt i64) (d i64) (fidx i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "COPY_3D_TO_2D" " " (str src) " " (str dst) " " (str b) " " (str f-cnt) " " (str d) " " (str fidx))))
+
+  ;; Copies 2D column slice: dst[b, doff..doff+w) = src[b, soff..soff+w). src and dst are distinct buffers,
+  ;; and destination rows may overlap (ds < w) only when ss == ds.
+  (def cg-copy-2d-slice! ((sess rt/RtSession) (src i64) (dst i64)
+                          (b i64) (ss i64) (soff i64) (ds i64) (doff i64) (w i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "COPY_2D_SLICE" " " (str src) " " (str dst) " " (str b) " "
+                    (str ss) " " (str soff) " " (str ds) " " (str doff) " " (str w))))
+
+  ;; Packs and scales a 2D slice in one node. Destination rows must be disjoint.
+  (def cg-copy-2d-slice-scaled! ((sess rt/RtSession) (src i64) (dst i64)
+                                 (b i64) (ss i64) (soff i64) (ds i64) (doff i64) (w i64) (scale f64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "COPY_2D_SLICE" " " (str src) " " (str dst) " " (str b) " "
+                    (str ss) " " (str soff) " " (str ds) " " (str doff) " " (str w) " " (str scale)))))

@@ -2,12 +2,12 @@
 ;;; build/alien --acr --strict-types -O2 --lib-dir lib --file examples/web/starter_api.aln --out-elf /tmp/starter-api
 ;;; /tmp/starter-api -- --self-test   # no args for port 8080; -- 0 for an ephemeral port
 (import result :as res)
-(import exp.db.store :as db)
-(import exp.db.types :as dt)
-(import exp.web.html :as html)
-(import exp.web.router :as router)
-(import exp.web.server :as server)
-(import exp.web.types :as web)
+(import db.store :as db)
+(import db.types :as dt)
+(import web.html :as html)
+(import web.router :as router)
+(import web.server :as server)
+(import web.types :as web)
 
 ;; The DB actor sends only counter values, not transport objects.
 (data CounterReply (Count (value i64)) (CommitFailed))

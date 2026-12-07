@@ -1,0 +1,360 @@
+;;; lib/crypto_aes_ct.aln -- Constant-time bitsliced software AES-128 / AES-256 (FIPS 197)
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero BigInt, zero lookup tables,
+;;; zero secret-indexed memory accesses and zero secret-dependent branches. SubBytes is the Boyar-Peralta
+;;; 113-gate Boolean circuit evaluated on bit planes; ShiftRows and MixColumns are masked shifts and a
+;;; branch-free planewise xtime. The state of three independent blocks is packed into 8 planes of 48 bits
+;;; (plane k holds bit k of every byte; byte (row r, column c) of lane l sits at bit 16l + 4r + c), so one
+;;; circuit evaluation substitutes 48 bytes. Round keys are precomputed in the same plane layout.
+
+(module crypto_aes_ct
+  (export aes-ct-key-schedule aes-ct-encrypt-block aes-ct-gcm-ctr aes-ct-ctr32le aes-ct-sub-word
+          aes128-ct-block aes256-ct-block aes128-ct-hp-mask)
+
+  ;; ==========================================================================
+  ;; 1. Bitsliced S-box circuit
+  ;; ==========================================================================
+
+  ;; Bind outs (plane 0 = LSB) to the AES S-box of the planes ins via the Boyar-Peralta 2011 circuit
+  ;; (23 top XORs, 32 ANDs/XORs in the GF(2^4) inversion, 30 bottom XOR/XNORs), then evaluate body.
+  ;; Gate rows are (dst op a b) with op x = XOR, a = AND, n = XNOR (XOR against the all-ones mask ones).
+  (defmacro aes-ct-sbox (ones ins outs body)
+    (let* ((pf (lambda (s) (sym (cat "sbx-" (str s)))))
+           (gates '((y14 x x3 x5) (y13 x x0 x6) (y9 x x0 x3) (y8 x x0 x5) (t0 x x1 x2) (y1 x t0 x7)
+                    (y4 x y1 x3) (y12 x y13 y14) (y2 x y1 x0) (y5 x y1 x6) (y3 x y5 y8) (t1 x x4 y12)
+                    (y15 x t1 x5) (y20 x t1 x1) (y6 x y15 x7) (y10 x y15 t0) (y11 x y20 y9) (y7 x x7 y11)
+                    (y17 x y10 y11) (y19 x y10 y8) (y16 x t0 y11) (y21 x y13 y16) (y18 x x0 y16)
+                    (t2 a y12 y15) (t3 a y3 y6) (t4 x t3 t2) (t5 a y4 x7) (t6 x t5 t2) (t7 a y13 y16)
+                    (t8 a y5 y1) (t9 x t8 t7) (t10 a y2 y7) (t11 x t10 t7) (t12 a y9 y11) (t13 a y14 y17)
+                    (t14 x t13 t12) (t15 a y8 y10) (t16 x t15 t12) (t17 x t4 t14) (t18 x t6 t16)
+                    (t19 x t9 t14) (t20 x t11 t16) (t21 x t17 y20) (t22 x t18 y19) (t23 x t19 y21)
+                    (t24 x t20 y18) (t25 x t21 t22) (t26 a t21 t23) (t27 x t24 t26) (t28 a t25 t27)
+                    (t29 x t28 t22) (t30 x t23 t24) (t31 x t22 t26) (t32 a t31 t30) (t33 x t32 t24)
+                    (t34 x t23 t33) (t35 x t27 t33) (t36 a t24 t35) (t37 x t36 t34) (t38 x t27 t36)
+                    (t39 a t29 t38) (t40 x t25 t39) (t41 x t40 t37) (t42 x t29 t33) (t43 x t29 t40)
+                    (t44 x t33 t37) (t45 x t42 t41)
+                    (z0 a t44 y15) (z1 a t37 y6) (z2 a t33 x7) (z3 a t43 y16) (z4 a t40 y1) (z5 a t29 y7)
+                    (z6 a t42 y11) (z7 a t45 y17) (z8 a t41 y10) (z9 a t44 y12) (z10 a t37 y3)
+                    (z11 a t33 y4) (z12 a t43 y13) (z13 a t40 y5) (z14 a t29 y2) (z15 a t42 y9)
+                    (z16 a t45 y14) (z17 a t41 y8)
+                    (t46 x z15 z16) (t47 x z10 z11) (t48 x z5 z13) (t49 x z9 z10) (t50 x z2 z12)
+                    (t51 x z2 z5) (t52 x z7 z8) (t53 x z0 z3) (t54 x z6 z7) (t55 x z16 z17) (t56 x z12 t48)
+                    (t57 x t50 t53) (t58 x z4 t46) (t59 x z3 t54) (t60 x t46 t57) (t61 x z14 t57)
+                    (t62 x t52 t58) (t63 x t49 t58) (t64 x z4 t59) (t65 x t61 t62) (t66 x z1 t63)
+                    (s0 x t59 t63) (s6 n t56 t62) (s7 n t48 t60) (t67 x t64 t65) (s3 x t53 t66)
+                    (s4 x t51 t66) (s5 x t47 t65) (s1 n t64 s3) (s2 n t55 t67)))
+           (in-b (lambda (self i xs acc)
+                   (if (null xs) acc
+                     (self self (+ i 1) (cdr xs)
+                           (cons (list (pf (sym (cat "x" (str (- 7 i))))) (car xs)) acc)))))
+           (g-b (lambda (self gs acc)
+                  (if (null gs) acc
+                    (let* ((g (car gs)) (op (car (cdr g)))
+                           (ga (pf (car (cdr (cdr g))))) (gb (pf (car (cdr (cdr (cdr g)))))))
+                      (self self (cdr gs)
+                            (cons (list (pf (car g))
+                                        (case op
+                                          (a (list 'fxand ga gb))
+                                          (n (list 'fxxor (list 'fxxor ga gb) ones))
+                                          (else (list 'fxxor ga gb))))
+                                  acc))))))
+           (out-b (lambda (self i os acc)
+                    (if (null os) acc
+                      (self self (+ i 1) (cdr os)
+                            (cons (list (car os) (pf (sym (cat "s" (str (- 7 i)))))) acc))))))
+      (list 'let* (reverse (out-b out-b 0 outs (g-b g-b gates (in-b in-b 0 ins nil)))) body)))
+
+  ;; FIPS 197 SubWord: substitute the four bytes of a 32-bit word with the bitsliced circuit, using
+  ;; planes whose four live bits sit at 0, 8, 16 and 24. Exported for exhaustive S-box tests.
+  (def aes-ct-sub-word ((w i64)) -> i64
+    (let* ((m 16843009)
+           (q0 (fxand w m)) (q1 (fxand (fxshr w 1) m)) (q2 (fxand (fxshr w 2) m)) (q3 (fxand (fxshr w 3) m))
+           (q4 (fxand (fxshr w 4) m)) (q5 (fxand (fxshr w 5) m)) (q6 (fxand (fxshr w 6) m))
+           (q7 (fxand (fxshr w 7) m)))
+      (aes-ct-sbox 16843009 (q0 q1 q2 q3 q4 q5 q6 q7) (s0 s1 s2 s3 s4 s5 s6 s7)
+        (fxor (fxor (fxor s0 (fxshl s1 1)) (fxor (fxshl s2 2) (fxshl s3 3)))
+              (fxor (fxor (fxshl s4 4) (fxshl s5 5)) (fxor (fxshl s6 6) (fxshl s7 7)))))))
+
+  ;; ==========================================================================
+  ;; 2. Linear layers on 3-lane bit planes
+  ;; ==========================================================================
+
+  ;; ShiftRows on one plane: row r (bits 4r..4r+3 of each lane) rotates left by r columns.
+  (def- shift-rows ((p i64)) -> i64
+    (fxor (fxor (fxor (fxand p 64425492495) (fxand (fxshr p 1) 481043677296))
+                (fxor (fxand (fxshl p 3) 549764202624) (fxand (fxshr p 2) 3298585215744)))
+          (fxor (fxor (fxand (fxshl p 2) 13194340862976) (fxand (fxshr p 3) 17592454483968))
+                (fxand (fxshl p 1) 246294362775552))))
+
+  ;; Row rotation by one inside every column: row r of the result holds row r+1 (mod 4) of p.
+  (def- rot-r1 ((p i64)) -> i64
+    (fxor (fxand (fxshr p 4) 17588159451135) (fxand (fxshl p 12) 263886817259520)))
+
+  ;; Row rotation by two inside every column.
+  (def- rot-r2 ((p i64)) -> i64
+    (fxor (fxand (fxshr p 8) 1095233372415) (fxand (fxshl p 8) 280379743338240)))
+
+  ;; One MixColumns output plane plus AddRoundKey: xtime(t) ^ v ^ R2 t ^ rk with v = R1 a and t = a ^ v.
+  (def- mix-out ((xt i64) (v i64) (tt i64) (rk i64)) -> i64
+    (fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk)))
+
+  ;; ==========================================================================
+  ;; 3. Round function
+  ;; ==========================================================================
+
+  ;; Rounds r..nr on the planes p0..p7 (round key r is at ks[8r..8r+8)); the final round skips MixColumns.
+  ;; Branches depend only on the public round counter.
+  (def- ct-rounds ((ks i64-vec) (r i64) (nr i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64)
+                   (p4 i64) (p5 i64) (p6 i64) (p7 i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (aes-ct-sbox 281474976710655 (p0 p1 p2 p3 p4 p5 p6 p7) (s0 s1 s2 s3 s4 s5 s6 s7)
+      (let ((b (fx* r 8)))
+        (if (fx= r nr)
+          (values (fxxor (shift-rows s0) (at ks b)) (fxxor (shift-rows s1) (at ks (fx+ b 1)))
+                  (fxxor (shift-rows s2) (at ks (fx+ b 2))) (fxxor (shift-rows s3) (at ks (fx+ b 3)))
+                  (fxxor (shift-rows s4) (at ks (fx+ b 4))) (fxxor (shift-rows s5) (at ks (fx+ b 5)))
+                  (fxxor (shift-rows s6) (at ks (fx+ b 6))) (fxxor (shift-rows s7) (at ks (fx+ b 7))))
+          (ct-mix-round ks r nr (shift-rows s0) (shift-rows s1) (shift-rows s2) (shift-rows s3)
+            (shift-rows s4) (shift-rows s5) (shift-rows s6) (shift-rows s7))))))
+
+  ;; MixColumns + AddRoundKey for round r on the shifted planes u0..u7, then continue with round r+1.
+  ;; Planewise xtime: bit 0 <- t7, bits 1, 3, 4 <- t(k-1) ^ t7, other bits <- t(k-1).
+  (def- ct-mix-round ((ks i64-vec) (r i64) (nr i64) (u0 i64) (u1 i64) (u2 i64) (u3 i64)
+                      (u4 i64) (u5 i64) (u6 i64) (u7 i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let* ((v0 (rot-r1 u0)) (v1 (rot-r1 u1)) (v2 (rot-r1 u2)) (v3 (rot-r1 u3))
+           (v4 (rot-r1 u4)) (v5 (rot-r1 u5)) (v6 (rot-r1 u6)) (v7 (rot-r1 u7))
+           (t0 (fxxor u0 v0)) (t1 (fxxor u1 v1)) (t2 (fxxor u2 v2)) (t3 (fxxor u3 v3))
+           (t4 (fxxor u4 v4)) (t5 (fxxor u5 v5)) (t6 (fxxor u6 v6)) (t7 (fxxor u7 v7))
+           (b (fx* r 8)))
+      (ct-rounds ks (fx+ r 1) nr
+        (mix-out t7 v0 t0 (at ks b)) (mix-out (fxxor t0 t7) v1 t1 (at ks (fx+ b 1)))
+        (mix-out t1 v2 t2 (at ks (fx+ b 2))) (mix-out (fxxor t2 t7) v3 t3 (at ks (fx+ b 3)))
+        (mix-out (fxxor t3 t7) v4 t4 (at ks (fx+ b 4))) (mix-out t4 v5 t5 (at ks (fx+ b 5)))
+        (mix-out t5 v6 t6 (at ks (fx+ b 6))) (mix-out t6 v7 t7 (at ks (fx+ b 7))))))
+
+  ;; ==========================================================================
+  ;; 4. Packing between little-endian column words and bit planes
+  ;; ==========================================================================
+
+  ;; Plane k of one block (column words w0..w3, row r at bits 8r): bit k of byte (r, c) moves to bit 4r + c.
+  (def- gather ((k i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
+    (let* ((m 16843009)
+           (x (fxor (fxor (fxand (fxshr w0 k) m) (fxshl (fxand (fxshr w1 k) m) 1))
+                    (fxor (fxshl (fxand (fxshr w2 k) m) 2) (fxshl (fxand (fxshr w3 k) m) 3))))
+           (y (fxand (fxor x (fxshr x 4)) 16711935)))
+      (fxand (fxor y (fxshr y 8)) 65535)))
+
+  ;; Plane k of three blocks a, b, c (lanes 0, 1, 2) XORed with the replicated round-key plane rk.
+  (def- plane3 ((k i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)
+                (c0 i64) (c1 i64) (c2 i64) (c3 i64) (rk i64)) -> i64
+    (fxxor (fxor (gather k a0 a1 a2 a3) (fxor (fxshl (gather k b0 b1 b2 b3) 16) (fxshl (gather k c0 c1 c2 c3) 32)))
+           rk))
+
+  ;; Encrypt three blocks given as little-endian column words, returning the eight output planes.
+  (def- ct-encrypt-words ((ks i64-vec) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (b0 i64) (b1 i64) (b2 i64)
+                          (b3 i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (ct-rounds ks 1 (fx- (fxshr (len ks) 3) 1)
+      (plane3 0 a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 (at ks 0)) (plane3 1 a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 (at ks 1))
+      (plane3 2 a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 (at ks 2)) (plane3 3 a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 (at ks 3))
+      (plane3 4 a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 (at ks 4)) (plane3 5 a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 (at ks 5))
+      (plane3 6 a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 (at ks 6)) (plane3 7 a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 (at ks 7))))
+
+  ;; Inverse of gather for the lane at bit offset sh: bit 4r + c returns to bit 8r + c.
+  (def- spread ((p i64) (sh i64)) -> i64
+    (let* ((z (fxand (fxshr p sh) 65535))
+           (y (fxand (fxor z (fxshl z 8)) 16711935)))
+      (fxand (fxor y (fxshl y 4)) 252645135)))
+
+  ;; Column word c reassembled from the spread planes x0..x7 (bit k of byte r from bit 8r + c of xk).
+  (def- word-of ((c i64) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64) (x6 i64) (x7 i64)) -> i64
+    (let ((m 16843009))
+      (fxor (fxor (fxor (fxand (fxshr x0 c) m) (fxshl (fxand (fxshr x1 c) m) 1))
+                  (fxor (fxshl (fxand (fxshr x2 c) m) 2) (fxshl (fxand (fxshr x3 c) m) 3)))
+            (fxor (fxor (fxshl (fxand (fxshr x4 c) m) 4) (fxshl (fxand (fxshr x5 c) m) 5))
+                  (fxor (fxshl (fxand (fxshr x6 c) m) 6) (fxshl (fxand (fxshr x7 c) m) 7))))))
+
+  ;; Append the lane at bit offset sh of the output planes, XORed with data[off..off+16), to buf.
+  (def- lane-push ((buf !strbuf) (data str) (off i64) (sh i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64)
+                   (p4 i64) (p5 i64) (p6 i64) (p7 i64)) -> !strbuf
+    (let* ((x0 (spread p0 sh)) (x1 (spread p1 sh)) (x2 (spread p2 sh)) (x3 (spread p3 sh))
+           (x4 (spread p4 sh)) (x5 (spread p5 sh)) (x6 (spread p6 sh)) (x7 (spread p7 sh))
+           ((buf !strbuf) (strbuf-push-u32! buf (fxxor (word-of 0 x0 x1 x2 x3 x4 x5 x6 x7) (bytes-u32-at data off))))
+           ((buf !strbuf) (strbuf-push-u32! buf (fxxor (word-of 1 x0 x1 x2 x3 x4 x5 x6 x7)
+                                                       (bytes-u32-at data (fx+ off 4)))))
+           ((buf !strbuf) (strbuf-push-u32! buf (fxxor (word-of 2 x0 x1 x2 x3 x4 x5 x6 x7)
+                                                       (bytes-u32-at data (fx+ off 8))))))
+      (strbuf-push-u32! buf (fxxor (word-of 3 x0 x1 x2 x3 x4 x5 x6 x7) (bytes-u32-at data (fx+ off 12))))))
+
+  ;; Encrypt blocks a, b, c and append E(a) ^ data[off..+16), E(b) ^ data[off+16..+32), E(c) ^ ... to buf.
+  (def- push-blocks3 ((buf !strbuf) (data str) (off i64) (ks i64-vec) (a0 i64) (a1 i64) (a2 i64) (a3 i64)
+                      (b0 i64) (b1 i64) (b2 i64) (b3 i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64)) -> !strbuf
+    (bind ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (p7 i64))
+          (ct-encrypt-words ks a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3)
+      (let* (((buf !strbuf) (lane-push buf data off 0 p0 p1 p2 p3 p4 p5 p6 p7))
+             ((buf !strbuf) (lane-push buf data (fx+ off 16) 16 p0 p1 p2 p3 p4 p5 p6 p7)))
+        (lane-push buf data (fx+ off 32) 32 p0 p1 p2 p3 p4 p5 p6 p7))))
+
+  ;; ==========================================================================
+  ;; 5. Key schedule (FIPS 197 5.2) in plane form
+  ;; ==========================================================================
+
+  ;; GF(2^8) doubling of the public round constant.
+  (def- rcon-next ((a i64)) -> i64
+    (fxxor (fxand (fxshl a 1) 255) (fxand 27 (fx- 0 (fxshr a 7)))))
+
+  ;; Load the nk little-endian key words into w[0..nk).
+  (def- load-key-words ((key str) (i i64) (nk i64) (w !i64-vec)) -> !i64-vec
+    (if (fx>= i nk) w
+      (let (((w !i64-vec) (put w i (bytes-u32-at key (fx* i 4)))))
+        (load-key-words key (fx+ i 1) nk w))))
+
+  ;; Expand w[i..total) for an nk-word key: RotWord is a one-byte right rotation of the little-endian
+  ;; word and Rcon lands in the low byte. Branches depend only on the public word index. The 32-bit mask is the
+  ;; identity on key words and keeps every stored word provably in the fixnum range (no boxing check on reload).
+  (def- expand-loop ((w !i64-vec) (i i64) (nk i64) (total i64) (rcon i64)) -> !i64-vec
+    (if (fx>= i total) w
+      (let* ((prev (at w (fx- i 1)))
+             (phase (fxmod i nk))
+             (tmp (cond
+                    ((fx= phase 0) (fxxor (aes-ct-sub-word (fxor (fxshr prev 8) (fxshl (fxand prev 255) 24))) rcon))
+                    ((and (fx= nk 8) (fx= phase 4)) (aes-ct-sub-word prev))
+                    (t prev)))
+             ((w !i64-vec) (put w i (fxand (fxxor (at w (fx- i nk)) tmp) 4294967295))))
+        (expand-loop w (fx+ i 1) nk total (if (fx= phase 0) (rcon-next rcon) rcon)))))
+
+  ;; Store the eight planes of round key words w0..w3, replicated into all three lanes, at ks[base..base+8). The
+  ;; 48-bit mask is the identity on the 16-bit plane times 2^32 + 2^16 + 1; it bounds every stored plane in the
+  ;; fixnum range, so loading a round key back from ks never needs a value-dependent boxing check.
+  (def- rk-put ((ks !i64-vec) (base i64) (k i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !i64-vec
+    (if (fx>= k 8) ks
+      (let (((ks !i64-vec) (put ks (fx+ base k) (fxand (fx* (gather k w0 w1 w2 w3) 4295032833) 281474976710655))))
+        (rk-put ks base (fx+ k 1) w0 w1 w2 w3))))
+
+  ;; Convert round keys r..nr from expanded words to replicated planes (base = 8*r, kept < 128).
+  (def- rk-loop ((w i64-vec) (r i64) (nr i64) (ks !i64-vec)) -> !i64-vec
+    (if (fx> r nr) ks
+      (let* ((j (fx* r 4))
+             (base (fxand (fx* r 8) 255))
+             ((ks !i64-vec) (rk-put ks base 0 (at w j) (at w (fx+ j 1)) (at w (fx+ j 2)) (at w (fx+ j 3)))))
+        (rk-loop w (fx+ r 1) nr ks))))
+
+  ;; Expand a 16-byte (AES-128, 10 rounds) or 32-byte (AES-256, 14 rounds) key into 8 * (rounds + 1)
+  ;; replicated round-key planes; the round count is recovered from the vector length. Errors otherwise.
+  (def aes-ct-key-schedule ((key str)) -> i64-vec
+    (let ((n (len key)))
+      (if (not (or (fx= n 16) (fx= n 32)))
+        (error "crypto_aes_ct: AES key must be 16 or 32 bytes")
+        (let* ((nk (if (fx= n 16) 4 8))
+               (nr (if (fx= n 16) 10 14))
+               (total (if (fx= n 16) 44 60))
+               ((w !i64-vec) (load-key-words key 0 nk (i64-vec-make total 0)))
+               ((w !i64-vec) (expand-loop w nk nk total 1)))
+          (rk-loop w 0 nr (i64-vec-make (if (fx= n 16) 88 120) 0))))))
+
+  ;; ==========================================================================
+  ;; 6. Public block and counter-mode entry points
+  ;; ==========================================================================
+
+  ;; Append n zero 32-bit words to b.
+  (def- zero-words ((b !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) b (zero-words (strbuf-push-u32! b 0) (fx- n 1))))
+
+  ;; 48 zero bytes: the keystream source for single blocks and partial counter-mode tails.
+  (def- zeros48 () -> str
+    (strbuf-to-str (zero-words (strbuf-new 48) 12)))
+
+  ;; True when ks has the shape produced by aes-ct-key-schedule (88 or 120 planes).
+  (def- ks-ok ((ks i64-vec)) -> bool
+    (or (fx= (len ks) 88) (fx= (len ks) 120)))
+
+  ;; Encrypt one 16-byte block under an expanded key (ECB primitive). Errors on a malformed key or block.
+  (def aes-ct-encrypt-block ((ks i64-vec) (block str)) -> str
+    (if (or (not (ks-ok ks)) (not (fx= (len block) 16)))
+      (error "crypto_aes_ct: aes-ct-encrypt-block requires an expanded key and a 16-byte block")
+      (strbuf-to-str
+        (lane-push-first (strbuf-new 16) ks (bytes-u32-at block 0) (bytes-u32-at block 4)
+          (bytes-u32-at block 8) (bytes-u32-at block 12)))))
+
+  ;; Encrypt one block in lane 0 (lanes 1 and 2 carry zero blocks) and append only lane 0 to buf.
+  (def- lane-push-first ((buf !strbuf) (ks i64-vec) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> !strbuf
+    (bind ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (p7 i64))
+          (ct-encrypt-words ks a0 a1 a2 a3 0 0 0 0 0 0 0 0)
+      (lane-push buf (zeros48) 0 0 p0 p1 p2 p3 p4 p5 p6 p7)))
+
+  ;; Reverse the byte order of a 32-bit word (big-endian counter <-> little-endian load).
+  (def- bswap32 ((v i64)) -> i64
+    (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand v 65280) 8))
+          (fxor (fxand (fxshr v 8) 65280) (fxshr v 24))))
+
+  ;; Append counter blocks nonce||ctr, ctr+1, ctr+2 (inc32) encrypted and XORed with data[off..off+48).
+  (def- ctr-push3 ((buf !strbuf) (data str) (off i64) (ks i64-vec) (n0 i64) (n1 i64) (n2 i64) (ctr i64)) -> !strbuf
+    (push-blocks3 buf data off ks n0 n1 n2 (bswap32 ctr) n0 n1 n2 (bswap32 (fxand (fx+ ctr 1) 4294967295))
+      n0 n1 n2 (bswap32 (fxand (fx+ ctr 2) 4294967295))))
+
+  ;; XOR data[i..end) with the keystream bytes kstr[j..) into buf.
+  (def- tail-xor ((buf !strbuf) (data str) (i i64) (end i64) (kstr str) (j i64)) -> str
+    (if (fx>= i end) (strbuf-to-str buf)
+      (let (((buf !strbuf) (strbuf-push-byte! buf (fxxor (byte data i) (byte kstr j)))))
+        (tail-xor buf data (fx+ i 1) end kstr (fx+ j 1)))))
+
+  ;; Counter-mode loop: three blocks per circuit evaluation, then one partial batch from a zero source.
+  (def- gcm-ctr-loop ((ks i64-vec) (n0 i64) (n1 i64) (n2 i64) (data str) (off i64) (end i64) (ctr i64)
+                      (buf !strbuf)) -> str
+    (let ((rem (fx- end off)))
+      (cond
+        ((fx<= rem 0) (strbuf-to-str buf))
+        ((fx>= rem 48)
+         (let (((buf !strbuf) (ctr-push3 buf data off ks n0 n1 n2 ctr)))
+           (gcm-ctr-loop ks n0 n1 n2 data (fx+ off 48) end (fxand (fx+ ctr 3) 4294967295) buf)))
+        (t (tail-xor buf data off end (strbuf-to-str (ctr-push3 (strbuf-new 48) (zeros48) 0 ks n0 n1 n2 ctr)) 0)))))
+
+  ;; GCM-style CTR (SP 800-38D GCTR with a 96-bit nonce): XOR data[off..end) with E(K, nonce || ctr),
+  ;; E(K, nonce || ctr+1), ... where only the low 32 counter bits increment. Errors on malformed inputs.
+  (def aes-ct-gcm-ctr ((ks i64-vec) (nonce str) (ctr i64) (data str) (off i64) (end i64)) -> str
+    (if (or (not (ks-ok ks)) (not (fx= (len nonce) 12)) (fx< off 0) (fx< end off) (fx> end (len data))
+            (fx< ctr 0) (fx> ctr 4294967295))
+      (error "crypto_aes_ct: aes-ct-gcm-ctr requires an expanded key, a 12-byte nonce and a valid range")
+      (gcm-ctr-loop ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8) data off end ctr
+        (strbuf-new (fx- end off)))))
+
+  ;; Append the three RFC 8452 counter blocks ctr, ctr+1, ctr+2 (word 0 a wrapping little-endian 32-bit counter,
+  ;; words 1..3 fixed) encrypted and XORed with data[off..off+48).
+  (def- le-push3 ((buf !strbuf) (data str) (off i64) (ks i64-vec) (w1 i64) (w2 i64) (w3 i64) (ctr i64)) -> !strbuf
+    (push-blocks3 buf data off ks ctr w1 w2 w3 (fxand (fx+ ctr 1) 4294967295) w1 w2 w3
+      (fxand (fx+ ctr 2) 4294967295) w1 w2 w3))
+
+  ;; Little-endian counter loop: three blocks per circuit evaluation, then one partial batch from a zero source.
+  (def- ctr32le-loop ((ks i64-vec) (w1 i64) (w2 i64) (w3 i64) (data str) (off i64) (end i64) (ctr i64)
+                      (buf !strbuf)) -> str
+    (let ((rem (fx- end off)))
+      (cond
+        ((fx<= rem 0) (strbuf-to-str buf))
+        ((fx>= rem 48)
+         (let (((buf !strbuf) (le-push3 buf data off ks w1 w2 w3 ctr)))
+           (ctr32le-loop ks w1 w2 w3 data (fx+ off 48) end (fxand (fx+ ctr 3) 4294967295) buf)))
+        (t (tail-xor buf data off end (strbuf-to-str (le-push3 (strbuf-new 48) (zeros48) 0 ks w1 w2 w3 ctr)) 0)))))
+
+  ;; RFC 8452 AES-GCM-SIV CTR: XOR data with E(K, blk), E(K, blk + 1), ... where only the first four bytes of the
+  ;; 16-byte initial block blk increment, as a little-endian 32-bit counter wrapping mod 2^32. Errors on bad shapes.
+  (def aes-ct-ctr32le ((ks i64-vec) (blk str) (data str)) -> str
+    (if (or (not (ks-ok ks)) (not (fx= (len blk) 16)))
+      (error "crypto_aes_ct: aes-ct-ctr32le requires an expanded key and a 16-byte counter block")
+      (ctr32le-loop ks (bytes-u32-at blk 4) (bytes-u32-at blk 8) (bytes-u32-at blk 12) data 0 (len data)
+        (bytes-u32-at blk 0) (strbuf-new (len data)))))
+
+  ;; One-shot AES-128 encryption of a 16-byte block under a 16-byte key.
+  (def aes128-ct-block ((key str) (block str)) -> str
+    (if (not (fx= (len key) 16))
+      (error "crypto_aes_ct: aes128-ct-block requires a 16-byte key")
+      (aes-ct-encrypt-block (aes-ct-key-schedule key) block)))
+
+  ;; One-shot AES-256 encryption of a 16-byte block under a 32-byte key.
+  (def aes256-ct-block ((key str) (block str)) -> str
+    (if (not (fx= (len key) 32))
+      (error "crypto_aes_ct: aes256-ct-block requires a 32-byte key")
+      (aes-ct-encrypt-block (aes-ct-key-schedule key) block)))
+
+  ;; RFC 9001 5.4.3 AES-based QUIC header protection mask: the first 5 bytes of AES-ECB(hp-key, sample).
+  (def aes128-ct-hp-mask ((hp-key str) (sample str)) -> str
+    (if (not (fx= (len sample) 16))
+      (error "crypto_aes_ct: aes128-ct-hp-mask requires a 16-byte sample")
+      (sub (aes128-ct-block hp-key sample) 0 5))))

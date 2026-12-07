@@ -6,8 +6,8 @@
 ;;;   build/alien --lib-dir lib --file bench/db/bench_vector_quant.aln -O2 --strict-types --bin /tmp/bench_vq && \
 ;;;     taskset -c 0-7 /tmp/bench_vq --call main   (or main-clustered)
 
-(import exp.db.vector :as vec)
-(import exp.db.vector_quant :as vq)
+(import db.vector :as vec)
+(import db.vector_quant :as vq)
 
 ;; LCG step matching bench_vector_acr.aln and bench_vector_oss_mt.cpp.
 (def- lcg-next ((state i64)) -> i64

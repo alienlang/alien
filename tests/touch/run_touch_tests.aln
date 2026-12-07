@@ -2,9 +2,9 @@
 ;;; Consolidated AlienTouch Wave 1 and Wave 2 verification runner.
 ;;; Every generated artifact stays under the caller-provided scratch directory.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
 
 ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
 (def- core-srcs () -> (list str)
@@ -33,7 +33,7 @@
     "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
     "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java"))
 
-;; All thirteen lib/exp/touch modules are capability-free and are compiled
+;; All thirteen lib/touch modules are capability-free and are compiled
 ;; independently under strict types.
 (def- pure-touch-modules () -> (list str)
   (list "proto_ids" "ui" "dsl" "layout" "reconcile" "codec" "app" "fe_sexpr"
@@ -180,7 +180,7 @@
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
                (t 1)))
          (f5 (run "Phase 0 protocol codegen drift check"
-               (list "build/alien-run" "--no-cache" "lib/exp/touch/gen_proto_ids.aln" "--check"))))
+               (list "build/alien-run" "--no-cache" "lib/touch/gen_proto_ids.aln" "--check"))))
     (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
 
 ;; Return the clang binary path from PATH or nil. Used as a preflight probe
@@ -193,7 +193,7 @@
   (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g"
         "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all"))
 
-;; Exercise an iOS fixture under ASan+UBSan with the compiler exp.san_probe proves can build and run sanitized
+;; Exercise an iOS fixture under ASan+UBSan with the compiler san_probe proves can build and run sanitized
 ;; programs (ALIEN_ML_SAN_CC, ALIEN_ML_SANITIZER_CC, clang, gcc, cc), or report [SKIP] when none can.
 (def- ios-asan ((label str) (bin str) (srcs (list str)) (args (list str)))
   -> i64 (!io !fs-ro !exec)
@@ -534,7 +534,7 @@
   (if (null mods)
     fails
     (let* ((name (car mods))
-           (src (cat "lib/exp/touch/" name ".aln"))
+           (src (cat "lib/touch/" name ".aln"))
            (obj (cat dir "/" name ".o"))
            (f (+ fails
                 (run (cat "strict pure compile: " name)
@@ -547,7 +547,7 @@
 (def- module-paths ((names (list str))) -> (list str)
   (if (null names)
     nil
-    (cons (cat "lib/exp/touch/" (car names) ".aln")
+    (cons (cat "lib/touch/" (car names) ".aln")
           (module-paths (cdr names)))))
 
 ;; Treat git-grep rc=1 as a clean absence, while failing on matches or tool errors.
@@ -562,7 +562,7 @@
         (if (> (len out) 0) (print-err out) nil)
         1))))
 
-;; List every mobile-adjacent .aln source file under lib/exp/touch,
+;; List every mobile-adjacent .aln source file under lib/touch,
 ;; examples/touch, tests/touch, bench/touch, and bench/touch/workloads
 ;; so alien-fmt --check enforces formatting on the full surface (Neon L1).
 (def- all-mobile-aln-files () -> (list str)
@@ -598,7 +598,7 @@
       "tests/touch/test_r80_arm64_m4_fuzz.aln"
       "tests/touch/test_touch_mvc.aln"
       "tests/touch/ui_v1_native_fixture.aln"
-      "lib/exp/touch/gen_proto_ids.aln"
+      "lib/touch/gen_proto_ids.aln"
       "tests/touch/r15_textfield.aln"
       "tests/touch/r72_mcache_thrash.aln"
       "bench/touch/native_bench.aln"
@@ -624,7 +624,7 @@
                      "--" "ext/touch")))
          (core-paths (list "--" "src" ":(glob)lib/*.aln"))
          (f3 (audit-absent
-               "exp.touch is absent from embedded compiler and core lib"
+               "touch is absent from embedded compiler and core lib"
                (append (list "git" "grep" "-n" "exp\\.mobile") core-paths)))
          (f4 (audit-absent
                "ext/touch is absent from embedded compiler and core lib"
@@ -778,7 +778,7 @@
 ;; R79 VNode admission parity: the pure mirror reproduces the C core's am_rt_mk_vnode verdicts and AMBP bytes
 ;; (tests/touch/test_r79_vnode_admission.{aln,c}); the C side runs under trapping UBSan, Valgrind and ASan+UBSan.
 (def- r79-admission-suite ((dir str)) -> i64 (!io !exec !fs-ro)
-  (let ((f1 (alien-regress dir "R79 exp.touch VNode admission == C core" "test_r79_vnode_admission"))
+  (let ((f1 (alien-regress dir "R79 touch VNode admission == C core" "test_r79_vnode_admission"))
         (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] R79 C core VNode admission: clang not found") f1)
@@ -791,7 +791,7 @@
 ;; or layout error across every root and lazy row (tests/touch/test_r60_view_order_regress.{aln,c}); the C side
 ;; runs under trapping UBSan, Valgrind and ASan+UBSan.
 (def- r60-order-suite ((dir str)) -> i64 (!io !exec !fs-ro)
-  (let ((f1 (alien-regress dir "R60 exp.touch whole-view admission order == C core" "test_r60_view_order_regress"))
+  (let ((f1 (alien-regress dir "R60 touch whole-view admission order == C core" "test_r60_view_order_regress"))
         (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] R60 C core whole-view admission order: clang not found") f1)
@@ -991,7 +991,7 @@
                 (list "build/alien-run" "--no-cache"
                       "tests/touch/test_r79_aot_const_str.aln" (cat root "/r79str"))))
          ;; R75: the pure Alien mirror keeps the C core's 8-screen and text-revision rollover rules.
-         (f18 (alien-regress r48 "R75 exp.touch/C parity regressions" "test_r75_parity_regress"))
+         (f18 (alien-regress r48 "R75 touch/C parity regressions" "test_r75_parity_regress"))
          ;; R79: the pure Alien mirror admits VNodes exactly like am_rt_mk_vnode (dups, handler-0 binds, raw u32).
          (f19 (r79-admission-suite r48))
          ;; R79: an AOT module whose literal pool exceeds the tier's bc_max_strs fails registration like the VM.
@@ -999,12 +999,12 @@
                 (list "build/alien-run" "--no-cache"
                       "tests/touch/test_r79_aot_str_pool.aln" (cat root "/r79pool"))))
          ;; R57: lay_fill's 256-level cap, lay_build_roots entry/OOM order and am_rt_mk_vnode shape and style rules.
-         (f21 (alien-regress r48 "R57 exp.touch/C admission parity regressions" "test_r57_touch_parity_regress"))
+         (f21 (alien-regress r48 "R57 touch/C admission parity regressions" "test_r57_touch_parity_regress"))
          ;; R60: construction, then lay_build_roots/lay_fill, then layout, across every root and lazy row.
          (f22 (r60-order-suite r48))
          ;; Wave 3 AMEV + runtime admission parity (pure Alien + C driver).
          (f23 (wave3-suite (cat root "/wave3") assets))
-         ;; Wave 3 direct ARM64 AOT (lib/exp/touch/aot_arm64.aln) milestone 1:
+         ;; Wave 3 direct ARM64 AOT (lib/touch/aot_arm64.aln) milestone 1:
          ;; byte-exact Mach-O + ELF64 relocatable object writers, structural §B.5
          ;; assertions, metadata validation, and double-write determinism.
          (f24 (run "Wave 3 direct ARM64 AOT minimal emitter"
@@ -1012,7 +1012,7 @@
                       "tests/touch/test_aot_arm64_minimal.aln"
                       (cat root "/aot_arm64"))))
          ;; AlienMVC for Mobile pure core & declarative view macro verification.
-         (f25 (alien-regress r48 "AlienMVC for Mobile seams (exp.touch.mvc)" "test_touch_mvc"))
+         (f25 (alien-regress r48 "AlienMVC for Mobile seams (touch.mvc)" "test_touch_mvc"))
          ;; Differential hot-reload rollback, schema-reset, Valgrind & release symbol gate.
          (f26 (diff-reload-suite r15))
          ;; R101: direct ARM64 AOT zero divisors trap AM_ERR_DIV_ZERO and out-of-range literal products stay checked.

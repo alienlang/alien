@@ -1,0 +1,307 @@
+;;; lib/fft_plan.aln -- Complex vector types, validation helpers, twiddle tables, and bit-reversal plans
+;;;
+;;; Pure (`--caps none --strict-types`). Provides paired flat `f64-vec` complex buffers (`ComplexVec`,
+;;; `ComplexMatrix`, `StftResult`), plan structs (`FftPlan`), overflow-safe dimension/finiteness checks,
+;;; fast quadrant-symmetric twiddle generators, and bit-reversal tables for `fft_core` and `fft`.
+
+(module fft_plan
+  (export fft-max-len fft-max-bluestein-len fft-pi fft-two-pi
+          ComplexVec complexvec-p make-complexvec complexvec-re complexvec-im
+          ComplexMatrix complexmatrix-p make-complexmatrix
+          complexmatrix-rows complexmatrix-cols complexmatrix-re complexmatrix-im
+          StftResult stftresult-p make-stftresult
+          stftresult-frames stftresult-bins stftresult-re stftresult-im
+          FftPlan fftplan-p make-fftplan
+          fftplan-n fftplan-kind fftplan-tw-re fftplan-tw-im fftplan-bitrev
+          fftplan-aux-len fftplan-chirp-re fftplan-chirp-im fftplan-bfft-re fftplan-bfft-im
+          fftplan-real-cos fftplan-real-sin build-real-twiddles
+          f64-finite-p f64-vec-all-finite-p
+          alloc-zeros-f64 alloc-filled-f64 copy-f64-range copy-f64-into
+          checked-mul-max is-pow2-p next-pow2 log2-exact
+          make-bitrev-table build-twiddles build-chirp
+          complex-vec-new complex-vec-from-real complex-vec-len complex-vec-validate
+          complex-matrix-new complex-matrix-validate)
+
+  (import result :as res)
+  (import ml.math_pure :as mp)
+
+  ;; Hard upper bound on 1D power-of-two FFT length (4,194,304 elements; guarantees bounded memory with zero OOM).
+  (def fft-max-len () -> i64 4194304)
+
+  ;; Hard upper bound on non-power-of-two Bluestein length (2,097,152 so padded length next-pow2(2*N-1) <= 4,194,304).
+  (def fft-max-bluestein-len () -> i64 2097152)
+
+  ;; IEEE-754 double precision pi.
+  (def fft-pi () -> f64 3.141592653589793)
+
+  ;; IEEE-754 double precision 2*pi.
+  (def fft-two-pi () -> f64 6.283185307179586)
+
+  ;; Paired flat f64-vec complex vector keeping real and imaginary lanes contiguous for SIMD and cache locality.
+  (struct ComplexVec
+    (re f64-vec)
+    (im f64-vec))
+
+  ;; Paired flat row-major complex matrix with dimensions rows x cols.
+  (struct ComplexMatrix
+    (rows i64)
+    (cols i64)
+    (re f64-vec)
+    (im f64-vec))
+
+  ;; Spectrogram produced by STFT: frames rows by bins (win-size/2 + 1) columns in row-major order.
+  (struct StftResult
+    (frames i64)
+    (bins i64)
+    (re f64-vec)
+    (im f64-vec))
+
+  ;; Complex FFT tables plus optional first-quadrant angles for the scalar real transforms.
+  ;; The bfft pair stores the Bluestein filter or, for 'pow2, packed four-step twiddles.
+  (struct FftPlan
+    (n i64)
+    (kind sym)
+    (tw-re f64-vec)
+    (tw-im f64-vec)
+    (bitrev i64-vec)
+    (aux-len i64)
+    (chirp-re f64-vec)
+    (chirp-im f64-vec)
+    (bfft-re f64-vec)
+    (bfft-im f64-vec)
+    (real-cos f64-vec)
+    (real-sin f64-vec))
+
+  ;; Returns t iff x is finite (neither NaN nor +/-inf).
+  (def f64-finite-p ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; Tail loop checking finiteness of every lane in v[i..n-1].
+  (def- all-finite-loop ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (f64-finite-p (f64-vec-ref v i))) nil)
+      (t (all-finite-loop v (fx+ i 1) n))))
+
+  ;; Returns t iff every element in v is finite (AVX2 f64-vec-sum fast path: a finite sum proves no NaN/Inf).
+  (def f64-vec-all-finite-p ((v f64-vec)) -> bool
+    (if (f64-finite-p (f64-vec-sum v))
+      t
+      (all-finite-loop v 0 (f64-vec-len v))))
+
+  ;; Allocates a fresh unique !f64-vec of length n initialized to val using the native f64-vec-make builtin.
+  (def alloc-filled-f64 ((n i64) (val f64)) -> !f64-vec
+    (if (fx<= n 0)
+      (f64-vec-make 0 0.0)
+      (f64-vec-make n val)))
+
+  ;; Allocates a fresh unique !f64-vec of length n initialized to 0.0 via native zero-fill memset.
+  (def alloc-zeros-f64 ((n i64)) -> !f64-vec
+    (if (fx<= n 0)
+      (f64-vec-make 0 0.0)
+      (f64-vec-make n 0.0)))
+
+  ;; Copies count lanes from src[src-off..] into dst[dst-off..] in place via FBIP stores; the canonical
+  ;; single-guard loop lets -O2 version it without bounds checks or ownership probes.
+  (def copy-f64-into ((src f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (count i64)) -> !f64-vec
+    (if (fx>= i count)
+      dst
+      (copy-f64-into src src-off (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src (fx+ src-off i))) dst-off (fx+ i 1) count)))
+
+  ;; Allocates a fresh f64-vec containing src[off..off+count) using a template zero vector when available.
+  (def copy-f64-range ((src f64-vec) (off i64) (count i64)) -> !f64-vec
+    (if (fx<= count 0)
+      (f64-vec-from-list nil)
+      (copy-f64-into src off (alloc-zeros-f64 count) 0 0 count)))
+
+  ;; Multiplies non-negative a and b without overflow, returning -1 if negative or exceeding limit.
+  (def checked-mul-max ((a i64) (b i64) (limit i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0) (fx< limit 0)) -1)
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((fx> a (fx/ limit b)) -1)
+      (t (fx* a b))))
+
+  ;; Returns t iff n is a positive power of two.
+  (def is-pow2-p ((n i64)) -> bool
+    (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; Helper doubling p until p >= target.
+  (def- next-pow2-loop ((target i64) (p i64)) -> i64
+    (if (fx>= p target)
+      p
+      (next-pow2-loop target (fxshl p 1))))
+
+  ;; Returns the smallest power of two >= n (returns 1 for n <= 1).
+  (def next-pow2 ((n i64)) -> i64
+    (if (fx<= n 1) 1 (next-pow2-loop n 1)))
+
+  ;; Helper counting right shifts of a power of two.
+  (def- log2-loop ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1)
+      acc
+      (log2-loop (fxshr n 1) (fx+ acc 1))))
+
+  ;; Returns exact floor(log2(n)) for positive n.
+  (def log2-exact ((n i64)) -> i64
+    (log2-loop n 0))
+
+  ;; Reverses the low bits bits of x.
+  (def- bit-reverse-one ((x i64) (bits i64) (acc i64)) -> i64
+    (if (fx<= bits 0)
+      acc
+      (bit-reverse-one (fxshr x 1) (fx- bits 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+  ;; Fills bit-reversal indices 0..n-1 into dst in place.
+  (def- bitrev-fill-loop ((dst !i64-vec) (i i64) (n i64) (bits i64)) -> i64-vec
+    (if (fx>= i n)
+      dst
+      (bitrev-fill-loop (i64-vec-set dst i (bit-reverse-one i bits 0)) (fx+ i 1) n bits)))
+
+  ;; Builds the bit-reversal permutation table of length n (n a positive power of two).
+  (def make-bitrev-table ((n i64)) -> i64-vec
+    (bitrev-fill-loop (i64-vec-make n 0) 0 n (log2-exact n)))
+
+  ;; Fills all eight octants of the length-n twiddle table using direct cos/sin on [0, pi/4] for <= 1 ulp accuracy.
+  ;; Stores cos(2*pi*idx/n) in tre and -sin(2*pi*idx/n) in tim so W_n^idx = exp(-i*2*pi*idx/n).
+  (def- twiddle-oct-loop ((tre !f64-vec) (tim !f64-vec) (k i64) (oct i64)
+                          (q i64) (q2 i64) (q3 i64) (n i64) (step f64)) -> (pair f64-vec f64-vec)
+    (if (fx> k oct)
+      (cons tre tim)
+      (let* ((ang (f64* (f64 k) step))
+             (c (mp/cos ang))
+             (s (mp/sin ang))
+             (nc (f64- 0.0 c))
+             (ns (f64- 0.0 s))
+             (i1 (fx- q k))
+             (i2 (fx+ q k))
+             (i3 (fx- q2 k))
+             (i4 (fx+ q2 k))
+             (i5 (fx- q3 k))
+             (i6 (fx+ q3 k))
+             ((tre1 !f64-vec)
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                (f64-vec-set (f64-vec-set (f64-vec-set tre k c) i1 s) i2 ns) i3 nc)
+                i4 nc) i5 ns) i6 s))
+             ((tim1 !f64-vec)
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                (f64-vec-set (f64-vec-set (f64-vec-set tim k ns) i1 nc) i2 nc) i3 ns)
+                i4 s) i5 c) i6 c)))
+        (if (fx> k 0)
+          (let ((i7 (fx- n k)))
+            (twiddle-oct-loop (f64-vec-set tre1 i7 c) (f64-vec-set tim1 i7 s)
+              (fx+ k 1) oct q q2 q3 n step))
+          (twiddle-oct-loop tre1 tim1 (fx+ k 1) oct q q2 q3 n step)))))
+
+  ;; Builds length-n forward twiddle vectors (cos(2*pi*k/n), -sin(2*pi*k/n)) for power-of-two n >= 1.
+  (def build-twiddles ((n i64)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx<= n 1) (cons (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list 0.0))))
+      ((fx= n 2) (cons (f64-vec-from-list (list 1.0 -1.0)) (f64-vec-from-list (list 0.0 0.0))))
+      ((fx= n 4) (cons (f64-vec-from-list (list 1.0 0.0 -1.0 0.0)) (f64-vec-from-list (list 0.0 -1.0 0.0 1.0))))
+      (t
+       (let* (((tre !f64-vec) (f64-vec-make n 0.0))
+              ((tim !f64-vec) (f64-vec-make n 0.0))
+              (q (fxshr n 2))
+              (oct (fxshr q 1))
+              (step (f64/ (fft-two-pi) (f64 n))))
+         (twiddle-oct-loop tre tim 0 oct q (fxshl q 1) (fx+ q (fxshl q 1)) n step)))))
+
+  ;; Caches the direct first-quadrant values used by scalar real transforms without changing rounding at pi/2.
+  (def- real-twiddle-loop ((cosines !f64-vec) (sines !f64-vec) (k i64) (count i64) (step f64))
+    -> (pair f64-vec f64-vec)
+    (if (fx>= k count)
+      (cons cosines sines)
+      (let ((angle (f64* (f64 k) step)))
+        (real-twiddle-loop (f64-vec-set cosines k (mp/cos angle)) (f64-vec-set sines k (mp/sin angle))
+          (fx+ k 1) count step))))
+
+  ;; Builds only the angles for the bins a symmetric-pair loop visits, including the self-paired middle bin.
+  (def build-real-twiddles ((m i64)) -> (pair f64-vec f64-vec)
+    (let ((count (fx+ (fxshr m 1) 1)))
+      (real-twiddle-loop (f64-vec-make count 0.0) (f64-vec-make count 0.0)
+        1 count (f64/ (fft-two-pi) (f64 (fxshl m 1))))))
+
+  ;; Fills Bluestein chirp table exp(-i * pi * (k^2 mod 2n) / n) for k = 0..n-1.
+  (def- chirp-fill-loop ((cre !f64-vec) (cim !f64-vec) (k i64) (n i64) (two-n i64) (pi-over-n f64))
+    -> (pair f64-vec f64-vec)
+    (if (fx>= k n)
+      (cons cre cim)
+      (let* ((k2 (fxmod (fx* k k) two-n))
+             (ang (f64* (f64 k2) pi-over-n))
+             (c (mp/cos ang))
+             (s (f64- 0.0 (mp/sin ang))))
+        (chirp-fill-loop (f64-vec-set cre k c) (f64-vec-set cim k s) (fx+ k 1) n two-n pi-over-n))))
+
+  ;; Builds Bluestein chirp vectors of length n: chirp[k] = exp(-i * pi * k^2 / n).
+  (def build-chirp ((n i64)) -> (pair f64-vec f64-vec)
+    (let* (((cre !f64-vec) (alloc-zeros-f64 n))
+           ((cim !f64-vec) (f64-vec-scale cre 0.0)))
+      (chirp-fill-loop cre cim 0 n (fxshl n 1) (f64/ (fft-pi) (f64 n)))))
+
+  ;; Validates and constructs a ComplexVec from paired real and imaginary f64-vecs (rejects empty/mismatched/non-finite).
+  (def complex-vec-new ((re f64-vec) (im f64-vec)) -> (res/Result ComplexVec str)
+    (let ((nr (f64-vec-len re))
+          (ni (f64-vec-len im)))
+      (cond
+        ((not (fx= nr ni)) (res/Err "fft: real and imaginary lengths differ"))
+        ((fx<= nr 0) (res/Err "fft: input must be non-empty"))
+        ((fx> nr (fft-max-len)) (res/Err "fft: input length exceeds maximum limit"))
+        ((not (and (f64-vec-all-finite-p re) (f64-vec-all-finite-p im)))
+         (res/Err "fft: input contains non-finite values"))
+        (t (res/Ok (make-complexvec re im))))))
+
+  ;; Constructs a ComplexVec from a real f64-vec with zero imaginary part.
+  (def complex-vec-from-real ((re f64-vec)) -> (res/Result ComplexVec str)
+    (let ((n (f64-vec-len re)))
+      (cond
+        ((fx<= n 0) (res/Err "fft: input must be non-empty"))
+        ((fx> n (fft-max-len)) (res/Err "fft: input length exceeds maximum limit"))
+        ((not (f64-vec-all-finite-p re)) (res/Err "fft: input contains non-finite values"))
+        (t (res/Ok (make-complexvec re (f64-vec-scale re 0.0)))))))
+
+  ;; Returns the element length of a ComplexVec.
+  (def complex-vec-len ((cv ComplexVec)) -> i64
+    (f64-vec-len (complexvec-re cv)))
+
+  ;; Validates an existing ComplexVec before running transforms.
+  (def complex-vec-validate ((cv ComplexVec)) -> (res/Result i64 str)
+    (let ((re (complexvec-re cv))
+          (im (complexvec-im cv)))
+      (let ((nr (f64-vec-len re))
+            (ni (f64-vec-len im)))
+        (cond
+          ((not (fx= nr ni)) (res/Err "fft: complex vector real and imaginary lengths differ"))
+          ((fx<= nr 0) (res/Err "fft: input must be non-empty"))
+          ((fx> nr (fft-max-len)) (res/Err "fft: input length exceeds maximum limit"))
+          ((not (and (f64-vec-all-finite-p re) (f64-vec-all-finite-p im)))
+           (res/Err "fft: input contains non-finite values"))
+          (t (res/Ok nr))))))
+
+  ;; Validates and constructs a ComplexMatrix with dims rows x cols and finite paired buffers.
+  (def complex-matrix-new ((rows i64) (cols i64) (re f64-vec) (im f64-vec)) -> (res/Result ComplexMatrix str)
+    (let ((tot (checked-mul-max rows cols (fft-max-len))))
+      (cond
+        ((or (fx<= rows 0) (fx<= cols 0)) (res/Err "fft: matrix dimensions must be positive"))
+        ((fx< tot 0) (res/Err "fft: matrix element count exceeds maximum limit"))
+        ((or (not (fx= (f64-vec-len re) tot)) (not (fx= (f64-vec-len im) tot)))
+         (res/Err "fft: matrix buffer length mismatch"))
+        ((not (and (f64-vec-all-finite-p re) (f64-vec-all-finite-p im)))
+         (res/Err "fft: matrix contains non-finite values"))
+        (t (res/Ok (make-complexmatrix rows cols re im))))))
+
+  ;; Validates an existing ComplexMatrix and returns its total element count.
+  (def complex-matrix-validate ((cm ComplexMatrix)) -> (res/Result i64 str)
+    (let* ((rows (complexmatrix-rows cm))
+           (cols (complexmatrix-cols cm))
+           (re (complexmatrix-re cm))
+           (im (complexmatrix-im cm))
+           (tot (checked-mul-max rows cols (fft-max-len))))
+      (cond
+        ((or (fx<= rows 0) (fx<= cols 0)) (res/Err "fft: matrix dimensions must be positive"))
+        ((fx< tot 0) (res/Err "fft: matrix element count exceeds maximum limit"))
+        ((or (not (fx= (f64-vec-len re) tot)) (not (fx= (f64-vec-len im) tot)))
+         (res/Err "fft: matrix buffer length mismatch"))
+        ((not (and (f64-vec-all-finite-p re) (f64-vec-all-finite-p im)))
+         (res/Err "fft: matrix contains non-finite values"))
+        (t (res/Ok tot))))))

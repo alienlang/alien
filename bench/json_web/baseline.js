@@ -45,7 +45,7 @@ function rpcError(id, code, message) {
   return JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
-// Mirrors exp.jsonrpc frame validation for the shapes the fixture contains, then the handler.
+// Mirrors jsonrpc frame validation for the shapes the fixture contains, then the handler.
 function rpcOne(frame) {
   if (frame === null || typeof frame !== 'object' || Array.isArray(frame))
     return rpcError(null, -32600, 'JSON-RPC frame must be a JSON object');

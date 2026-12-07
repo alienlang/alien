@@ -12,13 +12,13 @@
 ;;;      were reported conflict-free. Unknown lanes now get a sound bound; loop induction variables and
 ;;;      short-interval locals are enumerated so real kernels keep their exact degrees.
 
-(import exp.str :as s)
-(import exp.ml.ptx_parse :as pp)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.gpu_bank_check :as gbc)
-(import exp.ml.flash_attn :as fa)
-(import exp.ml.kernels :as kr)
+(import str :as s)
+(import ml.ptx_parse :as pp)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.gpu_bank_check :as gbc)
+(import ml.flash_attn :as fa)
+(import ml.kernels :as kr)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """w4t_parity_pt.py -- strict numerical parity of the S18 W4T kernels (ext/ml/rt_cuda_quant_w4_turbo.h,
 verbs W4T_PACK_V2 / W4T_GEMV_V2, or W4T_PACK / W4T_GEMV with --layout l3; client
-lib/exp/ml/cuda_quant_w4_turbo.aln) against an FP64 PyTorch reference.
+lib/ml/cuda_quant_w4_turbo.aln) against an FP64 PyTorch reference.
 
 Single command (generates inputs, compiles bench/ml/w4t_parity.aln once, runs it under the GPU lock,
 compares every output):

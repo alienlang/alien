@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/dw/dw_w8d_wasm32_test.aln -- Live wasm32 E2E test & benchmark for AlienDW-Wasm (embed_wasm.aln)
-;;; Compiles lib/exp/dw/embed_wasm.aln with --target wasm32 --caps none --strict-types -O2,
+;;; Compiles lib/dw/embed_wasm.aln with --target wasm32 --caps none --strict-types -O2,
 ;;; then verifies all 8 WebAssembly OLAP exports against independent JS ground-truth checksums on
 ;;; BOTH Node.js AND Bun, measuring binary size, cold-start instantiation, and query latency!
 
@@ -82,7 +82,7 @@
              (js-path (cat tdir "/verify.js"))
              (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "none"
                                  "--strict-types" "-O2" "--lib-dir" "lib"
-                                 "--file" "lib/exp/dw/embed_wasm.aln"
+                                 "--file" "lib/dw/embed_wasm.aln"
                                  "--out-obj" wasm-path) ""))
              (rc-build (at bc 0)))
         (if (not (fx= rc-build 0))

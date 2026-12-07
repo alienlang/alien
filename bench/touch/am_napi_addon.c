@@ -1,6 +1,6 @@
 /*
  * bench/touch/am_napi_addon.c -- JS + Native C11 Boundary Proxy addon for
- * AlienTouch benchmarks (Arms 4 and 5 of docs/EXP-TOUCH.md section 7.1).
+ * AlienTouch benchmarks (Arms 4 and 5 of docs/TOUCH.md section 7.1).
  *
  * Exposes the shared C11 engine (am_vm.c + am_layout.c + am_reconcile.c +
  * am_codec.c + am_runtime.c + am_reload.c + am_ios_reconciler.c +

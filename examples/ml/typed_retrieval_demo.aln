@@ -12,11 +12,11 @@
 ;;;   build/alien-run -O2 examples/ml/typed_retrieval_demo.aln
 ;;;   build/alien -O2 --check-contracts --lib-dir lib --file examples/ml/typed_retrieval_demo.aln --run xa-cli-main
 
-(import exp.ml.shape_rank :as sr)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.ann :as ann)
-(import exp.ml.tensor :as ten)
-(import exp.ml.optim :as opt)
+(import ml.shape_rank :as sr)
+(import ml.math_pure :as mp)
+(import ml.ann :as ann)
+(import ml.tensor :as ten)
+(import ml.optim :as opt)
 
 ;; A 4-dimensional item embedding; every item and the query share this static length.
 (type Emb (f32-vec 4))

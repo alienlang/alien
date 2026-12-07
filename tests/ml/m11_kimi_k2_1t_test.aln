@@ -31,17 +31,17 @@
 ;;;   PYTHON3=/path/to/python-with-numpy /tmp/m11_kimi --call main -- [--ckpt-dir DIR]
 ;;; Prints M11_KIMI_K2_1T_PASSED (or M11_KIMI_K2_1T_SKIPPED without a CUDA device).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.dist_4gpu :as d4)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_quant_w4_turbo :as w4t)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.deepseek_r1_tp8 :as ds)
-(import exp.ml.kimi_k2_1t_tp8 :as km)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.llama3_serve :as l3)
+(import ml.deepseek_r1_tp8 :as ds)
+(import ml.kimi_k2_1t_tp8 :as km)
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers

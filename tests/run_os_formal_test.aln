@@ -17,8 +17,8 @@
 ;;;   5. Without `lean` on PATH: prints `[SKIP] os-formal: lean not found` and exits 0 unless `--require-lean`
 ;;;      is passed (used by `make verify-os` to fail closed).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Ordered list of AlienOS Lean 4 proof modules (dependency order: model -> subsystem proofs -> master invariants).
 (def- os-lean-modules () -> (list str)
@@ -703,7 +703,7 @@
 
 ;; Pin the epoch, object retirement, ring and staged-transfer guards in the T19..T22 models.
 (def- wave11-anchors () -> (list (vec str))
-  (let ((leaf "tests/alien_s_os_selftest.aln") (ipc "lib/exp/os_ref_ipc.aln"))
+  (let ((leaf "tests/alien_s_os_selftest.aln") (ipc "lib/os_ref_ipc.aln"))
     (list (vec leaf "(checked i64 (if (= (bit-and r req_rights) req_rights) cep 0))")
           (vec leaf "(if (<= checked 0) (return 0))")
           (vec leaf "(return (if (= checked cur) 1 0))")
@@ -812,8 +812,8 @@
   (let ((aos "bench/alien_os/kvm_md/kvm_md_kernels.aln")
         (c "bench/alien_os/kvm_md/kvm_md_c_kernel.h")
         (h "bench/alien_os/kvm_md/kvm_md.h")
-        (ref "lib/exp/os_ref.aln")
-        (ipc "lib/exp/os_ref_ipc.aln"))
+        (ref "lib/os_ref.aln")
+        (ipc "lib/os_ref_ipc.aln"))
     (list (vec aos "(while (<= g 4064)")
           (vec aos "(= (bit-or (bit-or (load-u64 dom g) (load-u64 dom (+ g 8))) (bit-or (load-u64 dom (+ g 16)) (load-u64 dom (+ g 24)))) 0)")
           (vec aos "(set! g (+ g 32))")

@@ -1,0 +1,495 @@
+;;; Internal numerical and validation kernels for the right-censored survival estimators.
+(module survival_core
+  (import result :as r)
+  (import stats_num :as num)
+  (import linalg_core :as lc)
+  (import linalg_decomp :as ld)
+  (import ml.math_pure :as m)
+  (import ml.num :as ieee)
+  (export SurvivalLimits surv-limits surv-default-limits limits-cap limits-iterations fit-budget?
+    valid-data? valid-design? time-order block-end block-start dot-row
+    log1p softplus inverse-info maximize standard-design initial-vector fixed-newton symmetric-info anchor-design
+    center-design)
+
+  ;; Stores caller-selectable per-vector and optimization work ceilings.
+  (struct SurvivalLimits (lanes int) (iterations int))
+
+  ;; Builds a bounded policy; no dimension may exceed a runtime packed vector.
+  (def surv-limits ((lanes int) (iterations int)) -> (r/Result SurvivalLimits str)
+    (if (and (fixnump lanes) (fixnump iterations) (fx>= lanes 1) (fx<= lanes 33554432)
+             (fx>= iterations 1) (fx<= iterations 256))
+      (r/Ok (make-survivallimits lanes iterations))
+      (r/Err "survival: invalid limits")))
+
+  ;; Fits ordinary cohorts while bounding scratch space and Newton iterations.
+  (def surv-default-limits () -> SurvivalLimits (make-survivallimits 4194304 80))
+
+  ;; Validates raw shape and fields before projections, even for reader-created vectors.
+  (def- (valid-limits? a) ((x a)) -> bool
+    (and (vecp x) (fx= (len x) 3) (equal (at x 0) '__struct_survival_core/survivallimits)
+         (let ((lanes (at x 1)) (iters (at x 2)))
+           (and (fixnump lanes) (fixnump iters)
+                (fx>= lanes 1) (fx<= lanes 33554432)
+                (fx>= iters 1) (fx<= iters 256)))))
+
+  ;; Gives the checked lane ceiling, or zero for any malformed policy.
+  (def (limits-cap a) ((x a)) -> i64
+    (if (and (vecp x) (valid-limits? x)) (let ((v (at x 1))) (if (fixnump v) v 0)) 0))
+
+  ;; Gives the checked iteration ceiling before a fixed-work fit allocates scratch space.
+  (def (limits-iterations a) ((x a)) -> i64
+    (if (and (vecp x) (valid-limits? x)) (let ((v (at x 2))) (if (fixnump v) v 0)) 0))
+
+  ;; Bounds the packed derivative slab and cubic solve before allocating either.
+  (def (fit-budget? a) ((p int) (limits a)) -> bool
+    (and (fixnump p) (fx>= p 1) (fx<= p 512)
+         (fx<= (fx+ 1 (fx+ p (fx* p p))) (limits-cap limits))))
+
+  ;; Checks every observed time and status; zero status means right censoring.
+  (def- scan-data ((times f64-vec) (status i64-vec) (hi i64) (i i64) (n i64) (event bool)) -> bool
+    (if (fx= i n) event
+      (let ((x (f64-vec-ref times i)) (d (i64-vec-ref status i)))
+        (and (f64> x 0.0) (num/finite? x) (<= 0 d) (<= d hi)
+             (scan-data times status hi (fx+ i 1) n (or event (not (= d 0))))))))
+
+  ;; Rejects misaligned or over-budget vectors and optionally requires a failure.
+  (def (valid-data? a) ((times f64-vec) (status i64-vec) (hi int) (need-event bool) (limits a)) -> bool
+    (let ((n (f64-vec-len times)) (cap (limits-cap limits)))
+      (and (fixnump hi) (fx>= hi 1) (fx> n 0) (fx<= n cap) (fx= n (i64-vec-len status))
+           (scan-data times status hi 0 n (not need-event)))))
+
+  ;; Checks the flat, row-major design without overflow or division by zero.
+  (def (valid-design? a) ((x f64-vec) (n int) (p int) (limits a)) -> bool
+    (let ((cap (limits-cap limits)) (nx (f64-vec-len x)))
+      (and (fixnump n) (fixnump p) (fx> n 0) (fx<= n cap) (fx>= p 0) (fx<= p 512)
+           (fx<= nx cap) (fx= nx (fx* n p)) (num/finite-vector? x))))
+
+  ;; Initializes an identity permutation in a single pass.
+  (def- indices ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx= i n) v (indices (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Merges two adjacent runs stably, preferring the earlier index on equal keys.
+  (def- merge-run ((keys f64-vec) (src i64-vec) (dst !i64-vec) (a i64) (mid i64) (b i64) (end i64) (k i64)) -> !i64-vec
+    (if (and (fx= a mid) (fx= b end)) dst
+      (let ((left? (and (fx< a mid) (or (fx= b end)
+                    (not (f64< (f64-vec-ref keys (i64-vec-ref src b)) (f64-vec-ref keys (i64-vec-ref src a))))))))
+        (if left?
+          (merge-run keys src (i64-vec-set dst k (i64-vec-ref src a)) (fx+ a 1) mid b end (fx+ k 1))
+          (merge-run keys src (i64-vec-set dst k (i64-vec-ref src b)) a mid (fx+ b 1) end (fx+ k 1))))))
+
+  ;; Traverses one bottom-up mergesort pass without retaining any sub-runs.
+  (def- merge-pass ((keys f64-vec) (src i64-vec) (dst !i64-vec) (i i64) (n i64) (w i64)) -> !i64-vec
+    (if (fx= i n) dst
+      (let* ((mid (if (fx< (fx+ i w) n) (fx+ i w) n))
+             (end (if (fx< (fx+ mid w) n) (fx+ mid w) n)))
+        (merge-pass keys src (merge-run keys src dst i mid mid end i) end n w))))
+
+  ;; Doubles the run width until the permutation is fully sorted.
+  (def- merge-width ((keys f64-vec) (src i64-vec) (n i64) (w i64)) -> i64-vec
+    (if (fx>= w n) src
+      (merge-width keys (merge-pass keys src (i64-vec-make n 0) 0 n w) n (fx* 2 w))))
+
+  ;; Appends each key's IEEE-754 bytes with -0.0 folded into +0.0 (the comparisons treat them as equal). It
+  ;; stops at the first NaN, which the caller detects from the shorter builder and sorts by comparisons.
+  (def- key-bytes ((keys f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb
+      (let ((x (f64-vec-ref keys i)))
+        (if (f64= x x) (key-bytes keys (fx+ i 1) n (strbuf-push-f64! sb (f64+ x 0.0))) sb))))
+
+  ;; Increments histogram lane k of the radix workspace w (a variable) in place.
+  (defmacro radix-bump (w k)
+    `(let ((rb-k ,k)) (i64-vec-set ,w rb-k (fx+ (i64-vec-ref ,w rb-k) 1))))
+
+  ;; Loads the order-preserving unsigned image of every key (sign bit set for non-negative keys, all bits flipped
+  ;; for negative ones): its high half to lane hb + i and the packed word (lo32 << 23) | i to lane p + i (rows are
+  ;; below 2^23), while counting the six digits (11, 11 and 10 bits of lo32, then of hi32) into the six 2048-lane
+  ;; histograms from lane c.
+  (def- radix-load ((s str) (i i64) (n i64) (hb i64) (p i64) (c i64) (w !i64-vec)) -> !i64-vec
+    (if (fx>= i n) w
+      (let* ((lo (bytes-u32-at s (fx* 8 i))) (hi (bytes-u32-at s (fx+ (fx* 8 i) 4))) (neg (fx>= hi 2147483648))
+             (h (if neg (fxxor hi 4294967295) (fx+ hi 2147483648))) (l (if neg (fxxor lo 4294967295) lo))
+             ((a !i64-vec) (i64-vec-set (i64-vec-set w (fx+ hb i) h) (fx+ p i) (fxor (fxshl l 23) i)))
+             ((w1 !i64-vec) (radix-bump a (fx+ c (fxand l 2047))))
+             ((w2 !i64-vec) (radix-bump w1 (fx+ c (fx+ 2048 (fxand (fxshr l 11) 2047)))))
+             ((w3 !i64-vec) (radix-bump w2 (fx+ c (fx+ 4096 (fxshr l 22)))))
+             ((w4 !i64-vec) (radix-bump w3 (fx+ c (fx+ 6144 (fxand h 2047)))))
+             ((w5 !i64-vec) (radix-bump w4 (fx+ c (fx+ 8192 (fxand (fxshr h 11) 2047))))))
+        (radix-load s (fx+ i 1) n hb p c (radix-bump w5 (fx+ c (fx+ 10240 (fxshr h 22))))))))
+
+  ;; Turns one histogram into exclusive bucket offsets in place.
+  (def- radix-scan ((w !i64-vec) (k i64) (end i64) (acc i64)) -> !i64-vec
+    (if (fx>= k end) w
+      (let ((v (i64-vec-ref w k)))
+        (radix-scan (i64-vec-set w k acc) (fx+ k 1) end (fx+ acc v)))))
+
+  ;; Stable scatter of the n packed words at lane so into lane dst, bucketed by the digit (word >> shift) & mask
+  ;; through the offsets at lane cb: one word per row, with its key half above the row bits.
+  (def- radix-move ((w !i64-vec) (so i64) (dst i64) (cb i64) (shift i64) (mask i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) w
+      (let* ((x (i64-vec-ref w (fx+ so i))) (slot (fx+ cb (fxand (fxshr x shift) mask))) (pos (i64-vec-ref w slot)))
+        (radix-move (i64-vec-set (i64-vec-set w slot (fx+ pos 1)) (fx+ dst pos) x) so dst cb shift mask (fx+ i 1) n))))
+
+  ;; Rekeys the n packed words at lane so in place from their low key halves to the high halves at lane hb + row.
+  (def- radix-rekey ((w !i64-vec) (so i64) (hb i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) w
+      (let* ((j (fx+ so i)) (r (fxand (i64-vec-ref w j) 8388607)))
+        (radix-rekey (i64-vec-set w j (fxor (fxshl (i64-vec-ref w (fx+ hb r)) 23) r)) so hb (fx+ i 1) n))))
+
+  ;; Runs the LSD passes for digits k..5 (lo32 first), skipping any digit that every key shares; the words switch
+  ;; to their high key halves before digit 3. Returns the lane of the sorted words and the workspace.
+  (def- radix-passes ((w !i64-vec) (so i64) (dst i64) (hb i64) (c i64) (k i64) (n i64)) -> (pair i64 i64-vec)
+    (if (fx>= k 6) (cons so w)
+      (let* (((v !i64-vec) (if (fx= k 3) (radix-rekey w so hb 0 n) w))
+             (shift (fx+ 23 (fx* 11 (fxmod k 3)))) (mask (if (fx= (fxmod k 3) 2) 1023 2047)) (cb (fx+ c (fx* 2048 k)))
+             (first (fxand (fxshr (i64-vec-ref v so) shift) mask)))
+        (if (fx= (i64-vec-ref v (fx+ cb first)) n)
+          (radix-passes v so dst hb c (fx+ k 1) n)
+          (radix-passes (radix-move (radix-scan v cb (fx+ cb 2048) 0) so dst cb shift mask 0 n) dst so hb c (fx+ k 1) n)))))
+
+  ;; Copies the sorted row indices out of the final word region.
+  (def- radix-indices ((w i64-vec) (so i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out
+      (radix-indices w so (fx+ i 1) n (i64-vec-set out i (fxand (i64-vec-ref w (fx+ so i)) 8388607)))))
+
+  ;; Stable LSD radix argsort of 2 <= n < 2^23 NaN-free keys given as IEEE-754 bytes: the same permutation as the
+  ;; stable comparison merge sort, since both order by key and then by index. The 3 n + 12288 lane workspace
+  ;; holds two word regions, the high key halves and the histograms.
+  (def- radix-order ((s str) (n i64)) -> i64-vec
+    (let* ((hb (fx* 2 n)) (c (fx* 3 n))
+           (r (radix-passes (radix-load s 0 n hb 0 c (i64-vec-make (fx+ c 12288) 0)) 0 n hb c 0 n)))
+      (radix-indices (cdr r) (car r) 0 n (i64-vec-make n 0))))
+
+  ;; Sorts indices of already validated keys in O(n log n) time and O(n) live space: a radix sort on the key
+  ;; bits for 64 or more NaN-free keys when 6 n + 12288 lanes fit the per-vector cap (its workspace takes
+  ;; 3 n + 12288, so never past the 33,554,432-lane vector limit), otherwise the stable merge sort it reproduces.
+  (def time-order ((keys f64-vec) (cap i64)) -> i64-vec
+    (let ((n (f64-vec-len keys)))
+      (if (or (fx< n 64) (fx> n 5590357) (fx> (fx+ (fx* 6 n) 12288) cap))
+        (merge-width keys (indices (i64-vec-make n 0) 0 n) n 1)
+        (let ((sb (key-bytes keys 0 n (strbuf-new (fx* 8 n)))))
+          (if (fx= (strbuf-len sb) (fx* 8 n)) (radix-order (strbuf-to-str sb) n)
+            (merge-width keys (indices (i64-vec-make n 0) 0 n) n 1))))))
+
+  ;; Reads one permutation entry only after checking its packed word and time bounds.
+  (def- key-at? ((times f64-vec) (order i64-vec) (i i64) (key f64)) -> bool
+    (let ((p (i64-vec-ref order i)))
+      (and (fixnump p) (fx>= p 0) (fx< p (f64-vec-len times)) (f64= (f64-vec-ref times p) key))))
+
+  ;; Finds the exclusive end of a tie block, or -1 for invalid bounds.
+  (def block-end ((times f64-vec) (order i64-vec) (i int) (n int) (key f64)) -> i64
+    (if (and (fixnump i) (fixnump n) (fx>= i 0) (fx<= i n) (fx<= n (i64-vec-len order)))
+      (forward-equal times order i n key) -1))
+
+  ;; Advances without rechecking the already bounded permutation extent.
+  (def- forward-equal ((times f64-vec) (order i64-vec) (i i64) (n i64) (key f64)) -> i64
+    (if (and (fx< i n) (key-at? times order i key)) (forward-equal times order (fx+ i 1) n key) i))
+
+  ;; Finds the first index of a reverse tie block, or -1 for invalid bounds.
+  (def block-start ((times f64-vec) (order i64-vec) (i int) (key f64)) -> i64
+    (if (and (fixnump i) (fx>= i 0) (fx<= i (i64-vec-len order)))
+      (reverse-equal times order i key) -1))
+
+  ;; Walks only the prefix that can contain the current tie block.
+  (def- reverse-equal ((times f64-vec) (order i64-vec) (i i64) (key f64)) -> i64
+    (if (and (fx> i 0) (key-at? times order (fx- i 1) key)) (reverse-equal times order (fx- i 1) key) i))
+
+  ;; Accumulates a row dot product in column order for reproducibility.
+  (def- dot-loop ((x f64-vec) (b f64-vec) (offset i64) (j i64) (p i64) (sum f64)) -> f64
+    (if (fx= j p) sum
+      (dot-loop x b offset (fx+ j 1) p (f64+ sum (f64* (f64-vec-ref x (fx+ offset j)) (f64-vec-ref b j))))))
+
+  ;; Shared packed design kernel for prevalidated dimensions and indices.
+  (def dot-row ((x f64-vec) (b f64-vec) (offset int) (p int)) -> f64
+    (if (and (fixnump offset) (fixnump p) (fx>= offset 0) (fx>= p 0)
+             (fx<= p (f64-vec-len b)) (fx<= offset (fx- (f64-vec-len x) p)))
+      (dot-loop x b offset 0 p 0.0) (f64/ 0.0 0.0)))
+
+  ;; Resolves small log(1+x) arguments without losing the addend to rounding.
+  (def log1p ((x f64)) -> f64
+    (let ((s (f64+ 1.0 x)))
+      (cond ((f64= s 1.0) x)
+            ((or (not (num/finite? s)) (ieee/f64-le s 0.0)) (m/log s))
+            (t (f64* (m/log s) (f64/ x (f64- s 1.0)))))))
+
+  ;; Evaluates log(1 + exp(x)) without exponential overflow.
+  (def softplus ((x f64)) -> f64
+    (if (f64> x 0.0) (f64+ x (log1p (m/exp (f64- 0.0 x)))) (log1p (m/exp x))))
+
+  ;; Fills the row-major upper triangle from a compactly accumulated lower triangle.
+  (def- mirror-row ((v !f64-vec) (p i64) (i i64) (j i64) (off i64)) -> !f64-vec
+    (if (fx= j i) v
+      (let* ((a (fx+ off (fx+ (fx* i p) j))) (b (fx+ off (fx+ (fx* j p) i)))
+             (x (f64-vec-ref v a)))
+        (mirror-row (f64-vec-set v b x) p i (fx+ j 1) off))))
+
+  ;; Completes a symmetric information slab from its lower half in O(p^2).
+  (def- mirror ((v !f64-vec) (p i64) (i i64) (off i64)) -> !f64-vec
+    (if (fx= i p) v (mirror (mirror-row v p i 0 off) p (fx+ i 1) off)))
+
+  ;; Leaves malformed shapes unchanged; callers check the allocation before accumulating the triangle.
+  (def symmetric-info ((v !f64-vec) (p int)) -> !f64-vec
+    (if (and (fixnump p) (fx>= p 1) (fx<= p 512) (fx= (f64-vec-len v) (fx+ (fx+ p 1) (fx* p p))))
+      (mirror v p 1 (fx+ p 1)) v))
+
+  ;; Extracts a contiguous span from the packed likelihood/score/information slab.
+  (def- copy-span ((v f64-vec) (out !f64-vec) (from i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) out (copy-span v (f64-vec-set out i (f64-vec-ref v (fx+ from i))) from (fx+ i 1) n)))
+
+  ;; Copies the information diagonal of a packed slab before any standard errors can amplify a collapsed direction.
+  (def- diagonal ((v f64-vec) (p i64) (off i64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx= i p) out (diagonal v p off (f64-vec-set out i (f64-vec-ref v (fx+ off (fx* i (fx+ p 1))))) (fx+ i 1))))
+
+  ;; Cholesky pivots are square roots of conditional information. Each is compared in that domain with its own
+  ;; parameter's larger start or final information, since location and log-scale lanes differ by 1/sigma^2.
+  (def- pivots-resolved? ((v f64-vec) (info f64-vec) (initial f64-vec) (p i64) (i i64) (ridge f64)) -> bool
+    (or (fx= i p)
+      (let* ((k (fx* i (fx+ p 1))) (ref (num/max-f (f64-vec-ref initial i) (f64-vec-ref info k)))
+             ;; A deliberate ridge floor must not be mistaken for item-level support.
+             (scale (num/max-f 0.0 (if (f64> ridge 0.0) (num/min-f ref ridge) ref))))
+        (and (f64> (f64-vec-ref v k) (f64* 1.0e-6 (f64sqrt scale))) (pivots-resolved? v info initial p (fx+ i 1) ridge)))))
+
+  ;; Rejects collapsed observed information even if the likelihood and score have rounded flat.
+  (def inverse-info ((info f64-vec) (p int) (initial f64-vec) (ridge f64)) -> (r/Result f64-vec str)
+    (if (not (and (fixnump p) (fx> p 0) (fx<= p 512) (fx= (fx* p p) (f64-vec-len info)) (fx= p (f64-vec-len initial))
+                  (num/finite-vector? initial) (num/finite? ridge) (ieee/f64-ge ridge 0.0)))
+      (r/Err "survival: invalid information shape or scale")
+      (let ((a (lc/make-matrix p p info)))
+        (match (ld/chol a)
+          ((r/Err _) (r/Err "survival: singular information"))
+          ((r/Ok l)
+           (if (not (pivots-resolved? (lc/matrix-data l) info initial p 0 ridge))
+             (r/Err "survival: collapsed information (separation or non-identifiability)")
+             (match (ld/mat-inv a)
+               ((r/Err _) (r/Err "survival: singular information"))
+               ((r/Ok inv) (r/Ok (lc/matrix-data inv))))))))))
+
+  ;; Copies an affine update into fresh parameters without changing the current iterate.
+  (def- axpy ((v f64-vec) (d f64-vec) (a f64) (out !f64-vec) (i i64) (p i64)) -> f64-vec
+    (if (fx= i p) out
+      (axpy v d a (f64-vec-set out i (f64+ (f64-vec-ref v i) (f64* a (f64-vec-ref d i)))) (fx+ i 1) p)))
+
+  ;; Computes the max absolute score, excluding the objective and matrix lanes.
+  (def- score-max ((v f64-vec) (i i64) (p i64) (a f64)) -> f64
+    (if (fx> i p) a (score-max v (fx+ i 1) p (num/max-f a (num/abs (f64-vec-ref v i))))))
+
+  ;; Rejects short, oversized, or non-finite derivative slabs before any indexed read.
+  (def- valid-derivatives? ((v f64-vec) (p i64)) -> bool
+    (and (fx= (f64-vec-len v) (fx+ (fx+ 1 p) (fx* p p))) (num/finite-vector? v)))
+
+  ;; Backtracks to a finite improving candidate, allowing roundoff only with a smaller score. A sum over a large
+  ;; risk set rounds far above 4 ulps, so a predicted gain under 2^-40 |objective| is judged by the score alone.
+  (def- search-step ((eval (fn (f64-vec) f64-vec)) (v f64-vec) (val f64-vec) (d f64-vec)
+                    (p i64) (slope f64) (score f64) (a f64) (left i64)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (fx= left 0) (r/Err "survival: line search did not converge")
+      (let* ((next (axpy v d a (f64-vec-make p 0.0) 0 p)) (at-next (funcall eval next))
+             (checked? (valid-derivatives? at-next p))
+             (old (f64-vec-ref val 0)) (new (if checked? (f64-vec-ref at-next 0) 0.0))
+             (mag (num/max-f 1.0 (num/abs old))) (gain (f64* a slope)) (noise (f64* 9.094947017729282e-13 mag))
+             (eps (if (ieee/f64-le gain noise) noise (f64* 8.881784197001252e-16 mag))))
+        (if (and checked?
+                 (or (ieee/f64-ge new (f64+ old (f64* 0.0001 gain)))
+                     (and (ieee/f64-ge new (f64- old eps)) (f64< (score-max at-next 1 p 0.0) score))))
+          (r/Ok (cons next at-next))
+          (search-step eval v val d p slope score (f64* a 0.5) (fx- left 1))))))
+
+  ;; Tries diagonal damping only when the undamped Hessian is not positive definite.
+  (def- direction ((info f64-vec) (g f64-vec) (p i64) (d f64) (left i64)) -> (r/Result f64-vec str)
+    (let* ((mat (if (f64= d 0.0) info (damp info (fx+ p 1) d 0 (fx* p p))))
+           (out (ld/chol-solve (lc/make-matrix p p mat) g)))
+      (match out
+        ((r/Ok s) (r/Ok s))
+        ((r/Err _) (if (fx= left 0) (r/Err "survival: singular or indefinite information")
+                     (direction info g p (if (f64= d 0.0) 0.000001 (f64* d 10.0)) (fx- left 1)))))))
+
+  ;; Forms a diagonally damped copy of a square row-major information matrix.
+  (def- damp ((v f64-vec) (stride i64) (d f64) (i i64) (n i64)) -> f64-vec
+    (damp-copy v (f64-vec-make n 0.0) stride d i n))
+
+  ;; Scales each diagonal shift by its own curvature (never below 1): information grows with n, and location and
+  ;; log-scale lanes differ by 1/sigma^2, so one absolute or one global shift cannot damp both.
+  (def- damp-copy ((v f64-vec) (out !f64-vec) (stride i64) (d f64) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (let ((x (f64-vec-ref v i)))
+        (damp-copy v (f64-vec-set out i (f64+ x (if (fx= (fxmod i stride) 0) (f64* d (num/max-f 1.0 (num/abs x))) 0.0)))
+                   stride d (fx+ i 1) n))))
+
+  ;; Measures each score lane against its own information scale, which grows with n and with 1/sigma^2.
+  (def- scores-resolved? ((g f64-vec) (info f64-vec) (p i64) (i i64)) -> bool
+    (or (fx= i p)
+        (and (ieee/f64-le (num/abs (f64-vec-ref g i))
+                          (f64* 8.0e-11 (f64sqrt (num/max-f 1.0 (f64-vec-ref info (fx* i (fx+ p 1)))))))
+             (scores-resolved? g info p (fx+ i 1)))))
+
+  ;; Requires a small Newton step as well as a small score, to reject separated fits. A score at the rounding
+  ;; floor of its own information scale also stops, but only once the Newton step itself is below 2^-40.
+  (def- iterate ((eval (fn (f64-vec) f64-vec)) (v f64-vec) (val f64-vec) (p i64) (left i64)
+                 (allow-damp bool)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (or (not (valid-derivatives? val p)) (fx= left 0)) (r/Err "survival: numerical failure or iteration limit")
+      (let* ((g (copy-span val (f64-vec-make p 0.0) 1 0 p)) (pp (fx* p p))
+             (info (copy-span val (f64-vec-make pp 0.0) (fx+ 1 p) 0 pp))
+             (s (num/max-abs g)))
+        (match (direction info g p 0.0 (if allow-damp 12 0))
+          ((r/Err e) (r/Err e))
+          ((r/Ok d)
+           (let ((slope (dot-loop g d 0 0 p 0.0)) (step (num/max-abs d)))
+             (cond
+               ((or (and (ieee/f64-le s 8.0e-11) (ieee/f64-le step 1.0e-8))
+                    (and (ieee/f64-le step 9.094947017729282e-13) (scores-resolved? g info p 0)))
+                (r/Ok (cons v val)))
+               ((or (not (f64> slope 0.0)) (not (num/finite? slope))) (r/Err "survival: no ascent direction"))
+               (t (match (search-step eval v val d p slope s 1.0 32)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok x) (iterate eval (car x) (cdr x) p (fx- left 1) allow-damp)))))))))))
+
+  ;; Keeps the start's per-parameter information for the final undamped identifiability check.
+  (def (maximize a) ((eval (fn (f64-vec) f64-vec)) (start f64-vec) (limits a) (allow-damp bool))
+    -> (r/Result (pair (pair f64-vec f64-vec) f64-vec) str)
+    (let ((p (f64-vec-len start)))
+      (if (and (vecp limits) (fit-budget? p limits) (num/finite-vector? start))
+        (let ((initial (funcall eval start)))
+          (match (iterate eval start initial p (limits-iterations limits) allow-damp)
+            ((r/Err err) (r/Err err))
+            ((r/Ok v) (r/Ok (cons v (diagonal initial p (fx+ p 1) (f64-vec-make p 0.0) 0))))))
+        (r/Err "survival: invalid fit budget or initial parameters"))))
+
+  ;; Creates an optimizer start with an optional intercept, after checking shape before allocation.
+  (def initial-vector ((p int) (intercept f64)) -> f64-vec
+    (cond ((not (and (fixnump p) (fx>= p 1) (fx<= p 512))) (f64-vec-make 0 0.0))
+          (t (f64-vec-set (f64-vec-make p 0.0) 0 intercept))))
+
+  ;; Finds the maximum magnitude in one design column to avoid overflow before centering.
+  (def- column-max ((x f64-vec) (p i64) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc
+      (column-max x p (fx+ i p) end (nmax acc (num/abs (f64-vec-ref x i))))))
+
+  ;; Inlines the signed maximum in the two design scans.
+  (def- nmax ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
+
+  ;; Compensates a column's sum of max-normalized lanes, which cannot overflow.
+  (def- column-sum ((x f64-vec) (p i64) (i i64) (end i64) (scale f64) (acc f64) (err f64)) -> f64
+    (if (fx>= i end) acc
+      (let* ((y (f64- (f64/ (f64-vec-ref x i) scale) err)) (s (f64+ acc y)))
+        (column-sum x p (fx+ i p) end scale s (f64- (f64- s acc) y)))))
+
+  ;; Gives one column's mean, accumulated in max-normalized coordinates.
+  (def- column-mean ((x f64-vec) (p i64) (j i64) (end i64) (rows f64)) -> f64
+    (let* ((a (column-max x p j end 0.0)) (mx (if (f64= a 0.0) 1.0 a)))
+      (f64* mx (f64/ (column-sum x p j end mx 0.0 0.0) rows))))
+
+  ;; Halves before subtracting, so even a column spanning the whole f64 range cannot overflow its deviation, which
+  ;; stays exact near the center (Sterbenz) instead of rounding to the 2^-52 grid of a max-normalized lane.
+  (def- half-dev ((x f64) (center f64)) -> f64 (f64- (f64* 0.5 x) (f64* 0.5 center)))
+
+  ;; Finds the largest half-deviation from the column center.
+  (def- dev-max ((x f64-vec) (p i64) (i i64) (end i64) (center f64) (acc f64)) -> f64
+    (if (fx>= i end) acc (dev-max x p (fx+ i p) end center (nmax acc (num/abs (half-dev (f64-vec-ref x i) center))))))
+
+  ;; Compensates the sum of squared half-deviations, normalized by their own maximum to avoid overflow.
+  (def- dev-squares ((x f64-vec) (p i64) (i i64) (end i64) (center f64) (scale f64) (acc f64) (err f64)) -> f64
+    (if (fx>= i end) acc
+      (let* ((v (f64/ (half-dev (f64-vec-ref x i) center) scale)) (y (f64- (f64* v v) err)) (s (f64+ acc y)))
+        (dev-squares x p (fx+ i p) end center scale s (f64- (f64- s acc) y)))))
+
+  ;; Copies a standardized column, (x - center) / (2 half-sd), from exact half-deviations.
+  (def- column-write ((x f64-vec) (out !f64-vec) (p i64) (i i64) (end i64) (center f64) (half-sd f64)) -> !f64-vec
+    (if (fx>= i end) out
+      (column-write x (f64-vec-set out i (f64/ (half-dev (f64-vec-ref x i) center) half-sd)) p (fx+ i p) end center half-sd)))
+
+  ;; Returns the scaled design and packed [raw centers | raw standard deviations]. Only the mean is taken in
+  ;; max-normalized coordinates: normalizing before centering left an offset column (a Unix time near 1.7e9 with
+  ;; unit spread) about 2^-52 / 1e-10 of resolution, a 2e-5 relative error in its fitted coefficient.
+  (def- standard-columns ((x f64-vec) (out !f64-vec) (stats !f64-vec) (p i64) (j i64) (end i64) (rows f64)
+                          (constant? bool)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (fx= j p) (r/Ok (cons out stats))
+      (let* ((center (column-mean x p j end rows)) (h (dev-max x p j end center 0.0)) (hs (if (f64= h 0.0) 1.0 h))
+             (half-sd (f64* hs (f64sqrt (f64/ (dev-squares x p j end center hs 0.0 0.0) rows))))
+             (cs (f64* 2.0 half-sd)))
+        (cond
+          ((and constant? (f64= half-sd 0.0))
+           (let* (((v !f64-vec) (f64-vec-set stats j center)) ((w !f64-vec) (f64-vec-set v (fx+ j p) 1.0)))
+             (standard-columns x out w p (fx+ j 1) end rows constant?)))
+          ((not (and (f64> cs 0.0) (num/finite? cs))) (r/Err "survival: constant covariate or unrepresentable scale"))
+          (t (let* (((v !f64-vec) (f64-vec-set stats j center)) ((w !f64-vec) (f64-vec-set v (fx+ j p) cs)))
+               (standard-columns x (column-write x out p j end center half-sd) w p (fx+ j 1) end rows constant?)))))))
+
+  ;; Scales each covariate to unit population variance, with a zero column reserved for ridge.
+  (def (standard-design a) ((x f64-vec) (rows int) (p int) (limits a) (constant? bool)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (and (fixnump rows) (fixnump p) (valid-design? x rows p limits) (fx<= (fx* 2 p) (limits-cap limits)))
+      (let ((end (f64-vec-len x)))
+        (standard-columns x (f64-vec-make end 0.0) (f64-vec-make (fx* 2 p) 0.0) p 0 end (f64 rows) constant?))
+      (r/Err "survival: invalid design")))
+
+  ;; Finds a row of the earliest failure (-1 if none); rows censored before it never enter a failure's risk set.
+  (def- first-failure ((ts f64-vec) (e i64-vec) (i i64) (n i64) (best i64)) -> i64
+    (if (fx= i n) best
+      (first-failure ts e (fx+ i 1) n
+        (if (and (fx= (i64-vec-ref e i) 1) (or (fx< best 0) (f64< (f64-vec-ref ts i) (f64-vec-ref ts best)))) i best))))
+
+  ;; Gives a column's anchor: over rows at or after time t0 (row r, lane i), the endpoint nearest zero when all those
+  ;; values share one strict sign, else 0.0 (found at the first sign change). Shifting by it moves none of them away
+  ;; from zero, and an offset column lands on [0, spread] exactly (Sterbenz) whatever its outliers or the rows
+  ;; censored before t0.
+  (def- column-anchor ((x f64-vec) (ts f64-vec) (p i64) (r i64) (i i64) (end i64) (t0 f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((not (or (f64> lo 0.0) (f64< hi 0.0))) 0.0)
+      ((fx>= i end) (if (f64> lo 0.0) lo hi))
+      ((f64< (f64-vec-ref ts r) t0) (column-anchor x ts p (fx+ r 1) (fx+ i p) end t0 lo hi))
+      (t (let ((v (f64-vec-ref x i)))
+           (column-anchor x ts p (fx+ r 1) (fx+ i p) end t0 (if (f64< v lo) v lo) (if (f64> v hi) v hi))))))
+
+  ;; Collects every column anchor, seeding each scan with the earliest failure's row r0.
+  (def- anchors ((x f64-vec) (ts f64-vec) (out !f64-vec) (p i64) (j i64) (end i64) (r0 i64)) -> f64-vec
+    (if (fx= j p) out
+      (let ((v (f64-vec-ref x (fx+ (fx* r0 p) j))))
+        (anchors x ts (f64-vec-set out j (column-anchor x ts p 0 j end (f64-vec-ref ts r0) v v)) p (fx+ j 1) end r0))))
+
+  ;; Reports whether any column has a nonzero anchor.
+  (def- moved? ((mu f64-vec) (j i64) (p i64)) -> bool
+    (and (fx< j p) (or (not (f64= (f64-vec-ref mu j) 0.0)) (moved? mu (fx+ j 1) p))))
+
+  ;; Cox partial likelihoods, scores and information are translation invariant, but an offset cancels in
+  ;; E[x^2] - E[x]^2. Unlike a mean that one outlier drags, the column anchors remove an offset without moving any
+  ;; row of a failure's risk set away from zero; a design that needs no translation is returned without a copy.
+  (def anchor-design ((ts f64-vec) (e i64-vec) (x f64-vec) (p int)) -> f64-vec
+    (let ((n (f64-vec-len ts)))
+      (if (not (and (fixnump p) (fx> p 0) (fx> n 0) (fx= (i64-vec-len e) n) (fx= (f64-vec-len x) (fx* n p)))) x
+        (let ((r0 (first-failure ts e 0 n -1)))
+          (if (fx< r0 0) x
+            (let ((mu (anchors x ts (f64-vec-make p 0.0) p 0 (f64-vec-len x) r0)))
+              (if (moved? mu 0 p) (center-design x mu p) x)))))))
+
+  ;; Subtracts one center down a strided design column.
+  (def- shift-column ((x f64-vec) (out !f64-vec) (p i64) (i i64) (end i64) (center f64)) -> !f64-vec
+    (if (fx>= i end) out (shift-column x (f64-vec-set out i (f64- (f64-vec-ref x i) center)) p (fx+ i p) end center)))
+
+  ;; Translates every column by its own center into a fresh design.
+  (def- shift-columns ((x f64-vec) (mu f64-vec) (out !f64-vec) (p i64) (j i64) (end i64)) -> f64-vec
+    (if (fx= j p) out (shift-columns x mu (shift-column x out p j end (f64-vec-ref mu j)) p (fx+ j 1) end)))
+
+  ;; Cox partial likelihoods, scores and information are translation invariant, but raw offsets cancel in
+  ;; E[x^2] - E[x]^2; an unusable center or an unrepresentable translation keeps the design unchanged.
+  (def center-design ((x f64-vec) (mu f64-vec) (p int)) -> f64-vec
+    (if (and (fixnump p) (fx> p 0) (fx= (f64-vec-len mu) p) (fx= (fxmod (f64-vec-len x) p) 0) (num/finite-vector? mu))
+      (let ((v (shift-columns x mu (f64-vec-make (f64-vec-len x) 0.0) p 0 (f64-vec-len x))))
+        (if (num/finite-vector? v) v x))
+      x))
+
+  ;; Executes full Newton sweeps from a well-scaled start, without convergence-based early exit.
+  (def- fixed-loop ((eval (fn (f64-vec) f64-vec)) (v f64-vec) (p i64) (left i64)) -> (r/Result f64-vec str)
+    (if (fx= left 0)
+      (if (num/finite-vector? v) (r/Ok v) (r/Err "survival: non-finite Newton iterate"))
+      (let* ((st (funcall eval v)) (pp (fx* p p)))
+        (if (not (valid-derivatives? st p))
+          (r/Err "survival: invalid Newton derivatives")
+          (let ((score (copy-span st (f64-vec-make p 0.0) 1 0 p))
+                (info (copy-span st (f64-vec-make pp 0.0) (fx+ p 1) 0 pp)))
+            (match (direction info score p 0.0 0)
+              ((r/Err err) (r/Err err))
+              ((r/Ok d) (fixed-loop eval (axpy v d 1.0 (f64-vec-make p 0.0) 0 p) p (fx- left 1)))))))))
+
+  ;; Supports fixed-work, reproducible comparisons of the same likelihood kernels.
+  (def (fixed-newton a) ((eval (fn (f64-vec) f64-vec)) (start f64-vec) (sweeps int) (limits a)) -> (r/Result f64-vec str)
+    (let ((p (f64-vec-len start)))
+      (if (and (vecp limits) (fit-budget? p limits) (fixnump sweeps) (fx>= sweeps 1)
+               (fx<= sweeps (limits-iterations limits)) (num/finite-vector? start))
+        (fixed-loop eval start p sweeps) (r/Err "survival: invalid fixed Newton input")))))

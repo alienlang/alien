@@ -1,15 +1,15 @@
-;;; Privacy / MVC / warehouse erasure and prompt-safety regressions for exp.privacy and exp.mvc: record text cannot
+;;; Privacy / MVC / warehouse erasure and prompt-safety regressions for privacy and mvc: record text cannot
 ;;; inject chat-template delimiters, control bytes or Unicode line breaks, erasure scans and journal targets cover
 ;;; every 61-bit row key (negative and above 2^52 - 1), the warehouse shadow snapshot projects the same rows, and
 ;;; every OpenAI SSE stream carries role "assistant" exactly once, also without content. main returns 42.
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.privacy.policy :as pol)
-(import exp.privacy.erasure :as era)
-(import exp.mvc.privacy :as mp)
-(import exp.mvc.dw_proj :as dwpj)
-(import exp.mvc.ml :as ml)
+(import db.types :as dbt)
+(import db.store :as st)
+(import privacy.policy :as pol)
+(import privacy.erasure :as era)
+(import mvc.privacy :as mp)
+(import mvc.dw_proj :as dwpj)
+(import mvc.ml :as ml)
 
 (def- check ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
 (def- (ok a b) ((r (res/Result a b))) -> a (match r ((res/Ok x) x) ((res/Err e) (error (cat "Unexpected Err: " (str e))))))

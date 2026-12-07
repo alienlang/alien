@@ -16,11 +16,11 @@
 ;;; Builds: gcc -O3 -march=native, gcc -O3 scalar (-mno-avx512f -mno-avx2), clang -O3 -march=native, and
 ;;; ASan+UBSan (ALIEN_ML_SAN_CC overrides the probe). Missing tools print "[SKIP] <check>: <tool> not found".
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_bulk :as bulk)
-(import exp.ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import ml.runtime_build :as rb)
 (import result :as r)
 
 ;; Reports the failing invariant and aborts the run.

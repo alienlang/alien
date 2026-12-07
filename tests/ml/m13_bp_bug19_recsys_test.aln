@@ -2,7 +2,7 @@
 ;;;   1. bench/ml/bench_qwen3_tts.aln, bench_qwen3_omni_voice.aln, bench_llama3_rl.aln and bench_llama3_70b_rl.aln
 ;;;      returned or divided the (? f64) of s/median-f64 as an f64 and failed to compile; six m11 GPU tests
 ;;;      (sparse24, alien_quant, dcn_prod: !fs-ro missing on rt-bin-path; 8gpu_4d_parallel, 8gpu_scale_cert,
-;;;      llm_pretrain_4gpu: exp.sh used without its import) failed to compile too. All must now build.
+;;;      llm_pretrain_4gpu: sh used without its import) failed to compile too. All must now build.
 ;;;   2. The GPU ANN dispatcher answered every unknown ANN_* verb with "unknown ANN verb", so on a CPU session an
 ;;;      unknown ANN verb with fewer than 3 tokens no longer reported the daemon's generic ERR_PARSE "unknown
 ;;;      verb" (m11_ann_test Gate 7). It now declines non-GPU verbs; CPU ANN indexes keep working.
@@ -15,12 +15,12 @@
 ;;; Run from the repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_bp_bug19_recsys_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.num :as num)
-(import exp.ml.ann :as ann)
-(import exp.ml.ann_rt :as art)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.num :as num)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (ok bool)) -> bool

@@ -2,11 +2,11 @@
 ;;; Apache Iceberg v2 Interop & S3 Compaction GC E2E + Benchmark Suite (pinned cores 0-7).
 
 (import result)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.lakehouse :as lh)
-(import exp.dw.dist_exec :as dex)
-(import exp.dw.dist_net :as dnet)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.lakehouse :as lh)
+(import dw.dist_exec :as dex)
+(import dw.dist_net :as dnet)
 
 (def- (fold a b) ((fn (fn (a b) a)) (acc a) (xs (list b))) -> a
   (if (null xs) acc (fold fn (fn acc (car xs)) (cdr xs))))

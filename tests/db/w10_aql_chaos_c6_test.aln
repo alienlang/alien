@@ -11,16 +11,16 @@
 ;;;   build/alien --acr --lib-dir lib --strict-types -O2 --file tests/db/w10_aql_chaos_c6_test.aln --run main
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.cidx :as cx)
-(import exp.db.aql :as aq)
-(import exp.db.acr_dist_aql :as da)
-(import exp.db.wal :as wal)
-(import exp.db.pager :as pg)
-(import exp.db.fts :as fts)
-(import exp.db.jsonb :as jb)
-(import exp.db.vector :as vec)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.cidx :as cx)
+(import db.aql :as aq)
+(import db.acr_dist_aql :as da)
+(import db.wal :as wal)
+(import db.pager :as pg)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.vector :as vec)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Deterministic PRNG & Common Helpers

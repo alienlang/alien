@@ -22,13 +22,13 @@
 ;;;   llama-quantize --pure Llama-3.2-1B-Instruct-BF16.gguf llama32-1b-q8_0.gguf Q8_0   (likewise Q4_0)
 ;;; --rt-bin <daemon> measures a prebuilt alien_ml_rt binary instead of building ext/ml from this tree.
 
-(import exp.str :as strx)
-(import exp.sjson :as sjson)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.gguf :as gg)
-(import exp.ml.static_gen :as sg)
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.infer_model :as mdl)
+(import ml.gguf :as gg)
+(import ml.static_gen :as sg)
 
 ;; ---------------------------------------------------------------------------
 ;; Small helpers: CLI, lists, numbers

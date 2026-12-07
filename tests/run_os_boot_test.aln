@@ -3,11 +3,11 @@
 ;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_boot_test.aln [--no-bench] [WORKDIR [RESULTS_JSON]]
 
 (import result :as r)
-(import exp.elf :as elf)
-(import exp.sh :as sh)
-(import exp.sjson :as j)
-(import exp.str :as s)
-(import exp.testkit :as tk)
+(import elf :as elf)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+(import testkit :as tk)
 
 ;; ===========================================================================
 ;; Pure Binary, ELF/PVH, Multiboot2, and Readelf Validators
@@ -126,19 +126,19 @@
               ((r/Ok h2) (scan-pt-notes buf phdrs entry (fx+ i 1) (fx+ seg-cnt 1) h2)))))
         (scan-pt-notes buf phdrs entry (fx+ i 1) seg-cnt hits)))))
 
-;; Cross-check exp.elf's parsed notes vector for a Xen type 18 note whose 4-byte LE descriptor equals entry.
+;; Cross-check elf's parsed notes vector for a Xen type 18 note whose 4-byte LE descriptor equals entry.
 (def- check-parsed-pvh-notes ((buf str) (notes (vec elf/ElfNote)) (entry int) (i i64) (hits i64))
   -> (r/Result i64 str)
   (if (fx>= i (len notes))
-    (if (fx> hits 0) (r/Ok hits) (r/Err "exp.elf notes missing Xen type 18 PVH entry"))
+    (if (fx> hits 0) (r/Ok hits) (r/Err "elf notes missing Xen type 18 PVH entry"))
     (let ((nt (at notes i)))
       (if (and (equal (elf/elfnote-name nt) "Xen") (fx= (elf/elfnote-type nt) 18))
         (let ((desc (elf/elf-note-desc buf nt)))
           (cond
             ((not (fx= (len desc) 4))
-             (r/Err (cat "exp.elf Xen type 18 desc len=" (str (len desc)) ", expected 4")))
+             (r/Err (cat "elf Xen type 18 desc len=" (str (len desc)) ", expected 4")))
             ((not (= (u32-le desc 0) entry))
-             (r/Err (cat "exp.elf Xen type 18 entry " (str (u32-le desc 0))
+             (r/Err (cat "elf Xen type 18 entry " (str (u32-le desc 0))
                          " != ELF entry " (str entry))))
             (t (check-parsed-pvh-notes buf notes entry (fx+ i 1) (fx+ hits 1)))))
         (check-parsed-pvh-notes buf notes entry (fx+ i 1) hits)))))
@@ -225,7 +225,7 @@
 ;; Validate ELF64 headers, executable PT_LOAD, hot/cold RW split, PVH Xen note, and Multiboot2 header; returns e_entry.
 (def- validate-elf-bytes ((buf str)) -> (r/Result int str)
   (match (elf/elf-parse buf)
-    ((r/Err e) (r/Err (cat "exp.elf parse failed: " e)))
+    ((r/Err e) (r/Err (cat "elf parse failed: " e)))
     ((r/Ok ef)
      (let* ((eh (elf/elffile-ehdr ef))
             (phdrs (elf/elffile-phdrs ef))

@@ -1,0 +1,756 @@
+;;; lib/ml/serve_gpu_pack.aln -- Pure fixed-shape request packing for ml.serve_gpu: zero-padded dense
+;;; rows, the fused i64 CSR tensor, jagged HSTU token/sequence tensors and the MLB1 in-place update frame.
+;;;
+;;; Internal helper sub-module of ml.serve_gpu (import ml.serve_gpu for the public API).
+;;; 100% pure (--caps none): every function only builds byte strings from validated requests.
+
+(module ml.serve_gpu_pack
+  (import ml.recsys_serve :as rs)
+  (import str :as strx)
+  (export sb-zeros sb-repeat-str wire-source parsed-source parsed-source-dense items-nnz source-items source-nnz
+          to-source to-sources req-items reqs-item-count reqs-vec-item-count vec-slice-list
+          nth-i64 bump-at zeros-list last-i64 join-i64 sum-i64 sum-raw-loop strip-dense
+          parse-buckets-loop pick-bucket-loop bucket-index-loop f32-fill-bytes
+          kv-int map-ints flag flag-int flag-range hdr-str flat-lats col-any pct
+          live-values all-finite-p mark-non-finite req-splits
+          wave-prep wave-chunk-end
+          pack-dense pack-dense-list pack-dense-vec pack-dense-0x03-list pack-dense-0x03-vec
+          srcs-items pack-csr srcs-nnz pack-hstu hstu-last-rows mlb1-frame mlb1-into-frame run-frame
+          slice-f32-list slice-f32-vec slice-f64-vec)
+
+  ;; Appends n zero bytes from a shared zero block (slices, never per-byte pushes).
+  (def sb-zeros ((sb !strbuf) (zeros str) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (let* ((k (if (fx> n (len zeros)) (len zeros) n))
+             ((s1 !strbuf) (strbuf-push-slice! sb zeros 0 k)))
+        (sb-zeros s1 zeros (fx- n k)))))
+
+  ;; Appends the 8-byte little-endian value v n times without intermediate string allocation.
+  (def- sb-repeat-u64 ((sb !strbuf) (v i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (let (((s1 !strbuf) (strbuf-push-u64! sb v))) (sb-repeat-u64 s1 v (fx- n 1)))))
+
+  ;; Appends chunk n times.
+  (def sb-repeat-str ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (let (((s1 !strbuf) (strbuf-push-str! sb chunk))) (sb-repeat-str s1 chunk (fx- n 1)))))
+
+  ;; Appends an i64 id list as little-endian u64 words directly into sb.
+  (def- sb-push-ids ((sb !strbuf) (ids (list i64))) -> !strbuf
+    (if (null ids) sb (let (((s1 !strbuf) (strbuf-push-u64! sb (car ids)))) (sb-push-ids s1 (cdr ids)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Request packing: fixed-shape dense rows and the fused CSR tensor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packing source of a validated application/x-alien-recsys body: #('w raw b feature-pos nnz).
+  ;; feature-pos holds the byte offset of each table's CSR offsets block (copied verbatim later).
+  (def wire-source ((raw str) (nd i64) (nt i64)) -> (vec any)
+    (let* ((b (bytes-u32-at raw 8))
+           (pos0 (fx+ 20 (fx* (fx* b nd) 4)))
+           (fp (wire-fpos raw b 0 nt pos0 nil)))
+      (vec 'w raw b (apply vec (car fp)) (cdr fp))))
+
+  ;; Collects (positions . total-nnz) of every table block of a validated wire body.
+  (def- wire-fpos ((raw str) (b i64) (t-idx i64) (nt i64) (pos i64) (acc (list i64))) -> (pair (list i64) i64)
+    (if (fx>= t-idx nt)
+      (cons (reverse acc) (wire-nnz raw b acc 0))
+      (let ((nnz (bytes-i64-at raw (fx+ pos (fx* b 8)))))
+        (wire-fpos raw b (fx+ t-idx 1) nt (fx+ (fx+ pos (fx* (fx+ b 1) 8)) (fx* nnz 8)) (cons pos acc)))))
+
+  ;; Sums the final CSR offset (bag total) of every table block position in ps.
+  (def- wire-nnz ((raw str) (b i64) (ps (list i64)) (acc i64)) -> i64
+    (if (null ps) acc (wire-nnz raw b (cdr ps) (fx+ acc (bytes-i64-at raw (fx+ (car ps) (fx* b 8)))))))
+
+  ;; Packing source of a parsed PredictRequest: #('p items b sparse-vecs nnz) in one pass over items.
+  (def parsed-source ((req rs/PredictRequest)) -> (vec any)
+    (let* ((items (rs/predictrequest-items req))
+           (r (parsed-scan items 0 nil 0)))
+      (vec 'p items (nth 0 r) (apply vec (nth 1 r)) (nth 2 r))))
+
+  ;; Single-pass scan of items collecting (count sparse-vecs-list total-nnz).
+  (def- parsed-scan ((items (list rs/PredictItem)) (b i64) (svs (list any)) (nnz i64)) -> (list any)
+    (if (null items)
+      (list b (reverse svs) nnz)
+      (let ((bags (rs/predictitem-sparse (car items))))
+        (parsed-scan (cdr items) (fx+ b 1) (cons (apply vec bags) svs) (bags-nnz bags nnz)))))
+
+  ;; Lightweight packing source for dense-only models (zero sparse-vec allocations).
+  (def parsed-source-dense ((req rs/PredictRequest)) -> (vec any)
+    (let ((items (rs/predictrequest-items req)))
+      (vec 'p items (len items) nil 0)))
+
+  ;; Item count of one PredictRequest or validated binary wire body without building a packing source.
+  (def req-items ((r any)) -> i64
+    (if (stringp r) (bytes-u32-at r 8) (len (rs/predictrequest-items r))))
+
+  ;; Total items across a list of requests (PredictRequest or validated wire bodies).
+  (def reqs-item-count ((reqs (list any)) (acc i64)) -> i64
+    (if (null reqs) acc (reqs-item-count (cdr reqs) (fx+ acc (req-items (car reqs))))))
+
+  ;; Total items across slice [lo, hi) of a request vector.
+  (def reqs-vec-item-count ((reqs (vec any)) (lo i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= lo hi) acc (reqs-vec-item-count reqs (fx+ lo 1) hi (fx+ acc (req-items (at reqs lo))))))
+
+  ;; Total ids over every bag of items.
+  (def items-nnz ((items (list rs/PredictItem)) (acc i64)) -> i64
+    (if (null items) acc (items-nnz (cdr items) (bags-nnz (rs/predictitem-sparse (car items)) acc))))
+
+  ;; Adds bag lengths onto acc.
+  (def- bags-nnz ((bags (list (list i64))) (acc i64)) -> i64
+    (if (null bags) acc (bags-nnz (cdr bags) (fx+ acc (len (car bags))))))
+
+  ;; Item count of a packing source.
+  (def source-items ((src (vec any))) -> i64
+    (at src 2))
+
+  ;; Id count of a packing source.
+  (def source-nnz ((src (vec any))) -> i64
+    (at src 4))
+
+  ;; Ids that table t contributes from src.
+  (def- src-table-nnz ((src (vec any)) (t-idx i64)) -> i64
+    (if (eq (at src 0) 'w)
+      (bytes-i64-at (at src 1) (fx+ (at (at src 3) t-idx) (fx* (at src 2) 8)))
+      (sv-table-nnz (at src 3) t-idx 0 (at src 2) 0)))
+
+  ;; Sums bag t lengths over items [i, n) of a parsed source.
+  (def- sv-table-nnz ((sv (vec any)) (t-idx i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (sv-table-nnz sv t-idx (fx+ i 1) n (fx+ acc (len (at (at sv i) t-idx))))))
+
+  ;; Dense f32 bytes [bucket, nd]: wire blocks are copied verbatim, parsed rows rounded to binary32, the tail
+  ;; rows zero-filled from the shared zero block.
+  (def pack-dense ((srcs (list (vec any))) (nd i64) (bucket i64) (zeros str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx* (fx* bucket nd) 4)))
+           ((s1 !strbuf) (sb-dense-srcs s0 srcs nd))
+           (used (fx* (srcs-items srcs 0) nd)))
+      (strbuf-to-str (sb-zeros s1 zeros (fx* (fx- (fx* bucket nd) used) 4)))))
+
+  ;; Total items of srcs.
+  (def srcs-items ((srcs (list (vec any))) (acc i64)) -> i64
+    (if (null srcs) acc (srcs-items (cdr srcs) (fx+ acc (at (car srcs) 2)))))
+
+  ;; Appends every source's dense rows.
+  (def- sb-dense-srcs ((sb !strbuf) (srcs (list (vec any))) (nd i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let ((src (car srcs)))
+        (if (eq (at src 0) 'w)
+          (let (((s1 !strbuf) (strbuf-push-slice! sb (at src 1) 20 (fx+ 20 (fx* (fx* (at src 2) nd) 4)))))
+            (sb-dense-srcs s1 (cdr srcs) nd))
+          (let (((s1 !strbuf) (sb-dense-items sb (at src 1))))
+            (sb-dense-srcs s1 (cdr srcs) nd))))))
+
+  ;; Dense f32 bytes [bucket, nd] packed directly from a request list (used by M2 legacy fallback).
+  (def pack-dense-list ((reqs (list any)) (nd i64) (bucket i64) (used i64) (zeros str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx* (fx* bucket nd) 4)))
+           ((s1 !strbuf) (sb-dense-reqs-list s0 reqs nd)))
+      (strbuf-to-str (sb-zeros s1 zeros (fx* (fx* (fx- bucket used) nd) 4)))))
+
+  ;; Dense f32 bytes [bucket, nd] packed directly from slice [lo, hi) of a request vector.
+  (def pack-dense-vec ((reqs (vec any)) (lo i64) (hi i64) (nd i64) (bucket i64) (used i64) (zeros str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx* (fx* bucket nd) 4)))
+           ((s1 !strbuf) (sb-dense-reqs-vec s0 reqs lo hi nd)))
+      (strbuf-to-str (sb-zeros s1 zeros (fx* (fx* (fx- bucket used) nd) 4)))))
+
+  ;; Single-shot SHM 0x03 frame for a dense-only 1-input plan from a request list (zero intermediate payload copy).
+  (def pack-dense-0x03-list ((reqs (list any)) (h i64) (nd i64) (bucket i64) (used i64) (zeros str)
+                              (line str) (flags i64)) -> str
+    (let* ((numel (fx* bucket nd))
+           (raw-len (fx* numel 4))
+           (frame-len (fx+ 40 raw-len))
+           ((s0 !strbuf) (strbuf-new (fx+ (fx+ 52 raw-len) (len line))))
+           ((s1 !strbuf) (sb-0x03-dense-hdr s0 flags frame-len numel raw-len h))
+           ((s2 !strbuf) (sb-dense-reqs-list s1 reqs nd))
+           ((s3 !strbuf) (sb-zeros s2 zeros (fx* (fx* (fx- bucket used) nd) 4)))
+           ((s4 !strbuf) (if (fx= (len line) 0) s3 (strbuf-push-str! s3 line))))
+      (strbuf-to-str s4)))
+
+  ;; Single-shot SHM 0x03 frame for a dense-only 1-input plan from slice [lo, hi) of a request vector.
+  (def pack-dense-0x03-vec ((reqs (vec any)) (lo i64) (hi i64) (h i64) (nd i64) (bucket i64) (used i64)
+                             (zeros str) (line str) (flags i64)) -> str
+    (let* ((numel (fx* bucket nd))
+           (raw-len (fx* numel 4))
+           (frame-len (fx+ 40 raw-len))
+           ((s0 !strbuf) (strbuf-new (fx+ (fx+ 52 raw-len) (len line))))
+           ((s1 !strbuf) (sb-0x03-dense-hdr s0 flags frame-len numel raw-len h))
+           ((s2 !strbuf) (sb-dense-reqs-vec s1 reqs lo hi nd))
+           ((s3 !strbuf) (sb-zeros s2 zeros (fx* (fx* (fx- bucket used) nd) 4)))
+           ((s4 !strbuf) (if (fx= (len line) 0) s3 (strbuf-push-str! s3 line))))
+      (strbuf-to-str s4)))
+
+  ;; Writes the 52-byte outer 0x03 header + MLB1 header + single f32 descriptor into sb.
+  (def- sb-0x03-dense-hdr ((sb !strbuf) (flags i64) (frame-len i64) (numel i64) (raw-len i64) (h i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb 3))
+           ((s2 !strbuf) (strbuf-push-byte! s1 flags))
+           ((s3 !strbuf) (strbuf-push-byte! s2 0))
+           ((s4 !strbuf) (strbuf-push-byte! s3 0))
+           ((s5 !strbuf) (strbuf-push-u32! s4 frame-len))
+           ((s6 !strbuf) (strbuf-push-u32! s5 0))
+           ((s7 !strbuf) (strbuf-push-str! s6 "MLB1"))
+           ((s8 !strbuf) (strbuf-push-u32! s7 1))
+           ((s9 !strbuf) (strbuf-push-u32! s8 0))
+           ((sa !strbuf) (strbuf-push-u32! s9 0))
+           ((sb2 !strbuf) (strbuf-push-u64! sa numel))
+           ((sc !strbuf) (strbuf-push-u32! sb2 40))
+           ((sd !strbuf) (strbuf-push-u32! sc raw-len)))
+      (strbuf-push-u64! sd h)))
+
+  ;; Appends dense rows of a request list (PredictRequest or validated wire body) directly into sb.
+  (def- sb-dense-reqs-list ((sb !strbuf) (reqs (list any)) (nd i64)) -> !strbuf
+    (if (null reqs)
+      sb
+      (let ((r (car reqs)))
+        (if (stringp r)
+          (let (((s1 !strbuf) (strbuf-push-slice! sb r 20 (fx+ 20 (fx* (fx* (bytes-u32-at r 8) nd) 4)))))
+            (sb-dense-reqs-list s1 (cdr reqs) nd))
+          (let (((s1 !strbuf) (sb-dense-items sb (rs/predictrequest-items r))))
+            (sb-dense-reqs-list s1 (cdr reqs) nd))))))
+
+  ;; Appends dense rows of slice [lo, hi) of a request vector directly into sb.
+  (def- sb-dense-reqs-vec ((sb !strbuf) (reqs (vec any)) (lo i64) (hi i64) (nd i64)) -> !strbuf
+    (if (fx>= lo hi)
+      sb
+      (let ((r (at reqs lo)))
+        (if (stringp r)
+          (let (((s1 !strbuf) (strbuf-push-slice! sb r 20 (fx+ 20 (fx* (fx* (bytes-u32-at r 8) nd) 4)))))
+            (sb-dense-reqs-vec s1 reqs (fx+ lo 1) hi nd))
+          (let (((s1 !strbuf) (sb-dense-items sb (rs/predictrequest-items r))))
+            (sb-dense-reqs-vec s1 reqs (fx+ lo 1) hi nd))))))
+
+  ;; Appends parsed items' dense rows rounded to binary32 straight into the batch buffer (no per-item string).
+  (def- sb-dense-items ((sb !strbuf) (items (list rs/PredictItem))) -> !strbuf
+    (if (null items)
+      sb
+      (let (((s1 !strbuf) (sb-push-f32s sb (rs/predictitem-dense (car items)))))
+        (sb-dense-items s1 (cdr items)))))
+
+  ;; Appends validated (finite, in-range) features with the native round-to-nearest-even binary32 store.
+  (def- sb-push-f32s ((sb !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) sb (let (((s1 !strbuf) (strbuf-push-f32! sb (car xs)))) (sb-push-f32s s1 (cdr xs)))))
+
+  ;; Fused CSR i64 tensor [nt * bucket + 1 + cap]: table-major bag offsets shifted by nt * bucket + 1 (so they
+  ;; index the id region of the same tensor; padded rows repeat the table's running offset as empty bags),
+  ;; then the ids table-major in request order, zero-filled up to cap. Pass it as both TBE indices and offsets.
+  (def pack-csr ((srcs (list (vec any))) (nt i64) (bucket i64) (cap i64) (zeros str)) -> str
+    (let* ((base (fx+ (fx* nt bucket) 1))
+           (b (srcs-items srcs 0))
+           (nnz (srcs-nnz srcs 0))
+           ((s0 !strbuf) (strbuf-new (fx* (fx+ base cap) 8)))
+           ((s1 !strbuf) (strbuf-push-u64! s0 base))
+           ((s2 !strbuf) (sb-offs-tables s1 srcs 0 nt (fx- bucket b) base))
+           ((s3 !strbuf) (sb-ids-tables s2 srcs 0 nt)))
+      (strbuf-to-str (sb-zeros s3 zeros (fx* (fx- cap nnz) 8)))))
+
+  ;; Total ids of srcs.
+  (def srcs-nnz ((srcs (list (vec any))) (acc i64)) -> i64
+    (if (null srcs) acc (srcs-nnz (cdr srcs) (fx+ acc (at (car srcs) 4)))))
+
+  ;; Appends table-major offsets for tables [t, nt) carrying the running absolute offset cur.
+  (def- sb-offs-tables ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (nt i64) (pad i64) (cur i64)) -> !strbuf
+    (if (fx>= t-idx nt)
+      sb
+      (let* (((s1 !strbuf) (sb-offs-srcs sb srcs t-idx cur))
+             (cur2 (fx+ cur (tbl-nnz srcs t-idx 0)))
+             ((s2 !strbuf) (sb-repeat-u64 s1 cur2 pad)))
+        (sb-offs-tables s2 srcs (fx+ t-idx 1) nt pad cur2))))
+
+  ;; Ids of table t over every source.
+  (def- tbl-nnz ((srcs (list (vec any))) (t-idx i64) (acc i64)) -> i64
+    (if (null srcs) acc (tbl-nnz (cdr srcs) t-idx (fx+ acc (src-table-nnz (car srcs) t-idx)))))
+
+  ;; Appends table t offsets of every source starting from the running absolute offset cur.
+  (def- sb-offs-srcs ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (cur i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let* ((src (car srcs))
+             ((s1 !strbuf) (if (eq (at src 0) 'w)
+                             (sb-wire-offs sb (at src 1) (at (at src 3) t-idx) 1 (at src 2) cur)
+                             (sb-item-offs sb (at src 3) t-idx 0 (at src 2) cur))))
+        (sb-offs-srcs s1 (cdr srcs) t-idx (fx+ cur (src-table-nnz src t-idx))))))
+
+  ;; Appends cur + offs[i] for wire offsets i in [i, b] at byte position opos.
+  (def- sb-wire-offs ((sb !strbuf) (raw str) (opos i64) (i i64) (b i64) (cur i64)) -> !strbuf
+    (if (fx> i b)
+      sb
+      (let (((s1 !strbuf) (strbuf-push-u64! sb (fx+ cur (bytes-i64-at raw (fx+ opos (fx* i 8)))))))
+        (sb-wire-offs s1 raw opos (fx+ i 1) b cur))))
+
+  ;; Appends running offsets of bag t for parsed items [i, n).
+  (def- sb-item-offs ((sb !strbuf) (sv (vec any)) (t-idx i64) (i i64) (n i64) (cur i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((nxt (fx+ cur (len (at (at sv i) t-idx))))
+             ((s1 !strbuf) (strbuf-push-u64! sb nxt)))
+        (sb-item-offs s1 sv t-idx (fx+ i 1) n nxt))))
+
+  ;; Appends the ids of tables [t, nt) in source order (wire value blocks copied verbatim).
+  (def- sb-ids-tables ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (nt i64)) -> !strbuf
+    (if (fx>= t-idx nt)
+      sb
+      (let (((s1 !strbuf) (sb-ids-srcs sb srcs t-idx)))
+        (sb-ids-tables s1 srcs (fx+ t-idx 1) nt))))
+
+  ;; Appends table t ids of every source.
+  (def- sb-ids-srcs ((sb !strbuf) (srcs (list (vec any))) (t-idx i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let ((src (car srcs)))
+        (if (eq (at src 0) 'w)
+          (let* ((raw (at src 1))
+                 (b (at src 2))
+                 (opos (at (at src 3) t-idx))
+                 (vpos (fx+ opos (fx* (fx+ b 1) 8)))
+                 (nnz (bytes-i64-at raw (fx+ opos (fx* b 8))))
+                 ((s1 !strbuf) (strbuf-push-slice! sb raw vpos (fx+ vpos (fx* nnz 8)))))
+            (sb-ids-srcs s1 (cdr srcs) t-idx))
+          (let (((s1 !strbuf) (sb-item-ids sb (at src 3) t-idx 0 (at src 2))))
+            (sb-ids-srcs s1 (cdr srcs) t-idx))))))
+
+  ;; Appends bag t ids of parsed items [i, n).
+  (def- sb-item-ids ((sb !strbuf) (sv (vec any)) (t-idx i64) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (sb-push-ids sb (at (at sv i) t-idx))))
+        (sb-item-ids s1 sv t-idx (fx+ i 1) n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Jagged HSTU packing (history ++ candidate per sequence)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Token count of an HSTU item (history plus its candidate token).
+  (def- hstu-item-len ((it rs/PredictItem)) -> i64
+    (let ((sp (rs/predictitem-sparse it)))
+      (fx+ (len (car sp)) (len (car (cdr sp))))))
+
+  ;; Packs items into the two fixed-shape HSTU inputs for a bucket of B sequences of at most s tokens:
+  ;; (token-csr . seq-offsets). token-csr = [Lc + 1 offsets shifted by Lc + 1 | Lc ids] with Lc = B * s (one id
+  ;; per real token, empty bags for padding tokens); seq-offsets [2B + 1] = the real sequences, then trailing
+  ;; padding sequences of at most s tokens covering [L, Lc), then empty sequences.
+  (def pack-hstu ((items (list rs/PredictItem)) (bucket i64) (s i64) (zeros str)) -> (pair str str)
+    (let* ((lc (fx* bucket s))
+           (base (fx+ lc 1))
+           (l (hstu-total items 0))
+           ((t0 !strbuf) (strbuf-new (fx* (fx+ base lc) 8)))
+           ((t1 !strbuf) (sb-arange-u64 t0 base (fx+ base l)))
+           ((t2 !strbuf) (sb-repeat-u64 t1 (fx+ base l) (fx- lc l)))
+           ((t3 !strbuf) (sb-hstu-ids t2 items))
+           ((t4 !strbuf) (sb-zeros t3 zeros (fx* (fx- lc l) 8)))
+           ((q0 !strbuf) (strbuf-new (fx* (fx+ (fx* 2 bucket) 1) 8)))
+           ((q1 !strbuf) (strbuf-push-u64! q0 0))
+           ((q2 !strbuf) (sb-seq-offs q1 items 0))
+           ((q3 !strbuf) (sb-tail-seqs q2 l lc s))
+           (used (fx+ (fx+ 1 (len items)) (fx/ (fx+ (fx- lc l) (fx- s 1)) s)))
+           ((q4 !strbuf) (sb-repeat-u64 q3 lc (fx- (fx+ (fx* 2 bucket) 1) used))))
+      (cons (strbuf-to-str t4) (strbuf-to-str q4))))
+
+  ;; Total tokens of items.
+  (def- hstu-total ((items (list rs/PredictItem)) (acc i64)) -> i64
+    (if (null items) acc (hstu-total (cdr items) (fx+ acc (hstu-item-len (car items))))))
+
+  ;; Appends u64 values lo, lo + 1, ..., hi (inclusive).
+  (def- sb-arange-u64 ((sb !strbuf) (lo i64) (hi i64)) -> !strbuf
+    (if (fx> lo hi) sb (let (((s1 !strbuf) (strbuf-push-u64! sb lo))) (sb-arange-u64 s1 (fx+ lo 1) hi))))
+
+  ;; Appends every item's history ids then its candidate id.
+  (def- sb-hstu-ids ((sb !strbuf) (items (list rs/PredictItem))) -> !strbuf
+    (if (null items)
+      sb
+      (let* ((sp (rs/predictitem-sparse (car items)))
+             ((s1 !strbuf) (sb-push-ids sb (car sp)))
+             ((s2 !strbuf) (sb-push-ids s1 (car (cdr sp)))))
+        (sb-hstu-ids s2 (cdr items)))))
+
+  ;; Appends cumulative real sequence ends.
+  (def- sb-seq-offs ((sb !strbuf) (items (list rs/PredictItem)) (cur i64)) -> !strbuf
+    (if (null items)
+      sb
+      (let* ((nxt (fx+ cur (hstu-item-len (car items))))
+             ((s1 !strbuf) (strbuf-push-u64! sb nxt)))
+        (sb-seq-offs s1 (cdr items) nxt))))
+
+  ;; Appends padding sequence ends from pos to lc in steps of at most s (ceil((lc - pos) / s) entries).
+  (def- sb-tail-seqs ((sb !strbuf) (pos i64) (lc i64) (s i64)) -> !strbuf
+    (if (fx>= pos lc)
+      sb
+      (let* ((nxt (if (fx> (fx+ pos s) lc) lc (fx+ pos s)))
+             ((s1 !strbuf) (strbuf-push-u64! sb nxt)))
+        (sb-tail-seqs s1 nxt lc s))))
+
+  ;; Row index of the last token (the candidate) of every real sequence, in order.
+  (def hstu-last-rows ((items (list rs/PredictItem))) -> (list i64)
+    (hstu-last-loop items 0 nil))
+
+  ;; Tail loop of hstu-last-rows.
+  (def- hstu-last-loop ((items (list rs/PredictItem)) (cur i64) (acc (list i64))) -> (list i64)
+    (if (null items)
+      (reverse acc)
+      (let ((nxt (fx+ cur (hstu-item-len (car items)))))
+        (hstu-last-loop (cdr items) nxt (cons (fx- nxt 1) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SHM binary in-place update frame (daemon frame kind 0x03, see ext/ml/rt_shm.h)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte width of an MLB1 dtype code used by serving inputs (0 = f32, 4 = i64).
+  (def- code-width ((code i64)) -> i64
+    (if (fx= code 4) 8 4))
+
+  ;; Total MLB1 byte size for raws starting after the 8 + 32*n header.
+  (def- frame-end ((raws (list str)) (end i64)) -> i64
+    (if (null raws) end (frame-end (cdr raws) (fx+ (fxand (fx+ end 7) -8) (len (car raws))))))
+
+  ;; Appends the 32-byte MLB1 descriptors for hs/codes/raws directly into sb.
+  (def- sb-mlb1-descs ((sb !strbuf) (hs (list i64)) (codes (list i64)) (raws (list str)) (end i64)) -> !strbuf
+    (if (null raws)
+      sb
+      (let* ((off (fxand (fx+ end 7) -8))
+             (n (len (car raws)))
+             ((s1 !strbuf) (strbuf-push-u32! sb (car codes)))
+             ((s2 !strbuf) (strbuf-push-u32! s1 0))
+             ((s3 !strbuf) (strbuf-push-u64! s2 (fx/ n (code-width (car codes)))))
+             ((s4 !strbuf) (strbuf-push-u32! s3 off))
+             ((s5 !strbuf) (strbuf-push-u32! s4 n))
+             ((s6 !strbuf) (strbuf-push-u64! s5 (car hs))))
+        (sb-mlb1-descs s6 (cdr hs) (cdr codes) (cdr raws) (fx+ off n)))))
+
+  ;; Appends 8-byte-aligned payload strings directly into sb.
+  (def- sb-mlb1-data ((sb !strbuf) (raws (list str)) (end i64)) -> !strbuf
+    (if (null raws)
+      sb
+      (let* ((off (fxand (fx+ end 7) -8))
+             ((s1 !strbuf) (sb-zero-bytes sb (fx- off end)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car raws))))
+        (sb-mlb1-data s2 (cdr raws) (fx+ off (len (car raws)))))))
+
+  ;; Appends k zero bytes (k < 8) for alignment.
+  (def- sb-zero-bytes ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (let (((s1 !strbuf) (strbuf-push-byte! sb 0))) (sb-zero-bytes s1 (fx- k 1)))))
+
+  ;; MLB1 frame overwriting target handles hs with raws (MLB1 dtype codes 0 = f32, 4 = i64).
+  (def mlb1-frame ((hs (list i64)) (codes (list i64)) (raws (list str))) -> str
+    (let* ((n (len raws))
+           (hdr-end (fx+ 8 (fx* 32 n)))
+           (flen (frame-end raws hdr-end))
+           ((s0 !strbuf) (strbuf-new flen))
+           ((s1 !strbuf) (strbuf-push-str! s0 "MLB1"))
+           ((s2 !strbuf) (strbuf-push-u32! s1 n))
+           ((s3 !strbuf) (sb-mlb1-descs s2 hs codes raws hdr-end))
+           ((s4 !strbuf) (sb-mlb1-data s3 raws hdr-end)))
+      (strbuf-to-str s4)))
+
+  ;; One ring request that applies the same update and then runs line (a V1 request, or "" for none):
+  ;; a 12-byte header [3 flags 0 0 | u32 frame-len | u32 0], the MLB1 frame, then line. Flag 1 asks the
+  ;; daemon to append the chained run's first output tensor to its reply line.
+  (def mlb1-into-frame ((hs (list i64)) (codes (list i64)) (raws (list str)) (line str) (flags i64)) -> str
+    (let* ((n (len raws))
+           (hdr-end (fx+ 8 (fx* 32 n)))
+           (flen (frame-end raws hdr-end))
+           ((s0 !strbuf) (strbuf-new (fx+ (fx+ 12 flen) (len line))))
+           ((s1 !strbuf) (strbuf-push-byte! s0 3))
+           ((s2 !strbuf) (strbuf-push-byte! s1 flags))
+           ((s3 !strbuf) (strbuf-push-byte! s2 0))
+           ((s4 !strbuf) (strbuf-push-byte! s3 0))
+           ((s5 !strbuf) (strbuf-push-u32! s4 flen))
+           ((s6 !strbuf) (strbuf-push-u32! s5 0))
+           ((s7 !strbuf) (strbuf-push-str! s6 "MLB1"))
+           ((s8 !strbuf) (strbuf-push-u32! s7 n))
+           ((s9 !strbuf) (sb-mlb1-descs s8 hs codes raws hdr-end))
+           ((sa !strbuf) (sb-mlb1-data s9 raws hdr-end))
+           ((sb2 !strbuf) (if (fx= (len line) 0) sa (strbuf-push-str! sa line))))
+      (strbuf-to-str sb2)))
+
+  ;; A ring request that only runs line (no update), with the same flags and reply as mlb1-into-frame.
+  (def run-frame ((line str) (flags i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx+ 12 (len line))))
+           ((s1 !strbuf) (strbuf-push-byte! s0 3))
+           ((s2 !strbuf) (strbuf-push-byte! s1 flags))
+           ((s3 !strbuf) (strbuf-push-byte! s2 0))
+           ((s4 !strbuf) (strbuf-push-byte! s3 0))
+           ((s5 !strbuf) (strbuf-push-u32! s4 0))
+           ((s6 !strbuf) (strbuf-push-u32! s5 0))
+           ((s7 !strbuf) (strbuf-push-str! s6 line)))
+      (strbuf-to-str s7)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-pass checked f32 output slicing (contiguous and indexed HSTU rows)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when v is finite (NaN fails both comparisons; every finite f32 is below 1e300).
+  (def- finite-f32? ((v f64)) -> bool
+    (and (f64> v -1.0e300) (f64< v 1.0e300)))
+
+  ;; Reads k contiguous f32 values from raw at element index [idx, idx + k), returning (list f64) or 'non-finite.
+  (def- read-contig-checked ((raw str) (idx i64) (k i64) (acc (list f64))) -> any
+    (if (fx<= k 0)
+      acc
+      (let* ((j (fx+ idx (fx- k 1)))
+             (v (bytes-f32-at raw (fx* j 4))))
+        (if (finite-f32? v) (read-contig-checked raw idx (fx- k 1) (cons v acc)) 'non-finite))))
+
+  ;; Reads k indexed f32 rows from raw, returning ((list f64 or 'non-finite) . remaining-rows).
+  (def- read-rows-checked ((raw str) (rows (list i64)) (k i64) (acc (list f64)) (ok bool)) -> (pair any (list i64))
+    (if (fx<= k 0)
+      (cons (if ok (reverse acc) 'non-finite) rows)
+      (let ((v (bytes-f32-at raw (fx* (car rows) 4))))
+        (if (and ok (finite-f32? v))
+          (read-rows-checked raw (cdr rows) (fx- k 1) (cons v acc) t)
+          (read-rows-checked raw (cdr rows) (fx- k 1) nil nil)))))
+
+  ;; Single-pass checked output slicer returning per-request outputs (list of (list f64) or 'non-finite).
+  (def slice-f32-list ((raw str) (reqs (list any)) (nt i64) (rows (list i64))) -> (list any)
+    (if (null rows)
+      (slice-contig-list raw reqs nt 0 nil)
+      (slice-rows-list raw reqs nt rows nil)))
+
+  ;; Tail loop of contiguous slice-f32-list.
+  (def- slice-contig-list ((raw str) (reqs (list any)) (nt i64) (idx i64) (acc (list any))) -> (list any)
+    (if (null reqs)
+      (reverse acc)
+      (let ((k (fx* (req-items (car reqs)) nt)))
+        (slice-contig-list raw (cdr reqs) nt (fx+ idx k) (cons (read-contig-checked raw idx k nil) acc)))))
+
+  ;; Tail loop of row-indexed slice-f32-list.
+  (def- slice-rows-list ((raw str) (reqs (list any)) (nt i64) (rows (list i64)) (acc (list any))) -> (list any)
+    (if (null reqs)
+      (reverse acc)
+      (let* ((k (fx* (req-items (car reqs)) nt))
+             (r (read-rows-checked raw rows k nil t)))
+        (slice-rows-list raw (cdr reqs) nt (cdr r) (cons (car r) acc)))))
+
+  ;; Single-pass checked output slicer writing in-place into linear !vec dst for request slice [lo, hi).
+  (def slice-f32-vec ((raw str) (reqs (vec any)) (lo i64) (hi i64) (nt i64) (rows (list i64)) (dst (!vec any))) -> (!vec any)
+    (if (null rows)
+      (slice-contig-vec raw reqs lo hi nt 0 dst)
+      (slice-rows-vec raw reqs lo hi nt rows dst)))
+
+  ;; Tail loop of contiguous slice-f32-vec (in-place FBIP on !vec dst, zero COW copies).
+  (def- slice-contig-vec ((raw str) (reqs (vec any)) (lo i64) (hi i64) (nt i64) (idx i64) (dst (!vec any))) -> (!vec any)
+    (if (fx>= lo hi)
+      dst
+      (let* ((k (fx* (req-items (at reqs lo)) nt))
+             ((d1 (!vec any)) (vec-set dst lo (read-contig-checked raw idx k nil))))
+        (slice-contig-vec raw reqs (fx+ lo 1) hi nt (fx+ idx k) d1))))
+
+  ;; Tail loop of row-indexed slice-f32-vec (in-place FBIP on !vec dst, zero COW copies).
+  (def- slice-rows-vec ((raw str) (reqs (vec any)) (lo i64) (hi i64) (nt i64) (rows (list i64)) (dst (!vec any))) -> (!vec any)
+    (if (fx>= lo hi)
+      dst
+      (let* ((k (fx* (req-items (at reqs lo)) nt))
+             (r (read-rows-checked raw rows k nil t))
+             ((d1 (!vec any)) (vec-set dst lo (car r))))
+        (slice-rows-vec raw reqs (fx+ lo 1) hi nt (cdr r) d1))))
+
+  ;; Single-pass checked slicer from a fallback flat f64 list in-place into linear !vec dst for [lo, hi).
+  (def slice-f64-vec ((outs (list f64)) (reqs (vec any)) (lo i64) (hi i64) (nt i64) (dst (!vec any))) -> (!vec any)
+    (if (fx>= lo hi)
+      dst
+      (let* ((k (fx* (req-items (at reqs lo)) nt))
+             (r (take-f64-checked outs k nil t))
+             ((d1 (!vec any)) (vec-set dst lo (car r))))
+        (slice-f64-vec (cdr r) reqs (fx+ lo 1) hi nt d1))))
+
+  ;; Takes k f64 values from xs, returning ((list f64 or 'non-finite) . tail).
+  (def- take-f64-checked ((xs (list f64)) (k i64) (acc (list f64)) (ok bool)) -> (pair any (list f64))
+    (if (fx<= k 0)
+      (cons (if ok (reverse acc) 'non-finite) xs)
+      (let ((v (car xs)))
+        (if (and ok (finite-f32? v))
+          (take-f64-checked (cdr xs) (fx- k 1) (cons v acc) t)
+          (take-f64-checked (cdr xs) (fx- k 1) nil nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure serving helpers (list/value utilities, wave validation and source prep)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns element i of an i64 list (0 when out of range).
+  (def nth-i64 ((xs (list i64)) (i i64)) -> i64
+    (cond ((null xs) 0) ((fx= i 0) (car xs)) (t (nth-i64 (cdr xs) (fx- i 1)))))
+
+  ;; Returns xs with element i incremented by d.
+  (def bump-at ((xs (list i64)) (i i64) (d i64)) -> (list i64)
+    (cond ((null xs) nil) ((fx= i 0) (cons (fx+ (car xs) d) (cdr xs))) (t (cons (car xs) (bump-at (cdr xs) (fx- i 1) d)))))
+
+  ;; Returns a list of n zeros.
+  (def zeros-list ((n i64)) -> (list i64)
+    (if (fx<= n 0) nil (cons 0 (zeros-list (fx- n 1)))))
+
+  ;; Last element of a non-empty i64 list.
+  (def last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+
+  ;; Joins i64 values with sep.
+  (def join-i64 ((xs (list i64)) (sep str)) -> str
+    (string-join (strs-of xs) sep))
+
+  ;; Decimal renderings of xs.
+  (def- strs-of ((xs (list i64))) -> (list str)
+    (if (null xs) nil (cons (str (car xs)) (strs-of (cdr xs)))))
+
+  ;; Sums xs.
+  (def sum-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Total bytes of the raw tensors ks (all keys: the FP32 parameter footprint).
+  (def sum-raw-loop ((raws (map str str)) (ks (list str)) (acc i64)) -> i64
+    (if (null ks) acc (sum-raw-loop raws (cdr ks) (fx+ acc (len (get raws (car ks)))))))
+
+  ;; Dense keys (without "dense.") of a shape key list.
+  (def strip-dense ((ks (list str))) -> (list str)
+    (cond
+      ((null ks) nil)
+      ((strx/starts-with (car ks) "dense.") (cons (sub (car ks) 6 (len (car ks))) (strip-dense (cdr ks))))
+      (t (strip-dense (cdr ks)))))
+
+  ;; Tail loop of parse-buckets enforcing 1 <= b <= 65536 and strict ascent.
+  (def parse-buckets-loop ((toks (list str)) (prev i64) (acc (list i64))) -> (? (list i64))
+    (if (null toks)
+      (if (null acc) nil (reverse acc))
+      (when-some (v (strx/parse-int-strict (strx/trim (car toks))))
+        (if (or (fx<= v prev) (fx> v 65536)) nil (parse-buckets-loop (cdr toks) v (cons v acc))))))
+
+  ;; Tail loop of pick-bucket.
+  (def pick-bucket-loop ((bs (list i64)) (cs (list i64)) (b i64) (nnz i64) (i i64)) -> i64
+    (cond ((null bs) -1) ((and (fx>= (car bs) b) (fx<= nnz (car cs))) i)
+          (t (pick-bucket-loop (cdr bs) (cdr cs) b nnz (fx+ i 1)))))
+
+  ;; Tail loop of bucket-index.
+  (def bucket-index-loop ((bs (list i64)) (v i64) (i i64)) -> i64
+    (cond ((null bs) -1) ((fx= (car bs) v) i) (t (bucket-index-loop (cdr bs) v (fx+ i 1)))))
+
+  ;; Raw f32 bytes of n copies of v.
+  (def f32-fill-bytes ((n i64) (v f64)) -> str
+    (let (((s0 !strbuf) (strbuf-new (fx* n 4))))
+      (strbuf-to-str (sb-repeat-str s0 (rs/pack-f64-list-f32-bytes (list v)) n))))
+
+  ;; Integer value of the first "<prefix>N" token, or -1.
+  (def kv-int ((toks (list str)) (prefix str)) -> i64
+    (cond
+      ((null toks) -1)
+      ((strx/starts-with (car toks) prefix)
+       (if-some
+         (v (strx/parse-int-strict (sub (car toks) (len prefix) (len (car toks)))))
+         v
+         -1))
+      (t (kv-int (cdr toks) prefix))))
+
+  ;; Parses integer tokens (-1 for a malformed one).
+  (def map-ints ((toks (list str))) -> (list i64)
+    (if (null toks)
+      nil
+      (cons (if-some (v (strx/parse-int-strict (car toks))) v -1) (map-ints (cdr toks)))))
+
+  ;; Value after key in argv, else dflt.
+  (def flag ((argv (list str)) (key str) (dflt str)) -> str
+    (cond
+      ((or (null argv) (null (cdr argv))) dflt)
+      ((equal (car argv) key) (car (cdr argv)))
+      (t (flag (cdr argv) key dflt))))
+
+  ;; Integer flag value (dflt when absent or malformed).
+  (def flag-int ((argv (list str)) (key str) (dflt i64)) -> i64
+    (if-some (v (strx/parse-int-strict (flag argv key (str dflt)))) v dflt))
+
+  ;; Integer flag in [lo, hi] (dflt when absent), or nil when malformed or out of range.
+  (def flag-range ((argv (list str)) (key str) (dflt i64) (lo i64) (hi i64)) -> (? i64)
+    (when-some (v (strx/parse-int-strict (flag argv key (str dflt))))
+      (if (or (fx< v lo) (fx> v hi)) nil v)))
+
+  ;; Header value from an optional acr_http headers map ("" when absent or non-string).
+  (def hdr-str ((h (? (map str any))) (name str)) -> str
+    (if-some (m h)
+      (if (and (mapp m) (has m name) (stringp (get m name))) (get m name) "")
+      ""))
+
+  ;; Concatenates every client's latency list.
+  (def flat-lats ((res (list any)) (acc (list i64))) -> (list i64)
+    (if (null res) acc (flat-lats (cdr res) (append (nth 0 (car res)) acc))))
+
+  ;; Column k of a list of lists of any.
+  (def col-any ((rows (list any)) (k i64)) -> (list i64)
+    (if (null rows) nil (cons (nth k (car rows)) (col-any (cdr rows) k))))
+
+  ;; p-th percentile (nearest rank) of xs (0 when empty).
+  (def pct ((xs (list i64)) (p i64)) -> int
+    (if (null xs)
+      0
+      (let* ((v (apply vec (strx/sort-ints xs)))
+             (m (fx- (len v) 1))
+             (idx (fx/ (fx* (len v) p) 100)))
+        (at v (if (fx< idx m) idx m)))))
+
+  ;; Packing source of one request (validated wire bodies stay zero-copy; dense-only skips sparse vecs).
+  (def to-source ((r any) (nd i64) (nt i64)) -> (vec any)
+    (cond ((stringp r) (wire-source r nd nt)) ((fx= nt 0) (parsed-source-dense r)) (t (parsed-source r))))
+
+  ;; Converts requests to packing sources.
+  (def to-sources ((reqs (list any)) (nd i64) (nt i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (null reqs) (reverse acc) (to-sources (cdr reqs) nd nt (cons (to-source (car reqs) nd nt) acc))))
+
+  ;; Copies slice [lo, hi) of a vector into a list in order.
+  (def vec-slice-list ((v (vec any)) (lo i64) (hi i64) (acc (list any))) -> (list any)
+    (if (fx>= lo hi) (reverse acc) (vec-slice-list v (fx+ lo 1) hi (cons (at v lo) acc))))
+
+  ;; Live logits of a downloaded output: the first n values, or the given candidate rows.
+  (def live-values ((raw str) (n i64) (rows (list i64))) -> (list f64)
+    (if (null rows) (f32-prefix raw (fx- n 1) nil) (pick-rows raw rows)))
+
+  ;; Exact f64 widening of binary32 values [0, i] of raw with the native load, in order.
+  (def- f32-prefix ((raw str) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (f32-prefix raw (fx- i 1) (cons (bytes-f32-at raw (fx* i 4)) acc))))
+
+  ;; Read candidate logits from a raw f32 buffer at the given row indices.
+  (def- pick-rows ((raw str) (rows (list i64))) -> (list f64)
+    (if (null rows) nil (cons (bytes-f32-at raw (fx* 4 (car rows))) (pick-rows raw (cdr rows)))))
+
+  ;; True when every value is finite (NaN fails both comparisons; every finite f32 is below 1e300).
+  (def all-finite-p ((xs (list f64))) -> bool
+    (cond ((null xs) t) ((finite-f32? (car xs)) (all-finite-p (cdr xs))) (t nil)))
+
+  ;; Per-request outputs with every list that holds a NaN or an infinity replaced by 'non-finite.
+  (def mark-non-finite ((outs (list (list f64)))) -> (list any)
+    (if (null outs) nil (cons (if (all-finite-p (car outs)) (car outs) 'non-finite) (mark-non-finite (cdr outs)))))
+
+  ;; Output counts (items * n-tasks) of each request.
+  (def req-splits ((reqs (list any)) (nt i64) (acc (list i64))) -> (list i64)
+    (if (null reqs) (reverse acc) (req-splits (cdr reqs) nt (cons (fx* nt (req-items (car reqs))) acc))))
+
+  ;; Pre-validates every request in reqs against lim rows and cap CSR ids before chunk 0 runs.
+  ;; For sparse models (sparse? = t), builds each packing source once into a vector so wire-source is never rebuilt.
+  ;; Returns (ok . (total-items . (srcs-vec-or-nil))) or (err . msg).
+  (def wave-prep ((reqs (vec any)) (lim i64) (cap i64) (sparse? bool) (nd i64) (nt i64)) -> (pair sym any)
+    (let ((n (len reqs)))
+      (if sparse?
+        (wave-prep-sparse reqs 0 n lim cap nd nt 0 0 (vec-make n nil))
+        (wave-prep-dense reqs 0 n lim 0))))
+
+  ;; Pre-validation loop for dense and HSTU waves (checks each request <= lim, returns total item count).
+  (def- wave-prep-dense ((reqs (vec any)) (i i64) (n i64) (lim i64) (tot i64)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (cons tot nil))
+      (let ((k (req-items (at reqs i))))
+        (if (fx> k lim)
+          (cons 'err "wave request exceeds max-batch or sparse capacity")
+          (wave-prep-dense reqs (fx+ i 1) n lim (fx+ tot k))))))
+
+  ;; Pre-validation loop for sparse waves: builds packing sources once into linear !vec and checks lim and cap.
+  (def- wave-prep-sparse ((reqs (vec any)) (i i64) (n i64) (lim i64) (cap i64) (nd i64) (nt i64)
+                          (tot-r i64) (tot-c i64) (dst (!vec any))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (cons tot-r (cons tot-c dst)))
+      (let* ((src (to-source (at reqs i) nd nt))
+             (k (source-items src))
+             (c (source-nnz src)))
+        (if (or (fx> k lim) (fx> c cap))
+          (cons 'err "wave request exceeds max-batch or sparse capacity")
+          (let (((d1 (!vec any)) (vec-set dst i src)))
+            (wave-prep-sparse reqs (fx+ i 1) n lim cap nd nt (fx+ tot-r k) (fx+ tot-c c) d1))))))
+
+  ;; Exclusive end index hi > lo of the largest prefix fitting lim rows and cap CSR ids (reuses prebuilt srcs).
+  (def wave-chunk-end ((reqs (vec any)) (srcs any) (i i64) (n i64) (lim i64) (cap i64) (rows i64) (nnz i64)) -> (pair i64 i64)
+    (if (fx>= i n)
+      (cons i rows)
+      (let* ((k (if (null srcs) (req-items (at reqs i)) (source-items (at srcs i))))
+             (c (if (null srcs) 0 (source-nnz (at srcs i)))))
+        (if (and (fx<= (fx+ rows k) lim) (fx<= (fx+ nnz c) cap))
+          (wave-chunk-end reqs srcs (fx+ i 1) n lim cap (fx+ rows k) (fx+ nnz c))
+          (cons i rows))))))

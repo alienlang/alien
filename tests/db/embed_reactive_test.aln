@@ -5,12 +5,12 @@
 ;;; generated header and library trampolines. Other targets are
 ;;; object emission checks, not execution checks.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Generates an Alien caller that exercises the module without C-ABI wrappers.
 (def- alien-driver () -> str
   (cat
-    "(import exp.db.embed_reactive :as r)\n"
+    "(import db.embed_reactive :as r)\n"
     "(def verify ((h int) (other int)) -> bool !ffi\n"
     "  (let ((cnt (r/react-subscribe-table h 31 2 -10 10))\n"
     "        (sum (r/react-subscribe-table h 31 3 -10 10))\n"
@@ -210,7 +210,7 @@
   (let* ((obj (cat tmp "/" target ".o"))
          (hdr (cat tmp (if (equal target "x86-64-linux") "/embed_reactive.h" (cat "/" target ".h"))))
          (r (run (list "build/alien" "-O2" "--target" target "--lib" "--lib-dir" "lib"
-                      "--file" "lib/exp/db/embed_reactive.aln" "--out-obj" obj "--emit-header" hdr)))
+                      "--file" "lib/db/embed_reactive.aln" "--out-obj" obj "--emit-header" hdr)))
          (built (and (= (at r 0) 0) (sh/file-p obj) (sh/file-p hdr))))
     (report (if built (cat target " --lib object (" (str (sh/file-size obj)) " bytes)") target) r built)))
 

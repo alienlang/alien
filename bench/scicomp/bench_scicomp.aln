@@ -1,4 +1,4 @@
-;;; bench/scicomp/bench_scicomp.aln -- Alien -O2 benchmark arm for exp.sparse, exp.ode and exp.interp
+;;; bench/scicomp/bench_scicomp.aln -- Alien -O2 benchmark arm for sparse, ode and interp
 ;;; Usage: build/alien -O2 --strict-types --lib-dir lib --file bench/scicomp/bench_scicomp.aln --bin <bin>
 ;;;        <bin> --call main -- <workload> <reps>
 ;;;
@@ -13,9 +13,9 @@
 ;;; Prints "WORKLOAD <w> MS <ms per rep> CHECKSUM <ck> RESIDUAL <res>".
 
 (import result :as r)
-(import exp.sparse :as sp)
-(import exp.ode :as ode)
-(import exp.interp :as ip)
+(import sparse :as sp)
+(import ode :as ode)
+(import interp :as ip)
 
 ;; Unwraps an Ok value or raises.
 (def- (ok a) ((res (r/Result a str))) -> a

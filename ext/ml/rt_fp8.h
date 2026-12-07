@@ -17,7 +17,7 @@ static inline bool rt_is_fp8(const char *mode) {
 }
 
 /* Tensor cores can accumulate at reduced precision. Keep native CUDA FP8
- * experimental and never select its PTX for mocks or devices below Ada. */
+ * opt-in and never select its PTX for mocks or devices below Ada. */
 static inline bool rt_fp8_native_allowed(const char *opt, int arch, bool is_mock) {
     return !is_mock && arch >= 89 && opt && strcmp(opt, "1") == 0;
 }

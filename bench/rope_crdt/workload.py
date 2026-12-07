@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bench/rope_crdt/workload.py -- Python arm of the exp.rope / exp.crdt_rga benchmark (same algorithms as Alien).
+"""bench/rope_crdt/workload.py -- Python arm of the rope / crdt_rga benchmark (same algorithms as Alien).
 
 Usage: workload.py rope | rga   (prints "ms=<kernel ms> sha256=<digest> ..." like the Alien arm)
 """

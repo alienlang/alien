@@ -71,7 +71,7 @@ static void sosfilt(const double *sos, int ns, const double *x, double *y, size_
 }
 
 // sum h[k] * x[j - k] for k in [k0, k1) with four accumulators (lanes k0 + 4q + r, remainder into s0), the
-// summation order of exp.dsp's dot products.
+// summation order of dsp's dot products.
 static inline double dot4(const double *h, const double *x, long j, long k0, long k1) {
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
     const long cnt = k1 - k0;

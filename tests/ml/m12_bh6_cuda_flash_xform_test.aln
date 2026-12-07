@@ -3,8 +3,8 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_bh6_cuda_flash_xform_test.aln --run xa-cli-main
 ;;; Suite runners should check exit status and count the optional compiler skip.
 
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Run one build or test step, preserving failure diagnostics.
 (def- checked-exec ((args (list str))) -> str (!exec)

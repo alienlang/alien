@@ -7,12 +7,12 @@
 ;;; interleaved samples packed as 16-bit little-endian words, the layout the reference side hashes.
 
 (import result :as res)
-(import exp.audio_pcm :as pcm)
-(import exp.wav :as wav)
-(import exp.flac :as flac)
-(import exp.flac_enc :as fe)
-(import exp.flac_crc :as fc)
-(import exp.flac_lpc :as m)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+(import flac :as flac)
+(import flac_enc :as fe)
+(import flac_crc :as fc)
+(import flac_lpc :as m)
 
 ;; User arguments after "--".
 (def- user-args ((xs (list str))) -> (list str)

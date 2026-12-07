@@ -20,7 +20,7 @@ Each workload pins both input and complete canonical output SHA-256. An arm prod
 | Workload | Input and verified output |
 |---|---|
 | Dijkstra, BFS | 50,000 vertices and 400,000 directed weighted edges, including repeated arcs. Exact distances and parents, with a fixed unreachable sentinel. |
-| Tarjan SCC | The same CSR construction and an iterative DFS. Verify every vertex's component, labeled by the minimum member. There is no separate `exp.graph` DFS entry point. |
+| Tarjan SCC | The same CSR construction and an iterative DFS. Verify every vertex's component, labeled by the minimum member. There is no separate `graph` DFS entry point. |
 | Topological sort | Keep only forward arcs from the graph fixture. Verify lexicographically smallest order. |
 | Kruskal MST | Undirected projection of the 400,000 input edges. Verify forest weight and number of components; the differential suite also checks the exact chosen edges and order. |
 | Dinic max flow | Same directed graph with weights interpreted as capacities. Verify flow value from vertex 0 to 49,999; the differential suite compares the full exact cut and edge-flow certificate. |

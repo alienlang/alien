@@ -2,7 +2,7 @@
  * Implements the benchmark document profile (well-formed HTML5 with explicit end tags, raw-text script/style/
  * iframe, RCDATA title/textarea, named and numeric character references) with an arena DOM, a right-to-left
  * CSS selector matcher (type, universal, #id, .class, attribute operators, :not, structural pseudo-classes,
- * :nth-*(An+B), the four combinators and selector lists) and the same allowlist rules as exp.html5_sanitize.
+ * :nth-*(An+B), the four combinators and selector lists) and the same allowlist rules as html5_sanitize.
  * Usage: baseline <dir> <parse|query|sanitize> <verify|time>
  */
 #define _POSIX_C_SOURCE 199309L

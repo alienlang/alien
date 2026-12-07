@@ -1,6 +1,6 @@
 ;;; model.aln -- Live-Editable Alien-ML Model & Training Specification
 ;;; Edit architecture, layer widths, optimizer, learning rate, or feature mask,
-;;; then click "Train on Warehouse" to train via real exp.ml.autograd in WebAssembly!
+;;; then click "Train on Warehouse" to train via real ml.autograd in WebAssembly!
 
 (ml-model
   (:arch "dcnv2")          ;; "dcnv2" | "mlp" | "linear"

@@ -1,7 +1,7 @@
 ;;; Verified upload screening, immutable keys, and AWS signing vectors under --caps none.
 (import result :as res)
-(import exp.mvc.storage_core :as sc)
-(import exp.web.types :as wt)
+(import mvc.storage_core :as sc)
+(import web.types :as wt)
 
 ;; Report the first failing invariant.
 (def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))

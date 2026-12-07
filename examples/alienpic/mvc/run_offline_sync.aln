@@ -1,5 +1,5 @@
 ;;; examples/alienpic/mvc/run_offline_sync.aln -- Offline-First 3-Device AlienPic
-;;; Sync Demo on Opt-In Lightweight AlienDB (exp.db.store + exp.touch.offline_sync).
+;;; Sync Demo on Opt-In Lightweight AlienDB (db.store + touch.offline_sync).
 ;;;
 ;;; Demonstrates the full mobile offline lifecycle:
 ;;;   1. iPhone 17 Pro, Android 15, and Web PWA hydrate at seq=0.
@@ -16,14 +16,14 @@
 ;;;     --file examples/alienpic/mvc/run_offline_sync.aln --run main
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.mvc.core :as core)
-(import exp.mvc.types :as mt)
-(import exp.mvc.stream :as ms)
-(import exp.mvc.sync :as sy)
-(import exp.web.html :as html)
-(import exp.touch.offline_sync :as off)
+(import db.types :as dbt)
+(import db.store :as st)
+(import mvc.core :as core)
+(import mvc.types :as mt)
+(import mvc.stream :as ms)
+(import mvc.sync :as sy)
+(import web.html :as html)
+(import touch.offline_sync :as off)
 (import alienpic_schema :as aps)
 (import alienpic_store :as apdb)
 

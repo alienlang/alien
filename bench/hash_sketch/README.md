@@ -62,7 +62,7 @@ cc -O3 -Wall -Wextra -Werror -I"$HASH_SKETCH_XXHASH_DIR" \
   bench/hash_sketch/oracle.c -lcrypto -o "$scratch/oracle-c"
 "$scratch/oracle-c" corpus "$scratch"
 alien -O2 --strict-types --caps none --lib-dir lib \
-  --file tests/exp_xxh_oracle_test.aln --bin "$scratch/check"
+  --file tests/xxh_oracle_test.aln --bin "$scratch/check"
 "$scratch/check" --call main --file-arg "$scratch/input" --file-arg "$scratch/oracle"
 ```
 

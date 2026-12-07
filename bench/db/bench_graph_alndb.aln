@@ -2,7 +2,7 @@
 ;;; Compile with: build/alien -O2 --lib-dir lib --file bench/db/bench_graph_alndb.aln --out-elf ...
 ;;; Matches bench/db/bench_graph_c.c bit-for-bit on 10,000 nodes x 20 edges (200k edges) & checksums.
 
-(import exp.db.btree :as bt)
+(import db.btree :as bt)
 
 ;; Format elapsed nanoseconds as milliseconds with 2 decimal digits.
 (def- fmt-ms ((ns i64)) -> str

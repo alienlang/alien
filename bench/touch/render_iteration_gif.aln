@@ -14,8 +14,8 @@
 ;;;   build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln \
 ;;;       [--mp4-ios <file.mp4>] [--mp4-android <file.mp4>] [--ffmpeg <bin>]
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Check whether a file starts with the GIF89a header and ends with trailer ';'.
 (def- valid-gif-p ((path str)) -> bool (!fs-ro !try)

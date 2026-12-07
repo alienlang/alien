@@ -555,7 +555,7 @@ body { display: flex; flex-direction: column; }
 .pg-os-badge-err { background: rgba(239, 68, 68, 0.16); color: var(--err); }
 .pg-os-list { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 3px; }
 
-/* Render-only SQL export preview box (exp.db.sql_render / exp.dw.sql_render) */
+/* Render-only SQL export preview box (db.sql_render / dw.sql_render) */
 .pg-sql-export {
   margin-top: 8px; padding: 6px 8px; border-radius: 6px;
   background: var(--panel-2); border: 1px solid var(--border-subtle);

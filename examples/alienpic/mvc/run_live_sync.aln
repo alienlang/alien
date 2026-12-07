@@ -1,5 +1,5 @@
 ;;; examples/alienpic/mvc/run_live_sync.aln -- Live 3-Device Real-Time AlienPic Sync Demo
-;;; Runs one authoritative AlienDB (exp.db.store) + AlienMVC StreamBroker (exp.mvc.stream)
+;;; Runs one authoritative AlienDB (db.store) + AlienMVC StreamBroker (mvc.stream)
 ;;; broadcasting wire-exact mvc-delta-v1 SSE frames simultaneously to 3 live green-actor
 ;;; device clients:
 ;;;   1. iPhone 17 Pro (iOS 26.2 UIKit, 390x844 @ 3x)
@@ -13,17 +13,17 @@
 ;;;     --file examples/alienpic/mvc/run_live_sync.aln --run main
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.mvc.core :as core)
-(import exp.mvc.types :as mt)
-(import exp.mvc.stream :as ms)
-(import exp.mvc.sync :as sy)
-(import exp.mvc.display :as disp)
-(import exp.web.html :as html)
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.layout :as mlay)
+(import db.types :as dbt)
+(import db.store :as st)
+(import mvc.core :as core)
+(import mvc.types :as mt)
+(import mvc.stream :as ms)
+(import mvc.sync :as sy)
+(import mvc.display :as disp)
+(import web.html :as html)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as mlay)
 (import alienpic_schema :as aps)
 (import alienpic_store :as apdb)
 

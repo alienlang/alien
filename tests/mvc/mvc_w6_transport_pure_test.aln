@@ -3,8 +3,8 @@
 ;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w6_transport_pure_test.aln --run main
 
 (import result :as res)
-(import exp.web.types :as wt)
-(import exp.mvc.transport_core :as trc)
+(import web.types :as wt)
+(import mvc.transport_core :as trc)
 
 ;; Abort immediately with a clear label on assertion failure.
 (def- chk ((label str) (ok bool)) -> bool

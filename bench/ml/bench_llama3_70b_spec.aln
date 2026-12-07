@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Speculative decoding on the TP=4 Llama-3 W4A16 engine (exp.ml.llama3_70b_spec): target-only greedy decoding vs a
+;;; Speculative decoding on the TP=4 Llama-3 W4A16 engine (ml.llama3_70b_spec): target-only greedy decoding vs a
 ;;; draft model on rank 0 proposing K tokens that the target verifies in one K+1-row forward pass.
 ;;; Compile with build/alien --out-elf and run the binary under the 4-GPU lock:
 ;;;   bench --call main -- --weights <target HF dir> --draft <draft HF dir> --prompts <json>
@@ -13,12 +13,12 @@
 ;;; Prints SPEC_BASE / SPEC_ROW / SPEC_SUMMARY lines; LLAMA3_70B_SPEC_BENCH_PASS when every prompt's speculative
 ;;; tokens are identical to the target-only greedy tokens and all four ranks agree.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_70b_tp4 :as l3)
-(import exp.ml.llama3_70b_spec :as sp)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.llama3_70b_spec :as sp)
 
 ;; Unwraps (ok . v) or raises with the phase name.
 (def- must ((answer (pair sym any)) (what str)) -> any !try

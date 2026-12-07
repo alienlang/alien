@@ -1,0 +1,180 @@
+;;; Zstandard bit readers and finite-state entropy tables (RFC 8878, Section 4.1).
+(module zstd_fse
+  (export Fse make-fse fse-log fse-tab no-fse read-fse rle-fse default-fse read-coded-fse decorate-entry
+          bits-at reverse-end fse-symbol fse-width fse-base)
+  (import compress_bytes :as b)
+
+  ;; Packed 32-bit FSE table: plain/offset entries hold sym(8)|width(4)|base(9);
+  ;; decorated length entries hold width(4)|base(9)|extra(5)|baseline(13) (negative when baseline >= 8192).
+  (struct Fse (log i64) (tab i32-vec))
+
+  ;; A frame starts with no previous sequence tables unless a dictionary supplies them.
+  (def no-fse () -> Fse (make-fse -1 (i32-vec-make 0 0)))
+
+  ;; Reads the low n bits at an already validated absolute bit address, with no over-read.
+  (def bits-at ((s str) (end i64) (bit i64) (n i64)) -> i64
+    (if (fx= n 0) 0
+      (let* ((p (fxshr bit 3)) (sh (fxand bit 7)) (count (fx+ sh n))
+             (word (cond ((fx> count 32) (fxor (bytes-u32-at s p) (fxshl (byte s (fx+ p 4)) 32)))
+                         ((fx<= (fx+ p 4) end) (bytes-u32-at s p))
+                         (t (b/le s p (fxshr (fx+ count 7) 3))))))
+        (fxand (fxshr word sh) (fx- (fxshl 1 n) 1)))))
+
+  ;; Identifies the high end marker of a reverse stream; -1 means no valid marker.
+  (def reverse-end ((s str) (p i64) (end i64)) -> i64
+    (if (fx>= p end) -1
+      (let* ((last (fx- end 1)) (marker (byte s last)))
+        (if (fx= marker 0) -1 (fx+ (fxshl last 3) (fx- (b/bit-length marker) 1))))))
+
+  ;; Extracts the symbol from a plain/offset transition.
+  (def fse-symbol ((entry i64)) -> i64 (fxand entry 255))
+
+  ;; Extracts the number of bits needed for the next state (plain/offset transition).
+  (def fse-width ((entry i64)) -> i64 (fxand (fxshr entry 8) 15))
+
+  ;; Extracts the smallest next state reachable from a plain/offset transition.
+  (def fse-base ((entry i64)) -> i64 (fxshr entry 12))
+
+  ;; Decodes a zero-probability run; the absolute symbol bound also bounds continuation work.
+  (def- zeros ((s str) (end i64) (bit i64) (sym i64) (max i64)) -> (values i64 i64)
+    (if (or (fx>= sym max) (fx> (fx+ bit 2) (fxshl end 3))) (values -1 bit)
+      (let* ((r (bits-at s end bit 2)) (next (fx+ sym r)) (p (fx+ bit 2)))
+        (cond ((fx>= next max) (values -1 p))
+              ((fx= r 3) (zeros s end p next max))
+              (t (values next p))))))
+
+  ;; Decodes the truncated-binary count and returns the next bit position.
+  (def- probability ((s str) (end i64) (bit i64) (left i64)) -> (values i64 i64)
+    (let* ((k (fx- (b/bit-length (fx+ left 1)) 1))
+           (half (fxshl 1 k)) (short (fx- (fx- (fx* half 2) 2) left))
+           (p (fx+ bit k)) (stop (fxshl end 3)))
+      (if (fx> p stop) (values -2 p)
+        (let* ((wide (fx< p stop))
+               (word (bits-at s end bit (if wide (fx+ k 1) k)))
+               (v (fxand word (fx- half 1))))
+          (cond ((fx< v short) (values (fx- v 1) p))
+                ((not wide) (values -2 p))
+                (t (values (fx- (if (fx>= word half) (fx- word short) word) 1) (fx+ p 1))))))))
+
+  ;; Finishes exactly at the probability sum, rejecting truncated or singleton distributions.
+  (def- normalized ((s str) (end i64) (bit i64) (left i64) (i i64) (max i64) (live i64)
+                     (counts !i32-vec)) -> (values i64 i32-vec)
+    (cond
+      ((fx= left 0) (values (if (fx>= live 2) (fxshr (fx+ bit 7) 3) -1) counts))
+      ((fx>= i max) (values -1 counts))
+      (t (bind ((v i64) (p i64)) (probability s end bit left)
+           (cond ((or (fx< v -1) (fx> v left)) (values -1 counts))
+                 ((fx= v 0)
+                  (bind ((next i64) (q i64)) (zeros s end p (fx+ i 1) max)
+                    (if (fx< next 0) (values -1 counts) (normalized s end q left next max live counts))))
+                 (t (normalized s end p (fx- left (if (fx< v 0) 1 v)) (fx+ i 1) max (fx+ live 1)
+                                (i32-vec-set counts i v))))))))
+
+  ;; Counts cells reserved at the top before starting the positive-frequency spread.
+  (def- reserved-top ((counts i32-vec) (i i64) (top i64)) -> i64
+    (if (fx>= i (i32-vec-len counts)) top
+      (reserved-top counts (fx+ i 1) (if (fx= (i32-vec-ref counts i) -1) (fx- top 1) top))))
+
+  ;; Places low-probability symbols at the end in symbol order.
+  (def- rare ((counts i32-vec) (i i64) (top i64) (tab !i32-vec)) -> !i32-vec
+    (cond ((fx>= i (i32-vec-len counts)) tab)
+          ((fx= (i32-vec-ref counts i) -1) (rare counts (fx+ i 1) (fx- top 1) (i32-vec-set tab top i)))
+          (t (rare counts (fx+ i 1) top tab))))
+
+  ;; Walks the RFC's odd stride over a power-of-two table, skipping reserved cells.
+  (def- step-to ((pos i64) (step i64) (mask i64) (top i64)) -> i64
+    (let ((next (fxand (fx+ pos step) mask)))
+      (if (fx<= next top) next (step-to next step mask top))))
+
+  ;; Spreads all positive frequency counts before generating the transitions.
+  (def- spread ((counts i32-vec) (i i64) (n i64) (pos i64) (step i64) (mask i64) (top i64) (tab !i32-vec)) -> !i32-vec
+    (cond ((fx>= i (i32-vec-len counts)) tab)
+          ((fx<= n 0)
+           (let ((j (fx+ i 1)))
+             (spread counts j (if (fx< j (i32-vec-len counts)) (i32-vec-ref counts j) 0) pos step mask top tab)))
+          (t (spread counts i (fx- n 1) (step-to pos step mask top) step mask top (i32-vec-set tab pos i)))))
+
+  ;; Initializes each symbol's state cursor to its absolute normalized frequency.
+  (def- start-cursors ((counts i32-vec) (i i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i (i32-vec-len counts)) out
+      (let ((n (i32-vec-ref counts i)))
+        (start-cursors counts (fx+ i 1) (i32-vec-set out i (if (fx< n 0) 1 n))))))
+
+  ;; The RFC literal length code entries hold (baseline * 32 + extra-bit count).
+  (def- literal-code ((x i64)) -> i64
+    (if (fx< x 16) (fxshl x 5)
+      (at #(513 577 641 705 770 898 1027 1283 1540 2054 4103 8200 16393 32778 65547 131084 262157 524302 1048591 2097168)
+          (fx- x 16))))
+
+  ;; The RFC match length code entries use the same packed representation.
+  (def- match-code ((x i64)) -> i64
+    (if (fx< x 32) (fxshl (fx+ x 3) 5)
+      (at #(1121 1185 1249 1313 1378 1506 1635 1891 2148 2660 3173 4199 8296 16489 32874 65643 131180 262253
+            524398 1048687 2097264) (fx- x 32))))
+
+  ;; Packs length transition (width:4, base:9, extra:5, baseline:13) into one signed 32-bit word.
+  ;; Baselines >= 8192 (exact powers of two, +3 for match lengths) set bit 31 negative and reconstruct from extra.
+  (def- pack-len-entry ((width i64) (base i64) (code i64)) -> i64
+    (let* ((extra (fxand code 31)) (bl (fxshr code 5))
+           (lo (fxor width (fxor (fxshl base 4) (fxshl extra 13)))))
+      (if (fx< bl 8192) (fxor lo (fxshl bl 18)) (fx- lo 2147483648))))
+
+  ;; Converts a plain entry (sym|width<<8|base<<12) into a packed 32-bit length entry for kind 0 or 2.
+  (def decorate-entry ((entry i64) (sym i64) (kind i64)) -> i64
+    (cond ((fx= kind 0) (pack-len-entry (fse-width entry) (fse-base entry) (literal-code sym)))
+          ((fx= kind 2) (pack-len-entry (fse-width entry) (fse-base entry) (match-code sym)))
+          (t entry)))
+
+  ;; Converts symbol slots into state transitions in increasing state order.
+  (def- transitions ((tab !i32-vec) (pos i64) (size i64) (lg i64) (next !i32-vec) (kind i64)) -> i32-vec
+    (if (fx= pos size) tab
+      (let* ((sym (i32-vec-ref tab pos)) (n (i32-vec-ref next sym))
+             (width (fx- (fx+ lg 1) (b/bit-length n))) (base (fx- (fxshl n width) size))
+             (val (cond ((fx= kind 0) (pack-len-entry width base (literal-code sym)))
+                        ((fx= kind 2) (pack-len-entry width base (match-code sym)))
+                        (t (fxor sym (fxor (fxshl width 8) (fxshl base 12)))))))
+        (transitions (i32-vec-set tab pos val) (fx+ pos 1) size lg
+          (i32-vec-set next sym (fx+ n 1)) kind))))
+
+  ;; Constructs a decode table from an already checked distribution.
+  (def- build ((counts i32-vec) (lg i64) (kind i64)) -> Fse
+    (let* ((size (fxshl 1 lg)) (mask (fx- size 1)) (stride (fx+ (fx+ (fxshr size 1) (fxshr size 3)) 3))
+           (top (reserved-top counts 0 mask))
+           ((tab !i32-vec) (rare counts 0 mask (i32-vec-make size 0)))
+           ((slots !i32-vec) (spread counts 0 (i32-vec-ref counts 0) 0 stride mask top tab)))
+      (make-fse lg (transitions slots 0 size lg (start-cursors counts 0 (i32-vec-make (i32-vec-len counts) 0)) kind))))
+
+  ;; Builds a custom table with optional sequence codes in one pass over the spread slots.
+  (def read-coded-fse ((s str) (p i64) (end i64) (symbols i64) (max-log i64) (kind i64)) -> (values Fse i64)
+    (if (fx>= p end) (values (no-fse) -1)
+      (let ((lg (fx+ 5 (fxand (byte s p) 15))))
+        (if (fx> lg max-log) (values (no-fse) -1)
+          (bind ((next i64) (counts i32-vec))
+            (normalized s end (fx+ (fxshl p 3) 4) (fxshl 1 lg) 0 symbols 0 (i32-vec-make symbols 0))
+            (if (fx< next 0) (values (no-fse) -1) (values (build counts lg kind) next)))))))
+
+  ;; Huffman weight decoding uses plain symbol and transition fields.
+  (def read-fse ((s str) (p i64) (end i64) (symbols i64) (max-log i64)) -> (values Fse i64)
+    (read-coded-fse s p end symbols max-log -1))
+
+  ;; Treats a constant symbol as a one-state FSE table with a zero-bit transition.
+  (def rle-fse ((sym i64)) -> Fse (make-fse 0 (i32-vec-make 1 sym)))
+
+  ;; Precomputed RFC 8878 Appendix A tables. Each entry packs symbol, width, and baseline.
+  (def default-fse ((kind i64)) -> Fse
+    (cond
+      ((fx= kind 0)
+       (make-fse 6 (i32-vec-from-list '(1024 66560 132353 1283 1284 1286 1287 1289 1290 1292 1550 1296 1298 1299 1301 1302
+                                          1304 132377 1306 1563 1565 1567 132096 1025 1282 132356 1285 132359 1288 132362
+                                          1291 1549 132368 1297 132371 1300 132374 1303 1049 66585 132378 1564 1566 197632
+                                          66561 132354 132355 132357 132358 132360 132361 132363 132364 1551 132369 132370
+                                          132372 132373 132375 132376 1571 1570 1569 1568))))
+      ((fx= kind 1)
+       (make-fse 5 (i32-vec-from-list '(1280 1030 1289 1295 1301 1283 1031 1292 1298 1303 1285 1032 1294 1300 1282 66567
+                                          1291 1297 1302 1284 66568 1293 1299 1281 66566 1290 1296 1308 1307 1306 1305 1304))))
+      (t
+       (make-fse 6 (i32-vec-from-list '(1536 1025 132354 1283 1285 1286 1288 1546 1549 1552 1555 1558 1561 1564 1567 1569
+                                          1571 1573 1575 1577 1579 1581 66561 1026 132355 1284 132358 1287 1545 1548 1551
+                                          1554 1557 1560 1563 1566 1568 1570 1572 1574 1576 1578 1580 132097 197633 66562
+                                          132356 132357 132359 132360 1547 1550 1553 1556 1559 1562 1565 1588 1587 1586 1585
+                                          1584 1583 1582)))))))

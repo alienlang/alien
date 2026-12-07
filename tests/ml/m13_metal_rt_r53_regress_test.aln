@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/m13_metal_rt_r53_regress_test.aln -- BugSwarm Round 53 regressions for lib/exp/ml/metal_rt.aln,
+;;; tests/ml/m13_metal_rt_r53_regress_test.aln -- BugSwarm Round 53 regressions for lib/ml/metal_rt.aln,
 ;;; the client of the `alien_ml_rt --device metal|cpu` MTL_* verbs, run on a `--device cpu` session:
 ;;;   R53-1: llama-load! raised "Division by zero" from its own config check for heads = 0 or kv-heads = 0,
 ;;;          and non-positive extents (ffn = -128; dim = -64 with heads = -4) passed it and failed mid-upload.
@@ -15,11 +15,11 @@
 ;;;          then every forward failed with ERR_PARSE from the daemon's strtof; it is now refused up front.
 ;;; ALIEN_ML_RT_BIN=<path> tests a prebuilt daemon; otherwise rt-build-daemon builds (or reuses) one.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.metal_rt :as mtl)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.metal_rt :as mtl)
 
 ;; Raises unless cond-val holds.
 (def- check! ((name str) (cond-val bool)) -> bool

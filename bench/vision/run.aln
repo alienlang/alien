@@ -8,9 +8,9 @@
 ;;;   4. Otsu Threshold + 8-conn Connected Components + Harris Corners
 ;;; Usage: ./bench/vision/run.aln [--rounds N] [--cpu1 K] [--cpus8 LIST] [--reps N]
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
 
 ;; Benchmark arm specification: display name, command argv prefix, pin CPU spec, and inner repetitions.
 (struct Arm

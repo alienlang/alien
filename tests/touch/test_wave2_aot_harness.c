@@ -2,7 +2,7 @@
  * tests/touch/test_wave2_aot_harness.c -- C11 harness driving 3-way AMBP
  * parity (AMBC VM vs Release AOT), mutual-HMAC hot-reload, metered
  * release-AOT safety traps, and release-exclusion checks for AlienTouch
- * Wave 2 (exp.touch.aot_c11 + exp.touch.dev_server).
+ * Wave 2 (touch.aot_c11 + touch.dev_server).
  *
  * Harness is built per-fixture (one driver executable per 3-way app pair) so
  * each fixture's generated AOT vtable name is linked explicitly. A single

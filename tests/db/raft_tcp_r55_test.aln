@@ -1,4 +1,4 @@
-;;; tests/db/raft_tcp_r55_test.aln -- Deterministic fake-peer regressions for lib/exp/db/acr_raft_tcp.aln
+;;; tests/db/raft_tcp_r55_test.aln -- Deterministic fake-peer regressions for lib/db/acr_raft_tcp.aln
 ;;; Run with:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/raft_tcp_r55_test.aln --run main
 ;;; One real node process (node 0 of a 3-node config) is driven by crafted peer RPCs and a scripted fake
@@ -13,8 +13,8 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.db.types :as dbt)
-(import exp.db.acr_raft_tcp :as rtcp)
+(import db.types :as dbt)
+(import db.acr_raft_tcp :as rtcp)
 
 ;; Handle for one spawned child Raft node OS process (proc-spawn handle + OS pid string).
 (struct ChildProc

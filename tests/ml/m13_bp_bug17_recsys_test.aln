@@ -1,18 +1,18 @@
 ;;; tests/ml/m13_bp_bug17_recsys_test.aln -- BP-Bug17 ML/RecSys !dyn capability-isolation regressions:
-;;;   1. exp.ml.trainer: trainer-run! / trainer-train-step! / trainer-eval-loop! / trainer-compile-step! /
+;;;   1. ml.trainer: trainer-run! / trainer-train-step! / trainer-eval-loop! / trainer-compile-step! /
 ;;;      trainer-get-or-compile-plan! took non-polymorphic callbacks, so any program with escaping effectful
 ;;;      closures failed to compile (run-micro-batch! funcall, trainer-run! loss-fn escape), and an effectful
 ;;;      loss-fn / grad-hook / step-fn was rejected outright.
-;;;   2. exp.ml.kv_pager: pager-invalidate-namespace and its ns-pred loops (also breaking exp.ml.infer_engine).
-;;;   3. exp.ml.triton_emit: map-list / map-list-loop (also breaking exp.ml.triton and exp.ml.triton_autotune).
+;;;   2. ml.kv_pager: pager-invalidate-namespace and its ns-pred loops (also breaking ml.infer_engine).
+;;;   3. ml.triton_emit: map-list / map-list-loop (also breaking ml.triton and ml.triton_autotune).
 ;;;
 ;;; Run from the repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_bp_bug17_recsys_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.kv_pager :as kp)
-(import exp.ml.triton_emit :as te)
+(import sh :as sh)
+(import str :as s)
+(import ml.kv_pager :as kp)
+(import ml.triton_emit :as te)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -56,7 +56,7 @@
     (check "effectful and pure ns-pred agree on free list"
            (equal (kp/kvpagerstate-free-list eff) (kp/kvpagerstate-free-list pure)))
     (check "invalidated pager keeps its invariants" (eq (car (kp/pager-check-invariants eff)) 'ok))
-    (apply-io (lambda (msg) (print msg)) "[PASS] exp.ml.kv_pager pager-invalidate-namespace !dyn isolation")
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.kv_pager pager-invalidate-namespace !dyn isolation")
     t))
 
 ;; Bug 3: triton_emit map-list runs an effectful closure in list order.
@@ -64,7 +64,7 @@
   (let ((ys (te/map-list (lambda (x) (progn (print (cat "  [trace] map-list " (str x))) (fx* x 2))) (list 1 2 3))))
     (check "triton_emit map-list with effectful closure" (equal ys (list 2 4 6)))
     (check "triton_emit map-list with pure closure" (equal (te/map-list (lambda (x) (fx+ x 1)) (list 1 2)) (list 2 3)))
-    (apply-io (lambda (msg) (print msg)) "[PASS] exp.ml.triton_emit map-list !dyn isolation")
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.triton_emit map-list !dyn isolation")
     t))
 
 ;; Source line that makes a probe program !dyn-isolated and prints the probe marker.
@@ -74,7 +74,7 @@
 
 ;; Probe passing effectful loss-fn / grad-hook / eval-fn / step-fn callbacks through the trainer API.
 (def- trainer-callbacks-src () -> str
-  (cat "(import exp.ml.trainer :as tr)\n"
+  (cat "(import ml.trainer :as tr)\n"
        "(def- run-train (sess cfg ocfg params loader) (!io !fs !fs-ro !net !try)\n"
        "  (tr/trainer-run! sess cfg ocfg params loader nil 0\n"
        "    (lambda (p b pol) (progn (print \"loss\") (get p \"w\")))\n"
@@ -92,7 +92,7 @@
 
 ;; Probe importing module m into a !dyn-isolated program.
 (def- import-src ((m str)) -> str
-  (cat "(import exp.ml." m " :as mm)\n" (probe-main)))
+  (cat "(import ml." m " :as mm)\n" (probe-main)))
 
 ;; Builds one probe compile+run job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
 (def- probe-job ((id str) (path str) (extra (list str))) -> any
@@ -107,7 +107,7 @@
       (reverse (cons (probe-job "trainer effectful callbacks" p nil) acc)))
     (let ((p (sh/path-join tmp (cat "import_" (car mods) ".aln"))))
       (sh/write-atomic p (import-src (car mods)) 384)
-      (probe-jobs tmp (cdr mods) (cons (probe-job (cat "import exp.ml." (car mods) " --no-shake") p
+      (probe-jobs tmp (cdr mods) (cons (probe-job (cat "import ml." (car mods) " --no-shake") p
                                                   (list "--no-shake"))
                                        acc)))))
 

@@ -1,12 +1,12 @@
-;;; bench/pdf/pdf_report.aln -- Alien side of the exp.pdf benchmark: writes a deterministic 200-page report (heading
+;;; bench/pdf/pdf_report.aln -- Alien side of the pdf benchmark: writes a deterministic 200-page report (heading
 ;;; with bookmark, two wrapped paragraphs, a bordered zebra-striped four-column table and a bar or line chart per page,
 ;;; FlateDecode content) and extracts the text of any PDF. bench/pdf/pdf_report.py does the same with fpdf2 and pypdf
 ;;; from the identical word stream.
 ;;; Usage: pdf_report [--gc-size N] --call write-report --args '("OUT.pdf" 200)'  |  pdf_report --call read-report --arg IN.pdf
 ;;;   Build: build/alien -O2 --lib-dir lib --file bench/pdf/pdf_report.aln --bin pdf_report
-(import exp.pdf_write :as pw)
-(import exp.pdf_layout :as pl)
-(import exp.pdf :as pdf)
+(import pdf_write :as pw)
+(import pdf_layout :as pl)
+(import pdf :as pdf)
 (import result :as r)
 
 ;; The 64-word vocabulary shared with the Python baseline.
@@ -85,7 +85,7 @@
 
 ;; The report bytes.
 (def- report ((n i64)) -> (r/Result str str)
-  (pw/render (pages 0 n 12345 (->> (pw/new-writer) (pw/set-info "Title" "Benchmark report") (pw/set-info "Author" "exp.pdf bench")))))
+  (pw/render (pages 0 n 12345 (->> (pw/new-writer) (pw/set-info "Title" "Benchmark report") (pw/set-info "Author" "pdf bench")))))
 
 ;; Writes an n-page report to path; prints its size. Run as: pdf_report --gc-size 4194304 --call write-report --args '("out.pdf" 200)'
 (def write-report ((path str) (n i64)) -> i64 (!io !fs)

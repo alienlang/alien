@@ -19,13 +19,13 @@
 ;;;   /tmp/m11_etbe_test --call main -- [--rt build/alien-ml-rt --port 27600 --dir /tmp/m11_etbe_run]
 ;;; Prints M11_ELASTIC_GIANT_TBE_8GPU_PASSED on full certification (or [SKIP] when <8 GPUs).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.elastic_ft_8gpu :as eft)
-(import exp.ml.elastic_giant_tbe_train :as et)
+(import str :as s)
+(import sh :as sh)
+(import ml.recsys_sharded_4gpu :as rs4)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.elastic_ft_8gpu :as eft)
+(import ml.elastic_giant_tbe_train :as et)
 
 ;; Unwraps an (ok . v) result or raises a contextual error.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

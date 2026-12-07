@@ -1,4 +1,4 @@
-;;; tests/ml/t12_ml_types_test.aln -- Wave-T12 type features adopted by exp.ml.{shape_rank,math_pure,ann,optim}
+;;; tests/ml/t12_ml_types_test.aln -- Wave-T12 type features adopted by ml.{shape_rank,math_pure,ann,optim}
 ;;; Covers singleton symbol unions with exhaustive case (Activation, AnnMetric, AnnKind), polymorphic
 ;;; length-indexed vectors ((f64-vec N), (f32-vec N), (i64-vec N)), and refined aliases and struct field
 ;;; invariants (Dim, PosDim, AnnDim, AdamWCfg). Section 4 compiles probe programs in subprocesses:
@@ -7,15 +7,15 @@
 ;;; Run from repo root (any of -O1, -O2, --check-contracts):
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/t12_ml_types_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.shape_rank :as sr)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.ann :as ann)
-(import exp.ml.tensor :as ten)
-(import exp.ml.optim :as opt)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.shape_rank :as sr)
+(import ml.math_pure :as mp)
+(import ml.ann :as ann)
+(import ml.tensor :as ten)
+(import ml.optim :as opt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -215,8 +215,8 @@
 
 ;; Strict-typed, capability-free program over the strict-clean shape_rank and math_pure APIs.
 (def- strict-probe-src () -> str
-  (cat "(import exp.ml.shape_rank :as sr)\n"
-       "(import exp.ml.math_pure :as mp)\n"
+  (cat "(import ml.shape_rank :as sr)\n"
+       "(import ml.math_pure :as mp)\n"
        ";; Three-lane input vector.\n"
        "(def v3 () -> (f64-vec 3) (f64-vec-from-list (list -1.0 0.0 2.0)))\n"
        ";; Rank-2 vector.\n"
@@ -240,7 +240,7 @@
 
 ;; Each rejection probe is a whole program that must fail to compile.
 (def- test-static-rejections! ((tmp-dir str)) -> bool (!io !fs !exec)
-  (let ((pre (cat "(import exp.ml.math_pure :as mp)\n(import exp.ml.ann :as ann)\n(import exp.ml.shape_rank :as sr)\n"
+  (let ((pre (cat "(import ml.math_pure :as mp)\n(import ml.ann :as ann)\n(import ml.shape_rank :as sr)\n"
                   "(def f4 () -> (f32-vec 4) (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))\n"
                   "(def f3 () -> (f32-vec 3) (f32-vec-from-list (list 1.0 2.0 3.0)))\n"))
         (o1 (list "-O1")))
@@ -268,30 +268,30 @@
 
 ;; Field and alias refinements fire under --check-contracts and are erased without it.
 (def- test-contract-probes! ((tmp-dir str)) -> bool (!io !fs !exec)
-  (let ((bad-cfg (cat "(import exp.ml.optim :as opt)\n"
+  (let ((bad-cfg (cat "(import ml.optim :as opt)\n"
                       "(def main () -> str (if (opt/adamwcfg-p (opt/make-adamwcfg 0.1 1.0 0.999 1e-8 0.0)) \"CFG_BUILT\" \"NO\"))\n"))
-        (nan-cfg (cat "(import exp.ml.optim :as opt)\n(import exp.ml.num :as num)\n"
+        (nan-cfg (cat "(import ml.optim :as opt)\n(import ml.num :as num)\n"
                       "(def main () -> str (if (opt/adamwcfg-p (opt/make-adamwcfg (num/f64-nan) 0.9 0.999 1e-8 0.0)) \"CFG_BUILT\" \"NO\"))\n"))
-        (good-cfg (cat "(import exp.ml.optim :as opt)\n"
+        (good-cfg (cat "(import ml.optim :as opt)\n"
                        "(def main () -> str (if (fx= (opt/adamstate-step (cdr (opt/adamw-step-cfg nil nil (opt/adamw-init nil) "
                        "(opt/adamw-default-cfg 0.001)))) 1) \"CFG_OK\" \"NO\"))\n"))
-        (bad-dim (cat "(import exp.ml.ann :as ann)\n"
+        (bad-dim (cat "(import ml.ann :as ann)\n"
                       "(def main () -> str (if (ann/annspec-p (ann/ann-typed-spec 'flat 'l2 0 1 8 1 1)) \"SPEC_BUILT\" \"NO\"))\n"))
-        (bad-tile (cat "(import exp.ml.shape_rank :as sr)\n"
+        (bad-tile (cat "(import ml.shape_rank :as sr)\n"
                        "(def main () -> str (if (fx= (sr/tile-extent 0 5) 0) \"TILE_RAN\" \"NO\"))\n"))
         (cc1 (list "-O1" "--check-contracts"))
         (cc2 (list "-O2" "--check-contracts")))
     (expect-run tmp-dir "AdamWCfg beta1 = 1.0 erased without --check-contracts" bad-cfg (list "-O1") "CFG_BUILT")
     (expect-reject tmp-dir "AdamWCfg beta1 = 1.0 under --check-contracts" bad-cfg cc1
-                   "Contract violation: requires in exp.ml.optim/make-adamwcfg")
+                   "Contract violation: requires in ml.optim/make-adamwcfg")
     (expect-reject tmp-dir "AdamWCfg lr = NaN under --check-contracts" nan-cfg cc2
-                   "Contract violation: requires in exp.ml.optim/make-adamwcfg")
+                   "Contract violation: requires in ml.optim/make-adamwcfg")
     (expect-run tmp-dir "valid AdamWCfg step under --check-contracts" good-cfg cc2 "CFG_OK")
     (expect-reject tmp-dir "AnnDim d = 0 under --check-contracts" bad-dim cc2
-                   "Contract violation: requires in exp.ml.ann/ann-typed-spec")
+                   "Contract violation: requires in ml.ann/ann-typed-spec")
     (expect-run tmp-dir "PosDim tile = 0 erased without --check-contracts" bad-tile (list "-O2") "TILE_RAN")
     (expect-reject tmp-dir "PosDim tile = 0 under --check-contracts" bad-tile cc1
-                   "Contract violation: requires in exp.ml.shape_rank/tile-extent")))
+                   "Contract violation: requires in ml.shape_rank/tile-extent")))
 
 ;; Decode the last JSON line of a verifier's stdout.
 (def- last-json ((name str) (out str)) -> any
@@ -304,7 +304,7 @@
 ;; shape_rank.aln passes the CLI verifiers (which prune contract-free wrappers) and the direct whole-module
 ;; alien-verify / alien-lean + Lean kernel runs, which also check the exported (i64-vec N) wrappers' calls.
 (def- test-verify-shape! () -> bool (!io !fs-ro !exec)
-  (let* ((path "lib/exp/ml/shape_rank.aln")
+  (let* ((path "lib/ml/shape_rank.aln")
          (rn (sh/exec-in-dir "." (child-env) (list "build/alien" "--lib-dir" "lib" "--verify-native" "--file" path "--json") ""))
          (jn (last-json "verify-native" (at rn 1)))
          (cn (get jn "contracts"))

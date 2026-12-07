@@ -15,9 +15,9 @@
 (import acr_net :as net)
 (import acr_quic :as q)
 (import acr_h3 :as h3)
-(import exp.web.types :as wt)
-(import exp.web.server :as srv)
-(import exp.web.h3_server :as h3s)
+(import web.types :as wt)
+(import web.server :as srv)
+(import web.h3_server :as h3s)
 
 ;; Abort the current phase on the first failing check (xa-cli-main reports every phase), so a broken path can never
 ;; print PASS.

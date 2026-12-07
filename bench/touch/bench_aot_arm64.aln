@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/touch/bench_aot_arm64.aln -- Cold-process wall-time benchmark for
-;;; the direct ARM64 AOT emitter per docs/EXP-TOUCH-WAVE3.md §C.5
+;;; the direct ARM64 AOT emitter per docs/TOUCH-WAVE3.md §C.5
 ;;; ("<20 ms source -> app .o p50 per target"). Spawns a fresh
 ;;; `build/alien-run examples/touch/emit_arm64.aln ...` process per sample
 ;;; so the measurement includes process startup, parse/check, lowering, and
@@ -8,16 +8,16 @@
 ;;;
 ;;; Output: <out_dir>/bench_aot_arm64.json plus a short stdout summary
 ;;; reporting p50/p95/min and the µs-level stage breakdown ("direct-arm64"
-;;; vs a C11 baseline from the existing exp.touch.aot_c11 emitter).
+;;; vs a C11 baseline from the existing touch.aot_c11 emitter).
 ;;;
 ;;; Usage:
 ;;;   build/alien-run bench/touch/bench_aot_arm64.aln [--quick] <out_dir>
 ;;;
 ;;; --quick runs 5 trials per (target, backend); default is 30.
 
-(import exp.sh :as sh)
-(import exp.touch.aot_arm64 :as aa)
-(import exp.touch.fe :as fe)
+(import sh :as sh)
+(import touch.aot_arm64 :as aa)
+(import touch.fe :as fe)
 
 ;; Minimal valid Touch Pure Profile source accepted by aot_arm64 milestone 1
 ;; (init/update/view returning nil) for honest cold-process object-emission timing.

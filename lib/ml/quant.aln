@@ -1,0 +1,193 @@
+;;; lib/ml/quant.aln -- Immutable quantized linear weights (q8_0, q8_vnni, q4_g32/g64/g128, and the
+;;; GGUF block formats ggml_q8_0 / ggml_q4_0) and quantized linear layer dispatch over the native
+;;; alien-ml-rt daemon.
+
+(module ml.quant
+  (import ml.runtime :as rt)
+  (export QuantWeight make-quantweight quantweight-p
+          quantweight-scheme quantweight-n quantweight-k quantweight-group-size
+          quantweight-w-handle quantweight-s-handle quantweight-weight-bytes
+          quantize-weight! quant-linear! quant-run-mode quant-free-weight!
+          quant-ggml-scheme-p quant-ggml-from-raw! quant-packed-extents)
+
+  ;; Immutable quantized weight descriptor binding packed u8 weights and f32 scales together.
+  (struct QuantWeight
+    (scheme sym)
+    (n i64)
+    (k i64)
+    (group-size i64)
+    (w-handle i64)
+    (s-handle i64)
+    (weight-bytes i64))
+
+  ;; Returns t iff scheme names a GGUF block format (32-weight blocks with an fp16 scale, packed by
+  ;; QD_PACK_W / QD_PACK_S and multiplied by QGEMM against Q8_0-quantized activations).
+  (def quant-ggml-scheme-p ((scheme sym)) -> bool
+    (or (eq scheme 'ggml_q8_0) (eq scheme 'ggml_q4_0)))
+
+  ;; Resolves scheme symbol to canonical (pack-scheme . group-size) or err.
+  (def- resolve-pack-scheme ((scheme sym)) -> (pair sym any)
+    (cond
+      ((or (eq scheme 'q8_0) (eq scheme 'q8_vnni)) (cons 'ok (cons 'q8_0 0)))
+      ((quant-ggml-scheme-p scheme) (cons 'ok (cons scheme 32)))
+      ((eq scheme 'q4_g32) (cons 'ok (cons 'q4_g32 32)))
+      ((eq scheme 'q4_g64) (cons 'ok (cons 'q4_g64 64)))
+      ((eq scheme 'q4_g128) (cons 'ok (cons 'q4_g128 128)))
+      (t (cons 'err (cat "quantize-weight!: unsupported scheme " (symbol-to-string scheme))))))
+
+  ;; Returns t iff QGEMM execution mode is compatible with packed weight scheme.
+  (def- mode-compatible-p ((mode sym) (packed-scheme sym)) -> bool
+    (cond
+      ((or (eq mode 'q8_0) (eq mode 'q8_vnni)) (eq packed-scheme 'q8_0))
+      ((eq mode 'q4_g32) (eq packed-scheme 'q4_g32))
+      ((eq mode 'q4_g64) (eq packed-scheme 'q4_g64))
+      ((eq mode 'q4_g128) (eq packed-scheme 'q4_g128))
+      ((quant-ggml-scheme-p mode) (eq packed-scheme mode))
+      (t nil)))
+
+  ;; Compute exact packed bytes per row, including the scale array, before publishing handles.
+  (def- packed-row-bytes ((k i64) (gsz i64)) -> any
+    (if (fx= gsz 0)
+      (+ k 4)
+      (fx+ (fx/ k 2) (fx* (fx/ k gsz) 4))))
+
+  ;; Rows a GGUF packing allocates: n rounded up to whole 32-row panel pairs.
+  (def- ggml-alloc-rows ((n i64)) -> i64
+    (fx* 32 (fx/ (fx+ n 31) 32)))
+
+  ;; Returns (list w-dtype w-numel s-dtype s-numel), the daemon extents of qw's packed handles, so
+  ;; static plans can type-check borrowed QGEMM operands at capture.
+  (def quant-packed-extents ((qw QuantWeight)) -> (list any)
+    (let* ((sch (quantweight-scheme qw))
+           (n (quantweight-n qw))
+           (k (quantweight-k qw))
+           (gs (quantweight-group-size qw)))
+      (cond
+        ((quant-ggml-scheme-p sch)
+         (let ((blocks (* (ggml-alloc-rows n) (fx/ k 32))))
+           (list "u8" (* blocks (if (eq sch 'ggml_q8_0) 32 16)) "f16" blocks)))
+        ((fx= gs 0) (list "u8" (* n k) "f32" n))
+        (t (list "u8" (* n (fx/ k 2)) "f32" (* n (fx/ k gs)))))))
+
+  ;; Packs a GGUF tensor already resident as raw u8 blocks (n rows x k/32 blocks of 34 or 18 bytes) into
+  ;; a QuantWeight; heads > 0 undoes llama.cpp's Q/K RoPE row permutation. Both handles are published
+  ;; together; the raw handle stays with the caller.
+  (def quant-ggml-from-raw! ((sess rt/RtSession) (scheme sym) (raw-h i64) (n i64) (k i64) (heads i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((not (quant-ggml-scheme-p scheme))
+       (cons 'err (cat "quant-ggml-from-raw!: not a GGUF block scheme: " (symbol-to-string scheme))))
+      ((or (fx< n 1) (fx< k 32) (not (fx= (fxmod k 32) 0)))
+       (cons 'err "quant-ggml-from-raw!: needs n >= 1 and k a positive multiple of 32"))
+      (t
+       (let* ((args (cat (symbol-to-string scheme) " h:" (str raw-h) " " (str n) " " (str k) " " (str heads)))
+              (r (rt/rt-batch-run sess nil (list 0 1) (list (cat "QD_PACK_W " args) (cat "QD_PACK_S " args)))))
+         (if (eq (car r) 'err) r
+           (let ((hs (cdr r)))
+             (cons 'ok (make-quantweight scheme n k 32 (car hs) (cadr hs)
+                                         (* n (fx* (fx/ k 32) (if (eq scheme 'ggml_q8_0) 34 18)))))))))))
+
+  ;; Quantizes f32 weights [n, k] into GGUF blocks with llama.cpp's reference rounding, then packs them;
+  ;; the raw block buffer lives only inside the one daemon round trip.
+  (def- quantize-ggml! ((sess rt/RtSession) (scheme sym) (w-handle i64) (n i64) (k i64)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let* ((sch (symbol-to-string scheme))
+           (dims (cat " " (str n) " " (str k)))
+           (r (rt/rt-batch-run sess nil (list 1 2)
+                               (list (cat "QD_QUANTIZE " sch " h:" (str w-handle) dims)
+                                     (cat "QD_PACK_W " sch " r:0" dims " 0")
+                                     (cat "QD_PACK_S " sch " r:0" dims " 0")))))
+      (if (eq (car r) 'err) r
+        (let ((hs (cdr r)))
+          (cons 'ok (make-quantweight scheme n k 32 (car hs) (cadr hs)
+                                      (* n (fx* (fx/ k 32) (if (eq scheme 'ggml_q8_0) 34 18)))))))))
+
+  ;; Quantizes an f32 weight matrix [n, k] into packed u8 weights and deterministic f32 scales.
+  ;; Accepts schemes q8_0 (or q8_vnni alias), q4_g32, q4_g64, q4_g128, ggml_q8_0 and ggml_q4_0.
+  (def quantize-weight! ((sess rt/RtSession)
+                         (scheme sym)
+                         (w-handle i64)
+                         (n i64)
+                         (k i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rs (resolve-pack-scheme scheme)))
+      (cond
+        ((eq (car rs) 'err) rs)
+        ((or (fx<= n 0) (fx<= k 0))
+         (cons 'err "quantize-weight!: n and k must be >= 1"))
+        (t
+         (let* ((pack-scheme (car (cdr rs)))
+                (gsz (cdr (cdr rs)))
+                (w-bytes (* n (packed-row-bytes k gsz))))
+           (cond
+             ((and (fx> gsz 0) (not (fx= (fxmod k gsz) 0)))
+              (cons 'err (cat "quantize-weight!: k=" (str k) " not divisible by group-size=" (str gsz))))
+             ((> w-bytes 1152921504606846975)
+              (cons 'err "OVERFLOW: quantize-weight! packed footprint exceeds fixnum range"))
+             ((quant-ggml-scheme-p pack-scheme) (quantize-ggml! sess pack-scheme w-handle n k))
+             (t
+              (let* ((args (cat (symbol-to-string pack-scheme) " h:" (str w-handle)
+                                " " (str n) " " (str k) " " (str gsz)))
+                     ;; Publish both handles together; the daemon rolls back either failure.
+                     (r (rt/rt-batch-run sess nil (list 0 1)
+                                         (list (cat "QUANT_PACK_W " args) (cat "QUANT_PACK_S " args)))))
+                (if (eq (car r) 'err)
+                  r
+                  (let ((hs (cdr r)))
+                    (cons 'ok (make-quantweight pack-scheme n k gsz (car hs) (cadr hs) w-bytes))))))))))))
+
+  ;; Keeps the exact bias-length check and frees intermediates inside one daemon round trip.
+  (def- quant-linear-bias! ((sess rt/RtSession) (mode sym) (x-h i64) (m i64)
+                             (qw QuantWeight) (bias-h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((n (str (quantweight-n qw)))
+           (ms (str m))
+           (bias (cat "h:" (str bias-h)))
+           (check (cat "REDUCE_AXIS sum " bias " 1 " n " 1"))
+           (gemm (cat "QGEMM " (symbol-to-string mode) " h:" (str x-h)
+                      " h:" (str (quantweight-w-handle qw)) " h:" (str (quantweight-s-handle qw))
+                      " " ms " " n " " (str (quantweight-k qw))))
+           (r (if (fx= m 1)
+                (rt/rt-batch-run sess nil (list 2)
+                                 (list check gemm (cat "EW_BINARY add r:1 " bias)))
+                ;; Use exact multiplication: the daemon has not checked m*n yet.
+                (let ((copy (cat "COPY_STRIDED " bias " 2 0 " ms "," n " 0,1 "
+                                 (str (* m (quantweight-n qw))) " 0 " n ",1")))
+                  (rt/rt-batch-run sess nil (list 3)
+                                   (list check gemm copy "EW_BINARY add r:1 r:2"))))))
+      (if (eq (car r) 'err) r (cons 'ok (cadr r)))))
+
+  ;; Executes quantized linear projection y = x @ dequant(qw)^T (+ bias if bias-h > 0).
+  (def quant-linear! ((sess rt/RtSession)
+                      (mode sym)
+                      (x-h i64)
+                      (m i64)
+                      (qw QuantWeight)
+                      (bias-h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((packed-scheme (quantweight-scheme qw)))
+      (cond
+        ((not (mode-compatible-p mode packed-scheme))
+         (cons 'err (cat "quant-linear!: mode " (symbol-to-string mode)
+                         " incompatible with packed scheme " (symbol-to-string packed-scheme))))
+        ((fx<= m 0)
+         (cons 'err "quant-linear!: m must be >= 1"))
+        ((fx< bias-h 0)
+         (cons 'err "quant-linear!: bias-h must be >= 0"))
+        ((fx= bias-h 0)
+         (rt/rt-qgemm! sess mode x-h
+                      (quantweight-w-handle qw) (quantweight-s-handle qw)
+                      m (quantweight-n qw) (quantweight-k qw)))
+        (t (quant-linear-bias! sess mode x-h m qw bias-h)))))
+
+  ;; Returns the QGEMM mode that runs qw under the model mode: the model mode when it fits the packed
+  ;; scheme (q8_vnni on q8_0 packs), else the packed scheme's own kernel, so a q4 model's q8_0 fallback
+  ;; projections (K not group-aligned) still dispatch correctly.
+  (def quant-run-mode ((mode sym) (qw QuantWeight)) -> sym
+    (if (mode-compatible-p mode (quantweight-scheme qw)) mode (quantweight-scheme qw)))
+
+  ;; Frees both packed weight and scale handles belonging to qw.
+  (def quant-free-weight! ((sess rt/RtSession) (qw QuantWeight)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rw (rt/rt-free sess (quantweight-w-handle qw)))
+          (rs (rt/rt-free sess (quantweight-s-handle qw))))
+      (cond
+        ((eq (car rw) 'err) rw)
+        ((eq (car rs) 'err) rs)
+        (t (cons 'ok t))))))

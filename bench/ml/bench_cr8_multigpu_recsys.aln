@@ -7,11 +7,11 @@
 ;;;   3. Overlapped BF16-Comm 4-GPU (dedicated nccl_comm_stream + 2x NVLink BF16 wire compression)
 ;;; across large-scale Sharded DLRM (B=4096 T=32, B=8192 T=64) and Sharded HSTU+TBE (B=512 S=64 T=32).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
-(import exp.ml.recsys_sharded_hstu_4gpu :as rh4)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.recsys_sharded_4gpu :as rs4)
+(import ml.recsys_sharded_hstu_4gpu :as rh4)
 
 ;; Unwraps (ok . v) or raises a contextual error.
 (def- must ((r (pair sym any)) (ctx str)) -> any !io

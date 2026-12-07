@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; From the repo root: build/alien-run tests/crypto/wasm32_crypto_test.aln
 ;;; The Alien runner owns compilation, size budgets and timing. JS only hosts the Wasm modules.
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Check subprocess failures before treating a build or test as evidence.
 (def- checked ((label str) (want i64) (code i64) (out str) (err str)) -> bool
@@ -55,10 +55,10 @@
        "  const [section] = WebAssembly.Module.customSections(mod, 'name');\n"
        "  assert(section, 'missing name section for shaking check');\n"
        "  const names = functionNames(section);\n"
-       "  const expected = +status === 74 ? 'exp.crypto_field25519/x25519-base-raw' : 'rt_b_sha256';\n"
+       "  const expected = +status === 74 ? 'crypto_field25519/x25519-base-raw' : 'rt_b_sha256';\n"
        "  assert(names.includes(expected), `missing ${expected}`);\n"
-       "  for (const prefix of ['exp.crypto_mlkem', 'exp.crypto_mldsa', 'exp.crypto_slhdsa',\n"
-       "                        'exp.crypto_hpke/', 'exp.x509', 'acr_tls', 'rt_b_i64_vec_ntt', 'rt_b_i64_vec_pqmul'])\n"
+       "  for (const prefix of ['crypto_mlkem', 'crypto_mldsa', 'crypto_slhdsa',\n"
+       "                        'crypto_hpke/', 'x509', 'acr_tls', 'rt_b_i64_vec_ntt', 'rt_b_i64_vec_pqmul'])\n"
        "    assert(!names.some(name => name.includes(prefix)), `unexpected retained symbol: ${prefix}`);\n"
        "}\n"
        "let host = {};\n"
@@ -98,7 +98,7 @@
 ;; last digest 4096 times. Total input is 4096 * (16384 + 32) = 64.125 MiB.
 (def- benchmark-src () -> str
   (cat "(export xa-cli-main)\n"
-       "(import exp.crypto :as c)\n"
+       "(import crypto :as c)\n"
        "(def- grow ((s str) (n i64)) -> str (if (= n 0) s (grow (cat s s) (- n 1))))\n"
        "(def- sweep ((block str) (digest str) (n i64)) -> str\n"
        "  (if (= n 0) digest (sweep block (sha256 (cat block digest)) (- n 1))))\n"
@@ -151,11 +151,11 @@
   (let* ((full (compile target driver (sh/path-join dir (cat target ".wasm"))))
          (perf (compile target bench (sh/path-join dir (cat target "-bench.wasm"))))
          (field (minimal dir target "field25519"
-                  (cat "(import exp.crypto_field25519 :as f)\n(export xa-cli-main)\n"
+                  (cat "(import crypto_field25519 :as f)\n(export xa-cli-main)\n"
                        "(def xa-cli-main () -> i64 (let ((p (f/x25519-base-raw \"0123456789abcdef0123456789abcdef\")))"
                        " (if (and (= (len p) 32) (= (bytes-u32-at p 0) 3229307270)) 74 1)))\n") 153600))
-         (hash (minimal dir target "crypto"
-                 (cat "(import exp.crypto :as c)\n(export xa-cli-main)\n"
+         (hash (minimal dir target "crypto_sha256"
+                 (cat "(import crypto :as c)\n(export xa-cli-main)\n"
                       "(def xa-cli-main () -> i64 (if (equal (c/sha256-hex \"abc\")"
                       " \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") 75 1))\n") 114688)))
     (run-wasm node "node" target js full perf field hash)

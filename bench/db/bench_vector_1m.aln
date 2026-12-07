@@ -15,10 +15,10 @@
 ;;;   taskset -c 0-7 /tmp/bench_1m --call main-filtered
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.vector :as vec)
-(import exp.db.vector_1m :as v1m)
-(import exp.db.vector_1m_io :as v1mio)
+(import db.types :as dbt)
+(import db.vector :as vec)
+(import db.vector_1m :as v1m)
+(import db.vector_1m_io :as v1mio)
 
 ;; LCG step matching bench_vector_1m_oss.cpp.
 (def- lcg-next ((state i64)) -> i64

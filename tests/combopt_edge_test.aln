@@ -1,0 +1,158 @@
+;;; Crafted boundary checks plus a deterministic malformed-input corpus. No exception handler hides a raise.
+(import result :as res)
+(import combopt_limits :as lim)
+(import flow :as f)
+(import assign :as a)
+(import milp :as m)
+
+;; With no try capability, unexpected raises fail the entire binary and preserve the reproducer.
+(def- check ((p bool) (name str)) -> bool
+  (if p t (error name)))
+
+;; Reports an exact expected maximum, checking that the solver also certified the cut.
+(def- flow-is? ((r (res/Result f/FlowResult str)) (value int)) -> bool
+  (match r ((res/Err _) nil) ((res/Ok x) (and (= value (f/flowresult-value x)) (= value (f/flowresult-cut-value x))))))
+
+;; Anonymous large parallel edges, self-loops, and antiparallel edges stress wide residual writes.
+(def- flow-boundaries () -> bool
+  (let* ((l (lim/opt-limits)) (u (i32-vec-from-list (list 0 1 0 1))) (v (i32-vec-from-list (list 0 0 1 1)))
+         (big (i64-vec-from-list (list 9223372036854775807 9223372036854775807 9223372036854775807 0)))
+         (p (i32-vec-make 2 0)) (q (i32-vec-make 2 1)) (overflow (i64-vec-from-list (list 9223372036854775807 1)))
+         (z (i32-vec-make 0 0)) (cap (i64-vec-make 0 0)))
+    (and (check (flow-is? (f/flow-max-flow 2 u v big 0 1 t l) 9223372036854775807) "full-width scaled Dinic")
+      (check (flow-is? (f/flow-max-flow 2 u v big 0 1 nil l) 9223372036854775807) "full-width unscaled Dinic")
+      (check (res/err-p (f/flow-max-flow 2 p q overflow 0 1 nil l)) "maximum-flow overflow")
+      (check (res/err-p (f/flow-min-cost-max-flow 2 p q overflow (i64-vec-make 2 0) 0 1 l)) "min-cost flow overflow")
+      (check (flow-is? (f/flow-max-flow 2 z z cap 0 1 t l) 0) "empty residual graph")
+      (check (res/err-p (f/flow-max-flow 0 z z cap 0 1 t l)) "empty vertex set")
+      (check (res/err-p (f/flow-max-flow 2 z z cap 1 1 t l)) "equal terminals")
+      (check (res/err-p (f/flow-max-flow 33554433 z z cap 0 1 t l)) "preallocate only after cap")
+      (check (res/err-p (f/flow-max-flow 2 p q overflow 0 1 nil (lim/make-optlimits 33554433 1 1))) "reject widened limit"))))
+
+;; Bellman-Ford must detect negative cycles even when the source cannot reach them.
+(def- cycles () -> bool
+  (let* ((l (lim/opt-limits)) (s (i32-vec-from-list (list 0 2 3))) (tgt (i32-vec-from-list (list 1 3 2)))
+         (c (i64-vec-from-list (list -2 -3 1))) (w (i64-vec-make 3 1))
+         (u (i32-vec-make 1 0)) (v (i32-vec-make 1 1)) (huge (i64-vec-make 1 9223372036854775807)))
+    (and (check (match (f/flow-min-cost-max-flow 4 s tgt w c 0 1 l)
+                  ((res/Err e) (equal e "min-cost flow: negative-cost cycle")) ((res/Ok _) nil)) "disconnected negative cycle")
+      (check (res/err-p (f/flow-min-cost-max-flow 2 u u (i64-vec-make 1 1) (i64-vec-make 1 -1) 0 1 l)) "negative self-loop")
+      (check (match (f/flow-min-cost-max-flow 2 u v huge (i64-vec-make 1 -2) 0 1 l)
+               ((res/Ok x) (and (= (f/costflow-cost x) -18446744073709551614) (= (f/costflow-value x) 9223372036854775807)))
+               ((res/Err _) nil)) "wide min-cost primal"))))
+
+;; Full-width integer reductions may produce intermediate values outside signed 64-bit lanes.
+(def- assignment-boundaries () -> bool
+  (let* ((l (lim/opt-limits)) (wide (i64-vec-from-list (list -9223372036854775808 9223372036854775807
+                                                       9223372036854775807 -9223372036854775808)))
+         (x (a/assign-linear-sum wide 2 2 'min l)) (y (a/assign-linear-sum wide 2 2 'max l))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+    (and
+      (check (match x ((res/Ok r) (= (int (a/assignment-value r)) -18446744073709551616)) ((res/Err _) nil)) "wide negative assignment")
+      (check (match y ((res/Ok r) (= (int (a/assignment-value r)) 18446744073709551614)) ((res/Err _) nil)) "wide positive assignment")
+      (check (match (a/assign-linear-sum (f64-vec-make 0 0.0) 2 0 'min l)
+               ((res/Ok z) (and (f64= (f64 (a/assignment-value z)) 0.0) (equal (a/assignment-columns z) (i32-vec-make 2 -1))))
+               ((res/Err _) nil)) "zero-column assignment")
+      (check (res/err-p (a/assign-linear-sum (f64-vec-make 1 nan) 1 1 'min l)) "NaN assignment")
+      (check (res/err-p (a/assign-linear-sum (f64-vec-make 1 inf) 1 1 'max l)) "infinite assignment")
+      (check (res/err-p (a/assign-linear-sum (i64-vec-make 0 0) 999999999999999999999999 0 'min l)) "oversized empty assignment"))))
+
+;; A one-subnormal objective gap remains visible even beside a cost near the high end of binary64.
+(def- dyadic-certificate () -> bool
+  (let* ((big 1e300) (tiny 5e-324) (l (lim/opt-limits))
+         (c (f64-vec-from-list (list big big 0.0 tiny))))
+    (match (a/assign-linear-sum c 2 2 'min l)
+      ((res/Err _) (error "wide binary64 min"))
+      ((res/Ok x)
+       (match (a/assign-linear-sum c 2 2 'max l)
+         ((res/Err _) (error "wide binary64 max"))
+         ((res/Ok y)
+          (let ((u (a/assignment-exact-row-duals x)) (v (a/assignment-exact-column-duals x)))
+            (check (and (fx= (a/assignment-exponent x) -1074) (fx= (a/assignment-exponent y) -1074)
+                     (fx= (at (a/assignment-columns x) 0) 1) (fx= (at (a/assignment-columns y) 0) 0)
+                     (= (+ (a/assignment-exact-value x) 1) (a/assignment-exact-value y))
+                     (= (a/assignment-exact-value x) (+ (+ (at u 0) (at u 1)) (+ (at v 0) (at v 1))))
+                     (f64= (f64 (a/assignment-value x)) big) (f64= (f64 (a/assignment-value y)) big))
+              "exact subnormal objective gap"))))))))
+
+;; Distinguishes an unbounded relaxation from an unbounded feasible mixed-integer model.
+(def- milp-statuses () -> bool
+  (let* ((l (lim/opt-limits)) (z (f64-vec-make 0 0.0)) (box (vec nil))
+         (intg (u8-vec-make 1 1)) (cont (u8-vec-make 1 0))
+         (a (f64-vec-from-list (list 1.0 0.0 -1.0 0.0))) (b (f64-vec-from-list (list 0.5 -0.5)))
+         (c (f64-vec-from-list (list 0.0 -1.0))))
+    (and
+      (check (match (m/milp-solve z z z (vec) (vec) (u8-vec-make 0 0) l) ((m/MilpOptimal x _) (f64= x 0.0)) (_ nil)) "empty LP")
+      (check (match (m/milp-solve z (f64-vec-make 1 -1.0) z (vec) (vec) (u8-vec-make 0 0) l) ((m/MilpInfeasible) t) (_ nil)) "zero-variable infeasible")
+      (check (match (m/milp-solve z z (f64-vec-make 1 1.0) box box cont l) ((m/MilpUnbounded) t) (_ nil)) "free variable unbounded below")
+      (check (match (m/milp-solve z z (f64-vec-make 1 -1.0) box (vec 2.0) cont l)
+               ((m/MilpOptimal v x) (and (f64= v -2.0) (f64= (f64-vec-ref x 0) 2.0))) (_ nil)) "upper-only coordinate")
+      (check (match (m/milp-solve a b c (vec 0.0 0.0) (vec 1.0 nil) (u8-vec-from-list (list 1 0)) l)
+               ((m/MilpInfeasible) t) (_ nil)) "unbounded LP with no integer feasible point")
+      (check (match (m/milp-solve a (f64-vec-from-list (list 0.5 0.0)) c (vec 0.0 0.0) (vec 1.0 nil)
+                      (u8-vec-from-list (list 1 0)) l) ((m/MilpUnbounded) t) (_ nil)) "unbounded with integer-feasible point")
+      (check (match (m/milp-solve z z (f64-vec-make 1 0.0) (vec 0.2) (vec 0.8) intg l)
+               ((m/MilpInfeasible) t) (_ nil)) "empty integer interval")
+      (check (match (m/milp-solve z z (f64-vec-make 1 1.0) (vec 0.0) (vec 1.0) intg (lim/make-optlimits 1000 0 100))
+               ((m/MilpNodeLimit (res/None)) t) (_ nil)) "empty budget")
+      (check (match (m/milp-solve (f64-vec-make 1 1.0) (f64-vec-make 1 1.5) (f64-vec-make 1 -0.5)
+                      (vec 0.0) (vec 3.0) intg (lim/make-optlimits 1000 2 100))
+               ((m/MilpNodeLimit (res/Some x)) (f64= (m/candidate-value x) -0.5)) (_ nil)) "nonempty node-limit incumbent"))))
+
+;; Fuzz draws affect shapes, capacity, bounds, cost class, and graph endpoints.
+(def- next ((i i64)) -> i64
+  (fxand (fx+ 12345 (fx* i 1664525)) 2147483647))
+
+;; Reuses compact fixtures, selecting invalid and valid edge classes by high-bit draws.
+(def- fuzz-one ((x i64) (l lim/OptLimits)) -> bool
+  (let* ((k (fxmod (fxshr x 15) 12)) (r (fxmod (fxshr x 8) 7)) (u (i32-vec-make 1 0))
+         (v (i32-vec-make 1 1)) (cap (i64-vec-make 1 r)) (one (f64-vec-make 1 1.0))
+         (z (f64-vec-make 0 0.0)) (i (i64-vec-make 1 1)))
+    (case k
+      ((0) (res/err-p (f/flow-max-flow (fx+ 33554433 r) u v cap 0 1 nil l)))
+      ((1) (res/err-p (f/flow-max-flow 2 u v (i64-vec-make 1 (fx- -1 r)) 0 1 t l)))
+      ((2) (res/err-p (f/flow-max-flow 2 u (i32-vec-make 1 (fx+ r 2)) cap 0 1 nil l)))
+      ((3) (res/err-p (f/flow-min-cost-max-flow 3 u v (i64-vec-make 2 r) i 0 2 l)))
+      ((4) (flow-is? (f/flow-max-flow 3 u u cap 0 2 t l) 0))
+      ((5) (res/err-p (a/assign-linear-sum (f64-vec-make 1 (f64/ (f64 r) 0.0)) 1 1 'min l)))
+      ((6) (res/err-p (a/assign-linear-sum i (fx+ r 2) 1 'max l)))
+      ((7) (res/err-p (m/knapsack-01 i cap (fx+ 33554432 r) l)))
+      ((8) (res/err-p (f/flow-bipartite-match r 0 u v l)))
+      ((9) (res/err-p (m/tsp-solve i (fx+ 21 r) l)))
+      ((10) (match (m/milp-solve z z one (vec 0.0) (vec (f64/ (f64 r) 0.0)) (u8-vec-make 1 1) l)
+              ((m/MilpInvalid _) t) (_ nil)))
+      (t (res/err-p (a/assign-linear-sum i 1 1 'min (lim/make-optlimits (fx+ 33554433 r) 1 1)))))))
+
+;; Tail recursion runs the same corpus at every optimization tier and on AArch64.
+(def- fuzz ((i i64) (state i64) (l lim/OptLimits)) -> bool
+  (cond
+    ((fx= i 60000) t)
+    ((fuzz-one state l) (fuzz (fx+ i 1) (next state) l))
+    (t
+     (error (cat "malformed-input mismatch at iteration " (str i) " state " (str state))))))
+
+;; A scaled positive row still bounds its variable even if its original pivot was below the LP tolerance.
+(def- tiny-row () -> bool
+  (check (match (m/milp-solve (f64-vec-make 1 1e-20) (f64-vec-make 1 1e-20) (f64-vec-make 1 -1.0)
+                  (vec 0.0) (vec nil) (u8-vec-make 1 0) (lim/opt-limits))
+          ((m/MilpOptimal v x) (and (f64= v -1.0) (f64= (f64-vec-ref x 0) 1.0))) (_ nil))
+    "tiny bounded row must not report an unbounded ray"))
+
+;; Builds a twenty-city cycle with a unique undirected optimum and expensive chords.
+(def- ring ((w !i64-vec) (i i64)) -> !i64-vec
+  (if (fx= i (len w)) w
+    (let* ((r (fx/ i 20)) (c (fxmod i 20)) (d (fxmod (fx+ (fx- c r) 20) 20)))
+      (ring (put w i (cond ((fx= d 0) 0) ((or (fx= d 1) (fx= d 19)) 1) (t 100))) (fx+ i 1)))))
+
+;; Exercises the largest documented Held-Karp table separately from the hostile-input corpus.
+(def main-tsp20 () -> str
+  (match (m/tsp-solve (ring (i64-vec-make 400 0) 0) 20 (lim/opt-limits))
+    ((res/Err e) (error e))
+    ((res/Ok tr)
+     (if (and (= (m/tour-value tr) 20) (fx= (len (m/tour-cities tr)) 21)) "COMBOPT_TSP20_OK" (error "TSP20 ring optimum")))))
+
+;; Throws only for a test assertion. Any solver raise also exits the test with a failure.
+(def main () -> str
+  (if (and (flow-boundaries) (cycles) (assignment-boundaries) (dyadic-certificate) (milp-statuses) (tiny-row) (fuzz 0 43 (lim/opt-limits)))
+    "COMBOPT_EDGE_OK trials=60000 raises=0 ALL_TESTS_PASSED"
+    (error "combopt edge verification failed")))

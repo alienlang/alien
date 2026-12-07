@@ -9,7 +9,7 @@
 ;;;   5) catch-return inside with-arena unwinding through r12/r13 frames;
 ;;;   6) x86-64 (-O1, -O2, GC64K) + alien-ir-verify + AArch64 QEMU parity.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Count non-overlapping occurrences of `needle` in `txt`.
 (def- w10a-count-sub ((txt str) (needle str) (pos i64) (acc i64)) -> i64

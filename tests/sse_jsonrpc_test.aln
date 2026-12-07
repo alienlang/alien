@@ -1,0 +1,625 @@
+;;; tests/sse_jsonrpc_test.aln - Comprehensive test suite for sse & jsonrpc
+;;;
+;;; Pure --caps none test suite covering:
+;;;   1. sse: WHATWG SSE line classification, CRLF/LF/CR/BOM, comments,
+;;;      multi-line data:, event:/id:/retry: persistence & NUL rejection, WHATWG EOF discard,
+;;;      UTF-8 emoji/CJK deltas, sparse tool-call indices, split function names,
+;;;      empty continuation id/name, in-stream errors, malformed JSON, premature
+;;;      EOF without [DONE], and incremental-vs-batch parity.
+;;;   2. jsonrpc: JSON-RPC 2.0 error codes, valid-id-p (strings, ints, BigInts,
+;;;      finite floats, null), request / notification / result / error / batch round-trips,
+;;;      single-line framing, and protocol errors (-32700 parse error, -32600 invalid request).
+
+(import json :as json)
+(import sse :as sse)
+(import jsonrpc :as rpc)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts condition is truthy, raising a descriptive error with test name otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts condition is false/nil, raising a descriptive error with test name otherwise.
+(def assert-false (name cond-val)
+  (if (not cond-val)
+    t
+    (error (cat "ASSERTION FAILED (expected false): " name))))
+
+;; Asserts expected equals actual via deep structural equality, raising formatted error on mismatch.
+(def assert-equal (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. sse: WHATWG SSE parsing tests
+;; ---------------------------------------------------------------------------
+
+;; Tests single-line SSE classifier across blanks, comments, fields, spacing, and CRLF stripping.
+(def test-sse-parse-chunk-line ()
+  (assert-equal "blank empty" (cons 'blank "") (sse/parse-chunk-line ""))
+  (assert-equal "blank lf" (cons 'blank "") (sse/parse-chunk-line "\n"))
+  (assert-equal "blank crlf" (cons 'blank "") (sse/parse-chunk-line "\r\n"))
+  (assert-equal "blank cr" (cons 'blank "") (sse/parse-chunk-line "\r"))
+
+  (assert-equal "comment basic" (cons 'comment " keep-alive") (sse/parse-chunk-line ": keep-alive\r\n"))
+  (assert-equal "comment bare" (cons 'comment "") (sse/parse-chunk-line ":"))
+
+  (assert-equal "data one space" (cons 'data "hello") (sse/parse-chunk-line "data: hello\n"))
+  (assert-equal "data two spaces keeps second" (cons 'data " hello") (sse/parse-chunk-line "data:  hello\r\n"))
+  (assert-equal "data no space" (cons 'data "hello") (sse/parse-chunk-line "data:hello"))
+  (assert-equal "data empty value" (cons 'data "") (sse/parse-chunk-line "data:"))
+  (assert-equal "data bare field" (cons 'data "") (sse/parse-chunk-line "data"))
+  (assert-equal "data with colon" (cons 'data "a:b:c") (sse/parse-chunk-line "data: a:b:c"))
+
+  (assert-equal "event field" (cons 'event "delta") (sse/parse-chunk-line "event: delta\r\n"))
+  (assert-equal "id field" (cons 'id "evt-42") (sse/parse-chunk-line "id: evt-42\n"))
+  (assert-equal "retry field" (cons 'retry "3000") (sse/parse-chunk-line "retry: 3000\n"))
+  (assert-equal "other bare" (cons 'other (cons "unknown" "")) (sse/parse-chunk-line "unknown")))
+
+;; Tests WHATWG SSE event parsing for CRLF, comments, multi-line data, event/id, BOM, and EOF discard.
+(def test-sse-parse-events ()
+  ;; Empty input yields nil
+  (assert-equal "empty stream" nil (sse/parse-events ""))
+
+  ;; Comments + blank lines only -> no events
+  (assert-equal "comments only" nil (sse/parse-events ": ping\r\n: pong\n\n"))
+
+  ;; CRLF, comments, multi-line data:, event:, id:, id persistence, NUL id ignored, trailing EOF discarded
+  (let* ((bom (bytes-concat (list (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
+         (nul-id (cat "id: bad" (bytes-byte 0) "id\r\n"))
+         (raw (cat bom
+                   ": initial comment\r\n"
+                   "event: custom\r\n"
+                   "id: 101\r\n"
+                   "data: line 1\r\n"
+                   "data:  line 2\r\n"
+                   ": mid-event comment\r\n"
+                   "data:line 3\r\n"
+                   "\r\n"
+                   ;; Blank event with only event: line and no data: must NOT emit and resets event type
+                   "event: ghost\n"
+                   "\n"
+                   ;; Second event inherits id=101, ignores NUL id, dispatches on blank line
+                   nul-id
+                   "data: final payload\r\n"
+                   "\r\n"
+                   ;; Incomplete trailing event without blank line is discarded at EOF per WHATWG SSE
+                   "data: unterminated tail"))
+         (evs (sse/parse-events raw)))
+    (assert-equal "event count" 2 (len evs))
+    (let ((e0 (at evs 0))
+          (e1 (at evs 1)))
+      (assert-equal "e0 event" "custom" (get e0 "event"))
+      (assert-equal "e0 id" "101" (get e0 "id"))
+      (assert-equal "e0 multiline data" "line 1\n line 2\nline 3" (get e0 "data"))
+      ;; Ghost event did not leak "ghost" into e1; e1 defaults to "message"
+      (assert-equal "e1 default event" "message" (get e1 "event"))
+      (assert-equal "e1 persists id" "101" (get e1 "id"))
+      (assert-equal "e1 terminated data" "final payload" (get e1 "data"))))
+
+  ;; Unterminated event at EOF is discarded without a blank line
+  (assert-equal "unterminated EOF discarded" nil (sse/parse-events "data:x"))
+  (assert-equal "single-LF EOF discarded" nil (sse/parse-events "data:x\n"))
+
+  ;; Empty data: line still dispatches an event with empty string data
+  (let ((evs (sse/parse-events "data:\n\n")))
+    (assert-equal "empty data event count" 1 (len evs))
+    (assert-equal "empty data val" "" (get (at evs 0) "data"))))
+
+;; ---------------------------------------------------------------------------
+;; 2. sse: OpenAI streaming accumulator & parity tests
+;; ---------------------------------------------------------------------------
+
+;; Tests UTF-8 emoji/CJK content deltas, usage-only empty choices, and finish_reason handling.
+(def test-sse-openai-utf8-content ()
+  (let* ((raw (cat ": keep-alive\r\n"
+                   "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"}}]}\r\n\r\n"
+                   "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"世界 🌍 \"}}]}\r\n\r\n"
+                   "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\uD83D\\uDE80!\"}}]}\r\n\r\n"
+                   "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n"
+                   "data: {\"choices\":[],\"usage\":{\"total_tokens\":12}}\r\n\r\n"
+                   "data: [DONE]\r\n\r\n"))
+         (res (sse/parse-openai-stream raw)))
+    (assert-true "utf8 stream ok" (car res))
+    (let ((content (car (cdr res)))
+          (tcs (car (cdr (cdr res)))))
+      (assert-equal "utf8 content" "Hello 世界 🌍 🚀!" content)
+      (assert-equal "utf8 no tool calls" nil tcs))))
+
+;; Tests sparse tool-call indices, split function names, empty continuation id/name, and arg chunks.
+(def test-sse-openai-tool-calls ()
+  (let* ((raw (cat
+                ;; Sparse index 10 arrives first, then index 2 -> must sort numerically [2, 10]
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":10,\"id\":\"call_ten\",\"type\":\"function\",\"function\":{\"name\":\"list_\",\"arguments\":\"{\\\"dir\\\":\"}}]}}]}\n\n"
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call_two\",\"type\":\"function\",\"function\":{\"name\":\"read_\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n"
+                ;; Continuation chunks with split name + empty continuation id/name + streamed args
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"\",\"function\":{\"name\":\"file\",\"arguments\":\"\\\"a.aln\\\"\"}}]}}]}\n\n"
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\",\\\"line\\\":7}\"}}]}}]}\n\n"
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":10,\"id\":\"\",\"function\":{\"name\":\"files\",\"arguments\":\"\\\"lib\\\"}\"}}]}}]}\n\n"
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                "data: [DONE]\n\n"))
+         (res (sse/parse-openai-stream raw)))
+    (assert-true "tool calls stream ok" (car res))
+    (let ((content (car (cdr res)))
+          (tcs (car (cdr (cdr res)))))
+      (assert-equal "empty content" "" content)
+      (assert-equal "tool call count" 2 (len tcs))
+      (let ((tc0 (at tcs 0))
+            (tc1 (at tcs 1)))
+        ;; Numeric sort: index 2 before index 10
+        (assert-equal "tc0 index" 2 (get tc0 "index"))
+        (assert-equal "tc0 id" "call_two" (get tc0 "id"))
+        (assert-equal "tc0 type" "function" (get tc0 "type"))
+        (assert-equal "tc0 name" "read_file" (get tc0 "name"))
+        (assert-equal "tc0 args" "{\"path\":\"a.aln\",\"line\":7}" (get tc0 "arguments"))
+        (assert-equal "tc0 nested fn name" "read_file" (get (get tc0 "function") "name"))
+        (assert-equal "tc0 nested fn args" "{\"path\":\"a.aln\",\"line\":7}" (get (get tc0 "function") "arguments"))
+
+        (assert-equal "tc1 index" 10 (get tc1 "index"))
+        (assert-equal "tc1 id" "call_ten" (get tc1 "id"))
+        (assert-equal "tc1 name" "list_files" (get tc1 "name"))
+        (assert-equal "tc1 args" "{\"dir\":\"lib\"}" (get tc1 "arguments"))))))
+
+;; Tests rejection of in-stream JSON errors on HTTP 200, malformed JSON, and premature EOF without [DONE].
+(def test-sse-openai-errors ()
+  ;; In-stream structured error object
+  (let* ((raw-err (cat "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+                       "data: {\"error\":{\"message\":\"rate limit exceeded\",\"type\":\"rate_limit_error\"}}\n\n"
+                       "data: [DONE]\n\n"))
+         (r1 (sse/parse-openai-stream raw-err)))
+    (assert-false "in-stream error rejected" (car r1))
+    (assert-true "error msg mentions rate limit" (>= (string-find (cdr r1) "rate limit exceeded" 0) 0)))
+
+  ;; In-stream string error
+  (let ((r1b (sse/parse-openai-stream "data: {\"error\":\"backend timeout\"}\n\n")))
+    (assert-false "in-stream string error rejected" (car r1b))
+    (assert-true "string error mentions timeout" (>= (string-find (cdr r1b) "backend timeout" 0) 0)))
+
+  ;; Malformed JSON payload
+  (let ((r2 (sse/parse-openai-stream "data: {\"choices\":[bad\n\ndata: [DONE]\n\n")))
+    (assert-false "malformed JSON rejected" (car r2))
+    (assert-true "malformed JSON diagnostic" (>= (string-find (cdr r2) "malformed SSE JSON" 0) 0)))
+
+  ;; Non-object JSON payload
+  (let ((r2b (sse/parse-openai-stream "data: [1, 2, 3]\n\ndata: [DONE]\n\n")))
+    (assert-false "non-object JSON rejected" (car r2b)))
+
+  ;; Premature EOF without [DONE]
+  (let ((r3 (sse/parse-openai-stream "data: {\"choices\":[{\"delta\":{\"content\":\"cut off\"}}]}\n\n")))
+    (assert-false "premature stream rejected" (car r3))
+    (assert-true "premature stream mentions [DONE]" (>= (string-find (cdr r3) "[DONE]" 0) 0)))
+
+  ;; Empty stream without [DONE]
+  (let ((r4 (sse/parse-openai-stream "")))
+    (assert-false "empty stream rejected" (car r4)))
+
+  ;; Null or false error field is not treated as a stream error
+  (let ((r-null-err (sse/parse-openai-stream "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"))
+        (r-false-err (sse/parse-openai-stream "data: {\"error\":false,\"choices\":[{\"delta\":{\"content\":\"ok2\"}}]}\n\ndata: [DONE]\n\n")))
+    (assert-true "null error allowed" (car r-null-err))
+    (assert-equal "null error content" "ok" (car (cdr r-null-err)))
+    (assert-true "false error allowed" (car r-false-err))
+    (assert-equal "false error content" "ok2" (car (cdr r-false-err))))
+
+  ;; Negative or float tool_call index rejected
+  (let ((r5 (sse/parse-openai-stream "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"x\"}]}}]}\n\ndata: [DONE]\n\n"))
+        (r6 (sse/parse-openai-stream "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1.5,\"id\":\"x\"}]}}]}\n\ndata: [DONE]\n\n")))
+    (assert-false "negative tc index rejected" (car r5))
+    (assert-false "float tc index rejected" (car r6))))
+
+;; Drives an incremental line-by-line loop using parse-chunk-line + accumulate-openai-event for parity checks.
+(def- drive-incremental-loop (lines data-buf oai-st deltas-acc)
+  (if (null lines)
+    (let ((final-res
+            (if (null data-buf)
+              (cons t (list oai-st (reverse deltas-acc)))
+              (let ((step (sse/accumulate-openai-event oai-st (string-join (reverse data-buf) "\n"))))
+                (if (null (car step))
+                  step
+                  (let ((nst (car (cdr step)))
+                        (d (car (cdr (cdr step)))))
+                    (cons t (list nst (reverse (if (fx> (len d) 0) (cons d deltas-acc) deltas-acc))))))))))
+      final-res)
+    (let* ((cl (sse/parse-chunk-line (car lines)))
+           (kind (car cl))
+           (val (cdr cl)))
+      (cond
+        ((eq kind 'data)
+         (drive-incremental-loop (cdr lines) (cons val data-buf) oai-st deltas-acc))
+        ((eq kind 'blank)
+         (if (null data-buf)
+           (drive-incremental-loop (cdr lines) nil oai-st deltas-acc)
+           (let ((step (sse/accumulate-openai-event oai-st (string-join (reverse data-buf) "\n"))))
+             (if (null (car step))
+               step
+               (let* ((nst (car (cdr step)))
+                      (d (car (cdr (cdr step))))
+                      (next-deltas (if (fx> (len d) 0) (cons d deltas-acc) deltas-acc)))
+                 (drive-incremental-loop (cdr lines) nil nst next-deltas))))))
+        (t
+         (drive-incremental-loop (cdr lines) data-buf oai-st deltas-acc))))))
+
+;; Tests exact parity between incremental parse-chunk-line + accumulate-openai-event and parse-openai-stream.
+(def test-sse-incremental-parity ()
+  (let* ((lines (list ": stream start\r\n"
+                      "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\r\n"
+                      "\r\n"
+                      "data: {\"choices\":[{\"delta\":{\"content\":\"Alien!\"}}]}\r\n"
+                      "\r\n"
+                      "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c2\",\"function\":{\"name\":\"run_\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\r\n"
+                      "\r\n"
+                      "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"\",\"function\":{\"name\":\"cmd\",\"arguments\":\"1}\"}}]}}]}\r\n"
+                      "\r\n"
+                      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\r\n"
+                      "\r\n"
+                      "data: [DONE]\r\n"
+                      "\r\n"))
+         (raw (string-join lines ""))
+         (batch (sse/parse-openai-stream raw))
+         (inc (drive-incremental-loop lines nil (sse/openai-state-init) nil)))
+    (assert-true "batch ok" (car batch))
+    (assert-true "incremental ok" (car inc))
+    (let* ((inc-st (car (cdr inc)))
+           (inc-deltas (car (cdr (cdr inc))))
+           (inc-content (sse/openai-state-content inc-st))
+           (inc-tcs (sse/openai-state-tool-calls inc-st))
+           (batch-content (car (cdr batch)))
+           (batch-tcs (car (cdr (cdr batch)))))
+      (assert-true "incremental done" (sse/openai-done-p inc-st))
+      (assert-equal "incremental finish reason" "tool_calls" (sse/openai-finish-reason inc-st))
+      (assert-equal "emitted deltas sequence" (list "Hi " "Alien!") inc-deltas)
+      (assert-equal "content parity" batch-content inc-content)
+      (assert-equal "tool calls parity" batch-tcs inc-tcs))))
+
+;; Feeds a list of SSE lines through sse-feed-line without EOF flush to test streaming parity.
+(def- feed-sse-lines-loop (lines st acc)
+  (if (null lines)
+    (reverse acc)
+    (let* ((step (sse/sse-feed-line st (car lines)))
+           (next-st (car step))
+           (ev (cdr step))
+           (next-acc (if (null ev) acc (cons ev acc))))
+      (feed-sse-lines-loop (cdr lines) next-st next-acc))))
+
+;; Tests line-1 BOM streaming-vs-batch parity, double-BOM stripping only once, and line-2 BOM preservation.
+(def test-sse-bom-parity ()
+  (let* ((bom (bytes-concat (list (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
+         ;; 1. Single BOM on line 1: stripped identically in streaming (sse-feed-line) and batch (parse-events)
+         (lines1 (list (cat bom "data: hello\r\n") "\r\n" "data: world\n" "\n"))
+         (batch1 (sse/parse-events (string-join lines1 "")))
+         (stream1 (feed-sse-lines-loop lines1 (sse/sse-state-init) nil))
+         ;; 2. Double BOM on line 1: only 1 BOM is stripped, so remaining BOM+data is an unknown field
+         (lines2 (list (cat bom bom "data: hidden\n") "\n" "data: visible\n" "\n"))
+         (batch2 (sse/parse-events (string-join lines2 "")))
+         (stream2 (feed-sse-lines-loop lines2 (sse/sse-state-init) nil))
+         ;; 3. Line-2 BOM after a blank line 1 (exercising sse-flush preserving seen-line)
+         (lines3 (list "\n" (cat bom "data: line2-ignored\n") "data: kept\n" "\n"))
+         (batch3 (sse/parse-events (string-join lines3 "")))
+         (stream3 (feed-sse-lines-loop lines3 (sse/sse-state-init) nil))
+         ;; 4. Line-2 BOM after a data line 1
+         (lines4 (list "data: first\n" (cat bom "data: second-ignored\n") "\n"))
+         (batch4 (sse/parse-events (string-join lines4 "")))
+         (stream4 (feed-sse-lines-loop lines4 (sse/sse-state-init) nil)))
+    (assert-equal "bom line1 stream==batch" batch1 stream1)
+    (assert-equal "bom line1 count" 2 (len stream1))
+    (assert-equal "bom line1 e0" "hello" (get (at stream1 0) "data"))
+    (assert-equal "bom line1 e1" "world" (get (at stream1 1) "data"))
+
+    (assert-equal "double-bom stream==batch" batch2 stream2)
+    (assert-equal "double-bom only 1 stripped" 1 (len stream2))
+    (assert-equal "double-bom visible event" "visible" (get (at stream2 0) "data"))
+
+    (assert-equal "line2-bom after blank stream==batch" batch3 stream3)
+    (assert-equal "line2-bom after blank count" 1 (len stream3))
+    (assert-equal "line2-bom after blank kept" "kept" (get (at stream3 0) "data"))
+
+    (assert-equal "line2-bom after data stream==batch" batch4 stream4)
+    (assert-equal "line2-bom after data count" 1 (len stream4))
+    (assert-equal "line2-bom after data val" "first" (get (at stream4 0) "data"))))
+
+;; Tests post-[DONE] no-op guard for duplicate [DONE], trailing deltas, and trailing non-JSON.
+(def test-sse-post-done-noop ()
+  ;; Batch mode: duplicate [DONE], trailing content/tool-call delta, and trailing non-JSON all ignored
+  (let* ((raw (cat "data: {\"choices\":[{\"delta\":{\"content\":\"done-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                   "data: [DONE]\n\n"
+                   "data: [DONE]\n\n"
+                   "data: {\"choices\":[{\"delta\":{\"content\":\"EXTRA\",\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"length\"}]}\n\n"
+                   "data: not valid json at all {{{\n\n"))
+         (res (sse/parse-openai-stream raw)))
+    (assert-true "post-done batch ok" (car res))
+    (assert-equal "post-done batch content unchanged" "done-ok" (car (cdr res)))
+    (assert-equal "post-done batch tool calls unchanged" nil (car (cdr (cdr res)))))
+
+  ;; Streaming mode: accumulate-openai-event returns (cons t (list state "")) with state unchanged
+  (let* ((s0 (sse/openai-state-init))
+         (r1 (sse/accumulate-openai-event s0 "{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}"))
+         (s1 (car (cdr r1)))
+         (r2 (sse/accumulate-openai-event s1 "[DONE]"))
+         (s2 (car (cdr r2)))
+         (r-dup (sse/accumulate-openai-event s2 "[DONE]"))
+         (r-delta (sse/accumulate-openai-event s2 "{\"choices\":[{\"delta\":{\"content\":\"extra\"},\"finish_reason\":\"length\"}]}"))
+         (r-garbage (sse/accumulate-openai-event s2 "not-json!!!")))
+    (assert-true "stream s1 ok" (car r1))
+    (assert-true "stream done ok" (car r2))
+    (assert-true "stream done flag" (sse/openai-done-p s2))
+
+    (assert-true "stream dup [DONE] ok" (car r-dup))
+    (assert-equal "stream dup [DONE] empty delta" "" (car (cdr (cdr r-dup))))
+    (assert-equal "stream dup [DONE] state unchanged" s2 (car (cdr r-dup)))
+
+    (assert-true "stream post-done delta ok" (car r-delta))
+    (assert-equal "stream post-done delta empty" "" (car (cdr (cdr r-delta))))
+    (assert-equal "stream post-done content unchanged" "ok" (sse/openai-state-content (car (cdr r-delta))))
+    (assert-equal "stream post-done finish_reason unchanged" "stop" (sse/openai-finish-reason (car (cdr r-delta))))
+
+    (assert-true "stream post-done non-json ok" (car r-garbage))
+    (assert-equal "stream post-done non-json empty" "" (car (cdr (cdr r-garbage))))
+    (assert-equal "stream post-done non-json state unchanged" s2 (car (cdr r-garbage)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. jsonrpc: JSON-RPC 2.0 tests
+;; ---------------------------------------------------------------------------
+
+;; Tests standard JSON-RPC 2.0 error code constants.
+(def test-jsonrpc-error-codes ()
+  (assert-equal "err-parse" -32700 (rpc/err-parse))
+  (assert-equal "err-invalid-request" -32600 (rpc/err-invalid-request))
+  (assert-equal "err-method-not-found" -32601 (rpc/err-method-not-found))
+  (assert-equal "err-invalid-params" -32602 (rpc/err-invalid-params))
+  (assert-equal "err-internal" -32603 (rpc/err-internal)))
+
+;; Tests valid-id-p predicate across allowed and forbidden Alien/JSON types.
+(def test-jsonrpc-valid-id-p ()
+  ;; Allowed: fixnum ints, BigInts, finite floats, strings, nil, 'json-null
+  (assert-true "id 0" (rpc/valid-id-p 0))
+  (assert-true "id pos" (rpc/valid-id-p 42))
+  (assert-true "id neg" (rpc/valid-id-p -7))
+  (assert-true "id str" (rpc/valid-id-p "abc"))
+  (assert-true "id empty str" (rpc/valid-id-p ""))
+  (assert-true "id nil" (rpc/valid-id-p nil))
+  (assert-true "id json-null" (rpc/valid-id-p (json/json-null)))
+  (assert-true "id float 1.5" (rpc/valid-id-p 1.5))
+  (assert-true "id float 0.0" (rpc/valid-id-p 0.0))
+  (let ((big (cdr (json/parse "999999999999999999999999999999"))))
+    (assert-true "id bignum" (rpc/valid-id-p big)))
+
+  ;; Rejected: non-finite floats, booleans, arrays/vecs, lists, maps/objects, arbitrary symbols
+  (assert-false "reject nan" (rpc/valid-id-p (f64 "nan")))
+  (assert-false "reject inf" (rpc/valid-id-p (f64 "inf")))
+  (assert-false "reject -inf" (rpc/valid-id-p (f64 "-inf")))
+  (assert-false "reject t" (rpc/valid-id-p t))
+  (assert-false "reject json-true" (rpc/valid-id-p (json/json-true)))
+  (assert-false "reject json-false" (rpc/valid-id-p (json/json-false)))
+  (assert-false "reject vec" (rpc/valid-id-p #(1 2)))
+  (assert-false "reject list" (rpc/valid-id-p (list 1 2)))
+  (assert-false "reject map" (rpc/valid-id-p (map "a" 1)))
+  (assert-false "reject symbol" (rpc/valid-id-p 'foo)))
+
+;; Checks that an encoded JSON-RPC frame contains zero unescaped LF or CR bytes.
+(def- assert-single-line (name frame)
+  (assert-true (cat name " no LF") (fx< (bytes-find-byte frame 0 10) 0))
+  (assert-true (cat name " no CR") (fx< (bytes-find-byte frame 0 13) 0)))
+
+;; Tests JSON-RPC 2.0 round-trips for requests, notifications, results, errors, and valid id types.
+(def test-jsonrpc-roundtrips ()
+  ;; Request with int id=0 and object params containing newlines/UTF-8
+  (let* ((params (map "text" "line1\nline2\r\n🌍" "count" 3))
+         (enc (rpc/encode-request 0 "tools/call" params))
+         (dec (rpc/parse-frame enc)))
+    (assert-single-line "req 0" enc)
+    (assert-true "req 0 ok" (car dec))
+    (let ((f (cdr dec)))
+      (assert-equal "req 0 kind" 'request (get f "kind"))
+      (assert-equal "req 0 id" 0 (get f "id"))
+      (assert-equal "req 0 method" "tools/call" (get f "method"))
+      (assert-true "req 0 has-params" (get f "has-params"))
+      (assert-equal "req 0 param text" "line1\nline2\r\n🌍" (get (get f "params") "text"))
+      (assert-equal "req 0 param count" 3 (get (get f "params") "count"))))
+
+  ;; Request with string id="abc" and positional array params
+  (let* ((enc (rpc/encode-request "abc" "sum" #(10 20 30)))
+         (dec (rpc/parse-frame enc)))
+    (assert-single-line "req abc" enc)
+    (assert-true "req abc ok" (car dec))
+    (let ((f (cdr dec)))
+      (assert-equal "req abc kind" 'request (get f "kind"))
+      (assert-equal "req abc id" "abc" (get f "id"))
+      (assert-equal "req abc params" #(10 20 30) (get f "params"))))
+
+  ;; Request with null id and omitted params, plus empty {} and [] params preservation
+  (let* ((enc (rpc/encode-request nil "ping" nil))
+         (dec (rpc/parse-frame enc))
+         (enc-empty-obj (rpc/encode-request 1 "noop" (map)))
+         (dec-empty-obj (rpc/parse-frame enc-empty-obj))
+         (enc-empty-arr (rpc/encode-notification "tick" #()))
+         (dec-empty-arr (rpc/parse-frame enc-empty-arr)))
+    (assert-single-line "req null" enc)
+    (assert-true "req null ok" (car dec))
+    (let ((f (cdr dec)))
+      (assert-equal "req null kind" 'request (get f "kind"))
+      (assert-true "req null id is json-null" (json/json-null-p (get f "id")))
+      (assert-equal "req null method" "ping" (get f "method"))
+      (assert-false "req null no params" (get f "has-params")))
+    (assert-true "empty obj params ok" (car dec-empty-obj))
+    (assert-true "empty obj has-params" (get (cdr dec-empty-obj) "has-params"))
+    (assert-equal "empty obj len" 0 (len (get (cdr dec-empty-obj) "params")))
+    (assert-true "empty arr params ok" (car dec-empty-arr))
+    (assert-true "empty arr has-params" (get (cdr dec-empty-arr) "has-params"))
+    (assert-equal "empty arr len" 0 (len (get (cdr dec-empty-arr) "params"))))
+
+  ;; Notification with params and without params
+  (let* ((enc1 (rpc/encode-notification "notifications/initialized" nil))
+         (dec1 (rpc/parse-frame enc1))
+         (enc2 (rpc/encode-notification "log/emit" (map "msg" "hi\nthere")))
+         (dec2 (rpc/parse-frame enc2)))
+    (assert-single-line "notif1" enc1)
+    (assert-true "notif1 ok" (car dec1))
+    (assert-equal "notif1 kind" 'notification (get (cdr dec1) "kind"))
+    (assert-equal "notif1 method" "notifications/initialized" (get (cdr dec1) "method"))
+    (assert-false "notif1 has-params" (get (cdr dec1) "has-params"))
+
+    (assert-single-line "notif2" enc2)
+    (assert-true "notif2 ok" (car dec2))
+    (assert-equal "notif2 kind" 'notification (get (cdr dec2) "kind"))
+    (assert-true "notif2 has-params" (get (cdr dec2) "has-params"))
+    (assert-equal "notif2 msg" "hi\nthere" (get (get (cdr dec2) "params") "msg")))
+
+  ;; Result response (including false and null results)
+  (let* ((enc1 (rpc/encode-result 7 (map "status" "ok")))
+         (dec1 (rpc/parse-frame enc1))
+         (enc2 (rpc/encode-result "r2" (json/json-false)))
+         (dec2 (rpc/parse-frame enc2)))
+    (assert-single-line "res1" enc1)
+    (assert-true "res1 ok" (car dec1))
+    (assert-equal "res1 kind" 'response (get (cdr dec1) "kind"))
+    (assert-equal "res1 id" 7 (get (cdr dec1) "id"))
+    (assert-false "res1 not error" (get (cdr dec1) "is-error"))
+    (assert-equal "res1 status" "ok" (get (get (cdr dec1) "result") "status"))
+
+    (assert-true "res2 ok" (car dec2))
+    (assert-equal "res2 id" "r2" (get (cdr dec2) "id"))
+    (assert-true "res2 false val" (json/json-false-p (get (cdr dec2) "result"))))
+
+  ;; Error response & encode-error-data & invalid id coercion to null
+  (let* ((enc-e (rpc/encode-error "req-9" (rpc/err-method-not-found) "unknown\nmethod"))
+         (dec-e (rpc/parse-frame enc-e))
+         (enc-d (rpc/encode-error-data 5 (rpc/err-invalid-params) "bad arg" (map "field" "x")))
+         (dec-d (rpc/parse-frame enc-d))
+         (enc-bad-id (rpc/encode-error t (rpc/err-invalid-request) "bad id"))
+         (dec-bad-id (rpc/parse-frame enc-bad-id)))
+    (assert-single-line "err1" enc-e)
+    (assert-true "err1 ok" (car dec-e))
+    (assert-equal "err1 kind" 'response (get (cdr dec-e) "kind"))
+    (assert-true "err1 is-error" (get (cdr dec-e) "is-error"))
+    (assert-equal "err1 id" "req-9" (get (cdr dec-e) "id"))
+    (assert-equal "err1 code" -32601 (get (get (cdr dec-e) "error") "code"))
+    (assert-equal "err1 msg" "unknown\nmethod" (get (get (cdr dec-e) "error") "message"))
+
+    (assert-single-line "err-data" enc-d)
+    (assert-true "err-data ok" (car dec-d))
+    (assert-equal "err-data field" "x" (get (get (get (cdr dec-d) "error") "data") "field"))
+
+    (assert-single-line "err-bad-id" enc-bad-id)
+    (assert-true "err-bad-id parses cleanly" (car dec-bad-id))
+    (assert-true "err-bad-id coerced to null" (json/json-null-p (get (cdr dec-bad-id) "id")))))
+
+;; Tests protocol rejection codes (-32700 parse error, -32600 invalid request) and safe id extraction.
+(def test-jsonrpc-protocol-errors ()
+  ;; Malformed JSON -> -32700, id = json-null
+  (let ((r (rpc/parse-frame "{broken json")))
+    (assert-false "malformed fail" (car r))
+    (assert-equal "malformed code" -32700 (get (cdr r) "code"))
+    (assert-true "malformed id null" (json/json-null-p (get (cdr r) "id"))))
+
+  ;; Empty batch or scalar JSON -> -32600, id = json-null; non-empty array -> batch with per-item errors
+  (let ((r0 (rpc/parse-frame "[]"))
+        (r1 (rpc/parse-frame "[1, 2]"))
+        (r2 (rpc/parse-frame "\"hello\""))
+        (r3 (rpc/parse-frame "42")))
+    (assert-false "empty batch fail" (car r0))
+    (assert-equal "empty batch code" -32600 (get (cdr r0) "code"))
+    (assert-true "batch of scalars parses as batch" (car r1))
+    (assert-equal "batch kind" 'batch (get (cdr r1) "kind"))
+    (let ((items (get (cdr r1) "items")))
+      (assert-equal "batch item count" 2 (len items))
+      (assert-false "batch item 0 invalid" (car (at items 0)))
+      (assert-equal "batch item 0 code" -32600 (get (cdr (at items 0)) "code"))
+      (assert-false "batch item 1 invalid" (car (at items 1)))
+      (assert-equal "batch item 1 code" -32600 (get (cdr (at items 1)) "code")))
+    (assert-false "str fail" (car r2))
+    (assert-equal "str code" -32600 (get (cdr r2) "code"))
+    (assert-false "int fail" (car r3))
+    (assert-equal "int code" -32600 (get (cdr r3) "code")))
+
+  ;; Wrong or missing jsonrpc version -> -32600, preserving safe id
+  (let ((r-v1 (rpc/parse-frame "{\"jsonrpc\":\"1.0\",\"id\":12,\"method\":\"ping\"}"))
+        (r-no (rpc/parse-frame "{\"id\":\"k1\",\"method\":\"ping\"}")))
+    (assert-false "v1.0 fail" (car r-v1))
+    (assert-equal "v1.0 code" -32600 (get (cdr r-v1) "code"))
+    (assert-equal "v1.0 preserves safe id" 12 (get (cdr r-v1) "id"))
+    (assert-false "missing version fail" (car r-no))
+    (assert-equal "missing version code" -32600 (get (cdr r-no) "code"))
+    (assert-equal "missing version preserves safe id" "k1" (get (cdr r-no) "id")))
+
+  ;; Missing or non-string method -> -32600; empty method string "" is valid per JSON-RPC 2.0
+  (let ((r-miss (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":3}"))
+        (r-num (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":123}"))
+        (r-empty (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"\"}")))
+    (assert-false "missing method fail" (car r-miss))
+    (assert-equal "missing method code" -32600 (get (cdr r-miss) "code"))
+    (assert-equal "missing method safe id" 3 (get (cdr r-miss) "id"))
+    (assert-false "non-string method fail" (car r-num))
+    (assert-equal "non-string method code" -32600 (get (cdr r-num) "code"))
+    (assert-equal "non-string method safe id" 4 (get (cdr r-num) "id"))
+    (assert-true "empty method ok" (car r-empty))
+    (assert-equal "empty method val" "" (get (cdr r-empty) "method"))
+    (assert-equal "empty method id" 5 (get (cdr r-empty) "id")))
+
+  ;; Invalid id types: bool true/false, array, object -> -32600 with safe id = json-null; float id accepted
+  (let ((r-bool-t (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}"))
+        (r-bool-f (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":false,\"method\":\"ping\"}"))
+        (r-arr (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}"))
+        (r-obj (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"method\":\"ping\"}"))
+        (r-flt (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}")))
+    (assert-false "id true fail" (car r-bool-t))
+    (assert-equal "id true code" -32600 (get (cdr r-bool-t) "code"))
+    (assert-true "id true safe-id null" (json/json-null-p (get (cdr r-bool-t) "id")))
+    (assert-false "id false fail" (car r-bool-f))
+    (assert-equal "id false code" -32600 (get (cdr r-bool-f) "code"))
+    (assert-false "id arr fail" (car r-arr))
+    (assert-equal "id arr code" -32600 (get (cdr r-arr) "code"))
+    (assert-false "id obj fail" (car r-obj))
+    (assert-equal "id obj code" -32600 (get (cdr r-obj) "code"))
+    (assert-true "id float ok" (car r-flt))
+    (assert-equal "id float val" 1.5 (get (cdr r-flt) "id")))
+
+  ;; Invalid params (primitive instead of object/array) -> -32600
+  (let ((r-p (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x\",\"params\":\"bad\"}")))
+    (assert-false "primitive params fail" (car r-p))
+    (assert-equal "primitive params code" -32600 (get (cdr r-p) "code"))
+    (assert-equal "primitive params safe id" 9 (get (cdr r-p) "id")))
+
+  ;; Invalid response shapes: missing id, both result & error, malformed error, method+result
+  (let ((r-noid (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"result\":1}"))
+        (r-both (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":-1,\"message\":\"x\"}}"))
+        (r-baderr (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"nope\",\"message\":\"x\"}}"))
+        (r-mixed (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"result\":1}")))
+    (assert-false "resp no id fail" (car r-noid))
+    (assert-equal "resp no id code" -32600 (get (cdr r-noid) "code"))
+    (assert-false "resp both fail" (car r-both))
+    (assert-equal "resp both code" -32600 (get (cdr r-both) "code"))
+    (assert-false "resp bad err fail" (car r-baderr))
+    (assert-equal "resp bad err code" -32600 (get (cdr r-baderr) "code"))
+    (assert-false "mixed req+resp fail" (car r-mixed))
+    (assert-equal "mixed req+resp code" -32600 (get (cdr r-mixed) "code"))))
+
+;; ---------------------------------------------------------------------------
+;; Runner entry point
+;; ---------------------------------------------------------------------------
+
+;; Executes all sse and jsonrpc test suites and returns the standard pass marker.
+(def run-all-tests ()
+  (progn
+    (test-sse-parse-chunk-line)
+    (test-sse-parse-events)
+    (test-sse-openai-utf8-content)
+    (test-sse-openai-tool-calls)
+    (test-sse-openai-errors)
+    (test-sse-incremental-parity)
+    (test-sse-bom-parity)
+    (test-sse-post-done-noop)
+    (test-jsonrpc-error-codes)
+    (test-jsonrpc-valid-id-p)
+    (test-jsonrpc-roundtrips)
+    (test-jsonrpc-protocol-errors)
+    "ALL_TESTS_PASSED"))
+
+;; Entry point invoked by the library package test runner.
+(def main ()
+  (run-all-tests))

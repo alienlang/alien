@@ -5,8 +5,8 @@
   zero custom axioms) mirroring the Layer-0 kernel primitives in:
     - `tests/alien_s_os_selftest.aln` (Typed Alien-S bitmap frame allocator, 64-bit PTE codec,
       ObjectTable/CapSlot capability attenuation and O(1) epoch revocation, power-of-2 IPC ring)
-    - `lib/exp/os_ref.aln`, `lib/exp/os_ref_ipc.aln`, `lib/exp/os_ref_life.aln`,
-      `lib/exp/os_sys.aln` (8-bit rights mask, linear frame transfer with ERR_MOVED tombstones,
+    - `lib/os_ref.aln`, `lib/os_ref_ipc.aln`, `lib/os_ref_life.aln`,
+      `lib/os_sys.aln` (8-bit rights mask, linear frame transfer with ERR_MOVED tombstones,
       domain crash/kill cleanup and isolation)
 
   Subsystems modeled here and proved across modular files:
@@ -40,7 +40,7 @@ abbrev CapWord := BitVec 64
 abbrev PteWord := BitVec 64
 abbrev Pfn     := BitVec 40
 
-/-- Read right (bit 0), matching `os-right-r` in `lib/exp/os_sys.aln`. -/
+/-- Read right (bit 0), matching `os-right-r` in `lib/os_sys.aln`. -/
 def RIGHT_R : Rights := 1#8
 /-- Write right (bit 1), matching `os-right-w`. -/
 def RIGHT_W : Rights := 2#8

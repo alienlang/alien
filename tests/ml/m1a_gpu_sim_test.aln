@@ -1,16 +1,16 @@
-;;; tests/ml/m1a_gpu_sim_test.aln -- M1a hard-gate test suite for exp.ml.{gpu_ir,gpu_fe,gpu_verify,simt_sim,kernels}
+;;; tests/ml/m1a_gpu_sim_test.aln -- M1a hard-gate test suite for ml.{gpu_ir,gpu_fe,gpu_verify,simt_sim,kernels}
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m1a_gpu_sim_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.kernels :as kern)
+(import str :as strx)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.kernels :as kern)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and fixture decoding helpers

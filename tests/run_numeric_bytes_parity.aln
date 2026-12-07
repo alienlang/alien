@@ -2,7 +2,7 @@
 ;;; Compare native execution, source evaluation, and both emitted AIR levels against regression oracles.
 ;;; From the repo root: PATH="$PWD/build:$PATH" ./tests/run_numeric_bytes_parity.aln
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Successful cases use one shared value oracle; error cases name the AIR trap kinds (H and L).
 (def fixtures ()

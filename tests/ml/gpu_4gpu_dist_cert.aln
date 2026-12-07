@@ -19,19 +19,19 @@
 ;;; Prints GATE_S17_4X_A100_DIST_CERTIFIED on success; prints [SKIP] and exits 0 without 4 GPUs
 ;;; unless --require-gpu is given.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.philox :as ph)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.dist :as dist)
-(import exp.ml.mixed_precision :as mp)
-(import exp.ml.dist_4gpu :as d4)
+(import str :as s)
+(import sh :as sh)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.philox :as ph)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.dist :as dist)
+(import ml.mixed_precision :as mp)
+(import ml.dist_4gpu :as d4)
 
 ;; ---------------------------------------------------------------------------
 ;; Small helpers

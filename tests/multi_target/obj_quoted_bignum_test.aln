@@ -7,7 +7,7 @@
 ;;;   image) in a 70-function program (par-fused codegen); linked executables must print what the static ELF prints.
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/obj_quoted_bignum_test.aln
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
 (def- qb-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io

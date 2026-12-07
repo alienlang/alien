@@ -4,10 +4,10 @@
 ;;; with exact checksum parity verified against DuckDB 1.4.5, ClickHouse 4.5.1, Polars 1.36.1, DataFusion 50.1.0.
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.aql :as aql)
-(import exp.dw.aql_exec_par :as spar)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.aql :as aql)
+(import dw.aql_exec_par :as spar)
 
 (def- li-schema () -> s/DwSchema
   (match (s/dw-make-schema "lineitem"

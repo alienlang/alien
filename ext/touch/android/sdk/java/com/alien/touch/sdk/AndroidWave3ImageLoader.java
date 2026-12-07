@@ -29,7 +29,7 @@ import java.util.concurrent.ThreadFactory;
 /**
  * Android SDK Wave 3 bounded off-Looper image loader backing AndroidViewBackend.
  *
- * Enforces every bound from docs/EXP-TOUCH-WAVE3.md section A.5.1:
+ * Enforces every bound from docs/TOUCH-WAVE3.md section A.5.1:
  * <ul>
  *   <li>2 background worker threads, 64-entry / 16 MiB RGBA8 LRU cache,
  *       8 MiB encoded reservation cap, 4 MiB per-request encoded byte cap.</li>

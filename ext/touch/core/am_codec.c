@@ -1,6 +1,6 @@
 /*
  * ext/touch/core/am_codec.c -- Byte-exact little-endian wire codecs for
- * AlienTouch (exp.touch): AMEV v1 decode/encode, AMEF v1 writer, AMMQ /
+ * AlienTouch (touch): AMEV v1 decode/encode, AMEF v1 writer, AMMQ /
  * AMMR v1 headers, AMBP v1 writer + strict reader, AMSD schema validation,
  * bounded State conformance, and AMST v1 encode / decode.
  *
@@ -19,7 +19,7 @@ static bool amev_kind_has_str(uint8_t kind) {
            kind == AM_EV_DEEP_LINK || kind == AM_EV_NATIVE_EVENT;
 }
 
-/* Wave 3 per-kind field thresholds (docs/EXP-TOUCH-WAVE3.md §A.4). Kept
+/* Wave 3 per-kind field thresholds (docs/TOUCH-WAVE3.md §A.4). Kept
  * file-local so the admission rule can only move through the single
  * am_amev_decode_profile authority in this file. */
 #define AM_WAVE3_SWIPE_MIN_Q4      768       /* 48 pt @ q4 */

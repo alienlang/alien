@@ -1,8 +1,8 @@
 ;;; Pure workload core with an I/O shell for the multi-language harness.
-(import exp.dns :as dns)
-(import exp.asn1 :as asn)
-(import exp.archive :as arc)
-(import exp.http1 :as h)
+(import dns :as dns)
+(import asn1 :as asn)
+(import archive :as arc)
+(import http1 :as h)
 (import result :as r)
 
 ;; Fail the benchmark on an unexpected Result instead of dropping the record.

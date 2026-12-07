@@ -1,23 +1,23 @@
 ;;; tests/ml/m13_bp_bug18_recsys_test.aln -- BP-Bug18 ML/RecSys !dyn capability-isolation regressions:
-;;;   1. exp.ml.llm_pretrain_4gpu: pt-comm-only! called (funcall (nth 2 it) 0) on tagged host-op lists
+;;;   1. ml.llm_pretrain_4gpu: pt-comm-only! called (funcall (nth 2 it) 0) on tagged host-op lists
 ;;;      instead of (run-host-op! e (nth 2 it) 0), breaking !dyn isolation (and crashing at runtime) for
 ;;;      llm_pretrain_4gpu, cp_train_8gpu, elastic_ft_8gpu, ep8_moe_train, fsdp2_8gpu, and pp_1f1b_8gpu.
-;;;   2. exp.ml.cuda_checkpoint: CheckpointLayer / realize-activation! / checkpoint-forward! /
+;;;   2. ml.cuda_checkpoint: CheckpointLayer / realize-activation! / checkpoint-forward! /
 ;;;      checkpoint-backward! / checkpoint-sequential are now effect-polymorphic (CheckpointLayerOf !e).
-;;;   3. exp.ml.qwen3_tts_serve: tts-prompt-rows eliminated its local closure + funcall g (also fixing
-;;;      exp.ml.qwen3_omni_serve and exp.ml.qwen3_omni_talker).
-;;;   4. exp.ml.qwen3_omni_talker: pf-layer! eliminated its local closure + 30+ funcall b calls.
-;;;   5. exp.ml.spec_decode: ModelStepper / spec-decode-generate are now effect-polymorphic
+;;;   3. ml.qwen3_tts_serve: tts-prompt-rows eliminated its local closure + funcall g (also fixing
+;;;      ml.qwen3_omni_serve and ml.qwen3_omni_talker).
+;;;   4. ml.qwen3_omni_talker: pf-layer! eliminated its local closure + 30+ funcall b calls.
+;;;   5. ml.spec_decode: ModelStepper / spec-decode-generate are now effect-polymorphic
 ;;;      (ModelStepperOf !e), preserving pure ModelStepper under --caps none while accepting effectful steppers.
 ;;;
 ;;; Run from the repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_bp_bug18_recsys_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.sampling :as samp)
-(import exp.ml.spec_decode :as spec)
-(import exp.ml.qwen3_tts_serve :as tts)
+(import sh :as sh)
+(import str :as s)
+(import ml.sampling :as samp)
+(import ml.spec_decode :as spec)
+(import ml.qwen3_tts_serve :as tts)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -73,7 +73,7 @@
            (fx= (spec/specdecoderesult-rounds res-e) (spec/specdecoderesult-rounds res-p)))
     (check "effectful spec-decode matches pure finish reason"
            (eq (spec/specdecoderesult-finish-reason res-e) (spec/specdecoderesult-finish-reason res-p)))
-    (apply-io (lambda (msg) (print msg)) "[PASS] exp.ml.spec_decode ModelStepperOf !dyn isolation")
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.spec_decode ModelStepperOf !dyn isolation")
     t))
 
 ;; Bug 3: qwen3_tts_serve tts-prompt-rows produces exact text and codec rows under !dyn isolation.
@@ -90,7 +90,7 @@
            (equal (car r-en) (list 10 11 12 7 7 7 7 7 5 20 21 6 7)))
     (check "tts-prompt-rows english codec row"
            (equal (cdr r-en) (list -1 -1 -1 1003 1005 1020 1006 1010 1000 1000 1000 1000 1001)))
-    (apply-io (lambda (msg) (print msg)) "[PASS] exp.ml.qwen3_tts_serve tts-prompt-rows !dyn isolation")
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.qwen3_tts_serve tts-prompt-rows !dyn isolation")
     t))
 
 ;; Source line that makes a probe program !dyn-isolated and prints the probe marker.
@@ -100,8 +100,8 @@
 
 ;; Probe passing effectful callbacks through cuda_checkpoint APIs under !dyn isolation.
 (def- cuda-checkpoint-callbacks-src () -> str
-  (cat "(import exp.ml.cuda_checkpoint :as ck)\n"
-       "(import exp.ml.tensor :as ten)\n"
+  (cat "(import ml.cuda_checkpoint :as ck)\n"
+       "(import ml.tensor :as ten)\n"
        "(def- run-ckpt (sess x p) (!io !fs !net !try)\n"
        "  (let ((layer (ck/checkpoint-layer (lambda ((w any) (a ten/Tensor)) -> ten/Tensor\n"
        "                                      (progn (print \"fwd\") a)) p)))\n"
@@ -113,8 +113,8 @@
 
 ;; Probe verifying pure ModelStepper stays --caps none compatible.
 (def- spec-decode-pure-caps-src () -> str
-  (cat "(import exp.ml.sampling :as samp)\n"
-       "(import exp.ml.spec_decode :as spec)\n"
+  (cat "(import ml.sampling :as samp)\n"
+       "(import ml.spec_decode :as spec)\n"
        "(def- step-fn ((st any) (toks (list i64)) (_p (list i64))) -> (pair sym any)\n"
        "  (cons 'ok (cons st (list (list 0.1 2.0)))))\n"
        "(def- trunc-fn ((st any) (_k i64)) -> (pair sym any) (cons 'ok st))\n"
@@ -126,7 +126,7 @@
 
 ;; Probe importing module m into a !dyn-isolated program.
 (def- import-src ((m str)) -> str
-  (cat "(import exp.ml." m " :as mm)\n" (probe-main)))
+  (cat "(import ml." m " :as mm)\n" (probe-main)))
 
 ;; Builds one probe compile+run job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
 (def- probe-job ((id str) (path str) (extra (list str))) -> any
@@ -145,7 +145,7 @@
     (let ((p (sh/path-join tmp (cat "import_" (car mods) ".aln"))))
       (sh/write-atomic p (import-src (car mods)) 384)
       (probe-jobs tmp (cdr mods)
-                  (cons (probe-job (cat "import exp.ml." (car mods) " --no-shake") p (list "--no-shake"))
+                  (cons (probe-job (cat "import ml." (car mods) " --no-shake") p (list "--no-shake"))
                         acc)))))
 
 ;; Prints each line of lines with the prefix.

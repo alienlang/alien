@@ -1,0 +1,356 @@
+;;; tsdb review regressions: one check per adversarial-review finding against branch commit edcdd336d, each
+;;; run under xa-try so a raise fails only its own check. C1 evaluation-step cap and direct eval-steps
+;;; arguments, C2 chunks and snapshots past the 64 MiB ceiling of cat and f64-vec-bits at vec-cap, C3 rollup
+;;; buckets at INT64_MIN, C4 step counts whose span exceeds the fixnum range, H1 dot-all regex matchers,
+;;; H2 nanosecond rate precision and coinciding timestamps, H3 quantiles at exact ranks, of infinities and for
+;;; out-of-range q, M1 standard deviation and z-scores near the f64 range limits, M2 the chunk limit on every
+;;; write path, M3 out-of-range engine options, and L1 constant-time appends to a long head.
+;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/tsdb_regress_test.aln
+;;;        --run main [check-name]   (no name: every check)
+(import tsdb :as db)
+(import tsdb_gorilla :as g)
+(import tsdb_index :as ix)
+(import tsdb_query :as q)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; NaN, +Inf and -Inf.
+(def- nan () -> f64 (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0)))
+(def- inf () -> f64 (f64/ 1.0 0.0))
+
+;; True when x is finite.
+(def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+;; True when a and b are the same f64 (bit for bit for numbers, NaN-ness for NaN).
+(def- same ((a f64) (b f64)) -> bool
+  (if (f64= a a)
+    (bind ((h1 i64) (l1 i64) (k1 i64)) (g/f64-split (g/pow-table) a 1074)
+      (bind ((h2 i64) (l2 i64) (k2 i64)) (g/f64-split (g/pow-table) b 1074) (and (fx= h1 h2) (fx= l1 l2))))
+    (not (f64= b b))))
+
+;; A store with one series named name holding samples (ts, vs), under options o, or nil.
+(def- store ((o db/TsdbOptions) (name str) (ts (list int)) (vs (list f64))) -> (? db/Tsdb)
+  (match (db/tsdb-ingest-series (db/tsdb-new-with o) (list (cons "__name__" name)) (i64-vec-from-list ts) (f64-vec-from-list vs))
+    ((r/Ok d) d)
+    (_ nil)))
+
+;; True when a query result is an Err whose message contains text.
+(def- err-has ((x (r/Result (list db/SeriesData) str)) (text str)) -> bool
+  (match x ((r/Err e) (fx>= (string-find e text 0) 0)) (_ nil)))
+
+;; The samples of the only series of a query result, or nil.
+(def- only ((x (r/Result (list db/SeriesData) str))) -> (? g/Samples)
+  (match x ((r/Ok ds) (if (and (pairp ds) (null (cdr ds))) (db/seriesdata-samples (car ds)) nil)) (_ nil)))
+
+;; One evaluation of q/eval-steps as (ok-flag . samples): the single place that depends on its signature.
+(def- run-steps ((sm g/Samples) (start int) (end int) (step int) (win int) (kind i64)) -> (pair bool g/Samples)
+  (match (q/eval-steps sm start end step win kind)
+    ((r/Ok x) (cons t x))
+    ((r/Err e) (cons nil (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0))))))
+
+;; Samples from parallel lists.
+(def- sm-of ((ts (list int)) (vs (list f64))) -> g/Samples
+  (g/make-samples (i64-vec-from-list ts) (f64-vec-from-list vs)))
+
+;; k copies of s concatenated through a builder.
+(def- rep-str ((sb !strbuf) (s str) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str (strbuf-push-str! sb s) s (fx- k 1))))
+
+;; Appends k zero words to sb.
+(def- zero-words ((sb !strbuf) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (zero-words (strbuf-push-u64! sb 0) (fx- k 1))))
+
+;; True when x is within a relative 1e-12 of y.
+(def- near ((x f64) (y f64)) -> bool
+  (let ((d (f64- x y)) (m (if (f64< y 0.0) (f64- 0.0 y) y)))
+    (and (f64< d (f64* m 1.0e-12)) (f64> d (f64* m -1.0e-12)))))
+
+;; ---------------------------------------------------------------------------
+;; C1: evaluation-step amplification
+;; ---------------------------------------------------------------------------
+
+;; rate, increase and irate refuse 10^12 steps at once; max-steps - 1 steps are evaluated; 1M + 1 are refused.
+(def- c1-step-cap () -> bool
+  (let ((d (store (db/default-options) "b" (list 10 20) (list 1.0 2.0))))
+    (and (not (null d))
+         (err-has (db/tsdb-rate d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (err-has (db/tsdb-increase d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (err-has (db/tsdb-irate d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (err-has (db/tsdb-rate d nil 0 1048576 1 1000) "too many evaluation steps")
+         (match (db/tsdb-rate d nil 0 1048575 1 1000) ((r/Ok ds) (fx= (length ds) 1)) (_ nil)))))
+
+;; Direct eval-steps calls: a zero or negative step is refused (it divided by zero or never terminated), an
+;; inverted range or a series of fewer than two samples is empty without allocating the steps.
+(def- c1-eval-direct () -> bool
+  (let ((sm (sm-of (list 10 20 30) (list 1.0 2.0 3.0))) (one (sm-of (list 10) (list 1.0))))
+    (and (not (car (run-steps sm 0 100 0 10 0))) (not (car (run-steps sm 0 100 -5 10 1)))
+         (let ((x (run-steps sm 100 0 10 10 0))) (and (car x) (fx= (q/samples-len (cdr x)) 0)))
+         (let ((x (run-steps one 0 1048575 1 10 2))) (and (car x) (fx= (q/samples-len (cdr x)) 0)))
+         (let ((x (run-steps sm 0 40 10 25 0))) (and (car x) (fx= (q/samples-len (cdr x)) 3))))))
+
+;; ---------------------------------------------------------------------------
+;; C2: inputs past the 64 MiB ceiling of cat
+;; ---------------------------------------------------------------------------
+
+;; A 65 MiB chunk (within the 256 MiB byte limit) decodes to a clean Err on both APIs instead of raising.
+(def- c2-big-chunk () -> bool
+  (let ((c (zero-words (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 68157464) "TSG1") 1000) 0) 0) 8519680)))
+    (and (fx> (len c) 67108864)
+         (match (g/gorilla-decode c (g/default-limits)) ((r/Err e) (fx>= (string-find e "trailing" 0) 0)) (_ nil))
+         (match (g/gorilla-decode-bits c (g/default-limits)) ((r/Err e) (fx>= (string-find e "trailing" 0) 0)) (_ nil)))))
+
+;; 60 labels of 4,000 bytes for series i.
+(def- wide-labels ((i i64) (k i64) (v str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= k 60) (cons (cons "__name__" (cat "s" (str i))) acc)
+    (wide-labels i (fx+ k 1) v (cons (cons (cat "l" (str k)) v) acc))))
+
+;; Appends one sample to each of series i..n-1.
+(def- wide-store ((d db/Tsdb) (i i64) (n i64) (v str)) -> (? db/Tsdb)
+  (if (fx>= i n) d
+    (match (db/tsdb-append d (wide-labels i 0 v nil) 1 1.0) ((r/Ok d2) (wide-store d2 (fx+ i 1) n v)) (_ nil))))
+
+;; A valid 72 MB snapshot (300 series of 240 KB of labels) encodes and decodes back; a smaller byte limit is
+;; reported as an Err before anything is written.
+(def- c2-big-snapshot () -> bool
+  (let ((d (wide-store (db/tsdb-new) 0 300 (rep-str (strbuf-new 4000) "v" 4000))))
+    (and (not (null d))
+         (match (db/tsdb-encode d)
+           ((r/Ok snap) (and (fx> (len snap) 67108864)
+                             (match (db/tsdb-decode snap (db/default-options)) ((r/Ok d2) (fx= (db/tsdb-series-count d2) 300)) (_ nil))))
+           (_ nil))
+         (let ((small (db/make-tsdboptions 512 7200000 (g/make-tsdblimits 16777216 67108864 1048576 1048576 64 4096 1000000) 0)))
+           (match (db/tsdb-append (db/tsdb-new-with small) (wide-labels 0 0 "x" nil) 1 1.0)
+             ((r/Ok d1) (let ((d2 (wide-store d1 1 300 (rep-str (strbuf-new 4000) "v" 4000))))
+                          (and (not (null d2)) (match (db/tsdb-encode d2) ((r/Err e) (fx>= (string-find e "byte limit" 0) 0)) (_ nil)))))
+             (_ nil))))))
+
+;; f64-vec-bits at exactly vec-cap lanes (the result is 256 MiB, the builder ceiling).
+(def- c2-vec-bits () -> bool
+  (let ((b (g/f64-vec-bits (f64-vec-make (g/vec-cap) 0.0))))
+    (fx= (len b) (fx* 8 (g/vec-cap)))))
+
+;; ---------------------------------------------------------------------------
+;; C3: rollup buckets at INT64_MIN
+;; ---------------------------------------------------------------------------
+
+;; Buckets that begin before INT64_MIN report INT64_MIN as their start and keep the exact alignment of the
+;; following buckets (the first 60,000-unit bucket of INT64_MIN ends at INT64_MIN + 55,808).
+(def- c3-int64-min () -> bool
+  (let* ((m -9223372036854775808) (b2 (+ (- m (mod m 60000)) 60000))
+         (d (store (db/default-options) "min_ts" (list m (+ m 1) (+ m 56000)) (list 42.0 44.0 7.0)))
+         (sm (if (null d) nil (only (db/tsdb-downsample d nil m 0 60000 'avg)))))
+    (and (not (null sm)) (= b2 (+ m 55808))
+         (fx= (q/samples-len sm) 2) (= (i64-vec-ref (g/samples-ts sm) 0) m) (= (i64-vec-ref (g/samples-ts sm) 1) b2)
+         (same (f64-vec-ref (g/samples-vals sm) 0) 43.0) (same (f64-vec-ref (g/samples-vals sm) 1) 7.0)
+         (let ((bs (q/bucket-bounds (sm-of (list m) (list 1.0)) 60000))) (and (fx= (length bs) 1) (= (car (car bs)) m))))))
+
+;; ---------------------------------------------------------------------------
+;; C4: step spans beyond the fixnum range
+;; ---------------------------------------------------------------------------
+
+;; Seven steps from -6e17 to 6e17 (a span of 1.2e18 > 2^60) evaluate; the step at 0 sees both samples.
+(def- c4-wide-span () -> bool
+  (let* ((d (store (db/default-options) "m" (list -500 -100) (list 1.0 2.0)))
+         (sm (if (null d) nil (only (db/tsdb-rate d nil -600000000000000000 600000000000000000 200000000000000000 1000)))))
+    (and (not (null sm)) (fx= (q/samples-len sm) 1) (= (i64-vec-ref (g/samples-ts sm) 0) 0)
+         (let ((x (run-steps (sm-of (list -500 -100) (list 1.0 2.0)) -600000000000000000 600000000000000000 200000000000000000 1000 1)))
+           (and (car x) (fx= (q/samples-len (cdr x)) 1))))))
+
+;; ---------------------------------------------------------------------------
+;; H1: dot-all regex matchers
+;; ---------------------------------------------------------------------------
+
+;; Matchers parsed from s.
+(def- sel ((s str)) -> (list ix/Matcher)
+  (match (ix/parse-selector s) ((r/Ok ms) ms) (_ nil)))
+
+;; =~ and !~ are complements on a label value holding a newline, and agree with the prefix rewrite.
+(def- h1-dotall () -> bool
+  (let ((xs (match (ix/labels-canonical (list (cons "__name__" "up") (cons "host" "web-\n1")) 64 4096) ((r/Ok l) l) (_ nil))))
+    (and (pairp xs)
+         (ix/matchers-match-p (sel "up{host=~\"web-.*\"}") xs) (not (ix/matchers-match-p (sel "up{host!~\"web-.*\"}") xs))
+         (ix/matchers-match-p (sel "up{host=~\"(web-).*\"}") xs) (not (ix/matchers-match-p (sel "up{host!~\"(web-).*\"}") xs))
+         (ix/matchers-match-p (sel "up{host=~\"web-.1\"}") xs) (not (ix/matchers-match-p (sel "up{host!~\"web-.1\"}") xs))
+         (match (ix/parse-selector "up{host=~\"a)(b\"}") ((r/Err _) t) (_ nil)))))
+
+;; ---------------------------------------------------------------------------
+;; H2: rate precision
+;; ---------------------------------------------------------------------------
+
+;; Nanosecond timestamps 50 ns apart give the exact Prometheus rate (2.0 per second here), and coinciding
+;; window timestamps give no rate or increase value.
+(def- h2-precision () -> bool
+  (let* ((ps (list (cons "__name__" "req")))
+         (d1 (match (db/tsdb-append (db/tsdb-new) ps 1700000000000000000 10.0) ((r/Ok x) x) (_ (db/tsdb-new))))
+         (d2 (match (db/tsdb-append d1 ps 1700000000000000050 20.0) ((r/Ok x) x) (_ d1)))
+         (dup (sm-of (list 100 100) (list 10.0 20.0)))
+         (sm (only (db/tsdb-rate d2 nil 1700000000000000050 1700000000000000050 1000 10000))))
+    (and (not (null sm)) (fx= (q/samples-len sm) 1) (same (f64-vec-ref (g/samples-vals sm) 0) (expected-rate))
+         (bind ((ok bool) (v f64)) (q/rate-at dup 100 1000) (not ok))
+         (bind ((ok bool) (v f64)) (q/increase-at dup 100 1000) (not ok))
+         (bind ((ok bool) (v f64)) (q/irate-at dup 100 1000) (not ok)))))
+
+;; The Prometheus extrapolatedRate of h2-precision from exact integer differences: result 10, sampled 0.05 s,
+;; start gap 9.95 s cut to the 0.05 s zero point, end gap 0, window 10 s.
+(def- expected-rate () -> f64
+  (let* ((sampled (f64/ 50.0 1000.0)) (dstart (f64* sampled (f64/ 10.0 10.0))) (thr (f64* sampled 1.1))
+         (ext (f64+ (f64+ sampled (if (f64< dstart thr) dstart (f64/ sampled 2.0))) 0.0)))
+    (f64/ (f64* 10.0 (f64/ ext sampled)) (f64/ 10000.0 1000.0))))
+
+;; ---------------------------------------------------------------------------
+;; H3: quantiles
+;; ---------------------------------------------------------------------------
+
+;; Exact-rank quantiles return the ranked value (infinities included), interpolation is unchanged, and q
+;; outside [0, 1] follows PromQL (NaN, -Inf, +Inf) without raising.
+(def- h3-quantile () -> bool
+  (let ((v3 (f64-vec-from-list (list 1.0 2.0 (inf)))) (v1 (f64-vec-from-list (list (inf)))) (v2 (f64-vec-from-list (list 1.0 3.0))))
+    (and (same (q/quantile-of v3 0 3 0.5) 2.0) (same (q/quantile-of v1 0 1 0.5) (inf)) (same (q/quantile-of v1 0 1 0.99) (inf))
+         (same (q/quantile-of (f64-vec-from-list (list (f64- 0.0 (inf)))) 0 1 0.95) (f64- 0.0 (inf)))
+         (same (q/quantile-of v2 0 2 0.5) 2.0) (same (q/quantile-of v2 0 2 (nan)) (nan))
+         (same (q/quantile-of v2 0 2 -0.5) (f64- 0.0 (inf))) (same (q/quantile-of v2 0 2 2.0) (inf))
+         (same (q/quantile-of (f64-vec-from-list (list -0.0 5.0 9.0)) 0 3 0.0) -0.0)
+         (let* ((d (store (db/default-options) "q" (list 1 2 3 100000 160000) (list 1.0 2.0 (inf) (inf) 4.0)))
+                (sm (if (null d) nil (only (db/tsdb-downsample d nil 0 200000 60000 'p50)))))
+           (and (not (null sm)) (fx= (q/samples-len sm) 3) (same (f64-vec-ref (g/samples-vals sm) 0) 2.0)
+                (same (f64-vec-ref (g/samples-vals sm) 1) (inf)) (same (f64-vec-ref (g/samples-vals sm) 2) 4.0))))))
+
+;; ---------------------------------------------------------------------------
+;; M1: standard deviation range
+;; ---------------------------------------------------------------------------
+
+;; The rolling standard deviation of 1e200-scale values is finite and exact, a 17-sigma jump is flagged, the
+;; deviation of 1e-200-scale values does not underflow to 0, and means near the f64 maximum do not overflow.
+(def- m1-variance () -> bool
+  (let ((big (db/make-seriesdata nil (sm-of (list 1 2 3) (list 1.0e200 2.0e200 1.0e201))))
+        (tiny (db/make-seriesdata nil (sm-of (list 1 2) (list 1.0e-200 3.0e-200))))
+        (huge (db/make-seriesdata nil (sm-of (list 1 2 3) (list 1.0e308 1.0e308 1.0e308)))))
+    (and (match (db/tsdb-roll-stddev big 2)
+           ((r/Ok e) (let ((vs (g/samples-vals (db/seriesdata-samples e)))) (and (near (f64-vec-ref vs 0) 5.0e199) (near (f64-vec-ref vs 1) 4.0e200))))
+           (_ nil))
+         (match (db/tsdb-zscore-anomalies big 2 3.0) ((r/Ok an) (and (fx= (length an) 1) (= (q/anomaly-ts (car an)) 3))) (_ nil))
+         (match (db/tsdb-roll-stddev tiny 2) ((r/Ok e) (near (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.0e-200)) (_ nil))
+         (match (db/tsdb-roll-stddev huge 2) ((r/Ok e) (same (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 0.0)) (_ nil))
+         (match (db/tsdb-roll-stddev (db/make-seriesdata nil (sm-of (list 1 2) (list 1.0e308 -1.0e308))) 2)
+           ((r/Ok e) (same (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.0e308))
+           (_ nil)))))
+
+;; ---------------------------------------------------------------------------
+;; M2: the chunk limit on every write path
+;; ---------------------------------------------------------------------------
+
+;; Options with chunk-samples cs and a two-chunk limit.
+(def- two-chunks ((cs i64)) -> db/TsdbOptions
+  (db/make-tsdboptions cs 1000 (g/make-tsdblimits 100 100 2 10 64 4096 1048576) 0))
+
+;; Appends samples t0, t0 + 1, ... t0 + k - 1 to series name; the last result.
+(def- appends ((d db/Tsdb) (name str) (tv i64) (k i64)) -> (r/Result db/Tsdb str)
+  (if (fx= k 0) (r/Ok d)
+    (match (db/tsdb-append d (list (cons "__name__" name)) tv 1.0) ((r/Ok d2) (appends d2 name (fx+ tv 1) (fx- k 1))) ((r/Err e) (r/Err e)))))
+
+;; True when x is an Err about the chunk limit.
+(def- chunk-err ((x (r/Result db/Tsdb str))) -> bool
+  (match x ((r/Err e) (fx>= (string-find e "chunk limit" 0) 0)) (_ nil)))
+
+;; Appends one sample at each timestamp of ts to series name; the last result.
+(def- appends-at ((d db/Tsdb) (name str) (ts (list int))) -> (r/Result db/Tsdb str)
+  (if (null ts) (r/Ok d)
+    (match (db/tsdb-append d (list (cons "__name__" name)) (car ts) 1.0) ((r/Ok d2) (appends-at d2 name (cdr ts))) ((r/Err e) (r/Err e)))))
+
+;; Bulk ingest, single appends (full-head cuts and partition cuts) and flush all refuse a third chunk, and
+;; every store that is accepted round-trips through a snapshot under the same options.
+(def- m2-max-chunks () -> bool
+  (let ((o (two-chunks 1)) (o10 (two-chunks 10)))
+    (and (chunk-err (db/tsdb-ingest-series (db/tsdb-new-with o) (list (cons "__name__" "c")) (i64-vec-from-list (list 1 2 3 4 5))
+                                           (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0))))
+         (chunk-err (appends (db/tsdb-new-with o) "c" 1 3))
+         (match (appends (db/tsdb-new-with o) "c" 1 2) ((r/Ok d) (round-trips d o)) (_ nil))
+         (chunk-err (appends (db/tsdb-new-with o10) "c" 0 30))
+         (match (appends (db/tsdb-new-with o10) "c" 0 20) ((r/Ok d) (round-trips d o10)) (_ nil))
+         (match (appends (db/tsdb-new-with o10) "c" 0 29) ((r/Ok d) (and (chunk-err (db/tsdb-flush d)) (not (round-trips d o10)))) (_ nil))
+         (chunk-err (appends-at (db/tsdb-new-with o10) "c" (list 0 1000 2000 3000)))
+         (match (appends-at (db/tsdb-new-with o10) "c" (list 0 1000)) ((r/Ok d) (round-trips d o10)) (_ nil))
+         (match (appends (db/tsdb-new-with o10) "a" 1 3)
+           ((r/Ok d1) (match (appends d1 "b" 1 2)
+                        ((r/Ok d2) (match (appends d2 "c" 1 1) ((r/Ok d3) (and (chunk-err (db/tsdb-flush d3)) (not (round-trips d3 o10)))) (_ nil)))
+                        (_ nil)))
+           (_ nil)))))
+
+;; True when d encodes and decodes back under options o with the same sample count.
+(def- round-trips ((d db/Tsdb) (o db/TsdbOptions)) -> bool
+  (match (db/tsdb-encode d)
+    ((r/Ok s) (match (db/tsdb-decode s o) ((r/Ok d2) (fx= (db/tsdb-sample-count d2) (db/tsdb-sample-count d))) (_ nil)))
+    (_ nil)))
+
+;; ---------------------------------------------------------------------------
+;; M3: engine options out of range
+;; ---------------------------------------------------------------------------
+
+;; A zero or negative chunk span, zero or negative chunk sizes, a chunk size of 2^60 - 1 and a negative par-min
+;; are brought into range: appends and ingests succeed and every sample reads back.
+(def- m3-options () -> bool
+  (let ((lim (g/default-limits)))
+    (and (fx= (opt-count (db/make-tsdboptions 10 0 lim 0)) 6) (fx= (opt-count (db/make-tsdboptions 10 -7 lim -3)) 6)
+         (fx= (opt-count (db/make-tsdboptions 0 100 lim 0)) 6) (fx= (opt-count (db/make-tsdboptions -4 100 lim 0)) 6)
+         (fx= (opt-count (db/make-tsdboptions 1152921504606846975 100 lim 0)) 6)
+         (= (db/tsdboptions-chunk-span (db/tsdb-options (db/tsdb-new-with (db/make-tsdboptions 10 0 lim 0)))) 1))))
+
+;; Samples readable after two appends and a 4-sample ingest crossing a partition under options o (-1 on any Err).
+(def- opt-count ((o db/TsdbOptions)) -> i64
+  (let ((ps (list (cons "__name__" "z"))))
+    (match (appends (db/tsdb-new-with o) "z" 1 2)
+      ((r/Ok d) (match (db/tsdb-ingest-series d ps (i64-vec-from-list (list 50 99 100 150)) (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+                  ((r/Ok d2) (match (db/tsdb-range d2 nil 0 1000) ((r/Ok ds) (q/samples-len (db/seriesdata-samples (car ds)))) (_ -1)))
+                  (_ -1)))
+      (_ -1))))
+
+;; ---------------------------------------------------------------------------
+;; L1: constant-time appends
+;; ---------------------------------------------------------------------------
+
+;; 200,000 appends into one open head (each one checks the partition of the oldest head sample); the driver
+;; bounds this check to 10 seconds, which walking the head on every append (quadratic time) far exceeded.
+(def- l1-head-appends () -> bool
+  (let ((o (db/make-tsdboptions 1000000 1000000000000 (g/default-limits) 0)))
+    (match (appends (db/tsdb-new-with o) "h" 1 200000) ((r/Ok x) (fx= (db/tsdb-sample-count x) 200000)) (_ nil))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Runs check f named name under xa-try: t when it returns t within its time bound (10 s for l1-head-appends);
+;; a raise, nil or overrun prints a FAIL line.
+(def- run-check ((name str) (f (fn () bool))) -> bool (!io !try)
+  (let* ((t0 (sys-time-ns)) (res (xa-try (lambda () (funcall f)))) (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (bound (if (equal name "l1-head-appends") 10000 600000)))
+    (cond
+      ((equal (at res 0) 'err) (progn (print (cat "FAIL " name ": raised " (format-sexp (at res 1)))) nil))
+      ((not (at res 1)) (progn (print (cat "FAIL " name " (" (str ms) " ms)")) nil))
+      ((fx> ms bound) (progn (print (cat "FAIL " name ": " (str ms) " ms exceeds " (str bound) " ms")) nil))
+      (t (progn (print (cat "PASS " name " (" (str ms) " ms)")) t)))))
+
+;; The checks by name.
+(def- checks () -> (list (pair str (fn () bool)))
+  (list (cons "c1-step-cap" c1-step-cap) (cons "c1-eval-direct" c1-eval-direct) (cons "c2-big-chunk" c2-big-chunk)
+        (cons "c2-big-snapshot" c2-big-snapshot) (cons "c2-vec-bits" c2-vec-bits) (cons "c3-int64-min" c3-int64-min)
+        (cons "c4-wide-span" c4-wide-span) (cons "h1-dotall" h1-dotall) (cons "h2-precision" h2-precision)
+        (cons "h3-quantile" h3-quantile) (cons "m1-variance" m1-variance) (cons "m2-max-chunks" m2-max-chunks)
+        (cons "m3-options" m3-options) (cons "l1-head-appends" l1-head-appends)))
+
+;; Runs every check (or only the one named only) and counts failures.
+(def- run-all ((cs (list (pair str (fn () bool)))) (only str) (fails i64) (ran i64)) -> (pair i64 i64) (!io !try)
+  (cond
+    ((null cs) (cons fails ran))
+    ((and (fx> (len only) 0) (not (equal only (car (car cs))))) (run-all (cdr cs) only fails ran))
+    (t (run-all (cdr cs) only (if (run-check (car (car cs)) (cdr (car cs))) fails (fx+ fails 1)) (fx+ ran 1)))))
+
+;; Entry point: "ALL_TESTS_PASSED" when every selected check passes.
+(def main () -> str (!io !try)
+  (let* ((args (cli-args)) (only (if (pairp args) (car args) "")) (res (run-all (checks) only 0 0)))
+    (cond
+      ((fx= (cdr res) 0) (cat "FAIL: no check named " only))
+      ((fx> (car res) 0) (cat "FAIL: " (str (car res)) " of " (str (cdr res)) " checks"))
+      (t "ALL_TESTS_PASSED"))))

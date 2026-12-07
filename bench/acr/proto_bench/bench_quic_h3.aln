@@ -1,7 +1,7 @@
 ;;; Live HTTP/3 over UDP loopback and a separate QUIC ACK SentTree microbenchmark.
 (import acr_quic :as q)
 (import acr_h3 :as h3)
-(import exp.str :as strings)
+(import str :as strings)
 
 ;; Carry the checked reply values and timings from concurrent request actors.
 (data Done (Replies (sum i64) (latencies (list i64)) (bytes i64)))

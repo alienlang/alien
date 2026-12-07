@@ -11,7 +11,7 @@
     tls-mldsa-verify tls-pqc-self-check)
   (import acr_tls_crypto)
   (import result :as r)
-  (import exp.crypto_mldsa :as mldsa)
+  (import crypto_mldsa :as mldsa)
 
   ;; ============================================================
   ;; 1. Record AEAD and KeyUpdate by suite

@@ -1,7 +1,7 @@
 # Universal AlienMVC: Compile-Time Multi-Platform MVC Across Web, Mobile, Native Desktop, and AlienOS
 
 > **Status:** Design Specification (Approved v4.2, Unanimous 3/3 Convergence: Opus 5.5 + GPT-6.2-Sol + Gemini-4-Neon)
-> **Related docs:** [AlienMVC Design](ALIEN-MVC-DESIGN.md) · [AlienWeb Guide](ALIEN-WEB-GUIDE.md) · [AlienDB Guide](ALIEN-DB-GUIDE.md) · [Alien-UI Design](ALIEN-UI-DESIGN.md) · [AlienTouch UI Engine](EXP-TOUCH.md) · [AlienOS Design](ALIEN-OS-DESIGN.md) · [AlienOS App API](ALIEN-OS-API.md) · [AlienBrowser Design](ALIEN-BROWSER-DESIGN.md)
+> **Related docs:** [AlienMVC Design](ALIEN-MVC-DESIGN.md) · [AlienWeb Guide](ALIEN-WEB-GUIDE.md) · [AlienDB Guide](ALIEN-DB-GUIDE.md) · [Alien-UI Design](ALIEN-UI-DESIGN.md) · [AlienTouch UI Engine](TOUCH.md) · [AlienOS Design](ALIEN-OS-DESIGN.md) · [AlienOS App API](ALIEN-OS-API.md) · [AlienBrowser Design](ALIEN-BROWSER-DESIGN.md)
 
 ---
 
@@ -11,38 +11,38 @@
 
 Alien ships four strong, independent vertical stacks on `origin/main`:
 
-1. **Web MVC (`lib/exp/mvc/*`, 18 modules + `lib/exp/web/*` + `lib/exp/db/*`)**: compile-time `defschema`, `defmodel`, `defview` (`SafeHtmlBuilder`), `defroutes`, `defcontroller`, `MvcRepo` (`DiskDb` MVCC + delta-replicated readers), `StreamBroker` (SSE `event: mvc-op` HTML DOM patches), `defjob`, and `defapp`, accompanied by 128 public abstract-model theorems in `bench/verify/mvc/AlienMvcSafety.lean` (Lean 4.36.0, `0 sorry`).
-2. **AlienTouch (iOS/Android) and Web PWA (`lib/exp/touch/*` + `ext/touch/{core,ios,android,web}/`)**: freestanding C11 UI engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`) plus AOT C11, direct ARM64, and `alien_mobile_vm.wasm` driving native UIKit/SwiftUI, Android Views/Compose, and Web/Wasm PWAs under frozen `AM_PROFILE_UI_V1 = 2`. `lib/exp/touch/mvc.aln` already shares `exp.mvc.{core,changeset,schema}` and mirrors the flat `:keyword` view macro (`deftouch-view`).
-3. **AlienOS (`lib/exp/os*.aln`, `examples/alien_os/`)**: three-layer capability-actor microkernel with `--caps none` pure `OsProg` apps receiving injected `DirCap`, `FileCap`, `TxCap`, `RxCap`, `ClockCap`, and `ConsoleCap` handles and transferring linear frames via zero-copy `os-send-move` (`ERR_MOVED`).
-4. **AlienBrowser and Compositor (`lib/exp/browser/*`, `lib/exp/web/aml.aln`)**: 20-domain capability-isolated browser on AlienOS with explicit dual-serve AML (`web-negotiate-aml` over sealed `SafeAml` plus `SafeHtml` fallback) and a pure `--caps none` validated `DisplayList` + `HitEntry` + software rasterizer (`lib/exp/browser/paint.aln` over `exp.raster` and `exp.ttf`).
+1. **Web MVC (`lib/mvc/*`, 18 modules + `lib/web/*` + `lib/db/*`)**: compile-time `defschema`, `defmodel`, `defview` (`SafeHtmlBuilder`), `defroutes`, `defcontroller`, `MvcRepo` (`DiskDb` MVCC + delta-replicated readers), `StreamBroker` (SSE `event: mvc-op` HTML DOM patches), `defjob`, and `defapp`, accompanied by 128 public abstract-model theorems in `bench/verify/mvc/AlienMvcSafety.lean` (Lean 4.36.0, `0 sorry`).
+2. **AlienTouch (iOS/Android) and Web PWA (`lib/touch/*` + `ext/touch/{core,ios,android,web}/`)**: freestanding C11 UI engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`) plus AOT C11, direct ARM64, and `alien_mobile_vm.wasm` driving native UIKit/SwiftUI, Android Views/Compose, and Web/Wasm PWAs under frozen `AM_PROFILE_UI_V1 = 2`. `lib/touch/mvc.aln` already shares `mvc.{core,changeset,schema}` and mirrors the flat `:keyword` view macro (`deftouch-view`).
+3. **AlienOS (`lib/os*.aln`, `examples/alien_os/`)**: three-layer capability-actor microkernel with `--caps none` pure `OsProg` apps receiving injected `DirCap`, `FileCap`, `TxCap`, `RxCap`, `ClockCap`, and `ConsoleCap` handles and transferring linear frames via zero-copy `os-send-move` (`ERR_MOVED`).
+4. **AlienBrowser and Compositor (`lib/browser/*`, `lib/web/aml.aln`)**: 20-domain capability-isolated browser on AlienOS with explicit dual-serve AML (`web-negotiate-aml` over sealed `SafeAml` plus `SafeHtml` fallback) and a pure `--caps none` validated `DisplayList` + `HitEntry` + software rasterizer (`lib/browser/paint.aln` over `raster` and `ttf`).
 
-Building one application spanning **Web**, **iOS/Android/Web PWA**, **Native Desktop**, and **AlienOS** currently lacks: (a) a unified capability/effect and route contract across targets, (b) an authenticated model-delta sync protocol and broker decoupled from HTML DOM patches, (c) a pure-Alien `VNode` -> `DisplayList` presenter plus native desktop C11 host, (d) an isolated multi-domain AlienOS MVC runner, and (e) a flagship multi-platform sample sharing one `defschema` and `exp.db` store across platforms.
+Building one application spanning **Web**, **iOS/Android/Web PWA**, **Native Desktop**, and **AlienOS** currently lacks: (a) a unified capability/effect and route contract across targets, (b) an authenticated model-delta sync protocol and broker decoupled from HTML DOM patches, (c) a pure-Alien `VNode` -> `DisplayList` presenter plus native desktop C11 host, (d) an isolated multi-domain AlienOS MVC runner, and (e) a flagship multi-platform sample sharing one `defschema` and `db` store across platforms.
 
 ### 1.2 Architectural Thesis: Universal Core + Target-Specialized Compile-Time Backends
 
 Universal AlienMVC draws the cross-platform seam at the **compile-time application architecture boundary**, never at a lowest-common-denominator runtime widget tree:
 
 - **Universal Pure Core (`--caps none --strict-types`, shared across Native, Server, Desktop, AlienOS, AOT AlienTouch, and `--target wasm32-web`):**
-  1. **Model & Validation (`M`)**: `defschema`, `Changeset`, strong parameters (`RawParams`/`PermittedParams`), `:expose` JSON codecs, and a single checked `exp.db.store` mutation layer (`TableSchema`, MVCC transactions, uniqueness, FK existence, and `row-ver` CAS).
+  1. **Model & Validation (`M`)**: `defschema`, `Changeset`, strong parameters (`RawParams`/`PermittedParams`), `:expose` JSON codecs, and a single checked `db.store` mutation layer (`TableSchema`, MVCC transactions, uniqueness, FK existence, and `row-ver` CAS).
   2. **Canonical Routing (`R`)**: one canonical route AST (`LitSeg`, `ParamStr`, `ParamI64`) with explicit per-target lowerings and a single decode boundary for Web (`RouteDoc` + `BearerScopeTable`), Mobile (`AM_EV_DEEP_LINK`), Native Desktop, and AlienOS (`app://<expected-app>/...`).
   3. **Controller Guards & Capability-Explicit Effects (`C`)**: fail-closed `BeforeOutcome` guard chains plus declarative `AppCapSet` / `MvcEffect` ADTs translated explicitly (never bit-punned) onto each platform host authority boundary.
-  4. **Authenticated Model Sync (`S`)**: dedicated `mvc-delta-v1` model-sync feed served by an additive `!actors` `SyncBroker` (`lib/exp/mvc/sync_broker.aln`, separate from existing HTML `mvc-op` `StreamBroker`), authenticated upstream mutation endpoint (`POST /api/v1/sync/mutations`), authoritative set-state deltas, 3-state generation-qualified client cursor (`SyncLive | SyncNeedsResync(target-gen, min-seq) | SyncRevoked`), and principal-bound, target-budgeted offline mutation outbox (`SyncOutbox`).
+  4. **Authenticated Model Sync (`S`)**: dedicated `mvc-delta-v1` model-sync feed served by an additive `!actors` `SyncBroker` (`lib/mvc/sync_broker.aln`, separate from existing HTML `mvc-op` `StreamBroker`), authenticated upstream mutation endpoint (`POST /api/v1/sync/mutations`), authoritative set-state deltas, 3-state generation-qualified client cursor (`SyncLive | SyncNeedsResync(target-gen, min-seq) | SyncRevoked`), and principal-bound, target-budgeted offline mutation outbox (`SyncOutbox`).
 - **Two Honest Compile-Time View Languages (Zero Runtime Polymorphic Widget Overhead):**
-  1. **Document View (`exp.mvc.view/defview`)**: semantic HTML + forms + CSRF compiling directly to single-pass `SafeHtmlBuilder` (preserving AlienMVC's `>= 0.95x` matched-workload Raw AlienWeb target, SEO, CSS Grid, RTL; optional AlienBrowser AML dual-serve uses explicit `exp.web.aml/safe-aml-seal` + `web-negotiate-aml` alongside `SafeHtml`, not implicit `defview -> AML` translation).
-  2. **Interactive App View (`exp.mvc.universal/defui-view`)**: unified flat `:keyword` layout DSL compiling at macro time to `exp.touch.ui/VNode` (`AM_PROFILE_UI_V1 = 2`), consumed by:
+  1. **Document View (`mvc.view/defview`)**: semantic HTML + forms + CSRF compiling directly to single-pass `SafeHtmlBuilder` (preserving AlienMVC's `>= 0.95x` matched-workload Raw AlienWeb target, SEO, CSS Grid, RTL; optional AlienBrowser AML dual-serve uses explicit `web.aml/safe-aml-seal` + `web-negotiate-aml` alongside `SafeHtml`, not implicit `defview -> AML` translation).
+  2. **Interactive App View (`mvc.universal/defui-view`)**: unified flat `:keyword` layout DSL compiling at macro time to `touch.ui/VNode` (`AM_PROFILE_UI_V1 = 2`), consumed by:
      - **iOS, Android, and Web PWA (AMBC/AOT/Wasm)** via existing `ext/touch/{core,ios,android,web}/` (`AMBP v1` / `AMBC v1`),
-     - **AlienOS isolated GUI domains** via `exp.mvc.display` -> compact renderable `CompactDisplayFrame` (`<= 3,900 B` inside AlienOS's `4,096 B` linear frame ceiling) -> separate `compositor` `os-run` domain validating and rasterizing via unmodified `exp.browser.paint/compositor-validate-display-list` + `compositor-paint-rgba`,
-     - **Native Desktop** via `exp.mvc.desktop` (single authoritative `DiskDb` + `exp.mvc.display` full-frame software rasterizer) and an independent freestanding C11 `AMBP v1` desktop runner (`ext/touch/desktop/am_desktop_host.c` over `ext/touch/core/am_runtime.h` + `am_aot_rt.h`).
+     - **AlienOS isolated GUI domains** via `mvc.display` -> compact renderable `CompactDisplayFrame` (`<= 3,900 B` inside AlienOS's `4,096 B` linear frame ceiling) -> separate `compositor` `os-run` domain validating and rasterizing via unmodified `browser.paint/compositor-validate-display-list` + `compositor-paint-rgba`,
+     - **Native Desktop** via `mvc.desktop` (single authoritative `DiskDb` + `mvc.display` full-frame software rasterizer) and an independent freestanding C11 `AMBP v1` desktop runner (`ext/touch/desktop/am_desktop_host.c` over `ext/touch/core/am_runtime.h` + `am_aot_rt.h`).
 - **Honest AlienTouch Pure Profile (`.ambc`) Boundary:**
-  - `lib/exp/touch/fe.aln` rejects `(module ...)`, `(import ...)`, generic structs/ADTs, user `defmacro`, unordered `map`, closures, floats, and `!strbuf`, and constrains integers to `I_MOB` (`[-2^58, 2^58 - 1]`).
-  - Therefore, **AOT AlienTouch / Native / Wasm32** builds import `examples/alienpic/mvc/schema.aln` and `store.aln` directly verbatim, while **`.ambc` AlienTouch Pure Profile** builds consume a checked standalone monomorphic projection emitted by `tools/mvc/alien_mvc.aln gen touch-schema` (using bounded integer fields and list-backed local state synchronized over `mvc-delta-v1`). The design never claims `exp.db.store` compiles through `lib/exp/touch/fe.aln`.
+  - `lib/touch/fe.aln` rejects `(module ...)`, `(import ...)`, generic structs/ADTs, user `defmacro`, unordered `map`, closures, floats, and `!strbuf`, and constrains integers to `I_MOB` (`[-2^58, 2^58 - 1]`).
+  - Therefore, **AOT AlienTouch / Native / Wasm32** builds import `examples/alienpic/mvc/schema.aln` and `store.aln` directly verbatim, while **`.ambc` AlienTouch Pure Profile** builds consume a checked standalone monomorphic projection emitted by `tools/mvc/alien_mvc.aln gen touch-schema` (using bounded integer fields and list-backed local state synchronized over `mvc-delta-v1`). The design never claims `db.store` compiles through `lib/touch/fe.aln`.
 
 ```text
                 +-------------------------------------------------------+
                 |     UNIVERSAL ALIENMVC CORE (--caps none, pure)       |
-                |  exp.mvc.{core,changeset,schema,universal,sync}       |
+                |  mvc.{core,changeset,schema,universal,sync}       |
                 |  defschema | Changeset | Canonical Routes | Effects   |
-                |  Authenticated SyncDelta (v1) | SyncCursor | exp.db   |
+                |  Authenticated SyncDelta (v1) | SyncCursor | db   |
                 +-----------+-------------------------------+-----------+
                             | compile-time macro lowering   |
           +-----------------+                               +-------------------+
@@ -50,14 +50,14 @@ Universal AlienMVC draws the cross-platform seam at the **compile-time applicati
           v                                                                     v
 +-------------------------------+                             +----------------------------------+
 | Document View (`defview`)     |                             | App UI View (`defui-view`)       |
-| SafeHtmlBuilder (HTML/Forms)  |                             | exp.touch.ui/VNode (UI_V1 = 2)  |
+| SafeHtmlBuilder (HTML/Forms)  |                             | touch.ui/VNode (UI_V1 = 2)  |
 | + optional explicit SafeAml   |                             +--------+-----------------+-------+
 +---------------+---------------+                                      |                 |
                 |                                                      v                 v
                 v                                             +----------------+ +-----------------------+
 +-------------------------------+                             | Mobile & PWA   | | Desktop & AlienOS     |
-| AlienWeb Server               |                             | AOT/Wasm:      | | exp.mvc.display       |
-| exp.mvc.app + DiskDb/ACR      |                             |  direct schema | |  -> paint.aln Display |
+| AlienWeb Server               |                             | AOT/Wasm:      | | mvc.display       |
+| mvc.app + DiskDb/ACR      |                             |  direct schema | |  -> paint.aln Display |
 | HTML SSE (`mvc-op`)           |                             | AMBC Pure:     | | AlienOS: 2 disjoint   |
 | + SyncBroker (`mvc-delta-v1`) |                             |  gen mobile-   | |  os-run domains (app  |
 | + POST /api/v1/sync/mutations |                             |  schema proj.  | |  -> IPC -> compositor)|
@@ -68,10 +68,10 @@ Universal AlienMVC draws the cross-platform seam at the **compile-time applicati
 
 ### 1.3 Hard Invariants and Explicit Non-Goals
 
-- **Zero `src/` edits and zero crypto edits**: all cryptography remains exclusively in `exp.crypto`, `exp.web.{mw,auth}`, `exp.webauth`, and `acr_tls*`. Non-secret content fingerprints and body hashes use Alien's built-in `sha256` stdlib primitive (`docs/api-reference.md`; already called directly in `lib/exp/web/aml.aln:44`).
-- **Zero breaking changes to existing contracts**: all 18 existing `lib/exp/mvc/*.aln` modules, `AM_PROFILE_{LEGACY,WAVE3,UI}_V1`, `ext/touch/web/` size gates (`<= 24 KiB` gz-6 and gz-9 in `tests/web/slice_w_host_test.mjs`; `<= 24.5 KiB` JS gz-9 and `<= 85 KiB` cold shell in `examples/alienpic/build_web.aln`), `lib/exp/browser/paint.aln`, `lib/exp/os*.aln`, `examples/alienpic/alienpic.aln`, and `examples/alienpic/playground/*` remain untouched and backward-compatible.
-- **Unified Cross-Platform Integer Ceiling (`SYNC-MAX-SEQ = 4503599627370495`, i.e., `2^52 - 1`)**: EVERY synced sequence number, database generation, primary key (`pk`), `actor-id`, and cross-platform `ParamI64` uses `[0, 4503599627370495]` (for `seq`/`db-gen`, `[1, 4503599627370495]`). This bound fits losslessly inside AlienOS `exp.os_sys/os-ctr-max` (`2^52 - 1`), JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), Mobile `I_MOB` (`2^58 - 1`), and Web `i64`.
-- **Wave R0 and purity discipline**: every new `lib/exp/mvc/*.aln` module `<= 2,000` LOC, every function `<= 150` LOC, `--strict-types`, zero `!dyn`, zero global mutable state, tail-recursive hot loops.
+- **Zero `src/` edits and zero crypto edits**: all cryptography remains exclusively in `crypto`, `web.{mw,auth}`, `webauth`, and `acr_tls*`. Non-secret content fingerprints and body hashes use Alien's built-in `sha256` stdlib primitive (`docs/api-reference.md`; already called directly in `lib/web/aml.aln:44`).
+- **Zero breaking changes to existing contracts**: all 18 existing `lib/mvc/*.aln` modules, `AM_PROFILE_{LEGACY,WAVE3,UI}_V1`, `ext/touch/web/` size gates (`<= 24 KiB` gz-6 and gz-9 in `tests/web/slice_w_host_test.mjs`; `<= 24.5 KiB` JS gz-9 and `<= 85 KiB` cold shell in `examples/alienpic/build_web.aln`), `lib/browser/paint.aln`, `lib/os*.aln`, `examples/alienpic/alienpic.aln`, and `examples/alienpic/playground/*` remain untouched and backward-compatible.
+- **Unified Cross-Platform Integer Ceiling (`SYNC-MAX-SEQ = 4503599627370495`, i.e., `2^52 - 1`)**: EVERY synced sequence number, database generation, primary key (`pk`), `actor-id`, and cross-platform `ParamI64` uses `[0, 4503599627370495]` (for `seq`/`db-gen`, `[1, 4503599627370495]`). This bound fits losslessly inside AlienOS `os_sys/os-ctr-max` (`2^52 - 1`), JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), Mobile `I_MOB` (`2^58 - 1`), and Web `i64`.
+- **Wave R0 and purity discipline**: every new `lib/mvc/*.aln` module `<= 2,000` LOC, every function `<= 150` LOC, `--strict-types`, zero `!dyn`, zero global mutable state, tail-recursive hot loops.
 - **Explicit Non-Goals**:
   - No replacing `SafeHtmlBuilder` web pages with fixed-frame Q4 canvas rendering.
   - No implicit `defview -> AML` compiler or MVC WebSocket server rewrite in this phase (WS serving remains staged per `docs/ALIEN-MVC-DESIGN.md` Phase 4).
@@ -82,21 +82,21 @@ Universal AlienMVC draws the cross-platform seam at the **compile-time applicati
 
 ## 2. Module Architecture and Normative Contracts
 
-All new library modules are strictly additive under `lib/exp/mvc/` and `ext/touch/desktop/`:
+All new library modules are strictly additive under `lib/mvc/` and `ext/touch/desktop/`:
 
 | Module / Path | Target LOC (Cap) | Purity / Caps | Responsibility |
 |---|---:|---|---|
-| `lib/exp/mvc/universal.aln` | ~480 (2,000) | `--caps none` | `MvcTarget`, `AppCapSet` + explicit `mvc-caps->touch-mask`, `MvcEffect` + strict URL/path gating, canonical `RouteSeg` AST + single-decode per-target route lowerings (`RouteDoc` + `BearerScopeTable`, Mobile deep links, AlienOS `app://<expected-app>/...`), `mvc-run-guards`, compile-time `defui-view`/`ui-node` macro |
-| `lib/exp/mvc/sync.aln` | ~520 (2,000) | `--caps none` | `SyncDelta` (authoritative set-state ops, `0..2^52-1` IDs, depth `<= 16` pre-scan + `parse-unique`, exact JSON envelopes), `SyncState` (`SyncLive \| SyncNeedsResync(target-gen, min-seq) \| SyncRevoked`), `SyncCursor` (generation-qualified progress-safe resync & monotonic reauth), `mvc-delta-v1` SSE codec, principal-bound target-budgeted `SyncOutbox` with permanent-4xx quarantine |
-| `lib/exp/mvc/sync_broker.aln` | ~400 (2,000) | `!io !actors` | Additive `!actors` pub/sub broker for `mvc-delta-v1`: generation-qualified `SyncAttachGrant` (`after-gen`, `after-seq`, `auth-exp-unix`, cookie `sid` or Bearer `"jwt:" + jti`), generation-first `sync-broker-sweep-watermark`, periodic credential-expiry disconnection, synchronous `sync-broker-revoke`, and SSE framing over `exp.web.sse` |
-| `lib/exp/mvc/display.aln` | ~520 (2,000) | `--caps none` | `VNode` -> `AM_PROFILE_UI_V1` `ViewTree` admission (`view-admit-err`) -> `layout-admitted-tree` -> `exp.browser.paint/DisplayCmd` (exact `proto_ids.aln` constants, `HIT-ACTION` for all hit regions), scroll-offset & virtual-window coordinates, frame-scoped `(frame-seq, hit-bindings)`, SHA-256 content-sensitive frame fingerprint, RGBA/PNG rasterizer wrapper, compact renderable `CompactDisplayFrame` (`<= 3,900 B`, `<= 48` cmds) with strict untrusted decoder admission |
-| `lib/exp/mvc/os.aln` | ~450 (2,000) | `--caps none` | AlienOS capability-isolated MVC runner using **two disjoint `os-run` invocations** (`app` domain vs separate `compositor` domain), least-privilege 4-domain manifest (`rights = 3` R\|W on `/app`, zero `K` revoke right), `FileCap` CAS (`ERR_CAS`, `lib/exp/os.aln:320`) persistence with whole-snapshot `<= 65,536 B` budget, 2-phase interactive turn (`os-mvc-step` passing `(frame-seq, hit-idx)` to `app`'s persisted bindings + `ref-drain`), renderable `CompactDisplayFrame` `os-send-move` + `os-release-frame`, and separate `G`-fixture isolation proofs |
-| `lib/exp/mvc/desktop.aln` | ~380 (2,000) | `!fs !fs-ro !io !try` | Offline-first native desktop MVC host with **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + `disk-db-create` only on a genuinely empty/uninitialized dir), single-txn atomic commits via `disk-db-exec-txn-checked` adopting the replacement handle on BOTH outcomes (reserved sync table `65500`), explicit `disk-db-checkpoint` + fence check + checked `disk-db-close`, `exp.mvc.display` rendering (always refreshing `(frame-seq, hit-bindings)`), and `exp.mvc.sync` delta import/export |
+| `lib/mvc/universal.aln` | ~480 (2,000) | `--caps none` | `MvcTarget`, `AppCapSet` + explicit `mvc-caps->touch-mask`, `MvcEffect` + strict URL/path gating, canonical `RouteSeg` AST + single-decode per-target route lowerings (`RouteDoc` + `BearerScopeTable`, Mobile deep links, AlienOS `app://<expected-app>/...`), `mvc-run-guards`, compile-time `defui-view`/`ui-node` macro |
+| `lib/mvc/sync.aln` | ~520 (2,000) | `--caps none` | `SyncDelta` (authoritative set-state ops, `0..2^52-1` IDs, depth `<= 16` pre-scan + `parse-unique`, exact JSON envelopes), `SyncState` (`SyncLive \| SyncNeedsResync(target-gen, min-seq) \| SyncRevoked`), `SyncCursor` (generation-qualified progress-safe resync & monotonic reauth), `mvc-delta-v1` SSE codec, principal-bound target-budgeted `SyncOutbox` with permanent-4xx quarantine |
+| `lib/mvc/sync_broker.aln` | ~400 (2,000) | `!io !actors` | Additive `!actors` pub/sub broker for `mvc-delta-v1`: generation-qualified `SyncAttachGrant` (`after-gen`, `after-seq`, `auth-exp-unix`, cookie `sid` or Bearer `"jwt:" + jti`), generation-first `sync-broker-sweep-watermark`, periodic credential-expiry disconnection, synchronous `sync-broker-revoke`, and SSE framing over `web.sse` |
+| `lib/mvc/display.aln` | ~520 (2,000) | `--caps none` | `VNode` -> `AM_PROFILE_UI_V1` `ViewTree` admission (`view-admit-err`) -> `layout-admitted-tree` -> `browser.paint/DisplayCmd` (exact `proto_ids.aln` constants, `HIT-ACTION` for all hit regions), scroll-offset & virtual-window coordinates, frame-scoped `(frame-seq, hit-bindings)`, SHA-256 content-sensitive frame fingerprint, RGBA/PNG rasterizer wrapper, compact renderable `CompactDisplayFrame` (`<= 3,900 B`, `<= 48` cmds) with strict untrusted decoder admission |
+| `lib/mvc/os.aln` | ~450 (2,000) | `--caps none` | AlienOS capability-isolated MVC runner using **two disjoint `os-run` invocations** (`app` domain vs separate `compositor` domain), least-privilege 4-domain manifest (`rights = 3` R\|W on `/app`, zero `K` revoke right), `FileCap` CAS (`ERR_CAS`, `lib/os.aln:320`) persistence with whole-snapshot `<= 65,536 B` budget, 2-phase interactive turn (`os-mvc-step` passing `(frame-seq, hit-idx)` to `app`'s persisted bindings + `ref-drain`), renderable `CompactDisplayFrame` `os-send-move` + `os-release-frame`, and separate `G`-fixture isolation proofs |
+| `lib/mvc/desktop.aln` | ~380 (2,000) | `!fs !fs-ro !io !try` | Offline-first native desktop MVC host with **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + `disk-db-create` only on a genuinely empty/uninitialized dir), single-txn atomic commits via `disk-db-exec-txn-checked` adopting the replacement handle on BOTH outcomes (reserved sync table `65500`), explicit `disk-db-checkpoint` + fence check + checked `disk-db-close`, `mvc.display` rendering (always refreshing `(frame-seq, hit-bindings)`), and `mvc.sync` delta import/export |
 | `ext/touch/desktop/am_desktop_host.{h,c}` | ~400 C11 | Freestanding C11 | Standalone C11 `AMBP v1` desktop host for `ext/touch/core/{am_runtime.h,am_aot_rt.h,am_protocol.h}` (`AM_PROFILE_UI_V1 = 2`): full 4-phase commit protocol (Phase-1 shadow validation + `am_app_abort` / `am_app_emit_recovery_reset`; Phase-2 pre-reserved effect staging before `am_app_commit` + `am_app_read_effects`/`am_app_ack_effects`; Phase-3 shadow swap + `present_frame`; Phase-4 best-effort `handle_effect`) + headless PPM software fixture (`test_desktop_host.c`) |
 
 ---
 
-### 2.1 Universal Capabilities, Effects, Canonical Routing, and `defui-view` (`lib/exp/mvc/universal.aln`)
+### 2.1 Universal Capabilities, Effects, Canonical Routing, and `defui-view` (`lib/mvc/universal.aln`)
 
 #### A. Target, Capability Attenuation, and Explicit Per-Platform Translation
 
@@ -116,7 +116,7 @@ All new library modules are strictly additive under `lib/exp/mvc/` and `ext/touc
   - **AlienTouch / Web PWA**: `am_runtime.c` `slot->cap_mask & app->host_policy_mask`, per-instance native service allowlist (`am_web_native.mjs` / iOS / Android), and trusted-provenance `activationPermit`.
   - **AlienOS**: kernel `CapTable` slot ownership/rights/epoch for `DirCap`, `FileCap`, `TxCap`, and `RxCap`; SDK launcher grant policy for `ClockCap` and `ConsoleCap` (which are SDK-issued tokens, not kernel `CapTable` slots).
 - **Explicit Mobile Mask Translation (`mvc-caps->touch-mask`, ZERO raw bitmask pass-through)**:
-  Maps each logical bit individually to `exp.touch.proto_ids` constants (`AM-CAP-TIMER=1`, `AM-CAP-LOG=2`, `AM-CAP-HAPTIC=4`, `AM-CAP-NET=8`, `AM-CAP-STORAGE=16`, `AM-CAP-NATIVE=32`), then intersects with the host's trusted `host-policy-mask` via `fxand`:
+  Maps each logical bit individually to `touch.proto_ids` constants (`AM-CAP-TIMER=1`, `AM-CAP-LOG=2`, `AM-CAP-HAPTIC=4`, `AM-CAP-NET=8`, `AM-CAP-STORAGE=16`, `AM-CAP-NATIVE=32`), then intersects with the host's trusted `host-policy-mask` via `fxand`:
   - `CAP-TIMER` -> `AM-CAP-TIMER` (1)
   - `CAP-CONSOLE` -> `AM-CAP-LOG` (2)
   - `CAP-HAPTIC` -> `AM-CAP-HAPTIC` (4)
@@ -149,26 +149,26 @@ All new library modules are strictly additive under `lib/exp/mvc/` and `ext/touc
 
 - **Single-Decode Web Auth Classification & Dispatch Boundary (Zero Double-Decoding, Zero Prefix Mismatch)**:
   - Callers strip `?query` / `#fragment` BEFORE passing a path to routing (`universal-normalize-target-path` rejects `?` and `#` fail-closed).
-  - For **Web (`TargetWeb`)**, `exp.mvc.router/BearerScopeTable` (`lib/exp/mvc/router.aln:30`) classifies the raw request path by literal ASCII prefix, and `exp.mvc.router/mvc-route-match` (`:83-90`) matches the raw path and runs **exactly one** `uri/uri-decode-component` per captured parameter segment (never pre-decoding the full path, which would double-decode `%252e%252e`!).
+  - For **Web (`TargetWeb`)**, `mvc.router/BearerScopeTable` (`lib/mvc/router.aln:30`) classifies the raw request path by literal ASCII prefix, and `mvc.router/mvc-route-match` (`:83-90`) matches the raw path and runs **exactly one** `uri/uri-decode-component` per captured parameter segment (never pre-decoding the full path, which would double-decode `%252e%252e`!).
   - To guarantee pre-body `BearerScopeTable` classification and final `mvc-route-match` ALWAYS agree, `universal-web-preflight-path(raw-path)` runs **once before BOTH stages**: rejects `?`, `#`, NUL, `\`, C0/DEL, empty `//`, raw `.`/`..` segments, AND rejects ANY `%` escape inside static literal prefix segments (e.g., `/%61pi/...` fails closed with `400 Bad Request` instead of bypassing `/api` bearer classification!) and rejects `%2f`/`%2F`/`%5c`/`%5C`/`%00` anywhere in raw path! The exact same validated raw path then feeds BOTH `bearer-scope-lookup` AND `mvc-route-match`.
-  - For `ParamI64` on Web routes, `universal-routes->web-docs` lowers to `:id<i64>` AND generated/shared Web handlers MUST parse captured IDs via `universal-parse-id` (`exp.mvc.core/parse-i64-strict` + `0 <= v <= 4503599627370495`, rejecting `+`, leading zeros beyond `"0"`, negatives, and `>= 2^52`) so Web enforces the exact same `[0, 2^52 - 1]` ceiling as Mobile/Desktop/AlienOS!
+  - For `ParamI64` on Web routes, `universal-routes->web-docs` lowers to `:id<i64>` AND generated/shared Web handlers MUST parse captured IDs via `universal-parse-id` (`mvc.core/parse-i64-strict` + `0 <= v <= 4503599627370495`, rejecting `+`, leading zeros beyond `"0"`, negatives, and `>= 2^52`) so Web enforces the exact same `[0, 2^52 - 1]` ceiling as Mobile/Desktop/AlienOS!
 - **Explicit per-target lowering**:
   - `universal-routes->web-docs`: excludes `"NAV"`-only routes and routes without `TARGET-WEB`, rejects duplicate/ambiguous `(method, pattern)` collisions.
   - `universal-routes->bearer-scopes`: extracts the leading static literal prefix of every `'bearer` Web route (`[A-Za-z0-9_-]+` segments only) and fails closed with `Err(...)` if ANY `'session` Web route matches a `'bearer` prefix.
-  - `universal-route->touch-pattern`: lowers `ParamI64(id)` -> `:id:i64` and `ParamStr(slug)` -> `:slug`, rejecting `.` in `LitSeg` and enforcing `exp.touch.codec/deep-link-route-valid?` (`[A-Za-z0-9_-]+` segments, `<= 2,048 B`).
+  - `universal-route->touch-pattern`: lowers `ParamI64(id)` -> `:id:i64` and `ParamStr(slug)` -> `:slug`, rejecting `.` in `LitSeg` and enforcing `touch.codec/deep-link-route-valid?` (`[A-Za-z0-9_-]+` segments, `<= 2,048 B`).
 - **Mobile / Desktop / AlienOS path canonicalization (`universal-normalize-target-path(target, expected-app, raw)`)**:
   - Callers strip any query/fragment first (`?`/`#` rejected fail-closed).
   - Rejects raw `%` directly on Mobile/Desktop/AlienOS, plus NUL, `\`, C0/DEL, `.`, `..`, and `//`.
   - On `TargetAlienOs`, accepts `/...` or `app://<app-name>/...` and **requires `<app-name> == expected-app`** (`[a-z0-9_-]{1,32}`; mismatched authority fails closed).
-  - On `TargetTouch`, enforces `exp.touch.codec/deep-link-route-valid?` (`[A-Za-z0-9_-]+` segments, `<= 2,048 B`).
+  - On `TargetTouch`, enforces `touch.codec/deep-link-route-valid?` (`[A-Za-z0-9_-]+` segments, `<= 2,048 B`).
 - **Round-trip-verified path building (`universal-build-path-for(target, expected-app, route, params)`)**: substitutes every `ParamStr` / `ParamI64` (`[0, 4503599627370495]` strict decimal for `ParamI64`), builds the path, and validates the output against `universal-normalize-target-path` (or `universal-web-preflight-path` for `TargetWeb`) before returning `Ok(path)`.
 
 #### C. Unified Compile-Time App View DSL (`defui-view` / `ui-node`)
 
-Compiles flat `:keyword` S-expressions directly into `exp.touch.ui/VNode` with full `--strict-types` annotations, rejecting unknown or duplicate `:keyword` attributes at macro time:
+Compiles flat `:keyword` S-expressions directly into `touch.ui/VNode` with full `--strict-types` annotations, rejecting unknown or duplicate `:keyword` attributes at macro time:
 
 - **Tags**: `:box`, `:vstack`/`:column`, `:hstack`/`:row`, `:zstack`, `:text`, `:button`, `:input`/`:text-field`, `:image`, `:scroll`/`:scroll-view`, `:lazy-list`, `:toggle`, `:spacer`, `:native`.
-- **Attributes (exact symbolic constants from `lib/exp/touch/proto_ids.aln`)**:
+- **Attributes (exact symbolic constants from `lib/touch/proto_ids.aln`)**:
   - Layout: `:key`, `:w`, `:h`, `:min-w`, `:min-h`, `:max-w`, `:max-h`, `:grow`, `:shrink`, `:gap`, `:pad`, `:align`, `:justify`, `:align-self`, `:lazy-spec` (`ui/LazySpec`), `:scroll-spec` (`ui/ScrollSpec`).
   - Scalar props: `:bg` (`AM-PROP-BG-RGBA=1`), `:fg` (`AM-PROP-FG-RGBA=2`), `:size` (`AM-PROP-FONT-SIZE-Q4=3`), `:weight` (`AM-PROP-FONT-WEIGHT=4`), `:radius` (`AM-PROP-RADIUS-Q4=5`), `:border-w` (`AM-PROP-BORDER-W-Q4=6`), `:border-rgba` (`AM-PROP-BORDER-RGBA=7`), `:opacity` (`AM-PROP-OPACITY-Q8=8`), `:z` (`AM-PROP-Z-INDEX=9`), `:checked` (`AM-PROP-CHECKED=10`), `:enabled` (`AM-PROP-ENABLED=11`), `:clip` (`AM-PROP-CLIP=12`), `:max-lines` (`AM-PROP-MAX-LINES=14`), `:text-align` (`AM-PROP-TEXT-ALIGN=15`), `:field-id` (`AM-PROP-FIELD-ID=16`, required nonzero for `:input`/`:text-field`), `:fit` (`AM-PROP-IMAGE-FIT=18`), `:anim-ms` (`AM-PROP-ANIM-DURATION-MS=27`), `:anim-curve` (`AM-PROP-ANIM-CURVE=28`).
   - String props: `:text` (`AM-PROP-TEXT=100`), `:placeholder` (`AM-PROP-PLACEHOLDER=101`), `:asset` (`AM-PROP-ASSET-ID=102`), `:label` (`AM-PROP-A11Y-LABEL=103`), `:role` (`AM-PROP-A11Y-ROLE=104`), `:test-id` (`AM-PROP-TEST-ID=105`), `:native-kind` (`AM-PROP-NATIVE-KIND=108`), `:native-config` (`AM-PROP-NATIVE-CONFIG=109`).
@@ -178,14 +178,14 @@ Compiles flat `:keyword` S-expressions directly into `exp.touch.ui/VNode` with f
 
 ---
 
-### 2.2 Authenticated Model Sync Protocol, `SyncBroker`, and Offline Outbox (`lib/exp/mvc/{sync,sync_broker}.aln`)
+### 2.2 Authenticated Model Sync Protocol, `SyncBroker`, and Offline Outbox (`lib/mvc/{sync,sync_broker}.aln`)
 
 #### A. Separation From HTML `mvc-op`, Uniform Visibility, Authorization & Dedicated `SyncBroker`
 
-- **Zero edits to `lib/exp/mvc/stream.aln`**: existing `StreamBroker` continues serving HTML DOM patches (`event: mvc-op`, `{ch,seq,gen,a,t,h}`, snapshot `{snap_seq,html}`).
+- **Zero edits to `lib/mvc/stream.aln`**: existing `StreamBroker` continues serving HTML DOM patches (`event: mvc-op`, `{ch,seq,gen,a,t,h}`, snapshot `{snap_seq,html}`).
 - **Structurally disjoint watermark namespace**: model-sync watermarks use key `"v1/sync/" + channel` (containing `/`, which HTML `stream-channel-valid-p` `^[a-z0-9:_-]{1,64}$` unconditionally rejects), guaranteeing zero sequence collision between HTML and model-sync streams.
 - **Uniform channel visibility contract**: every `mvc-delta-v1` channel defines ONE uniform visibility class (all authorized subscribers of a channel are entitled to every record and `:expose t` field published to that channel; private/per-user data MUST use principal-scoped channels such as `user:<uid>`). Deltas NEVER contain non-`:expose` fields, and `actor-id` is `0` when the channel hides actor identity.
-- **Additive `!actors` `SyncBroker` (`lib/exp/mvc/sync_broker.aln`)**:
+- **Additive `!actors` `SyncBroker` (`lib/mvc/sync_broker.aln`)**:
   - Serialized actor managing per-channel `(broker-gen, broker-seq, 256-delta ring, subscribers)`, single-use **`SyncAttachGrant(id, uid, auth-epoch, principal-key, channel, after-gen, after-seq, auth-exp-unix, grant-exp-unix)`** where `principal-key` is cookie `sid` for session auth OR `"jwt:" + jti` for Bearer JWT auth!
   - **Live credential verification & expiry fencing**:
     - `GET /api/v1/sync/stream?grant=...&channel=...` verifies the live request credential (session cookie `sid`/`uid`/`epoch` OR Bearer JWT `uid`/`exp`/`jti`) matches the grant's `(uid, auth-epoch, principal-key)` AND checks `now-unix < auth-exp-unix` before attaching!
@@ -201,7 +201,7 @@ Compiles flat `:keyword` S-expressions directly into `exp.touch.ui/VNode` with f
   - **Synchronous revocation**: `sync-broker-revoke(broker, uid, min-epoch, principal-key)` fences in-flight attaches and disconnects active subscribers before replying; `GET /api/v1/sync/snapshot` rechecks authorization and revocation **after** waiting for `min_gen`/`min_seq` and **before** returning JSON bytes (matching `app.aln:437-459`).
 - **Normative Sync Endpoints & Exact JSON Envelopes**:
   1. `POST /api/v1/sync/grant` (session+CSRF or Bearer JWT): request `{"channel":"...","after_gen":G,"after_seq":N}` -> response `{"grant":"<b64url>","channel":"...","expires_at":T}`.
-  2. `GET /api/v1/sync/stream?grant=...&channel=...` (matching live credential required): streams SSE frames using `exp.web.sse` framing (wire field `gen` maps to `SyncDelta.db-gen`, and snapshot/receipt field `db_gen` maps to `SyncCursor.db-gen`):
+  2. `GET /api/v1/sync/stream?grant=...&channel=...` (matching live credential required): streams SSE frames using `web.sse` framing (wire field `gen` maps to `SyncDelta.db-gen`, and snapshot/receipt field `db_gen` maps to `SyncCursor.db-gen`):
      - Delta: `event: mvc-delta-v1`, `id: <gen>-<seq>`, `data: {"channel":"...","gen":G,"seq":N,"model":"...","op":"put|delete|set-state","pk":K,"actor":A,"payload":{...}}`
      - Resync: `event: mvc-resync-v1`, `data: {"channel":"...","min_gen":G,"min_seq":N}`
      - Revoked: `event: mvc-revoked-v1`, `data: {"reason":"revoked|expired"}`
@@ -216,7 +216,7 @@ Compiles flat `:keyword` S-expressions directly into `exp.touch.ui/VNode` with f
           - Hit + different `body-hash` -> return `409 Conflict` (`{"error":"idempotency_conflict"}`).
           - Miss -> validate strong params + `Changeset`, check FK/uniqueness/`row-ver == expected_ver` CAS (returning `409` on CAS conflict, `422` on validation error), commit row + ledger entry + watermark `"v1/sync/" + channel`, and return `200 OK` receipt! (Safety beyond the `7-day` ledger retention window rests on mandatory `row-ver` CAS and idempotent authoritative `set-state` ops; never trusting client-asserted timestamps.)
 
-#### B. Authoritative Set-State `SyncDelta` & Wire Validation (`lib/exp/mvc/sync.aln`)
+#### B. Authoritative Set-State `SyncDelta` & Wire Validation (`lib/mvc/sync.aln`)
 
 ```lisp
 ;; SYNC-MAX-SEQ = 4503599627370495 (2^52 - 1)
@@ -232,7 +232,7 @@ Compiles flat `:keyword` S-expressions directly into `exp.touch.ui/VNode` with f
 ```
 
 - **Strict wire validation (`sync-delta-make`, `sync-parse-sse-frame`)**:
-  - Caps total SSE frame at `<= 73,728 B` (72 KiB), runs explicit nesting-depth pre-scan `depth <= 16` BEFORE calling `exp.json/parse-unique`, rejects raw `0x00` AND escaped `\u0000`, compacts JSON to single-line (no unescaped `\r`/`\n`), validates strict non-negative integer grammar (`0..4503599627370495`, no floats/strings), binds SSE `id: <gen>-<seq>` strictly to JSON `gen`/`seq` (mismatch -> `SyncWireInvalid`), and rejects duplicate `event:`/`id:` headers or trailing garbage.
+  - Caps total SSE frame at `<= 73,728 B` (72 KiB), runs explicit nesting-depth pre-scan `depth <= 16` BEFORE calling `json/parse-unique`, rejects raw `0x00` AND escaped `\u0000`, compacts JSON to single-line (no unescaped `\r`/`\n`), validates strict non-negative integer grammar (`0..4503599627370495`, no floats/strings), binds SSE `id: <gen>-<seq>` strictly to JSON `gen`/`seq` (mismatch -> `SyncWireInvalid`), and rejects duplicate `event:`/`id:` headers or trailing garbage.
   - Distinct legacy helper `sync-parse-legacy-touch-op` stays strictly separate from `mvc-delta-v1`.
 
 #### C. Three-State Generation-Qualified Client Cursor & Lossless Snapshot-to-Stream Handoff (Planned Lean M8)
@@ -294,20 +294,20 @@ Compiles flat `:keyword` S-expressions directly into `exp.touch.ui/VNode` with f
 
 ---
 
-### 2.3 Universal `DisplayList` Presenter (`lib/exp/mvc/display.aln`)
+### 2.3 Universal `DisplayList` Presenter (`lib/mvc/display.aln`)
 
-Bridges `exp.touch.ui/VNode` onto **unmodified `lib/exp/browser/paint.aln`** using exact frozen `exp.touch.proto_ids` constants:
+Bridges `touch.ui/VNode` onto **unmodified `lib/browser/paint.aln`** using exact frozen `touch.proto_ids` constants:
 
 1. **Admission, Layout & Scroll Coordinates**:
-   - Wraps root `VNode` into `ui/make-view-tree(root, nil)`, runs `exp.touch.layout/view-admit-err(p/AM-PROFILE-UI-V1, vt)`, enforces tree depth `<= 126` (so root clip depth `1` + nested `DPushClip` NEVER exceeds `paint.aln`'s `128` clip cap), and runs `exp.touch.layout/layout-admitted-tree(root, w-q4, h-q4, ui-ctx)` with `layoutctx-profile = AM-PROFILE-UI-V1`.
+   - Wraps root `VNode` into `ui/make-view-tree(root, nil)`, runs `touch.layout/view-admit-err(p/AM-PROFILE-UI-V1, vt)`, enforces tree depth `<= 126` (so root clip depth `1` + nested `DPushClip` NEVER exceeds `paint.aln`'s `128` clip cap), and runs `touch.layout/layout-admitted-tree(root, w-q4, h-q4, ui-ctx)` with `layoutctx-profile = AM-PROFILE-UI-V1`.
    - Computes child viewport offsets accurately from `ScrollViewState.effective-scroll-y-q4` (or `ScrollViewInfo.restore-scroll-y-q4` on reset) and `ListWindowInfo.window-origin-y-q4` minus `ListScrollState.effective-scroll-y-q4` for `LazyList` rows.
 2. **Exact `proto_ids.aln` Property & `HIT-ACTION` Mapping**:
    - `AM-PROP-BG-RGBA` (1) -> `DFillRoundedRect` (when `AM-PROP-RADIUS-Q4` (5) `> 0`) else `DFillRect`, masked `(fxand c 4294967295)`.
    - `AM-PROP-FG-RGBA` (2), `AM-PROP-FONT-SIZE-Q4` (3), `AM-PROP-TEXT` (100) / `AM-PROP-PLACEHOLDER` (101) -> `DDrawText`.
    - `AM-PROP-BORDER-W-Q4` (6) & `AM-PROP-BORDER-RGBA` (7) -> `DStrokeRect`.
    - `AM-PROP-CLIP` (12) != 0 or `AM-VIEW-SCROLL-VIEW` / `AM-VIEW-LAZY-LIST` -> balanced `DPushClip(rect)` ... `DPopClip`.
-   - **Honest v1 Image & Font Behavior (Unmodified `paint.aln`)**: Unmodified `paint/compositor-paint-rgba` passes an empty bitmap map `(map)` and draws a styled rect for `DDrawText` when `font == nil`. `exp.mvc.display` v1 therefore renders `AM-VIEW-IMAGE` and `AM-VIEW-NATIVE` as deterministic styled placeholder cards (`DFillRoundedRect` + `DStrokeRect` + `DDrawText` asset label) and takes an explicit `(? ttf/TtfFont)` for TrueType glyph rendering (with placeholder-rect fallback when `font == nil`).
-   - **`HIT-ACTION` Everywhere & Frame-Scoped Hit Bindings**: `exp.mvc.display` emits **`HIT-ACTION` (`0`) for EVERY `DHitRegion`**, assigning each interactive node a unique monotonic `frame-node-id` (`1..N`) and index `hit-idx` (`0..K-1`) into `DisplayFrame.hit-bindings = [(frame-node-id, vnode-key, ev-kind, handler-id)]`. `compositor-validate-display-list` validates `0 <= hit-idx <= K - 1` for EVERY hit region.
+   - **Honest v1 Image & Font Behavior (Unmodified `paint.aln`)**: Unmodified `paint/compositor-paint-rgba` passes an empty bitmap map `(map)` and draws a styled rect for `DDrawText` when `font == nil`. `mvc.display` v1 therefore renders `AM-VIEW-IMAGE` and `AM-VIEW-NATIVE` as deterministic styled placeholder cards (`DFillRoundedRect` + `DStrokeRect` + `DDrawText` asset label) and takes an explicit `(? ttf/TtfFont)` for TrueType glyph rendering (with placeholder-rect fallback when `font == nil`).
+   - **`HIT-ACTION` Everywhere & Frame-Scoped Hit Bindings**: `mvc.display` emits **`HIT-ACTION` (`0`) for EVERY `DHitRegion`**, assigning each interactive node a unique monotonic `frame-node-id` (`1..N`) and index `hit-idx` (`0..K-1`) into `DisplayFrame.hit-bindings = [(frame-node-id, vnode-key, ev-kind, handler-id)]`. `compositor-validate-display-list` validates `0 <= hit-idx <= K - 1` for EVERY hit region.
    - **Checked Pixel-to-Q4 Hit-Testing**: `mvc-display-hit-test(dframe, x-px, y-px)` checks `0 <= x-px < w-px && 0 <= y-px < h-px`, converts via checked `x-q4 = x-px * 16`, `y-q4 = y-px * 16`, calls `paint/compositor-hit-test(validated-frame, x-q4, y-q4)`, bounds-checks `0 <= hit-idx < len(hit-bindings)`, and returns `(? DisplayHitBinding)` tagged with `dframe.frame-seq`.
    - **Supported Visual Subset Disclosure**: Q4 Flexbox, ScrollView, LazyList, backgrounds, rounded borders, clips, text, toggles, styled image/native placeholders, and hit regions. Affine transforms (`SCALE`/`ROTATE`/`TRANSLATE`), sibling `z-index` reordering, and spring animations remain native to iOS/Android/Web `AMBP v1` hosts.
 3. **Content-Sensitive SHA-256 Frame Fingerprint (`mvc-display-frame-fingerprint`)**:
@@ -324,25 +324,25 @@ Bridges `exp.touch.ui/VNode` onto **unmodified `lib/exp/browser/paint.aln`** usi
 
 ---
 
-### 2.4 AlienOS Capability-Isolated MVC Adapter (`lib/exp/mvc/os.aln`)
+### 2.4 AlienOS Capability-Isolated MVC Adapter (`lib/mvc/os.aln`)
 
-Enforces genuine SDK capability isolation over unmodified `exp.os` + `exp.os_ref` + `exp.os_ref_life`:
+Enforces genuine SDK capability isolation over unmodified `os` + `os_ref` + `os_ref_life`:
 
 1. **Disjoint `os-run` Execution & Honest Isolation Boundary**:
    - `app` and `compositor` NEVER share an `os-run` launch map!
-   - `os-mvc-run-app`: launches `os-run` with ONLY role `"app"` (`/app` `DirCap` with `rights = 3`, send-only `o2` `TxCap` with `dst = "compositor"`, `ClockCap`, `ConsoleCap`). Calling `(os-switch-role "compositor")` fails deterministically with `ERR_ARG: unknown role` (`lib/exp/os.aln:496`). Returns `RunOut` (`runout-kst` carries `kst1`).
+   - `os-mvc-run-app`: launches `os-run` with ONLY role `"app"` (`/app` `DirCap` with `rights = 3`, send-only `o2` `TxCap` with `dst = "compositor"`, `ClockCap`, `ConsoleCap`). Calling `(os-switch-role "compositor")` fails deterministically with `ERR_ARG: unknown role` (`lib/os.aln:496`). Returns `RunOut` (`runout-kst` carries `kst1`).
    - `os-mvc-run-compositor`: launches a **separate `os-run`** on `kst1` with ONLY role `"compositor"` (`o2` recv-only `RxCap`, `ConsoleCap`, ZERO VFS caps). `compositor` calls `os-recv` -> `os-read-frame` -> `os-release-frame` -> returns the raw payload via `RunOut`; the trusted compositor host step runs `mvc-display-decode-frame` (untrusted admission!) -> `compositor-validate-display-list` -> `compositor-paint-rgba`, yielding `(ValidatedFrame, Canvas, RunOut)`.
    - **Honest security & resource disclosures**:
      - `os-recv` returns only `FrameCap` (no kernel sender metadata); `(owner-dom = "app", owner-gen)` passed to `compositor-validate-display-list` (with `frame-seq` as `nav-token`) is established by **manifest channel exclusivity** (ONLY `app` holds `S` on `o2`), NOT kernel per-message sender attestation.
-     - `os-run` fuel counts Tier-1 requests (not native CPU inside a continuation), so single-process `exp.os_ref` enforces **authority, capability attenuation, VFS confinement, and linear IPC ownership**; availability / infinite-loop preemption requires Layer-1 hardware MMU domains or Wasm Web Workers (`docs/ALIEN-BROWSER-DESIGN.md` §1.2).
-     - Between turns, `os-mvc-step` calls `exp.os_ref_life/ref-drain` (`lib/exp/os_ref_life.aln:167-168`) to clear the kernel's 64-entry `effects` queue; each disjoint `os-run` invocation starts with its own fresh 1,024-entry SDK run log.
+     - `os-run` fuel counts Tier-1 requests (not native CPU inside a continuation), so single-process `os_ref` enforces **authority, capability attenuation, VFS confinement, and linear IPC ownership**; availability / infinite-loop preemption requires Layer-1 hardware MMU domains or Wasm Web Workers (`docs/ALIEN-BROWSER-DESIGN.md` §1.2).
+     - Between turns, `os-mvc-step` calls `os_ref_life/ref-drain` (`lib/os_ref_life.aln:167-168`) to clear the kernel's 64-entry `effects` queue; each disjoint `os-run` invocation starts with its own fresh 1,024-entry SDK run log.
 2. **Two-Phase Interactive Turn & Clean Click Handoff (`os-mvc-step`)**:
    - **No missing bindings**: `compositor` holds ONLY the committed `(committed-frame-seq, ValidatedFrame)` (never app internals!).
    - On pointer click `(x-px, y-px)`, the host calls `paint/compositor-hit-test(committed-frame, x-px * 16, y-px * 16)` -> extracts **`(committed-frame-seq, hit-idx)`** (`hitentry-target-idx`) -> passes `(committed-frame-seq, hit-idx)` as launch args to the next `os-mvc-run-app` turn!
    - Inside `app`, `app` loads its persisted `(last-frame-seq, hit-bindings)` from its `/app/` `FileCap` state, verifies **`click-frame-seq == last-frame-seq` AND `0 <= hit-idx < len(hit-bindings)`** against its OWN persisted list (never trusting `max-hit-idx` or stale frames!), resolves `(vnode-key, ev-kind, handler-id)`, mutates state + saves via `FileCap` CAS (persisting the new `(frame-seq', hit-bindings')` atomically in the same `/app/` state file!), and sends the new `CompactDisplayFrame` via `os-send-move`.
    - **State-vs-Frame failure rule**: if `app`'s `FileCap` CAS write succeeds but `os-send-move` or `compositor` decode/validate/paint fails, the host retains the previous committed `(committed-frame-seq, ValidatedFrame)` on screen and marks `needs-repaint = t` so the next turn re-renders from persisted `/app/` state without data loss!
-3. **Exact Manifest & Rights (`os-mvc-manifest`, Verified Against `lib/exp/os_sys.aln:30-45`)**:
-   - Exact rights bits (`lib/exp/os_sys.aln`): `R=1`, `W=2`, `X=4`, `S=8`, `V=16`, `G=32`, `K=64` (Revoke!), `I=128`. (No `C` bit exists; `create-at` requires `W`!)
+3. **Exact Manifest & Rights (`os-mvc-manifest`, Verified Against `lib/os_sys.aln:30-45`)**:
+   - Exact rights bits (`lib/os_sys.aln`): `R=1`, `W=2`, `X=4`, `S=8`, `V=16`, `G=32`, `K=64` (Revoke!), `I=128`. (No `C` bit exists; `create-at` requires `W`!)
    - **4 domains (`<= 64`)**: `kernel` (`microkernel`), `init` (`supervisor`, sup=`kernel`), `app` (`untrusted`, sup=`init`), `compositor` (`service`, sup=`init`).
    - **4 objects (`<= 64`)**: `o1` (`vfs`), `o2` (`ipc-chan`, `allowed_dst = ["compositor"]`), `o3` (`clock`), `o4` (`sysinfo`).
    - **Top-level fields**: `immutable_prefixes = ["/etc"]`, `quota_file = 65536`, `quota_total = 4194304`, `max_files = 256`.
@@ -351,17 +351,17 @@ Enforces genuine SDK capability isolation over unmodified `exp.os` + `exp.os_ref
      - `app` on `o2`: `rights = 8` (`S` send-only); launch grant specifies `dst = "compositor"`.
      - `compositor` on `o2`: `rights = 16` (`V` recv-only); ZERO `o1` VFS grant.
 4. **CAS `FileCap` Persistence & Error Handling**:
-   - `os-mvc-save-state` validates relative filename `[a-z0-9._-]{1,48}` and **whole-snapshot encoded size `<= 65,536 B`**, opens/creates `FileCap` via `DirCap`, calls `os-write(file-cap, bytes)` which returns the CAS-updated `FileCap` (`lib/exp/os.aln:320`), and surfaces exact registry codes (`ERR_CAS`, `ERR_QUOTA`, `ERR_RIGHTS`, `ERR_PATH`, `ERR_RO`).
+   - `os-mvc-save-state` validates relative filename `[a-z0-9._-]{1,48}` and **whole-snapshot encoded size `<= 65,536 B`**, opens/creates `FileCap` via `DirCap`, calls `os-write(file-cap, bytes)` which returns the CAS-updated `FileCap` (`lib/os.aln:320`), and surfaces exact registry codes (`ERR_CAS`, `ERR_QUOTA`, `ERR_RIGHTS`, `ERR_PATH`, `ERR_RO`).
    - `os-mvc-submit-frame` handles `ERR_SIZE`, `ERR_DST`, and `ERR_LIMIT` by calling `os-release-frame` on send failure so frames never leak.
-   - Reference `exp.os_vfs` lives in kernel state (capability-confined sandbox persistence; host disk persistence uses `exp.os_host/os-host-run` or `exp.mvc.desktop`).
+   - Reference `os_vfs` lives in kernel state (capability-confined sandbox persistence; host disk persistence uses `os_host/os-host-run` or `mvc.desktop`).
 
 ---
 
-### 2.5 Native Desktop Adapter (`lib/exp/mvc/desktop.aln` & `ext/touch/desktop/`)
+### 2.5 Native Desktop Adapter (`lib/mvc/desktop.aln` & `ext/touch/desktop/`)
 
-1. **Single Authoritative `DiskDb` Desktop Host (`lib/exp/mvc/desktop.aln`)**:
+1. **Single Authoritative `DiskDb` Desktop Host (`lib/mvc/desktop.aln`)**:
    - Holds **ONE authoritative `stg/DiskDb` root** (never a separate unsynced `DbEngine`).
-   - **Exact open / first-run creation contract (`lib/exp/db/storage.aln:482`, `!fs !fs-ro !try`)**:
+   - **Exact open / first-run creation contract (`lib/db/storage.aln:482`, `!fs !fs-ro !try`)**:
      - Default constants: `DESKTOP-DB-MAX-ROWS = 1000000`, `DESKTOP-DB-CKPT-THRESH = 4194304` (4 MiB).
      - `desktop-open-or-create(dir, mode, db-uuid)`:
        1. Inspects `dir` via a checked directory listing (`sys-readdir`, failing closed on any inspection error): if a manifest file exists, calls **`(stg/disk-db-open-mode dir max-rows ckpt-thresh mode)`** with the explicit `DurabilityMode` (`DurableTier2Sync`, `DurableWalBuffered`, or test-only `DurableMemory`), failing closed on ANY corruption/lock/IO error.
@@ -369,14 +369,14 @@ Enforces genuine SDK capability isolation over unmodified `exp.os` + `exp.os_ref
        3. Any non-empty directory lacking a manifest (or any inspection error) fails closed unconditionally rather than re-initializing.
    - **Atomic multi-table commits (`disk-db-exec-txn-checked`)**:
      - Executes app writes (e.g. tables `10..14`) AND local desktop sync metadata (`cursor`, `outbox` in reserved table ID **`65500`**, disjoint from user tables `10..65499`) inside **one `stg/disk-db-exec-txn-checked` transaction**.
-     - **ALWAYS adopts the returned replacement `DiskDb` handle on BOTH `DiskTxnOk(ddb1, val)` AND `DiskTxnErr(ddb1, err)`** (`lib/exp/db/storage.aln:45-48, 662-667`), checks `(stg/diskdb-fenced-p ddb1)`, and distinguishes an uncertain fenced write (`RepoErrFenced`, MUST NOT blind-retry!) from an ordinary domain rejection!
+     - **ALWAYS adopts the returned replacement `DiskDb` handle on BOTH `DiskTxnOk(ddb1, val)` AND `DiskTxnErr(ddb1, err)`** (`lib/db/storage.aln:45-48, 662-667`), checks `(stg/diskdb-fenced-p ddb1)`, and distinguishes an uncertain fenced write (`RepoErrFenced`, MUST NOT blind-retry!) from an ordinary domain rejection!
    - **Safe shutdown (`desktop-close`)**:
      - Calls `(stg/disk-db-checkpoint ddb)`:
        - On `Ok(ddb1)`: records `fenced = (stg/diskdb-fenced-p ddb1)`, calls `closed = (stg/disk-db-close ddb1)` unconditionally, and fails closed if `fenced` OR `(not closed)` (surfacing close failures cleanly!).
        - On `Err(e)`: calls `closed = (stg/disk-db-close ddb)` unconditionally to avoid leaking `lock-fd`/`wal-fd`, and returns `Err(e)` (annotating close failure if `not closed`).
-   - **Render & Hit-Test**: `desktop-render` lays out `VNode` via `exp.mvc.display`, checks `mvc-display-frame-fingerprint` to skip pixel rasterization when pixels are unchanged, AND **unconditionally swaps in the new `(frame-seq, hit-bindings)`** so handler-only updates take effect immediately.
+   - **Render & Hit-Test**: `desktop-render` lays out `VNode` via `mvc.display`, checks `mvc-display-frame-fingerprint` to skip pixel rasterization when pixels are unchanged, AND **unconditionally swaps in the new `(frame-seq, hit-bindings)`** so handler-only updates take effect immediately.
 2. **Standalone Freestanding C11 `AMBP v1` Desktop Host (`ext/touch/desktop/am_desktop_host.{h,c}`)**:
-   - Independent C11 desktop host for `ext/touch/core/{am_runtime.h,am_aot_rt.h,am_protocol.h}` (`AM_PROFILE_UI_V1 = 2`, distinct from the pure-Alien `exp.mvc.display` presenter), implementing the complete 4-phase transaction protocol aligned with `docs/ALIEN-UI-DESIGN.md` §4.2:
+   - Independent C11 desktop host for `ext/touch/core/{am_runtime.h,am_aot_rt.h,am_protocol.h}` (`AM_PROFILE_UI_V1 = 2`, distinct from the pure-Alien `mvc.display` presenter), implementing the complete 4-phase transaction protocol aligned with `docs/ALIEN-UI-DESIGN.md` §4.2:
      - **Init**: `am_app_init_with_config_profile(AM_PROFILE_UI_V1, host_policy_mask, slab, slab_bytes, &cfg)` (`am_runtime.h`), pre-reserving the host's `AMEF` staging buffer (`AM_AMEF_MAX` capacity) at init so post-commit effect staging cannot OOM!
      - **Turn & Measure**: encode `AMEV` bound to `am_app_committed_view_epoch` and committed node IDs -> `am_app_step` -> on `AM_STATUS_MEASURE_PENDING`, decode `AMMQ` -> invoke `measure_text` callback -> encode `AMMR` -> call `am_app_provide_measures` (`am_aot_rt.h`).
      - **Phase 1 (Decode & Shadow-Validate BEFORE Commit)**: verify `AMBP` header/profile, check `am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, ...)` / `am_profile_prop_str_admitted(AM_PROFILE_UI_V1, ...)` (`am_protocol.h`), simulate every op against a private shadow node table checking `AM_VIEW_NATIVE` leafness, tree acyclicity, valid parent/child IDs, and bounds; on failure call `am_app_abort(app, token, AM_ABORT_VALIDATION)` and enter bounded recovery (`am_app_emit_recovery_reset`, max 2 attempts -> `FAULTED`).
@@ -396,11 +396,11 @@ Planned deliverable turning AlienPic into a runnable multi-platform reference ap
 | Planned File | Target / Purity | Role |
 |---|---|---|
 | `examples/alienpic/mvc/schema.aln` | `--caps none` (Native, Web, AOT AlienTouch, Wasm32, Desktop, AlienOS) | Shared `defschema` (`Photo` tbl `10`, `Comment` tbl `11`, `LikeRecord` tbl `12`, `FollowRecord` tbl `13`, plus app idempotency ledger `IdemEntry` tbl `14`, disjoint from Desktop's reserved sync table `65500`), `Changeset` validators, strong params, `:expose` JSON codecs, shared canonical `UniversalRoute` table, authoritative set-state `SyncDelta` codecs, and shared `defui-view` screens (Feed, Photo Detail + Comments, Creator Profile) over the 6 Alien Worlds & 12 Creators |
-| `examples/alienpic/mvc/store.aln` | `--caps none` (Shared AlienDB core) | Single checked mutation & query layer over `exp.db.store`: schema migration (`tbl 10..14`, startup check confirming zero table-ID collisions), seeded 24-photo working catalog (referencing `examples/alienpic/assets/photo_0..23.jpg` & `avatar_0..11.jpg` read-only so AlienOS `65,536 B` VFS snapshots fit easily), single checked write path enforcing model/row auth + `Changeset` + FK + unique `(photo-id, user-id)` / `(creator-id, follower-id)` + `row-ver` CAS + atomic `(actor-id, idem-key, body-hash)` dedup, idempotent `ap-apply-sync-delta!` (`'put \| 'delete \| 'set-state`), and versioned JSON snapshot/hydrate (`schema_ver = 1`, replacing full channel partition on install) |
-| `examples/alienpic/mvc/web_app.aln` | `--acr` (Web SSR + REST + `SyncBroker` `mvc-delta-v1`) | Full AlienMVC web server (`exp.mvc.app` + `DiskDb` `MvcRepo` + `SyncBroker`) with `defview` `SafeHtmlBuilder` SSR + CSRF-bound forms + authenticated `POST /api/v1/sync/mutations`, `POST /api/v1/sync/grant`, `GET /api/v1/sync/snapshot`, `GET /api/v1/sync/stream` (`mvc-delta-v1`), and `--self-test` |
+| `examples/alienpic/mvc/store.aln` | `--caps none` (Shared AlienDB core) | Single checked mutation & query layer over `db.store`: schema migration (`tbl 10..14`, startup check confirming zero table-ID collisions), seeded 24-photo working catalog (referencing `examples/alienpic/assets/photo_0..23.jpg` & `avatar_0..11.jpg` read-only so AlienOS `65,536 B` VFS snapshots fit easily), single checked write path enforcing model/row auth + `Changeset` + FK + unique `(photo-id, user-id)` / `(creator-id, follower-id)` + `row-ver` CAS + atomic `(actor-id, idem-key, body-hash)` dedup, idempotent `ap-apply-sync-delta!` (`'put \| 'delete \| 'set-state`), and versioned JSON snapshot/hydrate (`schema_ver = 1`, replacing full channel partition on install) |
+| `examples/alienpic/mvc/web_app.aln` | `--acr` (Web SSR + REST + `SyncBroker` `mvc-delta-v1`) | Full AlienMVC web server (`mvc.app` + `DiskDb` `MvcRepo` + `SyncBroker`) with `defview` `SafeHtmlBuilder` SSR + CSRF-bound forms + authenticated `POST /api/v1/sync/mutations`, `POST /api/v1/sync/grant`, `GET /api/v1/sync/snapshot`, `GET /api/v1/sync/stream` (`mvc-delta-v1`), and `--self-test` |
 | `examples/alienpic/mvc/touch_app.aln` | `--caps none` (AOT/Wasm Mobile client + `.ambc` generator alignment) | Imports `schema.aln` + `store.aln`, renders `defui-view` -> `AM_PROFILE_UI_V1` `VNode`/`LayoutNode`, syncs via `SyncCursor` (`mvc-delta-v1`), and verifies `alien-mvc gen touch-schema` `.ambc` projection compatibility |
-| `examples/alienpic/mvc/desktop_app.aln` | `!fs !fs-ro !io !try` (Native Desktop) | Single authoritative `DiskDb` (`store.aln` tbl `10..14` + Desktop sync tbl `65500` via 4-arg `disk-db-open-mode` / `disk-db-create` + `disk-db-exec-txn-checked`) + `exp.mvc.desktop` (`exp.mvc.display` RGBA/PNG rendering + click hit-testing + checkpoint/close/reopen + `SyncDelta` sync) |
-| `examples/alienpic/mvc/alienos_app.aln` | `--caps none` (AlienOS 2-domain app) | Runs via `exp.mvc.os` in two disjoint `os-run` domains (`app` with `rights = 3` R\|W + `compositor` with `V` only): persists active 24-photo `store.aln` catalog + `(last-frame-seq, hit-bindings)` + `<= 8 KiB` outbox (`<= 65,536 B` total) via `FileCap` CAS under `/app/alienpic.json`, submits viewport-windowed renderable `CompactDisplayFrame` (`<= 48` cmds, `<= 3,900 B`) via `os-send-move`, paints real RGBA canvas in `compositor`, drives `(frame-seq, hit-idx)` click round-trip, and proves `ERR_ARG` / `ERR_PATH` / `ERR_RIGHTS` / `ERR_MOVED` isolation |
+| `examples/alienpic/mvc/desktop_app.aln` | `!fs !fs-ro !io !try` (Native Desktop) | Single authoritative `DiskDb` (`store.aln` tbl `10..14` + Desktop sync tbl `65500` via 4-arg `disk-db-open-mode` / `disk-db-create` + `disk-db-exec-txn-checked`) + `mvc.desktop` (`mvc.display` RGBA/PNG rendering + click hit-testing + checkpoint/close/reopen + `SyncDelta` sync) |
+| `examples/alienpic/mvc/alienos_app.aln` | `--caps none` (AlienOS 2-domain app) | Runs via `mvc.os` in two disjoint `os-run` domains (`app` with `rights = 3` R\|W + `compositor` with `V` only): persists active 24-photo `store.aln` catalog + `(last-frame-seq, hit-bindings)` + `<= 8 KiB` outbox (`<= 65,536 B` total) via `FileCap` CAS under `/app/alienpic.json`, submits viewport-windowed renderable `CompactDisplayFrame` (`<= 48` cmds, `<= 3,900 B`) via `os-send-move`, paints real RGBA canvas in `compositor`, drives `(frame-seq, hit-idx)` click round-trip, and proves `ERR_ARG` / `ERR_PATH` / `ERR_RIGHTS` / `ERR_MOVED` isolation |
 
 ---
 
@@ -413,8 +413,8 @@ Planned deliverable turning AlienPic into a runnable multi-platform reference ap
 | **Mobile capability bit confusion** | Explicit `mvc-caps->touch-mask` mapping (`CAP-DB-WRITE` ONLY -> `AM-CAP-STORAGE`), trusted `host_policy_mask` intersection, per-service native allowlist, strict `https://` LDH-host URL grammar, payload caps, and `activationSensitive` check |
 | **Path traversal / double-decode / bearer bypass** | Single-decode Web boundary (`universal-web-preflight-path` rejects `%` in literal prefixes and `%2f`/`%5c`/`%00` before BOTH `BearerScopeTable` and `mvc-route-match`); `universal-routes->bearer-scopes` rejects session/bearer overlap; Mobile/Desktop/AlienOS reject raw `%`; AlienOS enforces `app://<expected-app>`; unified `[0, 2^52 - 1]` integer bounds everywhere |
 | **Cross-platform write invariant drift & XSS** | Single checked mutation path enforcing auth, `Changeset`, uniqueness, FK checks, `row-ver` CAS, and authoritative set-state deltas; Web SSR escapes via `SafeHtmlBuilder`, while Mobile/Desktop/AlienOS render text literally without HTML parsing |
-| **Compositor clip escape / stale hit or redraw** | `exp.mvc.display` caps depth `<= 126`, emits `HIT-ACTION` for all hits, validates via `compositor-validate-display-list`, uses SHA-256 content-sensitive `mvc-display-frame-fingerprint` for pixel caching, and unconditionally refreshes `(frame-seq, hit-bindings)` |
-| **Crypto boundary** | Zero hand-rolled crypto; built-in `sha256` for non-secret fingerprints/body-hashes; all auth/TLS/AEAD/CSRF stays in `exp.crypto`, `exp.web.{mw,auth}`, `exp.webauth`, and `acr_tls*` |
+| **Compositor clip escape / stale hit or redraw** | `mvc.display` caps depth `<= 126`, emits `HIT-ACTION` for all hits, validates via `compositor-validate-display-list`, uses SHA-256 content-sensitive `mvc-display-frame-fingerprint` for pixel caching, and unconditionally refreshes `(frame-seq, hit-bindings)` |
+| **Crypto boundary** | Zero hand-rolled crypto; built-in `sha256` for non-secret fingerprints/body-hashes; all auth/TLS/AEAD/CSRF stays in `crypto`, `web.{mw,auth}`, `webauth`, and `acr_tls*` |
 
 ### Acceptance Gates (All Required Before Merging Implementation)
 
@@ -424,7 +424,7 @@ Planned deliverable turning AlienPic into a runnable multi-platform reference ap
 2. **Freestanding C11 Desktop Host Gate**:
    - GCC `-std=c11 -Wall -Wextra -Werror` and Clang `-fsanitize=address,undefined -fno-omit-frame-pointer` on `ext/touch/desktop/test_desktop_host.c` linked with `ext/touch/core/*.c`, driving real `AM_PROFILE_UI_V1` 4-phase loop (`am_app_step` -> `AMMQ`/`am_app_provide_measures` -> shadow validate/`am_app_abort`/`am_app_emit_recovery_reset` -> pre-reserved effect intake + `am_app_commit`/`am_app_read_effects`/`am_app_ack_effects` + Phase-2 commit-error fault injection for BOTH provably uncommitted `PATCH` and uncertain commit states + Phase-3 presentation-failure recovery verifying pre-swap input gating, preserved FIFO non-overwrite, single effect dispatch, and zero input against unpublished frames -> PPM pixel output).
 3. **Wasm32 & AlienTouch Pure Profile Gates**:
-   - Pure `lib/exp/mvc/{universal,sync}.aln` and `examples/alienpic/mvc/schema.aln` compile cleanly under `--target wasm32-web --strict-types`; `alien-mvc gen touch-schema` output compiles cleanly through `lib/exp/touch/fe.aln`.
+   - Pure `lib/mvc/{universal,sync}.aln` and `examples/alienpic/mvc/schema.aln` compile cleanly under `--target wasm32-web --strict-types`; `alien-mvc gen touch-schema` output compiles cleanly through `lib/touch/fe.aln`.
 4. **Planned Formal Proof Extension (`bench/verify/mvc/AlienMvcSafety.lean`)**:
    - Additive Lean 4.36.0 (`0 sorry`, `0 admit`, Init-only) abstract model theorems: **M7 `UniversalCapRouteSafety`** (attenuation monotonicity, mobile read-only mask separation, path hygiene) and **M8 `UniversalSyncCursorSafety`** (contiguous monotonicity, duplicate idempotency, terminal `SyncRevoked` preservation under `apply-snapshot`, generation-qualified non-rollback snapshot floor, corrupt-tail liveness, `SyncLive` resync honoring), verified with `make verify-mvc` (explicitly labeled as abstract kernel/cursor model proofs, not full runtime certification).
 5. **Repo Hygiene Gates**:
@@ -436,12 +436,12 @@ Planned deliverable turning AlienPic into a runnable multi-platform reference ap
 
 All planned documentation deliverables (indexed in `docs/README.md` in the same commits they land):
 
-1. **`docs/ALIEN-APP-BUILDER-GUIDE.md` (Planned Top-Level App Builder Guide)**: practical starting point for building applications in Alien across Web, Mobile (iOS/Android), Web PWA, Native Desktop, and AlienOS, featuring a target-selection matrix, Universal AlienMVC (`docs/ALIEN-MVC-GUIDE.md`) + AlienDB (`docs/ALIEN-DB-GUIDE.md`) architecture walkthrough, `alien-mvc` scaffolding, the 4-platform AlienPic reference (`examples/alienpic/mvc/`), and links to every engine guide (`ALIEN-WEB-GUIDE.md`, `EXP-TOUCH.md`, `ALIEN-UI-DESIGN.md`, `ALIEN-OS-API.md`, `ALIEN-DW-GUIDE.md`, `ML-GUIDE.md`).
-2. **`docs/ALIEN-MVC-GUIDE.md` (Planned Comprehensive MVC Guide)**: extends the Web MVC guide and M1-M4 benchmarks with full chapters on Universal Core (`defschema`, `Changeset`, canonical routes, authenticated `mvc-delta-v1` sync + `SyncBroker`), AlienTouch/PWA (`defui-view`, AOT vs `.ambc` projection), Native Desktop (`DiskDb` + `DisplayList` + C11 host), AlienOS (2-domain `exp.os` runner), the 4-platform AlienPic walkthrough, CLI, testing, and Lean 4 formal models.
+1. **`docs/ALIEN-APP-BUILDER-GUIDE.md` (Planned Top-Level App Builder Guide)**: practical starting point for building applications in Alien across Web, Mobile (iOS/Android), Web PWA, Native Desktop, and AlienOS, featuring a target-selection matrix, Universal AlienMVC (`docs/ALIEN-MVC-GUIDE.md`) + AlienDB (`docs/ALIEN-DB-GUIDE.md`) architecture walkthrough, `alien-mvc` scaffolding, the 4-platform AlienPic reference (`examples/alienpic/mvc/`), and links to every engine guide (`ALIEN-WEB-GUIDE.md`, `TOUCH.md`, `ALIEN-UI-DESIGN.md`, `ALIEN-OS-API.md`, `ALIEN-DW-GUIDE.md`, `ML-GUIDE.md`).
+2. **`docs/ALIEN-MVC-GUIDE.md` (Planned Comprehensive MVC Guide)**: extends the Web MVC guide and M1-M4 benchmarks with full chapters on Universal Core (`defschema`, `Changeset`, canonical routes, authenticated `mvc-delta-v1` sync + `SyncBroker`), AlienTouch/PWA (`defui-view`, AOT vs `.ambc` projection), Native Desktop (`DiskDb` + `DisplayList` + C11 host), AlienOS (2-domain `os` runner), the 4-platform AlienPic walkthrough, CLI, testing, and Lean 4 formal models.
 3. **Cross-Doc Explanations and Links** ("Using AlienMVC with ..."):
    - `README.md` and `docs/README.md` (linking `ALIEN-APP-BUILDER-GUIDE.md`, `ALIEN-MVC-GUIDE.md`, and `ALIEN-MVC-UNIVERSAL-DESIGN.md`)
    - `docs/ALIEN-WEB-GUIDE.md` and `docs/ALIEN-WEB-DESIGN.md`
-   - `docs/EXP-TOUCH.md` and `docs/ALIEN-UI-DESIGN.md`
+   - `docs/TOUCH.md` and `docs/ALIEN-UI-DESIGN.md`
    - `docs/ALIEN-OS-API.md` and `docs/ALIEN-OS-DESIGN.md`
    - `docs/ALIEN-BROWSER-DESIGN.md`
    - `docs/ALIEN-DB-GUIDE.md`

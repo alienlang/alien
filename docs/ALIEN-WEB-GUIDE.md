@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# AlienWeb User Guide (`exp.web`)
+# AlienWeb User Guide (`web`)
 
 AlienWeb is an opt-in web stack built on [ACR](ACR.md). Use the same typed request and response values for a JSON API, server-rendered HTML, or HTTP-encapsulated RPC, served over HTTP/1.1, TLS 1.3 + HTTP/2 or HTTP/3 over QUIC.
 
@@ -22,10 +22,10 @@ Run from the repository root on Linux with `build/alien` available. See the [rep
 
 ```lisp
 (import result :as res)
-(import exp.web.types :as web)
-(import exp.web.router :as route)
-(import exp.web.html :as html)
-(import exp.web.server :as server)
+(import web.types :as web)
+(import web.router :as route)
+(import web.html :as html)
+(import web.server :as server)
 
 ;; Compile routes once, then serve escaped HTML and a JSON endpoint.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors)
@@ -69,13 +69,13 @@ curl -si -X POST "http://127.0.0.1:$PORT/api/users/42"
 # 405, Allow: GET
 ```
 
-Stop the demo with Ctrl+C. [`web-server-start`](../lib/exp/web/server.aln) creates four `SO_REUSEPORT` listeners by default, with one acceptor actor per listener, so it is not necessary to run four processes.
+Stop the demo with Ctrl+C. [`web-server-start`](../lib/web/server.aln) creates four `SO_REUSEPORT` listeners by default, with one acceptor actor per listener, so it is not necessary to run four processes.
 
 The handler itself is pure; the server owns networking, time and actor lifecycle. In a longer-running application, keep the handle and use `web-server-stop` to request shutdown of the acceptors.
 
 ## Typed Routing and Canonical Paths
 
-[`exp.web.router`](../lib/exp/web/router.aln) compiles a list of method, pattern and handler-ID triples at startup. Dispatch returns a `RouteHit` with the ID and captured strings, `RouteMethodNotAllowed` with an `Allow` value, or `RouteNotFound`.
+[`web.router`](../lib/web/router.aln) compiles a list of method, pattern and handler-ID triples at startup. Dispatch returns a `RouteHit` with the ID and captured strings, `RouteMethodNotAllowed` with an `Allow` value, or `RouteNotFound`.
 
 The router does not invoke your handler or rewrite the request. The quick start dispatches by ID; the digit-only constraint is what makes its direct JSON interpolation safe. Use a JSON encoder for general strings.
 
@@ -103,7 +103,7 @@ The [pure web suite](../tests/web/pure_web_test.aln) has runnable route registra
 
 ## Safe Server-Rendered HTML
 
-[`exp.web.html`](../lib/exp/web/html.aln) exposes the `SafeHtml` type, but not its constructor. `RespHtml` requires that type, so an ordinary string cannot be passed to this response variant. Escaping and checks on dynamic values happen at render time.
+[`web.html`](../lib/web/html.aln) exposes the `SafeHtml` type, but not its constructor. `RespHtml` requires that type, so an ordinary string cannot be passed to this response variant. Escaping and checks on dynamic values happen at render time.
 
 This version uses constructors rather than an HTML template macro. Treat rendered values as opaque and use them unchanged: the current boxed representation is not a security boundary against application code that deliberately manipulates struct fields with generic vector operations.
 
@@ -139,7 +139,7 @@ The builder applies the same tag and attribute allowlists, void and RCDATA rules
 `html-render-table-page-safe` renders a whole escaped table page straight into one presized `!strbuf` (the W4 benchmark path). Save as `builder.aln`:
 
 ```lisp
-(import exp.web.html :as html)
+(import web.html :as html)
 
 ;; Stream an escaped list straight into a sealed SafeHtml without building an HtmlNode tree.
 (def main () -> str
@@ -157,7 +157,7 @@ The builder applies the same tag and attribute allowlists, void and RCDATA rules
 
 ## Security Middleware and Static Assets
 
-[`exp.web.mw`](../lib/exp/web/mw.aln) wraps a handler without adding effects. Put authentication and authorization before protected business logic; the presence of a middleware module does not enable it globally.
+[`web.mw`](../lib/web/mw.aln) wraps a handler without adding effects. Put authentication and authorization before protected business logic; the presence of a middleware module does not enable it globally.
 
 - **CORS:** Build a policy with `cors-cfg-build`, then wrap with `mw-cors`.
   - Prefer exact origin strings including scheme and port; wildcard with credentials is rejected.
@@ -178,22 +178,22 @@ The builder applies the same tag and attribute allowlists, void and RCDATA rules
   - The guard cannot identify a secret embedded only in a body; don't opt such routes in. HTML and asset response variants are not compressed by this middleware.
 - **Static assets:** Build a startup map of public asset IDs to `VerifiedAsset` values with `verified-asset-create` and pass it through `web-opts-with-assets` to `web-server-start-opts`.
   - Return `resp-asset-id` for an allowlisted ID, not a user-provided filesystem path. The plain HTTP server uses `sendfile`, manifest MIME type and ETag.
-  - The builder checks metadata and path syntax, not the on-disk bytes or symlink targets: use an operator-owned immutable directory and verify file size/content at deployment. The TLS frontend does not serve this asset variant; for whole Wasm or SPA bundles, use `exp.web.static_bundle` below.
+  - The builder checks metadata and path syntax, not the on-disk bytes or symlink targets: use an operator-owned immutable directory and verify file size/content at deployment. The TLS frontend does not serve this asset variant; for whole Wasm or SPA bundles, use `web.static_bundle` below.
 
-For HS256 tokens, double-submit CSRF, OAuth2 PKCE and rate limiting without the `JwtProfile` machinery, see the pure [`exp.web.auth`](#auth-csrf-pkce-and-rate-limiting) module below.
+For HS256 tokens, double-submit CSRF, OAuth2 PKCE and rate limiting without the `JwtProfile` machinery, see the pure [`web.auth`](#auth-csrf-pkce-and-rate-limiting) module below.
 
 ### Opt-in response compression and request decoding
 
-- Use [`exp.web.compress`](../lib/exp/web/compress.aln) with a validated `CompressCfg` and a method-qualified route audit from `route-inventory`. Unclassified routes do not compress. `CompressPublic` is a claim that the response is identical across clients and contains no secrets; only this policy permits HTML. `CompressExplicitOptInNoSecrets` allows private or no-store non-HTML responses, but still refuses credentials, sensitive headers, CSRF markers and `no-transform`. A marker scan is not a proof of safety.
+- Use [`web.compress`](../lib/web/compress.aln) with a validated `CompressCfg` and a method-qualified route audit from `route-inventory`. Unclassified routes do not compress. `CompressPublic` is a claim that the response is identical across clients and contains no secrets; only this policy permits HTML. `CompressExplicitOptInNoSecrets` allows private or no-store non-HTML responses, but still refuses credentials, sensitive headers, CSRF markers and `no-transform`. A marker scan is not a proof of safety.
 - Install `mw-compress` outside the router as the only owner of `GET` and `HEAD` validators. Never stack it with `mw-gzip` (which could encode a secret marker before the new guard sees it) or `mw-conditional` (which would run preconditions twice). Use standalone `mw-conditional` on a stack without compression. For a `HEAD` with matching `GET` metadata and length, leave the body for the transport to suppress.
 - The shared negotiator joins repeated `Accept-Encoding` fields, excludes `q=0`, and picks identity for absent, empty or oversized input. It deliberately sends identity instead of `406` when no offered coding is acceptable. Eligible responses merge `Vary: Accept-Encoding` even when sent uncompressed. `EtagWeaken` shares one weak validator; use `EtagVariantHash` to hash the exact encoded bytes. Compression removes the identity body's `Content-Length`, `Content-Digest` and `Repr-Digest` from both headers and trailers.
-- [`exp.web.compress_req`](../lib/exp/web/compress_req.aln) is a separate opt-in. Install `mw-decompress-req` after rate admission and never inside `with-arena`. The same arena restriction applies to `req-decode` and `req-decode-body`; decode with trap mode 0 or 3. Reject active codings in pre-body hooks that bypass the decoder. The decoder refuses stacked codings, accepts one gzip member or one non-skippable zstd frame, and enforces input, output, ratio and work limits.
+- [`web.compress_req`](../lib/web/compress_req.aln) is a separate opt-in. Install `mw-decompress-req` after rate admission and never inside `with-arena`. The same arena restriction applies to `req-decode` and `req-decode-body`; decode with trap mode 0 or 3. Reject active codings in pre-body hooks that bypass the decoder. The decoder refuses stacked codings, accepts one gzip member or one non-skippable zstd frame, and enforces input, output, ratio and work limits.
   - The default 100:1 ratio can refuse legitimate highly repetitive bodies with `413`. The ratio-derived output cap has a 64-byte floor. Data blocks are limited to `1 + cap / 1024`; very frequent flushes can reach that limit. Ordinary empty stored and fixed DEFLATE flush blocks do not spend the empty table-building budget. After a successful decode, the middleware sets one decoded `Content-Length` and removes `Transfer-Encoding` and the old digests.
   - The [hostile decode benchmark](../bench/web/w7_hostile_decode_bench.aln) checks seven 256 KiB workloads at the default limits. It uses the native `--bench` and `--gc-stats` flags to measure elapsed time and process GC statistics, with a fixture-only control and an optional small-nursery run. These counters do not attribute allocations to the decoder's builder or prove zero-copy finalization.
 
 ### Verified Static Bundles
 
-[`exp.web.static_bundle`](../lib/exp/web/static_bundle.aln) serves a pure, startup-manifest bundle for Alien-UI and WebAssembly apps:
+[`web.static_bundle`](../lib/web/static_bundle.aln) serves a pure, startup-manifest bundle for Alien-UI and WebAssembly apps:
 
 - **Registration:** start from `static-bundle-empty` (Profile A Wasm CSP on, `/` mapped to `/index.html`) and register assets with `static-bundle-add-asset` (in-memory body) or `static-bundle-add-manifest-asset` (disk-backed, served through `resp-asset-id`).
   - Both go through `verified-asset-create`, so traversal and raw SVG are rejected at startup, and HTML must be opted in per asset.
@@ -208,7 +208,7 @@ In-memory assets also support byte ranges and precompressed variants:
   - Multi-range, malformed or reversed specs fall back to a full `200`, and so does an `If-Range` that is weak or does not match the strong ETag.
   - A non-zero suffix range of an empty asset is satisfiable per RFC 9110 but has no `206` form, so it also gets the full `200`; `bytes=-0` and every `S-` or `S-E` range of an empty asset get `416`. `static-parse-byte-range` returns the `ByteRange` ADT (`RangeValid`, `RangeUnsatisfiable`, `RangeIgnore`) for your own handlers.
 - **Pre-compressed br, zstd and gzip:**
-  - [`static-bundle-add-precompressed`](../lib/exp/web/compress_static.aln) requires registered in-memory identity bytes. It creates gzip and can verify an offline zstd variant. Only strictly smaller variants that decode to the exact identity bytes are registered, with strong tags of their encoded bytes. A verified variant that is not smaller removes any old variant of the same coding, without affecting sibling codings.
+  - [`static-bundle-add-precompressed`](../lib/web/compress_static.aln) requires registered in-memory identity bytes. It creates gzip and can verify an offline zstd variant. Only strictly smaller variants that decode to the exact identity bytes are registered, with strong tags of their encoded bytes. A verified variant that is not smaller removes any old variant of the same coding, without affecting sibling codings.
   - `static-bundle-add-encoded` attaches an unverified variant, including Brotli (there is no Brotli decoder). These variants receive derived weak tags, such as `W/"v1-js-br"`, which never satisfy `If-Range`. `static-bundle-add-encoded-tagged` instead accepts a distinct strong tag whose byte accuracy is the caller's responsibility.
   - The shared negotiator uses the lowest weight among duplicates and prefers `br`, then `zstd`, then `gzip` for equal weights. The selected representation's headers include canonical `Vary: Accept-Encoding`; a `304` retains that field and the selected ETag, not `Content-Encoding`. Re-registering the base asset invalidates its encoded variants.
 
@@ -216,8 +216,8 @@ Save as `bundle.aln`:
 
 ```lisp
 (import result :as res)
-(import exp.web.static_bundle :as sb)
-(import exp.web.server :as server)
+(import web.static_bundle :as sb)
+(import web.server :as server)
 
 ;; Register two in-memory assets at startup, then serve them with ETag, nosniff and the Wasm CSP.
 (def- build-bundle () -> (res/Result sb/StaticBundle str)
@@ -255,7 +255,7 @@ To exercise the policies in isolation, run the [pure web suite](../tests/web/pur
 
 ## Native TLS 1.3 and HTTP/2
 
-[`exp.web.tls_split`](../lib/exp/web/tls_split.aln) advertises `h2` and `http/1.1` via ALPN and routes both to the same `WebReq` and `WebResp` handler. HTTP/2 uses the [ACR HPACK implementation](../lib/acr_h2_hpack.aln) with RFC 7541 Huffman coding.
+[`web.tls_split`](../lib/web/tls_split.aln) advertises `h2` and `http/1.1` via ALPN and routes both to the same `WebReq` and `WebResp` handler. HTTP/2 uses the [ACR HPACK implementation](../lib/acr_h2_hpack.aln) with RFC 7541 Huffman coding.
 
 The standalone [`acr_huff`](../lib/acr_huff.aln) codec implements the same Huffman codebook and is independently exercised by the web tests.
 
@@ -268,8 +268,8 @@ This entry point accepts a single DER certificate and the matching 32-byte Ed255
 ```lisp
 (import result :as res)
 (import acr_tls :as tls)
-(import exp.web.types :as web)
-(import exp.web.tls_split :as server)
+(import web.types :as web)
+(import web.tls_split :as server)
 
 ;; Stand up a local TLS listener with the same handler for both ALPN protocols.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
@@ -299,15 +299,15 @@ Both should return `Hello over TLS`; check that the second status line says `HTT
 
 ## HTTP/3 over QUIC
 
-[`exp.web.h3_server`](../lib/exp/web/h3_server.aln) serves the same `WebHandler` over RFC 9114 HTTP/3 (ALPN `h3`) on the pure-Alien [`acr_quic`](../lib/acr_quic.aln) and [`acr_h3`](../lib/acr_h3.aln) transports.
+[`web.h3_server`](../lib/web/h3_server.aln) serves the same `WebHandler` over RFC 9114 HTTP/3 (ALPN `h3`) on the pure-Alien [`acr_quic`](../lib/acr_quic.aln) and [`acr_h3`](../lib/acr_h3.aln) transports.
 
 Start from `h3-default-cfg` (loopback host, ephemeral port, fresh Ed25519 identity, 64 connections x 100 streams, 30 s idle timeout, the default body limit, `Alt-Svc` `ma=86400`, security headers with the default CSP) and adjust it with the `h3servercfg-with-*` setters; `h3-validate-cfg` checks every bound. Save as `h3-demo.aln`:
 
 ```lisp
 (import result :as res)
 (import acr_h3 :as h3)
-(import exp.web.types :as web)
-(import exp.web.h3_server :as h3s)
+(import web.types :as web)
+(import web.h3_server :as h3s)
 
 ;; Serve one AlienWeb handler over HTTP/3, then fetch it with the pinned in-process client.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
@@ -347,7 +347,7 @@ Handler execution and lifecycle helpers:
 
 - **Fault isolation:** each handler call, together with rendering and finalizing its response (a deferred `SafeHtml` table page runs its cell functions only then), runs under `xa-try`, so a crash yields `500` on its own stream only.
 - **Finalization (`h3-finalize-resp`):** maps a status outside 200..599 (`h3-final-status`), invalid header bytes or active HTML outside `RespHtml` to `500` and `RespAssetId` to `501`, strips hop-by-hop fields, and sets `nosniff` and `Alt-Svc`.
-- **Routing & requests:** `h3-routed` dispatches through an `exp.web.router` with `404` and `405` plus `Allow`; `h3-to-webreq` builds a `ProtoH3` request, splitting a query off origin-form targets only.
+- **Routing & requests:** `h3-routed` dispatches through an `web.router` with `404` and `405` plus `Allow`; `h3-to-webreq` builds a `ProtoH3` request, splitting a query off origin-form targets only.
 - **Telemetry, shutdown & `Alt-Svc`:** `h3-server-stats` returns an `H3Stats` snapshot (requests, in-flight and peak, status classes, panics, `425`/`413`/`503`/`421`/`400` counts), and `h3-server-stop` sends `GOAWAY`, drains, and closes the UDP socket.
   - To advertise HTTP/3 from an HTTP/1.1 or TLS listener, wrap its handler with `h3-mw-alt-svc` (or format the value with `h3-alt-svc-header`).
 
@@ -363,7 +363,7 @@ Three pure modules (`--caps none --strict-types`) cover the usual production nee
 
 ### Auth, CSRF, PKCE and rate limiting
 
-[`exp.web.auth`](../lib/exp/web/auth.aln) is fail closed throughout and compares secrets with the constant-time `auth-ct-eq`:
+[`web.auth`](../lib/web/auth.aln) is fail closed throughout and compares secrets with the constant-time `auth-ct-eq`:
 
 - **HS256 JWT:** `jwt-sign-hs256` and `jwt-verify-hs256` (secret, token, trusted Unix time, optional expected issuer and audience) require a secret of at least 32 bytes, `alg` exactly `HS256`, canonical base64url, an `exp` claim, valid `nbf`, and a positive trusted clock.
   - `none`, a wrong algorithm or extra segments are rejected. A valid token is still not object authorization.
@@ -377,7 +377,7 @@ Three pure modules (`--caps none --strict-types`) cover the usual production nee
 
 ### Streaming multipart uploads
 
-[`exp.web.upload`](../lib/exp/web/upload.aln) parses RFC 7578 `multipart/form-data` incrementally:
+[`web.upload`](../lib/web/upload.aln) parses RFC 7578 `multipart/form-data` incrementally:
 
 - **Streaming & one-shot API:** `multipart-extract-boundary` validates the `Content-Type` boundary; `multipart-stream-new`, `multipart-stream-feed` (any chunk size down to one byte; tiny feeds are merged so dribbling costs no per-feed heap), and `multipart-stream-finish` parse incrementally.
   - Returns the `MultipartPart` list (name, sanitized filename, content type, data); `multipart-parse` does it in one call.
@@ -389,7 +389,7 @@ Three pure modules (`--caps none --strict-types`) cover the usual production nee
 
 ### Trace Context, Prometheus and probes
 
-[`exp.web.otel`](../lib/exp/web/otel.aln) implements W3C Trace Context Level 1, metrics, and probes:
+[`web.otel`](../lib/web/otel.aln) implements W3C Trace Context Level 1, metrics, and probes:
 
 - **Trace Context:** `otel-parse-traceparent` accepts only lowercase `00-<32 hex>-<16 hex>-<2 hex>` (exactly 55 bytes) with nonzero IDs, parses a future version `01` to `fe` by its version-00 prefix keeping only the sampled flag, and rejects the reserved `ff`.
   - `otel-format-traceparent` prints a `TraceContext`, and `otel-middleware` continues an incoming trace (or starts one) with a deterministic child span from `otel-new-trace-id` / `otel-new-span-id` and echoes a valid `tracestate`.
@@ -401,10 +401,10 @@ Save as `batteries.aln` to try the three modules together:
 
 ```lisp
 (import result :as res)
-(import exp.web.auth :as auth)
-(import exp.web.upload :as up)
-(import exp.web.static_bundle :as sb)
-(import exp.web.otel :as otel)
+(import web.auth :as auth)
+(import web.upload :as up)
+(import web.static_bundle :as sb)
+(import web.otel :as otel)
 
 ;; Exercise PKCE, rate limiting, a split multipart upload, byte ranges and Prometheus output in pure code.
 (def main () -> (list str)
@@ -436,11 +436,11 @@ The third call is denied because the bucket of capacity 2 is empty at the same t
 
 ## Standalone signed webhooks
 
-Use [`exp.web.webhook_core`](../lib/exp/web/webhook_core.aln) to verify the **raw** request body before decoding it. `webhook-verify-request` rejects duplicate signature or ID headers and returns the authenticated `X-Alien-Webhook-Id`. A sender signs `id.timestamp.payload` with HMAC-SHA256 using a distinct secret of at least 32 bytes per subscription. To authorize on metadata outside the payload, both peers must supply the same canonical metadata bytes; that variant signs a separate, length-framed input (`.<byte-count>:<metadata>.id.timestamp.payload`). The verifier accepts the previous key only through its configured Unix expiry. The default freshness window is 300 seconds, with 30 seconds of future skew.
+Use [`web.webhook_core`](../lib/web/webhook_core.aln) to verify the **raw** request body before decoding it. `webhook-verify-request` rejects duplicate signature or ID headers and returns the authenticated `X-Alien-Webhook-Id`. A sender signs `id.timestamp.payload` with HMAC-SHA256 using a distinct secret of at least 32 bytes per subscription. To authorize on metadata outside the payload, both peers must supply the same canonical metadata bytes; that variant signs a separate, length-framed input (`.<byte-count>:<metadata>.id.timestamp.payload`). The verifier accepts the previous key only through its configured Unix expiry. The default freshness window is 300 seconds, with 30 seconds of future skew.
 
 Freshness does not stop replay within the window. Before producing side effects, atomically deduplicate on **(subscription scope, authenticated delivery ID)** in durable storage. Retain the ID for the whole supported retry and manual replay horizon. `webhook-dedup-check` is an immutable check-and-insert transition for a single owner; it rejects new IDs if full and does not replace durable storage or coordinate replicas.
 
-[`exp.web.webhook`](../lib/exp/web/webhook.aln) is an opt-in `--acr` client with no AlienMVC dependency. Use `webhook-breaker-start` with the desired global and per-tenant concurrency limits. Stop the pool with `webhook-breaker-stop` after its active leases have drained. Call `webhook-deliver` once per attempt with an unchanged logical ID; it obtains a fresh timestamp and signs with the supplied active key. The caller owns queuing and retry scheduling. Schedule `WebhookRetryable` with `webhook-backoff-ms`, optionally honoring a `Retry-After` delay in seconds. Do not schedule `WebhookPermanentFail` or `WebhookDelivered` for retry. A valid final `2xx` head is accepted even if the bounded response snippet is incomplete or empty.
+[`web.webhook`](../lib/web/webhook.aln) is an opt-in `--acr` client with no AlienMVC dependency. Use `webhook-breaker-start` with the desired global and per-tenant concurrency limits. Stop the pool with `webhook-breaker-stop` after its active leases have drained. Call `webhook-deliver` once per attempt with an unchanged logical ID; it obtains a fresh timestamp and signs with the supplied active key. The caller owns queuing and retry scheduling. Schedule `WebhookRetryable` with `webhook-backoff-ms`, optionally honoring a `Retry-After` delay in seconds. Do not schedule `WebhookPermanentFail` or `WebhookDelivered` for retry. A valid final `2xx` head is accepted even if the bounded response snippet is incomplete or empty.
 
 The default policy permits HTTPS on port 443 only, with no redirects. If enabled, at most three same-origin `307`/`308` hops can follow a single `Location`. Every hop validates the entire DNS answer set and connects to a checked IP, retaining the original TLS identity and HTTP authority. Configure extras such as VPC CIDRs in the denylist and enforce network egress rules independently: a public IP can still route to a private service, and the resolver cannot report every upstream truncation. An empty CA argument selects the system trust store and fails closed if it is unavailable. IPv6-only TLS endpoints fail closed until the TLS client can dial IPv6. Never enable the HTTP and loopback test options or `ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST=1` in production.
 
@@ -450,11 +450,11 @@ The default circuit opens after three failures for 30 seconds, with a 3-second c
 
 ## Pure-Alien Typed RPC
 
-[`exp.web.aln_rpc`](../lib/exp/web/aln_rpc.aln) provides `ALNR` v1 binary framing, stream-state and credit primitives, and bounded `ABV1` codecs. The 16-byte little-endian frame header carries magic, version, kind, flags, stream ID and payload length.
+[`web.aln_rpc`](../lib/web/aln_rpc.aln) provides `ALNR` v1 binary framing, stream-state and credit primitives, and bounded `ABV1` codecs. The 16-byte little-endian frame header carries magic, version, kind, flags, stream ID and payload length.
 
-Multiplexing is part of the framing model. The checked-in [`exp.web.rpc_net`](../lib/exp/web/rpc_net.aln) server/client implement **unary** calls over loopback TCP with stream IDs, not a general streaming or raw TLS deployment path.
+Multiplexing is part of the framing model. The checked-in [`web.rpc_net`](../lib/web/rpc_net.aln) server/client implement **unary** calls over loopback TCP with stream IDs, not a general streaming or raw TLS deployment path.
 
-[`exp.web.rpc_dsl`](../lib/exp/web/rpc_dsl.aln) provides `defmsg` for a typed struct and its ABV1 encoder, and `rpc-service-build` for a registry of explicitly declared methods. The registry invokes handlers on payload bytes; keep validation and decoding at the boundary and pass typed values to business logic.
+[`web.rpc_dsl`](../lib/web/rpc_dsl.aln) provides `defmsg` for a typed struct and its ABV1 encoder, and `rpc-service-build` for a registry of explicitly declared methods. The registry invokes handlers on payload bytes; keep validation and decoding at the boundary and pass typed values to business logic.
 
 `rpc-call-local` skips the network hop but still takes a payload string; call your underlying typed business function directly to skip serialization too. Method authority and idempotency fields describe policy, not an automatic authorization or retry mechanism.
 
@@ -467,7 +467,7 @@ Multiplexing is part of the framing model. The checked-in [`exp.web.rpc_net`](..
 | GraphQL | `rpc-dispatch-graphql-guarded` parses and validates a document and checks depth and complexity before invoking your resolver. |
 | OpenAPI 3.1 | `openapi-render-service` emits JSON from service metadata. It does not derive complete request/response schemas from arbitrary Alien types. |
 
-The [shared Web status table](../lib/exp/web/types.aln) uses gRPC-compatible `RpcCode` numbers `0..16` plus AlienWeb's `17` (`SCHEMA_MISMATCH`). The ALNR transport checks the service fingerprint.
+The [shared Web status table](../lib/web/types.aln) uses gRPC-compatible `RpcCode` numbers `0..16` plus AlienWeb's `17` (`SCHEMA_MISMATCH`). The ALNR transport checks the service fingerprint.
 
 For HTTP, send the hash as **decimal text** in `x-alien-schema-hash`; a missing or mismatched value returns HTTP `412` with `x-alien-rpc-status: 17`.
 
@@ -483,10 +483,10 @@ For a native raw TCP server/client and a local schema-mismatch check, run the [A
 
 ## Browser RPC with `wasm32-web`
 
-Compile the [i61 Wasm codec](../lib/exp/web/wasm_rpc.aln) and the [local math server](../tests/web/wasm_rpc_srv.aln). Use `--out-obj` for Wasm; the current codec uses untyped FFI buffer parameters, so leave off `--strict-types` **for the Wasm build only**.
+Compile the [i61 Wasm codec](../lib/web/wasm_rpc.aln) and the [local math server](../tests/web/wasm_rpc_srv.aln). Use `--out-obj` for Wasm; the current codec uses untyped FFI buffer parameters, so leave off `--strict-types` **for the Wasm build only**.
 
 ```bash
-./build/alien --target wasm32-web --lib-dir lib --file lib/exp/web/wasm_rpc.aln --out-obj client.wasm
+./build/alien --target wasm32-web --lib-dir lib --file lib/web/wasm_rpc.aln --out-obj client.wasm
 ./build/alien --acr --strict-types --lib-dir lib --file tests/web/wasm_rpc_srv.aln --out-elf rpc-demo
 ./rpc-demo
 # READY <port> <schema_hash>
@@ -498,7 +498,7 @@ Set `PORT` and `SCHEMA_HASH` from that line. With Node.js and `fetch` available,
 node tests/web/wasm_rpc_e2e.mjs client.wasm "http://127.0.0.1:$PORT" "$SCHEMA_HASH"
 ```
 
-In a browser, serve the `.wasm` and [`wasm_bridge.mjs`](../lib/exp/web/wasm_bridge.mjs) as assets. Import `createAlienRpcWasmClient` from the bridge, pass it the Wasm bytes, and call `callHttpUnaryI61` with the endpoint URL, a BigInt, the schema hash as a string, and an optional timeout in milliseconds.
+In a browser, serve the `.wasm` and [`wasm_bridge.mjs`](../lib/web/wasm_bridge.mjs) as assets. Import `createAlienRpcWasmClient` from the bridge, pass it the Wasm bytes, and call `callHttpUnaryI61` with the endpoint URL, a BigInt, the schema hash as a string, and an optional timeout in milliseconds.
 
 Use same-origin hosting where possible; otherwise you must provide CORS for the custom request header. This particular bridge is an i61 unary client, not a generator for arbitrary schemas or a WebSocket client.
 
@@ -516,7 +516,7 @@ Each slot carries one call at a time under the same timeout, size cap and i61 ch
 
 ### RFC 6455 WebSocket codec
 
-[`exp.web.ws`](../lib/exp/web/ws.aln) is a pure codec with no effect tags; the socket loop belongs to your actor. It includes RFC 3174 SHA-1 and Base64 (`ws-sha1`, `ws-base64`, `ws-base64-decode`) for `ws-accept-key`.
+[`web.ws`](../lib/web/ws.aln) is a pure codec with no effect tags; the socket loop belongs to your actor. It includes RFC 3174 SHA-1 and Base64 (`ws-sha1`, `ws-base64`, `ws-base64-decode`) for `ws-accept-key`.
 
 - **Upgrade:** `ws-upgrade-validate` checks a `WebReq` against a mandatory, fail-closed Origin allowlist and returns the accept key or a `WebErr`. Serialize the answer with `ws-upgrade-response-bytes` (canonical `101 Switching Protocols`) or `ws-upgrade-error-response-bytes`.
 - **Frames:** `ws-encode-frame` writes unmasked server frames with 7-, 16- and 64-bit lengths (control payloads capped at 125 bytes); `ws-encode-masked-frame` writes client frames.
@@ -527,13 +527,13 @@ The module imports the ACR WebSocket wire helpers, so compile programs that use 
 
 ### Server-Sent Events
 
-[`exp.web.sse`](../lib/exp/web/sse.aln) is pure and builds under `--caps none`. `sse-event-bytes` splits multi-line data into `data:` lines and rejects CR, LF or NUL in the event and ID fields (`sse-field-safe-p`).
+[`web.sse`](../lib/web/sse.aln) is pure and builds under `--caps none`. `sse-event-bytes` splits multi-line data into `data:` lines and rejects CR, LF or NUL in the event and ID fields (`sse-field-safe-p`).
 
 `sse-comment-bytes` and `sse-retry-bytes` frame heartbeats and reconnection hints, each returning a `Result`. `sse-resp-headers` and `sse-resp-head-bytes` provide the hardened stream headers. Save as `sse.aln`:
 
 ```lisp
 (import result :as res)
-(import exp.web.sse :as sse)
+(import web.sse :as sse)
 
 ;; Frame one multi-line SSE event and show that a CR/LF in the event name is refused.
 (def main () -> (list str)
@@ -548,7 +548,7 @@ The module imports the ACR WebSocket wire helpers, so compile programs that use 
 
 ### Wasm dev host
 
-[`exp.web.dev_host`](../lib/exp/web/dev_host.aln) is a development server for Alien-UI, AlienPic and SPA work:
+[`web.dev_host`](../lib/web/dev_host.aln) is a development server for Alien-UI, AlienPic and SPA work:
 
 - **Setup & ports:** build a `DevHostCfg` from `dev-host-default-cfg`, register in-memory assets with `dev-host-add-asset` (a startup `VerifiedAsset` manifest, MIME types from `dev-mime-for-path`), and start it with `dev-host-ws-start` on port `0` or a fixed port.
   - Pass `0` or a positive port: like the other ACR listeners, a negative port binds all interfaces.
@@ -558,7 +558,7 @@ The module imports the ACR WebSocket wire helpers, so compile programs that use 
 
 ### Hot-reload server (`alien-dev-v1`)
 
-[`exp.web.dev_reload`](../lib/exp/web/dev_reload.aln) is a dev-only WebSocket server that pushes AMBC bytecode revisions to Alien-UI clients:
+[`web.dev_reload`](../lib/web/dev_reload.aln) is a dev-only WebSocket server that pushes AMBC bytecode revisions to Alien-UI clients:
 
 - `dev-reload-start` (revision 0) or `dev-reload-start-with` (initial revision and bytecode) binds **127.0.0.1 only** and refuses negative ports.
 - Host and Origin must match the bound port, and the client must negotiate `Sec-WebSocket-Protocol: alien-dev-v1` on `/__alien_dev/ws` (`DEV-RELOAD-SUBPROTO`, `DEV-RELOAD-WS-PATH`).
@@ -570,11 +570,11 @@ The [dev-reload suite](../tests/web/slice_w_dev_reload_test.aln) covers the hand
 
 ## Reactive Live Views and Commit-Atomic CDC
 
-Use [`exp.web.live`](../lib/exp/web/live.aln) to validate events and serialize revisioned DOM patches. Keep state transitions pure. Save this as `patch.aln` to emit one text patch for an element with ID `u-count`:
+Use [`web.live`](../lib/web/live.aln) to validate events and serialize revisioned DOM patches. Keep state transitions pure. Save this as `patch.aln` to emit one text patch for an element with ID `u-count`:
 
 ```lisp
 (import result :as res)
-(import exp.web.live :as live)
+(import web.live :as live)
 
 ;; Encode the change from revision 0 to revision 1.
 (def main () -> str
@@ -592,9 +592,9 @@ The encoding has an expected revision (`exp`), a new revision (`rev`), and an `o
 
 The supplied browser bootstrap expects a reserved `aw-live-root` element, which ordinary `h-el` ID attributes cannot produce because the renderer prefixes them with `u-`. To use it as written, provide that root in a trusted application shell; otherwise supply an applier that targets your own rendered root.
 
-Mounting an authenticated live endpoint is also application work, not an implicit server route; use the `exp.web.ws` or `exp.web.sse` codecs above for the transport.
+Mounting an authenticated live endpoint is also application work, not an implicit server route; use the `web.ws` or `web.sse` codecs above for the transport.
 
-[`exp.web.live_acr`](../lib/exp/web/live_acr.aln) supplies two supervised-workflow building blocks, both exercised by the ACR suite above:
+[`web.live_acr`](../lib/web/live_acr.aln) supplies two supervised-workflow building blocks, both exercised by the ACR suite above:
 
 1. **Admission:**
    - After authentication and an origin check, mint a short-lived, audience-bound `AttachGrant` and send it as attach data, not in the URL.
@@ -614,9 +614,9 @@ Mounting an authenticated live endpoint is also application work, not an implici
 
 ## In-Process Data and MVCC Leases
 
-[`exp.web.data`](../lib/exp/web/data.aln) provides a `LeaseAuthority` actor and a small in-memory `MvccStore`. Use it as a starting point for an in-process adapter: call typed functions on an immutable snapshot in the same actor as the Web request, rather than round-tripping database values through RPC, SQL text or JSON.
+[`web.data`](../lib/web/data.aln) provides a `LeaseAuthority` actor and a small in-memory `MvccStore`. Use it as a starting point for an in-process adapter: call typed functions on an immutable snapshot in the same actor as the Web request, rather than round-tripping database values through RPC, SQL text or JSON.
 
-Cross-actor messages may still copy values. The module does not automatically connect to [AlienDB](../lib/exp/db/) shards, enforce application row policies, or ship a durable write adapter.
+Cross-actor messages may still copy values. The module does not automatically connect to [AlienDB](../lib/db/) shards, enforce application row policies, or ship a durable write adapter.
 
 For fenced reads, authorize the principal first, acquire a `DbReadCap` for the chosen snapshot with `lease-acquire`, and check `lease-check-read` at the data boundary. The lease owner registers helper actors with `lease-add-reader` before they read; each helper calls `lease-done-reader` when finished.
 
@@ -640,7 +640,7 @@ The [W6 benchmark](../bench/web/bench_w6_db.aln) shows the full pattern (local c
 Save as `snapshot.aln` to see an in-process read at a previous commit. This example needs no actor lease because the store is local and immutable. Compile with `--acr` because the module also imports the actor and lease machinery.
 
 ```lisp
-(import exp.web.data :as data)
+(import web.data :as data)
 
 ;; Read the same key at two committed versions without encoding either value.
 (def main () -> (list (? str))
@@ -665,8 +665,8 @@ It also serves a `StaticBundle` hosting `/app.js`, `/wasm_bridge.mjs` and `/wasm
 ./build/alien --acr --strict-types -O2 --lib-dir lib --file examples/web/alienweb_fullstack.aln --out-elf fullstack
 ./fullstack --self-test
 # [PASS] alienweb_fullstack self-test passed
-./build/alien --target wasm32-web --lib-dir lib --file lib/exp/web/wasm_rpc.aln --out-obj wasm_rpc.wasm
-./fullstack --serve --port 0 --wasm-path wasm_rpc.wasm --bridge-path lib/exp/web/wasm_bridge.mjs
+./build/alien --target wasm32-web --lib-dir lib --file lib/web/wasm_rpc.aln --out-obj wasm_rpc.wasm
+./fullstack --serve --port 0 --wasm-path wasm_rpc.wasm --bridge-path lib/web/wasm_bridge.mjs
 ```
 
 [`tests/web/browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs) drives the same binary end to end:
@@ -965,13 +965,13 @@ Benchmark prerequisites and runtime tuning:
 
 ---
 
-## Building Full-Stack Web Apps with AlienMVC (`exp.mvc`)
+## Building Full-Stack Web Apps with AlienMVC (`mvc`)
 
-`exp.web` gives you direct control over HTTP/1.1, TLS 1.3 + HTTP/2, `SafeHtml`, `ALNR` RPC, and live streams.
+`web` gives you direct control over HTTP/1.1, TLS 1.3 + HTTP/2, `SafeHtml`, `ALNR` RPC, and live streams.
 
-When you are building a full-stack web application (models, forms, sessions, CSRF, migrations, background jobs, and real-time updates) or sharing domain schemas and live sync across Web, AlienTouch, Native Desktop, and AlienOS, use **[AlienMVC (`exp.mvc`)](ALIEN-MVC-GUIDE.md)** on top of `exp.web`:
+When you are building a full-stack web application (models, forms, sessions, CSRF, migrations, background jobs, and real-time updates) or sharing domain schemas and live sync across Web, AlienTouch, Native Desktop, and AlienOS, use **[AlienMVC (`mvc`)](ALIEN-MVC-GUIDE.md)** on top of `web`:
 
-- **Compile-time MVC macros**: `defschema`/`defmodel` (`exp.db` MVCC + delta-replicated `MvcRepo`), `defview`/`deflayout` (single-pass `SafeHtmlBuilder` with zero raw-HTML escape hatch), `defroutes` (path-first `BearerScopeTable`), `defcontroller` (inlined `before-action` chains), `defjob`, and `defapp`.
-- **Multi-platform live sync**: pair `exp.mvc.stream` (HTML DOM patches for browsers) with `exp.mvc.sync_broker` (`mvc-delta-v1` SSE with session `sid` or Bearer `"jwt:" + jti` grants) so one AlienWeb server synchronizes AlienTouch, Native Desktop, and AlienOS clients from the same AlienDB store.
-- **Wave 6.5 real kernel `WebReq.peer-addr` & production wiring**: [`exp.web.server`](../lib/exp/web/server.aln) (H1) and [`exp.web.tls_split`](../lib/exp/web/tls_split.aln) (TLS 1.3 H1 and H2) populate `WebReq.peer-addr` once per accepted TCP socket via `acr_net/acr-tcp-peer-addr` (zero per-request syscall overhead; [`exp.web.h3_server`](../lib/exp/web/h3_server.aln) keeps `""` fail-closed until `acr_h3` exposes QUIC peer addresses). This unlocks live `exp.web.proxy/proxy-extract-client` trusted CIDR attribution and loopback `/metrics` authentication in [`exp.mvc.prod`](../lib/exp/mvc/prod.aln) alongside cooperative `SIGTERM`/`SIGINT` graceful drain (`acr-signal-wait`).
+- **Compile-time MVC macros**: `defschema`/`defmodel` (`db` MVCC + delta-replicated `MvcRepo`), `defview`/`deflayout` (single-pass `SafeHtmlBuilder` with zero raw-HTML escape hatch), `defroutes` (path-first `BearerScopeTable`), `defcontroller` (inlined `before-action` chains), `defjob`, and `defapp`.
+- **Multi-platform live sync**: pair `mvc.stream` (HTML DOM patches for browsers) with `mvc.sync_broker` (`mvc-delta-v1` SSE with session `sid` or Bearer `"jwt:" + jti` grants) so one AlienWeb server synchronizes AlienTouch, Native Desktop, and AlienOS clients from the same AlienDB store.
+- **Wave 6.5 real kernel `WebReq.peer-addr` & production wiring**: [`web.server`](../lib/web/server.aln) (H1) and [`web.tls_split`](../lib/web/tls_split.aln) (TLS 1.3 H1 and H2) populate `WebReq.peer-addr` once per accepted TCP socket via `acr_net/acr-tcp-peer-addr` (zero per-request syscall overhead; [`web.h3_server`](../lib/web/h3_server.aln) keeps `""` fail-closed until `acr_h3` exposes QUIC peer addresses). This unlocks live `web.proxy/proxy-extract-client` trusted CIDR attribution and loopback `/metrics` authentication in [`mvc.prod`](../lib/mvc/prod.aln) alongside cooperative `SIGTERM`/`SIGINT` graceful drain (`acr-signal-wait`).
 - **Next steps**: see the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, the **[Flagship Multi-Tenant SaaS Showcase](../examples/mvc/alienmvc_saas.aln)**, and the runnable **[Universal AlienPic Web Server](../examples/alienpic/mvc/web_app.aln)**.

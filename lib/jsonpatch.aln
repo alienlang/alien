@@ -1,0 +1,661 @@
+;;; lib/jsonpatch.aln -- Pure RFC 6901 JSON Pointer, RFC 6902 JSON Patch and diff, RFC 7396 Merge Patch facade
+;;; Usage:
+;;;   (import jsonpath :as jp)    ; the typed JSON value model (JNull, JBool, JInt, JBig, JFloat, JStr, JArr, JObj)
+;;;   (import jsonpatch :as jpt)
+;;;   (jpt/jptr-set doc "/a/b" (jp/JInt 1))        ; -> (res/Ok new-doc) or (res/Err "jsonpatch: ...")
+;;;   (jpt/json-patch-apply doc (jpt/json-diff-unwrap (jpt/json-diff a b)))
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`). The pointer, patch and merge engines and the LCS diff are the hardened
+;;; jsonpath ones (persistent rebuilds, so a failing patch never changes its input; node, depth and step caps
+;;; checked before work is done). This module adds a linear structural diff (json-diff: sorted members, arrays trimmed
+;;; of their common prefix and suffix and diffed pairwise), pointer set and delete, patch documents as JSON values,
+;;; merge-patch generation and the JSON value utilities jsonschema and jmespath share: exact number ordering,
+;;; code point counts and canonical equality keys. Every fallible call returns (res/Ok v) or (res/Err "jsonpatch: ...")
+;;; and never raises.
+
+(module jsonpatch
+  (export jptr-get jptr-has? jptr-set jptr-del jptr-parse jptr-format jptr-escape jptr-unescape
+          json-patch-apply json-patch-apply-opts json-patch-apply-ops json-patch-test
+          json-patch-parse json-patch-format json-diff json-diff-ops json-diff-lcs json-diff-lcs-ops json-diff-unwrap
+          json-merge-patch json-merge-diff
+          default-patch-opts patch-opts
+          json-equal? json-identical? json-compare json-number? json-valid-number? json-integral? json-codepoints
+          json-canonical-key json-type-name json-floor-int)
+  (import result :as res)
+  (import jsonpath :as jp)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Error prefixes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rewrites an jsonpath error so every message of this module starts with "jsonpatch: ".
+  (def- rebrand ((e str)) -> str
+    (if (string-eq-at e 0 "jsonpath: ") (cat "jsonpatch: " (sub e 10 (len e))) (cat "jsonpatch: " e)))
+
+  ;; Rebrands the error of a value result.
+  (def- (rb a) ((r (res/Result a str))) -> (res/Result a str)
+    (match r
+      ((res/Ok v) (res/Ok v))
+      ((res/Err e) (res/Err (rebrand e)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RFC 6901 JSON Pointer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits a pointer into unescaped reference tokens; "~01" decodes to "~1" and other "~" escapes are errors.
+  (def jptr-parse ((ptr str)) -> (res/Result (list str) str)
+    (rb (jp/jptr-parse ptr)))
+
+  ;; Joins reference tokens into a pointer, escaping "~" and "/" (Err past 64 MiB).
+  (def jptr-format ((toks (list str))) -> (res/Result str str)
+    (rb (jp/jptr-format toks)))
+
+  ;; Escapes one reference token ("~" to "~0", "/" to "~1").
+  (def jptr-escape ((tok str)) -> (res/Result str str)
+    (rb (jp/jptr-escape tok)))
+
+  ;; Decodes one escaped reference token ("~1" to "/", "~0" to "~"); a "/" or another "~" escape is an error.
+  (def jptr-unescape ((tok str)) -> (res/Result str str)
+    (if (fx>= (bytes-find-byte tok 0 47) 0)
+      (res/Err "jsonpatch: reference token contains an unescaped /")
+      (match (jptr-parse (cat "/" tok))
+        ((res/Err e) (res/Err e))
+        ((res/Ok ts) (res/Ok (if (pairp ts) (car ts) ""))))))
+
+  ;; Resolves ptr against doc. Array tokens must be "0" or digits without leading zeros below the length.
+  (def jptr-get ((doc jp/JVal) (ptr str)) -> (res/Result jp/JVal str)
+    (rb (jp/jptr-get doc ptr)))
+
+  ;; True when ptr is a valid pointer naming an existing location of doc.
+  (def jptr-has? ((doc jp/JVal) (ptr str)) -> bool
+    (jp/jptr-has? doc ptr))
+
+  ;; Sets the value at ptr: an existing location is replaced, a missing object member is added, and an array index
+  ;; equal to the length or "-" appends; the parent must exist. The empty pointer replaces the whole document.
+  (def jptr-set ((doc jp/JVal) (ptr str) (v jp/JVal)) -> (res/Result jp/JVal str)
+    (rb (jp/jpatch-apply doc (list (if (jp/jptr-has? doc ptr) (jp/PReplace ptr v) (jp/PAdd ptr v))))))
+
+  ;; Removes the value at ptr (the document root cannot be removed).
+  (def jptr-del ((doc jp/JVal) (ptr str)) -> (res/Result jp/JVal str)
+    (rb (jp/jpatch-apply doc (list (jp/PRemove ptr)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RFC 6902 JSON Patch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default caps: 500,000 inserted nodes (shared subtrees counted per occurrence), nesting 128 and 10,000,000 steps.
+  (def default-patch-opts () -> jp/JPatchOpts
+    (jp/default-jpatch-opts))
+
+  ;; Builds patch caps from exact integers of any size (clamped; Err for non-integers).
+  (def (patch-opts a b c) ((max-nodes a) (max-depth b) (max-steps c)) -> (res/Result jp/JPatchOpts str)
+    (rb (jp/jpatch-opts max-nodes max-depth max-steps)))
+
+  ;; Parses RFC 6902 patch text into operations (duplicate member names rejected, as RFC 6902 A.13 requires).
+  (def json-patch-parse ((text str)) -> (res/Result (list jp/JPatchOp) str)
+    (rb (jp/jpatch-parse text)))
+
+  ;; Serializes operations as RFC 6902 patch text.
+  (def json-patch-format ((ops (list jp/JPatchOp))) -> (res/Result str str)
+    (rb (jp/jpatch-format ops)))
+
+  ;; Applies a patch document (a JSON array of operation objects) atomically under the default caps: the first
+  ;; failing operation returns Err naming its index and the caller's doc is never modified.
+  (def json-patch-apply ((doc jp/JVal) (patch jp/JVal)) -> (res/Result jp/JVal str)
+    (json-patch-apply-opts doc patch (default-patch-opts)))
+
+  ;; Applies a patch document atomically under explicit caps.
+  (def json-patch-apply-opts ((doc jp/JVal) (patch jp/JVal) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
+    (match (jp/jpatch-from-jval patch)
+      ((res/Err e) (res/Err (rebrand e)))
+      ((res/Ok ops) (rb (jp/jpatch-apply-opts doc ops opts)))))
+
+  ;; Applies typed operations atomically under explicit caps.
+  (def json-patch-apply-ops ((doc jp/JVal) (ops (list jp/JPatchOp)) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
+    (rb (jp/jpatch-apply-opts doc ops opts)))
+
+  ;; True when the whole patch document applies to doc (every test operation passes and every target exists).
+  (def json-patch-test ((doc jp/JVal) (patch jp/JVal)) -> bool
+    (match (json-patch-apply doc patch)
+      ((res/Ok _) t)
+      ((res/Err _) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Structural diff
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes typed RFC 6902 operations turning a into b: equal subtrees emit nothing, object members are added,
+  ;; removed, renamed (move) or diffed recursively, and arrays follow a longest-common-subsequence edit script.
+  (def json-diff-ops ((a jp/JVal) (b jp/JVal)) -> (res/Result (list jp/JPatchOp) str)
+    (res/Ok (reverse (sdiff a b nil 0 0 nil))))
+
+  ;; Computes the patch document turning a into b in time linear in their sizes; applying it to a reproduces b
+  ;; exactly (integer versus float and the sign of zero included).
+  (def json-diff ((a jp/JVal) (b jp/JVal)) -> (res/Result jp/JVal str)
+    (match (json-diff-ops a b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ops) (res/Ok (jp/jpatch-to-jval ops)))))
+
+  ;; Typed operations of a minimal edit script: a longest-common-subsequence diff of arrays with moves for renamed or
+  ;; relocated values (jsonpath's diff; more work than json-diff-ops, shorter patches for reordered arrays).
+  (def json-diff-lcs-ops ((a jp/JVal) (b jp/JVal)) -> (res/Result (list jp/JPatchOp) str)
+    (rb (jp/jpatch-diff a b)))
+
+  ;; The patch document of json-diff-lcs-ops.
+  (def json-diff-lcs ((a jp/JVal) (b jp/JVal)) -> (res/Result jp/JVal str)
+    (match (json-diff-lcs-ops a b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ops) (res/Ok (jp/jpatch-to-jval ops)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Structural diff
+  ;; ---------------------------------------------------------------------------
+
+  ;; Containers nested deeper than this are replaced whole instead of diffed (the patch stays exact).
+  (def- diff-depth () -> i64 512)
+
+  ;; Longest pointer the diff builds (a container whose member pointers would be longer is replaced whole).
+  (def- ptr-cap () -> i64 16777216)
+
+  ;; Diffs a into b at the location whose pointer tokens are toks (innermost first, plen bytes as a pointer), pushing
+  ;; ops newest first.
+  (def- sdiff ((a jp/JVal) (b jp/JVal) (toks (list str)) (plen i64) (depth i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (match a
+      ((jp/JObj ma)
+       (match b
+         ((jp/JObj mb) (if (fx> depth (diff-depth)) (replace-op a b toks acc) (obj-diff ma mb b toks plen depth acc)))
+         (_ (cons (jp/PReplace (ptr-of toks) b) acc))))
+      ((jp/JArr xa)
+       (match b
+         ((jp/JArr xb)
+          (if (or (fx> depth (diff-depth)) (fx> (fx+ plen 24) (ptr-cap))) (replace-op a b toks acc) (arr-diff xa xb toks plen depth acc)))
+         (_ (cons (jp/PReplace (ptr-of toks) b) acc))))
+      (_ (replace-op a b toks acc))))
+
+  ;; A replace by b unless a is identical to it.
+  (def- replace-op ((a jp/JVal) (b jp/JVal) (toks (list str)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (ident? a b) acc (cons (jp/PReplace (ptr-of toks) b) acc)))
+
+  ;; Exact identity (integer versus float and the sign of zero count) without allocating beyond key lists: scalars
+  ;; are compared directly and containers element by element or member by member, stopping at the first difference.
+  ;; Past 64 levels the jsonpath comparison takes over.
+  (def- ident? ((a jp/JVal) (b jp/JVal)) -> bool
+    (ident-at? a b 0))
+
+  ;; ident? at nesting depth.
+  (def- ident-at? ((a jp/JVal) (b jp/JVal) (depth i64)) -> bool
+    (match a
+      ((jp/JStr x) (match b ((jp/JStr y) (equal x y)) (_ nil)))
+      ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ nil)))
+      ((jp/JFloat x) (match b ((jp/JFloat y) (and (f64= x y) (or (not (f64= x 0.0)) (eq (f64< (f64/ 1.0 x) 0.0) (f64< (f64/ 1.0 y) 0.0))))) (_ nil)))
+      ((jp/JBool x) (match b ((jp/JBool y) (if x y (not y))) (_ nil)))
+      ((jp/JNull) (match b ((jp/JNull) t) (_ nil)))
+      ((jp/JArr xs)
+       (match b
+         ((jp/JArr ys) (and (fx= (len xs) (len ys)) (if (fx> depth 64) (jp/jval-identical? a b) (arr-ident? xs ys 0 (fx+ depth 1)))))
+         (_ nil)))
+      ((jp/JObj ma)
+       (match b
+         ((jp/JObj mb) (and (fx= (len ma) (len mb)) (if (fx> depth 64) (jp/jval-identical? a b) (obj-ident? ma mb (map-keys ma) (fx+ depth 1)))))
+         (_ nil)))
+      (_ (jp/jval-identical? a b))))
+
+  ;; Elementwise ident? from i.
+  (def- arr-ident? ((xs (vec jp/JVal)) (ys (vec jp/JVal)) (i i64) (depth i64)) -> bool
+    (cond
+      ((fx>= i (len xs)) t)
+      ((ident-at? (at xs i) (at ys i) depth) (arr-ident? xs ys (fx+ i 1) depth))
+      (t nil)))
+
+  ;; Memberwise ident? over the names ks of ma (the objects have equally many members).
+  (def- obj-ident? ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (ks (list str)) (depth i64)) -> bool
+    (if (null ks)
+      t
+      (let ((y (member-of mb (car ks))))
+        (cond
+          ((null y) nil)
+          ((ident-at? (get ma (car ks)) y depth) (obj-ident? ma mb (cdr ks) depth))
+          (t nil)))))
+
+  ;; Members of b in sorted order are diffed when shared and added otherwise; members of a missing from b are then
+  ;; removed (their keys are only listed when fewer members were shared than a has). A member pointer past ptr-cap
+  ;; replaces the whole object instead.
+  (def- obj-diff ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal) (toks (list str)) (plen i64) (depth i64)
+                  (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (bind ((acc2 (list jp/JPatchOp)) (shared i64) (ok bool)) (mem-diff ma mb (map-keys mb) toks plen depth acc 0)
+      (cond
+        ((not ok) (cons (jp/PReplace (ptr-of toks) b) acc))
+        ((fx= shared (len ma)) acc2)
+        (t
+         (bind ((acc3 (list jp/JPatchOp)) (ok2 bool)) (removed mb (map-keys ma) toks plen acc2)
+           (if ok2 acc3 (cons (jp/PReplace (ptr-of toks) b) acc)))))))
+
+  ;; The member k of m, or nil (one lookup; member values are never nil).
+  (def- member-of ((m (map str jp/JVal)) (k str)) -> (? jp/JVal)
+    (get m k))
+
+  ;; Diffs or adds the members ks of mb: (values ops shared-count fits).
+  (def- mem-diff ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (ks (list str)) (toks (list str)) (plen i64) (depth i64)
+                  (acc (list jp/JPatchOp)) (shared i64)) -> (values (list jp/JPatchOp) i64 bool)
+    (if (null ks)
+      (values acc shared t)
+      (let* ((k (car ks))
+             (kl (fx+ plen (fx+ 1 (esc-len k))))
+             (x (member-of ma k)))
+        (cond
+          ((fx> kl (ptr-cap)) (values acc shared nil))
+          ((null x) (mem-diff ma mb (cdr ks) toks plen depth (cons (jp/PAdd (ptr-of (cons k toks)) (get mb k)) acc) shared))
+          (t (mem-diff ma mb (cdr ks) toks plen depth (sdiff x (get mb k) (cons k toks) kl (fx+ depth 1) acc) (fx+ shared 1)))))))
+
+  ;; Removes the keys ks absent from mb: (values ops fits).
+  (def- removed ((mb (map str jp/JVal)) (ks (list str)) (toks (list str)) (plen i64) (acc (list jp/JPatchOp)))
+    -> (values (list jp/JPatchOp) bool)
+    (cond
+      ((null ks) (values acc t))
+      ((has mb (car ks)) (removed mb (cdr ks) toks plen acc))
+      ((fx> (fx+ plen (fx+ 1 (esc-len (car ks)))) (ptr-cap)) (values acc nil))
+      (t (removed mb (cdr ks) toks plen (cons (jp/PRemove (ptr-of (cons (car ks) toks))) acc)))))
+
+  ;; Arrays keep their identical prefix and suffix; the middles are diffed pairwise, then the longer middle's tail is
+  ;; added (in increasing index order) or the shorter's excess removed (from the highest index down).
+  (def- arr-diff ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (toks (list str)) (plen i64) (depth i64) (acc (list jp/JPatchOp)))
+    -> (list jp/JPatchOp)
+    (let* ((na (len xa))
+           (nb (len xb))
+           (lo (if (fx< na nb) na nb))
+           (p (prefix xa xb 0 lo))
+           (sf (suffix xa xb 0 (fx- lo p) na nb))
+           (ma (fx- (fx- na p) sf))
+           (mb (fx- (fx- nb p) sf))
+           (m (if (fx< ma mb) ma mb))
+           (acc1 (pairs xa xb p 0 m toks plen depth acc)))
+      (if (fx> mb ma) (adds xb p m mb toks acc1) (removes p (fx- ma 1) m toks acc1))))
+
+  ;; Length of the identical prefix of xa and xb (at most n).
+  (def- prefix ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ident? (at xa i) (at xb i))) (prefix xa xb (fx+ i 1) n) i))
+
+  ;; Length of the identical suffix (at most limit).
+  (def- suffix ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (j i64) (limit i64) (na i64) (nb i64)) -> i64
+    (if (and (fx< j limit) (ident? (at xa (fx- (fx- na 1) j)) (at xb (fx- (fx- nb 1) j))))
+      (suffix xa xb (fx+ j 1) limit na nb)
+      j))
+
+  ;; Diffs positions p+i for i < m.
+  (def- pairs ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (p i64) (i i64) (m i64) (toks (list str)) (plen i64) (depth i64)
+               (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (fx>= i m)
+      acc
+      (let ((tok (str (fx+ p i))))
+        (pairs xa xb p (fx+ i 1) m toks plen depth
+               (sdiff (at xa (fx+ p i)) (at xb (fx+ p i)) (cons tok toks) (fx+ plen (fx+ 1 (len tok))) (fx+ depth 1) acc)))))
+
+  ;; Adds xb[p+j] at p+j for j in [j, mb).
+  (def- adds ((xb (vec jp/JVal)) (p i64) (j i64) (mb i64) (toks (list str)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (fx>= j mb) acc (adds xb p (fx+ j 1) mb toks (cons (jp/PAdd (ptr-of (cons (str (fx+ p j)) toks)) (at xb (fx+ p j))) acc))))
+
+  ;; Removes positions p+j for j from j down to m.
+  (def- removes ((p i64) (j i64) (m i64) (toks (list str)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (fx< j m) acc (removes p (fx- j 1) m toks (cons (jp/PRemove (ptr-of (cons (str (fx+ p j)) toks))) acc))))
+
+  ;; Escaped length of a reference token ("~" and "/" take two bytes).
+  (def- esc-len ((tok str)) -> i64
+    (if (and (fx< (bytes-find-byte tok 0 126) 0) (fx< (bytes-find-byte tok 0 47) 0)) (len tok) (esc-count tok 0 (len tok) 0)))
+
+  ;; Counts escaped bytes.
+  (def- esc-count ((tok str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (esc-count tok (fx+ i 1) n (fx+ acc (if (or (fx= (byte tok i) 126) (fx= (byte tok i) 47)) 2 1)))))
+
+  ;; The RFC 6901 pointer of tokens toks (innermost first).
+  (def- ptr-of ((toks (list str))) -> str
+    (if (null toks) "" (strbuf-to-str (ptr-loop (reverse toks) (strbuf-new 32)))))
+
+  ;; Appends "/" and each escaped token.
+  (def- ptr-loop ((ts (list str)) (out !strbuf)) -> !strbuf
+    (if (null ts) out (ptr-loop (cdr ts) (esc-push (car ts) 0 (len (car ts)) (strbuf-push-byte! out 47)))))
+
+  ;; Appends tok[i, n) escaped.
+  (def- esc-push ((tok str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n) out)
+      ((fx= (byte tok i) 126) (esc-push tok (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! out 126) 48)))
+      ((fx= (byte tok i) 47) (esc-push tok (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! out 126) 49)))
+      (t (esc-push tok (fx+ i 1) n (strbuf-push-byte! out (byte tok i))))))
+
+  ;; Returns the patch of a diff result, or an empty patch when the diff failed.
+  (def json-diff-unwrap ((r (res/Result jp/JVal str))) -> jp/JVal
+    (match r
+      ((res/Ok p) p)
+      ((res/Err _) (jp/JArr (vec)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RFC 7396 JSON Merge Patch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Applies a merge patch: object patches merge member by member (null deletes, objects recurse into the member or a
+  ;; fresh {}), any other patch replaces the target; Err past 1024 nested objects.
+  (def json-merge-patch ((target jp/JVal) (patch jp/JVal)) -> (res/Result jp/JVal str)
+    (rb (jp/jmerge-patch target patch)))
+
+  ;; Generates a merge patch turning a into b (members of a missing from b become null, changed members recurse), so
+  ;; that json-merge-patch of a and the result is b. Err when the patch would have to write a null object member,
+  ;; which merging deletes instead, or b nests deeper than 1024 objects.
+  (def json-merge-diff ((a jp/JVal) (b jp/JVal)) -> (res/Result jp/JVal str)
+    (merge-diff-at a b 0))
+
+  ;; Error for a b that needs a null member a merge patch cannot write.
+  (def- null-msg () -> str
+    "jsonpatch: merge patch cannot express a null object member")
+
+  ;; Error for a b whose patch would nest objects deeper than json-merge-patch accepts.
+  (def- depth-msg () -> str
+    "jsonpatch: merge diff nesting exceeds 1024 levels")
+
+  ;; Accepts object b, placed at object nesting depth, as a whole patch value (merged into a fresh {}), unless it holds
+  ;; a null member somewhere or an object of it would sit at depth 1024 or deeper (json-merge-patch refuses those).
+  (def- whole-obj ((b jp/JVal) (depth i64)) -> (res/Result jp/JVal str)
+    (case (obj-scan (list (cons b depth)) 0)
+      ((0) (res/Ok b))
+      ((1) (res/Err (null-msg)))
+      (else (res/Err (depth-msg)))))
+
+  ;; Walks the objects nested in the work values (through objects only, as merging never enters arrays), each paired
+  ;; with its nesting depth: 1 at a null member, 2 at an object at depth 1024 or past 1,000,000 visited objects, else 0.
+  (def- obj-scan ((work (list (pair jp/JVal i64))) (seen i64)) -> i64
+    (cond
+      ((null work) 0)
+      ((fx> seen 1000000) 2)
+      (t
+       (let ((d (cdr (car work))))
+         (match (car (car work))
+           ((jp/JObj m)
+            (if (fx>= d 1024)
+              2
+              (let ((vs (obj-vals m (map-keys m) (fx+ d 1) (cdr work))))
+                (if (car vs) 1 (obj-scan (cdr vs) (fx+ seen 1))))))
+           (_ (obj-scan (cdr work) seen)))))))
+
+  ;; Pushes the member values of m, at depth d, onto rest, returning (found-null . work).
+  (def- obj-vals ((m (map str jp/JVal)) (ks (list str)) (d i64) (rest (list (pair jp/JVal i64))))
+    -> (pair bool (list (pair jp/JVal i64)))
+    (if (null ks)
+      (cons nil rest)
+      (let ((v (get m (car ks))))
+        (match v
+          ((jp/JNull) (cons t rest))
+          (_ (obj-vals m (cdr ks) d (cons (cons v d) rest)))))))
+
+  ;; Merge diff of one value pair at object nesting depth: object pairs diff by member, an object replacing anything
+  ;; else must be free of null members, and any other b replaces a verbatim. A patch object can sit at depths 0..1023,
+  ;; the levels json-merge-patch accepts.
+  (def- merge-diff-at ((a jp/JVal) (b jp/JVal) (depth i64)) -> (res/Result jp/JVal str)
+    (match b
+      ((jp/JObj bm)
+       (cond
+         ((fx>= depth 1024) (res/Err (depth-msg)))
+         (t
+          (match a
+            ((jp/JObj am) (merge-diff-members am bm (map-keys am) (map-keys bm) (map) depth))
+            (_ (whole-obj b depth))))))
+      (_ (res/Ok b))))
+
+  ;; Builds the member patch: deleted names of a (absent from b) become null, then changed or new names of b recurse.
+  ;; A member that b sets to null (and a lacks or holds otherwise) cannot be written, since null deletes.
+  (def- merge-diff-members ((am (map str jp/JVal)) (bm (map str jp/JVal)) (aks (list str)) (bks (list str))
+                            (acc (map str jp/JVal)) (depth i64)) -> (res/Result jp/JVal str)
+    (cond
+      ((pairp aks)
+       (merge-diff-members am bm (cdr aks) bks (if (has bm (car aks)) acc (put acc (car aks) (jp/JNull))) depth))
+      ((null bks) (res/Ok (jp/JObj acc)))
+      (t
+       (let* ((k (car bks))
+              (bv (get bm k)))
+         (cond
+           ((and (has am k) (jp/jval-identical? (get am k) bv)) (merge-diff-members am bm nil (cdr bks) acc depth))
+           ((match bv ((jp/JNull) t) (_ nil)) (res/Err (null-msg)))
+           (t
+            (match (merge-diff-at (if (has am k) (get am k) (jp/JNull)) bv (fx+ depth 1))
+              ((res/Err e) (res/Err e))
+              ((res/Ok pv) (merge-diff-members am bm nil (cdr bks) (put acc k pv) depth)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JSON value utilities shared by jsonschema and jmespath
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC equality: numbers by exact value (1 equals 1.0), strings bytewise, arrays in order, objects by member set.
+  (def json-equal? ((a jp/JVal) (b jp/JVal)) -> bool
+    (match a
+      ((jp/JStr x) (match b ((jp/JStr y) (equal x y)) (_ nil)))
+      ((jp/JNull) (match b ((jp/JNull) t) (_ nil)))
+      ((jp/JBool x) (match b ((jp/JBool y) (if x y (not y))) (_ nil)))
+      ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ (jp/jval-equal? a b))))
+      (_ (jp/jval-equal? a b))))
+
+  ;; Exact equality: like json-equal? but an integer never equals a float and 0.0 differs from -0.0.
+  (def json-identical? ((a jp/JVal) (b jp/JVal)) -> bool
+    (ident? a b))
+
+  ;; True for JInt, JBig and JFloat.
+  (def json-number? ((v jp/JVal)) -> bool
+    (match v
+      ((jp/JInt _) t)
+      ((jp/JBig _) t)
+      ((jp/JFloat _) t)
+      (_ nil)))
+
+  ;; True for a number JSON can hold: a JInt, a JBig with canonical decimal digits (at most 4300) or a finite JFloat.
+  ;; Values built in code can hold NaN, infinities or malformed JBig text, which no JSON text parses to.
+  (def json-valid-number? ((v jp/JVal)) -> bool
+    (match v
+      ((jp/JInt _) t)
+      ((jp/JBig d) (big-ok? d))
+      ((jp/JFloat x) (f64-finite? x))
+      (_ nil)))
+
+  ;; True for a number with no fractional part (1 and 1.0, as JSON Schema "integer" requires).
+  (def json-integral? ((v jp/JVal)) -> bool
+    (match v
+      ((jp/JInt _) t)
+      ((jp/JBig _) t)
+      ((jp/JFloat x) (and (f64-finite? x) (f64-integral? x)))
+      (_ nil)))
+
+  ;; JSON type name: "null", "boolean", "number", "string", "array" or "object".
+  (def json-type-name ((v jp/JVal)) -> str
+    (str (jp/jval-kind v)))
+
+  ;; Orders two numbers by exact mathematical value (-1, 0 or 1), comparing integers of any size with doubles
+  ;; without rounding; 2 when either value is not a number (or is NaN or malformed JBig text).
+  (def json-compare ((a jp/JVal) (b jp/JVal)) -> i64
+    (match a
+      ((jp/JInt x)
+       (match b
+         ((jp/JFloat y) (if (small53? x) (f64-cmp3 (f64 x) y) (int-cmp-val x b)))
+         (_ (int-cmp-val x b))))
+      ((jp/JBig d) (if (big-ok? d) (int-cmp-val (int d) b) 2))
+      ((jp/JFloat x)
+       (match b
+         ((jp/JFloat y) (f64-cmp3 x y))
+         ((jp/JInt y) (if (small53? y) (f64-cmp3 x (f64 y)) (flip (int-f64-cmp y x))))
+         ((jp/JBig d) (if (big-ok? d) (flip (int-f64-cmp (int d) x)) 2))
+         (_ 2)))
+      (_ 2)))
+
+  ;; Orders exact integer x against number b.
+  (def- int-cmp-val ((x int) (b jp/JVal)) -> i64
+    (match b
+      ((jp/JInt y) (int-cmp3 x y))
+      ((jp/JBig d) (if (big-ok? d) (int-cmp3 x (int d)) 2))
+      ((jp/JFloat y) (int-f64-cmp x y))
+      (_ 2)))
+
+  ;; Three-way comparison of exact integers.
+  (def- int-cmp3 ((x int) (y int)) -> i64
+    (cond
+      ((< x y) -1)
+      ((> x y) 1)
+      (t 0)))
+
+  ;; Three-way comparison of doubles, 2 when either is NaN.
+  (def- f64-cmp3 ((x f64) (y f64)) -> i64
+    (cond
+      ((f64< x y) -1)
+      ((f64> x y) 1)
+      ((f64= x y) 0)
+      (t 2)))
+
+  ;; True when |n| < 2^53, so n converts to a double exactly and double comparisons are exact.
+  (def- small53? ((n i64)) -> bool
+    (and (fx< n 9007199254740992) (fx> n -9007199254740992)))
+
+  ;; Negates a three-way result, keeping 2.
+  (def- flip ((c i64)) -> i64
+    (if (fx= c 2) 2 (fx- 0 c)))
+
+  ;; True for canonical decimal integer text of at most 4300 digits (the json limit).
+  (def- big-ok? ((d str)) -> bool
+    (let* ((n (len d))
+           (s (if (and (fx> n 0) (fx= (byte d 0) 45)) 1 0))
+           (nd (fx- n s)))
+      (and (fx> nd 0) (fx<= nd 4300) (or (fx= nd 1) (not (fx= (byte d s) 48))) (digits? d s n))))
+
+  ;; True when s[i, n) are all ASCII digits.
+  (def- digits? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when x is neither infinite nor NaN.
+  (def- f64-finite? ((x f64)) -> bool
+    (let ((d (f64- x x))) (f64= d d)))
+
+  ;; True when finite x has no fractional part.
+  (def- f64-integral? ((x f64)) -> bool
+    (or (f64> x 9007199254740991.0) (f64< x -9007199254740991.0) (f64= (f64 (f64->int x)) x)))
+
+  ;; Orders integer n against double x by exact value, or 2 when x is NaN.
+  (def- int-f64-cmp ((n int) (x f64)) -> i64
+    (cond
+      ((not (f64= x x)) 2)
+      ((f64> x 1.7976931348623157e308) -1)
+      ((f64< x -1.7976931348623157e308) 1)
+      (t
+       (let ((fl (f64-floor-int x)))
+         (cond
+           ((< n fl) -1)
+           ((> n fl) 1)
+           ((f64-integral? x) 0)
+           (t -1))))))
+
+  ;; Exact integer floor of a finite double of any magnitude (JMESPath floor and ceil, integral-double keys); 0 for
+  ;; NaN and the infinities, which callers reject first.
+  (def json-floor-int ((x f64)) -> int
+    (f64-floor-int x))
+
+  ;; Exact integer floor of x of any magnitude (rebuilt from its significand above 2^62); 0 when x is not finite, so
+  ;; the halving loop of big-floor only ever sees finite values and ends after at most 971 steps.
+  (def- f64-floor-int ((x f64)) -> int
+    (cond
+      ((not (f64-finite? x)) 0)
+      ((and (f64< x 4.611686018427388e18) (f64> x -4.611686018427388e18))
+       (let ((t0 (f64->int x)))
+         (if (and (f64< x 0.0) (not (f64= (f64 t0) x))) (- t0 1) t0)))
+      (t
+       (let ((neg (f64< x 0.0)))
+         (big-floor (if neg (f64* x -1.0) x) 0 neg)))))
+
+  ;; Halves y exactly until it fits 53 bits, then scales the integer significand back by 2^e.
+  (def- big-floor ((y f64) (e i64) (neg bool)) -> int
+    (if (f64< y 9007199254740992.0)
+      (let ((mag (* (f64->int y) (pow2 e 1))))
+        (if neg (- 0 mag) mag))
+      (big-floor (f64/ y 2.0) (fx+ e 1) neg)))
+
+  ;; acc times 2^e.
+  (def- pow2 ((e i64) (acc int)) -> int
+    (if (fx<= e 0) acc (pow2 (fx- e 1) (* acc 2))))
+
+  ;; Number of Unicode code points of UTF-8 text: its bytes minus continuation bytes, skipping ASCII runs with the
+  ;; SIMD scanner (JSON Schema minLength/maxLength and JMESPath length count code points, not bytes).
+  (def json-codepoints ((s str)) -> i64
+    (cp-loop s (bytes-find-non-ascii s 0) (len s) (len s)))
+
+  ;; Subtracts one per continuation byte from i on, jumping over ASCII.
+  (def- cp-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) (cp-loop s (bytes-find-non-ascii s i) n acc))
+          ((fx= (fxand b 192) 128) (cp-loop s (fx+ i 1) n (fx- acc 1)))
+          (t (cp-loop s (fx+ i 1) n acc))))))
+
+  ;; Pending canonical-key output: a value, literal text, the next element of an array or the remaining members of
+  ;; an object; an explicit stack keeps any nesting depth off the native stack.
+  (data CkWork
+    (CkVal (v jp/JVal))
+    (CkLit (s str))
+    (CkArr (xs (vec jp/JVal)) (i i64))
+    (CkObj (m (map str jp/JVal)) (ks (list str)) (first bool)))
+
+  ;; Canonical equality key of v: two values have the same key exactly when json-equal? holds (an integral float keys
+  ;; as its exact integer, strings are length-prefixed, object members sorted), so keys hash JSON values for O(N)
+  ;; uniqueness checks. nil once the key would pass max-bytes (any exact integer, clamped to [0, 2^58]), which bounds
+  ;; the work on shared (DAG) values too.
+  (def json-canonical-key ((v jp/JVal) (max-bytes int)) -> (? str)
+    (ck-run (list (CkVal v)) (strbuf-new 64) 0 (clamp-int max-bytes 0 288230376151711744)))
+
+  ;; x clamped into [lo, hi] as a fixnum, for caps given as exact integers of any size.
+  (def- (clamp-int a) ((x a) (lo i64) (hi i64)) -> i64
+    (let ((v (int x)))
+      (cond
+        ((< v lo) lo)
+        ((> v hi) hi)
+        (t v))))
+
+  ;; Drains the work stack into out; nil once out passes max-bytes.
+  (def- ck-run ((work (list CkWork)) (out !strbuf) (used i64) (cap i64)) -> (? str)
+    (cond
+      ((fx> used cap) nil)
+      ((null work) (strbuf-to-str out))
+      (t
+       (let ((rest (cdr work)))
+         (match (car work)
+           ((CkLit s) (ck-run rest (strbuf-push-str! out s) (fx+ used (len s)) cap))
+           ((CkArr xs i)
+            (cond
+              ((fx>= i (len xs)) (ck-run rest (strbuf-push-byte! out 93) (fx+ used 1) cap))
+              ((fx= i 0) (ck-run (cons (CkVal (at xs 0)) (cons (CkArr xs 1) rest)) out used cap))
+              (t (ck-run (cons (CkVal (at xs i)) (cons (CkArr xs (fx+ i 1)) rest)) (strbuf-push-byte! out 44) (fx+ used 1) cap))))
+           ((CkObj m ks first)
+            (if (null ks)
+              (ck-run rest (strbuf-push-byte! out 125) (fx+ used 1) cap)
+              (let* ((k (car ks))
+                     ((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
+                     ((o2 !strbuf) (ck-str o1 k)))
+                (ck-run (cons (CkVal (get m k)) (cons (CkObj m (cdr ks) nil) rest)) (strbuf-push-byte! o2 61)
+                        (fx+ used (fx+ (len k) 24)) cap))))
+           ((CkVal v) (ck-val v rest out used cap)))))))
+
+  ;; Emits one value's key head and schedules its children.
+  (def- ck-val ((v jp/JVal) (rest (list CkWork)) (out !strbuf) (used i64) (cap i64)) -> (? str)
+    (match v
+      ((jp/JNull) (ck-run rest (strbuf-push-byte! out 110) (fx+ used 1) cap))
+      ((jp/JBool b) (ck-run rest (strbuf-push-byte! out (if b 116 102)) (fx+ used 1) cap))
+      ((jp/JInt n) (ck-run (cons (CkLit (str n)) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
+      ((jp/JBig d) (ck-run (cons (CkLit d) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
+      ((jp/JFloat x)
+       (if (and (f64-finite? x) (f64-integral? x))
+         (ck-run (cons (CkLit (str (f64-floor-int x))) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap)
+         (ck-run (cons (CkLit (str x)) rest) (strbuf-push-byte! out 100) (fx+ used 1) cap)))
+      ((jp/JStr s) (ck-run rest (ck-str out s) (fx+ used (fx+ (len s) 24)) cap))
+      ((jp/JArr xs) (ck-run (cons (CkArr xs 0) rest) (strbuf-push-byte! out 91) (fx+ used 1) cap))
+      ((jp/JObj m) (ck-run (cons (CkObj m (map-keys m) t) rest) (strbuf-push-byte! out 123) (fx+ used 1) cap))))
+
+  ;; Appends a length-prefixed string key: s, the byte length, a colon and the bytes.
+  (def- ck-str ((out !strbuf) (s str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 115) (str (len s))) 58) s)))

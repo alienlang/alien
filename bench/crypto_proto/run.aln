@@ -4,10 +4,10 @@
 ;;; and age v1 X25519 (10 MiB encrypt + decrypt): Alien -O2 vs C -O3 (ASan+UBSan checked) vs Go vs Node vs Python.
 ;;; Usage: ./bench/crypto_proto/run.aln <scratch-dir> <cpu0,cpu1,cpu2,cpu3> [rounds]
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.bench :as stat)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
+(import san_probe :as sp)
 
 ;; Resolve an optional external tool from environment override, safe system path, or PATH.
 (def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)

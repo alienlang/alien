@@ -1,18 +1,18 @@
 ;;; tests/ml/m11_tbe_v2_test.aln -- M11 CPU TBE v2 (prefetch, parallel det bwd, bf16/f16 + Philox SR) & Fused Dot Interaction
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.tbe :as tbe)
-(import exp.ml.tbe_rt :as tbrt)
-(import exp.ml.recsys :as rec)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.tbe :as tbe)
+(import ml.tbe_rt :as tbrt)
+(import ml.recsys :as rec)
 
 ;; ---------------------------------------------------------------------------
 ;; Test Helpers

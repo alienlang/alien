@@ -5,8 +5,8 @@
 ;;; layout, --emit-gradle module structure, --lib-prefix + JNI _1 escaping, and live host JVM JNI execution when JDK
 ;;; headers and a host C compiler are available.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Record one check into (pass fail skip) counters and print PASS or FAIL.
 (def aar-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io

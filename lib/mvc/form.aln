@@ -1,0 +1,49 @@
+;;; Pure form controls. Use form-close to balance the form opened by form-open.
+(module mvc.form
+  (export form-open form-close form-label form-text-input form-textarea form-checkbox
+    form-hidden form-submit form-field-errors)
+  (import web.html :as html)
+  (import mvc.core :as core)
+
+  (def- input-base ((b html/SafeHtmlBuilder) (kind str) (key str) (value str)) -> html/SafeHtmlBuilder
+    (let* ((b1 (html/html-sb-open b 'input))
+           (b2 (html/html-sb-attr b1 'type kind))
+           (b3 (html/html-sb-attr b2 'name key)))
+      (html/html-sb-attr b3 'value value)))
+
+  (def form-hidden ((b html/SafeHtmlBuilder) (key str) (value str)) -> html/SafeHtmlBuilder
+    (html/html-sb-form-input b "hidden" key value nil))
+
+  (def form-open ((b html/SafeHtmlBuilder) (action str) (method str) (csrf str)) -> html/SafeHtmlBuilder
+    ;; A token-bearing form must never submit to another origin. The builder checks the remaining URL syntax.
+    (let ((local (if (and (string-eq-at action 0 "/") (not (string-eq-at action 0 "//"))) action "/")))
+      (html/html-sb-form-open b local method csrf)))
+
+  (def form-close ((b html/SafeHtmlBuilder)) -> html/SafeHtmlBuilder
+    (html/html-sb-close b))
+
+  (def form-label ((b html/SafeHtmlBuilder) (key str) (label str)) -> html/SafeHtmlBuilder
+    (html/html-sb-form-label b key label))
+
+  (def form-text-input ((b html/SafeHtmlBuilder) (key str) (value str)) -> html/SafeHtmlBuilder
+    (html/html-sb-form-input b "text" key value t))
+
+  (def form-textarea ((b html/SafeHtmlBuilder) (key str) (value str)) -> html/SafeHtmlBuilder
+    (html/html-sb-form-textarea b key value))
+
+  (def form-checkbox ((b html/SafeHtmlBuilder) (key str) (checked bool)) -> html/SafeHtmlBuilder
+    (let ((b1 (html/html-sb-attr-id (input-base b "checkbox" key "1") key)))
+      (html/html-sb-end-open (html/html-sb-bool b1 'checked checked))))
+
+  (def form-submit ((b html/SafeHtmlBuilder) (text str)) -> html/SafeHtmlBuilder
+    (html/html-sb-form-submit b text))
+
+  (def- field-errors ((b html/SafeHtmlBuilder) (field str) (errors (list core/FieldErr))) -> html/SafeHtmlBuilder
+    (cond
+      ((null errors) b)
+      ((equal (core/fielderr-field (car errors)) field)
+       (field-errors (html/html-sb-form-err b (core/fielderr-msg (car errors))) field (cdr errors)))
+      (t (field-errors b field (cdr errors)))))
+
+  (def (form-field-errors a) ((b html/SafeHtmlBuilder) (cs (core/Changeset a)) (field str)) -> html/SafeHtmlBuilder
+    (field-errors b field (core/changeset-errors cs))))

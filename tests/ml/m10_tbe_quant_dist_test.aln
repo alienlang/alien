@@ -1,14 +1,14 @@
 ;;; tests/ml/m10_tbe_quant_dist_test.aln -- M10 TBE, INT8/INT4 Quantized Tables, Sharded Emb Fwd+Bwd, Bucketed DDP, & tbe.aln Reference Parity
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.tbe :as tbe)
-(import exp.ml.dist :as dist)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.tbe :as tbe)
+(import ml.dist :as dist)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and small list/numeric helpers
@@ -101,15 +101,15 @@
     (t (cli-has-flag (cdr argv) key))))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 1: Pure --caps none probe on lib/exp/ml/tbe.aln
+;; Gate 1: Pure --caps none probe on lib/ml/tbe.aln
 ;; ---------------------------------------------------------------------------
 
-;; Compiles and executes a --caps none probe importing exp.ml.tbe.
+;; Compiles and executes a --caps none probe importing ml.tbe.
 (def test-tbe-caps-none! (tmpdir) (!io !fs !fs-ro !exec)
-  (print "[Gate 1] Pure --caps none probe on lib/exp/ml/tbe.aln...")
+  (print "[Gate 1] Pure --caps none probe on lib/ml/tbe.aln...")
   (let* ((src-path (sh/path-join tmpdir "tbe_caps_probe.aln"))
          (bin-path (sh/path-join tmpdir "tbe_caps_probe"))
-         (probe-code (cat "(import exp.ml.tbe :as tbe)\n"
+         (probe-code (cat "(import ml.tbe :as tbe)\n"
                           "(def main () -> i64\n"
                           "  (let* ((specs (list (tbe/make-tbetablespec \"s0\" 16 8 2.0)\n"
                           "                      (tbe/make-tbetablespec \"tall\" 4000 16 1.5)\n"
@@ -123,7 +123,7 @@
          (_crc (assert-eq (cat "caps-none compile failed: " (at comp 2)) 0 (at comp 0)))
          (run (sh/exec-cmd (list bin-path "--call" "main") ""))
          (_rrc (assert-eq (cat "caps-none run failed: " (at run 2)) 0 (at run 0))))
-    (print "  [OK] lib/exp/ml/tbe.aln passes --caps none compilation and execution")
+    (print "  [OK] lib/ml/tbe.aln passes --caps none compilation and execution")
     t))
 
 ;; ---------------------------------------------------------------------------

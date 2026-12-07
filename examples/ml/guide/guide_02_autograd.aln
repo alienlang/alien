@@ -1,10 +1,10 @@
 ;;; examples/ml/guide/guide_02_autograd.aln -- Pure functional reverse-mode AD & higher-order grad
 
-(import exp.ml.philox :as philox)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as F)
-(import exp.ml.nn :as nn)
-(import exp.ml.autograd :as ag)
+(import ml.philox :as philox)
+(import ml.tensor :as ten)
+(import ml.ops :as F)
+(import ml.nn :as nn)
+(import ml.autograd :as ag)
 
 ;; Checks that two f64 numbers agree within tolerance tol.
 (def approx-eq (a b tol)

@@ -1,17 +1,17 @@
-;;; tests/ml/m10_ptx_hygiene_test.aln -- Built-in CUDA PTX 0-spill/0-stack, --strict-types, and lib/exp/ml hygiene gate
+;;; tests/ml/m10_ptx_hygiene_test.aln -- Built-in CUDA PTX 0-spill/0-stack, --strict-types, and lib/ml hygiene gate
 ;;; Pure-Alien (zero Python) verification suite checking:
-;;;   1. Zero non-comment `!dyn` and zero UTF-8 em dashes across all `lib/exp/ml/*.aln`
+;;;   1. Zero non-comment `!dyn` and zero UTF-8 em dashes across all `lib/ml/*.aln`
 ;;;   2. Dynamic discovery of every embedded `.version` + `.target` PTX module in `ext/ml/*.h` and
 ;;;      `ext/ml/alien_ml_rt.c` (regardless of symbol naming convention) plus dynamically emitted
 ;;;      paged-attention and quantized-KV decode variants, faithful C11 preprocessor extraction,
 ;;;      kernel count check, and `ptxas` sm_80/sm_89/sm_90 0-spill / 0-stack check.
 ;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 13 pure foundational ML modules,
-;;;      plus a `--strict-types` external caller of exp.ml.featprep dense fitting.
+;;;      plus a `--strict-types` external caller of ml.featprep dense fitting.
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_ptx_hygiene_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Assert cond-val is truthy, raising a formatted error otherwise.
 (def- assert-true ((name str) (cond-val any)) -> bool
@@ -79,7 +79,7 @@
       (error (cat "HYGIENE FAIL: non-comment !dyn in " path ":" (str hit-lno)))
       t)))
 
-;; Scan all .aln files in lib/exp/ml/ for zero non-comment `!dyn` and zero em dashes.
+;; Scan all .aln files in lib/ml/ for zero non-comment `!dyn` and zero em dashes.
 (def- scan-ml-hygiene-loop ((dir str) (entries (list str)) (count i64)) -> i64 (!fs-ro)
   (if (null entries)
     count
@@ -94,7 +94,7 @@
           (scan-ml-hygiene-loop dir (cdr entries) (fx+ count 1)))
         (scan-ml-hygiene-loop dir (cdr entries) count)))))
 
-;; Gate 1: Verify 0 non-comment `!dyn` and 0 em dashes across all lib/exp/ml/*.aln files.
+;; Gate 1: Verify 0 non-comment `!dyn` and 0 em dashes across all lib/ml/*.aln files.
 (def- test-gate1-ml-hygiene () -> bool (!io !fs-ro)
   ;; Self-test the !dyn buffer scanner and spill parser against adversarial edge cases
   (assert-true "multiline string containing !dyn ignored"
@@ -125,10 +125,10 @@
                       (not (null (member "rt_llama3_tp4_ptx" found)))
                       (not (null (member "RT_TRAIN_OPT_MODULE" found)))
                       (not (null (member "ht_ptx" found))))))
-  (let* ((entries (sys-readdir "lib/exp/ml"))
-         (cnt (scan-ml-hygiene-loop "lib/exp/ml" entries 0)))
-    (assert-true "lib/exp/ml has >= 75 .aln modules" (fx>= cnt 75))
-    (print (cat "[PASS] gate1_hygiene: " (str cnt) " lib/exp/ml/*.aln files (0 !dyn, 0 em dashes)"))
+  (let* ((entries (sys-readdir "lib/ml"))
+         (cnt (scan-ml-hygiene-loop "lib/ml" entries 0)))
+    (assert-true "lib/ml has >= 75 .aln modules" (fx>= cnt 75))
+    (print (cat "[PASS] gate1_hygiene: " (str cnt) " lib/ml/*.aln files (0 !dyn, 0 em dashes)"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -461,19 +461,19 @@
 
 ;; Return the canonical list of pure foundational ML modules certified under --strict-types --caps none.
 (def- strict-ml-modules () -> (list str)
-  (list "lib/exp/ml/shape.aln"
-        "lib/exp/ml/num.aln"
-        "lib/exp/ml/math_pure.aln"
-        "lib/exp/ml/philox.aln"
-        "lib/exp/ml/bin_codec.aln"
-        "lib/exp/ml/verify_gpu.aln"
-        "lib/exp/ml/verify_num.aln"
-        "lib/exp/ml/verify_paged_kv.aln"
-        "lib/exp/ml/verify_pytree.aln"
-        "lib/exp/ml/verify_mem_plan.aln"
-        "lib/exp/ml/verify_checkpoint.aln"
-        "lib/exp/ml/verify_tbe_hstu.aln"
-        "lib/exp/ml/featprep.aln"))
+  (list "lib/ml/shape.aln"
+        "lib/ml/num.aln"
+        "lib/ml/math_pure.aln"
+        "lib/ml/philox.aln"
+        "lib/ml/bin_codec.aln"
+        "lib/ml/verify_gpu.aln"
+        "lib/ml/verify_num.aln"
+        "lib/ml/verify_paged_kv.aln"
+        "lib/ml/verify_pytree.aln"
+        "lib/ml/verify_mem_plan.aln"
+        "lib/ml/verify_checkpoint.aln"
+        "lib/ml/verify_tbe_hstu.aln"
+        "lib/ml/featprep.aln"))
 
 ;; Locate the alien driver executable (prefer repo build/alien, fallback to PATH).
 (def- find-alien-exe () -> (? str) (!fs-ro !exec)

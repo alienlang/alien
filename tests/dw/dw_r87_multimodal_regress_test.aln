@@ -1,15 +1,15 @@
 ;;; tests/dw/dw_r87_multimodal_regress_test.aln -- Round-87 Wave 5C multimodal regressions: causal backward ASOF joins
-;;; over the full signed 64-bit timestamp range (nanosecond epochs, fixnum-boundary straddles, exp.tsdb int64 extremes)
+;;; over the full signed 64-bit timestamp range (nanosecond epochs, fixnum-boundary straddles, tsdb int64 extremes)
 ;;; checked against a brute-force reference, hybrid-table id/ts range validation and the category rollup order.
 ;;; Round 89: 64-bit tolerances (2^60, INT64_MAX, INT64_MIN) in every sweep, and dw-tsdb-asof-agg-range on unsorted
 ;;; quotes holding values outside the fixnum range (never a raise; same result as an exact-only walk).
 ;;; Pure: runs with --strict-types --caps none; main returns its marker.
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.multimodal :as mm)
-(import exp.search :as srch)
-(import exp.tsdb :as tsdb)
-(import exp.tsdb_index :as tix)
+(import dw.schema :as s)
+(import dw.multimodal :as mm)
+(import search :as srch)
+(import tsdb :as tsdb)
+(import tsdb_index :as tix)
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic generators
@@ -20,7 +20,7 @@
   (fxmod (fx* x 48271) 2147483647))
 
 ;; Sorted timestamps: n values from base, each step adding (state mod (k + 1)) * scale; k = 0 repeats a value and
-;; strict adds 1 so exp.tsdb accepts the series. Returns [final-state values].
+;; strict adds 1 so tsdb accepts the series. Returns [final-state values].
 (def- gen-ts ((st i64) (n i64) (cur int) (k i64) (scale int) (strict bool) (acc (list int))) -> (tuple i64 (list int))
   (if (fx<= n 0)
     (vec st (reverse acc))
@@ -140,7 +140,7 @@
              (with-wide (list -1 0 72057594037927936 1152921504606846975)))
            (asof-wide (fx+ seed 4))))))
 
-;; exp.tsdb holding quotes at ts; Err raises.
+;; tsdb holding quotes at ts; Err raises.
 (def- tsdb-of ((ts i64-vec)) -> tsdb/Tsdb
   (match (mm/dw-tsdb-ingest-cols (tsdb/tsdb-new) (list (cons "__name__" "q")) ts (gen-vals 0 (i64-vec-len ts) nil))
     ((res/Ok d) d) ((res/Err e) (error (cat "ingest: " (s/dw-err-msg e))))))

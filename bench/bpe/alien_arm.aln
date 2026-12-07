@@ -1,6 +1,6 @@
 ;;; Native benchmark arm: the same model and raw framed UTF-8 used by all other runtimes.
-(import exp.bpe :as b)
-(import exp.bpe_pretok :as pre)
+(import bpe :as b)
+(import bpe_pretok :as pre)
 (import result :as res)
 
 ;; Fails the benchmark if any library operation cannot produce a verified result.

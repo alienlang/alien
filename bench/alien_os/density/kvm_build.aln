@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Build the isolated x86-64 benchmark guest and embed it in a standalone Linux VMM.
-(import exp.elf :as elf)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import elf :as elf)
+(import sh :as sh)
+(import str :as s)
 (import result :as r)
 
 ;; Remove stale emitted artifacts before regeneration so a reused scratch dir cannot mask a missing dump.

@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Check optimizer parity for scalar FFI and multi-value calls on native and AArch64 targets.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Exercise both return arms and validate four bitwise foreign writes against exact expected values.
 (def- w4c-source () -> str

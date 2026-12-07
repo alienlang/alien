@@ -1,6 +1,6 @@
 ;;; tests/ml/m10_cpu_fused_ops_test.aln -- Fused CPU_* Transformer & optimizer verb parity suite
 ;;; Every CPU_* verb (ext/ml/rt_cpu_fused_ops.h) runs through rt-batch-run and is checked
-;;; against the decomposed lib/exp/ml reference (ops.aln forward compositions, autograd
+;;; against the decomposed lib/ml reference (ops.aln forward compositions, autograd
 ;;; value-and-vjp gradients, optim.aln clip + AdamW) evaluated by the pure evaluator:
 ;;; f32 within 1e-5 and f64 within 1e-10 (scaled by max(1, |ref|)), plus NaN/Inf/empty
 ;;; edge cases, error paths, a standalone (non-batch) call, and zero leaked handles.
@@ -9,16 +9,16 @@
 ;;; ALIEN_ML_FUSED_RT=<path> to test a prebuilt daemon such as a -mno-avx512f scalar build):
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_cpu_fused_ops_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as opt)
-(import exp.ml.runtime :as rt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers

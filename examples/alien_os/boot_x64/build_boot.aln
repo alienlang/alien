@@ -2,8 +2,8 @@
 ;; Build the freestanding ELF, its Linux KVM launcher, and the static timing probe.
 ;; Usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER]
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Keeps the source path relative to the checkout, independent of the output directory.
 (def- boot-src () -> str

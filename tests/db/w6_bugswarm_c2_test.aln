@@ -11,13 +11,13 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_raft :as raft)
-(import exp.sh :as sh)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as stor)
-(import exp.db.acr_shard :as shd)
-(import exp.db.acr_elastic :as el)
-(import exp.db.acr_mtls :as mtls)
+(import sh :as sh)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import db.acr_shard :as shd)
+(import db.acr_elastic :as el)
+(import db.acr_mtls :as mtls)
 
 ;; Print PASS/FAIL line for one check and return ok.
 (def- chk ((name str) (ok bool)) -> bool !io

@@ -2,7 +2,7 @@
 (module density_acr_rpc
   (export measure-rpc)
   (import density_payload :as payload)
-  (import exp.str :as s)
+  (import str :as s)
 
   ;; Emit the worker's result and sequence in one immediate message, with no heap payload copy.
   (def- worker ((kv pid) (left i64)) -> nil !actors

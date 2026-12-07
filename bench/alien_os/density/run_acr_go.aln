@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Compare equal scheduler widths without composing PSS and sweep from different profiles.
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as s)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
 
 ;; Every dependency is required for this two-runtime comparison.
 (def- tool ((name str)) -> str (!fs-ro !exec !io)

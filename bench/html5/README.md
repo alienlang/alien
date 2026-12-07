@@ -1,6 +1,6 @@
 # HTML5 Parse, Query and Sanitize Benchmark
 
-Head-to-head benchmark of [`exp.html5`](../../lib/exp/html5.aln), [`exp.css_selector`](../../lib/exp/css_selector.aln) and [`exp.html5_sanitize`](../../lib/exp/html5_sanitize.aln) against self-contained ports in C, Go, Node.js and Python 3.
+Head-to-head benchmark of [`html5`](../../lib/html5.aln), [`css_selector`](../../lib/css_selector.aln) and [`html5_sanitize`](../../lib/html5_sanitize.aln) against self-contained ports in C, Go, Node.js and Python 3.
 
 ```sh
 PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]

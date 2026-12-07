@@ -3,11 +3,11 @@
 ;;; Replaces bench/run_bench.sh with a pure Alien executable script (zero Python required for harness).
 ;;; Optional comparison arms: python3, node, gcc, rustc, go, erl/erlc.
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sjson :as j)
-(import exp.sh :as sh)
-(import exp.bench :as bench)
+(import str :as s)
+(import cli :as cli)
+(import sjson :as j)
+(import sh :as sh)
+(import bench :as bench)
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Character & Rounding Helpers

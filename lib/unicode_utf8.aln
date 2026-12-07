@@ -1,0 +1,200 @@
+;;; lib/unicode_utf8.aln -- Internal to unicode: strict UTF-8 decoding, encoding and U+FFFD repair
+;;;
+;;; Pure (`--caps none --strict-types`). Decoding follows Unicode 16.0 Table 3-7: overlong forms, surrogates
+;;; (U+D800..U+DFFF), values above U+10FFFF and truncated sequences are invalid. Repair replaces each maximal subpart
+;;; of an ill-formed sequence with U+FFFD (Unicode 16.0 section 3.9, the WHATWG Encoding Standard practice).
+
+(module unicode_utf8
+  (export max-bytes limit-error dec bad-len cp-len push-cp valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
+          prev-start ascii-step w2? w3? w4?)
+  (import result :as res)
+
+  ;; The runtime string size limit, 64 MiB.
+  (def max-bytes () -> i64
+    67108864)
+
+  ;; The runtime's message for a string that would exceed max-bytes.
+  (def limit-error () -> str
+    "unicode: String length limit exceeded (limit 67108864 bytes)")
+
+  ;; True for a Unicode scalar value: 0..0x10FFFF excluding the surrogates.
+  (def scalar? ((cp i64)) -> bool
+    (and (fx>= cp 0) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343)))))
+
+  ;; Scalar of the well-formed two-byte sequence b c (inline).
+  (defmacro cp2 (b c)
+    `(fxor (fxshl (fxand ,b 31) 6) (fxand ,c 63)))
+
+  ;; Scalar of the well-formed three-byte sequence b c1 c2 (inline).
+  (defmacro cp3 (b c1 c2)
+    `(fxor (fxor (fxshl (fxand ,b 15) 12) (fxshl (fxand ,c1 63) 6)) (fxand ,c2 63)))
+
+  ;; True when c1 may follow the three-byte lead b (no overlongs after E0, no surrogates after ED); the third byte
+  ;; still needs its own continuation check.
+  (defmacro ok3 (b c1)
+    `(and (fx>= ,c1 (if (fx= ,b 224) 160 128)) (fx<= ,c1 (if (fx= ,b 237) 159 191))))
+
+  ;; True when bit is set in the quick block digit of the BMP scalar cp (digits below 57 decode as code - 35).
+  (defmacro quick? (qt cp bit)
+    `(fx> (fxand (fx- (byte ,qt (fxshr ,cp 5)) 35) ,bit) 0))
+
+  ;; Word loops: a hot loop reads the little-endian word w = (bytes-u32-at s i) while i + 4 <= n and decides the
+  ;; character at i from it, which costs one bounds check for up to four bytes.
+
+  ;; True when word w starts with the bit pattern of a two-byte sequence (110xxxxx 10xxxxxx).
+  (defmacro w2? (w)
+    `(fx= (fxand ,w 49376) 32960))
+
+  ;; True when word w starts with the bit pattern of a three-byte sequence (1110xxxx 10xxxxxx 10xxxxxx).
+  (defmacro w3? (w)
+    `(fx= (fxand ,w 12632304) 8421600))
+
+  ;; True when word w has the bit pattern of a four-byte sequence (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx).
+  (defmacro w4? (w)
+    `(fx= (fxand ,w 3233857784) 2155905264))
+
+  ;; Offset just past the ASCII bytes at the start of word w, read at byte i with i + 4 <= n and an ASCII first
+  ;; byte: four at once, the SIMD scanner once two whole words are ASCII, else up to the first non-ASCII byte of w.
+  (defmacro ascii-step (s n i w)
+    `(let ((s# ,s) (n# ,n) (i# ,i) (w# ,w))
+       (cond
+         ((fx= (fxand w# 2155905152) 0)
+          (if (and (fx<= (fx+ i# 8) n#) (fx= (fxand (bytes-u32-at s# (fx+ i# 4)) 2155905152) 0))
+            (bytes-find-non-ascii s# (fx+ i# 8))
+            (fx+ i# 4)))
+         ((fx> (fxand w# 32768) 0) (fx+ i# 1))
+         ((fx> (fxand w# 8388608) 0) (fx+ i# 2))
+         (t (fx+ i# 3)))))
+
+  ;; Start of the code point that ends just before byte j > 0 of well-formed text.
+  (def prev-start ((s str) (j i64)) -> i64
+    (if (and (fx> j 1) (fx= (fxand (byte s (fx- j 1)) 192) 128)) (prev-start s (fx- j 1)) (fx- j 1)))
+
+  ;; True for a continuation byte 0x80..0xBF.
+  (def- cont? ((b i64)) -> bool
+    (fx= (fxand b 192) 128))
+
+  ;; Decodes the two-byte sequence led by b at i.
+  (def- dec2 ((s str) (i i64) (n i64) (b i64)) -> i64
+    (if (fx< (fx+ i 1) n)
+      (let ((c1 (byte s (fx+ i 1))))
+        (if (cont? c1) (fxor (fxshl (fxor (fxshl (fxand b 31) 6) (fxand c1 63)) 3) 2) -1))
+      -1))
+
+  ;; Decodes the three-byte sequence led by b at i (E0 needs A0..BF next, ED needs 80..9F).
+  (def- dec3 ((s str) (i i64) (n i64) (b i64)) -> i64
+    (if (fx< (fx+ i 2) n)
+      (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))))
+        (if (and (fx>= c1 (if (fx= b 224) 160 128)) (fx<= c1 (if (fx= b 237) 159 191)) (cont? c2))
+          (fxor (fxshl (fxor (fxor (fxshl (fxand b 15) 12) (fxshl (fxand c1 63) 6)) (fxand c2 63)) 3) 3)
+          -1))
+      -1))
+
+  ;; Decodes the four-byte sequence led by b at i (F0 needs 90..BF next, F4 needs 80..8F).
+  (def- dec4 ((s str) (i i64) (n i64) (b i64)) -> i64
+    (if (fx< (fx+ i 3) n)
+      (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))) (c3 (byte s (fx+ i 3))))
+        (if (and (fx>= c1 (if (fx= b 240) 144 128)) (fx<= c1 (if (fx= b 244) 143 191)) (cont? c2) (cont? c3))
+          (fxor (fxshl (fxor (fxor (fxshl (fxand b 7) 18) (fxshl (fxand c1 63) 12))
+                             (fxor (fxshl (fxand c2 63) 6) (fxand c3 63)))
+                       3)
+                4)
+          -1))
+      -1))
+
+  ;; Decodes the scalar at byte i < n of s: cp * 8 + byte length, or -1 when the bytes at i are ill-formed.
+  (def dec ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((fx< b 128) (fxor (fxshl b 3) 1))
+        ((fx< b 194) -1)
+        ((fx< b 224) (dec2 s i n b))
+        ((fx< b 240) (dec3 s i n b))
+        ((fx< b 245) (dec4 s i n b))
+        (t -1))))
+
+  ;; Counts the continuation bytes in lo..hi for the second byte, then 80..BF, up to want bytes in all.
+  (def- prefix-len ((s str) (i i64) (n i64) (k i64) (want i64) (lo i64) (hi i64)) -> i64
+    (if (or (fx>= k want) (fx>= (fx+ i k) n))
+      k
+      (let ((c (byte s (fx+ i k))))
+        (if (if (fx= k 1) (and (fx>= c lo) (fx<= c hi)) (cont? c)) (prefix-len s i n (fx+ k 1) want 128 191) k))))
+
+  ;; Length (>= 1) of the maximal subpart of the ill-formed sequence at i: the bytes that begin a well-formed
+  ;; sequence before it is cut short, or 1 when the byte at i cannot start one.
+  (def bad-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((or (fx< b 194) (fx> b 244)) 1)
+        ((fx< b 224) (prefix-len s i n 1 2 128 191))
+        ((fx< b 240) (prefix-len s i n 1 3 (if (fx= b 224) 160 128) (if (fx= b 237) 159 191)))
+        (t (prefix-len s i n 1 4 (if (fx= b 240) 144 128) (if (fx= b 244) 143 191))))))
+
+  ;; UTF-8 length of scalar cp.
+  (def cp-len ((cp i64)) -> i64
+    (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
+
+  ;; Appends the UTF-8 encoding of scalar cp.
+  (def push-cp ((out !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! out cp))
+      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 224 (fxshr cp 12)))
+                                             (fxor 128 (fxand (fxshr cp 6) 63)))
+                          (fxor 128 (fxand cp 63))))
+      (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 240 (fxshr cp 18)))
+                                                                  (fxor 128 (fxand (fxshr cp 12) 63)))
+                                               (fxor 128 (fxand (fxshr cp 6) 63)))
+                            (fxor 128 (fxand cp 63))))))
+
+  ;; End of the well-formed prefix of s[i..n): n, or the offset of the first ill-formed sequence. ASCII runs go
+  ;; through the SIMD scanner after 16 bytes; two- and three-byte sequences are checked inline.
+  (def valid-to ((s str) (i i64) (n i64)) -> i64
+    (valid-run s i n 0))
+
+  ;; valid-to from byte i; run counts the ASCII bytes just passed.
+  (def- valid-run ((s str) (i i64) (n i64) (run i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) (if (fx< run 16) (valid-run s (fx+ i 1) n (fx+ run 1)) (valid-run s (bytes-find-non-ascii s i) n 0)))
+          ((and (fx>= b 194) (fx< b 224))
+           (if (and (fx< (fx+ i 1) n) (fx= (fxand (byte s (fx+ i 1)) 192) 128)) (valid-run s (fx+ i 2) n 0) i))
+          ((and (fx>= b 224) (fx< b 240))
+           (if (and (fx< (fx+ i 2) n) (ok3 b (byte s (fx+ i 1))) (fx= (fxand (byte s (fx+ i 2)) 192) 128))
+             (valid-run s (fx+ i 3) n 0)
+             i))
+          (t (let ((d (dec s i n))) (if (fx< d 0) i (valid-run s (fx+ i (fxand d 7)) n 0))))))))
+
+  ;; Number of scalars in well-formed s[i..n), counting lead bytes (long ASCII runs through the SIMD scanner).
+  (def count-cps ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (let ((j (if (and (fx< (fx+ i 16) n) (fx< (byte s (fx+ i 16)) 128)) (bytes-find-non-ascii s i) (fx+ i 1))))
+            (count-cps s (if (fx> j n) n j) n (fx+ acc (fx- (if (fx> j n) n j) i))))
+          (count-cps s (fx+ i (cp-len-at b)) n (fx+ acc 1))))))
+
+  ;; Sequence length announced by the lead byte b of a well-formed sequence.
+  (def- cp-len-at ((b i64)) -> i64
+    (cond ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))
+
+  ;; Copies s[i..n) to out, replacing each maximal ill-formed subpart with U+FFFD (EF BF BD).
+  (def- repair ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (let ((j (valid-to s i n)))
+      (cond
+        ((fx> (fx+ (strbuf-len out) (fx- j i)) (max-bytes)) (res/Err (limit-error)))
+        ((fx>= j n) (res/Ok (strbuf-to-str (strbuf-push-slice! out s i n))))
+        ((fx> (fx+ (fx+ (strbuf-len out) (fx- j i)) 3) (max-bytes)) (res/Err (limit-error)))
+        (t (repair s (fx+ j (bad-len s j n)) n
+                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-slice! out s i j) 239) 191)
+                                      189))))))
+
+  ;; s with every maximal ill-formed subpart replaced by U+FFFD (s itself when it is well-formed); Err only when
+  ;; the repaired string would exceed 64 MiB.
+  (def sanitize ((s str)) -> (res/Result str str)
+    (let* ((n (len s)) (j (valid-to s 0 n)))
+      (if (fx>= j n) (res/Ok s) (repair s 0 n (strbuf-new (fx+ n 16)))))))

@@ -1330,7 +1330,7 @@
      (xar-split-mod-segs-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
     (t (xar-split-mod-segs-loop s (fx+ i 1) n start acc))))
 
-;; Split a module name like 'exp.sh' into relative directory and filename segments.
+;; Split a module name like 'sh' into relative directory and filename segments.
 (def xar-split-mod-segs ((name str)) -> xar-StrList
   (xar-split-mod-segs-loop name 0 (len name) 0 nil))
 

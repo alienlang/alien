@@ -1,20 +1,20 @@
 ;;; tests/ml/m7_mixed_prec_test.aln -- Milestone M7a mixed-precision, cublasGemmEx,
 ;;; GradScaler, bf16 autocast MiniGPT training, and bf16/f16 distributed allreduce tests.
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_build :as rb)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.mixed_precision :as mp)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+(import ml.exec_rt :as xrt)
+(import ml.mixed_precision :as mp)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and numeric reference helpers

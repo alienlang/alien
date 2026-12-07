@@ -1,24 +1,24 @@
-;;; examples/alien_browser/touch_browser_demo.aln -- End-to-End AML <-> AlienTouch (exp.touch.ui) Bridge Demo
+;;; examples/alien_browser/touch_browser_demo.aln -- End-to-End AML <-> AlienTouch (touch.ui) Bridge Demo
 ;;; Build & run: build/alien --lib-dir lib -O2 --file examples/alien_browser/touch_browser_demo.aln --bin /tmp/ab_touch && /tmp/ab_touch --call main
 ;;; Exercises live:
 ;;;   1. Parses & security-audits a reactive Tier-1 `.aml` document with zero ambient authority.
-;;;   2. Compiles the verified AmlDoc into a native AlienTouch `exp.touch.ui/VNode` tree via `touch_bridge`.
+;;;   2. Compiles the verified AmlDoc into a native AlienTouch `touch.ui/VNode` tree via `touch_bridge`.
 ;;;   3. Fires a verified AMLV1 click action, verifies reactive state transition (`0 -> 1`), re-lowers
 ;;;      the updated AML view into a fresh AlienTouch `VNode` tree, and verifies structural summary,
 ;;;      monotonic unique keys, and strict depth/node budget enforcement.
 
 (import result :as res)
-(import exp.touch.ui :as tui)
-(import exp.browser.verify_sec :as vs)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_url :as u)
-(import exp.browser.aml_ast :as ast)
-(import exp.browser.aml_parse :as ap)
-(import exp.browser.aml_vm :as vm)
-(import exp.browser.sec_validate :as sv)
-(import exp.browser.touch_bridge :as tb)
-(import exp.browser.a11y :as a11y)
-(import exp.browser.layout :as lay)
+(import touch.ui :as tui)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_ast :as ast)
+(import browser.aml_parse :as ap)
+(import browser.aml_vm :as vm)
+(import browser.sec_validate :as sv)
+(import browser.touch_bridge :as tb)
+(import browser.a11y :as a11y)
+(import browser.layout :as lay)
 
 (def- sample-touch-aml () -> str
   "(aml 1
@@ -56,7 +56,7 @@
                           "TouchBridgeSummary counts & zero-ambient-authority")))
               (vn-res (tb/aml-doc-to-touch-vnode doc lims))
               (f2 (+ f1 (check (match vn-res ((res/Ok vn) (tui/vnode-p vn)) ((res/Err _) nil))
-                          "Lowered valid exp.touch.ui/VNode root")))
+                          "Lowered valid touch.ui/VNode root")))
               ;; Fire verified AMLV1 Tap handler (count: 0 -> 1)
               (actn (ast/amldoc-actn doc))
               (f3 (+ f2 (if (null actn)

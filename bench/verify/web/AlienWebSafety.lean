@@ -17,24 +17,24 @@
       `watermarkSweep`/`resyncSnap` invariants, and conditional convergence reaching `shardHead` once a sweep
       and fresh snapshot (`snapTx >= max lastApplied targetTx`) complete.
    6. `ReaderFenceLease`: Multi-reader count fencing ensuring `pinReleased = true -> revoked = true /\ activeReaders = 0`.
-   7. `Http1FramingSafety` (post-v2.4 extension): HTTP/1.1 request framing state machine matching `lib/exp/web/server.aln`
+   7. `Http1FramingSafety` (post-v2.4 extension): HTTP/1.1 request framing state machine matching `lib/web/server.aln`
       (case-insensitive CL/TE classification, strict decimal `parseDec` binding `bodyLen`, CL+TE / duplicate TE /
       non-chunked TE / HTTP/1.0 TE / duplicate CL / obs-fold / invalid header-value byte -> 400, HTTP/1.1 chunked TE
       without CL -> 411 before dispatch, HTAB and obs-text >= 128 allowed per `slice-hval-loop`) and path canonicalization
-      matching `lib/exp/web/router.aln` (rejecting empty, missing `/`, trailing `/` when len > 1, `//`, `.`, `..` as 404).
+      matching `lib/web/router.aln` (rejecting empty, missing `/`, trailing `/` when len > 1, `//`, `.`, `..` as 404).
    8. `SafeHtmlStreamingSoundness` (post-v2.4 extension): Streaming `!strbuf` escaper soundness matching
-      `lib/exp/web/html.aln` (`strbuf-push-html-text!`, `strbuf-push-html-attr!`, `strbuf-push-safe-url!` with
+      `lib/web/html.aln` (`strbuf-push-html-text!`, `strbuf-push-html-attr!`, `strbuf-push-safe-url!` with
       `#blocked-url`, C0/DEL stripping in attributes, validated tag/attr names, buffer-level `noRawSpecials`, and
       byte-for-byte equivalence to `HtmlEscapeSafety.escapeText`).
    9. `WsRfc6455FramingSafety`: RFC 6455 canonical payload-length uniqueness (7/16/64-bit, MSB clear), header
-      acceptance matching `lib/exp/web/ws.aln` (RSV, reserved opcodes, control FIN and <= 125 bytes, 1-byte close,
+      acceptance matching `lib/web/ws.aln` (RSV, reserved opcodes, control FIN and <= 125 bytes, 1-byte close,
       masking policy in both directions), fragmentation state machine, IANA close-status predicate and status-less
       encoding of reserved codes, XOR mask involution, and the fail-closed single-Origin allowlist gate.
-   10. `StaticBundleCspSafety`: `lib/exp/web/static_bundle.aln` path safety and exact-key manifest resolution (no
+   10. `StaticBundleCspSafety`: `lib/web/static_bundle.aln` path safety and exact-key manifest resolution (no
       traversal, NUL, backslash, or decoding), `nosniff` on every branch, `no-cache` service-worker files, Profile A
       CSP script sources (no `'unsafe-inline'` / `'unsafe-eval'`, `'strict-dynamic'` only with a valid nonce), and
       distinct raw vs gzip (weakened) ETags.
-   11. `DevReloadProtocolSafety`: `lib/exp/web/dev_reload.aln` loopback Host/Origin allowlists, fail-closed
+   11. `DevReloadProtocolSafety`: `lib/web/dev_reload.aln` loopback Host/Origin allowlists, fail-closed
       `alien-dev-v1` negotiation, hub revision monotonicity, atomic subscribe + snapshot (no missed revision),
       8-client cap, 1 KiB inbound cap (1009), data-frame rejection (1008), and Close 1000 shutdown.
    12. `ByteRangeAndRateLimitSafety`: RFC 9110 single byte-range resolution bounds and token-bucket admission
@@ -46,7 +46,7 @@
       exclusion, W3C traceparent version gating and all-zero IDs, and fixnum-safe rate-limiter arithmetic.
 
    Model assumptions (honest scope): these are abstract transition-system and byte-automaton models of the pure
-   Alien modules under `lib/exp/web/`, paired with differential conformance and live integration tests in
+   Alien modules under `lib/web/`, paired with differential conformance and live integration tests in
    `tests/web/`. They are not mechanically extracted from compiled machine code. -/
 
 namespace AlienWebSafety
@@ -706,7 +706,7 @@ def isTransferEncodingName (k : List UInt8) : Bool :=
 def isChunkedValue (v : List UInt8) : Bool :=
   eqAsciiCi v chunkedValue
 
--- Matches `slice-hval-loop` in `lib/exp/web/server.aln`: allows HTAB (9), SP..~ (32..126), and obs-text (>= 128).
+-- Matches `slice-hval-loop` in `lib/web/server.aln`: allows HTAB (9), SP..~ (32..126), and obs-text (>= 128).
 def isBadHdrValByte (b : UInt8) : Bool :=
   (b < 32 && b != 9) || b == 127
 
@@ -736,7 +736,7 @@ def parseDec : List UInt8 -> Option Nat
       parseDecLoop rest (b.toNat - 48)
     else none
 
--- Path canonicalization matching `canonical-req-path-p` in `lib/exp/web/router.aln`.
+-- Path canonicalization matching `canonical-req-path-p` in `lib/web/router.aln`.
 def startsWithSlash : List UInt8 -> Bool
   | 47 :: _ => true
   | _ => false
@@ -809,7 +809,7 @@ structure H1State where
 def H1State.init (ver : H1Version) : H1State :=
   { ver := ver, status := .parsing, hasTE := false, hasCL := false, bodyLen := 0, headers := [] }
 
--- Matches `parse-h1-hdrs-loop` + `conn-loop` in `lib/exp/web/server.aln`:
+-- Matches `parse-h1-hdrs-loop` + `conn-loop` in `lib/web/server.aln`:
 -- - CL header: must be first CL and strictly parseable decimal (`parseDec val = some n`); else 400.
 -- - TE header: must be HTTP/1.1, first TE, and case-insensitively `"chunked"`; else 400.
 -- - Other header: must not be obs-fold, must have valid header-value bytes, and name must be neither CL nor TE.
@@ -1094,7 +1094,7 @@ namespace SafeHtmlStreamingSoundness
 
 open HtmlEscapeSafety
 
--- Exact fallback sentinel in `lib/exp/web/html.aln` (`html-safe-url` / `strbuf-push-safe-url!`).
+-- Exact fallback sentinel in `lib/web/html.aln` (`html-safe-url` / `strbuf-push-safe-url!`).
 def blockedUrlBytes : List UInt8 :=
   [35, 98, 108, 111, 99, 107, 101, 100, 45, 117, 114, 108] -- "#blocked-url"
 
@@ -1103,7 +1103,7 @@ def safeUrlStreamBytes (u : List UInt8) : List UInt8 :=
     blockedUrlBytes
   else u
 
--- Matches `push-escaped-loop` (`strbuf-push-html-text!`) in `lib/exp/web/html.aln`.
+-- Matches `push-escaped-loop` (`strbuf-push-html-text!`) in `lib/web/html.aln`.
 def pushTextLoop : List UInt8 -> List UInt8 -> List UInt8
   | [], acc => acc
   | b :: rest, acc => pushTextLoop rest (acc ++ escapeByte b)
@@ -1111,7 +1111,7 @@ def pushTextLoop : List UInt8 -> List UInt8 -> List UInt8
 def pushTextBytes (xs : List UInt8) : List UInt8 :=
   pushTextLoop xs []
 
--- Matches `push-attr-loop` (`strbuf-push-html-attr!`) in `lib/exp/web/html.aln`:
+-- Matches `push-attr-loop` (`strbuf-push-html-attr!`) in `lib/web/html.aln`:
 -- strips C0/DEL control bytes (b <= 31 || b == 127) and escapes &, <, >, ", '.
 def escapeAttrByte (b : UInt8) : List UInt8 :=
   if b ≤ 31 || b == 127 then []
@@ -1343,7 +1343,7 @@ end SafeHtmlStreamingSoundness
 -- ============================================================================
 -- 9. WsRfc6455FramingSafety
 -- ============================================================================
-/- Mirrors `lib/exp/web/ws.aln`: `ws-encode-frame` length selection, `decode-len64` / 16-bit minimal-length
+/- Mirrors `lib/web/ws.aln`: `ws-encode-frame` length selection, `decode-len64` / 16-bit minimal-length
    checks, the header check order of `ws-decode-frame-core` (RSV, opcode, continuation sequencing, control
    FIN/length, 1-byte close, masking policy), `ws-fragment-step`, the IANA close-status predicate kept local in
    `ws.aln`, `ws-encode-close-payload` (status-less payload for reserved codes), `xor-mask-loop`, and the
@@ -1598,7 +1598,7 @@ end WsRfc6455FramingSafety
 -- ============================================================================
 -- 10. StaticBundleCspSafety
 -- ============================================================================
-/- Mirrors `lib/exp/web/static_bundle.aln` and the Profile A CSP of `lib/exp/web/mw.aln`: `safe-url-path-p`
+/- Mirrors `lib/web/static_bundle.aln` and the Profile A CSP of `lib/web/mw.aln`: `safe-url-path-p`
    (leading `/`, no C0/DEL, `\`, `?`, `#`, or `..`), registration that admits only safe keys, exact-key manifest
    lookup with no percent-decoding (so `%2e%2e` is an opaque literal key), the unconditional `nosniff` header on
    every response branch, `no-cache` for `sw.js` / `__sw_state.json`, `build-wasm-csp` script sources, and the
@@ -1810,7 +1810,7 @@ end StaticBundleCspSafety
 -- ============================================================================
 -- 11. DevReloadProtocolSafety
 -- ============================================================================
-/- Mirrors `lib/exp/web/dev_reload.aln`: `dev-reload-host-allowed-p` / `dev-reload-origin-allowed-p` (exact
+/- Mirrors `lib/web/dev_reload.aln`: `dev-reload-host-allowed-p` / `dev-reload-origin-allowed-p` (exact
    loopback forms for a port in `1..65535`), the check order of `dev-reload-upgrade-validate` (path 404, Host 403,
    RFC 6455 + Origin, then `alien-dev-v1` 400), the single-owner `hub-loop` (join with snapshot under the
    `DEV-RELOAD-MAX-CLIENTS` cap, publish `rev + 1` to every subscriber, leave/DOWN, stop with Close 1000), and
@@ -1991,7 +1991,7 @@ end DevReloadProtocolSafety
 -- 12. ByteRangeAndRateLimitSafety
 -- ============================================================================
 /- Specification model for RFC 9110 section 14 single byte-range resolution and the token-bucket admission
-   behind `WebErrRateLimited (retry-after)` in `lib/exp/web/types.aln`. A satisfiable range always yields
+   behind `WebErrRateLimited (retry-after)` in `lib/web/types.aln`. A satisfiable range always yields
    `0 <= start <= end < total` with `content_len = end - start + 1 <= total`; an empty representation never
    yields a partial response. The bucket never exceeds capacity, refill is capped, allow deducts exactly `cost`,
    and deny leaves the state untouched with a strictly positive `retry_after`. -/
@@ -2132,8 +2132,8 @@ end ByteRangeAndRateLimitSafety
 -- ============================================================================
 -- 13. JwtAuthAndMultipartSafety
 -- ============================================================================
-/- Specification model for the Wave-4 hardened `lib/exp/web/{auth,upload,static_bundle,otel}.aln` gates.
-   * HS256 JWT acceptance (`jwt-verify-hs256` over `exp.webauth/jwt-verify-opts`): the algorithm is pinned by the
+/- Specification model for the Wave-4 hardened `lib/web/{auth,upload,static_bundle,otel}.aln` gates.
+   * HS256 JWT acceptance (`jwt-verify-hs256` over `webauth/jwt-verify-opts`): the algorithm is pinned by the
      caller, a secret shorter than 32 bytes, a non-positive clock, a missing or reached `exp` and a future `nbf` are
      always rejected, and under an injective MAC a token whose signing input differs from the signed one never
      verifies with the original signature.

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Build, verify and run the five-arm benchmark from the repository root.
-(import exp.sh :as sh)
-(import exp.str :as text)
+(import sh :as sh)
+(import str :as text)
 
 ;; Print output even on failure, since compilation and conformance errors are actionable.
 (def- checked ((args (list str))) -> i64 (!io !exec)

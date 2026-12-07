@@ -3,8 +3,8 @@
 
 /* -------------------------------------------------------------------------
  * Blockwise FP8-E4M3 checkpoints and wide (E <= 512) MoE routing for DeepSeek-V3-architecture models (Wave 6,
- * Kimi-K2: 384 routed experts, top-8, FP8 weights with [128, 128] weight_scale_inv blocks). lib/exp/ml/
- * kimi_k2_1t_tp8.aln drives the loaders; lib/exp/ml/deepseek_r1_tp8.aln switches to the KIMI_ compute verbs when a
+ * Kimi-K2: 384 routed experts, top-8, FP8 weights with [128, 128] weight_scale_inv blocks). lib/ml/
+ * kimi_k2_1t_tp8.aln drives the loaders; lib/ml/deepseek_r1_tp8.aln switches to the KIMI_ compute verbs when a
  * layer has more than 256 (local) experts.
  *
  * FP8 format: a weight NAME.weight of dtype F8_E4M3 (OCP "fn" encoding: bias 7, subnormals, no infinities,

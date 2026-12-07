@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; Run from the repo root: build/alien-run --no-cache tests/touch/test_wave1c_verify.aln
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.verify_touch :as v)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import touch.proto_ids :as p)
+(import touch.verify_touch :as v)
+(import sh :as sh)
+(import str :as s)
 
 ;; Stop the gate at the first mismatch and report the property that failed.
 (def- check ((ok bool) (name str)) -> i64
@@ -58,7 +58,7 @@
 
 ;; Break the equality boundary in a private temporary copy, not the verified source.
 (def- mutation-check ((dir str)) -> i64 (!fs !exec)
-  (let* ((source "lib/exp/touch/verify_touch.aln")
+  (let* ((source "lib/touch/verify_touch.aln")
          (original (read-file source))
          (before "(if (> worst rows) -11 0)")
          (after "(if (>= worst rows) -11 0)")
@@ -84,9 +84,9 @@
 
 ;; Pin the verified and runtime ASTs from the protocol guard to the wire window.
 (def- window-ast-check () -> i64 !fs-ro
-  (let* ((proof (parse-lisp (read-file "lib/exp/touch/verify_touch.aln")))
-         (tree (parse-lisp (read-file "lib/exp/touch/layout.aln")))
-         (wire (parse-lisp (read-file "lib/exp/touch/reconcile.aln"))))
+  (let* ((proof (parse-lisp (read-file "lib/touch/verify_touch.aln")))
+         (tree (parse-lisp (read-file "lib/touch/layout.aln")))
+         (wire (parse-lisp (read-file "lib/touch/reconcile.aln"))))
     (check (contains-ast proof '(vf (/ scroll h))) "verified visible start expression")
     (check (contains-ast proof '(ve (mob-min total (/ (- (+ (+ scroll viewport) h) 1) h))))
            "verified visible end expression")
@@ -171,7 +171,7 @@
 (def- lean-check ((lean str)) -> i64 !exec
   (let* ((path (cat (sh/getenv-or "HOME" "") "/.local/bin:" (sh/getenv-or "PATH" "/usr/bin:/bin")))
          (verdict (sh/exec-env (list (cons "PATH" path) (cons "LEAN_NUM_THREADS" "1"))
-                    (list lean "lib/exp/touch/verify_touch_theorems.lean") ""))
+                    (list lean "lib/touch/verify_touch_theorems.lean") ""))
          (out (cat (at verdict 1) (at verdict 2))))
     (check (= (at verdict 0) 0) (cat "Lean theorem audit failed: " out))
     ;; Lean may wrap long axiom lists onto indented continuation lines.

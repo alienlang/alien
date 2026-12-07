@@ -1,0 +1,279 @@
+;;; Independent ordering, substring and edit-distance oracles over deterministic byte fixtures.
+(import result :as r)
+(import textidx_sais :as s)
+(import textidx_fm :as f)
+(import textidx_myers :as m)
+
+;; Fast assertion failures are represented in the final pure transcript, not raised.
+(def- same-i32? ((a i32-vec) (b i32-vec) (i i64)) -> bool
+  (and (fx= (len a) (len b)) (or (fx= i (len a))
+    (and (= (at a i) (at b i)) (same-i32? a b (fx+ i 1))))))
+
+;; Compare one packed or string byte sequence with another without format conversions.
+(def- same-bytes? ((a s/TextIdxBytes) (b s/TextIdxBytes) (i i64)) -> bool
+  (and (fx= (len a) (len b)) (or (fx= i (len a))
+    (and (= (at a i) (at b i)) (same-bytes? a b (fx+ i 1))))))
+
+;; Compare suffixes directly, including their proper-prefix ordering.
+(def- suffix-less? ((x u8-vec) (a i64) (b i64)) -> bool
+  (cond ((fx= a (len x)) (fx< b (len x))) ((fx= b (len x)) nil)
+        (t (let ((p (u8-vec-ref x a)) (q (u8-vec-ref x b)))
+             (if (fx= p q) (suffix-less? x (fx+ a 1) (fx+ b 1)) (fx< p q))))))
+
+;; This deliberately simple insertion oracle shares no classification or induction with SA-IS.
+(def- insert-suffix ((x u8-vec) (p i64) (j i64) (sa !i32-vec)) -> !i32-vec
+  (if (fx= j 0) (put sa j p)
+    (let ((q (i32-vec-ref sa (fx- j 1))))
+      (if (suffix-less? x p q) (insert-suffix x p (fx- j 1) (put sa j q)) (put sa j p)))))
+
+;; Order every suffix by explicit pairwise byte comparison.
+(def- naive-sa ((x u8-vec) (i i64) (sa !i32-vec)) -> i32-vec
+  (if (fx= i (len x)) sa (naive-sa x (fx+ i 1) (insert-suffix x i i sa))))
+
+;; Count adjacent equal bytes without Kasai's reused lower bound.
+(def- naive-lcp ((x u8-vec) (a i64) (b i64) (n i64)) -> i64
+  (if (and (fx< a (len x)) (fx< b (len x)) (fx= (u8-vec-ref x a) (u8-vec-ref x b)))
+    (naive-lcp x (fx+ a 1) (fx+ b 1) (fx+ n 1)) n))
+
+;; Check each reported LCP, including the first row which has no predecessor.
+(def- lcp-matches? ((x u8-vec) (sa i32-vec) (lcp i32-vec) (i i64)) -> bool
+  (or (fx= i (len sa))
+      (and (= (at lcp i) (if (fx= i 0) 0 (naive-lcp x (at sa i) (at sa (fx- i 1)) 0)))
+           (lcp-matches? x sa lcp (fx+ i 1)))))
+
+;; Independently compute the expected BWT lane, including the virtual empty suffix row.
+(def- bwt-matches? ((x u8-vec) (sa i32-vec) (bwt u8-vec) (primary int) (i i64)) -> bool
+  (or (fx= i (len bwt))
+      (let ((p (if (fx= i 0) (len x) (i32-vec-ref sa (fx- i 1)))))
+        (and (if (fx= p 0) (and (= primary i) (fx= (u8-vec-ref bwt i) 0))
+               (and (not (= primary i)) (fx= (u8-vec-ref bwt i) (u8-vec-ref x (fx- p 1)))))
+             (bwt-matches? x sa bwt primary (fx+ i 1))))))
+
+;; Compare one candidate start to the entire pattern; empty queries match at every boundary.
+(def- match-at? ((x u8-vec) (q u8-vec) (pos i64) (i i64)) -> bool
+  (or (fx= i (len q))
+      (and (fx= (u8-vec-ref x (fx+ pos i)) (u8-vec-ref q i)) (match-at? x q pos (fx+ i 1)))))
+
+;; Walk every text start and check both the count and the complete sorted locate sequence.
+(def- locate-matches? ((x u8-vec) (q u8-vec) (positions i32-vec) (i i64) (j i64)) -> bool
+  (cond ((fx> i (fx- (len x) (len q))) (fx= j (len positions)))
+        ((match-at? x q i 0)
+         (and (fx< j (len positions)) (= (i32-vec-ref positions j) i) (locate-matches? x q positions (fx+ i 1) (fx+ j 1))))
+        (t (locate-matches? x q positions (fx+ i 1) j))))
+
+;; Fold all result lanes into a stable transcript without printing entire packed arrays.
+(def- mix ((a i64) (b i64)) -> i64 (fxand (fx+ (fx* a 65599) b) 4294967295))
+
+;; Digest packed lanes in order with a final length delimiter.
+(def- digest ((x (or u8-vec i32-vec)) (i i64) (acc i64)) -> i64
+  (if (fx= i (len x)) (mix acc i) (digest x (fx+ i 1) (mix acc (at x i)))))
+
+;; Validate both index implementations on each identical query and hash the returned positions.
+(def- query-oracles ((x u8-vec) (sa s/TextIdxSA) (fm f/TextIdxFM) (queries (list u8-vec)) (acc i64)) -> i64
+  (if (null queries) acc
+    (let ((q (car queries)))
+      (match (f/textidx-fm-locate fm q)
+        ((r/Err _) -1)
+        ((r/Ok v)
+         (match (s/textidx-sa-locate sa q)
+           ((r/Err _) -1)
+           ((r/Ok u)
+            (if (and (equal (f/textidx-fm-count fm q) (r/Ok (len v)))
+                     (equal (s/textidx-sa-count sa q) (r/Ok (len u)))
+                     (same-i32? v u 0) (locate-matches? x q v 0 0))
+              (query-oracles x sa fm (cdr queries) (digest v 0 acc)) -1))))))))
+
+;; Copy a contiguous fixture slice without depending on string encoding.
+(def- cut ((x u8-vec) (start i64) (i i64) (out !u8-vec)) -> u8-vec
+  (if (fx= i (len out)) out (cut x start (fx+ i 1) (put out i (u8-vec-ref x (fx+ start i))))))
+
+;; Drop allocation ownership when putting a constant fixture into a list.
+(def- filled ((n i64) (b i64)) -> u8-vec (u8-vec-make n b))
+
+;; Exercise empty, absent, overlapping, full-length and nontrivial contiguous patterns.
+(def- index-oracles ((x u8-vec) (stride i64) (lim s/TextIdxLimits) (acc i64)) -> i64
+  (match (s/textidx-sa-build x lim)
+    ((r/Err _) -1)
+    ((r/Ok sa)
+     (match (f/textidx-fm-build x stride lim)
+       ((r/Err _) -1)
+       ((r/Ok fm)
+        (let ((n (len x)))
+          (query-oracles x sa fm (list (filled 0 0) (filled 1 0) (filled 3 97) x
+                                 (cut x (fxshr n 1) 0 (u8-vec-make (fxshr n 2) 0)) (filled 3 255)) acc)))))))
+
+;; Check inversion and the independent last-column oracle before querying the two indexes.
+(def- bwt-oracles ((x u8-vec) (sa i32-vec) (lcp i32-vec) (stride i64) (lim s/TextIdxLimits) (acc i64)) -> i64
+  (match (f/textidx-bwt x lim)
+    ((r/Err _) -1)
+    ((r/Ok bwt)
+     (match (f/textidx-ibwt (car bwt) (cdr bwt) lim)
+       ((r/Err _) -1)
+       ((r/Ok roundtrip)
+        (if (and (fx= (len (car bwt)) (fx+ (len x) 1)) (same-bytes? x roundtrip 0)
+                 (bwt-matches? x sa (car bwt) (cdr bwt) 0))
+          (index-oracles x stride lim (digest (car bwt) 0 (digest lcp 0 (digest sa 0 acc)))) -1))))))
+
+;; Compare the entire SA and LCP before trusting their longest-repeat and prefix certificates.
+(def- check-fixture ((x u8-vec) (stride i64) (lim s/TextIdxLimits) (acc i64)) -> i64
+  (match (s/textidx-suffix-array x lim)
+    ((r/Err _) -1)
+    ((r/Ok sa)
+     (match (s/textidx-lcp-array x sa lim)
+       ((r/Err _) -1)
+       ((r/Ok lcp)
+        (let ((want (naive-sa x 0 (i32-vec-make (len x) 0))))
+          (if (and (same-i32? sa want 0) (lcp-matches? x sa lcp 0) (s/textidx-verify-sa-lcp x sa lcp lim))
+            (bwt-oracles x sa lcp stride lim acc) -1)))))))
+
+;; A constant word has suffix row i = n-1-i and LCP i, an exact oracle at every length.
+(def- constant-order? ((sa i32-vec) (lcp i32-vec) (n i64) (i i64)) -> bool
+  (or (fx= i n) (and (= (at sa i) (fx- (fx- n 1) i)) (= (at lcp i) i) (constant-order? sa lcp n (fx+ i 1)))))
+
+;; Check every constant-NUL length through 500 without spending quadratic time on the oracle.
+(def- constants? ((n i64) (lim s/TextIdxLimits)) -> bool
+  (or (fx> n 500)
+      (let* ((x (u8-vec-make n 0)) (empty (i32-vec-make 0 0))
+             (sa (r/result-unwrap-or (s/textidx-suffix-array x lim) empty))
+             (lcp (r/result-unwrap-or (s/textidx-lcp-array x sa lim) empty)))
+        (and (fx= (len sa) n) (fx= (len lcp) n) (constant-order? sa lcp n 0)
+             (s/textidx-verify-sa-lcp x sa lcp lim) (constants? (fx+ n 1) lim)))))
+
+;; Deterministic fixture PRNG with reproducible high-bit extraction.
+(def- rng ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Generate all byte values, low-alphabet random data, alternation and Thue-Morse.
+(def- make-bytes ((kind i64) (i i64) (seed i64) (out !u8-vec)) -> u8-vec
+  (if (fx= i (len out)) out
+    (let* ((p (fxand i 1)) (odd (if (fx= i 0) 0 (fxxor p (u8-vec-ref out (fxshr i 1)))))
+           (v (case kind ((0) (fxand i 255)) ((1) (fxand (fxshr seed 22) 7)) ((2) p) ((3) odd)
+                     (t (fxshr seed 24)))))
+      (make-bytes kind (fx+ i 1) (rng seed) (put out i v)))))
+
+;; Fibonacci word W16 has 1,597 bytes with W0=b, W1=a, Wn=Wn-1 Wn-2.
+(def- fib-word ((i i64) (a str) (b str)) -> str
+  (if (fx= i 0) a (fib-word (fx- i 1) b (cat b a))))
+
+;; Copy string fixtures exactly, including embedded zero bytes.
+(def- packed ((x str)) -> u8-vec (u8-vec-copy-str (u8-vec-make (len x) 0) 0 x))
+
+;; Use named fixtures before the seeded random corpus so failures have stable case numbers.
+(def- fixed-fixtures () -> (list u8-vec)
+  (list (filled 0 0) (filled 1 0) (filled 1 255) (filled 500 0)
+        (make-bytes 2 0 0 (u8-vec-make 257 0)) (packed (fib-word 16 "b" "a"))
+        (make-bytes 3 0 0 (u8-vec-make 2048 0)) (make-bytes 0 0 0 (u8-vec-make 256 0))
+        (packed "ACGTTAGGCACTGATCGGATACGGTA") (packed "the quick brown fox jumps over the quick brown dog")
+        (packed "aaaaa") (u8-vec-from-list (list 0 255 0 0 128 0 255))))
+
+;; Run indexed search against all four sampling strides across the fixture corpus.
+(def- fixture-loop ((fixed (list u8-vec)) (i i64) (seed i64) (lim s/TextIdxLimits) (acc i64)) -> (pair i64 i64)
+  (if (fx= i 62) (cons i acc)
+    (let* ((x (if (null fixed) (make-bytes (if (fx= (fxand i 1) 0) 1 4) 0 seed (u8-vec-make (fx+ 1 (fxand seed 127)) 0)) (car fixed)))
+           (stride (case (fxand i 3) ((0) 1) ((1) 4) ((2) 16) (t 32)))
+           (next (check-fixture x stride lim acc)))
+      (if (fx< next 0) (cons i -1) (fixture-loop (if (null fixed) nil (cdr fixed)) (fx+ i 1) (rng seed) lim next)))))
+
+;; Initialize independently scored empty-text prefixes to their deletion distances.
+(def- dp-init ((out !i32-vec) (i i64)) -> !i32-vec
+  (if (fx= i (len out)) out (dp-init (put out i i) (fx+ i 1))))
+
+;; Unit-cost minimum for the independent Wagner-Fischer oracle.
+(def- least ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Update one text column in-place, retaining the old diagonal explicitly.
+(def- dp-row ((p u8-vec) (c i64) (i i64) (diag i64) (left i64) (out !i32-vec)) -> !i32-vec
+  (if (fx= i (len out)) out
+    (let* ((old (i32-vec-ref out i)) (sub (if (fx= c (u8-vec-ref p (fx- i 1))) 0 1))
+           (v (least (fx+ diag sub) (fx+ 1 (least old left)))))
+      (dp-row p c (fx+ i 1) old v (put out i v)))))
+
+;; Compute every endpoint score in either DP boundary convention.
+(def- dp ((x u8-vec) (p u8-vec) (global bool) (i i64) (row !i32-vec) (out !i32-vec)) -> i32-vec
+  (if (fx= i (len x)) out
+    (let* ((next (fx+ i 1)) (first (if global next 0)) (prior (i32-vec-ref row 0))
+           ((row !i32-vec) (dp-row p (u8-vec-ref x i) 1 prior first (put row 0 first)))
+           (d (i32-vec-ref row (len p))))
+      (dp x p global next row (put out next d)))))
+
+;; Check every hit and every non-hit against the full scoring profile and threshold.
+(def- hits-match? ((dp i32-vec) (ends i32-vec) (scores i32-vec) (k i64) (i i64) (j i64)) -> bool
+  (if (fx= i (len dp)) (and (fx= j (len ends)) (fx= j (len scores)))
+    (let ((d (i32-vec-ref dp i)))
+      (if (fx> d k) (hits-match? dp ends scores k (fx+ i 1) j)
+        (and (fx< j (len ends)) (fx< j (len scores)) (= d (at scores j)) (= i (at ends j))
+             (hits-match? dp ends scores k (fx+ i 1) (fx+ j 1)))))))
+
+;; Replay the script against both sequences, checking exact endpoint and operation cost.
+(def- replay? ((x u8-vec) (p u8-vec) (ops str) (i i64) (a i64) (b i64) (end i64) (cost i64)) -> bool
+  (cond ((fx= i (len ops)) (and (fx= a end) (fx= b (len p)) (fx= cost 0)))
+        ((fx< cost 0) nil)
+        (t (case (byte ops i)
+             ((77 88) (let ((same (fx= (byte ops i) 77)))
+                       (and (fx< a end) (fx< b (len p)) (eq same (fx= (u8-vec-ref x a) (u8-vec-ref p b)))
+                            (replay? x p ops (fx+ i 1) (fx+ a 1) (fx+ b 1) end (fx- cost (if same 0 1))))))
+             ((68) (and (fx< b (len p)) (replay? x p ops (fx+ i 1) a (fx+ b 1) end (fx- cost 1))))
+             ((73) (and (fx< a end) (replay? x p ops (fx+ i 1) (fx+ a 1) b end (fx- cost 1))))
+             (t nil)))))
+
+;; Check alignment optimality at the initial, middle and final exclusive ends.
+(def- traces? ((x u8-vec) (p u8-vec) (dp i32-vec) (ends (list i64)) (lim s/TextIdxLimits)) -> bool
+  (or (null ends)
+      (let ((e (car ends)))
+        (match (m/textidx-myers-traceback x p e lim)
+          ((r/Err _) nil)
+          ((r/Ok trace) (let ((start (at trace 0)) (cost (at trace 1)))
+                         (and (fixnump start) (fixnump cost) (fx>= start 0) (fx<= start e) (= cost (at dp e))
+                              (replay? x p (at trace 2) 0 start 0 e cost) (traces? x p dp (cdr ends) lim))))))))
+
+;; Extract the minimum DP endpoint without relying on any bit-parallel scores.
+(def- best-score ((row i32-vec) (i i64) (best i64)) -> i64
+  (if (fx= i (len row)) best (best-score row (fx+ i 1) (least best (i32-vec-ref row i)))))
+
+;; Check k=0 through k=10 and a threshold covering the entire exact DP profile.
+(def- score-checks ((x u8-vec) (p u8-vec) (want i32-vec) (best i64) (k i64) (lim s/TextIdxLimits) (acc i64)) -> i64
+  (match (m/textidx-myers-search x p (if (fx= k 11) (len p) k) lim)
+    ((r/Err _) -1)
+    ((r/Ok got)
+     (let ((ends (at got 1)) (costs (at got 2)) (cutoff (if (fx= k 11) (len p) k)))
+       (if (and (= (at got 0) best) (hits-match? want ends costs cutoff 0 0))
+         (let ((hash (digest costs 0 (digest ends 0 acc))))
+           (if (fx= k 11) hash (score-checks x p want best (fx+ k 1) lim hash))) -1)))))
+
+;; Compare global distance, all semiglobal endpoints and one traced optimum per selected end.
+(def- edit-oracle ((x u8-vec) (p u8-vec) (lim s/TextIdxLimits) (acc i64)) -> i64
+  (let* ((n (len x)) (k (len p))
+         (semi (dp x p nil 0 (dp-init (i32-vec-make (fx+ k 1) 0) 0) (i32-vec-make (fx+ n 1) k)))
+         (global (dp x p t 0 (dp-init (i32-vec-make (fx+ k 1) 0) 0) (i32-vec-make (fx+ n 1) k)))
+         (want (i32-vec-ref global n)))
+    (if (and (equal (m/textidx-myers-distance x p lim) (r/Ok want))
+             (traces? x p semi (list 0 (fxshr n 1) n) lim))
+      (score-checks x p semi (best-score semi 0 k) 0 lim (mix acc want)) -1)))
+
+;; Exercise word boundaries, arbitrary bytes, repeated words and a known exact embedded match.
+(def- edit-cases ((sizes (list i64)) (i i64) (lim s/TextIdxLimits) (acc i64)) -> i64
+  (if (null sizes) acc
+    (let* ((k (car sizes)) (n (if (fx> k 180) 73 271)) (x (make-bytes (fxand i 1) 0 98765 (u8-vec-make n 0)))
+           (q (if (fx<= k (fx- n 25)) (cut x 25 0 (u8-vec-make k 0)) (make-bytes 4 0 77 (u8-vec-make k 0))))
+           (a (edit-oracle x q lim acc))
+           (b (if (fx< a 0) -1 (edit-oracle (u8-vec-make n 0) (u8-vec-make k 0) lim a)))
+           (c (if (fx< b 0) -1 (edit-oracle (make-bytes 4 0 (rng i) (u8-vec-make n 0))
+                                          (make-bytes 4 0 (rng (fx+ i 100)) (u8-vec-make k 0)) lim b))))
+      (if (fx< c 0) (fx- -2 i) (edit-cases (cdr sizes) (fx+ i 1) lim c)))))
+
+;; Known longest-substring results pin tie-independent lengths and all returned coordinates.
+(def- substring-smoke? ((lim s/TextIdxLimits)) -> bool
+  (and (equal (s/textidx-longest-repeated "banana" lim) (r/Ok (cons 1 3)))
+       (equal (s/textidx-longest-common "xabxac" "abcabxabcd" lim) (r/Ok (vec 1 3 4)))
+       (equal (s/textidx-longest-common (u8-vec-from-list (list 0 255 0)) (u8-vec-from-list (list 255 0 0)) lim)
+              (r/Ok (vec 1 0 2)))))
+
+;; A pure transcript reports the case counts and ordered output digest on every target.
+(def main () -> str
+  (let* ((lim (s/textidx-default-limits)) (a (fixture-loop (fixed-fixtures) 0 927451 lim 0)))
+    (cond ((fx< (cdr a) 0) (cat "FAIL suffix/FM fixture=" (str (car a))))
+          ((not (constants? 1 lim)) "FAIL constant NUL SA/LCP")
+          ((not (substring-smoke? lim)) "FAIL longest substring")
+          (t (let* ((b (edit-cases (list 0 1 7 55 56 57 112 113 180 256 1000) 0 lim (cdr a)))
+                    (c (if (fx< b 0) b (edit-oracle (u8-vec-make 0 0) (u8-vec-make 57 255) lim b))))
+               (if (fx< c 0) (cat "FAIL Myers case=" (str c))
+                 (cat "ALL_TESTS_PASSED SA_LCP_BWT=62 CONSTANT_SA_LCP=500 QUERIES_PER_INDEX=372 MYERS=34 DIGEST=" (str c))))))))

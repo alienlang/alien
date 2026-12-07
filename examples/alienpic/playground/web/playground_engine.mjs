@@ -1,8 +1,8 @@
 // examples/alienpic/playground/web/playground_engine.mjs
 // Browser & Node.js Wasm runtime bridge for the Zero-Server AlienPic Full-Stack Playground v2.
 // Coordinates:
-//   1. alien_touch_compiler.wasm (exp.touch.bc_emit -> live AMBC v1 compilation + AMSD schema hash)
-//   2. alienpic_backend.wasm      (exp.web.* + exp.db.* -> AlienWeb routes, SafeHtml SSR, JWT/CSRF,
+//   1. alien_touch_compiler.wasm (touch.bc_emit -> live AMBC v1 compilation + AMSD schema hash)
+//   2. alienpic_backend.wasm      (web.* + db.* -> AlienWeb routes, SafeHtml SSR, JWT/CSRF,
 //                                  RFC 7578 upload, AlienDB MVCC + AlienGraph + ADBM/ADBC/ADBW WAL,
 //                                  GET /api/feed?candidates=1 for real-time Alien-ML ranking)
 //   3. Framed read-only clickjacking lockout (pure in-memory storage, zero writes/mutations)

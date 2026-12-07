@@ -1,12 +1,12 @@
-;;; tests/crypto/diff_crypto_driver.aln -- Batch differential test driver for exp.crypto and acr_tls
+;;; tests/crypto/diff_crypto_driver.aln -- Batch differential test driver for crypto and acr_tls
 ;;;
 ;;; Reads a whitespace-delimited hex manifest of crypto requests and produces one result line per
 ;;; request (OK <hex|->, BOOL <1|0>, or ERR). Uses only pure cryptographic functions from
-;;; exp.crypto and acr_tls (zero network I/O).
+;;; crypto and acr_tls (zero network I/O).
 
-(import exp.crypto :as c)
+(import crypto :as c)
 (import acr_tls :as tls)
-(import exp.crypto_aes_ct :as aes)
+(import crypto_aes_ct :as aes)
 (import result :as res)
 
 ;; Decode a hex token where "-" represents the empty byte string.

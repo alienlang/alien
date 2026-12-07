@@ -1,10 +1,10 @@
 ;;; Native Alien arm. The libraries themselves are pure; only the entry point uses filesystem and I/O capabilities.
 (import result :as r)
-(import exp.graph :as g)
-(import exp.uri :as u)
-(import exp.cidr :as c)
-(import exp.mime :as m)
-(import exp.cron :as cron)
+(import graph :as g)
+(import uri :as u)
+(import cidr :as c)
+(import mime :as m)
+(import cron :as cron)
 
 ;; Reject a failed benchmark record instead of skipping it.
 (def- (ok a) ((res (r/Result a str))) -> a

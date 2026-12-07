@@ -10,11 +10,11 @@
 ;;;    lost) as torn tails but a complete frame with a bad CRC as corruption.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.db.storage :as stor)
-(import exp.sh :as sh)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.storage :as stor)
+(import sh :as sh)
 
 ;; Prints a labelled failure; returns ok-p so checks chain with `and`.
 (def- w51-chk ((label str) (ok-p bool)) -> bool !io

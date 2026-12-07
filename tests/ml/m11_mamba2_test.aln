@@ -9,13 +9,13 @@
 ;;;
 ;;; Prints M11_MAMBA2_TESTS_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_paged_attn :as pa)
-(import exp.ml.mamba2_serve :as m2)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_paged_attn :as pa)
+(import ml.mamba2_serve :as m2)
 
 ;; Unwraps (ok . v) or raises a labelled failure.
 (def must (name res)

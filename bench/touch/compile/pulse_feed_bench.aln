@@ -1,4 +1,4 @@
-;;; Matched Alien `pulse_feed` implementation used by docs/EXP-TOUCH.md §7.2
+;;; Matched Alien `pulse_feed` implementation used by docs/TOUCH.md §7.2
 ;;; compile & iteration suite: 10,000 virtualized rows + header + filter
 ;;; toggle + search field + row-tap state. Semantically identical to the
 ;;; matched C11, C++, ObjC, Java/JNI, and Go implementations under

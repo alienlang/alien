@@ -4,11 +4,11 @@
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.vector :as vec)
-(import exp.db.vector_quant :as vq)
-(import exp.db.vector_acr :as va)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.vector :as vec)
+(import db.vector_quant :as vq)
+(import db.vector_acr :as va)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Data helpers

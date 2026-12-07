@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Tests the ML benchmark CLI with controlled child results, without requiring PyTorch or a GPU.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Checks a child verdict and retains its diagnostics when behavior changes.
 (def- expect ((res (tuple i64 str str)) (rc i64) (text str)) -> bool
@@ -171,8 +171,8 @@
                                               (sh/path-join fake-repo "lib")) "") 0) 0)
                   (sh/write-atomic fake-updater
                     (cat "#!/usr/bin/env alien-run\n"
-                         "(import exp.sh :as sh)\n"
-                         "(import exp.str :as s)\n"
+                         "(import sh :as sh)\n"
+                         "(import str :as s)\n"
                          ";; Records updater arguments and PATH, returning MOCK_UPDATER_RC.\n"
                          "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)\n"
                          "  (let* ((st (sh/getenv-or \"STAMP_FILE\" \"\"))\n"

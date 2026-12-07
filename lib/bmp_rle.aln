@@ -1,0 +1,53 @@
+;;; BMP RLE4/RLE8 decoding, with a monotonic byte cursor and bounded pixel writes.
+
+(module bmp_rle
+  (export decode-rle)
+  (import result :as res)
+
+  ;; Checked compressed stream extent and bottom-up raster geometry.
+  (struct Rle (s str) (end i64) (w i64) (h i64) (four bool))
+
+  ;; Writes an encoded run. In RLE4 the high and low nibbles alternate starting at the high one.
+  (def- encoded ((out !u8-vec) (i i64) (n i64) (a i64) (b i64)) -> !u8-vec
+    (if (fx= n 0) out (encoded (u8-vec-set out i a) (fx+ i 1) (fx- n 1) b a)))
+
+  ;; Writes an absolute run after checking the entire byte and raster spans.
+  (def- absolute ((s str) (p i64) (out !u8-vec) (off i64) (i i64) (n i64) (four bool)) -> !u8-vec
+    (if (fx= i n) out
+      (let* ((b (byte s (fx+ p (if four (fxshr i 1) i))))
+             (v (if four (fxand (fxshr b (if (fx= (fxand i 1) 0) 4 0)) 15) b)))
+        (absolute s p (u8-vec-set out (fx+ off i) v) off (fx+ i 1) n four))))
+
+  ;; Dispatches escapes: end of line, end of bitmap, delta, or an absolute pixel span.
+  (def- escape ((ctx Rle) (p i64) (x i64) (y i64) (code i64) (left i64) (out !u8-vec)) -> (res/Result u8-vec str)
+    (cond
+      ((fx= code 1) (res/Ok out))
+      ((fx>= y (rle-h ctx)) (res/Err "bmp: RLE beyond final row"))
+      ((fx= code 0) (commands ctx p 0 (fx+ y 1) left out))
+      ((fx= code 2)
+       (if (fx> (fx+ p 2) (rle-end ctx)) (res/Err "bmp: truncated RLE delta")
+         (let* ((s (rle-s ctx)) (nx (fx+ x (byte s p))) (ny (fx+ y (byte s (fx+ p 1)))))
+           (if (or (fx> nx (rle-w ctx)) (fx>= ny (rle-h ctx))) (res/Err "bmp: invalid RLE delta")
+             (commands ctx (fx+ p 2) nx ny left out)))))
+      (t (let* ((four (rle-four ctx)) (n (if four (fxshr (fx+ code 1) 1) code))
+                (q (fx+ p (fx+ n (fxand n 1)))))
+           (if (or (fx> q (rle-end ctx)) (fx> code (fx- (rle-w ctx) x))) (res/Err "bmp: invalid RLE absolute run")
+             (commands ctx q (fx+ x code) y left
+                       (absolute (rle-s ctx) p out (fx+ (fx* y (rle-w ctx)) x) 0 code four)))))))
+
+  ;; Reads a pair of command bytes. A stream cannot exhaust its command budget or omit EOB.
+  (def- commands ((ctx Rle) (p i64) (x i64) (y i64) (left i64) (out !u8-vec)) -> (res/Result u8-vec str)
+    (if (or (fx<= left 0) (fx> (fx+ p 2) (rle-end ctx))) (res/Err "bmp: truncated or oversized RLE stream")
+      (let* ((s (rle-s ctx)) (n (byte s p)) (v (byte s (fx+ p 1))) (q (fx+ p 2)) (next (fx- left 1)))
+        (cond
+          ((fx= n 0) (escape ctx q x y v next out))
+          ((or (fx>= y (rle-h ctx)) (fx> n (fx- (rle-w ctx) x))) (res/Err "bmp: RLE run crosses row boundary"))
+          (t (let* ((four (rle-four ctx)) (a (if four (fxshr v 4) v)) (b (if four (fxand v 15) v)))
+               (commands ctx q (fx+ x n) y next (encoded out (fx+ (fx* y (rle-w ctx)) x) n a b))))))))
+
+  ;; Decodes bottom-up indices after checking the explicit stream budget and previously validated geometry.
+  (def decode-rle ((s str) (p i64) (end i64) (w i64) (h i64) (four bool) (limit i64)) -> (res/Result u8-vec str)
+    (cond
+      ((or (fx< p 0) (fx> end (len s)) (fx> (fx+ p 2) end) (fx< limit 1)) (res/Err "bmp: missing RLE stream"))
+      ((or (fx<= w 0) (fx<= h 0) (fx> w (fx/ 8388608 h))) (res/Err "bmp: invalid RLE dimensions"))
+      (t (commands (make-rle s end w h four) p 0 0 limit (u8-vec-make (fx* w h) 0))))))

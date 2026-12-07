@@ -1,0 +1,155 @@
+;;; tests/rope_crdt_oracle_test.aln -- Live differential oracle: merge3 against `git merge-file -p`
+;;;
+;;; Generates randomized 3-way edits over unique lines (so every line diff is unambiguous and git's xdiff and
+;;; diff must agree hunk for hunk): replacements, pure insertions and deletions, identical changes on both sides,
+;;; touching and overlapping hunks, punctuation-only separator lines (git's zealous-alnum join), CRLF files and
+;;; missing final newlines, in the merge, diff3 and zdiff3 styles with no favor, --ours, --theirs and --union and
+;;; varied marker sizes. Each case must match git's output byte for byte and its exit code (the conflict count).
+;;; Prints [SKIP] when git is missing; otherwise "MERGE3_ORACLE_OK <n> cases" or raises on the first mismatch.
+
+(import result :as res)
+(import sh :as sh)
+(import merge3 :as m3)
+
+;; One side edit: base lines [s, e) replaced by lines.
+(struct Ed (s i64) (e i64) (lines (list str)))
+
+;; A generated value with the advanced generator state.
+(struct GenEds (eds (list Ed)) (x i64))
+
+;; Next xorshift32 state.
+(def- xs ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295)) (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Base line k: mostly letters and digits, every fourth a unique punctuation-only line.
+(def- base-line ((k i64)) -> str
+  (if (fx= (fxmod k 4) 3) (rep "#" (fx+ 1 (fx/ k 4)) "") (cat "b" (str k))))
+
+;; s repeated n times onto acc.
+(def- rep ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep s (fx- n 1) (cat acc s))))
+
+;; Fresh unique lines prefix<tag>_<j> for j < n.
+(def- fresh ((prefix str) (tag i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (fresh prefix tag (fx- n 1) (cons (cat prefix (str tag) "_" (str (fx- n 1))) acc))))
+
+;; Ours edits from base position p of n lines, one base line kept between edits.
+(def- gen-ours ((p i64) (n i64) (x i64) (acc (list Ed))) -> GenEds
+  (if (fx> p n)
+    (make-geneds (reverse acc) x)
+    (let* ((x1 (xs x)) (x2 (xs x1)) (x3 (xs x2)))
+      (if (fx< (fxmod x1 100) 35)
+        (let* ((d0 (fxmod x2 3)) (d (if (fx> (fx+ p d0) n) (fx- n p) d0)) (k0 (fxmod x3 3)) (k (if (and (fx= d 0) (fx= k0 0)) 1 k0)))
+          (gen-ours (fx+ p (fx+ d 1)) n x3 (cons (make-ed p (fx+ p d) (fresh "o" p k nil)) acc)))
+        (gen-ours (fx+ p 1) n x1 acc)))))
+
+;; The first edit of es starting at p, or nil.
+(def- ed-at ((es (list Ed)) (p i64)) -> (? Ed)
+  (cond ((null es) nil) ((fx= (ed-s (car es)) p) (car es)) (t (ed-at (cdr es) p))))
+
+;; Theirs edits: at an ours edit start it may copy that edit exactly (an identical change), else its own edits.
+(def- gen-theirs ((p i64) (n i64) (ours (list Ed)) (x i64) (acc (list Ed))) -> GenEds
+  (if (fx> p n)
+    (make-geneds (reverse acc) x)
+    (let* ((x1 (xs x)) (x2 (xs x1)) (x3 (xs x2)) (oe (ed-at ours p)))
+      (cond
+        ((and (not (null oe)) (fx< (fxmod x1 100) 30)) (gen-theirs (fx+ (ed-e oe) 1) n ours x3 (cons oe acc)))
+        ((fx< (fxmod x1 100) 70)
+         (let* ((d0 (fxmod x2 3)) (d (if (fx> (fx+ p d0) n) (fx- n p) d0)) (k0 (fxmod x3 3)) (k (if (and (fx= d 0) (fx= k0 0)) 1 k0)))
+           (gen-theirs (fx+ p (fx+ d 1)) n ours x3 (cons (make-ed p (fx+ p d) (fresh "t" p k nil)) acc))))
+        (t (gen-theirs (fx+ p 1) n ours x1 acc))))))
+
+;; Lines of base (n lines) with edits es applied.
+(def- apply-eds ((n i64) (es (list Ed)) (p i64) (acc (list str))) -> (list str)
+  (cond
+    ((and (null es) (fx>= p n)) (reverse acc))
+    ((and (pairp es) (fx= (ed-s (car es)) p))
+     (apply-eds n (cdr es) (ed-e (car es)) (append (reverse (ed-lines (car es))) acc)))
+    (t (apply-eds n es (fx+ p 1) (cons (base-line p) acc)))))
+
+;; Text of lines joined with eol, the last line without one when cut is set.
+(def- text-of ((ls (list str)) (eol str) (cut bool)) -> str
+  (if (null ls) "" (let ((s (cat (string-join ls eol) eol))) (if cut (sub s 0 (fx- (len s) (len eol))) s))))
+
+;; Base line list of n lines.
+(def- base-lines ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (base-lines (fx- n 1) (cons (base-line (fx- n 1)) acc))))
+
+;; Style option for selector k.
+(def- style-of ((k i64)) -> sym
+  (case (fxmod k 3) (0 'merge) (1 'diff3) (t 'zdiff3)))
+
+;; Favor option for selector k (none most of the time).
+(def- favor-of ((k i64)) -> sym
+  (case (fxmod k 8) (0 'ours) (1 'theirs) (2 'union) (t 'none)))
+
+;; git merge-file argv for the options.
+(def- git-argv ((git str) (st sym) (fv sym) (ms i64) (dir str)) -> (list str)
+  (append (list git "merge-file" "-p")
+          (cond ((eq st 'diff3) (list "--diff3")) ((eq st 'zdiff3) (list "--zdiff3")) (t nil))
+          (cond ((eq fv 'ours) (list "--ours")) ((eq fv 'theirs) (list "--theirs")) ((eq fv 'union) (list "--union")) (t nil))
+          (list (cat "--marker-size=" (str ms)) "-L" "ours" "-L" "base" "-L" "theirs"
+                (sh/path-join dir "o") (sh/path-join dir "b") (sh/path-join dir "t"))))
+
+;; Runs one case and raises on a mismatch; returns the next generator state and git's output record (text, NUL,
+;; exit code, NUL) for the pinned corpus digest of tests/rope_crdt_test.aln.
+(def- run-case ((git str) (dir str) (i i64) (x i64)) -> (pair i64 str) (!io !fs !exec)
+  (let* ((x1 (xs x)) (x2 (xs x1)) (x3 (xs x2))
+         (n (fxmod x1 15))
+         (eol (if (fx< (fxmod x2 10) 2) "\r\n" "\n"))
+         (go (gen-ours 0 n x3 nil))
+         (gt (gen-theirs 0 n (geneds-eds go) (geneds-x go) nil))
+         (y (geneds-x gt)) (y1 (xs y)) (y2 (xs y1)) (y3 (xs y2))
+         (b (text-of (base-lines n nil) eol (fx= (fxmod y1 10) 0)))
+         (o (text-of (apply-eds n (geneds-eds go) 0 nil) eol (fx= (fxmod y2 10) 0)))
+         (t3 (text-of (apply-eds n (geneds-eds gt) 0 nil) eol (fx= (fxmod y3 10) 0)))
+         (st (style-of (xs y3))) (fv (favor-of (xs (xs y3))))
+         (ms (case (fxmod (xs (xs (xs y3))) 6) (0 3) (1 10) (t 7)))
+         (_w (and (write-file (sh/path-join dir "b") b) (write-file (sh/path-join dir "o") o) (write-file (sh/path-join dir "t") t3)))
+         (g (sh/exec-cmd (git-argv git st fv ms dir) ""))
+         (opts (m3/mergeopts-with-marker-size (m3/merge3-opts st fv) ms))
+         (mine (match (m3/merge3-with opts b o t3) ((res/Ok r) r) ((res/Err e) (error (cat "merge3 failed: " e))))))
+    (if (and (equal (at g 1) (m3/mergeresult-text mine)) (fx= (at g 0) (m3/mergeresult-conflicts mine)))
+      (cons (xs (xs (xs (xs y3)))) (cat (at g 1) "\x00" (str (at g 0)) "\x00"))
+      (progn
+        (print (cat "case " (str i) " style " (str st) " favor " (str fv) " marker " (str ms)))
+        (print (cat "base:   " (format-sexp b)))
+        (print (cat "ours:   " (format-sexp o)))
+        (print (cat "theirs: " (format-sexp t3)))
+        (print (cat "git rc " (str (at g 0)) ": " (format-sexp (at g 1))))
+        (print (cat "mine " (str (m3/mergeresult-conflicts mine)) ": " (format-sexp (m3/mergeresult-text mine))))
+        (error "rope_crdt_oracle_test: merge3 differs from git merge-file")))))
+
+;; Runs cases i..n, appending git's output records to sb; returns the case count and the records' SHA-256 (hex).
+(def- run-cases ((git str) (dir str) (i i64) (n i64) (x i64) (sb !strbuf)) -> (pair i64 str) (!io !fs !exec)
+  (if (fx>= i n)
+    (cons i (hex (sha256 (strbuf-to-str sb))))
+    (let ((c (run-case git dir i x)))
+      (run-cases git dir (fx+ i 1) n (car c) (strbuf-push-str! sb (cdr c))))))
+
+;; Lowercase hex of the bytes of s.
+(def- hex ((s str)) -> str
+  (hex-loop s 0 (strbuf-new (fx+ 1 (fx* 2 (len s))))))
+
+;; Appends the hex digits of s[i..].
+(def- hex-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (hex-loop s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (byte "0123456789abcdef" (fxshr b 4))) (byte "0123456789abcdef" (fxand b 15)))))))
+
+;; Entry: [SKIP] without git, else the randomized differential run (count from the first CLI argument, default 600).
+(def main () -> i64 (!io !fs !exec)
+  (let ((git (sh/which "git")) (args (cli-args)))
+    (if (null git)
+      (progn (print "[SKIP] exp_rope_crdt_oracle git merge-file differential: git not found") 0)
+      (let ((dir (sh/mktemp-dir "merge3_oracle")))
+        (if (null dir)
+          (error "rope_crdt_oracle_test: cannot create a temporary directory")
+          (let* ((n (if (pairp args) (int (car args)) 600))
+                 (k (run-cases git dir 0 n 2463534242 (strbuf-new 4096))))
+            (sh/rm-rf dir)
+            (print (cat "GIT_CORPUS_SHA256=" (cdr k)))
+            (print (cat "MERGE3_ORACLE_OK " (str (car k)) " cases"))
+            0))))))

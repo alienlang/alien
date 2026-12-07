@@ -2,7 +2,7 @@
 ;;; tests/touch/test_wave2_aot_reload.aln -- Wave 2 integrated test runner.
 ;;; Drives:
 ;;;   1. AOT C11 emission of counter/pulse/spacer + edge-case + inftail/fib
-;;;      fixtures via exp.touch.aot_c11 and AMBC v1 via exp.touch.bc_emit.
+;;;      fixtures via touch.aot_c11 and AMBC v1 via touch.bc_emit.
 ;;;   2. clang host + arm64-apple-ios17.0 + aarch64-linux-android29 compile
 ;;;      of each generated AOT C11 module with -Wall -Wextra -Werror -O2.
 ;;;   3. One aggregated C11 harness that verifies 3-way (VM == AOT) AMBP
@@ -11,9 +11,9 @@
 ;;;      tamper + wrong key + oversized prebody).
 ;;;   4. Release-build symbol-exclusion audit via `nm` (zero am_reload_*).
 
-(import exp.touch.bc_emit :as bc)
-(import exp.touch.aot_c11 :as aot)
-(import exp.touch.dev_server :as ds)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
+(import touch.dev_server :as ds)
 (import result :as res)
 
 ;; Core C11 sources compiled alongside every C harness.

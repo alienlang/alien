@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/test_r80_arm64_m4_fuzz.aln -- Milestone 4 and 5 adversarial fuzz
 ;;; and audit suite for the Direct Native ARM64 AOT emitter paths in
-;;; lib/exp/touch/aot_arm64_{mir,opt,enc}.aln:
+;;; lib/touch/aot_arm64_{mir,opt,enc}.aln:
 ;;;
 ;;;   * Power-of-2 CNEG+AND+CNEG truncating remainder (k in 1..12) across
 ;;;     positive, negative, and 59-bit boundary operands.
@@ -19,14 +19,14 @@
 ;;; Usage:
 ;;;   build/alien-run --no-cache tests/touch/test_r80_arm64_m4_fuzz.aln SCRATCH_DIR
 
-(import exp.touch.aot_arm64 :as aa)
-(import exp.touch.aot_arm64_opt :as ao)
-(import exp.touch.aot_arm64_enc :as enc)
-(import exp.touch.aot_arm64_mir :as mir)
-(import exp.touch.aot_c11 :as c11)
-(import exp.touch.fe :as fe)
-(import exp.touch.proto_ids :as p)
-(import exp.sh :as sh)
+(import touch.aot_arm64 :as aa)
+(import touch.aot_arm64_opt :as ao)
+(import touch.aot_arm64_enc :as enc)
+(import touch.aot_arm64_mir :as mir)
+(import touch.aot_c11 :as c11)
+(import touch.fe :as fe)
+(import touch.proto_ids :as p)
+(import sh :as sh)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------

@@ -7,8 +7,8 @@
 ;;;   2. AArch64 ACR object CLI/API (src/xa_acr_compile_a64.aln): fail closed on Android targets
 ;;;      (aarch64-linux-android, arm64-android, android-arm64) so illegal msr TPIDR_EL0 / raw clone cannot emit.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty ((name str) (fallback str)) -> str !exec
@@ -29,11 +29,11 @@
 (def skip ((st (vec i64)) (label str) (why str)) -> (vec i64) !io
   (progn (print (cat "[SKIP] " label ": " why)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1))))
 
-;; Combine stdout and stderr from an exp.sh command result vector.
+;; Combine stdout and stderr from an sh command result vector.
 (def combined-out ((res any)) -> str
   (cat (at res 1) (at res 2)))
 
-;; Return t when an exp.sh command exited with status 0.
+;; Return t when an sh command exited with status 0.
 (def ok-p ((res any)) -> bool
   (fx= (at res 0) 0))
 

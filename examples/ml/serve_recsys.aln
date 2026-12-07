@@ -31,17 +31,17 @@
 
 (import acr_http :as http)
 (import acr_net :as net)
-(import exp.sjson :as sjson)
-(import exp.str :as strx)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.tensor :as ten)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_pool :as sp)
-(import exp.ml.serve_quant :as sq)
-(import exp.ml.featprep :as fp)
+(import sjson :as sjson)
+(import str :as strx)
+(import cli :as cli)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import ml.recsys_serve :as rs)
+(import ml.serve_pool :as sp)
+(import ml.serve_quant :as sq)
+(import ml.featprep :as fp)
 
 ;; ---------------------------------------------------------------------------
 ;; Daemon process management (#230: exact PIDs, reap-once, session-dir cleanup)
@@ -597,7 +597,7 @@
               (t (rts-link-dead! sess "malformed SHM download reply"))))))
       (rts-download-bytes-rpc! sess h))))
 
-;; Wraps a live session as the shared exp.ml.serve_quant link (loader + executor run unchanged on it).
+;; Wraps a live session as the shared ml.serve_quant link (loader + executor run unchanged on it).
 (def- sess-link ((sess RtSess)) -> (sq/RtLink (!io !fs !fs-ro !net !actors !try)) (!io !fs !fs-ro !net !actors !try !dyn)
   (sq/make-rtlink (lambda ((cmd str) (tmo i64)) -> (pair sym any)
                     (rts-rpc-tmo! sess cmd (if (fx> tmo 0) tmo (rtsess-rpc-timeout-ms sess))))

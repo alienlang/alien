@@ -1,4 +1,4 @@
-;;; tests/db/dense_test.aln -- exp.db.dense in-place dense-key tables loaded from and exported to exp.db.store
+;;; tests/db/dense_test.aln -- db.dense in-place dense-key tables loaded from and exported to db.store
 ;;; Run with: build/alien --strict-types --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/dense_test.aln --run main
 ;;; 1. dense-new rejects bad shapes and lays out keys lo .. lo + n - 1 with zeroed columns.
 ;;; 2. dense-from-snap copies a committed contiguous all-integer table and rejects missing, empty, sparse, short and
@@ -6,12 +6,12 @@
 ;;; 3. dense-set-batch applies pairs in order (last write wins), bumps the version once, and leaves the table and its
 ;;;    version unchanged for a bad key, column or length, even when the bad key comes after valid ones.
 ;;; 4. dense-ref and dense-set fail closed on a missing key or column instead of reading a neighboring row.
-;;; 5. dense-export-rows rebuilds exp.db.store rows that commit back into a snapshot with equal contents.
+;;; 5. dense-export-rows rebuilds db.store rows that commit back into a snapshot with equal contents.
 
 (import result :as res)
-(import exp.db.dense :as dense)
-(import exp.db.store :as db)
-(import exp.db.types :as dt)
+(import db.dense :as dense)
+(import db.store :as db)
+(import db.types :as dt)
 
 ;; Print a PASS or FAIL line and return ok.
 (def- chk ((name str) (ok bool)) -> bool !io

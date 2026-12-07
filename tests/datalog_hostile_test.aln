@@ -1,0 +1,404 @@
+;;; tests/datalog_hostile_test.aln -- Crafted hostile DoS/overflow/cycle/explosion tests
+;;; and >= 50,000-mutant fuzzing campaign for datalog and unify.
+;;;
+;;; Capabilities: --strict-types --caps io,fs-ro,try (xa-try proves 0 raises across all cases).
+;;; Usage:
+;;;   build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/datalog_hostile_test.aln --run main
+;;;   <bin> --call main -- 50000
+
+(import result :as r)
+(import datalog :as dl)
+(import unify :as u)
+
+;; ---------------------------------------------------------------------------
+;; PRNG, string builders, CLI parsing & RSS/timing helpers
+;; ---------------------------------------------------------------------------
+
+;; Deterministic 31-bit LCG step.
+(def- rng ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Repeats string s k times by doubling.
+(def- rep-str ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    (t (let ((h (rep-str s (fxshr k 1))))
+         (if (fx= (fxand k 1) 0) (cat h h) (cat h h s))))))
+
+;; Parses leading decimal digits from string s starting at i.
+(def- parse-uint-at ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (parse-uint-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+    acc))
+
+;; Reads VmHWM peak RSS in KiB from /proc/self/status, or 0 if unavailable.
+(def- read-vmhwm-kib () -> i64 (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (not (eq (vec-ref tr 0) 'ok))
+      0
+      (let* ((txt (vec-ref tr 1))
+             (p (string-find txt "VmHWM:" 0)))
+        (if (fx< p 0)
+          0
+          (parse-uint-at txt (bytes-skip-ws txt (fx+ p 6)) (len txt) 0))))))
+
+;; Returns CLI args after "--" if present.
+(def- cli-after-dash ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") (cdr xs))
+    (t (cli-after-dash (cdr xs)))))
+
+;; Parses optional CLI mutant count (default 60000).
+(def- parse-mutant-count () -> i64 !io
+  (let ((args (cli-after-dash (sys-argv))))
+    (if (null args)
+      60000
+      (let* ((a (car args))
+             (v (parse-uint-at a 0 (len a) 0)))
+        (if (fx> v 0) v 60000)))))
+
+;; Runs a thunk under xa-try, asserting zero raises, true result, and wall time <= max-ms.
+(def- timed-safe? ((f (fn () bool)) (max-ms i64)) -> bool (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (tr (xa-try f))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (and (eq (vec-ref tr 0) 'ok)
+         (equal (vec-ref tr 1) t)
+         (fx<= dt-ms max-ms))))
+
+;; ---------------------------------------------------------------------------
+;; Crafted hostile generators (bombs, deep chains, cycles, huge DAGs)
+;; ---------------------------------------------------------------------------
+
+;; Builds facts a(0)..a(n-1) in sb.
+(def- build-a-facts ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (build-a-facts (fx+ i 1) n
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "a(") (str i)) ").\n"))))
+
+;; Builds a k-predicate unstratifiable negation ring p0 -> p1 -> ... -> p_{k-1} -> !p0.
+(def- build-neg-ring ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str
+      (strbuf-push-str! sb (cat "d(1). p" (str (fx- k 1)) "(X) :- d(X), !p0(X).\n")))
+    (build-neg-ring (fx+ i 1) k
+      (strbuf-push-str! sb (cat "p" (str i) "(X) :- p" (str (fx+ i 1)) "(X).\n")))))
+
+;; Builds a k-stratum acyclic predicate chain p0(1). p1(X) :- p0(X). ... p_{k-1}(X) :- p_{k-2}(X).
+(def- build-pos-chain ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (build-pos-chain (fx+ i 1) k
+      (strbuf-push-str! sb (cat "p" (str i) "(X) :- p" (str (fx- i 1)) "(X).\n")))))
+
+;; Builds a deep programmatic Term f(f(...f(a)...)) of depth d iteratively.
+(def- build-deep-term ((d i64) (acc u/Term)) -> u/Term
+  (if (fx<= d 0) acc (build-deep-term (fx- d 1) (u/t-app "f" (list acc)))))
+
+;; Builds a 40-level exponential Robinson DAG X0=f(X1,X1), ..., X39=f(X40,X40), X40=a.
+(def- build-dag40 ((i i64) (n i64) (acc (list (pair u/Term u/Term)))) -> (list (pair u/Term u/Term))
+  (if (fx>= i n)
+    (reverse (cons (cons (u/t-var n) (u/t-atom "a")) acc))
+    (let ((nx (u/t-var (fx+ i 1))))
+      (build-dag40 (fx+ i 1) n (cons (cons (u/t-var i) (u/t-app "f" (list nx nx))) acc)))))
+
+;; Builds a hand-crafted n-variable cyclic Subst X0->X1, ..., X_{n-1}->X0.
+(def- build-cyc-subst ((i i64) (n i64) (s u/Subst)) -> u/Subst
+  (if (fx>= i n)
+    s
+    (build-cyc-subst (fx+ i 1) n (u/subst-bind s i (u/t-var (fxmod (fx+ i 1) n))))))
+
+;; Runs all 11 crafted hostile tests under xa-try with strict time bounds.
+(def- run-crafted-hostile () -> bool (!io !try)
+  (let* ((a1000 (build-a-facts 0 1000 (strbuf-new 8192)))
+         (a500 (build-a-facts 0 500 (strbuf-new 4096)))
+         (lim (dl/default-datalog-limits))
+         (ulim (u/default-unify-limits))
+         ;; H1: 1-billion-tuple Cartesian product caught immediately by max-tuples=1500
+         (h1 (timed-safe?
+               (lambda () -> bool
+                 (match (dl/dl-eval-src-limits (cat a1000 "p(X, Y, Z) :- a(X), a(Y), a(Z).")
+                          (dl/dataloglimits-with-max-tuples lim 1500))
+                   ((r/Err msg) (fx>= (string-find msg "max-tuples" 0) 0))
+                   (_ nil)))
+               200))
+         ;; H2: 125M-step non-inserting join bomb caught immediately by max-join-steps=20000
+         (h2 (timed-safe?
+               (lambda () -> bool
+                 (match (dl/dl-eval-src-limits (cat a500 "p(1) :- a(X), a(Y), a(Z).")
+                          (dl/dataloglimits-with-max-join-steps lim 20000))
+                   ((r/Err msg) (fx>= (string-find msg "max-join-steps" 0) 0))
+                   (_ nil)))
+               200))
+         ;; H3: 500-predicate negation ring rejected iteratively without stack overflow
+         (ring500 (build-neg-ring 0 499 (strbuf-new 16384)))
+         (h3 (timed-safe?
+               (lambda () -> bool
+                 (match (dl/dl-eval-src ring500)
+                   ((r/Err msg) (fx>= (string-find msg "unstratifiable" 0) 0))
+                   (_ nil)))
+               500))
+         ;; H4: 400-stratum deep positive chain evaluated cleanly without stack overflow
+         (chain400 (build-pos-chain 1 400 (strbuf-push-str! (strbuf-new 16384) "p0(1).\n")))
+         (h4 (timed-safe?
+               (lambda () -> bool
+                 (match (dl/dl-eval-src chain400)
+                   ((r/Ok db) (fx= (dl/dl-rel-count db "p399") 1))
+                   (_ nil)))
+               1000))
+         ;; H5: Oversized source rejected pre-scan in < 50 ms
+         (big-src (rep-str "a(1).\n" 20000))
+         (h5 (timed-safe?
+               (lambda () -> bool
+                 (match (dl/dl-parse-limits big-src (dl/dataloglimits-with-max-source-bytes lim 4096))
+                   ((r/Err msg) (fx>= (string-find msg "max-source-bytes" 0) 0))
+                   (_ nil)))
+               50))
+         ;; H6: 500-digit integer, fixnum+1, fixnum-1, and sum overflow all cleanly rejected
+         (h6 (timed-safe?
+               (lambda () -> bool
+                 (let ((big-int (cat "a(" (rep-str "9" 500) ")."))
+                       (ov-pos "a(1152921504606846976).")
+                       (ov-neg "a(-1152921504606846977).")
+                       (ov-sum "v(a, 1152921504606846970). v(b, 100). s(sum(X)) :- v(_, X)."))
+                   (and (r/err-p (dl/dl-parse big-int))
+                        (r/err-p (dl/dl-parse ov-pos))
+                        (r/err-p (dl/dl-parse ov-neg))
+                        (r/err-p (dl/dl-eval-src ov-sum)))))
+               100))
+         ;; H7: 2,000-deep term chain f(f(...f(a)...)) rejected cleanly by parse, unify, occurs-in?, apply-subst, format
+         (deep2k (build-deep-term 2000 (u/t-atom "a")))
+         (deep-str (cat (rep-str "f(" 2000) "a" (rep-str ")" 2000)))
+         (h7 (timed-safe?
+               (lambda () -> bool
+                 (and (r/err-p (u/term-parse-limits deep-str (u/unifylimits-with-max-depth ulim 64)))
+                      (r/err-p (u/unify-limits deep2k deep2k (u/subst-empty) ulim))
+                      (r/err-p (u/occurs-in-limits? 0 deep2k (u/subst-empty) ulim))
+                      (r/err-p (u/apply-subst-limits (u/subst-empty) deep2k ulim))
+                      (r/err-p (u/term-format-limits deep2k ulim))))
+               200))
+         ;; H8: 40-level exponential Robinson DAG (2^40 virtual nodes!): unify O(N), apply-subst bounded
+         (dag40 (build-dag40 0 40 nil))
+         (h8 (timed-safe?
+               (lambda () -> bool
+                 (match (u/unify-all-limits dag40 (u/subst-empty) ulim)
+                   ((r/Err _) nil)
+                   ((r/Ok s)
+                    (match (u/apply-subst-limits s (u/t-var 0) (u/unifylimits-with-max-term-nodes ulim 1000))
+                      ((r/Err msg) (fx>= (string-find msg "max-term-nodes" 0) 0))
+                      (_ nil)))))
+               200))
+         ;; H9: 50-variable hand-crafted cyclic substitution caught cleanly
+         (cyc50 (build-cyc-subst 0 50 (u/subst-empty)))
+         (h9 (timed-safe?
+               (lambda () -> bool
+                 (and (r/err-p (u/unify (u/t-var 0) (u/t-int 1) cyc50))
+                      (r/err-p (u/apply-subst cyc50 (u/t-var 0)))))
+               100))
+         ;; H10: Exponential 2-branch SLD bomb (2^128 paths -> hits max-steps) and infinite term growth (-> max-depth)
+         (sld-bomb (u/sld-add-clause
+                     (u/sld-add-clause
+                       (u/sld-add-clause (u/sld-program-empty)
+                         (u/t-app "blow" (list (u/t-var 0)))
+                         (list (u/t-app "blow" (list (u/t-var 0)))))
+                       (u/t-app "blow" (list (u/t-var 0)))
+                       (list (u/t-app "blow" (list (u/t-var 0)))))
+                     (u/t-app "grow" (list (u/t-var 0)))
+                     (list (u/t-app "grow" (list (u/t-app "f" (list (u/t-var 0))))))))
+         (h10 (timed-safe?
+                (lambda () -> bool
+                  (and (match (u/sld-query-limits sld-bomb (u/t-app "blow" (list (u/t-int 1)))
+                                (u/unifylimits-with-max-steps ulim 2000))
+                         ((r/Err msg) (fx>= (string-find msg "max-steps" 0) 0))
+                         (_ nil))
+                       (match (u/sld-query-limits sld-bomb (u/t-app "grow" (list (u/t-atom "a")))
+                                (u/unifylimits-with-max-depth ulim 32))
+                         ((r/Err msg) (fx>= (string-find msg "max-depth" 0) 0))
+                         ((r/Ok (r/None)) t)
+                         (_ nil))))
+                200))
+         ;; H11: Malformed strings, NUL bytes, unterminated comments, invalid UTF-8
+         (h11 (timed-safe?
+                (lambda () -> bool
+                  (and (r/err-p (dl/dl-parse "a(\"unterminated)."))
+                       (r/err-p (dl/dl-parse (cat "a(\"nul" (bytes-byte 0) "\").")))
+                       (r/err-p (dl/dl-parse "/* unterminated comment"))
+                       (r/err-p (dl/dl-parse "a(1, 2) :- ."))
+                       (r/err-p (dl/dl-parse "a(1) :- !b(1), ."))
+                       (r/err-p (u/term-parse "f(a, "))
+                       (r/err-p (u/term-parse "[1, 2 |"))
+                       (r/err-p (u/term-parse (cat "f(" (bytes-byte 255) ")")))))
+                100)))
+    (print (cat "crafted: h1=" (if h1 "1" "0") " h2=" (if h2 "1" "0") " h3=" (if h3 "1" "0")
+                " h4=" (if h4 "1" "0") " h5=" (if h5 "1" "0") " h6=" (if h6 "1" "0")
+                " h7=" (if h7 "1" "0") " h8=" (if h8 "1" "0") " h9=" (if h9 "1" "0")
+                " h10=" (if h10 "1" "0") " h11=" (if h11 "1" "0")))
+    (and h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11)))
+
+;; ---------------------------------------------------------------------------
+;; >= 50,000 Deterministic Mutation Fuzzing Campaign (Datalog + Queries + Unify/SLD)
+;; ---------------------------------------------------------------------------
+
+;; Seed corpus of valid Datalog snippets for mutation fuzzing.
+(def- dl-seeds () -> (vec str)
+  (vec
+    "e(1,2). e(2,3). tc(X,Y):-e(X,Y). tc(X,Y):-tc(X,Z),e(Z,Y)."
+    "a(1). b(2). p(X):-a(X),!b(X),X!=2."
+    "v(a,10). v(a,20). s(K,sum(V)):-v(K,V). c(K,count(V)):-v(K,V)."
+    "p(1,2,3). q(2,3,4). r(A,D):-p(A,B,C),q(B,C,D)."
+    "a(). b():-a(). c():-b(),!d()."
+    "e(1,1). s(X):-e(X,X). t(X,Y):-e(X,Y),X<=Y."
+    "u(a). u(b). g(X,\"hi\",-5):-u(X),not bad(X)."
+    "alloc(1,2). assign(3,1). pts(X,H):-alloc(X,H). pts(X,H):-assign(X,Y),pts(Y,H)."))
+
+;; Seed corpus of valid Term strings for unification mutation fuzzing.
+(def- term-seeds () -> (vec str)
+  (vec
+    "f(X, g(a, 1))"
+    "f(a, g(Y, Y))"
+    "[1, 2, X | Y]"
+    "node(node(leaf, X, leaf), 2, Y)"
+    "p(X, f(Y), g(X, Z))"
+    "s(s(s(zero)))"
+    "h(A, B, f(A, B))"
+    "k(-99, foo, [a | T])"))
+
+;; Interesting Datalog/Term syntax tokens injected during mutation.
+(def- mut-toks () -> (vec str)
+  (vec "!" "not " ":-" "," "." "(" ")" "X" "Y" "Z" "_" "0" "-1" "99999999999999999999"
+       "count(" "sum(" "min(" "max(" "!=" "<=" ">=" "=" "\"" "\\\"" "/*" "*/" "[" "|" "]" "f("))
+
+;; Mutates a seed string by splicing, truncating, replacing a byte, or injecting syntax tokens.
+(def- mutate-str ((base str) (s i64) (toks (vec str))) -> (pair str i64)
+  (let* ((n (len base))
+         (s1 (rng s))
+         (op (fxmod s1 5))
+         (s2 (rng s1))
+         (p1 (if (fx> n 0) (fxmod s2 n) 0))
+         (s3 (rng s2)))
+    (cond
+      ((fx= op 0)
+       ;; Truncate at p1
+       (cons (sub base 0 p1) s3))
+      ((fx= op 1)
+       ;; Inject syntax token at p1
+       (let ((tk (vec-ref toks (fxmod s3 (vec-len toks)))))
+         (cons (cat (sub base 0 p1) tk (sub base p1 n)) (rng s3))))
+      ((fx= op 2)
+       ;; Overwrite 1 byte with arbitrary byte 0..255
+       (let ((b (fxand s3 255)))
+         (cons (cat (sub base 0 p1) (bytes-byte b) (if (fx< (fx+ p1 1) n) (sub base (fx+ p1 1) n) ""))
+               (rng s3))))
+      ((fx= op 3)
+       ;; Delete a small slice [p1..p2)
+       (let ((p2 (let ((q (fx+ p1 (fx+ 1 (fxmod s3 8))))) (if (fx> q n) n q))))
+         (cons (cat (sub base 0 p1) (sub base p2 n)) (rng s3))))
+      (t
+       ;; Duplicate slice [0..p1) twice
+       (cons (cat (sub base 0 p1) (sub base 0 p1) (sub base p1 n)) s3)))))
+
+;; Builds a small random unification term up to depth d (may contain cycles when paired).
+(def- gen-rand-term ((s i64) (d i64)) -> (pair u/Term i64)
+  (let* ((s1 (rng s))
+         (k (fxmod s1 (if (fx<= d 0) 3 5))))
+    (cond
+      ((fx= k 0) (cons (u/t-var (fxmod (rng s1) 5)) (rng s1)))
+      ((fx= k 1) (cons (u/t-atom (if (fx= (fxand s1 1) 0) "a" "b")) s1))
+      ((fx= k 2) (cons (u/t-int (fx- (fxmod s1 9) 4)) s1))
+      ((fx= k 3)
+       (let ((p1 (gen-rand-term s1 (fx- d 1))))
+         (cons (u/t-app (if (fx= (fxand s1 2) 0) "f" "g") (list (car p1))) (cdr p1))))
+      (t
+       (let* ((p1 (gen-rand-term s1 (fx- d 1)))
+              (p2 (gen-rand-term (cdr p1) (fx- d 1))))
+         (cons (u/t-app (if (fx= (fxand s1 4) 0) "f" "h") (list (car p1) (car p2))) (cdr p2)))))))
+
+;; Runs one fuzz trial (alternating Datalog parse/eval/query, Term parse/unify, and random eqs/SLD) inside xa-try.
+(def- run-one-mutant ((trial i64) (seed i64) (dseeds (vec str)) (tseeds (vec str)) (toks (vec str))
+                      (dlim dl/DatalogLimits) (ulim u/UnifyLimits)) -> (pair bool i64) !try
+  (let ((kind (fxmod trial 3)))
+    (cond
+      ((fx= kind 0)
+       (let* ((s0 (rng seed))
+              (base (vec-ref dseeds (fxmod s0 (vec-len dseeds))))
+              (mpr (mutate-str base s0 toks))
+              (mut (car mpr))
+              (tr (xa-try
+                    (lambda () -> bool
+                      (match (dl/dl-eval-src-limits mut dlim)
+                        ((r/Err _) t)
+                        ((r/Ok db)
+                         (let ((_q1 (dl/dl-query-list db "tc" (list (dl/dl-var "X") (dl/dl-var "Y"))))
+                               (_q2 (dl/dl-query-list db "p" (list (dl/dl-var "X")))))
+                           (fx>= (dl/dl-db-total-tuples db) 0))))))))
+         (cons (and (eq (vec-ref tr 0) 'ok) (equal (vec-ref tr 1) t)) (cdr mpr))))
+      ((fx= kind 1)
+       (let* ((s0 (rng seed))
+              (b1 (vec-ref tseeds (fxmod s0 (vec-len tseeds))))
+              (b2 (vec-ref tseeds (fxmod (rng s0) (vec-len tseeds))))
+              (m1 (mutate-str b1 s0 toks))
+              (m2 (mutate-str b2 (cdr m1) toks))
+              (tr (xa-try
+                    (lambda () -> bool
+                      (let ((p1 (u/term-parse-limits (car m1) ulim))
+                            (p2 (u/term-parse-limits (car m2) ulim)))
+                        (match p1
+                          ((r/Err _) t)
+                          ((r/Ok t1)
+                           (match p2
+                             ((r/Err _) t)
+                             ((r/Ok t2)
+                              (match (u/unify-limits t1 t2 (u/subst-empty) ulim)
+                                ((r/Err _) t)
+                                ((r/Ok s)
+                                 (let ((_a1 (u/apply-subst-limits s t1 ulim))
+                                       (_a2 (u/apply-subst-limits s t2 ulim)))
+                                   t))))))))))))
+         (cons (and (eq (vec-ref tr 0) 'ok) (equal (vec-ref tr 1) t)) (cdr m2))))
+      (t
+       (let* ((g1 (gen-rand-term seed 3))
+              (g2 (gen-rand-term (cdr g1) 3))
+              (g3 (gen-rand-term (cdr g2) 3))
+              (g4 (gen-rand-term (cdr g3) 3))
+              (t1 (car g1)) (t2 (car g2)) (t3 (car g3)) (t4 (car g4))
+              (tr (xa-try
+                    (lambda () -> bool
+                      (let* ((eqs (list (cons t1 t2) (cons t3 t4)))
+                             (_u (u/unify-all-limits eqs (u/subst-empty) ulim))
+                             (prog (u/sld-add-clause (u/sld-add-fact (u/sld-program-empty) t1) t2 (list t3)))
+                             (_q (u/sld-query-all-limits prog t4 ulim)))
+                        t)))))
+         (cons (and (eq (vec-ref tr 0) 'ok) (equal (vec-ref tr 1) t)) (cdr g4)))))))
+
+;; Executes n fuzz trials counting any raises (must be 0).
+(def- fuzz-loop ((i i64) (n i64) (seed i64) (raises i64)
+                 (dseeds (vec str)) (tseeds (vec str)) (toks (vec str))
+                 (dlim dl/DatalogLimits) (ulim u/UnifyLimits)) -> i64 !try
+  (if (fx>= i n)
+    raises
+    (let ((res (run-one-mutant i seed dseeds tseeds toks dlim ulim)))
+      (fuzz-loop (fx+ i 1) n (cdr res) (if (car res) raises (fx+ raises 1))
+        dseeds tseeds toks dlim ulim))))
+
+;; Main entrypoint: runs crafted hostile suite + N fuzz trials and prints status with peak RSS and elapsed time.
+(def main () -> i64 (!io !fs-ro !try)
+  (let* ((n (parse-mutant-count))
+         (t0 (sys-time-ns))
+         (crafted-ok (run-crafted-hostile))
+         (dlim (dl/make-dataloglimits 16384 64 64 16 32 256 64 2000 512))
+         (ulim (u/make-unifylimits 32 500 16 128 256))
+         (raises (fuzz-loop 0 n 987654321 0 (dl-seeds) (term-seeds) (mut-toks) dlim ulim))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (rss-kib (read-vmhwm-kib))
+         (rss-ok (or (fx= rss-kib 0) (fx<= rss-kib 524288))))
+    (print (cat "crafted_ok=" (if crafted-ok "true" "false")
+                " mutants=" (str n)
+                " raises=" (str raises)
+                " elapsed_ms=" (str dt-ms)
+                " peak_rss_kib=" (str rss-kib)))
+    (if (and crafted-ok (fx= raises 0) rss-ok)
+      (progn (print "DATALOG_HOSTILE_OK ALL_TESTS_PASSED") 0)
+      (progn (print "DATALOG_HOSTILE_FAILED") 1))))

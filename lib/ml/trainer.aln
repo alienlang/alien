@@ -1,0 +1,1783 @@
+;;; lib/ml/trainer.aln -- Production trainer for ALNDATA1 and native columnar streams,
+;;; with mixed-precision AMP, gradient accumulation, and sharded SHA-256 checkpointing.
+;;;
+;;; Unites data.aln (ALNDATA1 mmap shards), mixed_precision.aln (AutocastPolicy + GradScaler),
+;;; optim.aln (AdamW + global norm clipping), fuse_rt.aln (ml-compile-fast / PLAN_RUN),
+;;; and ckpt.aln (sharded .safetensors + atomic SHA-256 manifests).
+
+(module ml.trainer
+  (import str :as s)
+  (import sh :as sh)
+  (import ml.num :as num)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.autograd :as ag)
+  (import ml.optim :as opt)
+  (import ml.mixed_precision :as mprec)
+  (import ml.ckpt :as ckpt)
+  (import ml.data :as mdata)
+  (import ml.parquet :as pq)
+  (import ml.parquet_rt :as pqrt)
+  (import ml.recsys :as rec)
+  (import ml.runtime :as rt)
+  (import ml.exec_rt :as xrt)
+  (import ml.fuse_rt :as frt)
+  (import ml.trainer_core :as tc)
+  (export DataBatch make-databatch databatch-p
+          databatch-dense databatch-jagged databatch-batch-size
+          databatch-epoch databatch-shard-idx databatch-row-cursor
+          databatch-next-epoch databatch-next-shard-idx databatch-next-row-cursor
+          AlnDataLoader make-alndataloader alndataloader-p
+          alndataloader-epoch alndataloader-shard-idx alndataloader-row-cursor
+          alndataloader-prefetch-depth
+          dataloader-open dataloader-seek dataloader-next
+          ColumnarDataLoader DatasetLoader columnar-dataloader-open
+          TrainerOptimCfg make-traineroptimcfg traineroptimcfg-p
+          traineroptimcfg-beta1 traineroptimcfg-beta2
+          traineroptimcfg-eps traineroptimcfg-weight-decay
+          default-optim-cfg
+          PendingCkpt make-pendingckpt pendingckpt-p
+          pendingckpt-ckpt-dir pendingckpt-step-dirname pendingckpt-step
+          LoadedCkpt make-loadedckpt loadedckpt-p
+          loadedckpt-params loadedckpt-opt-state loadedckpt-scaler
+          loadedckpt-step loadedckpt-epoch loadedckpt-shard-idx
+          loadedckpt-row-cursor loadedckpt-lr loadedckpt-best-eval-loss
+          loadedckpt-manifest
+          TrainerState make-trainerstate trainerstate-p
+          trainerstate-step trainerstate-params trainerstate-opt-state
+          trainerstate-scaler trainerstate-accum trainerstate-early-stop
+          trainerstate-pending-ckpt trainerstate-compiled-plans
+          trainerstate-epoch trainerstate-shard-idx trainerstate-row-cursor
+          trainerstate-best-eval-loss
+          TrainRunResult make-trainrunresult trainrunresult-p
+          trainrunresult-params trainrunresult-opt-state trainrunresult-scaler
+          trainrunresult-step trainrunresult-epoch trainrunresult-shard-idx
+          trainrunresult-row-cursor trainrunresult-metrics
+          trainrunresult-best-eval-loss trainrunresult-stopped-early-p
+          trainrunresult-last-ckpt-dir
+          trainer-precision-policy
+          trainer-init-state trainer-free-state!
+          trainer-download-params! trainer-download-opt-state!
+          trainer-compile-step! trainer-exec-compiled-step!
+          trainer-free-compiled-step! trainer-get-or-compile-plan!
+          trainer-train-step!
+          trainer-save-checkpoint-async! trainer-wait-checkpoint!
+          trainer-save-checkpoint! trainer-load-checkpoint!
+          trainer-eval-loop! trainer-run!)
+
+  ;; Collated mini-batch of dense Tensors and jagged CsrBags with resumable cursor coordinates.
+  (struct DataBatch
+    (dense (map str ten/Tensor))
+    (jagged (map str rec/CsrBag))
+    (batch-size i64)
+    (epoch i64)
+    (shard-idx i64)
+    (row-cursor i64)
+    (next-epoch i64)
+    (next-shard-idx i64)
+    (next-row-cursor i64))
+
+  ;; Double-buffered async ALNDATA1 multi-shard loader backed by pure future prefetching.
+  (struct AlnDataLoader
+    (shards (vec mdata/AlnDataShard))
+    (dense-cols (list str))
+    (jagged-cols (list str))
+    (batch-size i64)
+    (seed i64)
+    (shuffle-p bool)
+    (drop-last-p bool)
+    (prefetch-depth i64)
+    (prod-epoch i64)
+    (prod-shard-idx i64)
+    (prod-row-cursor i64)
+    (prod-shard-perm i64-vec)
+    (prod-batch-perm i64-vec)
+    (queue (list any))
+    (epoch i64)
+    (shard-idx i64)
+    (row-cursor i64))
+
+  ;; Borrows a caller-owned file; uses an absolute row cursor for repeatable checkpoint resume.
+  (struct ColumnarDataLoader
+    (file pqrt/ColumnarFile)
+    (plan pq/ColumnarPlan)
+    (dense-name str)
+    (batch-size i64)
+    (epoch i64)
+    (row i64))
+
+  (type DatasetLoader (or AlnDataLoader ColumnarDataLoader))
+
+  ;; Hyperparameters for the AdamW / mixed-precision master-weight optimizer.
+  (struct TrainerOptimCfg
+    (beta1 f64)
+    (beta2 f64)
+    (eps f64)
+    (weight-decay f64))
+
+  ;; Handle for an in-flight background checkpoint encoding and SHA-256 future.
+  (struct PendingCkpt
+    (ckpt-dir str)
+    (step-dirname str)
+    (step i64)
+    (fut (future (pair sym any))))
+
+  ;; Verified checkpoint state restored from a sharded checkpoint directory.
+  (struct LoadedCkpt
+    (params (map str ten/Tensor))
+    (opt-state opt/AdamState)
+    (scaler mprec/GradScaler)
+    (step i64)
+    (epoch i64)
+    (shard-idx i64)
+    (row-cursor i64)
+    (lr f64)
+    (best-eval-loss f64)
+    (manifest tc/CkptManifest))
+
+  ;; Mutable-free training state snapshot threaded across training steps.
+  (struct TrainerState
+    (step i64)
+    (params (map str ten/Tensor))
+    (opt-state opt/AdamState)
+    (scaler mprec/GradScaler)
+    (accum tc/GradAccumState)
+    (early-stop tc/EarlyStopState)
+    (pending-ckpt (? PendingCkpt))
+    (compiled-plans (map str frt/CompiledGraph))
+    (epoch i64)
+    (shard-idx i64)
+    (row-cursor i64)
+    (best-eval-loss f64))
+
+  ;; Final summary returned by trainer-run! after completion or early stopping.
+  (struct TrainRunResult
+    (params (map str ten/Tensor))
+    (opt-state opt/AdamState)
+    (scaler mprec/GradScaler)
+    (step i64)
+    (epoch i64)
+    (shard-idx i64)
+    (row-cursor i64)
+    (metrics (list tc/TrainStepMetric))
+    (best-eval-loss f64)
+    (stopped-early-p bool)
+    (last-ckpt-dir str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns default AdamW optimizer hyperparameters (beta1=0.9, beta2=0.999, eps=1e-8, wd=0.01).
+  (def default-optim-cfg () -> TrainerOptimCfg
+    (make-traineroptimcfg 0.9 0.999 1.0e-8 0.01))
+
+  ;; Returns the AutocastPolicy for precision ('fp32 -> nil, 'bf16 -> bf16, 'fp16 -> f16).
+  (def trainer-precision-policy ((prec sym)) -> (? mprec/AutocastPolicy)
+    (cond
+      ((eq prec 'fp32) nil)
+      ((eq prec 'bf16) (mprec/make-bf16-policy))
+      ((eq prec 'fp16) (mprec/make-f16-policy))
+      (t (error (cat "trainer: unsupported precision: " (str prec))))))
+
+  ;; Builds an identity i64-vec [0, 1, ..., n-1] for unshuffled traversal.
+  (def- iota-i64-vec-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      v
+      (let (((v1 !i64-vec) (put v i i)))
+        (iota-i64-vec-loop v1 (fx+ i 1) n))))
+
+  ;; Returns an identity i64-vec of length n.
+  (def- iota-i64-vec ((n i64)) -> i64-vec
+    (if (fx<= n 0)
+      (i64-vec-make 0 0)
+      (let (((v0 !i64-vec) (i64-vec-make n 0)))
+        (iota-i64-vec-loop v0 0 n))))
+
+  ;; Computes the number of batches in a shard of num-rows with batch-size and drop-last-p.
+  (def- shard-num-batches ((num-rows i64) (batch-size i64) (drop-last-p bool)) -> i64
+    (if (or (fx<= num-rows 0) (fx<= batch-size 0))
+      0
+      (let ((full (fx/ num-rows batch-size))
+            (rem (fxmod num-rows batch-size)))
+        (if (or drop-last-p (fx= rem 0)) full (fx+ full 1)))))
+
+  ;; Computes the shard permutation for (seed, epoch) or identity if shuffle-p is nil.
+  (def- make-shard-perm ((seed i64) (epoch i64) (n-shards i64) (shuffle-p bool)) -> i64-vec
+    (if shuffle-p
+      (tc/deterministic-perm seed epoch n-shards)
+      (iota-i64-vec n-shards)))
+
+  ;; Computes the per-shard batch permutation for (seed, epoch, phys-idx) or identity if unshuffled.
+  (def- make-batch-perm ((seed i64) (epoch i64) (phys-idx i64) (n-batches i64) (shuffle-p bool)) -> i64-vec
+    (if shuffle-p
+      (tc/deterministic-perm seed (fx+ (fx* epoch 1000003) (fx+ phys-idx 17)) n-batches)
+      (iota-i64-vec n-batches)))
+
+  ;; Reads all requested dense columns for row slice [start, end) into a map.
+  (def- read-dense-cols-loop ((shard mdata/AlnDataShard) (cols (list str))
+                              (start i64) (end i64)
+                              (acc (map str ten/Tensor))) -> (pair sym any)
+    (if (null cols)
+      (cons 'ok acc)
+      (let* ((c (car cols))
+             (r (mdata/alndata-read-dense-batch shard c start end)))
+        (if (eq (car r) 'err)
+          r
+          (read-dense-cols-loop shard (cdr cols) start end (put acc c (cdr r)))))))
+
+  ;; Reads all requested jagged CSR columns for row slice [start, end) into a map.
+  (def- read-jagged-cols-loop ((shard mdata/AlnDataShard) (cols (list str))
+                               (start i64) (end i64)
+                               (acc (map str rec/CsrBag))) -> (pair sym any)
+    (if (null cols)
+      (cons 'ok acc)
+      (let* ((c (car cols))
+             (r (mdata/alndata-read-jagged-batch shard c start end)))
+        (if (eq (car r) 'err)
+          r
+          (read-jagged-cols-loop shard (cdr cols) start end (put acc c (cdr r)))))))
+
+  ;; Pure worker function executed inside (future ...) to collate one DataBatch from an mmap shard.
+  (def- read-batch-pure ((shard mdata/AlnDataShard)
+                         (dense-cols (list str))
+                         (jagged-cols (list str))
+                         (start i64) (end i64)
+                         (ep i64) (sidx i64) (rc i64)
+                         (next-ep i64) (next-sidx i64) (next-rc i64)) -> (pair sym any)
+    (let ((dr (read-dense-cols-loop shard dense-cols start end (map))))
+      (if (eq (car dr) 'err)
+        dr
+        (let ((jr (read-jagged-cols-loop shard jagged-cols start end (map))))
+          (if (eq (car jr) 'err)
+            jr
+            (cons 'ok (make-databatch (cdr dr) (cdr jr) (fx- end start)
+                                      ep sidx rc next-ep next-sidx next-rc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Double-Buffered Async ALNDATA1 Prefetcher (AlnDataLoader)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opens all ALNDATA1 shard paths into a list of AlnDataShard values.
+  (def- open-shards-loop ((paths (list str)) (acc (list mdata/AlnDataShard))) -> (pair sym any) (!fs-ro !try)
+    (if (null paths)
+      (cons 'ok (reverse acc))
+      (let ((r (mdata/alndata-open (car paths))))
+        (if (eq (car r) 'err)
+          r
+          (open-shards-loop (cdr paths) (cons (cdr r) acc))))))
+
+  ;; Counts total valid batches across all shards to ensure the dataset is non-empty.
+  (def- total-batches-loop ((shards (vec mdata/AlnDataShard)) (i i64) (n i64)
+                            (bs i64) (drop-last-p bool) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((nb (shard-num-batches (mdata/alndatashard-num-rows (at shards i)) bs drop-last-p)))
+        (total-batches-loop shards (fx+ i 1) n bs drop-last-p (fx+ acc nb)))))
+
+  ;; Advances (epoch, shard-idx, row-cursor, shard-perm, batch-perm) to the first valid batch position.
+  (def- normalize-cursor-loop ((shards (vec mdata/AlnDataShard))
+                               (bs i64) (seed i64) (shuffle-p bool) (drop-last-p bool)
+                               (ep i64) (sidx i64) (rc i64)
+                               (sperm i64-vec) (bperm i64-vec)
+                               (guards i64)) -> (list any)
+    (let ((n-shards (len shards)))
+      (cond
+        ((fx> guards (fx* n-shards 3))
+         (error "dataloader: no valid batches found in dataset shards"))
+        ((fx>= sidx n-shards)
+         (let* ((ep1 (fx+ ep 1))
+                (sp1 (make-shard-perm seed ep1 n-shards shuffle-p))
+                (phys0 (at sp1 0))
+                (nb0 (shard-num-batches (mdata/alndatashard-num-rows (at shards phys0)) bs drop-last-p))
+                (bp0 (make-batch-perm seed ep1 phys0 nb0 shuffle-p)))
+           (normalize-cursor-loop shards bs seed shuffle-p drop-last-p ep1 0 0 sp1 bp0 (fx+ guards 1))))
+        (t
+         (let* ((phys (at sperm sidx))
+                (nr (mdata/alndatashard-num-rows (at shards phys)))
+                (nb (shard-num-batches nr bs drop-last-p))
+                (bpos (fx/ rc bs)))
+           (if (or (fx<= nb 0) (fx>= bpos nb))
+             (let ((sidx1 (fx+ sidx 1)))
+               (if (fx>= sidx1 n-shards)
+                 (normalize-cursor-loop shards bs seed shuffle-p drop-last-p ep sidx1 0 sperm bperm (fx+ guards 1))
+                 (let* ((phys1 (at sperm sidx1))
+                        (nb1 (shard-num-batches (mdata/alndatashard-num-rows (at shards phys1)) bs drop-last-p))
+                        (bp1 (make-batch-perm seed ep phys1 nb1 shuffle-p)))
+                   (normalize-cursor-loop shards bs seed shuffle-p drop-last-p ep sidx1 0 sperm bp1 (fx+ guards 1)))))
+             (let ((bp-ok (if (fx= (len bperm) nb)
+                            bperm
+                            (make-batch-perm seed ep phys nb shuffle-p))))
+               (list ep sidx (fx* bpos bs) sperm bp-ok))))))))
+
+  ;; Schedules one next batch from producer cursor, returning (cons queue-entry updated-loader).
+  (def- enqueue-one-batch ((loader AlnDataLoader)) -> AlnDataLoader
+    (let* ((shards (alndataloader-shards loader))
+           (bs (alndataloader-batch-size loader))
+           (seed (alndataloader-seed loader))
+           (shuf (alndataloader-shuffle-p loader))
+           (dl (alndataloader-drop-last-p loader))
+           (norm (normalize-cursor-loop shards bs seed shuf dl
+                                        (alndataloader-prod-epoch loader)
+                                        (alndataloader-prod-shard-idx loader)
+                                        (alndataloader-prod-row-cursor loader)
+                                        (alndataloader-prod-shard-perm loader)
+                                        (alndataloader-prod-batch-perm loader)
+                                        0))
+           (ep (at norm 0))
+           (sidx (at norm 1))
+           (rc (at norm 2))
+           (sperm (at norm 3))
+           (bperm (at norm 4))
+           (phys (at sperm sidx))
+           (shard (at shards phys))
+           (nr (mdata/alndatashard-num-rows shard))
+           (bpos (fx/ rc bs))
+           (phys-bidx (at bperm bpos))
+           (start (fx* phys-bidx bs))
+           (raw-end (fx+ start bs))
+           (end (if (fx> raw-end nr) nr raw-end))
+           ;; Compute the exact normalized next cursor after this batch.
+           (next-norm (normalize-cursor-loop shards bs seed shuf dl
+                                             ep sidx (fx+ rc bs) sperm bperm 0))
+           (nep (at next-norm 0))
+           (nsidx (at next-norm 1))
+           (nrc (at next-norm 2))
+           (nsperm (at next-norm 3))
+           (nbperm (at next-norm 4))
+           (dcols (alndataloader-dense-cols loader))
+           (jcols (alndataloader-jagged-cols loader))
+           (pdepth (alndataloader-prefetch-depth loader))
+           (entry (if (fx> pdepth 0)
+                    (cons 'fut (future (read-batch-pure shard dcols jcols start end
+                                                        ep sidx rc nep nsidx nrc)))
+                    (cons 'val (read-batch-pure shard dcols jcols start end
+                                                ep sidx rc nep nsidx nrc)))))
+      (make-alndataloader shards dcols jcols bs seed shuf dl pdepth
+                          nep nsidx nrc nsperm nbperm
+                          (append (alndataloader-queue loader) (list entry))
+                          (alndataloader-epoch loader)
+                          (alndataloader-shard-idx loader)
+                          (alndataloader-row-cursor loader))))
+
+  ;; Fills the loader's prefetch queue up to target-depth background futures.
+  (def- fill-prefetch-loop ((loader AlnDataLoader) (rem i64)) -> AlnDataLoader
+    (if (fx<= rem 0)
+      loader
+      (fill-prefetch-loop (enqueue-one-batch loader) (fx- rem 1))))
+
+  ;; Seeks an open AlnDataLoader to exact (epoch, shard-idx, row-cursor) and primes its prefetch queue.
+  (def dataloader-seek ((loader AlnDataLoader) (epoch i64) (shard-idx i64) (row-cursor i64)) -> (pair sym any) !try
+    (if (or (fx< epoch 0) (fx< shard-idx 0) (fx< row-cursor 0))
+      (cons 'err "dataloader-seek: cursor coordinates must be non-negative")
+      (let ((tr (xa-try
+                  (lambda () -> (pair sym any)
+                    (let* ((shards (alndataloader-shards loader))
+                           (n-shards (len shards))
+                           (bs (alndataloader-batch-size loader))
+                           (seed (alndataloader-seed loader))
+                           (shuf (alndataloader-shuffle-p loader))
+                           (dl (alndataloader-drop-last-p loader))
+                           (sp0 (make-shard-perm seed epoch n-shards shuf))
+                           (norm (normalize-cursor-loop shards bs seed shuf dl
+                                                        epoch shard-idx row-cursor sp0 (i64-vec-make 0 0) 0))
+                           (ep (at norm 0))
+                           (sidx (at norm 1))
+                           (rc (at norm 2))
+                           (sperm (at norm 3))
+                           (bperm (at norm 4))
+                           (pdepth (alndataloader-prefetch-depth loader))
+                           (base (make-alndataloader shards
+                                                     (alndataloader-dense-cols loader)
+                                                     (alndataloader-jagged-cols loader)
+                                                     bs seed shuf dl pdepth
+                                                     ep sidx rc sperm bperm nil
+                                                     ep sidx rc))
+                           (primed (if (fx> pdepth 0) (fill-prefetch-loop base pdepth) base)))
+                      (cons 'ok primed))))))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (cons 'err (cat "dataloader-seek: failed priming prefetch queue: " (str (at tr 1))))))))
+
+  ;; Opens a multi-shard ALNDATA1 dataset with deterministic epoch shuffling and async future prefetching.
+  (def dataloader-open ((shard-paths (list str))
+                        (dense-cols (? (list str)))
+                        (jagged-cols (? (list str)))
+                        (batch-size i64)
+                        (seed i64)
+                        (shuffle-p bool)
+                        (drop-last-p bool)
+                        (prefetch-depth i64)) -> (pair sym any) (!fs-ro !try)
+    (cond
+      ((null shard-paths) (cons 'err "dataloader-open: shard-paths must be non-empty"))
+      ((fx<= batch-size 0) (cons 'err "dataloader-open: batch-size must be positive"))
+      ((fx< prefetch-depth 0) (cons 'err "dataloader-open: prefetch-depth must be non-negative"))
+      (t
+       (let ((sr (open-shards-loop shard-paths nil)))
+         (if (eq (car sr) 'err)
+           sr
+           (let* ((slist (cdr sr))
+                  (svec (apply vec slist))
+                  (total-b (total-batches-loop svec 0 (len svec) batch-size drop-last-p 0)))
+             (if (fx<= total-b 0)
+               (cons 'err "dataloader-open: dataset shards contain zero batches")
+               (let* ((s0 (at svec 0))
+                      (dcols (if (null dense-cols)
+                               (s/sort-strings (map-keys (mdata/alndatashard-dense-meta s0)))
+                               dense-cols))
+                      (jcols (if (null jagged-cols)
+                               (s/sort-strings (map-keys (mdata/alndatashard-jagged-meta s0)))
+                               jagged-cols))
+                      (base (make-alndataloader svec dcols jcols batch-size seed
+                                                shuffle-p drop-last-p prefetch-depth
+                                                0 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0)
+                                                nil 0 0 0)))
+                 (dataloader-seek base 0 0 0)))))))))
+
+  ;; Pops the next prefetched DataBatch (forcing its background future under xa-try) and schedules the next prefetch.
+  (def dataloader-next ((loader AlnDataLoader)) -> (pair sym any) !try
+    (let ((tr (xa-try
+                (lambda () -> (pair sym any)
+                  (let* ((l0 (if (null (alndataloader-queue loader)) (enqueue-one-batch loader) loader))
+                         (q (alndataloader-queue l0))
+                         (head (car q))
+                         (rest (cdr q))
+                         (bres (if (eq (car head) 'fut) (force (cdr head)) (cdr head))))
+                    (if (eq (car bres) 'err)
+                      bres
+                      (let* ((batch (cdr bres))
+                             (l1 (make-alndataloader (alndataloader-shards l0)
+                                                     (alndataloader-dense-cols l0)
+                                                     (alndataloader-jagged-cols l0)
+                                                     (alndataloader-batch-size l0)
+                                                     (alndataloader-seed l0)
+                                                     (alndataloader-shuffle-p l0)
+                                                     (alndataloader-drop-last-p l0)
+                                                     (alndataloader-prefetch-depth l0)
+                                                     (alndataloader-prod-epoch l0)
+                                                     (alndataloader-prod-shard-idx l0)
+                                                     (alndataloader-prod-row-cursor l0)
+                                                     (alndataloader-prod-shard-perm l0)
+                                                     (alndataloader-prod-batch-perm l0)
+                                                     rest
+                                                     (databatch-next-epoch batch)
+                                                     (databatch-next-shard-idx batch)
+                                                     (databatch-next-row-cursor batch)))
+                             (l2 (if (fx> (alndataloader-prefetch-depth l1) 0)
+                                   (enqueue-one-batch l1)
+                                   l1)))
+                        (cons 'ok (cons batch l2)))))))))
+      (if (eq (at tr 0) 'ok)
+        (at tr 1)
+        (cons 'err (cat "dataloader-next: prefetch read failed: " (str (at tr 1)))))))
+
+  ;; Creates a single-file loader in file order; short physical batches are retained.
+  ;; The caller closes the file after the run; loader snapshots do not own extra handles.
+  (def columnar-dataloader-open ((file pqrt/ColumnarFile) (projections (list pq/ColumnProjection))
+                                 (dense-name str) (batch-size i64)) -> (pair sym any)
+    (if (or (fx<= batch-size 0) (fx> batch-size 1048576) (fx= (pqrt/columnarfile-rows file) 0))
+      (cons 'err "columnar dataset is empty or batch size is out of range")
+      (let ((r (pq/columnar-plan (pqrt/columnarfile-columns file) projections)))
+        (if (eq (car r) 'err) r
+          (let ((plan (cdr r)))
+            (if (and (fx> (pq/columnarplan-dense-width plan) 0)
+                     (or (fx= (len dense-name) 0) (assoc dense-name (pq/columnarplan-outputs plan))))
+              (cons 'err "columnar dense matrix needs a unique output name")
+              (cons 'ok (make-columnardataloader file plan dense-name batch-size 0 0))))))))
+
+  ;; Seeks either dataset to a checkpoint cursor without reading a columnar batch.
+  (def- dataset-seek ((loader DatasetLoader) (epoch i64) (shard i64) (row i64)) -> (pair sym any) !try
+    (if (alndataloader-p loader)
+      (dataloader-seek loader epoch shard row)
+      (let ((file (columnardataloader-file loader)))
+        (if (or (fx< epoch 0) (not (fx= shard 0)) (fx< row 0) (fx>= row (pqrt/columnarfile-rows file)))
+          (cons 'err "invalid single-file columnar checkpoint cursor")
+          (cons 'ok (make-columnardataloader file (columnardataloader-plan loader)
+                      (columnardataloader-dense-name loader) (columnardataloader-batch-size loader) epoch row))))))
+
+  ;; Borrows a batch for the surrounding daemon epoch and rotates at the last row.
+  (def- dataset-next! ((loader DatasetLoader)) -> (pair sym any) (!io !net !try)
+    (if (alndataloader-p loader)
+      (dataloader-next loader)
+      (let* ((file (columnardataloader-file loader))
+             (plan (columnardataloader-plan loader))
+             (want (columnardataloader-batch-size loader))
+             (row (columnardataloader-row loader))
+             (epoch (columnardataloader-epoch loader))
+             (r (pqrt/columnar-read-batch! file plan row want)))
+        (if (eq (car r) 'err) r
+          (let* ((b (cdr r))
+                 (rows (pqrt/columnarbatch-rows b))
+                 (matrix (pqrt/columnarbatch-dense b))
+                 (name (columnardataloader-dense-name loader))
+                 (scalars (pqrt/columnarbatch-scalars b))
+                 (dense (if (null matrix) scalars (put scalars name matrix)))
+                 (end (fx+ row rows))
+                 (wrap (fx= end (pqrt/columnarfile-rows file)))
+                 (ep1 (if wrap (fx+ epoch 1) epoch))
+                 (row1 (if wrap 0 end)))
+            (cons 'ok (cons (make-databatch dense (pqrt/columnarbatch-jagged b) rows epoch 0 row ep1 0 row1)
+                            (make-columnardataloader file plan name want ep1 row1))))))))
+
+  ;; Rejects mixing handles from different daemons before any training work.
+  (def- loader-session-matches-p ((sess rt/RtSession) (loader DatasetLoader)) -> bool
+    (or (alndataloader-p loader)
+        (equal sess (pqrt/columnarfile-session (columnardataloader-file loader)))))
+
+  ;; Pulls k consecutive micro-batches from either loader, returning batches and the new cursor.
+  (def- dataloader-take-loop ((loader DatasetLoader) (k i64)
+                              (acc (list DataBatch))) -> (pair sym any) (!io !net !try)
+    (if (fx<= k 0)
+      (cons 'ok (cons (reverse acc) loader))
+      (let ((nr (dataset-next! loader)))
+        (if (eq (car nr) 'err)
+          nr
+          (let ((pair (cdr nr)))
+            (dataloader-take-loop (cdr pair) (fx- k 1) (cons (car pair) acc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Tensor Map / Daemon Handle Lifecycle Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extracts tensor values from map m in the given sorted key order.
+  (def- map-vals-ordered ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
+    (if (null ks)
+      nil
+      (cons (get m (car ks)) (map-vals-ordered m (cdr ks)))))
+
+  ;; Builds a map from parallel key and tensor lists.
+  (def- map-from-keys-vals ((ks (list str)) (vs (list ten/Tensor))
+                            (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks)
+      acc
+      (map-from-keys-vals (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+  ;; Collects unique daemon rt-handle IDs from a list of Tensors into a set map.
+  (def- collect-rt-handles-map ((ts (list ten/Tensor)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null ts)
+      seen
+      (let ((tn (car ts)))
+        (if (ten/tensor-is-rt-p tn)
+          (collect-rt-handles-map (cdr ts) (put seen (ten/tensor-rt-handle tn) t))
+          (collect-rt-handles-map (cdr ts) seen)))))
+
+  ;; Collects all unique daemon rt-handle IDs from an arbitrary PyTree as a list.
+  (def- pytree-rt-handles ((tree any)) -> (list i64)
+    (if (null tree)
+      nil
+      (map-keys (collect-rt-handles-map (ag/tree-leaves tree) (map)))))
+
+  ;; Frees each daemon handle in hs unless present in keep-set, ignoring duplicates.
+  (def- free-handles-except-loop! ((sess rt/RtSession) (hs (list i64))
+                                   (keep-set (map i64 bool))
+                                   (freed (map i64 bool))) -> (pair sym any) (!io !net !try)
+    (if (null hs)
+      (cons 'ok t)
+      (let ((h (car hs)))
+        (if (or (has keep-set h) (has freed h))
+          (free-handles-except-loop! sess (cdr hs) keep-set freed)
+          (let ((fr (rt/rt-free sess h)))
+            (if (eq (car fr) 'err)
+              fr
+              (free-handles-except-loop! sess (cdr hs) keep-set (put freed h t))))))))
+
+  ;; Inserts a list of i64 handles into a lookup set map.
+  (def- handles-to-set ((hs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null hs) acc (handles-to-set (cdr hs) (put acc (car hs) t))))
+
+  ;; Uploads every pure tensor in map m to sess (keeping already-rt tensors untouched),
+  ;; tracking newly allocated handles so partial failure frees them cleanly without leaks.
+  (def- upload-tensor-map-loop! ((sess rt/RtSession) (ks (list str))
+                                 (m (map str ten/Tensor))
+                                 (acc (map str ten/Tensor))
+                                 (owned-hs (list i64))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (null ks)
+      (cons 'ok (cons acc owned-hs))
+      (let* ((k (car ks))
+             (tn (get m k)))
+        (if (ten/tensor-is-rt-p tn)
+          (upload-tensor-map-loop! sess (cdr ks) m (put acc k tn) owned-hs)
+          (let ((tr (xa-try (lambda () -> (pair sym any) (xrt/ml-upload-tensor! sess tn)))))
+            (cond
+              ((not (eq (at tr 0) 'ok))
+               (progn
+                 (free-handles-except-loop! sess owned-hs (map) (map))
+                 (cons 'err (cat "trainer: failed uploading tensor " k ": " (str (at tr 1))))))
+              ((eq (car (at tr 1)) 'err)
+               (progn
+                 (free-handles-except-loop! sess owned-hs (map) (map))
+                 (at tr 1)))
+              (t
+               (let ((rt-t (cdr (at tr 1))))
+                 (upload-tensor-map-loop! sess (cdr ks) m (put acc k rt-t)
+                                          (cons (ten/tensor-rt-handle rt-t) owned-hs))))))))))
+
+  ;; Downloads a single realized rt tensor into a pure host Tensor of matching shape and dtype.
+  (def- download-tensor-pure! ((sess rt/RtSession) (tn ten/Tensor)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (not (ten/tensor-is-rt-p tn))
+      (cons 'ok tn)
+      (let ((hl (xrt/ml-to-host-list! sess tn)))
+        (if (eq (car hl) 'err)
+          hl
+          (let ((dt (ten/tensor-dtype tn))
+                (sh (ten/tensor-shape tn))
+                (xs (cdr hl)))
+            (cond
+              ((eq dt 'f32) (cons 'ok (ten/tensor-from-f32-list sh xs)))
+              ((eq dt 'f64) (cons 'ok (ten/tensor-from-f64-list sh xs)))
+              ((eq dt 'i64) (cons 'ok (ten/tensor-from-i64-list sh xs)))
+              ((eq dt 'i32) (cons 'ok (ten/tensor-from-i32-list sh xs)))
+              ((or (eq dt 'bf16) (eq dt 'f16))
+               (cons 'ok (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list sh xs) dt))))
+              (t (cons 'err (cat "trainer: unsupported dtype for host download: " (str dt))))))))))
+
+  ;; Downloads every tensor in map m to pure host Tensors.
+  (def- download-tensor-map-loop! ((sess rt/RtSession) (ks (list str))
+                                   (m (map str ten/Tensor))
+                                   (acc (map str ten/Tensor))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (null ks)
+      (cons 'ok acc)
+      (let* ((k (car ks))
+             (dr (download-tensor-pure! sess (get m k))))
+        (if (eq (car dr) 'err)
+          dr
+          (download-tensor-map-loop! sess (cdr ks) m (put acc k (cdr dr)))))))
+
+  ;; Downloads parameter map params to pure host Tensors (no-op if already host tensors).
+  (def trainer-download-params! ((sess rt/RtSession) (params (map str ten/Tensor))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (download-tensor-map-loop! sess (s/sort-strings (map-keys params)) params (map)))
+
+  ;; Downloads AdamState moment maps to pure host Tensors.
+  (def trainer-download-opt-state! ((sess rt/RtSession) (opt-state opt/AdamState)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((mr (trainer-download-params! sess (opt/adamstate-m opt-state))))
+      (if (eq (car mr) 'err)
+        mr
+        (let ((vr (trainer-download-params! sess (opt/adamstate-v opt-state))))
+          (if (eq (car vr) 'err)
+            vr
+            (cons 'ok (opt/make-adamstate (opt/adamstate-step opt-state) (cdr mr) (cdr vr))))))))
+
+  ;; Frees all cached CompiledGraph plans in map plans.
+  (def- free-compiled-plans-loop! ((sess rt/RtSession) (ks (list str))
+                                   (plans (map str frt/CompiledGraph))) -> (pair sym any) (!io !net !try)
+    (if (null ks)
+      (cons 'ok t)
+      (let ((fr (frt/ml-free-compiled! sess (get plans (car ks)))))
+        (if (eq (car fr) 'err)
+          fr
+          (free-compiled-plans-loop! sess (cdr ks) plans)))))
+
+  ;; Initializes a TrainerState on sess from host/rt initial parameters and TrainerCfg.
+  (def trainer-init-state ((sess rt/RtSession) (cfg tc/TrainerCfg)
+                           (init-params (map str ten/Tensor))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((vc (tc/trainer-cfg-validate cfg)))
+      (if (eq (car vc) 'err)
+        vc
+        (let* ((ks (s/sort-strings (map-keys init-params)))
+               (up (upload-tensor-map-loop! sess ks init-params (map) nil)))
+          (if (eq (car up) 'err)
+            up
+            (let* ((params-rt (car (cdr up)))
+                   (p-owned (cdr (cdr up)))
+                   (opt0 (opt/adamw-init params-rt))
+                   (um (upload-tensor-map-loop! sess ks (opt/adamstate-m opt0) (map) nil)))
+              (if (eq (car um) 'err)
+                (progn (free-handles-except-loop! sess p-owned (map) (map)) um)
+                (let* ((m-rt (car (cdr um)))
+                       (m-owned (cdr (cdr um)))
+                       (uv (upload-tensor-map-loop! sess ks (opt/adamstate-v opt0) (map) nil)))
+                  (if (eq (car uv) 'err)
+                    (progn (free-handles-except-loop! sess (append p-owned m-owned) (map) (map)) uv)
+                    (let* ((opt-rt (opt/make-adamstate 0 m-rt (car (cdr uv))))
+                           (prec (tc/trainercfg-precision cfg))
+                           (init-scale (if (eq prec 'fp16) (tc/trainercfg-init-loss-scale cfg) 1.0))
+                           (scaler (mprec/grad-scaler-init init-scale))
+                           (accum (tc/grad-accum-init (tc/trainercfg-grad-accum-steps cfg)))
+                           (es (tc/early-stop-init (tc/trainercfg-early-stop-patience cfg) 0.0)))
+                      (cons 'ok (make-trainerstate 0 params-rt opt-rt scaler accum es
+                                                   nil (map) 0 0 0 (num/f64-inf)))))))))))))
+
+  ;; Frees all daemon tensor handles and cached compiled plans owned by state.
+  (def trainer-free-state! ((sess rt/RtSession) (state TrainerState)) -> (pair sym any) (!io !net !try)
+    (let* ((p-hs (pytree-rt-handles (trainerstate-params state)))
+           (o-hs (append (pytree-rt-handles (opt/adamstate-m (trainerstate-opt-state state)))
+                         (pytree-rt-handles (opt/adamstate-v (trainerstate-opt-state state)))))
+           (a-hs (pytree-rt-handles (tc/gradaccumstate-grads (trainerstate-accum state))))
+           (all-hs (append p-hs (append o-hs a-hs)))
+           (fr1 (free-handles-except-loop! sess all-hs (map) (map))))
+      (if (eq (car fr1) 'err)
+        fr1
+        (let ((plans (trainerstate-compiled-plans state)))
+          (free-compiled-plans-loop! sess (map-keys plans) plans)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Optional ml-compile-fast Plan Caching Wrappers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compiles a pure tensor step function into a daemon CompiledGraph via ml-compile-fast.
+  (def (trainer-compile-step! !e) ((sess rt/RtSession) (name str) (version i64)
+                                   (step-fn (fn (any) any !e))
+                                   (input-specs (list any))
+                                   (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try !e)
+    (frt/ml-compile-fast sess name version step-fn input-specs fast-math-p))
+
+  ;; Executes a precompiled CompiledGraph on sess via PLAN_RUN.
+  (def trainer-exec-compiled-step! ((sess rt/RtSession) (cg frt/CompiledGraph)
+                                    (input-tensors (list ten/Tensor))
+                                    (donate-tensors (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+    (frt/ml-exec-compiled! sess cg input-tensors donate-tensors))
+
+  ;; Releases a CompiledGraph's daemon plan and preloaded kernels.
+  (def trainer-free-compiled-step! ((sess rt/RtSession) (cg frt/CompiledGraph)) -> (pair sym any) (!io !net !try)
+    (frt/ml-free-compiled! sess cg))
+
+  ;; Derives the plan-cache slot for cache-key so a changed version, input-spec list, or fast-math flag compiles a
+  ;; fresh CompiledGraph instead of silently reusing a stale one (all slots are freed by trainer-free-state!).
+  (def- plan-cache-slot ((cache-key str) (version i64) (input-specs (list any)) (fast-math-p bool)) -> str
+    (cat cache-key "@v" (str version) (if fast-math-p "+fast-math" "") "#" (format-sexp input-specs)))
+
+  ;; Looks up or compiles and caches a CompiledGraph for (cache-key, version, input-specs, fast-math-p) in TrainerState.
+  (def (trainer-get-or-compile-plan! !e) ((sess rt/RtSession) (state TrainerState)
+                                          (cache-key str) (version i64)
+                                          (step-fn (fn (any) any !e))
+                                          (input-specs (list any))
+                                          (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try !e)
+    (let ((plans (trainerstate-compiled-plans state))
+          (slot (plan-cache-slot cache-key version input-specs fast-math-p)))
+      (if (has plans slot)
+        (cons 'ok (cons (get plans slot) state))
+        (let ((cr (frt/ml-compile-fast sess cache-key version step-fn input-specs fast-math-p)))
+          (if (eq (car cr) 'err)
+            cr
+            (let* ((cg (cdr cr))
+                   (st1 (make-trainerstate (trainerstate-step state)
+                                           (trainerstate-params state)
+                                           (trainerstate-opt-state state)
+                                           (trainerstate-scaler state)
+                                           (trainerstate-accum state)
+                                           (trainerstate-early-stop state)
+                                           (trainerstate-pending-ckpt state)
+                                           (put plans slot cg)
+                                           (trainerstate-epoch state)
+                                           (trainerstate-shard-idx state)
+                                           (trainerstate-row-cursor state)
+                                           (trainerstate-best-eval-loss state))))
+              (cons 'ok (cons cg st1))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Mixed-Precision AMP + Gradient Accumulation + Norm Clipping Step
+  ;; ---------------------------------------------------------------------------
+
+  ;; Promotes an f16/bf16 loss to f32 for value-and-grad (which accepts only f32/f64 losses), matching the fp16
+  ;; path where grad-scaler-scale-loss already widens; f32 and f64 losses pass through unchanged.
+  (def- widen-half-loss ((l ten/Tensor)) -> ten/Tensor
+    (let ((dt (ten/tensor-dtype l)))
+      (if (or (eq dt 'f16) (eq dt 'bf16)) (ops/t-cast l 'f32) l)))
+
+  ;; Runs forward+backward for one micro-batch inside an isolated ml-epoch, returning (ok . (true-loss . new-accum)).
+  (def- (run-micro-batch! !e) ((sess rt/RtSession)
+                               (params (map str ten/Tensor))
+                               (pkeys (list str))
+                               (batch DataBatch)
+                               (policy (? mprec/AutocastPolicy))
+                               (scaler mprec/GradScaler)
+                               (is-fp16 bool)
+                               (step i64)
+                               (acc tc/GradAccumState)
+                               (loss-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e))
+                               (grad-hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor) !e))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (let* ((old-acc-hs (pytree-rt-handles (tc/gradaccumstate-grads acc)))
+           (loss-scale (if is-fp16 (mprec/gradscaler-scale scaler) 1.0))
+           (ep-res
+             (rt/with-ml-epoch sess
+               (lambda () -> any
+                 (let* ((vg (ag/value-and-grad
+                              (lambda ((p any)) -> ten/Tensor
+                                (let ((raw-l (funcall loss-fn p batch policy)))
+                                  (if is-fp16
+                                    (mprec/grad-scaler-scale-loss scaler raw-l)
+                                    (widen-half-loss raw-l))))
+                              params))
+                        (loss-t (car vg))
+                        (g0 (cdr vg))
+                        (g1 (if (null grad-hook) g0 (funcall grad-hook step g0)))
+                        (acc1 (tc/grad-accum-add acc g1))
+                        (acc-g-list (map-vals-ordered (tc/gradaccumstate-grads acc1) pkeys))
+                        (rr (xrt/ml-run! sess (cons loss-t acc-g-list) nil)))
+                   (if (eq (car rr) 'err)
+                     (error (cdr rr))
+                     (let* ((outs (cdr rr))
+                            (loss-rt (car outs))
+                            (acc-g-rt (map-from-keys-vals pkeys (cdr outs) (map)))
+                            (hl (xrt/ml-to-host-list! sess loss-rt)))
+                       (if (eq (car hl) 'err)
+                         (error (cdr hl))
+                         (let* ((raw-val (car (cdr hl)))
+                                (true-l (if is-fp16 (f64/ raw-val loss-scale) raw-val))
+                                (acc-real (tc/make-gradaccumstate (tc/gradaccumstate-accum-steps acc1)
+                                                                  (tc/gradaccumstate-count acc1)
+                                                                  acc-g-rt)))
+                           (cons true-l acc-real)))))))
+               (lambda ((val any)) -> (list i64)
+                 (pytree-rt-handles (tc/gradaccumstate-grads (cdr val)))))))
+      (if (eq (car ep-res) 'err)
+        ep-res
+        (let* ((res-pair (cdr ep-res))
+               (new-acc (cdr res-pair))
+               (keep-set (handles-to-set (pytree-rt-handles (tc/gradaccumstate-grads new-acc)) (map)))
+               (fr (free-handles-except-loop! sess old-acc-hs keep-set (map))))
+          (if (eq (car fr) 'err) fr ep-res)))))
+
+  ;; Accumulates gradients across all micro-batches, returning (ok . (loss-sum . (samples . (last-batch . accum)))).
+  (def- (accum-batches-loop! !e) ((sess rt/RtSession)
+                                  (params (map str ten/Tensor))
+                                  (pkeys (list str))
+                                  (batches (list DataBatch))
+                                  (policy (? mprec/AutocastPolicy))
+                                  (scaler mprec/GradScaler)
+                                  (is-fp16 bool)
+                                  (step i64)
+                                  (acc tc/GradAccumState)
+                                  (loss-sum f64)
+                                  (samples i64)
+                                  (last-b (? DataBatch))
+                                  (loss-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e))
+                                  (grad-hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor) !e))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (if (null batches)
+      (cons 'ok (list loss-sum samples last-b acc))
+      (let* ((b (car batches))
+             (mr (run-micro-batch! sess params pkeys b policy scaler is-fp16 step acc loss-fn grad-hook)))
+        (if (eq (car mr) 'err)
+          (progn
+            (free-handles-except-loop! sess (pytree-rt-handles (tc/gradaccumstate-grads acc)) (map) (map))
+            mr)
+          (let* ((p (cdr mr))
+                 (lval (car p))
+                 (acc1 (cdr p)))
+            (accum-batches-loop! sess params pkeys (cdr batches) policy scaler is-fp16 step
+                                 acc1 (f64+ loss-sum lval) (fx+ samples (databatch-batch-size b))
+                                 b loss-fn grad-hook))))))
+
+  ;; Slices the first n elements from a list of Tensors.
+  (def- take-tensors-loop ((xs (list ten/Tensor)) (n i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (take-tensors-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Drops the first n elements from a list of Tensors.
+  (def- drop-tensors ((xs (list ten/Tensor)) (n i64)) -> (list ten/Tensor)
+    (if (or (fx<= n 0) (null xs)) xs (drop-tensors (cdr xs) (fx- n 1))))
+
+  ;; Executes one full mixed-precision training step (grad accum + unscale + nonfinite skip + clip + AdamW) inside with-ml-epoch.
+  (def (trainer-train-step! !e) ((sess rt/RtSession)
+                                 (cfg tc/TrainerCfg)
+                                 (opt-cfg TrainerOptimCfg)
+                                 (state TrainerState)
+                                 (batches (list DataBatch))
+                                 (loss-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e))
+                                 (grad-hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor) !e))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (let ((step (trainerstate-step state)))
+      (cond
+        ((null batches) (cons 'err "trainer-train-step!: batches must be non-empty"))
+        ((fx< step 0) (cons 'err "trainer-train-step!: trainer step must be non-negative"))
+        ((fx= step 1152921504606846975) (cons 'err "trainer-train-step!: trainer step cannot be incremented"))
+        (t
+      (let* ((t0 (sys-time-ns))
+             (params (trainerstate-params state))
+             (opt-state (trainerstate-opt-state state))
+             (scaler (trainerstate-scaler state))
+             (prec (tc/trainercfg-precision cfg))
+             (policy (trainer-precision-policy prec))
+             (is-fp16 (eq prec 'fp16))
+             (lr (tc/lr-schedule-at (tc/trainercfg-lr-cfg cfg) step))
+             (b1 (traineroptimcfg-beta1 opt-cfg))
+             (b2 (traineroptimcfg-beta2 opt-cfg))
+             (eps (traineroptimcfg-eps opt-cfg))
+             (wd (traineroptimcfg-weight-decay opt-cfg))
+             (why (opt/adamw-step-error (opt/adamstate-step opt-state) lr b1 b2 eps wd))
+             (scale-before (if is-fp16 (mprec/gradscaler-scale scaler) 1.0))
+             (pkeys (s/sort-strings (map-keys params)))
+             (n-params (length pkeys))
+             (n-micro (length batches))
+             (acc0 (tc/grad-accum-reset (trainerstate-accum state)))
+             (ar (if (null why)
+                   (accum-batches-loop! sess params pkeys batches policy scaler is-fp16
+                                        step acc0 0.0 0 nil loss-fn grad-hook)
+                   (cons 'err (cat "trainer-train-step!: " why)))))
+        (if (eq (car ar) 'err)
+          ar
+          (let* ((ares (cdr ar))
+                 (mean-loss (f64/ (at ares 0) (f64 n-micro)))
+                 (total-samples (at ares 1))
+                 (last-b (at ares 2))
+                 (acc-done (at ares 3))
+                 (acc-hs (pytree-rt-handles (tc/gradaccumstate-grads acc-done)))
+                 (old-state-hs (append (pytree-rt-handles params)
+                                       (append (pytree-rt-handles (opt/adamstate-m opt-state))
+                                               (pytree-rt-handles (opt/adamstate-v opt-state)))))
+                 (max-gn (tc/trainercfg-max-grad-norm cfg))
+                 (upd-ep
+                   (rt/with-ml-epoch sess
+                     (lambda () -> any
+                       (let* ((fin (tc/grad-accum-finalize acc-done))
+                              (avg-g (car fin))
+                              (unscaled (if is-fp16
+                                          (mprec/grad-scaler-unscale-grads scaler avg-g)
+                                          avg-g))
+                              (gn-t (opt/global-grad-norm unscaled))
+                              (ug-list (map-vals-ordered unscaled pkeys))
+                              (r1 (xrt/ml-run! sess (cons gn-t ug-list) nil)))
+                         (if (eq (car r1) 'err)
+                           (error (cdr r1))
+                           (let* ((r1-outs (cdr r1))
+                                  (gn-rt (car r1-outs))
+                                  (ug-rt (map-from-keys-vals pkeys (cdr r1-outs) (map)))
+                                  (gn-hl (xrt/ml-to-host-list! sess gn-rt)))
+                             (if (eq (car gn-hl) 'err)
+                               (error (cdr gn-hl))
+                               (let* ((gn-val (car (cdr gn-hl)))
+                                      (bad-p (or (mprec/grad-scaler-has-nonfinite-p (list gn-val))
+                                                 (and is-fp16 (not (num/f64-finite-p mean-loss))))))
+                                 (if bad-p
+                                   (list 'skipped gn-val)
+                                   (let* ((clipped (if (f64> max-gn 0.0)
+                                                     (car (opt/clip-grad-norm-with-total ug-rt gn-rt max-gn))
+                                                     ug-rt))
+                                          (opt-upd (if (eq prec 'fp32)
+                                                     (opt/adamw-step params clipped opt-state lr b1 b2 eps wd)
+                                                     (mprec/mp-adamw-step params clipped opt-state lr b1 b2 eps wd)))
+                                          (np (car opt-upd))
+                                          (nos (cdr opt-upd))
+                                          (all-out (append (map-vals-ordered np pkeys)
+                                                           (append (map-vals-ordered (opt/adamstate-m nos) pkeys)
+                                                                   (map-vals-ordered (opt/adamstate-v nos) pkeys))))
+                                          (r2 (xrt/ml-run! sess all-out nil)))
+                                     (if (eq (car r2) 'err)
+                                       (error (cdr r2))
+                                       (let* ((o2 (cdr r2))
+                                              (p-out (take-tensors-loop o2 n-params nil))
+                                              (rest1 (drop-tensors o2 n-params))
+                                              (m-out (take-tensors-loop rest1 n-params nil))
+                                              (v-out (drop-tensors rest1 n-params))
+                                              (np-rt (map-from-keys-vals pkeys p-out (map)))
+                                              (nm-rt (map-from-keys-vals pkeys m-out (map)))
+                                              (nv-rt (map-from-keys-vals pkeys v-out (map)))
+                                              (nos-rt (opt/make-adamstate (opt/adamstate-step nos) nm-rt nv-rt)))
+                                         (list 'applied gn-val np-rt nos-rt)))))))))))
+                     (lambda ((val any)) -> (list i64)
+                       (if (eq (car val) 'applied)
+                         (let ((np-rt (at val 2))
+                               (nos-rt (at val 3)))
+                           (append (pytree-rt-handles np-rt)
+                                   (append (pytree-rt-handles (opt/adamstate-m nos-rt))
+                                           (pytree-rt-handles (opt/adamstate-v nos-rt)))))
+                         nil))))
+                 (_free-acc (free-handles-except-loop! sess acc-hs (map) (map))))
+            (if (eq (car upd-ep) 'err)
+              upd-ep
+              (let* ((uval (cdr upd-ep))
+                     (skipped-p (eq (car uval) 'skipped))
+                     (gn-val (at uval 1))
+                     (new-params (if skipped-p params (at uval 2)))
+                     (new-opt (if skipped-p opt-state (at uval 3)))
+                     (new-scaler (if is-fp16 (mprec/grad-scaler-update scaler skipped-p) scaler))
+                     (_free-old
+                       (if skipped-p
+                         (cons 'ok t)
+                         (let ((keep-set (handles-to-set
+                                           (append (pytree-rt-handles new-params)
+                                                   (append (pytree-rt-handles (opt/adamstate-m new-opt))
+                                                           (pytree-rt-handles (opt/adamstate-v new-opt))))
+                                           (map))))
+                           (free-handles-except-loop! sess old-state-hs keep-set (map)))))
+                     (dt-ns (fx- (sys-time-ns) t0))
+                     (dt-ms (f64/ (f64 (if (fx<= dt-ns 0) 1 dt-ns)) 1000000.0))
+                     (sps (f64/ (f64 total-samples) (f64/ dt-ms 1000.0)))
+                     (metric (tc/make-trainstepmetric step mean-loss gn-val lr scale-before
+                                                      skipped-p dt-ms sps))
+                     (next-ep (if (null last-b) (trainerstate-epoch state) (databatch-next-epoch last-b)))
+                     (next-si (if (null last-b) (trainerstate-shard-idx state) (databatch-next-shard-idx last-b)))
+                     (next-rc (if (null last-b) (trainerstate-row-cursor state) (databatch-next-row-cursor last-b)))
+                     (new-state (make-trainerstate (fx+ step 1)
+                                                   new-params
+                                                   new-opt
+                                                   new-scaler
+                                                   (tc/grad-accum-reset acc-done)
+                                                   (trainerstate-early-stop state)
+                                                   (trainerstate-pending-ckpt state)
+                                                   (trainerstate-compiled-plans state)
+                                                   next-ep next-si next-rc
+                                                   (trainerstate-best-eval-loss state))))
+                (cons 'ok (cons metric new-state)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Atomic Non-Blocking Sharded Checkpointing & SHA-256 Verified Resume
+  ;; ---------------------------------------------------------------------------
+
+  ;; Prefixes every tensor key in m with pfx into dst.
+  (def- prefix-tensor-map ((ks (list str)) (m (map str ten/Tensor))
+                           (pfx str) (dst (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks)
+      dst
+      (let ((k (car ks)))
+        (prefix-tensor-map (cdr ks) m pfx (put dst (cat pfx k) (get m k))))))
+
+  ;; Splits prefixed optimizer keys ("m." / "v.") back into (m-map . v-map).
+  (def- split-opt-map ((ks (list str)) (all (map str ten/Tensor))
+                       (m-acc (map str ten/Tensor))
+                       (v-acc (map str ten/Tensor))) -> (pair (map str ten/Tensor) (map str ten/Tensor))
+    (if (null ks)
+      (cons m-acc v-acc)
+      (let* ((k (car ks))
+             (tv (get all k)))
+        (cond
+          ((s/starts-with k "m.")
+           (split-opt-map (cdr ks) all (put m-acc (sub k 2 (len k)) tv) v-acc))
+          ((s/starts-with k "v.")
+           (split-opt-map (cdr ks) all m-acc (put v-acc (sub k 2 (len k)) tv)))
+          (t (split-opt-map (cdr ks) all m-acc v-acc))))))
+
+  ;; Encodes a list of sharded tensor maps to .safetensors bytes and records SHA-256 digests.
+  (def- encode-shards-loop ((shards (list (map str ten/Tensor)))
+                            (prefix str) (idx i64)
+                            (blobs-acc (list (pair str str)))
+                            (names-acc (list str))
+                            (sha-map (map str str))) -> (pair sym any)
+    (if (null shards)
+      (cons 'ok (list (reverse blobs-acc) (reverse names-acc) sha-map))
+      (let* ((fname (tc/ckpt-shard-filename prefix idx))
+             (enc (ckpt/safetensors-encode (car shards) (map))))
+        (if (not (eq (car enc) 'ok))
+          enc
+          (let* ((raw (cdr enc))
+                 (dig (s/bytes-to-hex (sha256 raw))))
+            (encode-shards-loop (cdr shards) prefix (fx+ idx 1)
+                                (cons (cons fname raw) blobs-acc)
+                                (cons fname names-acc)
+                                (put sha-map fname dig)))))))
+
+  ;; Pure background worker encoding all weight + optimizer shards, SHA-256 digests, and manifest JSON.
+  (def- encode-sharded-ckpt-pure ((step i64) (epoch i64) (shard-idx i64) (row-cursor i64)
+                                  (lr f64) (scaler mprec/GradScaler) (best-eval-loss f64)
+                                  (bad-epochs i64)
+                                  (params (map str ten/Tensor)) (opt-state opt/AdamState)
+                                  (num-shards i64)) -> (pair sym any)
+    (let* ((k (if (fx<= num-shards 1) 1 num-shards))
+           (w-shards (tc/shard-param-map params k))
+           (w-enc (encode-shards-loop w-shards "weights" 0 nil nil (map))))
+      (if (eq (car w-enc) 'err)
+        w-enc
+        (let* ((w-res (cdr w-enc))
+               (w-blobs (at w-res 0))
+               (w-names (at w-res 1))
+               (sha1 (at w-res 2))
+               (m-map (opt/adamstate-m opt-state))
+               (v-map (opt/adamstate-v opt-state))
+               (opt-flat (prefix-tensor-map (map-keys v-map) v-map "v."
+                                            (prefix-tensor-map (map-keys m-map) m-map "m." (map))))
+               (o-shards (tc/shard-param-map opt-flat k))
+               (o-enc (encode-shards-loop o-shards "optim" 0 nil nil sha1)))
+          (if (eq (car o-enc) 'err)
+            o-enc
+            (let* ((o-res (cdr o-enc))
+                   (o-blobs (at o-res 0))
+                   (o-names (at o-res 1))
+                   (sha2 (at o-res 2))
+                   (manifest (tc/make-ckptmanifest step epoch shard-idx row-cursor
+                                                   lr (mprec/gradscaler-scale scaler)
+                                                   best-eval-loss
+                                                   w-names o-names sha2
+                                                   (opt/adamstate-step opt-state)
+                                                   (mprec/gradscaler-good-steps scaler)
+                                                   1 bad-epochs))
+                   (m-json (tc/ckpt-manifest-to-json manifest)))
+              (cons 'ok (list (append w-blobs o-blobs) m-json manifest))))))))
+
+  ;; Atomically writes all (filename . raw-bytes) shard blobs into dir via sh/write-atomic.
+  (def- write-blobs-atomic-loop! ((dir str) (blobs (list (pair str str)))) -> (pair sym any) (!fs !try)
+    (if (null blobs)
+      (cons 'ok t)
+      (let* ((b (car blobs))
+             (fpath (sh/path-join dir (car b))))
+        (if (sh/write-atomic fpath (cdr b) 420)
+          (write-blobs-atomic-loop! dir (cdr blobs))
+          (cons 'err (cat "trainer-checkpoint: failed writing shard " fpath))))))
+
+  ;; Unlinks any written shard files in dir during error cleanup without subprocesses.
+  (def- cleanup-blobs-loop! ((dir str) (blobs (list (pair str str)))) -> bool (!fs !try)
+    (if (null blobs)
+      t
+      (progn
+        (xa-try (lambda () -> any (sys-unlink (sh/path-join dir (car (car blobs))))))
+        (cleanup-blobs-loop! dir (cdr blobs)))))
+
+  ;; Unlinks staged shard blobs and manifest.json without subprocesses.
+  (def- cleanup-staging-dir! ((dir str) (blobs (list (pair str str)))) -> bool (!fs !try)
+    (progn
+      (cleanup-blobs-loop! dir blobs)
+      (xa-try (lambda () -> any (sys-unlink (sh/path-join dir "manifest.json"))))
+      t))
+
+  ;; Returns t iff every (filename . bytes) pair in blobs has a safe single-segment basename.
+  (def- all-safe-blob-names-p ((blobs (list (pair str str)))) -> bool
+    (if (null blobs)
+      t
+      (and (safe-basename-p (car (car blobs)))
+           (all-safe-blob-names-p (cdr blobs)))))
+
+  ;; Starts an asynchronous sharded checkpoint encode + SHA-256 future overlapping with step t+1.
+  (def trainer-save-checkpoint-async! ((sess rt/RtSession)
+                                       (ckpt-dir str)
+                                       (state TrainerState)
+                                       (lr f64)
+                                       (num-shards i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((pr (trainer-download-params! sess (trainerstate-params state))))
+      (if (eq (car pr) 'err)
+        pr
+        (let ((or (trainer-download-opt-state! sess (trainerstate-opt-state state))))
+          (if (eq (car or) 'err)
+            or
+            (let* ((step (trainerstate-step state))
+                   (ep (trainerstate-epoch state))
+                   (si (trainerstate-shard-idx state))
+                   (rc (trainerstate-row-cursor state))
+                   (sc (trainerstate-scaler state))
+                   (bel (trainerstate-best-eval-loss state))
+                   (bad (tc/earlystopstate-bad-epochs (trainerstate-early-stop state)))
+                   (host-p (cdr pr))
+                   (host-o (cdr or))
+                   (fut (future (encode-sharded-ckpt-pure step ep si rc lr sc bel bad
+                                                          host-p host-o num-shards))))
+              (cons 'ok (make-pendingckpt ckpt-dir (tc/ckpt-step-dirname step) step fut))))))))
+
+  ;; Waits for a pending async checkpoint future and publishes all shards, manifest.json, and latest atomically.
+  (def trainer-wait-checkpoint! ((pending PendingCkpt)) -> (pair sym any) (!fs !try)
+    (let* ((fr (xa-try (lambda () -> (pair sym any) (force (pendingckpt-fut pending)))))
+           (enc-res (if (eq (at fr 0) 'ok)
+                      (at fr 1)
+                      (cons 'err (cat "trainer-wait-checkpoint!: async encode failed: " (str (at fr 1)))))))
+      (if (eq (car enc-res) 'err)
+        enc-res
+        (let* ((payload (cdr enc-res))
+               (blobs (at payload 0))
+               (m-json (at payload 1))
+               (ckpt-dir (pendingckpt-ckpt-dir pending))
+               (step-name (pendingckpt-step-dirname pending))
+               (target-dir (sh/path-join ckpt-dir step-name)))
+          (cond
+            ((not (safe-basename-p step-name))
+             (cons 'err (cat "trainer-wait-checkpoint!: unsafe step dirname: " step-name)))
+            ((not (all-safe-blob-names-p blobs))
+             (cons 'err "trainer-wait-checkpoint!: unsafe shard filename in pending checkpoint"))
+            ((not (sh/mkdir-p ckpt-dir))
+             (cons 'err (cat "trainer-wait-checkpoint!: failed creating " ckpt-dir)))
+            ((sh/symlink-p target-dir)
+             (cons 'err (cat "trainer-wait-checkpoint!: refusing symlink target " target-dir)))
+            ((sh/exists-p target-dir)
+             (if (not (sh/dir-p target-dir))
+               (cons 'err (cat "trainer-wait-checkpoint!: target exists and is not a dir: " target-dir))
+               (let ((wb (write-blobs-atomic-loop! target-dir blobs)))
+                 (if (eq (car wb) 'err)
+                   wb
+                   (let ((m-path (sh/path-join target-dir "manifest.json"))
+                         (lat-path (sh/path-join ckpt-dir "latest")))
+                     (cond
+                       ((not (sh/write-atomic m-path m-json 420))
+                        (cons 'err "trainer-wait-checkpoint!: failed writing manifest.json"))
+                       ((not (sh/write-atomic lat-path step-name 420))
+                        (cons 'err "trainer-wait-checkpoint!: failed updating latest pointer"))
+                       (t (cons 'ok target-dir))))))))
+            (t
+             (let* ((tmp-dir (sh/path-join ckpt-dir (cat ".tmp_" step-name "_" (sh/rand-hex 8)))))
+               (if (or (sh/exists-p tmp-dir) (sh/symlink-p tmp-dir) (not (sh/mkdir-p tmp-dir)))
+                 (cons 'err (cat "trainer-wait-checkpoint!: failed creating staging dir " tmp-dir))
+                 (let ((wb (write-blobs-atomic-loop! tmp-dir blobs)))
+                   (if (eq (car wb) 'err)
+                     (progn (cleanup-staging-dir! tmp-dir blobs) wb)
+                     (let ((m-path (sh/path-join tmp-dir "manifest.json"))
+                           (lat-path (sh/path-join ckpt-dir "latest")))
+                       (cond
+                         ((not (sh/write-atomic m-path m-json 420))
+                          (progn
+                            (cleanup-staging-dir! tmp-dir blobs)
+                            (cons 'err "trainer-wait-checkpoint!: failed writing manifest.json")))
+                         ((not (sys-rename tmp-dir target-dir))
+                          (progn
+                            (cleanup-staging-dir! tmp-dir blobs)
+                            (cons 'err (cat "trainer-wait-checkpoint!: failed publishing " target-dir))))
+                         ((not (sh/write-atomic lat-path step-name 420))
+                          (cons 'err "trainer-wait-checkpoint!: failed updating latest pointer"))
+                         (t (cons 'ok target-dir))))))))))))))
+
+  ;; Synchronously saves an atomic sharded checkpoint with SHA-256 verification metadata.
+  (def trainer-save-checkpoint! ((sess rt/RtSession)
+                                 (ckpt-dir str)
+                                 (state TrainerState)
+                                 (lr f64)
+                                 (num-shards i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((ar (trainer-save-checkpoint-async! sess ckpt-dir state lr num-shards)))
+      (if (eq (car ar) 'err)
+        ar
+        (trainer-wait-checkpoint! (cdr ar)))))
+
+  ;; Returns t iff name is a safe single-segment filename without slashes, NUL bytes, or parent traversal.
+  (def- safe-basename-p ((name str)) -> bool
+    (and (fx> (len name) 0)
+         (not (equal name "."))
+         (not (equal name ".."))
+         (fx< (bytes-find-byte name 0 0) 0)
+         (not (s/contains name "/"))
+         (not (s/contains name "\\"))))
+
+  ;; Merges decoded shard tensors into dst, rejecting duplicate tensor keys across shards.
+  (def- merge-unique-tensors ((ks (list str)) (src (map str ten/Tensor))
+                              (dst (map str ten/Tensor))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok dst)
+      (let ((k (car ks)))
+        (if (has dst k)
+          (cons 'err (cat "trainer-load-checkpoint!: duplicate tensor key across shards: " k))
+          (merge-unique-tensors (cdr ks) src (put dst k (get src k)))))))
+
+  ;; Requires restored AdamW moments m and v to cover exactly the restored parameter keys with equal shapes, unless
+  ;; both are empty (a weights-only checkpoint), so partial optimizer state fails closed instead of crashing a resume.
+  (def- check-moments-cover-params ((ks (list str)) (params (map str ten/Tensor))
+                                    (m (map str ten/Tensor)) (v (map str ten/Tensor))) -> (pair sym any)
+    (cond
+      ((and (fx= (map-len m) 0) (fx= (map-len v) 0)) (cons 'ok t))
+      ((null ks)
+       (if (and (fx= (map-len m) (map-len params)) (fx= (map-len v) (map-len params)))
+         (cons 'ok t)
+         (cons 'err "trainer-load-checkpoint!: optimizer state has moments for unknown parameters")))
+      (t
+       (let* ((k (car ks))
+              (sh (ten/tensor-shape (get params k))))
+         (cond
+           ((or (not (has m k)) (not (has v k)))
+            (cons 'err (cat "trainer-load-checkpoint!: optimizer state is missing moments for parameter " k)))
+           ((or (not (equal (ten/tensor-shape (get m k)) sh)) (not (equal (ten/tensor-shape (get v k)) sh)))
+            (cons 'err (cat "trainer-load-checkpoint!: optimizer moment shape mismatch for parameter " k)))
+           (t (check-moments-cover-params (cdr ks) params m v)))))))
+
+  ;; Accepts a checkpoint leaf dtype equal to the model's, or f32 master weights saved for an f16/bf16 model leaf.
+  (def- ckpt-dtype-compatible-p ((want sym) (got sym)) -> bool
+    (or (eq want got)
+        (and (or (eq want 'f16) (eq want 'bf16)) (eq got 'f32))))
+
+  ;; Checks restored tensors against the model's expected tensors: identical key sets, shapes, and compatible dtypes.
+  (def- check-ckpt-schema-loop ((what str) (ks (list str)) (want (map str ten/Tensor))
+                                (got (map str ten/Tensor))) -> (pair sym any)
+    (if (null ks)
+      (if (fx= (map-len got) (map-len want))
+        (cons 'ok t)
+        (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: extra tensors the model does not define")))
+      (let ((k (car ks)))
+        (if (not (has got k))
+          (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: missing tensor " k))
+          (let ((w (get want k))
+                (g (get got k)))
+            (cond
+              ((not (equal (ten/tensor-shape w) (ten/tensor-shape g)))
+               (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: shape of " k)))
+              ((not (ckpt-dtype-compatible-p (ten/tensor-dtype w) (ten/tensor-dtype g)))
+               (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: dtype of " k)))
+              (t (check-ckpt-schema-loop what (cdr ks) want got))))))))
+
+  ;; Rejects resuming init-params' model from a checkpoint of a different architecture (strict state-dict
+  ;; semantics), checking parameters and both AdamW moment trees before anything is uploaded.
+  (def- check-ckpt-matches-model ((lc LoadedCkpt) (init-params (map str ten/Tensor))) -> (pair sym any)
+    (let* ((ks (s/sort-strings (map-keys init-params)))
+           (want-opt (opt/adamw-init init-params))
+           (got-opt (loadedckpt-opt-state lc))
+           (pr (check-ckpt-schema-loop "parameters" ks init-params (loadedckpt-params lc))))
+      (if (eq (car pr) 'err)
+        pr
+        (let ((mr (check-ckpt-schema-loop "optimizer m" ks (opt/adamstate-m want-opt) (opt/adamstate-m got-opt))))
+          (if (eq (car mr) 'err)
+            mr
+            (check-ckpt-schema-loop "optimizer v" ks (opt/adamstate-v want-opt) (opt/adamstate-v got-opt)))))))
+
+  ;; Reads, SHA-256 verifies, and decodes a list of .safetensors shard files from step-dir.
+  (def- load-verified-shards-loop! ((step-dir str) (files (list str))
+                                    (sha-map (map str str))
+                                    (acc (map str ten/Tensor))) -> (pair sym any) (!fs-ro !try)
+    (if (null files)
+      (cons 'ok acc)
+      (let ((fname (car files)))
+        (cond
+          ((not (safe-basename-p fname))
+           (cons 'err (cat "trainer-load-checkpoint!: unsafe shard filename: " fname)))
+          ((not (has sha-map fname))
+           (cons 'err (cat "trainer-load-checkpoint!: missing SHA-256 entry for " fname)))
+          (t
+           (let ((fpath (sh/path-join step-dir fname)))
+             (if (sh/symlink-p fpath)
+               (cons 'err (cat "trainer-load-checkpoint!: shard cannot be a symlink: " fpath))
+               (let ((rr (xa-try (lambda () -> str (read-file fpath)))))
+                 (if (not (eq (at rr 0) 'ok))
+                   (cons 'err (cat "trainer-load-checkpoint!: failed reading " fpath))
+                   (let* ((raw (at rr 1))
+                          (got-sha (s/bytes-to-hex (sha256 raw)))
+                          (exp-sha (get sha-map fname)))
+                     (if (not (equal got-sha exp-sha))
+                       (cons 'err (cat "trainer-load-checkpoint!: SHA-256 mismatch for " fname
+                                       " (expected " exp-sha ", got " got-sha ")"))
+                       (let ((dec (ckpt/safetensors-decode raw)))
+                         (if (not (eq (car dec) 'ok))
+                           dec
+                           (let* ((tmap (car (cdr dec)))
+                                  (mr (merge-unique-tensors (map-keys tmap) tmap acc)))
+                             (if (eq (car mr) 'err)
+                               mr
+                               (load-verified-shards-loop! step-dir (cdr files) sha-map (cdr mr)))))))))))))))))
+
+  ;; Loads and SHA-256 verifies a sharded checkpoint (via latest pointer or direct step dir).
+  (def trainer-load-checkpoint! ((ckpt-dir str)) -> (pair sym any) (!fs-ro !try)
+    (let* ((lat-path (sh/path-join ckpt-dir "latest"))
+           (step-dir-res
+             (cond
+               ((sh/symlink-p lat-path)
+                (cons 'err "trainer-load-checkpoint!: latest pointer cannot be a symlink"))
+               ((sh/exists-p lat-path)
+                (let ((lr (xa-try (lambda () -> str (read-file lat-path)))))
+                  (if (not (eq (at lr 0) 'ok))
+                    (cons 'err "trainer-load-checkpoint!: failed reading latest pointer")
+                    (let ((gname (s/trim (at lr 1))))
+                      (if (not (safe-basename-p gname))
+                        (cons 'err (cat "trainer-load-checkpoint!: invalid latest target: " gname))
+                        (cons 'ok (sh/path-join ckpt-dir gname)))))))
+               (t (cons 'ok ckpt-dir)))))
+      (if (eq (car step-dir-res) 'err)
+        step-dir-res
+        (let* ((step-dir (cdr step-dir-res))
+               (m-path (sh/path-join step-dir "manifest.json")))
+          (cond
+            ((or (sh/symlink-p step-dir) (not (sh/dir-p step-dir)))
+             (cons 'err (cat "trainer-load-checkpoint!: missing or invalid checkpoint dir: " step-dir)))
+            ((sh/symlink-p m-path)
+             (cons 'err "trainer-load-checkpoint!: manifest.json cannot be a symlink"))
+            (t
+             (let ((mr (xa-try (lambda () -> str (read-file m-path)))))
+               (if (not (eq (at mr 0) 'ok))
+                 (cons 'err (cat "trainer-load-checkpoint!: failed reading " m-path))
+                 (let ((mres (tc/ckpt-manifest-from-json (at mr 1))))
+                   (if (eq (car mres) 'err)
+                     mres
+                     (let* ((man (cdr mres))
+                            (sha-map (tc/ckptmanifest-sha256-map man))
+                            (w-files (tc/ckptmanifest-shard-files man))
+                            (o-files (tc/ckptmanifest-opt-shard-files man)))
+                       (if (null w-files)
+                         (cons 'err "trainer-load-checkpoint!: manifest contains zero weight shards")
+                         (let ((wr (load-verified-shards-loop! step-dir w-files sha-map (map))))
+                           (if (eq (car wr) 'err)
+                             wr
+                             (let ((or (load-verified-shards-loop! step-dir o-files sha-map (map))))
+                               (if (eq (car or) 'err)
+                                 or
+                                 (let* ((params (cdr wr))
+                                        (opt-all (cdr or))
+                                        (mv (split-opt-map (map-keys opt-all) opt-all (map) (map)))
+                                        (cov (check-moments-cover-params (map-keys params) params (car mv) (cdr mv))))
+                                   (if (eq (car cov) 'err)
+                                     cov
+                                     (let* ((opt-st (opt/make-adamstate (tc/ckptmanifest-opt-step man)
+                                                                        (car mv) (cdr mv)))
+                                            (ls-val (tc/ckptmanifest-loss-scale man)))
+                                       (if (not (and (num/f64-finite-p ls-val) (f64> ls-val 0.0)))
+                                         (cons 'err "trainer-load-checkpoint!: manifest loss_scale must be finite and positive")
+                                         (let* ((sc0 (mprec/grad-scaler-init ls-val))
+                                                (scaler (mprec/make-gradscaler
+                                                          (mprec/gradscaler-scale sc0)
+                                                          (mprec/gradscaler-growth-factor sc0)
+                                                          (mprec/gradscaler-backoff-factor sc0)
+                                                          (mprec/gradscaler-growth-interval sc0)
+                                                          (tc/ckptmanifest-scaler-good-steps man)
+                                                          (mprec/gradscaler-min-scale sc0)
+                                                          (mprec/gradscaler-max-scale sc0))))
+                                           (cons 'ok (make-loadedckpt params opt-st scaler
+                                                                      (tc/ckptmanifest-step man)
+                                                                      (tc/ckptmanifest-epoch man)
+                                                                      (tc/ckptmanifest-shard-idx man)
+                                                                      (tc/ckptmanifest-row-cursor man)
+                                                                      (tc/ckptmanifest-lr man)
+                                                                      (tc/ckptmanifest-best-eval-loss man)
+                                                                      man)))))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Periodic Evaluation Loop and End-to-End Driver (trainer-run!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates each batch in an isolated epoch, which owns columnar inputs as well as intermediates.
+  (def- (eval-batches-loop! !e) ((sess rt/RtSession)
+                                 (params (map str ten/Tensor))
+                                 (policy (? mprec/AutocastPolicy))
+                                 (loader DatasetLoader)
+                                 (rem i64) (done i64) (loss-sum f64)
+                                 (eval-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (if (fx<= rem 0)
+      (cons 'ok (cons (if (fx> done 0) (f64/ loss-sum (f64 done)) 0.0) loader))
+      (let ((er (rt/with-ml-epoch sess
+                  (lambda () -> (pair f64 DatasetLoader)
+                    (let ((nr (dataset-next! loader)))
+                      (if (eq (car nr) 'err) (error (cdr nr))
+                        (let* ((pair (cdr nr))
+                               (l-t (funcall eval-fn params (car pair) policy))
+                               (_chk (if (fx= (ten/tensor-numel l-t) 1) t
+                                       (error "trainer-eval-loop!: eval-fn must return a scalar (1-element) loss")))
+                               (rr (xrt/ml-run! sess (list l-t) nil)))
+                          (if (eq (car rr) 'err) (error (cdr rr))
+                            (let ((hl (xrt/ml-to-host-list! sess (car (cdr rr)))))
+                              (if (eq (car hl) 'err) (error (cdr hl))
+                                (cons (car (cdr hl)) (cdr pair)))))))))
+                  nil)))
+        (if (eq (car er) 'err) er
+          (let ((v (cdr er)))
+            (eval-batches-loop! sess params policy (cdr v) (fx- rem 1) (fx+ done 1)
+                                (f64+ loss-sum (car v)) eval-fn))))))
+
+  ;; Runs a forward-only evaluation pass of eval-batches batches, returning (ok . (mean-loss . new-loader)).
+  (def (trainer-eval-loop! !e) ((sess rt/RtSession)
+                                (params (map str ten/Tensor))
+                                (policy (? mprec/AutocastPolicy))
+                                (eval-loader DatasetLoader)
+                                (eval-batches i64)
+                                (eval-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (cond
+      ((not (loader-session-matches-p sess eval-loader)) (cons 'err "columnar eval loader belongs to another session"))
+      ((fx<= eval-batches 0) (cons 'ok (cons 0.0 eval-loader)))
+      (t (eval-batches-loop! sess params policy eval-loader eval-batches 0 0.0 eval-fn))))
+
+  ;; Appends one JSONL metric record to path when path is non-empty.
+  (def- append-metric-jsonl! ((path str) (m tc/TrainStepMetric)) -> (pair sym any) (!fs !try)
+    (if (fx= (len path) 0)
+      (cons 'ok t)
+      (let* ((parent (sh/dirname path))
+             (_mk (if (and (fx> (len parent) 0) (not (equal parent ".")))
+                    (sh/mkdir-p parent)
+                    t))
+             (line (cat (tc/train-metric-to-json m) "\n"))
+             (wr (xa-try (lambda () -> bool (append-file path line)))))
+        (if (eq (at wr 0) 'ok)
+          (cons 'ok t)
+          (cons 'err (cat "trainer: failed appending JSONL metric to " path))))))
+
+  ;; Uploads a LoadedCkpt onto sess and builds a restored TrainerState.
+  (def- restore-state-from-ckpt! ((sess rt/RtSession) (cfg tc/TrainerCfg)
+                                  (lc LoadedCkpt)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((params-h (loadedckpt-params lc))
+           (ks (s/sort-strings (map-keys params-h)))
+           (up (upload-tensor-map-loop! sess ks params-h (map) nil)))
+      (if (eq (car up) 'err)
+        up
+        (let* ((p-rt (car (cdr up)))
+               (p-owned (cdr (cdr up)))
+               (opt-h (loadedckpt-opt-state lc))
+               (um (upload-tensor-map-loop! sess ks (opt/adamstate-m opt-h) (map) nil)))
+          (if (eq (car um) 'err)
+            (progn (free-handles-except-loop! sess p-owned (map) (map)) um)
+            (let* ((m-rt (car (cdr um)))
+                   (m-owned (cdr (cdr um)))
+                   (uv (upload-tensor-map-loop! sess ks (opt/adamstate-v opt-h) (map) nil)))
+              (if (eq (car uv) 'err)
+                (progn (free-handles-except-loop! sess (append p-owned m-owned) (map) (map)) uv)
+                (let* ((opt-rt (opt/make-adamstate (opt/adamstate-step opt-h) m-rt (car (cdr uv))))
+                       (accum (tc/grad-accum-init (tc/trainercfg-grad-accum-steps cfg)))
+                       (bel (loadedckpt-best-eval-loss lc))
+                       (bad (tc/ckptmanifest-early-stop-bad-epochs (loadedckpt-manifest lc)))
+                       (es0 (tc/early-stop-init (tc/trainercfg-early-stop-patience cfg) 0.0))
+                       ;; Restore the patience counter too, so a resumed run stops at the same eval as an uninterrupted one.
+                       (es (if (or (num/f64-finite-p bel) (fx> bad 0))
+                             (tc/make-earlystopstate (tc/earlystopstate-patience es0)
+                                                     (tc/earlystopstate-min-delta es0)
+                                                     bel bad (num/f64-finite-p bel))
+                             es0)))
+                  (cons 'ok (make-trainerstate (loadedckpt-step lc)
+                                               p-rt opt-rt (loadedckpt-scaler lc)
+                                               accum es nil (map)
+                                               (loadedckpt-epoch lc)
+                                               (loadedckpt-shard-idx lc)
+                                               (loadedckpt-row-cursor lc)
+                                               bel))))))))))
+
+  ;; Awaits any pending async checkpoint in state, returning (ok . (last-dir . state-cleared)).
+  (def- flush-pending-ckpt! ((state TrainerState) (last-dir str)) -> (pair sym any) (!fs !try)
+    (let ((pend (trainerstate-pending-ckpt state)))
+      (if (null pend)
+        (cons 'ok (cons last-dir state))
+        (let ((wr (trainer-wait-checkpoint! pend)))
+          (if (eq (car wr) 'err)
+            wr
+            (let ((st1 (make-trainerstate (trainerstate-step state)
+                                          (trainerstate-params state)
+                                          (trainerstate-opt-state state)
+                                          (trainerstate-scaler state)
+                                          (trainerstate-accum state)
+                                          (trainerstate-early-stop state)
+                                          nil
+                                          (trainerstate-compiled-plans state)
+                                          (trainerstate-epoch state)
+                                          (trainerstate-shard-idx state)
+                                          (trainerstate-row-cursor state)
+                                          (trainerstate-best-eval-loss state))))
+              (cons 'ok (cons (cdr wr) st1))))))))
+
+  ;; Error exit for trainer-loop!: frees state best-effort, then publishes the in-flight async checkpoint (a host
+  ;; snapshot of an earlier, successful step) so a later failure never discards it; returns err-res, noting any publish failure.
+  (def- abort-run! ((sess rt/RtSession) (state TrainerState) (err-res (pair sym any))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((pend (trainerstate-pending-ckpt state))
+           (_fr (xa-try (lambda () -> any (trainer-free-state! sess state))))
+           (fl (if (null pend)
+                 (cons 'ok nil)
+                 (let ((tr (xa-try (lambda () -> any (trainer-wait-checkpoint! pend)))))
+                   (if (eq (at tr 0) 'ok) (at tr 1) (cons 'err (str (at tr 1))))))))
+      (if (eq (car fl) 'err)
+        (cons 'err (cat (str (cdr err-res)) "; pending checkpoint publish also failed: " (str (cdr fl))))
+        err-res)))
+
+  ;; Fetches inputs and steps the optimizer, returning the (metric . state) and next loader.
+  (def- (dataset-step! !e) ((sess rt/RtSession) (cfg tc/TrainerCfg) (opt-cfg TrainerOptimCfg)
+                             (state TrainerState) (loader DatasetLoader)
+                             (loss (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e))
+                             (hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor) !e))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (let ((br (dataloader-take-loop loader (tc/trainercfg-grad-accum-steps cfg) nil)))
+      (if (eq (car br) 'err) br
+        (let* ((bpair (cdr br))
+               (sr (trainer-train-step! sess cfg opt-cfg state (car bpair) loss hook)))
+          (if (eq (car sr) 'err) sr
+            (cons 'ok (cons (cdr sr) (cdr bpair))))))))
+
+  ;; Reclaims all streamed micro-batches, including on partial reads or failed training.
+  (def- (columnar-step! !e) ((sess rt/RtSession) (cfg tc/TrainerCfg) (opt-cfg TrainerOptimCfg)
+                              (state TrainerState) (loader DatasetLoader)
+                              (loss (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e))
+                              (hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor) !e))))
+    -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (rt/with-ml-epoch sess
+      (lambda () -> any
+        (let ((r (dataset-step! sess cfg opt-cfg state loader loss hook)))
+          (if (eq (car r) 'err) (error (cdr r)) (cdr r))))
+      (lambda ((result any)) -> (list i64)
+        (let* ((next (cdr (car result)))
+               (opt (trainerstate-opt-state next)))
+          (append (pytree-rt-handles (trainerstate-params next))
+                  (append (pytree-rt-handles (opt/adamstate-m opt))
+                          (pytree-rt-handles (opt/adamstate-v opt))))))))
+
+  ;; Main tail-recursive training loop executing steps, eval, JSONL logging, async ckpts, and early stopping.
+  (def- (trainer-loop! !e) ((sess rt/RtSession)
+                            (cfg tc/TrainerCfg)
+                            (opt-cfg TrainerOptimCfg)
+                            (state TrainerState)
+                            (train-loader DatasetLoader)
+                            (eval-loader (? DatasetLoader))
+                            (eval-batches i64)
+                            (loss-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e))
+                            (eval-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e))
+                            (grad-hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor) !e)))
+                            (num-ckpt-shards i64)
+                            (metrics-acc (list tc/TrainStepMetric))
+                            (last-ckpt-dir str)) -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (if (fx>= (trainerstate-step state) (tc/trainercfg-total-steps cfg))
+      (cons 'ok (list state (reverse metrics-acc) nil last-ckpt-dir))
+      (let ((sr (if (alndataloader-p train-loader)
+                  (dataset-step! sess cfg opt-cfg state train-loader loss-fn grad-hook)
+                  (columnar-step! sess cfg opt-cfg state train-loader loss-fn grad-hook))))
+        (if (eq (car sr) 'err)
+          (abort-run! sess state sr)
+          (let* ((batch-step (cdr sr))
+                 (loader1 (cdr batch-step))
+                 (spair (car batch-step))
+                 (metric (car spair))
+                     (st1 (cdr spair))
+                     (cur-step (trainerstate-step st1))
+                     (jr (append-metric-jsonl! (tc/trainercfg-metrics-log-path cfg) metric)))
+                (if (eq (car jr) 'err)
+                  (abort-run! sess st1 jr)
+                  (let* ((log-every (tc/trainercfg-log-every cfg))
+                         (_log (if (and (fx> log-every 0) (fx= (fxmod cur-step log-every) 0))
+                                 (print (cat "[train] step=" (str cur-step)
+                                             " loss=" (str (tc/trainstepmetric-loss metric))
+                                             " gn=" (str (tc/trainstepmetric-grad-norm metric))
+                                             " lr=" (str (tc/trainstepmetric-lr metric))
+                                             " scale=" (str (tc/trainstepmetric-loss-scale metric))
+                                             (if (tc/trainstepmetric-skipped-p metric) " [SKIP]" "")))
+                                 nil))
+                         (eval-every (tc/trainercfg-eval-every cfg))
+                         (do-eval (and (fx> eval-every 0)
+                                       (not (null eval-loader))
+                                       (fx> eval-batches 0)
+                                       (fx= (fxmod cur-step eval-every) 0)))
+                         (ev-res
+                           (if (or (null eval-loader) (not do-eval))
+                             (cons 'ok (list st1 eval-loader nil))
+                             (let* ((pol (trainer-precision-policy (tc/trainercfg-precision cfg)))
+                                    (er (trainer-eval-loop! sess (trainerstate-params st1) pol
+                                                            eval-loader eval-batches eval-fn)))
+                               (if (eq (car er) 'err)
+                                 er
+                                 (let* ((epair (cdr er))
+                                        (eloss (car epair))
+                                        (el1 (cdr epair))
+                                        (es-upd (tc/early-stop-update (trainerstate-early-stop st1) eloss))
+                                        (es1 (car es-upd))
+                                        (stop-p (cdr es-upd))
+                                        (bel1 (tc/earlystopstate-best-loss es1))
+                                        (st2 (make-trainerstate (trainerstate-step st1)
+                                                                (trainerstate-params st1)
+                                                                (trainerstate-opt-state st1)
+                                                                (trainerstate-scaler st1)
+                                                                (trainerstate-accum st1)
+                                                                es1
+                                                                (trainerstate-pending-ckpt st1)
+                                                                (trainerstate-compiled-plans st1)
+                                                                (trainerstate-epoch st1)
+                                                                (trainerstate-shard-idx st1)
+                                                                (trainerstate-row-cursor st1)
+                                                                bel1)))
+                                   (cons 'ok (list st2 el1 stop-p))))))))
+                    (if (eq (car ev-res) 'err)
+                      (abort-run! sess st1 ev-res)
+                      (let* ((ev-l (cdr ev-res))
+                             (st2 (at ev-l 0))
+                             (el-next (at ev-l 1))
+                             (stop-p (at ev-l 2))
+                             (ckpt-every (tc/trainercfg-ckpt-every cfg))
+                             (cdir (tc/trainercfg-ckpt-dir cfg))
+                             (do-ckpt (and (fx> ckpt-every 0)
+                                           (fx> (len cdir) 0)
+                                           (fx= (fxmod cur-step ckpt-every) 0)))
+                             (ck-res
+                               (if (not do-ckpt)
+                                 (cons 'ok (cons last-ckpt-dir st2))
+                                 (let ((fl (flush-pending-ckpt! st2 last-ckpt-dir)))
+                                   (if (eq (car fl) 'err)
+                                     fl
+                                     (let* ((flp (cdr fl))
+                                            (ldir (car flp))
+                                            (st-fl (cdr flp))
+                                            (as (trainer-save-checkpoint-async!
+                                                  sess cdir st-fl
+                                                  (tc/trainstepmetric-lr metric)
+                                                  num-ckpt-shards)))
+                                       (if (eq (car as) 'err)
+                                         as
+                                         (let ((st3 (make-trainerstate (trainerstate-step st-fl)
+                                                                       (trainerstate-params st-fl)
+                                                                       (trainerstate-opt-state st-fl)
+                                                                       (trainerstate-scaler st-fl)
+                                                                       (trainerstate-accum st-fl)
+                                                                       (trainerstate-early-stop st-fl)
+                                                                       (cdr as)
+                                                                       (trainerstate-compiled-plans st-fl)
+                                                                       (trainerstate-epoch st-fl)
+                                                                       (trainerstate-shard-idx st-fl)
+                                                                       (trainerstate-row-cursor st-fl)
+                                                                       (trainerstate-best-eval-loss st-fl))))
+                                           (cons 'ok (cons ldir st3))))))))))
+                        (if (eq (car ck-res) 'err)
+                          ;; No abort-run! here: st2's pending checkpoint either just failed to publish or was
+                          ;; already published by flush-pending-ckpt! before the new async save failed.
+                          (progn (trainer-free-state! sess st2) ck-res)
+                          (let* ((ckp (cdr ck-res))
+                                 (ldir1 (car ckp))
+                                 (st3 (cdr ckp))
+                                 (m-acc1 (cons metric metrics-acc)))
+                            (if stop-p
+                              (cons 'ok (list st3 (reverse m-acc1) t ldir1))
+                              (trainer-loop! sess cfg opt-cfg st3 loader1 el-next eval-batches
+                                             loss-fn eval-fn grad-hook num-ckpt-shards
+                                             m-acc1 ldir1)))))))))))))
+
+  ;; Runs a full end-to-end training job with optional auto-resume, async prefetch, AMP, eval, JSONL logs, and sharded checkpoints.
+  (def (trainer-run! !e) ((sess rt/RtSession)
+                          (cfg tc/TrainerCfg)
+                          (opt-cfg TrainerOptimCfg)
+                          (init-params (map str ten/Tensor))
+                          (train-loader DatasetLoader)
+                          (eval-loader (? DatasetLoader))
+                          (eval-batches i64)
+                          (loss-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e))
+                          (eval-loss-fn (? (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor !e)))
+                          (grad-hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor) !e)))
+                          (num-ckpt-shards i64)
+                          (resume-p bool)) -> (pair sym any) (!io !fs !fs-ro !net !try !e)
+    (let ((vc (tc/trainer-cfg-validate cfg)))
+      (cond
+        ((eq (car vc) 'err) vc)
+        ((or (not (loader-session-matches-p sess train-loader))
+             (and (not (null eval-loader)) (not (loader-session-matches-p sess eval-loader))))
+         (cons 'err "columnar loader belongs to another session"))
+        (t
+        (let* ((cdir (tc/trainercfg-ckpt-dir cfg))
+               (lat-path (sh/path-join cdir "latest"))
+               (can-resume (and resume-p
+                                (fx> (len cdir) 0)
+                                (or (sh/symlink-p lat-path) (sh/exists-p lat-path))))
+               (init-res
+                 (if can-resume
+                   (let ((lr (trainer-load-checkpoint! cdir)))
+                     (if (eq (car lr) 'err)
+                       lr
+                       (let* ((lc (cdr lr))
+                              (vr (check-ckpt-matches-model lc init-params)))
+                         (if (eq (car vr) 'err)
+                           vr
+                           (let ((sr (restore-state-from-ckpt! sess cfg lc)))
+                             (if (eq (car sr) 'err)
+                               sr
+                               (let ((sk (dataset-seek train-loader
+                                                          (loadedckpt-epoch lc)
+                                                          (loadedckpt-shard-idx lc)
+                                                          (loadedckpt-row-cursor lc))))
+                                 (if (eq (car sk) 'err)
+                                   (progn (trainer-free-state! sess (cdr sr)) sk)
+                                   (cons 'ok (cons (cdr sr) (cdr sk)))))))))))
+                   (let ((ir (trainer-init-state sess cfg init-params)))
+                     (if (eq (car ir) 'err)
+                       ir
+                       (cons 'ok (cons (cdr ir) train-loader)))))))
+          (if (eq (car init-res) 'err)
+            init-res
+            (let* ((st0 (car (cdr init-res)))
+                   (tl0 (cdr (cdr init-res)))
+                   (lres (if (null eval-loss-fn)
+                           (trainer-loop! sess cfg opt-cfg st0 tl0 eval-loader eval-batches
+                                          loss-fn loss-fn grad-hook num-ckpt-shards nil "")
+                           (trainer-loop! sess cfg opt-cfg st0 tl0 eval-loader eval-batches
+                                          loss-fn eval-loss-fn grad-hook num-ckpt-shards nil ""))))
+              (if (eq (car lres) 'err)
+                lres
+                (let* ((lvals (cdr lres))
+                       (st-end (at lvals 0))
+                       (metrics (at lvals 1))
+                       (stopped-p (at lvals 2))
+                       (ldir0 (at lvals 3))
+                       (fl (flush-pending-ckpt! st-end ldir0)))
+                  (if (eq (car fl) 'err)
+                    (progn (trainer-free-state! sess st-end) fl)
+                    (let* ((ldir1 (car (cdr fl)))
+                           (st-fl (cdr (cdr fl)))
+                           (dp (trainer-download-params! sess (trainerstate-params st-fl)))
+                           (do (trainer-download-opt-state! sess (trainerstate-opt-state st-fl)))
+                           (_fr (trainer-free-state! sess st-fl)))
+                      (cond
+                        ((eq (car dp) 'err) dp)
+                        ((eq (car do) 'err) do)
+                        (t
+                         (cons 'ok (make-trainrunresult (cdr dp) (cdr do)
+                                                        (trainerstate-scaler st-fl)
+                                                        (trainerstate-step st-fl)
+                                                        (trainerstate-epoch st-fl)
+                                                        (trainerstate-shard-idx st-fl)
+                                                        (trainerstate-row-cursor st-fl)
+                                                        metrics
+                                                        (trainerstate-best-eval-loss st-fl)
+                                                        stopped-p
+                                                        ldir1))))))))))))))))

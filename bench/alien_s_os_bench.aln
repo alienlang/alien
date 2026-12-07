@@ -4,9 +4,9 @@
 ;;; Pin the whole command with taskset on an idle physical core for comparable timings.
 ;;; Rerun in a different WORK after rebuilding, passing the first WORK as BASELINE_WORK.
 
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
 
 ;; Run a bounded subprocess and report its diagnostics on failure.
 (def- run ((argv (list str))) -> str (!fs-ro !exec !io)

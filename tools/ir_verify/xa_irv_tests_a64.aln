@@ -2312,18 +2312,18 @@
          (s-mod-file (xav-path-join td "a64_alien_s_os_mod.aln")))
     (cond
       ((not (and (xav-file-exists-p hp-path) (xav-file-exists-p os-path) (xav-file-exists-p s-path)
-                 (xav-file-exists-p "lib/exp/json_scan.aln") (xav-file-exists-p "lib/exp/json.aln")
-                 (xav-file-exists-p "lib/exp/str.aln") (xav-file-exists-p "lib/exp/os_sys.aln")
-                 (xav-file-exists-p "lib/exp/os_vfs.aln")))
+                 (xav-file-exists-p "lib/json_scan.aln") (xav-file-exists-p "lib/json.aln")
+                 (xav-file-exists-p "lib/str.aln") (xav-file-exists-p "lib/os_sys.aln")
+                 (xav-file-exists-p "lib/os_vfs.aln")))
        (values nil 0 0 nil "missing real AArch64 self-test source file"))
       (t
        ;; `--aln-file-arg` compiles one file without `--lib-dir`, so the bundle carries every module
-       ;; os_kernel imports (exp.json, exp.os_vfs) and their own imports, in dependency order.
-       (let* ((os-src (bytes-concat (list (read-file "lib/exp/json_scan.aln") "\n"
-                                          (read-file "lib/exp/json.aln") "\n"
-                                          (read-file "lib/exp/str.aln") "\n"
-                                          (read-file "lib/exp/os_sys.aln") "\n"
-                                          (read-file "lib/exp/os_vfs.aln") "\n"
+       ;; os_kernel imports (json, os_vfs) and their own imports, in dependency order.
+       (let* ((os-src (bytes-concat (list (read-file "lib/json_scan.aln") "\n"
+                                          (read-file "lib/json.aln") "\n"
+                                          (read-file "lib/str.aln") "\n"
+                                          (read-file "lib/os_sys.aln") "\n"
+                                          (read-file "lib/os_vfs.aln") "\n"
                                           (read-file os-path))))
               (_w1 (write-file os-bundle os-src))
               (s-parsed (parse-lisp (read-file s-path)))

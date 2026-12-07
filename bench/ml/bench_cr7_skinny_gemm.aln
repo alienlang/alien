@@ -8,13 +8,13 @@
 ;;; Each shape captures REPS=50 XFORM_GEMM launches into a CUDA Graph and times A/B/B/A replays
 ;;; (min-of-iters per launch), verifying max relative error <= 1e-5 before reporting speedup.
 
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.vision_core :as vc)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+(import vision_core :as vc)
 
 ;; One benchmark shape: M x K x N and transpose-B flag (t = NT, nil = NN).
 (struct Bshape (m i64) (k i64) (n i64) (tb bool))

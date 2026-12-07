@@ -1,0 +1,1687 @@
+;;; lib/datalog_eval.aln -- Indexed stratified semi-naive bottom-up fixpoint evaluator,
+;;; join-order planner, cache-line [a+1, b] FastBin2/FastBin3 equi-join kernels, and queries.
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
+
+(module datalog_eval
+  (import result :as r)
+  (import datalog_ast :as ast)
+  (import datalog_parse :as par)
+  (import datalog_arena :as ar)
+  (import datalog_agg :as agg)
+  (export dl-eval dl-eval-limits dl-eval-plan
+          dl-eval-naive dl-eval-naive-limits
+          dl-query dl-query-rel dl-rel-count dl-rel-tuples)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compiled join plan structures & index deduplication registry
+  ;; ---------------------------------------------------------------------------
+
+  ;; One step in a compiled multi-way join plan.
+  (struct JoinStep
+    (pred-id i64)
+    (arity i64)
+    (mode i64)
+    (idx-id i64)
+    (key-cols i32-vec)
+    (key-srcs i32-vec)
+    (chk-cols i32-vec)
+    (chk-srcs i32-vec)
+    (bind-cols i32-vec)
+    (bind-vars i32-vec)
+    (conds (vec agg/CCond))
+    (negs (vec agg/CNeg)))
+
+  ;; Specialized metadata for fast 2-way binary equi-join rules (0 filters/negs/consts).
+  (struct FastBin2
+    (p0 i64)
+    (mode0 i64)
+    (p1 i64)
+    (mode1 i64)
+    (idx1 i64)
+    (kcol0 i64)
+    (kcol1 i64)
+    (hpred i64)
+    (hsrc0 i64)
+    (hsrc1 i64))
+
+  ;; Specialized metadata for fast 3-way binary equi-join rules (e.g. Same-Generation, 3-hop paths).
+  (struct FastBin3
+    (p0 i64)
+    (mode0 i64)
+    (p1 i64)
+    (mode1 i64)
+    (idx1 i64)
+    (ksrc1 i64)
+    (kcol1 i64)
+    (p2 i64)
+    (mode2 i64)
+    (idx2 i64)
+    (ksrc2 i64)
+    (kcol2 i64)
+    (hpred i64)
+    (hsrc0 i64)
+    (hsrc1 i64))
+
+  ;; One compiled delta or base evaluation plan for a non-aggregation rule.
+  (struct DeltaPlan
+    (head-pred i64)
+    (head-srcs i32-vec)
+    (steps (vec JoinStep))
+    (init-conds (vec agg/CCond))
+    (init-negs (vec agg/CNeg))
+    (fast2 (? FastBin2))
+    (fast3 (? FastBin3)))
+
+  ;; Index registry accumulating unique (pred-id, key-cols) requests during compilation.
+  (struct IdxReg
+    (key-map (map str i64))
+    (specs (list (pair i64 i32-vec)))
+    (count i64))
+
+  ;; Builds canonical string key "pred:c0,c1,..." for index deduplication.
+  (def- idx-key-str-loop ((cols i32-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* (((sb1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (str (i32-vec-ref cols i)))))
+        (idx-key-str-loop cols (fx+ i 1) n sb2))))
+
+  ;; Registers (pid, cols) in IdxReg and returns (updated-reg . temp-id).
+  (def- reg-index ((reg IdxReg) (pid i64) (cols i32-vec)) -> (pair IdxReg i64)
+    (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new 24) (str pid)) 58))
+           (k (idx-key-str-loop cols 0 (i32-vec-len cols) sb0))
+           (km (idxreg-key-map reg)))
+      (if (has km k)
+        (cons reg (get km k))
+        (let ((id (idxreg-count reg)))
+          (cons (make-idxreg (put km k id) (cons (cons pid cols) (idxreg-specs reg)) (fx+ id 1))
+                id)))))
+
+  ;; Packs an i64 list into an i32-vec.
+  (def- list-to-i32-loop ((xs (list i64)) (i i64) (dst !i32-vec)) -> i32-vec
+    (if (null xs) dst (list-to-i32-loop (cdr xs) (fx+ i 1) (i32-vec-set dst i (car xs)))))
+
+  ;; Converts an i64 list to a flat i32-vec.
+  (def- list-to-i32 ((xs (list i64))) -> i32-vec
+    (list-to-i32-loop xs 0 (i32-vec-make (len xs) 0)))
+
+  ;; Counts how many columns of literal lt are bound (constants or variables in bound-vars).
+  (def- count-bound-cols ((args (vec ast/DlTerm)) (i i64) (n i64) (bvars (map i64 bool))
+                          (vmap (map str i64)) (bcol i64) (shared i64)) -> (pair i64 i64)
+    (if (fx>= i n)
+      (cons bcol shared)
+      (match (vec-ref args i)
+        ((ast/DlConst _) (count-bound-cols args (fx+ i 1) n bvars vmap (fx+ bcol 1) shared))
+        ((ast/DlVar vn)
+         (let ((vid (get-or vmap vn 0)))
+           (if (has bvars vid)
+             (count-bound-cols args (fx+ i 1) n bvars vmap (fx+ bcol 1) (fx+ shared 1))
+             (count-bound-cols args (fx+ i 1) n bvars vmap bcol shared)))))))
+
+  ;; Picks the next unplaced positive literal index with best join connectivity and selectivity.
+  (def- pick-next-lit ((pos (vec ast/DlLit)) (placed (map i64 bool)) (bvars (map i64 bool))
+                       (vmap (map str i64)) (i i64) (n i64) (best-idx i64) (best-score i64)) -> i64
+    (cond
+      ((fx>= i n) best-idx)
+      ((has placed i)
+       (pick-next-lit pos placed bvars vmap (fx+ i 1) n best-idx best-score))
+      (t
+       (let* ((args (ast/dllit-args (vec-ref pos i)))
+              (ar (vec-len args))
+              (bc (count-bound-cols args 0 ar bvars vmap 0 0))
+              (bcols (car bc))
+              (shared (cdr bc))
+              (score (fx+ (if (and (fx> ar 0) (fx= bcols ar)) 10000 0)
+                       (fx+ (fx* shared 1000) (fx* bcols 10)))))
+         (if (or (fx< best-idx 0) (fx> score best-score))
+           (pick-next-lit pos placed bvars vmap (fx+ i 1) n i score)
+           (pick-next-lit pos placed bvars vmap (fx+ i 1) n best-idx best-score))))))
+
+  ;; Marks all variables in literal args as bound in bvars.
+  (def- add-lit-bvars ((args (vec ast/DlTerm)) (i i64) (n i64) (vmap (map str i64))
+                       (bvars (map i64 bool))) -> (map i64 bool)
+    (if (fx>= i n)
+      bvars
+      (match (vec-ref args i)
+        ((ast/DlVar vn) (add-lit-bvars args (fx+ i 1) n vmap (put bvars (get-or vmap vn 0) t)))
+        (_ (add-lit-bvars args (fx+ i 1) n vmap bvars)))))
+
+  ;; Computes greedy connected join order of positive literal indices.
+  (def- plan-order-loop ((pos (vec ast/DlLit)) (k i64) (n i64) (placed (map i64 bool))
+                         (bvars (map i64 bool)) (vmap (map str i64)) (acc (list i64))) -> (list i64)
+    (if (fx>= k n)
+      (reverse acc)
+      (let* ((pick (pick-next-lit pos placed bvars vmap 0 n -1 -1))
+             (args (ast/dllit-args (vec-ref pos pick)))
+             (nbvars (add-lit-bvars args 0 (vec-len args) vmap bvars)))
+        (plan-order-loop pos (fx+ k 1) n (put placed pick t) nbvars vmap (cons pick acc)))))
+
+  ;; True iff a term source is ready under bvars (constants are always ready).
+  (def- src-ready? ((src i64) (bvars (map i64 bool))) -> bool
+    (or (fx< src 0) (has bvars src)))
+
+  ;; True iff all sources in i32-vec srcs are ready under bvars.
+  (def- all-srcs-ready? ((srcs i32-vec) (i i64) (n i64) (bvars (map i64 bool))) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (src-ready? (i32-vec-ref srcs i) bvars)) nil)
+      (t (all-srcs-ready? srcs (fx+ i 1) n bvars))))
+
+  ;; Partitions pending CConds into (ready-now . remaining).
+  (def- partition-conds ((cs (list agg/CCond)) (bvars (map i64 bool))
+                         (rdy (list agg/CCond)) (rem (list agg/CCond))) -> (pair (vec agg/CCond) (list agg/CCond))
+    (if (null cs)
+      (cons (apply vec (reverse rdy)) (reverse rem))
+      (let ((c (car cs)))
+        (if (and (src-ready? (agg/ccond-lhs c) bvars) (src-ready? (agg/ccond-rhs c) bvars))
+          (partition-conds (cdr cs) bvars (cons c rdy) rem)
+          (partition-conds (cdr cs) bvars rdy (cons c rem))))))
+
+  ;; Partitions pending CNegs into (ready-now . remaining).
+  (def- partition-negs ((ns (list agg/CNeg)) (bvars (map i64 bool))
+                        (rdy (list agg/CNeg)) (rem (list agg/CNeg))) -> (pair (vec agg/CNeg) (list agg/CNeg))
+    (if (null ns)
+      (cons (apply vec (reverse rdy)) (reverse rem))
+      (let ((ng (car ns)))
+        (if (all-srcs-ready? (agg/cneg-srcs ng) 0 (i32-vec-len (agg/cneg-srcs ng)) bvars)
+          (partition-negs (cdr ns) bvars (cons ng rdy) rem)
+          (partition-negs (cdr ns) bvars rdy (cons ng rem))))))
+
+  ;; Classifies columns of one literal at step-k into key/chk/bind vectors and updates bvars.
+  (struct ColSplit
+    (kcols (list i64))
+    (ksrcs (list i64))
+    (ccols (list i64))
+    (csrcs (list i64))
+    (bcols (list i64))
+    (bvars-out (list i64))
+    (bset (map i64 bool)))
+
+  ;; Walks columns 0..ar-1 of literal args classifying bound-before-step vs newly-bound vs intra-lit repeats.
+  (def- split-lit-cols ((args (vec ast/DlTerm)) (i i64) (ar i64) (allow-idx bool)
+                        (prev-bvars (map i64 bool)) (cur-bvars (map i64 bool))
+                        (vmap (map str i64)) (tab ast/DlInterner)
+                        (kc (list i64)) (ks (list i64))
+                        (cc (list i64)) (cs (list i64))
+                        (bc (list i64)) (bv (list i64))) -> ColSplit
+    (if (fx>= i ar)
+      (make-colsplit (reverse kc) (reverse ks) (reverse cc) (reverse cs)
+                     (reverse bc) (reverse bv) cur-bvars)
+      (let ((src (agg/encode-term (vec-ref args i) vmap tab)))
+        (cond
+          ((and allow-idx (or (fx< src 0) (has prev-bvars src)))
+           (split-lit-cols args (fx+ i 1) ar allow-idx prev-bvars cur-bvars vmap tab
+             (cons i kc) (cons src ks) cc cs bc bv))
+          ((or (fx< src 0) (has cur-bvars src))
+           (split-lit-cols args (fx+ i 1) ar allow-idx prev-bvars cur-bvars vmap tab
+             kc ks (cons i cc) (cons src cs) bc bv))
+          (t
+           (split-lit-cols args (fx+ i 1) ar allow-idx prev-bvars (put cur-bvars src t) vmap tab
+             kc ks cc cs (cons i bc) (cons src bv)))))))
+
+  ;; Compiles ordered literal indices into JoinSteps, pushing down filters/negations and registering indexes.
+  (def- build-steps ((order (list i64)) (pos (vec ast/DlLit)) (delta-orig i64) (rec-set (map i64 bool))
+                     (pmap (map str i64)) (vmap (map str i64)) (tab ast/DlInterner)
+                     (bvars (map i64 bool)) (pend-c (list agg/CCond)) (pend-n (list agg/CNeg))
+                     (ireg IdxReg) (acc (list JoinStep))) -> (pair (vec JoinStep) IdxReg)
+    (if (null order)
+      (cons (apply vec (reverse acc)) ireg)
+      (let* ((orig-idx (car order))
+             (lt (vec-ref pos orig-idx))
+             (pid (get pmap (ast/dllit-pred lt)))
+             (args (ast/dllit-args lt))
+             (ar (vec-len args))
+             (mode (cond
+                     ((fx= orig-idx delta-orig) 1)
+                     ((and (fx>= delta-orig 0) (fx< orig-idx delta-orig) (has rec-set pid)) 2)
+                     (t 0)))
+             (allow-idx (and (fx> ar 0) (not (fx= mode 1))))
+             (cs (split-lit-cols args 0 ar allow-idx bvars bvars vmap tab nil nil nil nil nil nil))
+             (klen (len (colsplit-kcols cs)))
+             (kcols-v (list-to-i32 (colsplit-kcols cs)))
+             (ksrcs-v (list-to-i32 (colsplit-ksrcs cs)))
+             ;; Use idx=-2 (direct primary hash probe) only on non-recursive frozen predicates!
+             (ipr (cond
+                    ((and allow-idx (fx= klen ar) (not (has rec-set pid))) (cons ireg -2))
+                    ((and allow-idx (fx> klen 0)) (reg-index ireg pid kcols-v))
+                    (t (cons ireg -1))))
+             (nbvars (colsplit-bset cs))
+             (cpart (partition-conds pend-c nbvars nil nil))
+             (npart (partition-negs pend-n nbvars nil nil))
+             (st (make-joinstep pid ar mode (cdr ipr) kcols-v ksrcs-v
+                   (list-to-i32 (colsplit-ccols cs)) (list-to-i32 (colsplit-csrcs cs))
+                   (list-to-i32 (colsplit-bcols cs)) (list-to-i32 (colsplit-bvars-out cs))
+                   (car cpart) (car npart))))
+        (build-steps (cdr order) pos delta-orig rec-set pmap vmap tab nbvars
+          (cdr cpart) (cdr npart) (car ipr) (cons st acc)))))
+
+  ;; True iff a JoinStep is a clean binary indexed 1-col lookup with 0 filters/negs/chk-cols and 1 new var.
+  (def- clean-bin-idx-step? ((s JoinStep)) -> bool
+    (and (fx= (joinstep-arity s) 2)
+         (fx>= (joinstep-idx-id s) 0)
+         (fx= (i32-vec-len (joinstep-key-cols s)) 1)
+         (fx= (i32-vec-len (joinstep-chk-cols s)) 0)
+         (fx= (i32-vec-len (joinstep-bind-cols s)) 1)
+         (fx= (vec-len (joinstep-conds s)) 0)
+         (fx= (vec-len (joinstep-negs s)) 0)))
+
+  ;; True iff a JoinStep is a clean binary scan step binding 2 distinct vars with 0 filters/negs/chk-cols.
+  (def- clean-bin-scan-step? ((s JoinStep)) -> bool
+    (and (fx= (joinstep-arity s) 2)
+         (fx= (joinstep-idx-id s) -1)
+         (fx= (i32-vec-len (joinstep-chk-cols s)) 0)
+         (fx= (i32-vec-len (joinstep-bind-cols s)) 2)
+         (fx= (vec-len (joinstep-conds s)) 0)
+         (fx= (vec-len (joinstep-negs s)) 0)))
+
+  ;; Detects if a compiled DeltaPlan qualifies for the zero-env 2-way binary equi-join fast path.
+  (def- detect-fast-bin2 ((hpred i64) (hsrcs i32-vec) (steps (vec JoinStep))
+                          (ic (vec agg/CCond)) (in (vec agg/CNeg))) -> (? FastBin2)
+    (if (or (not (fx= (i32-vec-len hsrcs) 2))
+            (not (fx= (vec-len steps) 2))
+            (fx> (vec-len ic) 0)
+            (fx> (vec-len in) 0))
+      nil
+      (let ((s0 (vec-ref steps 0))
+            (s1 (vec-ref steps 1)))
+        (if (or (not (clean-bin-scan-step? s0)) (not (clean-bin-idx-step? s1)))
+          nil
+          (let* ((v0 (i32-vec-ref (joinstep-bind-vars s0) 0))
+                 (v1 (i32-vec-ref (joinstep-bind-vars s0) 1))
+                 (ksrc (i32-vec-ref (joinstep-key-srcs s1) 0))
+                 (v2 (i32-vec-ref (joinstep-bind-vars s1) 0))
+                 (kcol0
+                   (cond
+                     ((fx= ksrc v0) 0)
+                     ((fx= ksrc v1) 1)
+                     (t -1)))
+                 (kcol1 (i32-vec-ref (joinstep-key-cols s1) 0))
+                 (ha (i32-vec-ref hsrcs 0))
+                 (hb (i32-vec-ref hsrcs 1))
+                 (hs0 (cond ((fx= ha v0) 0) ((fx= ha v1) 1) ((fx= ha v2) 2) (t -1)))
+                 (hs1 (cond ((fx= hb v0) 0) ((fx= hb v1) 1) ((fx= hb v2) 2) (t -1))))
+            (if (or (fx< kcol0 0) (fx< hs0 0) (fx< hs1 0))
+              nil
+              (make-fastbin2 (joinstep-pred-id s0) (joinstep-mode s0)
+                             (joinstep-pred-id s1) (joinstep-mode s1)
+                             (joinstep-idx-id s1) kcol0 kcol1 hpred hs0 hs1)))))))
+
+  ;; Detects if a compiled DeltaPlan qualifies for the zero-env 3-way binary equi-join fast path (e.g. SG).
+  (def- detect-fast-bin3 ((hpred i64) (hsrcs i32-vec) (steps (vec JoinStep))
+                          (ic (vec agg/CCond)) (in (vec agg/CNeg))) -> (? FastBin3)
+    (if (or (not (fx= (i32-vec-len hsrcs) 2))
+            (not (fx= (vec-len steps) 3))
+            (fx> (vec-len ic) 0)
+            (fx> (vec-len in) 0))
+      nil
+      (let ((s0 (vec-ref steps 0)) (s1 (vec-ref steps 1)) (s2 (vec-ref steps 2)))
+        (if (or (not (clean-bin-scan-step? s0))
+                (not (clean-bin-idx-step? s1))
+                (not (clean-bin-idx-step? s2)))
+          nil
+          (let* ((v0 (i32-vec-ref (joinstep-bind-vars s0) 0))
+                 (v1 (i32-vec-ref (joinstep-bind-vars s0) 1))
+                 (v2 (i32-vec-ref (joinstep-bind-vars s1) 0))
+                 (v3 (i32-vec-ref (joinstep-bind-vars s2) 0))
+                 (ks1-raw (i32-vec-ref (joinstep-key-srcs s1) 0))
+                 (ks2-raw (i32-vec-ref (joinstep-key-srcs s2) 0))
+                 (ks1 (cond ((fx= ks1-raw v0) 0) ((fx= ks1-raw v1) 1) (t -1)))
+                 (ks2 (cond ((fx= ks2-raw v0) 0) ((fx= ks2-raw v1) 1) ((fx= ks2-raw v2) 2) (t -1)))
+                 (ha (i32-vec-ref hsrcs 0))
+                 (hb (i32-vec-ref hsrcs 1))
+                 (hs0 (cond ((fx= ha v0) 0) ((fx= ha v1) 1) ((fx= ha v2) 2) ((fx= ha v3) 3) (t -1)))
+                 (hs1 (cond ((fx= hb v0) 0) ((fx= hb v1) 1) ((fx= hb v2) 2) ((fx= hb v3) 3) (t -1))))
+            (if (or (fx< ks1 0) (fx< ks2 0) (fx< hs0 0) (fx< hs1 0))
+              nil
+              (make-fastbin3 (joinstep-pred-id s0) (joinstep-mode s0)
+                             (joinstep-pred-id s1) (joinstep-mode s1) (joinstep-idx-id s1)
+                             ks1 (i32-vec-ref (joinstep-key-cols s1) 0)
+                             (joinstep-pred-id s2) (joinstep-mode s2) (joinstep-idx-id s2)
+                             ks2 (i32-vec-ref (joinstep-key-cols s2) 0)
+                             hpred hs0 hs1)))))))
+
+  ;; Compiles one DeltaPlan for rule rl with designated delta positive-literal index delta-orig (-1 for base/non-rec).
+  (def- compile-one-delta ((rl ast/DlRule) (delta-orig i64) (rec-set (map i64 bool))
+                           (pmap (map str i64)) (tab ast/DlInterner) (ireg IdxReg)) -> (pair DeltaPlan IdxReg)
+    (let* ((body (ast/dlrule-body rl))
+           (sp (agg/split-body body 0 (vec-len body) nil nil))
+           (pos (car sp))
+           (negs (cdr sp))
+           (npos (vec-len pos))
+           (vm (agg/num-body-vars body 0 (vec-len body) (agg/make-varmap (map) 0)))
+           (vmap (agg/varmap-vmap vm))
+           (conds-list (agg/encode-conds (ast/dlrule-conds rl) 0 (vec-len (ast/dlrule-conds rl)) vmap tab nil))
+           (negs-list (agg/encode-negs negs 0 (vec-len negs) pmap vmap tab nil))
+           (ic-part (partition-conds conds-list (map) nil nil))
+           (in-part (partition-negs negs-list (map) nil nil))
+           (order
+             (cond
+               ((fx= npos 0) nil)
+               ((fx>= delta-orig 0)
+                (let* ((dargs (ast/dllit-args (vec-ref pos delta-orig)))
+                       (bv0 (add-lit-bvars dargs 0 (vec-len dargs) vmap (map))))
+                  (cons delta-orig
+                    (plan-order-loop pos 1 npos (put (map) delta-orig t) bv0 vmap nil))))
+               (t (plan-order-loop pos 0 npos (map) (map) vmap nil))))
+           (st-res (build-steps order pos delta-orig rec-set pmap vmap tab (map)
+                     (cdr ic-part) (cdr in-part) ireg nil))
+           (hpred (get pmap (ast/dlrule-head-pred rl)))
+           (hargs (ast/dlrule-head-args rl))
+           (har (vec-len hargs))
+           ((hs0 !i32-vec) (i32-vec-make har 0))
+           (hsrcs (agg/encode-head-srcs hargs 0 har vmap tab hs0))
+           (fb2 (detect-fast-bin2 hpred hsrcs (car st-res) (car ic-part) (car in-part)))
+           (fb3 (if (null fb2) (detect-fast-bin3 hpred hsrcs (car st-res) (car ic-part) (car in-part)) nil)))
+      (cons (make-deltaplan hpred hsrcs (car st-res) (car ic-part) (car in-part) fb2 fb3)
+            (cdr st-res))))
+
+  ;; Collects indices of positive body literals belonging to rec-set.
+  (def- find-rec-pos-lits ((pos (vec ast/DlLit)) (i i64) (n i64) (pmap (map str i64))
+                           (rec-set (map i64 bool)) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((pid (get pmap (ast/dllit-pred (vec-ref pos i)))))
+        (find-rec-pos-lits pos (fx+ i 1) n pmap rec-set (if (has rec-set pid) (cons i acc) acc)))))
+
+  ;; Compiles all DeltaPlans for one recursive rule (one per recursive positive body literal).
+  (def- compile-rec-deltas ((rl ast/DlRule) (ridxs (list i64)) (rec-set (map i64 bool))
+                            (pmap (map str i64)) (tab ast/DlInterner)
+                            (ireg IdxReg) (acc (list DeltaPlan))) -> (pair (list DeltaPlan) IdxReg)
+    (if (null ridxs)
+      (cons acc ireg)
+      (let ((pr (compile-one-delta rl (car ridxs) rec-set pmap tab ireg)))
+        (compile-rec-deltas rl (cdr ridxs) rec-set pmap tab (cdr pr) (cons (car pr) acc)))))
+
+  ;; Compiled stratum holding base rules, recursive delta plans, and aggregation rules.
+  (struct CompiledStratum
+    (preds (vec i64))
+    (recursive bool)
+    (base-plans (vec DeltaPlan))
+    (delta-plans (vec DeltaPlan))
+    (agg-rules (vec ast/DlRule)))
+
+  ;; Compiles all rules belonging to one stratum, separating base, recursive delta, and agg rules.
+  (def- compile-stratum-rules ((ridxs (vec i64)) (i i64) (n i64) (rules (vec ast/DlRule))
+                               (rec bool) (rec-set (map i64 bool)) (pmap (map str i64))
+                               (tab ast/DlInterner) (ireg IdxReg)
+                               (base (list DeltaPlan)) (deltas (list DeltaPlan)) (aggs (list ast/DlRule)))
+    -> (pair CompiledStratum IdxReg)
+    (if (fx>= i n)
+      (cons (make-compiledstratum (vec) rec (apply vec (reverse base))
+              (apply vec (reverse deltas)) (apply vec (reverse aggs)))
+            ireg)
+      (let ((rl (vec-ref rules (vec-ref ridxs i))))
+        (cond
+          ((par/rule-has-agg? rl)
+           (compile-stratum-rules ridxs (fx+ i 1) n rules rec rec-set pmap tab ireg
+             base deltas (cons rl aggs)))
+          ((not rec)
+           (let ((pr (compile-one-delta rl -1 (map) pmap tab ireg)))
+             (compile-stratum-rules ridxs (fx+ i 1) n rules rec rec-set pmap tab (cdr pr)
+               (cons (car pr) base) deltas aggs)))
+          (t
+           (let* ((body (ast/dlrule-body rl))
+                  (pos (car (agg/split-body body 0 (vec-len body) nil nil)))
+                  (rpos (find-rec-pos-lits pos 0 (vec-len pos) pmap rec-set nil)))
+             (if (null rpos)
+               (let ((pr (compile-one-delta rl -1 (map) pmap tab ireg)))
+                 (compile-stratum-rules ridxs (fx+ i 1) n rules rec rec-set pmap tab (cdr pr)
+                   (cons (car pr) base) deltas aggs))
+               (let ((dpr (compile-rec-deltas rl rpos rec-set pmap tab ireg deltas)))
+                 (compile-stratum-rules ridxs (fx+ i 1) n rules rec rec-set pmap tab (cdr dpr)
+                   base (car dpr) aggs)))))))))
+
+  ;; Builds membership map for predicate IDs in a stratum.
+  (def- vec-to-id-set ((v (vec i64)) (i i64) (n i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= i n) acc (vec-to-id-set v (fx+ i 1) n (put acc (vec-ref v i) t))))
+
+  ;; Compiles all strata and gathers all unique index specs.
+  (def- compile-all-strata ((strata (vec ast/DlStratum)) (i i64) (n i64) (rules (vec ast/DlRule))
+                            (pmap (map str i64)) (tab ast/DlInterner) (ireg IdxReg)
+                            (acc (list CompiledStratum))) -> (pair (vec CompiledStratum) IdxReg)
+    (if (fx>= i n)
+      (cons (apply vec (reverse acc)) ireg)
+      (let* ((st (vec-ref strata i))
+             (ps (ast/dlstratum-preds st))
+             (rset (vec-to-id-set ps 0 (vec-len ps) (map)))
+             (ridxs (ast/dlstratum-rule-idxs st))
+             (cpr (compile-stratum-rules ridxs 0 (vec-len ridxs) rules
+                    (ast/dlstratum-recursive st) rset pmap tab ireg nil nil nil))
+             (cs (compiledstratum-with-preds (car cpr) ps)))
+        (compile-all-strata strata (fx+ i 1) n rules pmap tab (cdr cpr) (cons cs acc)))))
+
+  ;; Groups index specs consecutively by pred-id and builds temp-id -> final-id remapping.
+  (def- collect-pred-specs ((specs (list (pair i64 i32-vec))) (orig-id i64) (target-pid i64)
+                            (out-id i64) (remap (map i64 i64)) (acc (list (pair i64 i32-vec))))
+    -> (tuple (list (pair i64 i32-vec)) (map i64 i64) i64)
+    (if (null specs)
+      (vec acc remap out-id)
+      (let ((sp (car specs)))
+        (if (fx= (car sp) target-pid)
+          (collect-pred-specs (cdr specs) (fx+ orig-id 1) target-pid (fx+ out-id 1)
+            (put remap orig-id out-id) (cons sp acc))
+          (collect-pred-specs (cdr specs) (fx+ orig-id 1) target-pid out-id remap acc)))))
+
+  ;; Iterates predicates 0..np-1 to produce pred-grouped index specs and old->new index ID map.
+  (def- group-idx-specs ((rev-specs (list (pair i64 i32-vec))) (p i64) (np i64) (out-id i64)
+                         (remap (map i64 i64)) (acc (list (pair i64 i32-vec))))
+    -> (pair (vec (pair i64 i32-vec)) (map i64 i64))
+    (if (fx>= p np)
+      (cons (apply vec (reverse acc)) remap)
+      (let ((res (collect-pred-specs rev-specs 0 p out-id remap acc)))
+        (group-idx-specs rev-specs (fx+ p 1) np (vec-ref res 2) (vec-ref res 1) (vec-ref res 0)))))
+
+  ;; Remaps index IDs inside a JoinStep vector.
+  (def- remap-steps ((steps (vec JoinStep)) (i i64) (n i64) (rm (map i64 i64))
+                     (dst (!vec JoinStep))) -> (vec JoinStep)
+    (if (fx>= i n)
+      dst
+      (let* ((s (vec-ref steps i))
+             (ix (joinstep-idx-id s))
+             (ns (if (fx>= ix 0) (joinstep-with-idx-id s (get-or rm ix ix)) s)))
+        (remap-steps steps (fx+ i 1) n rm (vec-set dst i ns)))))
+
+  ;; Remaps index IDs inside a DeltaPlan vector.
+  (def- remap-plans ((plans (vec DeltaPlan)) (i i64) (n i64) (rm (map i64 i64))
+                     (dst (!vec DeltaPlan))) -> (vec DeltaPlan)
+    (if (fx>= i n)
+      dst
+      (let* ((pl (vec-ref plans i))
+             (st (deltaplan-steps pl))
+             (dummy-st (make-joinstep 0 0 0 -1 (i32-vec-make 0 0) (i32-vec-make 0 0)
+                         (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)
+                         (i32-vec-make 0 0) (vec) (vec)))
+             ((st0 (!vec JoinStep)) (vec-make (vec-len st) (if (fx> (vec-len st) 0) (vec-ref st 0) dummy-st)))
+             (nst (remap-steps st 0 (vec-len st) rm st0))
+             (fb2 (deltaplan-fast2 pl))
+             (nfb2 (if (null fb2) nil
+                     (fastbin2-with-idx1 fb2 (get-or rm (fastbin2-idx1 fb2) (fastbin2-idx1 fb2)))))
+             (fb3 (deltaplan-fast3 pl))
+             (nfb3 (if (null fb3) nil
+                     (fastbin3-with-idx2
+                       (fastbin3-with-idx1 fb3 (get-or rm (fastbin3-idx1 fb3) (fastbin3-idx1 fb3)))
+                       (get-or rm (fastbin3-idx2 fb3) (fastbin3-idx2 fb3)))))
+             (npl (deltaplan-with-fast3 (deltaplan-with-fast2 (deltaplan-with-steps pl nst) nfb2) nfb3)))
+        (remap-plans plans (fx+ i 1) n rm (vec-set dst i npl)))))
+
+  ;; Remaps index IDs inside all CompiledStrata.
+  (def- remap-strata ((cs (vec CompiledStratum)) (i i64) (n i64) (rm (map i64 i64))
+                      (dst (!vec CompiledStratum))) -> (vec CompiledStratum)
+    (if (fx>= i n)
+      dst
+      (let* ((s (vec-ref cs i))
+             (bp (compiledstratum-base-plans s))
+             (dp (compiledstratum-delta-plans s))
+             (dummy (make-deltaplan 0 (i32-vec-make 0 0) (vec) (vec) (vec) nil nil))
+             ((bp0 (!vec DeltaPlan)) (vec-make (vec-len bp) dummy))
+             ((dp0 (!vec DeltaPlan)) (vec-make (vec-len dp) dummy))
+             (ns (compiledstratum-with-delta-plans
+                   (compiledstratum-with-base-plans s (remap-plans bp 0 (vec-len bp) rm bp0))
+                   (remap-plans dp 0 (vec-len dp) rm dp0))))
+        (remap-strata cs (fx+ i 1) n rm (vec-set dst i ns)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Runtime join execution kernels (Cache-line [a+1, b] FastBin2 & FastBin3 + General)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolves term source (>=0 var slot in m[64..], <0 constant -1-id) from arena m.
+  (defmacro eval-src (m src)
+    `(let ((es--s ,src))
+       (if (fx>= es--s 0) (i32-vec-ref ,m (fx+ 64 es--s)) (fx- -1 es--s))))
+
+  ;; Evaluates comparison filters cvec[i..n) against current var-env in m; writes 1/0 to m[h-ret].
+  (def- check-conds! ((m !i32-vec) (cvec (vec agg/CCond)) (i i64) (n i64) (vt agg/ValTable)) -> !i32-vec
+    (if (fx>= i n)
+      (i32-vec-set m (ar/h-ret) 1)
+      (let* ((c (vec-ref cvec i))
+             (op (agg/ccond-op c))
+             (a (eval-src m (agg/ccond-lhs c)))
+             (b (eval-src m (agg/ccond-rhs c))))
+        (cond
+          ((fx= op 0)
+           (if (fx= a b) (check-conds! m cvec (fx+ i 1) n vt) (i32-vec-set m (ar/h-ret) 0)))
+          ((fx= op 1)
+           (if (not (fx= a b)) (check-conds! m cvec (fx+ i 1) n vt) (i32-vec-set m (ar/h-ret) 0)))
+          (t
+           (let (((m1 !i32-vec) (agg/eval-cmp-m! m op vt a b)))
+             (if (fx= (i32-vec-ref m1 (ar/h-ret)) 1)
+               (check-conds! m1 cvec (fx+ i 1) n vt)
+               m1)))))))
+
+  ;; Materializes srcs[0..ar) into scratch m[dst-off..dst-off+ar).
+  (def- write-srcs! ((m !i32-vec) (srcs i32-vec) (i i64) (ar i64) (dst-off i64)) -> !i32-vec
+    (if (fx>= i ar)
+      m
+      (let ((v (eval-src m (i32-vec-ref srcs i))))
+        (write-srcs! (i32-vec-set m (fx+ dst-off i) v) srcs (fx+ i 1) ar dst-off))))
+
+  ;; Evaluates negated literals nvec[i..n) against Full relations in m; writes 1 (all absent) or 0 to m[h-ret].
+  (def- check-negs! ((m !i32-vec) (nvec (vec agg/CNeg)) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      (i32-vec-set m (ar/h-ret) 1)
+      (let* ((ng (vec-ref nvec i))
+             (srcs (agg/cneg-srcs ng))
+             (ar (i32-vec-len srcs))
+             ((m2 !i32-vec)
+              (cond
+                ((fx= ar 1)
+                 (let ((v0 (eval-src m (i32-vec-ref srcs 0))))
+                   (ar/rel-contains-1! m (agg/cneg-pred-id ng) v0)))
+                ((fx= ar 2)
+                 (let ((v0 (eval-src m (i32-vec-ref srcs 0)))
+                       (v1 (eval-src m (i32-vec-ref srcs 1))))
+                   (ar/rel-contains-2! m (agg/cneg-pred-id ng) v0 v1)))
+                (t
+                 (let (((m1 !i32-vec) (write-srcs! m srcs 0 ar 448)))
+                   (ar/rel-contains-buf! m1 (agg/cneg-pred-id ng) 448))))))
+        (if (fx= (i32-vec-ref m2 (ar/h-ret)) 1)
+          (i32-vec-set m2 (ar/h-ret) 0)
+          (check-negs! m2 nvec (fx+ i 1) n)))))
+
+  ;; Checks both conds and negs; sets m[h-ret]=1 iff all pass.
+  (def- check-filters! ((m !i32-vec) (cs (vec agg/CCond)) (ns (vec agg/CNeg)) (vt agg/ValTable)) -> !i32-vec
+    (let* ((nc (vec-len cs))
+           (nn (vec-len ns)))
+      (cond
+        ((and (fx= nc 0) (fx= nn 0)) (i32-vec-set m (ar/h-ret) 1))
+        ((fx= nc 0) (check-negs! m ns 0 nn))
+        (t
+         (let* (((m1 !i32-vec) (check-conds! m cs 0 nc vt)))
+           (if (or (fx= (i32-vec-ref m1 (ar/h-ret)) 0) (fx= nn 0))
+             m1
+             (check-negs! m1 ns 0 nn)))))))
+
+  ;; Inline 3-slot cache-line [a+1, b] hit-or-insert macro using precomputed hash-expr.
+  ;; Precondition: m[ar/h-ret] == 0. On hits, returns m with ZERO writes!
+  ;; Only the rare slow resize path sets m[ar/h-ret] == 1 so callers reload h-ht/h-mask/tups and reset h-ret=0.
+  (defmacro ht2-probe-or-ins! (m hpred hd h-ht h-mask a a1 b hash-expr)
+    `(if (fx< ,h-ht 0)
+       (ar/rel-insert-full-2 ,m ,hpred ,a ,b)
+       (let* ((hi--s0 (fxand ,hash-expr ,h-mask))
+              (hi--p0 (fx+ ,h-ht (fxshl hi--s0 1)))
+              (hi--k0 (i32-vec-ref ,m hi--p0)))
+         (cond
+           ((fx= hi--k0 0)
+            (let* ((hi--cnt (i32-vec-ref ,m (fx+ ,hd 1)))
+                   (hi--ncnt (fx+ hi--cnt 1))
+                   (hi--ord (i32-vec-ref ,m (fx+ ,hd 2)))
+                   (hi--tot (i32-vec-ref ,m (ar/h-tot))))
+              (if (and (fx< (fxshl hi--ncnt 1) (fxshl 1 hi--ord))
+                       (fx< (fxshl hi--ncnt 1) (fx+ ,h-mask 1))
+                       (fx< hi--tot (i32-vec-ref ,m (ar/h-mtup))))
+                (let* ((hi--dst (fx+ (i32-vec-ref ,m (fx+ ,hd 3)) (fxshl hi--cnt 1)))
+                       ((hi--m1 !i32-vec) (i32-vec-set ,m hi--dst ,a))
+                       ((hi--m2 !i32-vec) (i32-vec-set hi--m1 (fx+ hi--dst 1) ,b))
+                       ((hi--m3 !i32-vec) (i32-vec-set hi--m2 hi--p0 ,a1))
+                       ((hi--m4 !i32-vec) (i32-vec-set hi--m3 (fx+ hi--p0 1) ,b))
+                       ((hi--m5 !i32-vec) (i32-vec-set hi--m4 (fx+ ,hd 1) hi--ncnt)))
+                  (i32-vec-set hi--m5 (ar/h-tot) (fx+ hi--tot 1)))
+                (ar/rel-insert-full-2 ,m ,hpred ,a ,b))))
+           ((and (fx= hi--k0 ,a1) (fx= (i32-vec-ref ,m (fx+ hi--p0 1)) ,b))
+            ,m)
+           (t
+            (let* ((hi--s1 (fxand (fx+ hi--s0 1) ,h-mask))
+                   (hi--p1 (fx+ ,h-ht (fxshl hi--s1 1)))
+                   (hi--k1 (i32-vec-ref ,m hi--p1)))
+              (cond
+                ((fx= hi--k1 0)
+                 (let* ((hi--cnt (i32-vec-ref ,m (fx+ ,hd 1)))
+                        (hi--ncnt (fx+ hi--cnt 1))
+                        (hi--ord (i32-vec-ref ,m (fx+ ,hd 2)))
+                        (hi--tot (i32-vec-ref ,m (ar/h-tot))))
+                   (if (and (fx< (fxshl hi--ncnt 1) (fxshl 1 hi--ord))
+                            (fx< (fxshl hi--ncnt 1) (fx+ ,h-mask 1))
+                            (fx< hi--tot (i32-vec-ref ,m (ar/h-mtup))))
+                     (let* ((hi--dst (fx+ (i32-vec-ref ,m (fx+ ,hd 3)) (fxshl hi--cnt 1)))
+                            ((hi--m1 !i32-vec) (i32-vec-set ,m hi--dst ,a))
+                            ((hi--m2 !i32-vec) (i32-vec-set hi--m1 (fx+ hi--dst 1) ,b))
+                            ((hi--m3 !i32-vec) (i32-vec-set hi--m2 hi--p1 ,a1))
+                            ((hi--m4 !i32-vec) (i32-vec-set hi--m3 (fx+ hi--p1 1) ,b))
+                            ((hi--m5 !i32-vec) (i32-vec-set hi--m4 (fx+ ,hd 1) hi--ncnt)))
+                       (i32-vec-set hi--m5 (ar/h-tot) (fx+ hi--tot 1)))
+                     (ar/rel-insert-full-2 ,m ,hpred ,a ,b))))
+                ((and (fx= hi--k1 ,a1) (fx= (i32-vec-ref ,m (fx+ hi--p1 1)) ,b))
+                 ,m)
+                (t
+                 (let* ((hi--s2 (fxand (fx+ hi--s1 1) ,h-mask))
+                        (hi--p2 (fx+ ,h-ht (fxshl hi--s2 1)))
+                        (hi--k2 (i32-vec-ref ,m hi--p2)))
+                   (if (and (fx= hi--k2 ,a1) (fx= (i32-vec-ref ,m (fx+ hi--p2 1)) ,b))
+                     ,m
+                     (ar/rel-insert-full-2 ,m ,hpred ,a ,b)))))))))))
+
+  ;; Cold invariant metadata for FastBin2 inner bucket loops (keeps hot inner loop params compact!).
+  (struct Bin2Ctx (max-row i64) (hpred i64) (hd i64) (d1 i64) (same1 bool) (kcol1 i64))
+
+  ;; Cold inline-or-grow binary tuple insert at verified empty slot p (called only on ~5-10% new inserts!).
+  ;; Leaves m[h-ret] == 0 on fast in-place insert (no resize); delegates to ar/rel-insert-full-2 on resize/limit.
+  (def- ht2-ins-at! ((m !i32-vec) (hd i64) (hpred i64) (h-mask i64) (p i64)
+                     (a i64) (a1 i64) (b i64)) -> !i32-vec
+    (let* ((cnt (i32-vec-ref m (fx+ hd 1)))
+           (ncnt (fx+ cnt 1))
+           (ord (i32-vec-ref m (fx+ hd 2)))
+           (tot (i32-vec-ref m (ar/h-tot))))
+      (if (and (fx< (fxshl ncnt 1) (fxshl 1 ord))
+               (fx< (fxshl ncnt 1) (fx+ h-mask 1))
+               (fx< tot (i32-vec-ref m (ar/h-mtup))))
+        (let* ((dst (fx+ (i32-vec-ref m (fx+ hd 3)) (fxshl cnt 1)))
+               ((m1 !i32-vec) (i32-vec-set m dst a))
+               ((m2 !i32-vec) (i32-vec-set m1 (fx+ dst 1) b))
+               ((m3 !i32-vec) (i32-vec-set m2 p a1))
+               ((m4 !i32-vec) (i32-vec-set m3 (fx+ p 1) b))
+               ((m5 !i32-vec) (i32-vec-set m4 (fx+ hd 1) ncnt)))
+          (i32-vec-set m5 (ar/h-tot) (fx+ tot 1)))
+        (ar/rel-insert-full-2 m hpred a b))))
+
+  ;; Body-only helper handling post-insert error/resize check and reload after ht2-ins-at! / rel-insert-full-2.
+  (defmacro bin2-post-ins (self m1 ctx nx tups1 next1 kval x1 x2 h-ht h-mask rem)
+    `(cond
+       ((not (fx= (i32-vec-ref ,m1 (ar/h-err)) 0))
+        (i32-vec-set ,m1 (ar/h-steps) (fx- ,rem 1)))
+       ((fx= (i32-vec-ref ,m1 (ar/h-ret)) 0)
+        (,self ,m1 ,ctx ,nx ,tups1 ,next1 ,kval ,x1 ,x2 ,h-ht ,h-mask (fx- ,rem 1)))
+       (t
+        (let* ((bpi--hd (bin2ctx-hd ,ctx))
+               (bpi--nho (i32-vec-ref ,m1 (fx+ bpi--hd 4)))
+               (bpi--nhm (i32-vec-ref ,m1 (fx+ bpi--hd 5)))
+               (bpi--nt1 (if (bin2ctx-same1 ,ctx) (i32-vec-ref ,m1 (fx+ (bin2ctx-d1 ,ctx) 3)) ,tups1))
+               ((bpi--m2 !i32-vec) (i32-vec-set ,m1 (ar/h-ret) 0)))
+          (,self bpi--m2 ,ctx ,nx bpi--nt1 ,next1 ,kval ,x1 ,x2 bpi--nho bpi--nhm (fx- ,rem 1))))))
+
+  ;; Body-only helper handling post-insert reload for max-row-checked FastBin2 loops.
+  (defmacro bin2-post-ins-max (self m1 ctx nx max-row tups1 next1 kval x1 x2 h-ht h-mask rem)
+    `(cond
+       ((not (fx= (i32-vec-ref ,m1 (ar/h-err)) 0))
+        (i32-vec-set ,m1 (ar/h-steps) (fx- ,rem 1)))
+       ((fx= (i32-vec-ref ,m1 (ar/h-ret)) 0)
+        (,self ,m1 ,ctx ,nx ,max-row ,tups1 ,next1 ,kval ,x1 ,x2 ,h-ht ,h-mask (fx- ,rem 1)))
+       (t
+        (let* ((bpi--hd (bin2ctx-hd ,ctx))
+               (bpi--nho (i32-vec-ref ,m1 (fx+ bpi--hd 4)))
+               (bpi--nhm (i32-vec-ref ,m1 (fx+ bpi--hd 5)))
+               (bpi--nt1 (if (bin2ctx-same1 ,ctx) (i32-vec-ref ,m1 (fx+ (bin2ctx-d1 ,ctx) 3)) ,tups1))
+               ((bpi--m2 !i32-vec) (i32-vec-set ,m1 (ar/h-ret) 0)))
+          (,self bpi--m2 ,ctx ,nx ,max-row bpi--nt1 ,next1 ,kval ,x1 ,x2 bpi--nho bpi--nhm (fx- ,rem 1))))))
+
+  ;; Body-only 4-slot inline probe/insert tail for FastBin2 head=(const-a, c2) (full relation, no max-row check).
+  (defmacro bin2-ab-body (self kcol vcol)
+    `(cond
+       ((fx< row 0) (i32-vec-set m (ar/h-steps) rem))
+       ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
+       (t
+        (let ((nx (i32-vec-ref m (fx+ next1 row)))
+              (rbase (fx+ tups1 (fxshl row 1))))
+          (if (not (fx= (i32-vec-ref m (fx+ rbase ,kcol)) kval))
+            (,self m ctx nx tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1))
+            (let* ((b (i32-vec-ref m (fx+ rbase ,vcol)))
+                   (hx (fxxor h0m (fx* (fx+ b 1) 2246822519)))
+                   (h (fxxor hx (fxshr hx 16)))
+                   (s0 (fxand h h-mask))
+                   (p0 (fx+ h-ht (fxshl s0 1)))
+                   (k0 (i32-vec-ref m p0)))
+              (cond
+                ((and (fx= k0 a1) (fx= (i32-vec-ref m (fx+ p0 1)) b))
+                 (,self m ctx nx tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1)))
+                ((fx= k0 0)
+                 (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p0 (fx- a1 1) a1 b)))
+                   (bin2-post-ins ,self m1 ctx nx tups1 next1 kval a1 h0m h-ht h-mask rem)))
+                (t
+                 (let* ((s1 (fxand (fx+ s0 1) h-mask)) (p1 (fx+ h-ht (fxshl s1 1))) (k1 (i32-vec-ref m p1)))
+                   (cond
+                     ((and (fx= k1 a1) (fx= (i32-vec-ref m (fx+ p1 1)) b))
+                      (,self m ctx nx tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1)))
+                     ((fx= k1 0)
+                      (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p1 (fx- a1 1) a1 b)))
+                        (bin2-post-ins ,self m1 ctx nx tups1 next1 kval a1 h0m h-ht h-mask rem)))
+                     (t
+                      (let* ((s2 (fxand (fx+ s1 1) h-mask)) (p2 (fx+ h-ht (fxshl s2 1))) (k2 (i32-vec-ref m p2)))
+                        (cond
+                          ((and (fx= k2 a1) (fx= (i32-vec-ref m (fx+ p2 1)) b))
+                           (,self m ctx nx tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1)))
+                          ((fx= k2 0)
+                           (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p2 (fx- a1 1) a1 b)))
+                             (bin2-post-ins ,self m1 ctx nx tups1 next1 kval a1 h0m h-ht h-mask rem)))
+                          (t
+                           (let* ((s3 (fxand (fx+ s2 1) h-mask)) (p3 (fx+ h-ht (fxshl s3 1))) (k3 (i32-vec-ref m p3)))
+                             (cond
+                               ((and (fx= k3 a1) (fx= (i32-vec-ref m (fx+ p3 1)) b))
+                                (,self m ctx nx tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1)))
+                               ((fx= k3 0)
+                                (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p3 (fx- a1 1) a1 b)))
+                                  (bin2-post-ins ,self m1 ctx nx tups1 next1 kval a1 h0m h-ht h-mask rem)))
+                               (t
+                                (let (((m1 !i32-vec) (ar/rel-insert-full-2 m (bin2ctx-hpred ctx) (fx- a1 1) b)))
+                                  (bin2-post-ins ,self m1 ctx nx tups1 next1 kval a1 h0m h-ht h-mask rem)))))))))))))))))))
+
+  ;; Body-only 4-slot inline probe/insert tail for FastBin2 head=(const-a, c2) with register max-row cutoff.
+  (defmacro bin2-ab-max-body (self kcol vcol)
+    `(cond
+       ((fx< row 0) (i32-vec-set m (ar/h-steps) rem))
+       ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
+       (t
+        (let ((nx (i32-vec-ref m (fx+ next1 row))))
+          (if (fx>= row max-row)
+            (,self m ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1))
+            (let ((rbase (fx+ tups1 (fxshl row 1))))
+              (if (not (fx= (i32-vec-ref m (fx+ rbase ,kcol)) kval))
+                (,self m ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1))
+                (let* ((b (i32-vec-ref m (fx+ rbase ,vcol)))
+                       (hx (fxxor h0m (fx* (fx+ b 1) 2246822519)))
+                       (h (fxxor hx (fxshr hx 16)))
+                       (s0 (fxand h h-mask)) (p0 (fx+ h-ht (fxshl s0 1))) (k0 (i32-vec-ref m p0)))
+                  (cond
+                    ((and (fx= k0 a1) (fx= (i32-vec-ref m (fx+ p0 1)) b))
+                     (,self m ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1)))
+                    ((fx= k0 0)
+                     (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p0 (fx- a1 1) a1 b)))
+                       (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask rem)))
+                    (t
+                     (let* ((s1 (fxand (fx+ s0 1) h-mask)) (p1 (fx+ h-ht (fxshl s1 1))) (k1 (i32-vec-ref m p1)))
+                       (cond
+                         ((and (fx= k1 a1) (fx= (i32-vec-ref m (fx+ p1 1)) b))
+                          (,self m ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1)))
+                         ((fx= k1 0)
+                          (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p1 (fx- a1 1) a1 b)))
+                            (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask rem)))
+                         (t
+                          (let* ((s2 (fxand (fx+ s1 1) h-mask)) (p2 (fx+ h-ht (fxshl s2 1))) (k2 (i32-vec-ref m p2)))
+                            (cond
+                              ((and (fx= k2 a1) (fx= (i32-vec-ref m (fx+ p2 1)) b))
+                               (,self m ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask (fx- rem 1)))
+                              ((fx= k2 0)
+                               (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p2 (fx- a1 1) a1 b)))
+                                 (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask rem)))
+                              (t
+                               (let (((m1 !i32-vec) (ar/rel-insert-full-2 m (bin2ctx-hpred ctx) (fx- a1 1) b)))
+                                 (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval a1 h0m h-ht h-mask rem))))))))))))))))))
+
+  ;; Body-only 4-slot inline probe/insert tail for FastBin2 head=(c2, const-b) (full relation, no max-row check).
+  (defmacro bin2-ba-body (self kcol vcol)
+    `(cond
+       ((fx< row 0) (i32-vec-set m (ar/h-steps) rem))
+       ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
+       (t
+        (let ((nx (i32-vec-ref m (fx+ next1 row)))
+              (rbase (fx+ tups1 (fxshl row 1))))
+          (if (not (fx= (i32-vec-ref m (fx+ rbase ,kcol)) kval))
+            (,self m ctx nx tups1 next1 kval b h1c h-ht h-mask (fx- rem 1))
+            (let* ((a (i32-vec-ref m (fx+ rbase ,vcol)))
+                   (a1 (fx+ a 1))
+                   (h0 (fx* a1 2654435761))
+                   (hx (fxxor h0 (fxxor h1c (fxshr h0 15))))
+                   (h (fxxor hx (fxshr hx 16)))
+                   (s0 (fxand h h-mask)) (p0 (fx+ h-ht (fxshl s0 1))) (k0 (i32-vec-ref m p0)))
+              (cond
+                ((and (fx= k0 a1) (fx= (i32-vec-ref m (fx+ p0 1)) b))
+                 (,self m ctx nx tups1 next1 kval b h1c h-ht h-mask (fx- rem 1)))
+                ((fx= k0 0)
+                 (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p0 a a1 b)))
+                   (bin2-post-ins ,self m1 ctx nx tups1 next1 kval b h1c h-ht h-mask rem)))
+                (t
+                 (let* ((s1 (fxand (fx+ s0 1) h-mask)) (p1 (fx+ h-ht (fxshl s1 1))) (k1 (i32-vec-ref m p1)))
+                   (cond
+                     ((and (fx= k1 a1) (fx= (i32-vec-ref m (fx+ p1 1)) b))
+                      (,self m ctx nx tups1 next1 kval b h1c h-ht h-mask (fx- rem 1)))
+                     ((fx= k1 0)
+                      (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p1 a a1 b)))
+                        (bin2-post-ins ,self m1 ctx nx tups1 next1 kval b h1c h-ht h-mask rem)))
+                     (t
+                      (let* ((s2 (fxand (fx+ s1 1) h-mask)) (p2 (fx+ h-ht (fxshl s2 1))) (k2 (i32-vec-ref m p2)))
+                        (cond
+                          ((and (fx= k2 a1) (fx= (i32-vec-ref m (fx+ p2 1)) b))
+                           (,self m ctx nx tups1 next1 kval b h1c h-ht h-mask (fx- rem 1)))
+                          ((fx= k2 0)
+                           (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p2 a a1 b)))
+                             (bin2-post-ins ,self m1 ctx nx tups1 next1 kval b h1c h-ht h-mask rem)))
+                          (t
+                           (let* ((s3 (fxand (fx+ s2 1) h-mask)) (p3 (fx+ h-ht (fxshl s3 1))) (k3 (i32-vec-ref m p3)))
+                             (cond
+                               ((and (fx= k3 a1) (fx= (i32-vec-ref m (fx+ p3 1)) b))
+                                (,self m ctx nx tups1 next1 kval b h1c h-ht h-mask (fx- rem 1)))
+                               ((fx= k3 0)
+                                (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p3 a a1 b)))
+                                  (bin2-post-ins ,self m1 ctx nx tups1 next1 kval b h1c h-ht h-mask rem)))
+                               (t
+                                (let (((m1 !i32-vec) (ar/rel-insert-full-2 m (bin2ctx-hpred ctx) a b)))
+                                  (bin2-post-ins ,self m1 ctx nx tups1 next1 kval b h1c h-ht h-mask rem)))))))))))))))))))
+
+  ;; Body-only 4-slot inline probe/insert tail for FastBin2 head=(c2, const-b) with register max-row cutoff.
+  (defmacro bin2-ba-max-body (self kcol vcol)
+    `(cond
+       ((fx< row 0) (i32-vec-set m (ar/h-steps) rem))
+       ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
+       (t
+        (let ((nx (i32-vec-ref m (fx+ next1 row))))
+          (if (fx>= row max-row)
+            (,self m ctx nx max-row tups1 next1 kval b h1c h-ht h-mask (fx- rem 1))
+            (let ((rbase (fx+ tups1 (fxshl row 1))))
+              (if (not (fx= (i32-vec-ref m (fx+ rbase ,kcol)) kval))
+                (,self m ctx nx max-row tups1 next1 kval b h1c h-ht h-mask (fx- rem 1))
+                (let* ((a (i32-vec-ref m (fx+ rbase ,vcol)))
+                       (a1 (fx+ a 1))
+                       (h0 (fx* a1 2654435761))
+                       (hx (fxxor h0 (fxxor h1c (fxshr h0 15))))
+                       (h (fxxor hx (fxshr hx 16)))
+                       (s0 (fxand h h-mask)) (p0 (fx+ h-ht (fxshl s0 1))) (k0 (i32-vec-ref m p0)))
+                  (cond
+                    ((and (fx= k0 a1) (fx= (i32-vec-ref m (fx+ p0 1)) b))
+                     (,self m ctx nx max-row tups1 next1 kval b h1c h-ht h-mask (fx- rem 1)))
+                    ((fx= k0 0)
+                     (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p0 a a1 b)))
+                       (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval b h1c h-ht h-mask rem)))
+                    (t
+                     (let* ((s1 (fxand (fx+ s0 1) h-mask)) (p1 (fx+ h-ht (fxshl s1 1))) (k1 (i32-vec-ref m p1)))
+                       (cond
+                         ((and (fx= k1 a1) (fx= (i32-vec-ref m (fx+ p1 1)) b))
+                          (,self m ctx nx max-row tups1 next1 kval b h1c h-ht h-mask (fx- rem 1)))
+                         ((fx= k1 0)
+                          (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p1 a a1 b)))
+                            (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval b h1c h-ht h-mask rem)))
+                         (t
+                          (let* ((s2 (fxand (fx+ s1 1) h-mask)) (p2 (fx+ h-ht (fxshl s2 1))) (k2 (i32-vec-ref m p2)))
+                            (cond
+                              ((and (fx= k2 a1) (fx= (i32-vec-ref m (fx+ p2 1)) b))
+                               (,self m ctx nx max-row tups1 next1 kval b h1c h-ht h-mask (fx- rem 1)))
+                              ((fx= k2 0)
+                               (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p2 a a1 b)))
+                                 (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval b h1c h-ht h-mask rem)))
+                              (t
+                               (let* ((s3 (fxand (fx+ s2 1) h-mask)) (p3 (fx+ h-ht (fxshl s3 1))) (k3 (i32-vec-ref m p3)))
+                                 (cond
+                                   ((and (fx= k3 a1) (fx= (i32-vec-ref m (fx+ p3 1)) b))
+                                    (,self m ctx nx max-row tups1 next1 kval b h1c h-ht h-mask (fx- rem 1)))
+                                   ((fx= k3 0)
+                                    (let (((m1 !i32-vec) (ht2-ins-at! m (bin2ctx-hd ctx) (bin2ctx-hpred ctx) h-mask p3 a a1 b)))
+                                      (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval b h1c h-ht h-mask rem)))
+                                   (t
+                                    (let (((m1 !i32-vec) (ar/rel-insert-full-2 m (bin2ctx-hpred ctx) a b)))
+                                      (bin2-post-ins-max ,self m1 ctx nx max-row tups1 next1 kval b h1c h-ht h-mask rem)))))))))))))))))))))
+
+  ;; FastBin2 inner loop for head=(a, c2), kcol1=0, full relation (no max-row check).
+  (def- fast-bin2-ab-k0 ((m !i32-vec) (ctx Bin2Ctx) (row i64) (tups1 i64) (next1 i64)
+                         (kval i64) (a1 i64) (h0m i64) (h-ht i64) (h-mask i64) (rem i64)) -> !i32-vec
+    (bin2-ab-body fast-bin2-ab-k0 0 1))
+
+  ;; FastBin2 inner loop for head=(a, c2), kcol1=1, full relation (no max-row check).
+  (def- fast-bin2-ab-k1 ((m !i32-vec) (ctx Bin2Ctx) (row i64) (tups1 i64) (next1 i64)
+                         (kval i64) (a1 i64) (h0m i64) (h-ht i64) (h-mask i64) (rem i64)) -> !i32-vec
+    (bin2-ab-body fast-bin2-ab-k1 1 0))
+
+  ;; FastBin2 inner loop for head=(a, c2), kcol1=0, with register max-row cutoff check (mode1=2).
+  (def- fast-bin2-ab-max-k0 ((m !i32-vec) (ctx Bin2Ctx) (row i64) (max-row i64) (tups1 i64) (next1 i64)
+                             (kval i64) (a1 i64) (h0m i64) (h-ht i64) (h-mask i64) (rem i64)) -> !i32-vec
+    (bin2-ab-max-body fast-bin2-ab-max-k0 0 1))
+
+  ;; FastBin2 inner loop for head=(a, c2), kcol1=1, with register max-row cutoff check (mode1=2).
+  (def- fast-bin2-ab-max-k1 ((m !i32-vec) (ctx Bin2Ctx) (row i64) (max-row i64) (tups1 i64) (next1 i64)
+                             (kval i64) (a1 i64) (h0m i64) (h-ht i64) (h-mask i64) (rem i64)) -> !i32-vec
+    (bin2-ab-max-body fast-bin2-ab-max-k1 1 0))
+
+  ;; FastBin2 inner loop for head=(c2, b), kcol1=0, full relation (no max-row check).
+  (def- fast-bin2-ba-k0 ((m !i32-vec) (ctx Bin2Ctx) (row i64) (tups1 i64) (next1 i64)
+                         (kval i64) (b i64) (h1c i64) (h-ht i64) (h-mask i64) (rem i64)) -> !i32-vec
+    (bin2-ba-body fast-bin2-ba-k0 0 1))
+
+  ;; FastBin2 inner loop for head=(c2, b), kcol1=1, full relation (no max-row check).
+  (def- fast-bin2-ba-k1 ((m !i32-vec) (ctx Bin2Ctx) (row i64) (tups1 i64) (next1 i64)
+                         (kval i64) (b i64) (h1c i64) (h-ht i64) (h-mask i64) (rem i64)) -> !i32-vec
+    (bin2-ba-body fast-bin2-ba-k1 1 0))
+
+  ;; FastBin2 inner loop for head=(c2, b), kcol1=0, with register max-row cutoff check (mode1=2).
+  (def- fast-bin2-ba-max-k0 ((m !i32-vec) (ctx Bin2Ctx) (row i64) (max-row i64) (tups1 i64) (next1 i64)
+                             (kval i64) (b i64) (h1c i64) (h-ht i64) (h-mask i64) (rem i64)) -> !i32-vec
+    (bin2-ba-max-body fast-bin2-ba-max-k0 0 1))
+
+  ;; FastBin2 inner loop for head=(c2, b), kcol1=1, with register max-row cutoff check (mode1=2).
+  (def- fast-bin2-ba-max-k1 ((m !i32-vec) (ctx Bin2Ctx) (row i64) (max-row i64) (tups1 i64) (next1 i64)
+                             (kval i64) (b i64) (h1c i64) (h-ht i64) (h-mask i64) (rem i64)) -> !i32-vec
+    (bin2-ba-max-body fast-bin2-ba-max-k1 1 0))
+
+  ;; Fallback FastBin2 inner bucket loop for rare heads with both/neither slots referencing c2.
+  (def- fast-bin2-bucket ((m !i32-vec) (row i64) (max-row i64) (tups1 i64) (next1 i64)
+                          (kval i64) (c0 i64) (c1 i64) (flags i64)
+                          (hpred i64) (hd i64) (h-ht i64) (h-mask i64) (d1 i64) (rem i64)) -> !i32-vec
+    (cond
+      ((fx< row 0) (i32-vec-set m (ar/h-steps) rem))
+      ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
+      (t
+       (let ((nx (i32-vec-ref m (fx+ next1 row))))
+         (if (fx>= row max-row)
+           (fast-bin2-bucket m nx max-row tups1 next1 kval c0 c1 flags hpred hd h-ht h-mask d1 (fx- rem 1))
+           (let* ((kcol1 (fxand flags 1))
+                  (rbase (fx+ tups1 (fxshl row 1))))
+             (if (not (fx= (i32-vec-ref m (fx+ rbase kcol1)) kval))
+               (fast-bin2-bucket m nx max-row tups1 next1 kval c0 c1 flags hpred hd h-ht h-mask d1 (fx- rem 1))
+               (let* ((c2 (i32-vec-ref m (fx+ rbase (fx- 1 kcol1))))
+                      (hs0 (fxand (fxshr flags 1) 3))
+                      (hs1 (fxand (fxshr flags 3) 3))
+                      (a
+                        (cond
+                          ((fx= hs0 0) c0)
+                          ((fx= hs0 1) c1)
+                          (t c2)))
+                      (b
+                        (cond
+                          ((fx= hs1 0) c0)
+                          ((fx= hs1 1) c1)
+                          (t c2)))
+                      (a1 (fx+ a 1))
+                      (h0 (fx* a1 2654435761))
+                      (hx (fxxor h0 (fxxor (fx* (fx+ b 1) 2246822519) (fxshr h0 15))))
+                      (h (fxxor hx (fxshr hx 16)))
+                      ((m1 !i32-vec) (ht2-probe-or-ins! m hpred hd h-ht h-mask a a1 b h)))
+                 (cond
+                   ((not (fx= (i32-vec-ref m1 (ar/h-err)) 0))
+                    (i32-vec-set m1 (ar/h-steps) (fx- rem 1)))
+                   ((fx= (i32-vec-ref m1 (ar/h-ret)) 0)
+                    (fast-bin2-bucket m1 nx max-row tups1 next1 kval c0 c1 flags hpred hd h-ht h-mask d1 (fx- rem 1)))
+                   (t
+                    (let* ((nho (i32-vec-ref m1 (fx+ hd 4)))
+                           (nhm (i32-vec-ref m1 (fx+ hd 5)))
+                           (nt1 (if (not (fx= (fxand flags 32) 0)) (i32-vec-ref m1 (fx+ d1 3)) tups1))
+                           ((m2 !i32-vec) (i32-vec-set m1 (ar/h-ret) 0)))
+                      (fast-bin2-bucket m2 nx max-row nt1 next1 kval c0 c1 flags hpred hd nho nhm d1 (fx- rem 1)))))))))))))
+
+  ;; Outer scan loop over step0 rows [r0..end0) for FastBin2 (dispatches to compact hoisted ab/ba kernels).
+  (def- fast-bin2-scan ((m !i32-vec) (ctx Bin2Ctx) (r0 i64) (end0 i64) (d0 i64) (kcol0 i64)
+                        (heads1 i64) (hmask1 i64) (next1 i64) (flags i64) (chk-max bool)) -> !i32-vec
+    (cond
+      ((fx>= r0 end0) m)
+      ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) m)
+      (t
+       (let* ((tups0 (i32-vec-ref m (fx+ d0 3)))
+              (base0 (fx+ tups0 (fxshl r0 1)))
+              (c0 (i32-vec-ref m base0))
+              (c1 (i32-vec-ref m (fx+ base0 1)))
+              (kval (if (fx= kcol0 0) c0 c1))
+              (bhead (i32-vec-ref m (fx+ heads1 (fxand (ar/hash-1 kval) hmask1))))
+              ((m1 !i32-vec)
+               (if (fx>= bhead 0)
+                 (let* ((hd (bin2ctx-hd ctx))
+                        (d1 (bin2ctx-d1 ctx))
+                        (tups1 (i32-vec-ref m (fx+ d1 3)))
+                        (h-ht (i32-vec-ref m (fx+ hd 4)))
+                        (h-mask (i32-vec-ref m (fx+ hd 5)))
+                        (rem (i32-vec-ref m (ar/h-steps)))
+                        (kcol1 (fxand flags 1))
+                        (hs0 (fxand (fxshr flags 1) 3))
+                        (hs1 (fxand (fxshr flags 3) 3)))
+                   (cond
+                     ((and (fx>= h-ht 0) (not (fx= hs0 2)) (fx= hs1 2))
+                      (let* ((a (if (fx= hs0 0) c0 c1))
+                             (a1 (fx+ a 1))
+                             (h0 (fx* a1 2654435761))
+                             (h0m (fxxor h0 (fxshr h0 15))))
+                        (cond
+                          ((and chk-max (fx= kcol1 0))
+                           (fast-bin2-ab-max-k0 m ctx bhead (bin2ctx-max-row ctx) tups1 next1 kval a1 h0m h-ht h-mask rem))
+                          (chk-max
+                           (fast-bin2-ab-max-k1 m ctx bhead (bin2ctx-max-row ctx) tups1 next1 kval a1 h0m h-ht h-mask rem))
+                          ((fx= kcol1 0) (fast-bin2-ab-k0 m ctx bhead tups1 next1 kval a1 h0m h-ht h-mask rem))
+                          (t (fast-bin2-ab-k1 m ctx bhead tups1 next1 kval a1 h0m h-ht h-mask rem)))))
+                     ((and (fx>= h-ht 0) (fx= hs0 2) (not (fx= hs1 2)))
+                      (let* ((b (if (fx= hs1 0) c0 c1))
+                             (h1c (fx* (fx+ b 1) 2246822519)))
+                        (cond
+                          ((and chk-max (fx= kcol1 0))
+                           (fast-bin2-ba-max-k0 m ctx bhead (bin2ctx-max-row ctx) tups1 next1 kval b h1c h-ht h-mask rem))
+                          (chk-max
+                           (fast-bin2-ba-max-k1 m ctx bhead (bin2ctx-max-row ctx) tups1 next1 kval b h1c h-ht h-mask rem))
+                          ((fx= kcol1 0) (fast-bin2-ba-k0 m ctx bhead tups1 next1 kval b h1c h-ht h-mask rem))
+                          (t (fast-bin2-ba-k1 m ctx bhead tups1 next1 kval b h1c h-ht h-mask rem)))))
+                     (t
+                      (fast-bin2-bucket m bhead (bin2ctx-max-row ctx) tups1 next1 kval c0 c1 flags
+                        (bin2ctx-hpred ctx) hd h-ht h-mask d1 rem))))
+                 m)))
+         (fast-bin2-scan m1 ctx (fx+ r0 1) end0 d0 kcol0 heads1 hmask1 next1 flags chk-max)))))
+
+  ;; Executes a FastBin2 plan directly against arena m.
+  (def- exec-fast-bin2 ((m !i32-vec) (fb FastBin2)) -> !i32-vec
+    (let* ((p0 (fastbin2-p0 fb))
+           (p1 (fastbin2-p1 fb))
+           (hpred (fastbin2-hpred fb))
+           (d0 (ar/rdesc m p0))
+           (dstart0 (i32-vec-ref m (fx+ d0 7)))
+           (dend0 (i32-vec-ref m (fx+ d0 8)))
+           (m0-mode (fastbin2-mode0 fb))
+           (r0-start (if (fx= m0-mode 1) dstart0 0))
+           (r0-end (if (fx= m0-mode 2) dstart0 dend0))
+           (d1 (ar/rdesc m p1))
+           (chk-max (fx= (fastbin2-mode1 fb) 2))
+           (max-row1 (if chk-max (i32-vec-ref m (fx+ d1 7)) (i32-vec-ref m (fx+ d1 8)))))
+      (if (or (fx>= r0-start r0-end) (fx<= max-row1 0))
+        m
+        (let* ((id1 (ar/idesc m (fastbin2-idx1 fb)))
+               (heads1 (i32-vec-ref m (fx+ id1 1)))
+               (hmask1 (i32-vec-ref m (fx+ id1 2)))
+               (next1 (i32-vec-ref m (fx+ id1 4)))
+               (hd (ar/rdesc m hpred))
+               (kcol1 (fastbin2-kcol1 fb))
+               (same1 (fx= p1 hpred))
+               (flags (fxor kcol1
+                        (fxor (fxshl (fastbin2-hsrc0 fb) 1)
+                          (fxor (fxshl (fastbin2-hsrc1 fb) 3)
+                            (if same1 32 0)))))
+               (ctx (make-bin2ctx max-row1 hpred hd d1 same1 kcol1)))
+          (fast-bin2-scan (i32-vec-set m (ar/h-ret) 0) ctx r0-start r0-end d0 (fastbin2-kcol0 fb)
+            heads1 hmask1 next1 flags chk-max)))))
+
+  ;; Selects variable 0..3 from (c0, c1, c2, c3).
+  (defmacro pick4 (s c0 c1 c2 c3)
+    `(let ((p4--s ,s))
+       (if (fx= p4--s 0) ,c0 (if (fx= p4--s 1) ,c1 (if (fx= p4--s 2) ,c2 ,c3)))))
+
+  ;; Innermost bucket walk for FastBin3 (step 2): cache-line [a+1, b] hit-or-insert + loop-register invariants!
+  (def- fast-bin3-inner ((m !i32-vec) (r2 i64) (max2 i64) (tups2 i64) (next2 i64)
+                         (kv2 i64) (c0 i64) (c1 i64) (c2 i64) (flags i64)
+                         (hpred i64) (hd i64) (h-ht i64) (h-mask i64) (d2 i64) (rem i64)) -> !i32-vec
+    (cond
+      ((fx< r2 0) (i32-vec-set m (ar/h-steps) rem))
+      ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
+      (t
+       (let ((nx2 (i32-vec-ref m (fx+ next2 r2))))
+         (if (fx>= r2 max2)
+           (fast-bin3-inner m nx2 max2 tups2 next2 kv2 c0 c1 c2 flags hpred hd h-ht h-mask d2 (fx- rem 1))
+           (let* ((kcol2 (fxand flags 1))
+                  (rbase (fx+ tups2 (fxshl r2 1))))
+             (if (not (fx= (i32-vec-ref m (fx+ rbase kcol2)) kv2))
+               (fast-bin3-inner m nx2 max2 tups2 next2 kv2 c0 c1 c2 flags hpred hd h-ht h-mask d2 (fx- rem 1))
+               (let* ((c3 (i32-vec-ref m (fx+ rbase (fx- 1 kcol2))))
+                      (hs0 (fxand (fxshr flags 1) 3))
+                      (hs1 (fxand (fxshr flags 3) 3))
+                      (a (pick4 hs0 c0 c1 c2 c3))
+                      (b (pick4 hs1 c0 c1 c2 c3))
+                      (a1 (fx+ a 1))
+                      (h0 (fx* a1 2654435761))
+                      (hx (fxxor h0 (fxxor (fx* (fx+ b 1) 2246822519) (fxshr h0 15))))
+                      (h (fxxor hx (fxshr hx 16)))
+                      ((m1 !i32-vec) (ht2-probe-or-ins! m hpred hd h-ht h-mask a a1 b h)))
+                 (cond
+                   ((not (fx= (i32-vec-ref m1 (ar/h-err)) 0))
+                    (i32-vec-set m1 (ar/h-steps) (fx- rem 1)))
+                   ((fx= (i32-vec-ref m1 (ar/h-ret)) 0)
+                    (fast-bin3-inner m1 nx2 max2 tups2 next2 kv2 c0 c1 c2 flags hpred hd h-ht h-mask d2 (fx- rem 1)))
+                   (t
+                    (let* ((nho (i32-vec-ref m1 (fx+ hd 4)))
+                           (nhm (i32-vec-ref m1 (fx+ hd 5)))
+                           (nt2 (if (not (fx= (fxand flags 32) 0)) (i32-vec-ref m1 (fx+ d2 3)) tups2))
+                           ((m2 !i32-vec) (i32-vec-set m1 (ar/h-ret) 0)))
+                      (fast-bin3-inner m2 nx2 max2 nt2 next2 kv2 c0 c1 c2 flags hpred hd nho nhm d2 (fx- rem 1)))))))))))))
+
+  ;; Cold invariant metadata for FastBin3 middle/outer scans (cuts fast-bin3-mid from 16 -> 8 params!).
+  (struct Bin3MidCtx (max1 i64) (d1 i64) (kcol1 i64) (next1 i64) (ks2 i64) (flags i64)
+                     (b2ctx Bin2Ctx) (heads2 i64) (hmask2 i64) (next2 i64) (chk-max2 bool))
+
+  ;; Middle bucket walk for FastBin3 (step 1): compact 8-param loop carrying rem in register across empty b2 buckets!
+  (def- fast-bin3-mid ((m !i32-vec) (mc Bin3MidCtx) (r1 i64) (kv1 i64) (c0 i64) (c1 i64) (rem i64)) -> !i32-vec
+    (cond
+      ((fx< r1 0) (i32-vec-set m (ar/h-steps) rem))
+      ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
+      (t
+       (let* ((nx1 (i32-vec-ref m (fx+ (bin3midctx-next1 mc) r1)))
+              (d1 (bin3midctx-d1 mc))
+              (tups1 (i32-vec-ref m (fx+ d1 3)))
+              (base1 (fx+ tups1 (fxshl r1 1)))
+              (kcol1 (bin3midctx-kcol1 mc)))
+         (if (not (and (fx< r1 (bin3midctx-max1 mc)) (fx= (i32-vec-ref m (fx+ base1 kcol1)) kv1)))
+           (fast-bin3-mid m mc nx1 kv1 c0 c1 (fx- rem 1))
+           (let* ((c2 (i32-vec-ref m (fx+ base1 (fx- 1 kcol1))))
+                  (ks2 (bin3midctx-ks2 mc))
+                  (kv2
+                    (cond
+                      ((fx= ks2 0) c0)
+                      ((fx= ks2 1) c1)
+                      (t c2)))
+                  (b2 (i32-vec-ref m (fx+ (bin3midctx-heads2 mc) (fxand (ar/hash-1 kv2) (bin3midctx-hmask2 mc))))))
+             (if (fx< b2 0)
+               (fast-bin3-mid m mc nx1 kv1 c0 c1 (fx- rem 1))
+               (let* ((b2ctx (bin3midctx-b2ctx mc))
+                      (d2 (bin2ctx-d1 b2ctx)) (hd (bin2ctx-hd b2ctx))
+                      (tups2 (i32-vec-ref m (fx+ d2 3)))
+                      (h-ht (i32-vec-ref m (fx+ hd 4)))
+                      (h-mask (i32-vec-ref m (fx+ hd 5)))
+                      (flags (bin3midctx-flags mc))
+                      (hs0 (fxand (fxshr flags 1) 3))
+                      (hs1 (fxand (fxshr flags 3) 3))
+                      (kcol2 (fxand flags 1))
+                      (next2 (bin3midctx-next2 mc))
+                      (chk-max2 (bin3midctx-chk-max2 mc))
+                      ((m1 !i32-vec)
+                       (cond
+                         ((and (fx>= h-ht 0) (not (fx= hs0 3)) (fx= hs1 3))
+                          (let* ((a (pick4 hs0 c0 c1 c2 0)) (a1 (fx+ a 1))
+                                 (h0 (fx* a1 2654435761)) (h0m (fxxor h0 (fxshr h0 15))))
+                            (cond
+                              ((and chk-max2 (fx= kcol2 0))
+                               (fast-bin2-ab-max-k0 m b2ctx b2 (bin2ctx-max-row b2ctx) tups2 next2 kv2 a1 h0m h-ht h-mask (fx- rem 1)))
+                              (chk-max2
+                               (fast-bin2-ab-max-k1 m b2ctx b2 (bin2ctx-max-row b2ctx) tups2 next2 kv2 a1 h0m h-ht h-mask (fx- rem 1)))
+                              ((fx= kcol2 0) (fast-bin2-ab-k0 m b2ctx b2 tups2 next2 kv2 a1 h0m h-ht h-mask (fx- rem 1)))
+                              (t (fast-bin2-ab-k1 m b2ctx b2 tups2 next2 kv2 a1 h0m h-ht h-mask (fx- rem 1))))))
+                         ((and (fx>= h-ht 0) (fx= hs0 3) (not (fx= hs1 3)))
+                          (let* ((b (pick4 hs1 c0 c1 c2 0)) (h1c (fx* (fx+ b 1) 2246822519)))
+                            (cond
+                              ((and chk-max2 (fx= kcol2 0))
+                               (fast-bin2-ba-max-k0 m b2ctx b2 (bin2ctx-max-row b2ctx) tups2 next2 kv2 b h1c h-ht h-mask (fx- rem 1)))
+                              (chk-max2
+                               (fast-bin2-ba-max-k1 m b2ctx b2 (bin2ctx-max-row b2ctx) tups2 next2 kv2 b h1c h-ht h-mask (fx- rem 1)))
+                              ((fx= kcol2 0) (fast-bin2-ba-k0 m b2ctx b2 tups2 next2 kv2 b h1c h-ht h-mask (fx- rem 1)))
+                              (t (fast-bin2-ba-k1 m b2ctx b2 tups2 next2 kv2 b h1c h-ht h-mask (fx- rem 1))))))
+                         (t
+                          (fast-bin3-inner m b2 (bin2ctx-max-row b2ctx) tups2 next2 kv2 c0 c1 c2 flags
+                            (bin2ctx-hpred b2ctx) hd h-ht h-mask d2 (fx- rem 1))))))
+                 (if (not (fx= (i32-vec-ref m1 (ar/h-err)) 0))
+                   m1
+                   (let ((nrem (i32-vec-ref m1 (ar/h-steps))))
+                     (fast-bin3-mid m1 mc nx1 kv1 c0 c1 nrem)))))))))))
+
+  ;; Outer scan loop for FastBin3 (step 0 rows [r0..end0), compact 8 params!).
+  (def- fast-bin3-scan ((m !i32-vec) (mc Bin3MidCtx) (r0 i64) (end0 i64) (d0 i64)
+                        (ks1 i64) (heads1 i64) (hmask1 i64)) -> !i32-vec
+    (cond
+      ((fx>= r0 end0) m)
+      ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) m)
+      (t
+       (let* ((tups0 (i32-vec-ref m (fx+ d0 3)))
+              (base0 (fx+ tups0 (fxshl r0 1)))
+              (c0 (i32-vec-ref m base0))
+              (c1 (i32-vec-ref m (fx+ base0 1)))
+              (kv1 (if (fx= ks1 0) c0 c1))
+              (b1 (i32-vec-ref m (fx+ heads1 (fxand (ar/hash-1 kv1) hmask1))))
+              ((m1 !i32-vec)
+               (if (fx>= b1 0)
+                 (let ((rem (i32-vec-ref m (ar/h-steps))))
+                   (fast-bin3-mid m mc b1 kv1 c0 c1 rem))
+                 m)))
+         (fast-bin3-scan m1 mc (fx+ r0 1) end0 d0 ks1 heads1 hmask1)))))
+
+  ;; Executes a FastBin3 plan directly against arena m (e.g. Same-Generation 3-way binary join).
+  (def- exec-fast-bin3 ((m !i32-vec) (fb FastBin3)) -> !i32-vec
+    (let* ((d0 (ar/rdesc m (fastbin3-p0 fb)))
+           (dstart0 (i32-vec-ref m (fx+ d0 7)))
+           (dend0 (i32-vec-ref m (fx+ d0 8)))
+           (m0-mode (fastbin3-mode0 fb))
+           (r0-start (if (fx= m0-mode 1) dstart0 0))
+           (r0-end (if (fx= m0-mode 2) dstart0 dend0))
+           (d1 (ar/rdesc m (fastbin3-p1 fb)))
+           (max1 (if (fx= (fastbin3-mode1 fb) 2) (i32-vec-ref m (fx+ d1 7)) (i32-vec-ref m (fx+ d1 8))))
+           (d2 (ar/rdesc m (fastbin3-p2 fb)))
+           (chk-max2 (fx= (fastbin3-mode2 fb) 2))
+           (max2 (if chk-max2 (i32-vec-ref m (fx+ d2 7)) (i32-vec-ref m (fx+ d2 8)))))
+      (if (or (fx>= r0-start r0-end) (fx<= max1 0) (fx<= max2 0))
+        m
+        (let* ((id1 (ar/idesc m (fastbin3-idx1 fb)))
+               (id2 (ar/idesc m (fastbin3-idx2 fb)))
+               (hpred (fastbin3-hpred fb))
+               (hd (ar/rdesc m hpred))
+               (h1 (i32-vec-ref m (fx+ id1 1)))
+               (hm1 (i32-vec-ref m (fx+ id1 2)))
+               (n1 (i32-vec-ref m (fx+ id1 4)))
+               (h2 (i32-vec-ref m (fx+ id2 1)))
+               (hm2 (i32-vec-ref m (fx+ id2 2)))
+               (n2 (i32-vec-ref m (fx+ id2 4)))
+               (kcol2 (fastbin3-kcol2 fb))
+               (same2 (fx= (fastbin3-p2 fb) hpred))
+               (flags (fxor kcol2
+                        (fxor (fxshl (fastbin3-hsrc0 fb) 1)
+                          (fxor (fxshl (fastbin3-hsrc1 fb) 3)
+                            (if same2 32 0)))))
+               (b2ctx (make-bin2ctx max2 hpred hd d2 same2 kcol2))
+               (mc (make-bin3midctx max1 d1 (fastbin3-kcol1 fb) n1 (fastbin3-ksrc2 fb) flags b2ctx h2 hm2 n2 chk-max2)))
+          (fast-bin3-scan (i32-vec-set m (ar/h-ret) 0) mc r0-start r0-end d0 (fastbin3-ksrc1 fb) h1 hm1)))))
+
+  ;; Checks key columns of row at rbase against probe values in m[384..384+klen); writes 1/0 to m[h-ret].
+  (def- match-key-cols! ((m !i32-vec) (rbase i64) (kcols i32-vec) (i i64) (klen i64)) -> !i32-vec
+    (cond
+      ((fx>= i klen) (i32-vec-set m (ar/h-ret) 1))
+      ((not (fx= (i32-vec-ref m (fx+ rbase (i32-vec-ref kcols i))) (i32-vec-ref m (fx+ 384 i))))
+       (i32-vec-set m (ar/h-ret) 0))
+      (t (match-key-cols! m rbase kcols (fx+ i 1) klen))))
+
+  ;; Binds non-key columns bcols[i..n) of row at rbase into var-env slots bvars[i..n).
+  (def- bind-row-vars! ((m !i32-vec) (rbase i64) (bcols i32-vec) (bvars i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      m
+      (let ((v (i32-vec-ref m (fx+ rbase (i32-vec-ref bcols i))))
+            (slot (i32-vec-ref bvars i)))
+        (bind-row-vars! (i32-vec-set m (fx+ 64 slot) v) rbase bcols bvars (fx+ i 1) n))))
+
+  ;; Checks non-key constrained columns ccols[i..n) of row at rbase against csrcs[i..n); writes 1/0 to m[h-ret].
+  (def- check-row-cols! ((m !i32-vec) (rbase i64) (ccols i32-vec) (csrcs i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      (i32-vec-set m (ar/h-ret) 1)
+      (let ((rv (i32-vec-ref m (fx+ rbase (i32-vec-ref ccols i))))
+            (ev (eval-src m (i32-vec-ref csrcs i))))
+        (if (fx= rv ev)
+          (check-row-cols! m rbase ccols csrcs (fx+ i 1) n)
+          (i32-vec-set m (ar/h-ret) 0)))))
+
+  ;; Emits the rule head tuple from var-env directly into Full[hpred].
+  (def- emit-head! ((m !i32-vec) (hpred i64) (hsrcs i32-vec)) -> !i32-vec
+    (let ((ar (i32-vec-len hsrcs)))
+      (if (fx= ar 2)
+        (let ((a (eval-src m (i32-vec-ref hsrcs 0)))
+              (b (eval-src m (i32-vec-ref hsrcs 1))))
+          (ar/rel-insert-full-2 m hpred a b))
+        (let (((m1 !i32-vec) (write-srcs! m hsrcs 0 ar 320)))
+          (ar/rel-insert-full-buf m1 hpred 320)))))
+
+  ;; Scans rows [row..end) for an unindexed JoinStep, invoking exec-step for step-idx+1 on matches.
+  (def- exec-scan-loop ((m !i32-vec) (row i64) (end i64) (d i64) (ar i64)
+                        (st JoinStep) (steps (vec JoinStep)) (step-idx i64) (nsteps i64)
+                        (hpred i64) (hsrcs i32-vec) (vt agg/ValTable)) -> !i32-vec
+    (cond
+      ((fx>= row end) m)
+      ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) m)
+      (t
+       (let ((rem (i32-vec-ref m (ar/h-steps))))
+         (if (fx<= rem 0)
+           (i32-vec-set m (ar/h-err) (ar/err-max-steps))
+           (let* (((m0 !i32-vec) (i32-vec-set m (ar/h-steps) (fx- rem 1)))
+                  (tups-off (i32-vec-ref m0 (fx+ d 3)))
+                  (rbase (fx+ tups-off (fx* row ar)))
+                  (bcols (joinstep-bind-cols st))
+                  ((m1 !i32-vec) (bind-row-vars! m0 rbase bcols (joinstep-bind-vars st) 0 (i32-vec-len bcols)))
+                  (ccols (joinstep-chk-cols st))
+                  (ncc (i32-vec-len ccols))
+                  ((m2 !i32-vec) (if (fx= ncc 0) m1 (check-row-cols! m1 rbase ccols (joinstep-chk-srcs st) 0 ncc))))
+             (if (and (fx> ncc 0) (fx= (i32-vec-ref m2 (ar/h-ret)) 0))
+               (exec-scan-loop m2 (fx+ row 1) end d ar st steps step-idx nsteps hpred hsrcs vt)
+               (let* ((cs (joinstep-conds st))
+                      (ns (joinstep-negs st))
+                      (has-f (or (fx> (vec-len cs) 0) (fx> (vec-len ns) 0)))
+                      ((m3 !i32-vec) (if has-f (check-filters! m2 cs ns vt) m2)))
+                 (if (and has-f (fx= (i32-vec-ref m3 (ar/h-ret)) 0))
+                   (exec-scan-loop m3 (fx+ row 1) end d ar st steps step-idx nsteps hpred hsrcs vt)
+                   (let* (((m4 !i32-vec) (if (fx>= (fx+ step-idx 1) nsteps)
+                                           (emit-head! m3 hpred hsrcs)
+                                           (exec-step m3 steps (fx+ step-idx 1) nsteps hpred hsrcs vt))))
+                     (exec-scan-loop m4 (fx+ row 1) end d ar st steps step-idx nsteps hpred hsrcs vt)))))))))))
+
+  ;; Walks one linked-bucket hash chain for an indexed JoinStep (fast path for klen=1).
+  (def- exec-idx-loop ((m !i32-vec) (row i64) (max-row i64) (d i64) (ar i64) (next-off i64)
+                       (st JoinStep) (steps (vec JoinStep)) (step-idx i64) (nsteps i64)
+                       (hpred i64) (hsrcs i32-vec) (vt agg/ValTable)) -> !i32-vec
+    (cond
+      ((fx< row 0) m)
+      ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) m)
+      (t
+       (let ((rem (i32-vec-ref m (ar/h-steps))))
+         (if (fx<= rem 0)
+           (i32-vec-set m (ar/h-err) (ar/err-max-steps))
+           (let* (((m0 !i32-vec) (i32-vec-set m (ar/h-steps) (fx- rem 1)))
+                  (nx (i32-vec-ref m0 (fx+ next-off row))))
+             (if (fx>= row max-row)
+               (exec-idx-loop m0 nx max-row d ar next-off st steps step-idx nsteps hpred hsrcs vt)
+               (let* ((tups-off (i32-vec-ref m0 (fx+ d 3)))
+                      (rbase (fx+ tups-off (fx* row ar)))
+                      (kcols (joinstep-key-cols st))
+                      (ksrcs (joinstep-key-srcs st))
+                      (klen (i32-vec-len kcols))
+                      ((m2 !i32-vec)
+                       (if (fx= klen 1)
+                         (let ((kv (eval-src m0 (i32-vec-ref ksrcs 0)))
+                               (rv (i32-vec-ref m0 (fx+ rbase (i32-vec-ref kcols 0)))))
+                           (i32-vec-set m0 (ar/h-ret) (if (fx= rv kv) 1 0)))
+                         (let (((m1 !i32-vec) (write-srcs! m0 ksrcs 0 klen 384)))
+                           (match-key-cols! m1 rbase kcols 0 klen)))))
+                 (if (fx= (i32-vec-ref m2 (ar/h-ret)) 0)
+                   (exec-idx-loop m2 nx max-row d ar next-off st steps step-idx nsteps hpred hsrcs vt)
+                   (let* ((bcols (joinstep-bind-cols st))
+                          ((m3 !i32-vec) (bind-row-vars! m2 rbase bcols (joinstep-bind-vars st) 0 (i32-vec-len bcols)))
+                          (ccols (joinstep-chk-cols st))
+                          (ncc (i32-vec-len ccols))
+                          ((m4 !i32-vec) (if (fx= ncc 0) m3 (check-row-cols! m3 rbase ccols (joinstep-chk-srcs st) 0 ncc))))
+                     (if (and (fx> ncc 0) (fx= (i32-vec-ref m4 (ar/h-ret)) 0))
+                       (exec-idx-loop m4 nx max-row d ar next-off st steps step-idx nsteps hpred hsrcs vt)
+                       (let* ((cs (joinstep-conds st))
+                              (ns (joinstep-negs st))
+                              (has-f (or (fx> (vec-len cs) 0) (fx> (vec-len ns) 0)))
+                              ((m5 !i32-vec) (if has-f (check-filters! m4 cs ns vt) m4)))
+                         (if (and has-f (fx= (i32-vec-ref m5 (ar/h-ret)) 0))
+                           (exec-idx-loop m5 nx max-row d ar next-off st steps step-idx nsteps hpred hsrcs vt)
+                           (let* (((m6 !i32-vec) (if (fx>= (fx+ step-idx 1) nsteps)
+                                                   (emit-head! m5 hpred hsrcs)
+                                                   (exec-step m5 steps (fx+ step-idx 1) nsteps hpred hsrcs vt))))
+                             (exec-idx-loop m6 nx max-row d ar next-off st steps step-idx nsteps hpred hsrcs vt)))))))))))))))
+
+  ;; Executes JoinStep step-idx via primary hash probe (idx=-2), index lookup (idx>=0), or range scan (idx=-1).
+  (def- exec-step ((m !i32-vec) (steps (vec JoinStep)) (step-idx i64) (nsteps i64)
+                   (hpred i64) (hsrcs i32-vec) (vt agg/ValTable)) -> !i32-vec
+    (if (not (fx= (i32-vec-ref m (ar/h-err)) 0))
+      m
+      (let* ((st (vec-ref steps step-idx))
+             (pid (joinstep-pred-id st))
+             (ar (joinstep-arity st))
+             (mode (joinstep-mode st))
+             (ix (joinstep-idx-id st))
+             (d (ar/rdesc m pid))
+             (dstart (i32-vec-ref m (fx+ d 7)))
+             (dend (i32-vec-ref m (fx+ d 8))))
+        (cond
+          ((fx<= dend 0) m)
+          ((fx= ix -2)
+           (let ((rem (i32-vec-ref m (ar/h-steps))))
+             (if (fx<= rem 0)
+               (i32-vec-set m (ar/h-err) (ar/err-max-steps))
+               (let* (((m0 !i32-vec) (i32-vec-set m (ar/h-steps) (fx- rem 1)))
+                      (ksrcs (joinstep-key-srcs st))
+                      ((m1 !i32-vec) (write-srcs! m0 ksrcs 0 ar 384))
+                      ((m2 !i32-vec) (ar/rel-contains-buf! m1 pid 384)))
+                 (if (fx= (i32-vec-ref m2 (ar/h-ret)) 0)
+                   m2
+                   (let* (((m3 !i32-vec) (check-filters! m2 (joinstep-conds st) (joinstep-negs st) vt)))
+                     (cond
+                       ((fx= (i32-vec-ref m3 (ar/h-ret)) 0) m3)
+                       ((fx>= (fx+ step-idx 1) nsteps)
+                        (emit-head! m3 hpred hsrcs))
+                       (t
+                        (exec-step m3 steps (fx+ step-idx 1) nsteps hpred hsrcs vt)))))))))
+          ((fx>= ix 0)
+           (let ((max-row (if (fx= mode 2) dstart dend)))
+             (if (fx<= max-row 0)
+               m
+               (let* ((ksrcs (joinstep-key-srcs st))
+                      (klen (i32-vec-len ksrcs))
+                      ((m3 !i32-vec)
+                       (if (fx= klen 1)
+                         (let ((kv (eval-src m (i32-vec-ref ksrcs 0))))
+                           (i32-vec-set m (ar/h-ret) (ar/hash-1 kv)))
+                         (let (((m2 !i32-vec) (write-srcs! m ksrcs 0 klen 384)))
+                           (ar/hash-buf! m2 384 klen))))
+                      (h (i32-vec-ref m3 (ar/h-ret)))
+                      (id (ar/idesc m3 ix))
+                      (hoff (i32-vec-ref m3 (fx+ id 1)))
+                      (hmask (i32-vec-ref m3 (fx+ id 2)))
+                      (noff (i32-vec-ref m3 (fx+ id 4)))
+                      (bhead (i32-vec-ref m3 (fx+ hoff (fxand h hmask)))))
+                 (if (fx< bhead 0)
+                   m3
+                   (exec-idx-loop m3 bhead max-row d ar noff st steps step-idx nsteps hpred hsrcs vt))))))
+          (t
+           (let ((rstart (if (fx= mode 1) dstart 0))
+                 (rend (if (fx= mode 2) dstart dend)))
+             (if (fx>= rstart rend)
+               m
+               (exec-scan-loop m rstart rend d ar st steps step-idx nsteps hpred hsrcs vt))))))))
+
+  ;; Executes one compiled DeltaPlan (routing to FastBin2 or FastBin3 when eligible).
+  (def- exec-delta-plan ((m !i32-vec) (pl DeltaPlan) (vt agg/ValTable)) -> !i32-vec
+    (if (not (fx= (i32-vec-ref m (ar/h-err)) 0))
+      m
+      (let ((fb2 (deltaplan-fast2 pl))
+            (fb3 (deltaplan-fast3 pl)))
+        (cond
+          ((not (null fb2)) (exec-fast-bin2 m fb2))
+          ((not (null fb3)) (exec-fast-bin3 m fb3))
+          (t
+           (let* (((m1 !i32-vec) (check-filters! m (deltaplan-init-conds pl) (deltaplan-init-negs pl) vt)))
+             (if (fx= (i32-vec-ref m1 (ar/h-ret)) 0)
+               m1
+               (let ((steps (deltaplan-steps pl)))
+                 (if (fx= (vec-len steps) 0)
+                   (emit-head! m1 (deltaplan-head-pred pl) (deltaplan-head-srcs pl))
+                   (exec-step m1 steps 0 (vec-len steps) (deltaplan-head-pred pl)
+                     (deltaplan-head-srcs pl) vt))))))))))
+
+  ;; Executes all DeltaPlans in vector plans[i..n).
+  (def- exec-plan-vec ((m !i32-vec) (plans (vec DeltaPlan)) (i i64) (n i64) (vt agg/ValTable)) -> !i32-vec
+    (if (or (fx>= i n) (not (fx= (i32-vec-ref m (ar/h-err)) 0)))
+      m
+      (exec-plan-vec (exec-delta-plan m (vec-ref plans i) vt) plans (fx+ i 1) n vt)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Stratum execution loop (zero-copy direct in-place delta semi-naive fixpoint)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes delta-start=0, delta-end=count, and syncs all indexes for stratum predicates.
+  (def- sync-stratum-preds ((m !i32-vec) (spreds (vec i64)) (i i64) (n i64)) -> !i32-vec
+    (if (or (fx>= i n) (not (fx= (i32-vec-ref m (ar/h-err)) 0)))
+      m
+      (let* ((pid (vec-ref spreds i))
+             (d (ar/rdesc m pid))
+             (cnt (i32-vec-ref m (fx+ d 1)))
+             ((m1 !i32-vec) (i32-vec-set (i32-vec-set m (fx+ d 7) 0) (fx+ d 8) cnt)))
+        (sync-stratum-preds (ar/idx-sync-pred m1 pid) spreds (fx+ i 1) n))))
+
+  ;; Semi-naive fixpoint loop for one recursive stratum (returns unique !i32-vec -> zero inter-stratum copy!).
+  (def- run-seminaive-loop ((m !i32-vec) (cs CompiledStratum) (iter i64) (max-iters i64)
+                            (vt agg/ValTable)) -> !i32-vec
+    (cond
+      ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) m)
+      ((fx>= iter max-iters) (i32-vec-set m (ar/h-err) (ar/err-max-iters)))
+      (t
+       (let* ((dplans (compiledstratum-delta-plans cs))
+              ((m1 !i32-vec) (exec-plan-vec m dplans 0 (vec-len dplans) vt))
+              ((m2 !i32-vec) (ar/commit-stratum-deltas m1 (compiledstratum-preds cs)))
+              (ti (i32-vec-ref m2 (ar/h-iters)))
+              ((m3 !i32-vec) (i32-vec-set m2 (ar/h-iters) (fx+ ti 1))))
+         (if (or (not (fx= (i32-vec-ref m3 (ar/h-err)) 0))
+                 (fx= (i32-vec-ref m3 (ar/h-ret)) 0))
+           m3
+           (run-seminaive-loop m3 cs (fx+ iter 1) max-iters vt))))))
+
+  ;; Evaluates strata i..n-1 in bottom-up topological order 100% IN PLACE (ZERO arena copies!).
+  ;; Runs base plans AND aggregate rules before syncing & semi-naive recursion (handles recursive agg heads).
+  (def- eval-strata-loop ((m !i32-vec) (strata (vec CompiledStratum)) (i i64) (n i64)
+                          (pmap (map str i64)) (tab ast/DlInterner) (vt agg/ValTable)
+                          (max-iters i64)) -> !i32-vec
+    (if (or (fx>= i n) (not (fx= (i32-vec-ref m (ar/h-err)) 0)))
+      m
+      (let* ((cs (vec-ref strata i))
+             (bplans (compiledstratum-base-plans cs))
+             (aggs (compiledstratum-agg-rules cs))
+             (spreds (compiledstratum-preds cs))
+             ((m1 !i32-vec) (exec-plan-vec m bplans 0 (vec-len bplans) vt))
+             ((m2 !i32-vec) (if (fx= (vec-len aggs) 0)
+                              m1
+                              (agg/exec-agg-rules m1 aggs 0 (vec-len aggs) pmap tab vt)))
+             ((m3 !i32-vec) (sync-stratum-preds m2 spreds 0 (vec-len spreds)))
+             ((m4 !i32-vec) (if (compiledstratum-recursive cs)
+                              (run-seminaive-loop m3 cs 0 max-iters vt)
+                              m3)))
+        (eval-strata-loop m4 strata (fx+ i 1) n pmap tab vt max-iters))))
+
+  ;; Verifies every atom ID in an i32-vec lies in [0, nvals).
+  (def- check-fact-ids ((v i32-vec) (i i64) (n i64) (nvals i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      (t (let ((id (i32-vec-ref v i)))
+           (if (or (fx< id 0) (fx>= id nvals)) nil (check-fact-ids v (fx+ i 1) n nvals))))))
+
+  ;; Defense-in-depth validation of pre-interned fact rows in a caller-supplied DlPlan.
+  (def- check-plan-facts ((facts (vec ast/DlFactRow)) (i i64) (n i64)
+                          (preds (vec ast/DlPredMeta)) (np i64) (nvals i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((fr (vec-ref facts i))
+             (pid (ast/dlfactrow-pred-id fr))
+             (vs (ast/dlfactrow-vals fr)))
+        (if (or (fx< pid 0) (fx>= pid np)
+                (not (fx= (i32-vec-len vs) (ast/dlpredmeta-arity (vec-ref preds pid))))
+                (not (check-fact-ids vs 0 (i32-vec-len vs) nvals)))
+          nil
+          (check-plan-facts facts (fx+ i 1) n preds np nvals)))))
+
+  ;; Validates body literals of one rule against pmap and preds.
+  (def- check-plan-body ((body (vec ast/DlLit)) (i i64) (n i64)
+                         (pmap (map str i64)) (preds (vec ast/DlPredMeta)) (np i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((lt (vec-ref body i))
+             (nm (ast/dllit-pred lt)))
+        (if (not (has pmap nm))
+          nil
+          (let ((pid (get pmap nm)))
+            (if (or (fx< pid 0) (fx>= pid np)
+                    (not (fx= (vec-len (ast/dllit-args lt)) (ast/dlpredmeta-arity (vec-ref preds pid)))))
+              nil
+              (check-plan-body body (fx+ i 1) n pmap preds np)))))))
+
+  ;; Validates all rules in a caller-supplied DlPlan (known preds, arities, and <= 256 vars).
+  (def- check-plan-rules ((rules (vec ast/DlRule)) (i i64) (n i64)
+                          (pmap (map str i64)) (preds (vec ast/DlPredMeta)) (np i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((rl (vec-ref rules i))
+             (hp (ast/dlrule-head-pred rl))
+             (body (ast/dlrule-body rl)))
+        (if (not (has pmap hp))
+          nil
+          (let ((pid (get pmap hp)))
+            (if (or (fx< pid 0) (fx>= pid np)
+                    (not (fx= (vec-len (ast/dlrule-head-args rl)) (ast/dlpredmeta-arity (vec-ref preds pid))))
+                    (not (check-plan-body body 0 (vec-len body) pmap preds np))
+                    (fx> (agg/varmap-count (agg/num-body-vars body 0 (vec-len body) (agg/make-varmap (map) 0))) 256))
+              nil
+              (check-plan-rules rules (fx+ i 1) n pmap preds np)))))))
+
+  ;; Verifies every integer in v lies within [0, bound).
+  (def- vec-ids-ok? ((v (vec i64)) (i i64) (n i64) (bound i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((x (vec-ref v i))) (or (fx< x 0) (fx>= x bound))) nil)
+      (t (vec-ids-ok? v (fx+ i 1) n bound))))
+
+  ;; Validates all strata indices against predicate and rule counts.
+  (def- check-plan-strata ((strata (vec ast/DlStratum)) (i i64) (n i64) (np i64) (nr i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((st (vec-ref strata i)))
+        (if (and (vec-ids-ok? (ast/dlstratum-preds st) 0 (vec-len (ast/dlstratum-preds st)) np)
+                 (vec-ids-ok? (ast/dlstratum-rule-idxs st) 0 (vec-len (ast/dlstratum-rule-idxs st)) nr))
+          (check-plan-strata strata (fx+ i 1) n np nr)
+          nil))))
+
+  ;; Verifies predicate metadata arities are non-negative and within max-arity.
+  (def- check-plan-preds ((preds (vec ast/DlPredMeta)) (i i64) (np i64) (max-ar i64)) -> bool
+    (if (fx>= i np)
+      t
+      (let ((ar (ast/dlpredmeta-arity (vec-ref preds i))))
+        (if (or (fx< ar 0) (fx> ar max-ar))
+          nil
+          (check-plan-preds preds (fx+ i 1) np max-ar)))))
+
+  ;; Evaluates a validated & stratified DlPlan using the indexed semi-naive engine.
+  (def dl-eval-plan ((plan ast/DlPlan) (lim ast/DatalogLimits)) -> (r/Result ast/DlDb str)
+    (match (ast/validate-datalog-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (let* ((preds (ast/dlplan-preds plan))
+              (pmap (ast/dlplan-pred-map plan))
+              (tab (ast/dlplan-interner plan))
+              (rules (ast/dlplan-rules plan))
+              (strata (ast/dlplan-strata plan))
+              (facts (ast/dlplan-facts plan))
+              (np (vec-len preds))
+              (nr (vec-len rules))
+              (nvals (ast/dlinterner-count tab)))
+         (if (or (fx< nvals 0) (fx> nvals (pvec-len (ast/dlinterner-vals tab)))
+                 (not (check-plan-preds preds 0 np (ast/lim-i64 (ast/dataloglimits-max-arity vlim))))
+                 (not (check-plan-facts facts 0 (vec-len facts) preds np nvals))
+                 (not (check-plan-rules rules 0 nr pmap preds np))
+                 (not (check-plan-strata strata 0 (vec-len strata) np nr)))
+           (r/Err "datalog: malformed DlPlan")
+           (let* ((cpr (compile-all-strata strata 0 (vec-len strata) rules pmap tab
+                         (make-idxreg (map) nil 0) nil))
+                  (raw-cs (car cpr))
+                  (ireg (cdr cpr))
+                  (gpr (group-idx-specs (reverse (idxreg-specs ireg)) 0 np 0 (map) nil))
+                  (grouped-specs (car gpr))
+                  (rm (cdr gpr))
+                  (dummy-cs (make-compiledstratum (vec) nil (vec) (vec) (vec)))
+                  ((cs0 (!vec CompiledStratum)) (vec-make (vec-len raw-cs) dummy-cs))
+                  (cstrata (remap-strata raw-cs 0 (vec-len raw-cs) rm cs0))
+                  ((m0 !i32-vec) (ar/arena-init-atoms (ar/arena-new preds grouped-specs vlim) nvals))
+                  ((m1 !i32-vec) (agg/load-facts m0 facts 0 (vec-len facts)))
+                  ((m2 !i32-vec) (ar/sync-all-preds m1))
+                  (vt (agg/build-val-table tab))
+                  ((mf i32-vec) (eval-strata-loop m2 cstrata 0 (vec-len cstrata) pmap tab vt
+                                  (ast/lim-i64 (ast/dataloglimits-max-iters vlim)))))
+             (if (not (fx= (i32-vec-ref mf (ar/h-err)) 0))
+               (r/Err (ar/arena-err-msg (i32-vec-ref mf (ar/h-err))))
+               (let* ((ntab (ar/arena-flush-interner mf tab))
+                      (niters (i32-vec-ref mf (ar/h-iters)))
+                      (used-steps (fx- (ast/lim-i64 (ast/dataloglimits-max-join-steps vlim))
+                                       (i32-vec-ref mf (ar/h-steps))))
+                      (tot (i32-vec-ref mf (ar/h-tot)))
+                      (rels (ar/arena-extract-rels mf preds)))
+                 (r/Ok (ast/make-dldb ntab preds pmap rels niters used-steps tot))))))))))
+
+  ;; Validates, stratifies, and evaluates a DlProgram under explicit DatalogLimits.
+  (def dl-eval-limits ((prog ast/DlProgram) (lim ast/DatalogLimits)) -> (r/Result ast/DlDb str)
+    (match (par/dl-stratify prog lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok plan) (dl-eval-plan plan lim))))
+
+  ;; Validates, stratifies, and evaluates a DlProgram under default-datalog-limits.
+  (def dl-eval ((prog ast/DlProgram)) -> (r/Result ast/DlDb str)
+    (dl-eval-limits prog (ast/default-datalog-limits)))
+
+  ;; Forwarded textbook naive fixpoint evaluator under explicit limits.
+  (def dl-eval-naive-limits ((prog ast/DlProgram) (lim ast/DatalogLimits)) -> (r/Result ast/DlDb str)
+    (agg/dl-eval-naive-limits prog lim))
+
+  ;; Forwarded textbook naive fixpoint evaluator under default limits.
+  (def dl-eval-naive ((prog ast/DlProgram)) -> (r/Result ast/DlDb str)
+    (agg/dl-eval-naive prog))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Querying evaluated databases (pattern matching + full relation extraction)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the DlRel for pred in db, or None if pred does not exist.
+  (def dl-query-rel ((db ast/DlDb) (pred str)) -> (r/Option ast/DlRel)
+    (let ((pmap (ast/dldb-pred-map db)))
+      (if (has pmap pred)
+        (r/Some (vec-ref (ast/dldb-rels db) (get pmap pred)))
+        (r/None))))
+
+  ;; Returns the number of tuples in predicate pred (0 if absent).
+  (def dl-rel-count ((db ast/DlDb) (pred str)) -> i64
+    (match (dl-query-rel db pred)
+      ((r/None) 0)
+      ((r/Some rel) (ast/dlrel-count rel))))
+
+  ;; Returns all tuples of predicate pred as a canonically sorted list of DlVal vectors.
+  (def dl-rel-tuples ((db ast/DlDb) (pred str)) -> (list (vec ast/DlVal))
+    (match (dl-query-rel db pred)
+      ((r/None) nil)
+      ((r/Some rel) (ast/dl-rel-sorted-rows db rel))))
+
+  ;; Matches one decoded DlVal row against a query pattern vector.
+  (def- match-query-row ((row (vec ast/DlVal)) (pat (vec ast/DlTerm)) (i i64) (ar i64)
+                         (env (map str ast/DlVal))) -> bool
+    (if (fx>= i ar)
+      t
+      (let ((rv (vec-ref row i)))
+        (match (vec-ref pat i)
+          ((ast/DlConst cv)
+           (if (ast/dl-val-eq rv cv) (match-query-row row pat (fx+ i 1) ar env) nil))
+          ((ast/DlVar vn)
+            (cond
+              ((equal vn "_") (match-query-row row pat (fx+ i 1) ar env))
+              ((has env vn)
+               (if (ast/dl-val-eq rv (get env vn)) (match-query-row row pat (fx+ i 1) ar env) nil))
+              (t (match-query-row row pat (fx+ i 1) ar (put env vn rv)))))))))
+
+  ;; Filters sorted rows matching pattern pat.
+  (def- filter-query-rows ((rows (list (vec ast/DlVal))) (pat (vec ast/DlTerm)) (ar i64)
+                           (acc (list (vec ast/DlVal)))) -> (list (vec ast/DlVal))
+    (if (null rows)
+      (reverse acc)
+      (let ((rw (car rows)))
+        (filter-query-rows (cdr rows) pat ar
+          (if (match-query-row rw pat 0 ar (map)) (cons rw acc) acc)))))
+
+  ;; Queries predicate pred against pattern vector of DlTerms, returning canonically sorted matching tuples.
+  (def dl-query ((db ast/DlDb) (pred str) (pat (vec ast/DlTerm))) -> (r/Result (list (vec ast/DlVal)) str)
+    (match (dl-query-rel db pred)
+      ((r/None) (r/Ok nil))
+      ((r/Some rel)
+       (let ((ar (ast/dlrel-arity rel)))
+         (if (not (fx= ar (vec-len pat)))
+           (r/Err (cat "datalog: query arity mismatch for " pred
+                       " (expected " (str ar) ", got " (str (vec-len pat)) ")"))
+           (r/Ok (filter-query-rows (ast/dl-rel-sorted-rows db rel) pat ar nil))))))))

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
+;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/ml/ suites
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [section] (default: all; see --help)
 ;;;   m0..m12  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
 ;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
@@ -9,10 +9,10 @@
 ;;;   m14     GAP-1..6 suites (quant MMA, BSHD/cuBLASLt, decode GEMV, CPU BF16 packs, A100 train, multi-GPU/DLPack),
 ;;;           ViT-B/16 & OSS framework parity, W34 safety/safetensors, W5 vec4 TBE, and GGUF Q8_0 / Q4_0 decode
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as j)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import testkit :as tk)
 
 ;; Return a non-empty environment variable value or nil when unset or empty.
 (def env-nonempty-nil (name) !exec
@@ -187,10 +187,10 @@
 
 ;; Build a temporary pure probe source verifying all 4 M0 modules compile and run under --caps none.
 (def m0-pure-probe-src ()
-  (cat "(import exp.ml.num :as num)\n"
-       "(import exp.ml.bin_codec :as bc)\n"
-       "(import exp.ml.math_pure :as mp)\n"
-       "(import exp.ml.philox :as ph)\n"
+  (cat "(import ml.num :as num)\n"
+       "(import ml.bin_codec :as bc)\n"
+       "(import ml.math_pure :as mp)\n"
+       "(import ml.philox :as ph)\n"
        "(def main ()\n"
        "  (let* ((a (num/u32-add 40 2))\n"
        "         (b (bc/f32-to-bits (mp/exp 0.0)))\n"
@@ -217,11 +217,11 @@
 
 ;; Build a pure --caps none probe source importing all 5 M1a modules.
 (def m1a-pure-probe-src () -> str
-  (cat "(import exp.ml.gpu_ir :as ir)\n"
-       "(import exp.ml.kernels :as k)\n"
-       "(import exp.ml.gpu_fe :as fe)\n"
-       "(import exp.ml.gpu_verify :as gv)\n"
-       "(import exp.ml.simt_sim :as sim)\n\n"
+  (cat "(import ml.gpu_ir :as ir)\n"
+       "(import ml.kernels :as k)\n"
+       "(import ml.gpu_fe :as fe)\n"
+       "(import ml.gpu_verify :as gv)\n"
+       "(import ml.simt_sim :as sim)\n\n"
        ";; Smoke-test pure --caps none compilation of all M1a modules.\n"
        "(def main () -> str\n"
        "  (let* ((p (fe/parse-kernel (k/kernel-vec-add-f32)))\n"
@@ -248,12 +248,12 @@
 
 ;; Build a pure --caps none probe source importing all 3 M1b modules.
 (def m1b-pure-probe-src () -> str
-  (cat "(import exp.ml.kernels :as k)\n"
-       "(import exp.ml.gpu_fe :as fe)\n"
-       "(import exp.ml.gpu_verify :as gv)\n"
-       "(import exp.ml.ptx_emit :as pe)\n"
-       "(import exp.ml.ptx_parse :as pp)\n"
-       "(import exp.ml.ptx_interp :as pi)\n\n"
+  (cat "(import ml.kernels :as k)\n"
+       "(import ml.gpu_fe :as fe)\n"
+       "(import ml.gpu_verify :as gv)\n"
+       "(import ml.ptx_emit :as pe)\n"
+       "(import ml.ptx_parse :as pp)\n"
+       "(import ml.ptx_interp :as pi)\n\n"
        ";; Smoke-test pure --caps none compilation of all M1b modules.\n"
        "(def main () -> str\n"
        "  (let* ((p (fe/parse-kernel (k/kernel-vec-add-f32)))\n"
@@ -286,10 +286,10 @@
 
 ;; Build a pure --caps none probe source importing cpu_emit.
 (def m2a-pure-probe-src () -> str
-  (cat "(import exp.ml.kernels :as k)\n"
-       "(import exp.ml.gpu_fe :as fe)\n"
-       "(import exp.ml.gpu_verify :as gv)\n"
-       "(import exp.ml.cpu_emit :as ce)\n\n"
+  (cat "(import ml.kernels :as k)\n"
+       "(import ml.gpu_fe :as fe)\n"
+       "(import ml.gpu_verify :as gv)\n"
+       "(import ml.cpu_emit :as ce)\n\n"
        ";; Smoke-test pure --caps none compilation of cpu_emit.\n"
        "(def main () -> str\n"
        "  (let* ((p (fe/parse-kernel (k/kernel-tiled-matmul-f32)))\n"
@@ -317,9 +317,9 @@
 
 ;; Build a pure --caps none probe source importing shape, tensor, and ops.
 (def m2b-pure-probe-src () -> str
-  (cat "(import exp.ml.shape :as sh)\n"
-       "(import exp.ml.tensor :as ten)\n"
-       "(import exp.ml.ops :as ops)\n\n"
+  (cat "(import ml.shape :as sh)\n"
+       "(import ml.tensor :as ten)\n"
+       "(import ml.ops :as ops)\n\n"
        ";; Smoke-test pure --caps none compilation and execution of M2b pure tensors/ops.\n"
        "(def main () -> str\n"
        "  (let* ((a (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))\n"
@@ -347,9 +347,9 @@
 
 ;; Build a pure --caps none probe source importing autograd.
 (def m3a-pure-probe-src () -> str
-  (cat "(import exp.ml.tensor :as ten)\n"
-       "(import exp.ml.ops :as ops)\n"
-       "(import exp.ml.autograd :as ag)\n\n"
+  (cat "(import ml.tensor :as ten)\n"
+       "(import ml.ops :as ops)\n"
+       "(import ml.autograd :as ag)\n\n"
        ";; Smoke-test pure --caps none compilation and execution of M3a autograd.\n"
        "(def main () -> str\n"
        "  (let* ((x (ten/tensor-scalar-f64 3.0))\n"
@@ -377,9 +377,9 @@
 
 ;; Build a pure --caps none probe source importing graph and fuse.
 (def m3b-pure-probe-src () -> str
-  (cat "(import exp.ml.ops :as ops)\n"
-       "(import exp.ml.graph :as gr)\n"
-       "(import exp.ml.fuse :as fu)\n\n"
+  (cat "(import ml.ops :as ops)\n"
+       "(import ml.graph :as gr)\n"
+       "(import ml.fuse :as fu)\n\n"
        ";; Smoke-test pure --caps none compilation of graph capture and Alien-S-GPU fusion.\n"
        "(def main () -> str\n"
        "  (let* ((g (gr/ml-capture \"probe\" 1\n"
@@ -409,11 +409,11 @@
 
 ;; Build a pure --caps none probe source importing nn and optim.
 (def m4-pure-probe-src () -> str
-  (cat "(import exp.ml.philox :as ph)\n"
-       "(import exp.ml.tensor :as ten)\n"
-       "(import exp.ml.autograd :as ag)\n"
-       "(import exp.ml.nn :as nn)\n"
-       "(import exp.ml.optim :as opt)\n\n"
+  (cat "(import ml.philox :as ph)\n"
+       "(import ml.tensor :as ten)\n"
+       "(import ml.autograd :as ag)\n"
+       "(import ml.nn :as nn)\n"
+       "(import ml.optim :as opt)\n\n"
        ";; Smoke-test pure --caps none compilation of M4 nn and optim.\n"
        "(def main () -> str\n"
        "  (let* ((cfg (nn/make-minigptcfg 16 8 2 1 16 4 10000.0 1e-5))\n"
@@ -462,13 +462,13 @@
         nil
         "ML_LARGE_SAFETENSORS_OK"))))
 
-;; Build a pure --caps none probe source importing exp.ml.cuda_ops and verifying PTX emission.
+;; Build a pure --caps none probe source importing ml.cuda_ops and verifying PTX emission.
 (def m6-pure-probe-src () -> str
-  (cat "(import exp.ml.gpu_verify :as gv)\n"
-       "(import exp.ml.ptx_emit :as pe)\n"
-       "(import exp.ml.ptx_parse :as pp)\n"
-       "(import exp.ml.cuda_ops :as cops)\n\n"
-       ";; Smoke-test pure --caps none compilation of exp.ml.cuda_ops.\n"
+  (cat "(import ml.gpu_verify :as gv)\n"
+       "(import ml.ptx_emit :as pe)\n"
+       "(import ml.ptx_parse :as pp)\n"
+       "(import ml.cuda_ops :as cops)\n\n"
+       ";; Smoke-test pure --caps none compilation of ml.cuda_ops.\n"
        "(def main () -> str\n"
        "  (let* ((k1 (cops/cuda-op-unary-kernel 'gelu 'f32))\n"
        "         (k2 (cops/cuda-op-gemm-kernel 'f32 nil t))\n"
@@ -500,16 +500,16 @@
 
 ;; Build a pure --caps none probe source importing all 7 pure M7/Track 3 modules.
 (def m7-pure-probe-src () -> str
-  (cat "(import exp.ml.tensor :as ten)\n"
-       "(import exp.ml.gpu_fe :as fe)\n"
-       "(import exp.ml.gpu_verify :as gv)\n"
-       "(import exp.ml.mixed_precision :as mp)\n"
-       "(import exp.ml.bpe :as bpe)\n"
-       "(import exp.ml.lora :as lora)\n"
-       "(import exp.ml.flash_attn :as fa)\n"
-       "(import exp.ml.defkernel :as dk)\n"
-       "(import exp.ml.air_ptx :as ap)\n"
-       "(import exp.ml.pytree_uniq :as pu)\n\n"
+  (cat "(import ml.tensor :as ten)\n"
+       "(import ml.gpu_fe :as fe)\n"
+       "(import ml.gpu_verify :as gv)\n"
+       "(import ml.mixed_precision :as mp)\n"
+       "(import ml.bpe :as bpe)\n"
+       "(import ml.lora :as lora)\n"
+       "(import ml.flash_attn :as fa)\n"
+       "(import ml.defkernel :as dk)\n"
+       "(import ml.air_ptx :as ap)\n"
+       "(import ml.pytree_uniq :as pu)\n\n"
        ";; Minimal defkernel smoke probe for pure --caps none compilation.\n"
        "(dk/defkernel probe-dk-noop\n"
        "  ((x (slice f32 global mut))\n"
@@ -606,13 +606,13 @@
 
 ;; Build a pure --caps none probe source importing all M8 pure modules (shape, verify_num, verify_pytree, verify_gpu, gpu_bank_check).
 (def m8-pure-probe-src () -> str
-  (cat "(import exp.ml.shape :as shape)\n"
-       "(import exp.ml.verify_num :as vnum)\n"
-       "(import exp.ml.verify_pytree :as vpt)\n"
-       "(import exp.ml.verify_gpu :as vgpu)\n"
-       "(import exp.ml.gpu_bank_check :as gbc)\n"
-       "(import exp.ml.gpu_fe :as fe)\n"
-       "(import exp.ml.kernels :as k)\n\n"
+  (cat "(import ml.shape :as shape)\n"
+       "(import ml.verify_num :as vnum)\n"
+       "(import ml.verify_pytree :as vpt)\n"
+       "(import ml.verify_gpu :as vgpu)\n"
+       "(import ml.gpu_bank_check :as gbc)\n"
+       "(import ml.gpu_fe :as fe)\n"
+       "(import ml.kernels :as k)\n\n"
        ";; Smoke-test pure --caps none compilation of M8 verification modules.\n"
        "(def main () -> str\n"
        "  (let* ((s-ok (fx= (shape/broadcast-dim-rule 1 16) 16))\n"
@@ -643,7 +643,7 @@
           tally))
       (run-marker-check repo-dir
         "m8 pure --verify-native --caps none (verify_fusion_laws)"
-        (list alien "--verify-native" "--file" "lib/exp/ml/verify_fusion_laws.aln" "--json")
+        (list alien "--verify-native" "--file" "lib/ml/verify_fusion_laws.aln" "--json")
         nil
         "\"pure\":true,\"caps\":\"none\"")
       (run-modes repo-dir
@@ -711,11 +711,11 @@
         "M8_CORE_FIXPERF_ALL_PASSED"
         (ml-modes)))))
 
-;; Return Alien source probing pure --caps none compilation and evaluation of exp.ml.recsys.
+;; Return Alien source probing pure --caps none compilation and evaluation of ml.recsys.
 (def m9-pure-probe-src () -> str
-  (cat "(import exp.ml.philox :as ph)\n"
-       "(import exp.ml.tensor :as ten)\n"
-       "(import exp.ml.recsys :as rec)\n"
+  (cat "(import ml.philox :as ph)\n"
+       "(import ml.tensor :as ten)\n"
+       "(import ml.recsys :as rec)\n"
        "(def main () -> str\n"
        "  (let* ((cfg (rec/make-dlrmcfg 4 4 '(\"t0\" \"t1\") '(8 6) '(4) '(8 1) 'sum))\n"
        "         (p (rec/init-dlrm cfg (ph/rng-key 1 2)))\n"
@@ -730,10 +730,10 @@
 
 ;; Return Alien source probing pure --caps none compilation of M9 inference modules.
 (def m9-infer-probe-src () -> str
-  (cat "(import exp.ml.sampling :as samp)\n"
-       "(import exp.ml.spec_decode :as sd)\n"
-       "(import exp.ml.kv_pager :as kp)\n"
-       "(import exp.ml.infer_openai :as oai)\n"
+  (cat "(import ml.sampling :as samp)\n"
+       "(import ml.spec_decode :as sd)\n"
+       "(import ml.kv_pager :as kp)\n"
+       "(import ml.infer_openai :as oai)\n"
        "(def main () -> str\n"
        "  (let* ((scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 0 '(2) nil))\n"
        "         (rv (samp/sampling-validate-config scfg))\n"
@@ -755,7 +755,7 @@
                  (print (cat "[FAIL] m9 pure probe write failed: " probe-path))
                  (tally-fail tally))
                (run-marker-check repo-dir
-                 "m9 pure --caps none (exp.ml.recsys)"
+                 "m9 pure --caps none (ml.recsys)"
                  (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
                  nil
                  "M9_PURE_CAPS_NONE_OK"
@@ -813,11 +813,11 @@
 
 ;; Return Alien source probing pure --caps none compilation of M10 pure modules.
 (def m10-pure-probe-src () -> str
-  (cat "(import exp.ml.recsys_models :as rm)\n"
-       "(import exp.ml.recsys_serve :as rs)\n"
-       "(import exp.ml.trainer_core :as tc)\n"
-       "(import exp.ml.flash_hstu :as fh)\n"
-       "(import exp.ml.tbe :as tbe)\n"
+  (cat "(import ml.recsys_models :as rm)\n"
+       "(import ml.recsys_serve :as rs)\n"
+       "(import ml.trainer_core :as tc)\n"
+       "(import ml.flash_hstu :as fh)\n"
+       "(import ml.tbe :as tbe)\n"
        "(def main () -> str\n"
        "  (let* ((n (rm/ndcg-at-k '(0.9 0.5) '(1.0 0.0) 2))\n"
        "         (b (rs/bucket-batch-size 5 32))\n"
@@ -963,7 +963,7 @@
     ((and (not (null (car needs))) (all-in-p (car needs) allowed)) t)
     (t (needs-within-p (cdr needs) allowed))))
 
-;; The C compilers rt-build-daemon (lib/exp/ml/runtime_build.aln) accepts for alien-ml-rt.
+;; The C compilers rt-build-daemon (lib/ml/runtime_build.aln) accepts for alien-ml-rt.
 (def- daemon-ccs () -> (list str)
   (list "gcc" "cc" "clang"))
 
@@ -1018,7 +1018,7 @@
 
 ;; Source of a probe that builds, or reuses by its source-hash sidecar, ext/ml/build/alien-ml-rt and prints its path.
 (def- m12-rt-bin-src () -> str
-  (cat "(import exp.ml.runtime :as rt)\n"
+  (cat "(import ml.runtime :as rt)\n"
        "(def main () -> i64 (!io !fs !fs-ro !exec)\n"
        "  (let ((r (rt/rt-build-daemon \".\" nil)))\n"
        "    (print (if (eq (car r) 'ok) (cat \"M12_RT_BIN=\" (cdr r)) \"M12_RT_BIN_FAILED\"))\n"
@@ -1078,16 +1078,16 @@
 
 ;; Return the canonical list of all 10 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
-  (list "lib/exp/ml/shape.aln"
-        "lib/exp/ml/verify_num.aln"
-        "lib/exp/ml/verify_pytree.aln"
-        "lib/exp/ml/verify_gpu.aln"
-        "lib/exp/ml/verify_fusion_laws.aln"
-        "lib/exp/ml/verify_paged_kv.aln"
-        "lib/exp/ml/verify_infer.aln"
-        "lib/exp/ml/verify_mem_plan.aln"
-        "lib/exp/ml/verify_checkpoint.aln"
-        "lib/exp/ml/verify_tbe_hstu.aln"))
+  (list "lib/ml/shape.aln"
+        "lib/ml/verify_num.aln"
+        "lib/ml/verify_pytree.aln"
+        "lib/ml/verify_gpu.aln"
+        "lib/ml/verify_fusion_laws.aln"
+        "lib/ml/verify_paged_kv.aln"
+        "lib/ml/verify_infer.aln"
+        "lib/ml/verify_mem_plan.aln"
+        "lib/ml/verify_checkpoint.aln"
+        "lib/ml/verify_tbe_hstu.aln"))
 
 ;; Build env-pairs ensuring $HOME/.local/bin (Lean 4 / elan) is on PATH when present.
 (def verify-env-pairs () (!fs-ro !exec)
@@ -1104,7 +1104,7 @@
         (t (list (cons "PATH" (cat local-bin ":" cur-path)))))
       nil)))
 
-;; Find the last non-empty JSON object line in stdout and decode it via exp.sjson.
+;; Find the last non-empty JSON object line in stdout and decode it via sjson.
 (def- decode-json-from-lines ((lines (list str)))
   (if (null lines)
     (cons 'err "no JSON object line in output")
@@ -1283,7 +1283,7 @@
                  "marker" marker)
             t3))))
 
-;; Run turnkey Full-Stack Verification Certificate target, write JSON cert via exp.sjson, and print summary table.
+;; Run turnkey Full-Stack Verification Certificate target, write JSON cert via sjson, and print summary table.
 (def run-verify (repo-dir alien cert-path) (!io !fs !fs-ro !exec !try)
   (let* ((start (sys-time-ns))
          (env-pairs (verify-env-pairs))
@@ -1374,7 +1374,7 @@
                                 (equal se-status "PASS"))
                          "PASS"
                          "FAIL"))
-         (fl-rec (find-mod-rec mod-recs "lib/exp/ml/verify_fusion_laws.aln"))
+         (fl-rec (find-mod-rec mod-recs "lib/ml/verify_fusion_laws.aln"))
          (fl-status (if (and (equal (j/jget-str fl-rec "status" "FAIL") "PASS")
                              dv-present
                              (equal dv-status "PASS"))
@@ -1460,7 +1460,7 @@
                      (map "status" ph-layer-status
                           "hygiene_status" ph-status
                           "suite" "m10_ptx_hygiene_test"
-                          "scope" "Zero !dyn/em-dash across lib/exp/ml, Wave-T9A --strict-types --caps none on 13 pure ML modules, and ptxas sm_80/sm_89/sm_90 0-spill/0-stack on all built-in and generated PTX modules"))
+                          "scope" "Zero !dyn/em-dash across lib/ml, Wave-T9A --strict-types --caps none on 13 pure ML modules, and ptxas sm_80/sm_89/sm_90 0-spill/0-stack on all built-in and generated PTX modules"))
                 "suites" (vec fp-rec dv-rec rt-rec fi-rec qp-rec ss-rec se-rec rl-rec fg-rec ph-rec)
                 "summary"
                 (map "passed" p-cnt
@@ -2416,7 +2416,7 @@
                    (progn
                      (print-err "Error: failed to create temporary directory")
                      1)
-                   (let* ((_h (print (cat "=== Running exp.ml test suites (" section ") with " alien " ===")))
+                   (let* ((_h (print (cat "=== Running ml test suites (" section ") with " alien " ===")))
                           (tr (xa-try (lambda ()
                                         (if (equal section "verify")
                                           (run-verify repo-dir alien cert-path)

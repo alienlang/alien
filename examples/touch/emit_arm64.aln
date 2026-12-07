@@ -1,14 +1,14 @@
 #!/usr/bin/env alien-run
 ;;; examples/touch/emit_arm64.aln -- Compile a checked Touch Pure Profile
-;;; app source via exp.touch.aot_arm64 and atomically write the
+;;; app source via touch.aot_arm64 and atomically write the
 ;;; freestanding AArch64 relocatable object (`AmAotVTable` + schema
 ;;; descriptor + surface_profile companion) to the given path.
 ;;;
 ;;; Usage:
 ;;;   emit_arm64.aln <src.aln> <out.o> <sym_prefix> <ios|android> [legacy|wave3]
 
-(import exp.touch.aot_arm64 :as aa)
-(import exp.sh :as sh)
+(import touch.aot_arm64 :as aa)
+(import sh :as sh)
 (import result :as res)
 
 ;; Parse the target name from command line (ios -> Mach-O, android -> ELF64).

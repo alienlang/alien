@@ -1,4 +1,4 @@
-;;; tests/acr/t_r107_dw_lakehouse_nonce_http.aln -- R107 regressions for the exp.dw.lakehouse M3 catalog and S3 client.
+;;; tests/acr/t_r107_dw_lakehouse_nonce_http.aln -- R107 regressions for the dw.lakehouse M3 catalog and S3 client.
 ;;; (1) Every commit attempt carries a per-attempt nonce in its stripe names and manifest key. Two concurrent appends of
 ;;; identical rows on a healthy cluster used to both report Ok 1 while one row was lost (the loser recognized the
 ;;; winner's identically named stripe as its own), and two creates or empty appends in one microsecond shared one head
@@ -9,10 +9,10 @@
 ;;; Content-Range headers fail closed; SP/HTAB around field values and zero-padded chunk sizes are accepted.
 
 (import result)
-(import exp.dw.schema)
-(import exp.dw.column)
-(import exp.dw.format)
-(import exp.dw.lakehouse)
+(import dw.schema)
+(import dw.column)
+(import dw.format)
+(import dw.lakehouse)
 (import acr_net)
 (import acr_raft)
 
@@ -31,7 +31,7 @@
 
 ;; Printable form of a lakehouse result.
 (def- res-str (r)
-  (match r ((result/Ok v) (cat "OK " (format-sexp v))) ((result/Err e) (cat "ERR " (exp.dw.schema/dw-err-msg e)))))
+  (match r ((result/Ok v) (cat "OK " (format-sexp v))) ((result/Err e) (cat "ERR " (dw.schema/dw-err-msg e)))))
 
 ;; True when s is lowercase hex over [i..e).
 (def- hex-run-p ((s str) (i i64) (e i64)) -> bool
@@ -173,13 +173,13 @@
     (vec "plain reply" "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nConnection: close\r\n\r\nhello" nil "OK \"hello\"")))
 
 ;; Run each framing case against the canned server (which serves the replies in order); returns the failure count.
-(def- run-framing ((cfg exp.dw.lakehouse/DwS3Config) (cases (list (tuple str str bool str))) (fails i64)) -> i64 !io
+(def- run-framing ((cfg dw.lakehouse/DwS3Config) (cases (list (tuple str str bool str))) (fails i64)) -> i64 !io
   (if (null cases)
     fails
     (let* ((cs (car cases))
            (r (if (at cs 2)
-                (res-str (exp.dw.lakehouse/dw-s3-get-range cfg "probe/a.bin" 4 9))
-                (res-str (exp.dw.lakehouse/dw-s3-get cfg "probe/a.bin"))))
+                (res-str (dw.lakehouse/dw-s3-get-range cfg "probe/a.bin" 4 9))
+                (res-str (dw.lakehouse/dw-s3-get cfg "probe/a.bin"))))
            (want (at cs 3))
            (ok (if (string-eq-at want 0 "OK ") (equal r want) (string-eq-at r 0 want))))
       (run-framing cfg (cdr cases) (fx+ fails (check (cat (at cs 0) ": got " r " want " want) ok))))))
@@ -192,7 +192,7 @@
 (def- test-framing () -> i64 (!io !actors)
   (let* ((cases (framing-cases))
          (port (canned-start (replies-of cases)))
-         (cfg (exp.dw.lakehouse/make-dws3config "127.0.0.1" port "aliendw-lake" "us-east-1" "AKIAALIEN001"
+         (cfg (dw.lakehouse/make-dws3config "127.0.0.1" port "aliendw-lake" "us-east-1" "AKIAALIEN001"
                 "super-secret-s3-key-2026" 1796545000 (sys-time-ns)))
          (fails (run-framing cfg cases 0)))
     (print "[t_r107] s3 framing cases=" (len cases) " failed=" fails)
@@ -204,25 +204,25 @@
 
 ;; The two-column schema of the catalog tests.
 (def- sales-schema ()
-  (match (exp.dw.schema/dw-make-schema "sales"
-           (exp.dw.schema/dw-pvec-from-list
-             (list (exp.dw.schema/make-dwcoldef "id" (exp.dw.schema/DwI64) nil)
-                   (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) nil)))
+  (match (dw.schema/dw-make-schema "sales"
+           (dw.schema/dw-pvec-from-list
+             (list (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil)
+                   (dw.schema/make-dwcoldef "amt" (dw.schema/DwF64) nil)))
            (pvec-empty))
     ((result/Ok x) x) ((result/Err _) (error "t_r107: schema"))))
 
 ;; A one-row stripe of the sales schema.
 (def- one-stripe (sbbf-t sc (id i64) (amt f64))
-  (pvec-ref (exp.dw.column/dwtable-stripes
-              (exp.dw.column/dw-build-table-from-rows sbbf-t sc
-                (exp.dw.schema/dw-pvec-from-list
-                  (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 id) (exp.dw.schema/DwValF64 amt)))))
+  (pvec-ref (dw.column/dwtable-stripes
+              (dw.column/dw-build-table-from-rows sbbf-t sc
+                (dw.schema/dw-pvec-from-list
+                  (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI64 id) (dw.schema/DwValF64 amt)))))
                 0))
             0))
 
 ;; The raw catalog index, read linearizably from the Raft cluster ("" when unreadable).
-(def- raw-index ((rc exp.dw.lakehouse/DwRaftCatalog)) -> str !actors
-  (let ((v (acr_raft/raft-kv-get (exp.dw.lakehouse/dwraftcatalog-cluster rc) "dw/catalog/index" 3000)))
+(def- raw-index ((rc dw.lakehouse/DwRaftCatalog)) -> str !actors
+  (let ((v (acr_raft/raft-kv-get (dw.lakehouse/dwraftcatalog-cluster rc) "dw/catalog/index" 3000)))
     (if (null v) "" v)))
 
 ;; Raft head value `ver:mkey` of table tname in a raw catalog index (`tname=ver:mkey` lines), or "".
@@ -241,10 +241,10 @@
 (def- race-op ((kind i64) rc sc st) -> str (!io !actors)
   (cond
     ((fx= kind 0)
-     (res-str (exp.dw.lakehouse/dw-raft-commit-append! rc "sales" 0 (exp.dw.schema/dw-pvec-from-list (list st))
-                (exp.dw.format/CODEC-LZ4))))
-    ((fx= kind 1) (res-str (exp.dw.lakehouse/dw-raft-create-table! rc "events" sc)))
-    (t (res-str (exp.dw.lakehouse/dw-raft-commit-append! rc "events" 0 (pvec-empty) (exp.dw.format/CODEC-LZ4))))))
+     (res-str (dw.lakehouse/dw-raft-commit-append! rc "sales" 0 (dw.schema/dw-pvec-from-list (list st))
+                (dw.format/CODEC-LZ4))))
+    ((fx= kind 1) (res-str (dw.lakehouse/dw-raft-create-table! rc "events" sc)))
+    (t (res-str (dw.lakehouse/dw-raft-commit-append! rc "events" 0 (pvec-empty) (dw.format/CODEC-LZ4))))))
 
 ;; Receive the next RaceDone result as (slot . printed result), or (0 . "timeout") after 60 s.
 (def- recv-done () -> (pair i64 str) !actors
@@ -253,9 +253,9 @@
 ;; Run race-op kind in two actors at once. A stalled connection holds the single-threaded mock S3 store for 300 ms, so
 ;; both read the catalog index and block on their first S3 request before either can commit; then the store is
 ;; released. Returns the two printed results.
-(def- race2 ((rc exp.dw.lakehouse/DwRaftCatalog) (s3 exp.dw.lakehouse/DwS3Config) (kind i64) sc st)
+(def- race2 ((rc dw.lakehouse/DwRaftCatalog) (s3 dw.lakehouse/DwS3Config) (kind i64) sc st)
     -> (pair str str) (!io !actors)
-  (let* ((blk (acr_net/acr-tcp-connect-opt "127.0.0.1" (exp.dw.lakehouse/dws3config-port s3) 1000))
+  (let* ((blk (acr_net/acr-tcp-connect-opt "127.0.0.1" (dw.lakehouse/dws3config-port s3) 1000))
          (me (self))
          (_a (spawn (lambda ((a i64)) -> i64 (progn (send me (RaceDone 1 (race-op kind rc sc st))) a)) (list 0)))
          (_b (spawn (lambda ((a i64)) -> i64 (progn (send me (RaceDone 2 (race-op kind rc sc st))) a)) (list 0)))
@@ -271,29 +271,29 @@
       (and (equal (cdr pr) win) (string-eq-at (car pr) 0 lose-prefix))))
 
 ;; Head version and row count of table tname.
-(def- head-of ((rc exp.dw.lakehouse/DwRaftCatalog) (tname str)) -> (pair i64 i64) (!io !actors)
-  (match (exp.dw.lakehouse/dw-raft-read-table rc tname)
+(def- head-of ((rc dw.lakehouse/DwRaftCatalog) (tname str)) -> (pair i64 i64) (!io !actors)
+  (match (dw.lakehouse/dw-raft-read-table rc tname)
     ((result/Err _) (cons -1 -1))
     ((result/Ok dt)
-     (match (exp.dw.lakehouse/dw-raft-open-head rc tname)
+     (match (dw.lakehouse/dw-raft-open-head rc tname)
        ((result/Err _) (cons -1 -1))
-       ((result/Ok pr) (cons (car pr) (exp.dw.column/dwtable-total-rows dt)))))))
+       ((result/Ok pr) (cons (car pr) (dw.column/dwtable-total-rows dt)))))))
 
 ;; Stripe names of table tname's head manifest (empty when unreadable).
-(def- head-stripes ((rc exp.dw.lakehouse/DwRaftCatalog) (tname str)) -> (pvec str) (!io !actors)
-  (match (exp.dw.lakehouse/dw-raft-open-head rc tname)
+(def- head-stripes ((rc dw.lakehouse/DwRaftCatalog) (tname str)) -> (pvec str) (!io !actors)
+  (match (dw.lakehouse/dw-raft-open-head rc tname)
     ((result/Err _) (pvec-empty))
-    ((result/Ok pr) (exp.dw.format/dwmanifest-stripes (cdr pr)))))
+    ((result/Ok pr) (dw.format/dwmanifest-stripes (cdr pr)))))
 
 ;; Two healthy concurrent appends of the same row on version 0: one wins, the other must report a lost race (it used
 ;; to report Ok 1 too while its row was dropped); retrying the loser then lands version 2 with both rows.
-(def- test-identical-appends ((rc exp.dw.lakehouse/DwRaftCatalog) (s3 exp.dw.lakehouse/DwS3Config) sc st) -> i64 (!io !actors)
+(def- test-identical-appends ((rc dw.lakehouse/DwRaftCatalog) (s3 dw.lakehouse/DwS3Config) sc st) -> i64 (!io !actors)
   (let* ((pr (race2 rc s3 0 sc st))
          (_p (print "[t_r107] identical appends -> " (car pr) " | " (cdr pr)))
          (f1 (check (cat "identical concurrent appends: one OK 1 and one lost race, got " (car pr) " | " (cdr pr))
                     (one-each-p pr "OK 1" (lost-race-msg))))
-         (re (res-str (exp.dw.lakehouse/dw-raft-commit-append! rc "sales" 1 (exp.dw.schema/dw-pvec-from-list (list st))
-                        (exp.dw.format/CODEC-LZ4))))
+         (re (res-str (dw.lakehouse/dw-raft-commit-append! rc "sales" 1 (dw.schema/dw-pvec-from-list (list st))
+                        (dw.format/CODEC-LZ4))))
          (h (head-of rc "sales"))
          (_q (print "[t_r107] loser retry -> " re " head=" (car h) " rows=" (cdr h)))
          (f2 (check (cat "loser retry lands version 2 with both rows: " re " head=" (str (car h)) " rows=" (str (cdr h)))
@@ -313,7 +313,7 @@
 ;; Two concurrent creates of one table: exactly one creates it and the other reports that it exists; then two
 ;; concurrent appends of no stripes on its version 0 (identical manifests but for the timestamp): one wins, the other
 ;; must report a lost race (it used to report an unknown outcome, or Ok 1 within one microsecond).
-(def- test-creates-and-empty-appends ((rc exp.dw.lakehouse/DwRaftCatalog) (s3 exp.dw.lakehouse/DwS3Config) sc st)
+(def- test-creates-and-empty-appends ((rc dw.lakehouse/DwRaftCatalog) (s3 dw.lakehouse/DwS3Config) sc st)
     -> i64 (!io !actors)
   (let* ((pc (race2 rc s3 1 sc st))
          (_p (print "[t_r107] concurrent creates -> " (car pc) " | " (cdr pc)))
@@ -363,12 +363,12 @@
 ;; a put installs the table at version 1. The create's CAS then misses, and raft-kv-cas reports that exactly like a lost
 ;; reply. The re-read index shows the table past version 0, which is equally consistent with the create having applied
 ;; first, so the outcome is unknown.
-(def- test-superseded-create-a ((rc exp.dw.lakehouse/DwRaftCatalog) (s3 exp.dw.lakehouse/DwS3Config) sc) -> i64 (!io !actors)
-  (let* ((cl (exp.dw.lakehouse/dwraftcatalog-cluster rc))
-         (blk (acr_net/acr-tcp-connect-opt "127.0.0.1" (exp.dw.lakehouse/dws3config-port s3) 1000))
+(def- test-superseded-create-a ((rc dw.lakehouse/DwRaftCatalog) (s3 dw.lakehouse/DwS3Config) sc) -> i64 (!io !actors)
+  (let* ((cl (dw.lakehouse/dwraftcatalog-cluster rc))
+         (blk (acr_net/acr-tcp-connect-opt "127.0.0.1" (dw.lakehouse/dws3config-port s3) 1000))
          (me (self))
          (_w (spawn (lambda ((a i64)) -> i64
-                      (progn (send me (RaceDone 1 (res-str (exp.dw.lakehouse/dw-raft-create-table! rc "returns" sc)))) a))
+                      (progn (send me (RaceDone 1 (res-str (dw.lakehouse/dw-raft-create-table! rc "returns" sc)))) a))
                     (list 0)))
          (_n (nap 300))
          (idx0 (raw-index rc))
@@ -382,16 +382,16 @@
 ;; Variant B (lost CAS reply): the create's CAS entry reaches the leader while every peer RPC is dropped, a put
 ;; installing the table at version 1 is queued behind it, and the drop lasts past the create's 40 ms CAS timeout. Both
 ;; entries then commit together: the create applied and was superseded before its re-read, and must not claim exists.
-(def- test-superseded-create-b ((rc exp.dw.lakehouse/DwRaftCatalog) (s3 exp.dw.lakehouse/DwS3Config) sc) -> i64 (!io !actors)
-  (let* ((cl (exp.dw.lakehouse/dwraftcatalog-cluster rc))
-         (fast (exp.dw.lakehouse/make-dwraftcatalog cl s3 40))
-         (ldr (exp.dw.lakehouse/dw-raft-await-leader rc))
+(def- test-superseded-create-b ((rc dw.lakehouse/DwRaftCatalog) (s3 dw.lakehouse/DwS3Config) sc) -> i64 (!io !actors)
+  (let* ((cl (dw.lakehouse/dwraftcatalog-cluster rc))
+         (fast (dw.lakehouse/make-dwraftcatalog cl s3 40))
+         (ldr (dw.lakehouse/dw-raft-await-leader rc))
          (base (last-index cl ldr))
          (idx0 (raw-index rc))
-         (blk (acr_net/acr-tcp-connect-opt "127.0.0.1" (exp.dw.lakehouse/dws3config-port s3) 1000))
+         (blk (acr_net/acr-tcp-connect-opt "127.0.0.1" (dw.lakehouse/dws3config-port s3) 1000))
          (me (self))
          (_w (spawn (lambda ((a i64)) -> i64
-                      (progn (send me (RaceDone 1 (res-str (exp.dw.lakehouse/dw-raft-create-table! fast "refunds" sc)))) a))
+                      (progn (send me (RaceDone 1 (res-str (dw.lakehouse/dw-raft-create-table! fast "refunds" sc)))) a))
                     (list 0)))
          (_n1 (nap 150))
          (_c1 (acr_raft/raft-set-chaos cl 1 0 0))
@@ -416,20 +416,20 @@
 
 ;; Run the catalog cases on one 3-node cluster over the mock S3 store; returns the failure count.
 (def- test-catalog () -> i64 (!io !actors)
-  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+  (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
          (sc (sales-schema))
          (st (one-stripe sbbf-t sc 1 100.0))
-         (s3 (match (exp.dw.lakehouse/dw-s3-mock-start "aliendw-lake" "AKIAALIEN001" "super-secret-s3-key-2026" 1796545000 400)
-               ((result/Ok c) c) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (rc (match (exp.dw.lakehouse/dw-raft-catalog-start 3 s3 3000)
-               ((result/Ok c) c) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (c-ok (result/ok-p (exp.dw.lakehouse/dw-raft-create-table! rc "sales" sc)))
+         (s3 (match (dw.lakehouse/dw-s3-mock-start "aliendw-lake" "AKIAALIEN001" "super-secret-s3-key-2026" 1796545000 400)
+               ((result/Ok c) c) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
+         (rc (match (dw.lakehouse/dw-raft-catalog-start 3 s3 3000)
+               ((result/Ok c) c) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
+         (c-ok (result/ok-p (dw.lakehouse/dw-raft-create-table! rc "sales" sc)))
          (f0 (check "setup create" c-ok))
          (f1 (test-identical-appends rc s3 sc st))
          (f2 (test-creates-and-empty-appends rc s3 sc st))
          (f3 (test-superseded-create-a rc s3 sc))
          (f4 (test-superseded-create-b rc s3 sc))
-         (_s (exp.dw.lakehouse/dw-raft-catalog-stop rc)))
+         (_s (dw.lakehouse/dw-raft-catalog-stop rc)))
     (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
 
 ;; Run the S3 framing cases, then the catalog cases; any failure aborts after every case has reported.

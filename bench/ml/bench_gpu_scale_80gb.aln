@@ -13,19 +13,19 @@
 ;;;   $WT/build/alien --file bench/ml/bench_gpu_scale_80gb.aln --lib-dir $WT/lib --bin /tmp/bench_scale_80gb -O2
 ;;;   /tmp/bench_scale_80gb --call main -- --section all
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.shape :as shx)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.nn :as nn)
-(import exp.ml.autograd :as ag)
-(import exp.ml.mixed_precision :as mp)
-(import exp.ml.hf_llama :as llama)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.cuda_graph :as cg)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.shape :as shx)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.autograd :as ag)
+(import ml.mixed_precision :as mp)
+(import ml.hf_llama :as llama)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.cuda_graph :as cg)
 
 ;; ---------------------------------------------------------------------------
 ;; Utilities

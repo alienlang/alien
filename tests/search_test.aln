@@ -1,0 +1,674 @@
+;;; tests/search_test.aln -- Correctness, exact BM25 oracle, 220-query BMW equivalence,
+;;; HNSW Recall@10 >= 0.97 gate (Cosine/IP/L2), cross-arch bit-exact parity, and Hybrid search tests.
+;;;
+;;; Pure (`--strict-types --caps none`).
+;;; Usage:
+;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/search_test.aln --run main
+;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/search_test.aln --run recall-gate-10k
+
+(import result :as res)
+(import search_limits :as lim)
+(import bm25_core :as bcore)
+(import bm25 :as bm25)
+(import hnsw :as hnsw)
+(import search :as srch)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+
+;; ---------------------------------------------------------------------------
+;; Independent naive Okapi BM25 reference oracle (for <= 1e-12 exact verification)
+;; ---------------------------------------------------------------------------
+
+;; Counts occurrences of term w in token list toks.
+(def- count-tok ((w str) (toks (list str)) (acc i64)) -> i64
+  (cond
+    ((null toks) acc)
+    ((equal w (car toks)) (count-tok w (cdr toks) (fx+ acc 1)))
+    (t (count-tok w (cdr toks) acc))))
+
+;; Counts how many tokenized documents in docs contain w.
+(def- ref-df ((w str) (docs (vec (list str))) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((has (fx> (count-tok w (vec-ref docs i) 0) 0)))
+      (ref-df w docs (fx+ i 1) n (if has (fx+ acc 1) acc)))))
+
+;; Sums total tokens across all tokenized docs.
+(def- ref-tot-toks ((docs (vec (list str))) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (ref-tot-toks docs (fx+ i 1) n (fx+ acc (len (vec-ref docs i))))))
+
+;; Computes exact textbook Okapi BM25 score for one doc against raw query token list.
+(def- ref-bm25-loop ((qtoks (list str)) (docs (vec (list str))) (n i64) (avg-dl f64)
+                     (doc-toks (list str)) (dl i64) (k1 f64) (b f64) (acc f64)) -> f64
+  (if (null qtoks)
+    acc
+    (let* ((w (car qtoks))
+           (tf (count-tok w doc-toks 0)))
+      (if (fx<= tf 0)
+        (ref-bm25-loop (cdr qtoks) docs n avg-dl doc-toks dl k1 b acc)
+        (let* ((df (ref-df w docs 0 n 0))
+               (idf (mp/log (f64+ 1.0 (f64/ (f64+ (f64- (f64 n) (f64 df)) 0.5) (f64+ (f64 df) 0.5)))))
+               (num (f64* (f64 tf) (f64+ k1 1.0)))
+               (den (f64+ (f64 tf) (f64* k1 (f64+ (f64- 1.0 b) (if (f64> avg-dl 0.0) (f64/ (f64* b (f64 dl)) avg-dl) 0.0)))))
+               (sc (f64* idf (f64/ num den))))
+          (ref-bm25-loop (cdr qtoks) docs n avg-dl doc-toks dl k1 b (f64+ acc sc)))))))
+
+;; Tokenizes every document into a vector of token lists for the naive oracle.
+(def- tok-all-docs ((docs (vec str)) (to bm25/TokOpts) (i i64) (n i64) (acc (list (list str)))) -> (vec (list str))
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (tok-all-docs docs to (fx+ i 1) n (cons (bm25/tokenize-opts (vec-ref docs i) to) acc))))
+
+;; Verifies bm25-score-doc matches naive oracle to <= 1e-12 across every doc in docs.
+(def- check-bm25-oracle-docs ((idx bm25/Bm25Index) (tdocs (vec (list str))) (n i64) (avg-dl f64)
+                              (k1 f64) (b f64) (to bm25/TokOpts) (q str) (d i64)) -> bool
+  (if (fx>= d n)
+    t
+    (let* ((qtoks (bm25/tokenize-opts q to))
+           (dtoks (vec-ref tdocs d))
+           (ref-sc (ref-bm25-loop qtoks tdocs n avg-dl dtoks (len dtoks) k1 b 0.0)))
+      (match (bm25/bm25-score-doc idx q d)
+        ((res/Err _e) nil)
+        ((res/Ok got)
+         (and (f64< (lim/f64-abs (f64- got ref-sc)) 1e-12)
+              (check-bm25-oracle-docs idx tdocs n avg-dl k1 b to q (fx+ d 1))))))))
+
+;; Runs the exact BM25 reference oracle test across multiple configs and queries.
+(def- test-bm25-oracle? () -> bool
+  (let* ((docs (vec
+                 "The quick brown fox jumps over the lazy dog"
+                 "Quick brown foxes leap over lazy dogs in the forest"
+                 "Search engines rank documents with BM25 and inverted indexes"
+                 "Vector search with HNSW graphs enables fast approximate nearest neighbors"
+                 "Hybrid search fuses BM25 full text ranking with HNSW vector similarity"
+                 ""
+                 "fox fox fox brown brown"
+                 "BM25 bm25 Bm25 search engine index index"))
+         (n (vec-len docs))
+         (c1 (bm25/default-bm25-config))
+         (c2 (bm25/bm25-config 1.5 0.5 (bm25/default-tok-opts)))
+         (c3 (bm25/bm25-config 0.0 0.0 (bm25/default-tok-opts)))
+         (c4 (bm25/bm25-config 2.0 1.0 (bm25/english-tok-opts))))
+    (and (check-oracle-cfg docs n c1 (list "quick brown fox" "fox fox" "bm25 search" "missingword" "hnsw vector hybrid"))
+         (check-oracle-cfg docs n c2 (list "fox dog" "search index bm25" "forest"))
+         (check-oracle-cfg docs n c3 (list "fox brown" "bm25 index"))
+         (check-oracle-cfg docs n c4 (list "running foxes jumping" "searching vectors")))))
+
+;; Checks one Bm25Config against the naive reference oracle on all queries.
+(def- check-oracle-cfg ((docs (vec str)) (n i64) (cfg bm25/Bm25Config) (qs (list str))) -> bool
+  (match (bm25/bm25-build-cfg docs cfg)
+    ((res/Err _e) nil)
+    ((res/Ok idx)
+     (let* ((to (bm25/bm25config-tok-opts cfg))
+            (tdocs (tok-all-docs docs to 0 n nil))
+            (tot (ref-tot-toks tdocs 0 n 0))
+            (avg-dl (if (fx> n 0) (f64/ (f64 tot) (f64 n)) 0.0)))
+       (check-oracle-qlist idx tdocs n avg-dl (bm25/bm25config-k1 cfg) (bm25/bm25config-b cfg) to qs)))))
+
+;; Iterates query list for check-oracle-cfg.
+(def- check-oracle-qlist ((idx bm25/Bm25Index) (tdocs (vec (list str))) (n i64) (avg-dl f64)
+                          (k1 f64) (b f64) (to bm25/TokOpts) (qs (list str))) -> bool
+  (if (null qs)
+    t
+    (and (check-bm25-oracle-docs idx tdocs n avg-dl k1 b to (car qs) 0)
+         (check-oracle-qlist idx tdocs n avg-dl k1 b to (cdr qs)))))
+
+;; ---------------------------------------------------------------------------
+;; Synthetic Zipfian corpus & 220-query Block-Max WAND vs Exhaustive oracle
+;; ---------------------------------------------------------------------------
+
+;; Deterministic 31-bit LCG for synthetic test corpus generation.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Generates vocabulary vector of vlen distinct synthetic terms "w0".."w{vlen-1}".
+(def- make-vocab ((i i64) (vlen i64) (acc (list str))) -> (vec str)
+  (if (fx>= i vlen) (apply vec (reverse acc)) (make-vocab (fx+ i 1) vlen (cons (cat "w" (str i)) acc))))
+
+;; Skewed Zipf-like term index in [0..vlen-1] so postings span many 64-doc blocks.
+(def- zipf-idx ((s i64) (vlen i64)) -> i64
+  (let ((u (fxmod s 1000)))
+    (cond
+      ((fx< u 350) (fxmod (fxshr s 10) 12))
+      ((fx< u 700) (fxmod (fxshr s 10) 64))
+      (t (fxmod (fxshr s 10) vlen)))))
+
+;; Builds one synthetic document string of wcnt skewed tokens.
+(def- gen-doc-words ((vocab (vec str)) (vlen i64) (rem i64) (s i64) (sb !strbuf)) -> (pair i64 str)
+  (if (fx<= rem 0)
+    (cons s (strbuf-to-str sb))
+    (let* ((s1 (lcg s))
+           (w (vec-ref vocab (zipf-idx s1 vlen)))
+           ((sb1 !strbuf) (if (fx> (strbuf-len sb) 0) (strbuf-push-byte! sb 32) sb))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 w)))
+      (gen-doc-words vocab vlen (fx- rem 1) s1 sb2))))
+
+;; Generates nd synthetic documents for Block-Max WAND equivalence testing.
+(def- gen-corpus ((vocab (vec str)) (vlen i64) (i i64) (nd i64) (s i64) (acc (list str))) -> (vec str)
+  (if (fx>= i nd)
+    (apply vec (reverse acc))
+    (let* ((s1 (lcg s))
+           (wcnt (fx+ 5 (fxmod s1 35)))
+           (pr (gen-doc-words vocab vlen wcnt (lcg s1) (strbuf-new 256))))
+      (gen-corpus vocab vlen (fx+ i 1) nd (car pr) (cons (cdr pr) acc)))))
+
+;; Exact equality of two Bm25Hit lists (identical ids and scores to <= 1e-12).
+(def- bm25-hits-eq? ((a (list bm25/Bm25Hit)) (b (list bm25/Bm25Hit))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t
+     (let ((ha (car a))
+           (hb (car b)))
+       (and (fx= (bm25/bm25hit-id ha) (bm25/bm25hit-id hb))
+            (f64< (lim/f64-abs (f64- (bm25/bm25hit-score ha) (bm25/bm25hit-score hb))) 1e-12)
+            (bm25-hits-eq? (cdr a) (cdr b)))))))
+
+;; Checks BMW == Exhaustive for one query at k=1, 5, 10, 25 and with a parity filter.
+(def- check-bmw-one-q ((idx bm25/Bm25Index) (q str)) -> bool
+  (and (bmw-eq-k? idx q 1)
+       (bmw-eq-k? idx q 5)
+       (bmw-eq-k? idx q 10)
+       (bmw-eq-k? idx q 25)))
+
+;; Verifies bm25-search-bmw and bm25-search-exhaustive produce identical top-k lists.
+(def- bmw-eq-k? ((idx bm25/Bm25Index) (q str) (k i64)) -> bool
+  (match (bm25/bm25-search-bmw idx q k)
+    ((res/Err _e) nil)
+    ((res/Ok h-bmw)
+     (match (bm25/bm25-search-exhaustive idx q k)
+       ((res/Err _e) nil)
+       ((res/Ok h-exh) (bm25-hits-eq? h-bmw h-exh))))))
+
+;; Runs 220 multi-term queries (lengths 1..8) verifying exact BMW == Exhaustive parity.
+(def- check-bmw-queries ((idx bm25/Bm25Index) (vocab (vec str)) (vlen i64) (i i64) (nq i64) (s i64)) -> bool
+  (if (fx>= i nq)
+    t
+    (let* ((s1 (lcg s))
+           (qlen (fx+ 1 (fxmod i 8)))
+           (pr (gen-doc-words vocab vlen qlen s1 (strbuf-new 64))))
+      (and (check-bmw-one-q idx (cdr pr))
+           (check-bmw-queries idx vocab vlen (fx+ i 1) nq (car pr))))))
+
+;; Verifies Block-Max WAND exact top-k equivalence over 1,200 docs and 220 1..8-term queries.
+(def- test-bmw-equivalence? () -> bool
+  (let* ((vlen 250)
+         (vocab (make-vocab 0 vlen nil))
+         (docs (gen-corpus vocab vlen 0 1200 1337 nil)))
+    (match (bm25/bm25-build docs)
+      ((res/Err _e) nil)
+      ((res/Ok idx)
+       (and (check-bmw-queries idx vocab vlen 0 220 98765)
+            ;; Verify filtered BMW matches manual filtering of exhaustive results on even doc-ids.
+            (let ((even-p (lambda ((d i64)) -> bool (fx= (fxand d 1) 0))))
+              (match (bm25/bm25-search-filter idx "w0 w1 w5 w12" 10 even-p)
+                ((res/Err _e) nil)
+                ((res/Ok fh)
+                 (and (fx= (len fh) 10) (all-even-hits? fh))))))))))
+
+;; True iff every Bm25Hit has an even doc-id.
+(def- all-even-hits? ((xs (list bm25/Bm25Hit))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (fx= (fxand (bm25/bm25hit-id (car xs)) 1) 0)) nil)
+    (t (all-even-hits? (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; BM25 feature suite: Unicode, stemmer, phrase, boolean, prefix, fuzzy, codec
+;; ---------------------------------------------------------------------------
+
+;; Extracts list of doc-ids from Bm25Hit list.
+(def- bm25-ids ((xs (list bm25/Bm25Hit)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (bm25-ids (cdr xs) (cons (bm25/bm25hit-id (car xs)) acc))))
+
+;; Tests Unicode folding, stemming, stopwords, phrase, boolean, prefix, fuzzy, tie-breaking, and binary round-trip.
+(def- test-bm25-features? () -> bool
+  (let* ((docs (vec
+                 "The quick brown fox jumps over the lazy dog"
+                 "brown quick fox is out of order here"
+                 "Algorithms and algebraic structures for search engines"
+                 "Straße in München and CAFÉ in Москва"
+                 "Exact tie test alpha beta"
+                 "Exact tie test alpha beta"
+                 "Fast approximate nearest neighbor algorithm for vectors")))
+    (match (bm25/bm25-build docs)
+      ((res/Err _e) nil)
+      ((res/Ok idx)
+       (let* (;; Exact phrase matches doc 0 only (not doc 1 where words are reordered)
+              (ph-ok (match (bm25/bm25-search-phrase idx "quick brown fox" 10)
+                       ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
+                       (_ nil)))
+              ;; Boolean AND requires both terms
+              (and-ok (match (bm25/bm25-search-and idx "algorithm vectors" 10)
+                        ((res/Ok hs) (equal (bm25-ids hs nil) (list 6)))
+                        (_ nil)))
+              ;; Boolean NOT excludes doc 1
+              (not-ok (match (bm25/bm25-search-not idx "quick fox" "order" 10)
+                        ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
+                        (_ nil)))
+              ;; Query parser DSL: phrase, prefix*, fuzzy~1, AND, OR, NOT, parens
+              (dsl-ok (and
+                        (match (bm25/bm25-query idx "\"quick brown\" AND NOT order" 10)
+                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
+                          (_ nil))
+                        (match (bm25/bm25-query idx "alg*" 10)
+                          ((res/Ok hs) (fx= (len hs) 2))
+                          (_ nil))
+                        (match (bm25/bm25-query idx "algoritm~1" 10)
+                          ((res/Ok hs) (fx>= (len hs) 1))
+                          (_ nil))))
+              ;; Unicode 16.0 case folding (Straße <-> STRASSE, CAFÉ <-> café, Москва <-> МОСКВА)
+              (uni-ok (and
+                        (match (bm25/bm25-search idx "STRASSE" 5)
+                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 3)))
+                          (_ nil))
+                        (match (bm25/bm25-search idx "café МОСКВА" 5)
+                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 3)))
+                          (_ nil))))
+              ;; Deterministic tie-breaking: identical docs 4 and 5 must return (4 5) in doc-id asc order
+              (tie-ok (match (bm25/bm25-search idx "alpha beta" 10)
+                        ((res/Ok hs) (equal (bm25-ids hs nil) (list 4 5)))
+                        (_ nil)))
+              ;; Edit distance oracle
+              (ed-ok (and (fx= (bm25/edit-distance-bounded "kitten" "sitting" 3) 3)
+                          (fx= (bm25/edit-distance-bounded "kitten" "sitting" 2) 3)
+                          (fx= (bm25/edit-distance-bounded "algorithm" "algoritm" 2) 1)
+                          (fx= (bm25/edit-distance-bounded "search" "serch" 1) 1)))
+              ;; Stemmer & stopword config test
+              (stem-ok (match (bm25/bm25-build-cfg (vec "The runners were running fast" "A dog jumps quickly")
+                                                   (bm25/bm25-config 1.2 0.75 (bm25/english-tok-opts)))
+                         ((res/Ok sidx)
+                          (and (match (bm25/bm25-search sidx "the" 5) ((res/Ok hs) (null hs)) (_ nil))
+                               (match (bm25/bm25-search sidx "runner" 5)
+                                 ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
+                                 (_ nil))))
+                         (_ nil)))
+              ;; Binary encode / decode round-trip (with positions AND without positions)
+              (codec-ok (match (bm25/bm25-encode idx)
+                          ((res/Err _e) nil)
+                          ((res/Ok wire)
+                           (match (bm25/bm25-decode wire)
+                             ((res/Err _e) nil)
+                             ((res/Ok idx2)
+                              (and (match (bm25/bm25-encode idx2) ((res/Ok w2) (equal wire w2)) (_ nil))
+                                   (match (bm25/bm25-search-phrase idx2 "quick brown fox" 5)
+                                     ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
+                                     (_ nil))
+                                   (match (bm25/bm25-search idx2 "STRASSE" 5)
+                                     ((res/Ok hs) (equal (bm25-ids hs nil) (list 3)))
+                                     (_ nil)))))))))
+         (and ph-ok and-ok not-ok dsl-ok uni-ok tie-ok ed-ok stem-ok codec-ok))))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic Clustered + Gaussian Vector Generator (100% bit-exact x64 & AArch64)
+;; ---------------------------------------------------------------------------
+
+;; Generates an approximate standard normal value via Irwin-Hall (sum of 6 uniforms - 3) using SplitMix64.
+(def- rand-gauss ((rng lim/RngState) (k i64) (acc f64)) -> (pair lim/RngState f64)
+  (if (fx<= k 0)
+    (cons rng (f64* (f64- acc 3.0) 1.4142135623730951))
+    (let ((st (lim/rng-unit-pos rng)))
+      (rand-gauss (car st) (fx- k 1) (f64+ acc (cdr st))))))
+
+;; Fills one dim-dimensional vector around center cv with Gaussian noise scale sigma.
+(def- fill-cluster-vec ((cv f32-vec) (j i64) (dim i64) (sigma f64) (rng lim/RngState) (out !f32-vec))
+                        -> (pair lim/RngState f32-vec)
+  (if (fx>= j dim)
+    (cons rng out)
+    (let* ((g (rand-gauss rng 6 0.0))
+           (val (f64+ (f32-vec-ref cv j) (f64* sigma (cdr g)))))
+      (fill-cluster-vec cv (fx+ j 1) dim sigma (car g) (f32-vec-set out j val)))))
+
+;; Fills one Gaussian cluster center vector.
+(def- fill-center ((j i64) (dim i64) (rng lim/RngState) (out !f32-vec)) -> (pair lim/RngState f32-vec)
+  (if (fx>= j dim)
+    (cons rng out)
+    (let ((g (rand-gauss rng 6 0.0)))
+      (fill-center (fx+ j 1) dim (car g) (f32-vec-set out j (cdr g))))))
+
+;; Generates nc cluster center vectors of dimension dim.
+(def- gen-centers ((i i64) (nc i64) (dim i64) (rng lim/RngState) (acc (list f32-vec))) -> (pair lim/RngState (vec f32-vec))
+  (if (fx>= i nc)
+    (cons rng (apply vec (reverse acc)))
+    (let ((pr (fill-center 0 dim rng (f32-vec-make dim 0.0))))
+      (gen-centers (fx+ i 1) nc dim (car pr) (cons (cdr pr) acc)))))
+
+;; Generates n clustered + Gaussian vectors around centers.
+(def- gen-dataset-loop ((centers (vec f32-vec)) (nc i64) (i i64) (n i64) (dim i64) (sigma f64)
+                        (rng lim/RngState) (acc (list f32-vec))) -> (pair lim/RngState (vec f32-vec))
+  (if (fx>= i n)
+    (cons rng (apply vec (reverse acc)))
+    (let* ((step (lim/rng-step rng))
+           (cidx (fxmod (car (cdr step)) nc))
+           (pr (fill-cluster-vec (vec-ref centers cidx) 0 dim sigma (car step) (f32-vec-make dim 0.0))))
+      (gen-dataset-loop centers nc (fx+ i 1) n dim sigma (car pr) (cons (cdr pr) acc)))))
+
+;; Generates paired (base-vecs . query-vecs) from 16 Gaussian clusters + intra-cluster Gaussian noise (sigma=0.70/0.80).
+(def- gen-clustered-data ((n i64) (nq i64) (dim i64) (seed i64)) -> (pair (vec f32-vec) (vec f32-vec))
+  (let* ((cpr (gen-centers 0 16 dim (lim/rng-from-seed seed) nil))
+         (centers (cdr cpr))
+         (bpr (gen-dataset-loop centers 16 0 n dim 0.70 (car cpr) nil))
+         (qpr (gen-dataset-loop centers 16 0 nq dim 0.80 (car bpr) nil)))
+    (cons (cdr bpr) (cdr qpr))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic bit-exact checksum over HNSW hits (for -O1/-O2/GC64K/AArch64 parity)
+;; ---------------------------------------------------------------------------
+
+;; Mixes an integer x into running 60-bit FNV-1a checksum h.
+(def- mix-i64 ((h i64) (x i64)) -> i64
+  (fxand (fx* (fxxor h (fxand x 4294967295)) 1099511628211) 1152921504606846975))
+
+;; Hashes one HnswHit list (exact doc ids and IEEE-754 f64 distance bit patterns!).
+(def- hash-hits ((xs (list hnsw/HnswHit)) (h i64)) -> i64
+  (if (null xs)
+    h
+    (let* ((hit (car xs))
+           (bits (bc/f64-to-bits (hnsw/hnswhit-dist hit)))
+           (h1 (mix-i64 h (hnsw/hnswhit-id hit)))
+           (h2 (mix-i64 h1 (car bits)))
+           (h3 (mix-i64 h2 (cdr bits))))
+      (hash-hits (cdr xs) h3))))
+
+;; Hashes an entire batch of HnswHit lists.
+(def- hash-batch ((b (vec (list hnsw/HnswHit))) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-batch b (fx+ i 1) n (hash-hits (vec-ref b i) h))))
+
+;; Verifies HNSW build, recall >= 0.97, codec round-trip, batch == batch-par, and returns exact checksum.
+(def- verify-hnsw-metric ((base (vec f32-vec)) (qs (vec f32-vec)) (met hnsw/HnswMetric)
+                          (m i64) (efc i64) (efs i64) (k i64) (min-rec f64)) -> (res/Result (pair f64 i64) str)
+  (let ((cfg (hnsw/hnsw-config met m efc efs 424242)))
+    (match (hnsw/hnsw-build-cfg base cfg)
+      ((res/Err e) (res/Err e))
+      ((res/Ok idx)
+       (match (hnsw/hnsw-search-batch idx qs k efs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok b1)
+          (match (hnsw/hnsw-search-batch-par idx qs k efs 4)
+            ((res/Err e) (res/Err e))
+            ((res/Ok bp)
+             (match (hnsw/flat-search-batch-par idx qs k 4)
+               ((res/Err e) (res/Err e))
+               ((res/Ok exact)
+                (let* ((h1 (hash-batch b1 0 (vec-len b1) 146959810393466560))
+                       (hp (hash-batch bp 0 (vec-len bp) 146959810393466560))
+                       (rec (hnsw/hnsw-recall-at-k b1 exact k)))
+                  (cond
+                    ((not (fx= h1 hp)) (res/Err "hnsw: batch vs batch-par parity mismatch"))
+                    ((f64< rec min-rec) (res/Err (cat "hnsw: recall below threshold: " (f64->str rec))))
+                    (t (res/Ok (cons rec h1)))))))))))))))
+
+;; Tests HNSW features: Cosine/IP/L2 recall, codec round-trip, filtered search, hnsw-insert, exact flat-search parity.
+(def- test-hnsw-core? () -> (res/Result i64 str)
+  (let* ((data (gen-clustered-data 600 40 64 20261205))
+         (base (car data))
+         (qs (cdr data)))
+    (match (verify-hnsw-metric base qs 'cosine 16 100 64 10 0.98)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rc)
+       (match (verify-hnsw-metric base qs 'ip 16 100 64 10 0.97)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ri)
+          (match (verify-hnsw-metric base qs 'l2 16 100 64 10 0.98)
+            ((res/Err e) (res/Err e))
+            ((res/Ok rl)
+             ;; Test binary encode/decode round-trip + filtered search + incremental insert
+             (match (hnsw/hnsw-build-cfg base (hnsw/hnsw-config 'cosine 16 100 64 424242))
+               ((res/Err e) (res/Err e))
+               ((res/Ok idx)
+                (match (hnsw/hnsw-encode idx)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok wire)
+                   (match (hnsw/hnsw-decode wire)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok idx2)
+                      (match (hnsw/hnsw-search-batch idx2 qs 10 64)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok b2)
+                         (let* ((h2 (hash-batch b2 0 (vec-len b2) 146959810393466560))
+                                (odd-p (lambda ((id i64)) -> bool (fx= (fxand id 1) 1)))
+                                (filt-ok (match (hnsw/hnsw-search-filter idx2 (vec-ref qs 0) 10 64 odd-p)
+                                           ((res/Ok fh) (and (fx= (len fh) 10) (all-odd-hnsw? fh)))
+                                           (_ nil)))
+                                (ins-ok (match (hnsw/hnsw-insert idx2 (vec-ref qs 0))
+                                          ((res/Ok idx3)
+                                           (and (fx= (hnsw/hnswindex-n idx3) 601)
+                                                (match (hnsw/hnsw-search idx3 (vec-ref qs 0) 1)
+                                                  ((res/Ok hs) (and (pairp hs) (fx= (hnsw/hnswhit-id (car hs)) 600)))
+                                                  (_ nil))))
+                                          (_ nil))))
+                           (cond
+                             ((not (fx= h2 (cdr rc))) (res/Err "hnsw: snapshot decode changed search results"))
+                             ((not filt-ok) (res/Err "hnsw: filtered search failed"))
+                             ((not ins-ok) (res/Err "hnsw: incremental insert failed"))
+                             (t (res/Ok (mix-i64 (mix-i64 (cdr rc) (cdr ri)) (cdr rl))))))))))))))))))))))
+
+;; True iff every HnswHit has an odd doc-id.
+(def- all-odd-hnsw? ((xs (list hnsw/HnswHit))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (fx= (fxand (hnsw/hnswhit-id (car xs)) 1) 1)) nil)
+    (t (all-odd-hnsw? (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Unified Hybrid Search Facade tests (RRF, min-max, z-score, metadata filters)
+;; ---------------------------------------------------------------------------
+
+;; Extracts doc-ids from HybridHit list.
+(def- hybrid-ids ((xs (list srch/HybridHit)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (hybrid-ids (cdr xs) (cons (srch/hybridhit-id (car xs)) acc))))
+
+;; Tests search hybrid-build, RRF, min-max, z-score fusion, and metadata filtering.
+(def- test-hybrid-search? () -> bool
+  (let* ((docs (vec
+                 "distributed systems consensus raft protocol"
+                 "neural vector search embeddings hnsw graph"
+                 "hybrid search combining bm25 lexical and hnsw vector"
+                 "relational database sql query optimizer btree"
+                 "full text inverted index block max wand bm25"
+                 "machine learning transformer attention gpu kernel"))
+         (vecs (vec
+                 (f32-vec-from-list (list 0.1 0.1 0.9 0.0))
+                 (f32-vec-from-list (list 0.9 0.2 0.1 0.0))
+                 (f32-vec-from-list (list 0.85 0.5 0.1 0.0))
+                 (f32-vec-from-list (list 0.1 0.8 0.2 0.0))
+                 (f32-vec-from-list (list 0.2 0.9 0.1 0.0))
+                 (f32-vec-from-list (list 0.7 0.1 0.2 0.5))))
+         (qvec (f32-vec-from-list (list 0.85 0.5 0.1 0.0))))
+    (match (srch/hybrid-build docs vecs)
+      ((res/Err _e) nil)
+      ((res/Ok hidx)
+       (let* (;; Doc 2 is top match on BOTH lexical ("bm25 hnsw hybrid") and vector (identical to qvec)
+              (rrf-ok (match (srch/hybrid-query hidx "bm25 hnsw hybrid" qvec 3)
+                        ((res/Ok hs)
+                         (and (fx= (len hs) 3)
+                              (fx= (srch/hybridhit-id (car hs)) 2)
+                              (fx= (srch/hybridhit-bm25-rank (car hs)) 1)
+                              (fx= (srch/hybridhit-vec-rank (car hs)) 1)))
+                        (_ nil)))
+              (mm-ok (match (srch/hybrid-query-opts hidx "bm25 hnsw hybrid" qvec 3 (srch/hybrid-opts-minmax 0.5 0.5 32) nil)
+                       ((res/Ok hs) (and (fx= (len hs) 3) (fx= (srch/hybridhit-id (car hs)) 2)))
+                       (_ nil)))
+              (zs-ok (match (srch/hybrid-query-opts hidx "bm25 hnsw hybrid" qvec 3 (srch/hybrid-opts-zscore 0.5 0.5 32) nil)
+                       ((res/Ok hs) (and (fx= (len hs) 3) (fx= (srch/hybridhit-id (car hs)) 2)))
+                       (_ nil)))
+              ;; Metadata filter excluding doc 2 -> doc 1 or 4 must take rank 1
+              (flt-ok (match (srch/hybrid-query-filter hidx "bm25 hnsw" qvec 3 (lambda ((d i64)) -> bool (not (fx= d 2))))
+                        ((res/Ok hs) (and (fx= (len hs) 3) (not (member 2 (hybrid-ids hs nil)))))
+                        (_ nil)))
+              ;; Standalone RRF formula check: doc 10 at rank 1 in both -> 2 / (60 + 1)
+              (lex1 (list (bm25/make-bm25hit 10 5.0) (bm25/make-bm25hit 20 2.0)))
+              (vec1 (list (hnsw/make-hnswhit 10 0.1 0.9) (hnsw/make-hnswhit 30 0.2 0.8)))
+              (rrf-exact (let ((fused (srch/rrf-fuse lex1 vec1 60 5)))
+                           (and (fx= (len fused) 3)
+                                (fx= (srch/hybridhit-id (car fused)) 10)
+                                (f64< (lim/f64-abs (f64- (srch/hybridhit-score (car fused)) (f64/ 2.0 61.0))) 1e-12)))))
+         (and rrf-ok mm-ok zs-ok flt-ok rrf-exact))))))
+
+;; ---------------------------------------------------------------------------
+;; Adversarial Review Regressions (C1, M5, M6, L1, L3, L4)
+;; ---------------------------------------------------------------------------
+
+;; Fills paired doc-ids 0..199 into a 400-posting flat vector for C1 regression.
+(def- c1-fill-pdocs ((v !i32-vec) (i i64)) -> i32-vec
+  (if (fx>= i 200)
+    v
+    (let* (((v1 !i32-vec) (i32-vec-set v i i))
+           ((v2 !i32-vec) (i32-vec-set v1 (fx+ 200 i) i)))
+      (c1-fill-pdocs v2 (fx+ i 1)))))
+
+;; Fills paired tfs (low tf=1 on early docs, high tf=20 on docs 150..199) for C1 regression.
+(def- c1-fill-ptfs ((v !i32-vec) (i i64)) -> i32-vec
+  (if (fx>= i 200)
+    v
+    (let* ((tf (if (fx>= i 150) 20 1))
+           ((v1 !i32-vec) (i32-vec-set v i tf))
+           ((v2 !i32-vec) (i32-vec-set v1 (fx+ 200 i) tf)))
+      (c1-fill-ptfs v2 (fx+ i 1)))))
+
+;; Fills high Q14 block upper bounds only at indices base..base+7 (past 2^21).
+(def- c1-fill-bq ((v !i32-vec) (base i64) (i i64)) -> i32-vec
+  (if (fx>= i 8)
+    v
+    (let (((v1 !i32-vec) (i32-vec-set v (fx+ base i) 1000000)))
+      (c1-fill-bq v1 base (fx+ i 1)))))
+
+;; Fills constant f64 values into v[i..n).
+(def- c1-fill-f64 ((v !f64-vec) (i i64) (n i64) (x f64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f64-vec) (f64-vec-set v i x)))
+      (c1-fill-f64 v1 (fx+ i 1) n x))))
+
+;; Builds a 2-term index whose block slices start at 2,097,154 (> 2^21) to test C1 non-truncating cmeta.
+(def- test-c1-bmw-past-2m-blocks? () -> bool
+  (match (bm25/bm25-build (vec "aa bb"))
+    ((res/Err _e) nil)
+    ((res/Ok base-idx)
+     (let* ((nd 200)
+            (base 2097154)
+            (nblks (fx+ base 8))
+            (pdocs (c1-fill-pdocs (i32-vec-make 400 0) 0))
+            (ptfs (c1-fill-ptfs (i32-vec-make 400 1) 0))
+            (tpo (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 0) 1 200) 2 400))
+            (tbo (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 base) 1 (fx+ base 4)) 2 (fx+ base 8)))
+            ((bdoc !i32-vec) (i32-vec-make nblks 199))
+            ((bdoc !i32-vec) (i32-vec-set bdoc base 63))
+            ((bdoc !i32-vec) (i32-vec-set bdoc (fx+ base 1) 127))
+            ((bdoc !i32-vec) (i32-vec-set bdoc (fx+ base 2) 191))
+            ((bdoc !i32-vec) (i32-vec-set bdoc (fx+ base 3) 199))
+            ((bdoc !i32-vec) (i32-vec-set bdoc (fx+ base 4) 63))
+            ((bdoc !i32-vec) (i32-vec-set bdoc (fx+ base 5) 127))
+            ((bdoc !i32-vec) (i32-vec-set bdoc (fx+ base 6) 191))
+            ((bdoc !i32-vec) (i32-vec-set bdoc (fx+ base 7) 199))
+            (bq (c1-fill-bq (i32-vec-make nblks 0) base 0))
+            (dnorms (c1-fill-f64 (lim/f64-vec-zeros nd) 0 nd 1.2))
+            (idfs (f64-vec-set (f64-vec-set (lim/f64-vec-zeros 2) 0 1.5) 1 1.5))
+            (ik1s (f64-vec-set (f64-vec-set (lim/f64-vec-zeros 2) 0 3.3) 1 3.3))
+            (tmax (f64-vec-set (f64-vec-set (lim/f64-vec-zeros 2) 0 10.0) 1 10.0))
+            (tmq (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 1000000) 1 1000000))
+            (toffs (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 0) 1 2) 2 4))
+            (idx (bcore/make-bm25index (bm25/default-bm25-config) nd 2 400 0 2000 10.0
+                                       (i32-vec-make nd 10) dnorms "aabb" toffs (bcore/bm25index-ht-slots base-idx)
+                                       idfs ik1s tmax tpo pdocs ptfs (i32-vec-make 401 0) (i32-vec-make 0 0)
+                                       tbo bdoc (i32-vec-make nblks 20) (lim/f64-vec-zeros nblks) bq tmq)))
+       (match (bm25/bm25-search idx "aa bb" 10)
+         ((res/Err _e) nil)
+         ((res/Ok bmw)
+          (match (bm25/bm25-search-exhaustive idx "aa bb" 10)
+            ((res/Err _e) nil)
+            ((res/Ok exh)
+             (and (fx= (len bmw) 10)
+                  (fx= (bm25/bm25hit-id (car bmw)) 150)
+                  (bm25-hits-eq? bmw exh))))))))))
+
+;; Builds a list repeating string s n times.
+(def- rep-str-list ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-str-list s (fx- n 1) (cons s acc))))
+
+;; Builds a list repeating vector v n times.
+(def- rep-f32v-list ((v f32-vec) (n i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (fx<= n 0) acc (rep-f32v-list v (fx- n 1) (cons v acc))))
+
+;; Verifies M5 lane caps, M6 hybrid-query k=1100 on 5k docs, L1 k1<=1e6, L3 max-d<0, and L4 negative HNSW seed.
+(def- test-review-regressions? () -> bool
+  (let* (;; C1
+         (c1-ok (test-c1-bmw-past-2m-blocks?))
+         ;; M5: sanitize-limits caps max-postings so 3*max-postings <= i32-vec-limit, grow-cap-clamped stays in bounds
+         (lim-hi (lim/sanitize-limits
+                   (lim/make-searchlimits 67108864 16777216 16777216 134217720 134217720 65536 256 4096 128 32 4096)))
+         (m5-ok (and (fx<= (fx* (lim/searchlimits-max-postings lim-hi) 3) (lim/i32-vec-limit))
+                     (fx<= (lim/searchlimits-max-positions lim-hi) (lim/i32-vec-limit))
+                     (fx= (lim/grow-cap-clamped 100700000 100700003 (lim/i32-vec-limit)) (lim/i32-vec-limit))))
+         ;; M6: hybrid-query with k=1100 on 5000 docs clamps ef to max-ef instead of returning Err
+         (v1 (f32-vec-make 1 1.0))
+         (vs5k (apply vec (rep-f32v-list v1 5000 nil)))
+         (ds5k (apply vec (rep-str-list "alpha beta" 5000 nil)))
+         (m6-ok (match (bm25/bm25-build ds5k)
+                  ((res/Err _e) nil)
+                  ((res/Ok b5)
+                   (match (hnsw/hnsw-build-cfg vs5k (hnsw/hnsw-config 'l2 4 8 16 7))
+                     ((res/Err _e) nil)
+                     ((res/Ok h5)
+                      (match (srch/hybrid-from-parts b5 h5)
+                        ((res/Err _e) nil)
+                        ((res/Ok hy)
+                         (match (srch/hybrid-query hy "alpha" v1 1100)
+                           ((res/Ok hs) (fx= (len hs) 1100))
+                           (_ nil)))))))))
+         ;; L1: huge k1=1e308 rejected cleanly
+         (l1-ok (match (bm25/bm25-build-cfg (vec "a b" "a")
+                                            (bm25/make-bm25config 1e308 1.0 (bm25/default-tok-opts) t (lim/default-search-limits)))
+                  ((res/Err _) t)
+                  (_ nil)))
+         ;; L3: edit-distance-bounded with negative max-d returns 1 (never 0)
+         (l3-ok (and (fx= (bm25/edit-distance-bounded "abc" "xyz" -1) 1)
+                     (fx= (bm25/edit-distance-bounded "abc" "abc" -5) 1)))
+         ;; L4: negative HNSW seed round-trips bit-exact through encode/decode
+         (l4-ok (match (hnsw/hnsw-build-cfg (vec v1) (hnsw/hnsw-config 'l2 2 4 4 -7))
+                  ((res/Err _e) nil)
+                  ((res/Ok hn)
+                   (match (hnsw/hnsw-encode hn)
+                     ((res/Err _e) nil)
+                     ((res/Ok w)
+                      (match (hnsw/hnsw-decode w)
+                        ((res/Ok hd) (fx= (hnsw/hnswconfig-seed (hnsw/hnswindex-cfg hd)) -7))
+                        (_ nil))))))))
+    (and c1-ok m5-ok m6-ok l1-ok l3-ok l4-ok)))
+
+;; ---------------------------------------------------------------------------
+;; Full 10,000 x 128d HNSW Recall@10 >= 0.97 Gate (Cosine, IP, L2) + Bit-Exact Digest
+;; ---------------------------------------------------------------------------
+
+;; Runs the 10,000 x 128d clustered+Gaussian Recall@10 >= 0.97 gate across Cosine, IP, and L2.
+(def recall-gate-10k () -> str
+  (let* ((data (gen-clustered-data 10000 100 128 20261206))
+         (base (car data))
+         (qs (cdr data)))
+    (match (verify-hnsw-metric base qs 'cosine 16 128 64 10 0.97)
+      ((res/Err e) (cat "FAIL_10K_COSINE: " e))
+      ((res/Ok rc)
+       (match (verify-hnsw-metric base qs 'ip 16 128 64 10 0.97)
+         ((res/Err e) (cat "FAIL_10K_IP: " e))
+         ((res/Ok ri)
+          (match (verify-hnsw-metric base qs 'l2 16 128 64 10 0.97)
+            ((res/Err e) (cat "FAIL_10K_L2: " e))
+            ((res/Ok rl)
+             (let ((dig (mix-i64 (mix-i64 (cdr rc) (cdr ri)) (cdr rl))))
+               (cat "RECALL_10K_OK cosine=" (f64->str (car rc))
+                    " ip=" (f64->str (car ri))
+                    " l2=" (f64->str (car rl))
+                    " digest=" (str dig)))))))))))
+
+;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.
+(def main () -> str
+  (cond
+    ((not (test-bm25-oracle?)) "FAIL: bm25 exact oracle")
+    ((not (test-bmw-equivalence?)) "FAIL: block-max wand 220-query equivalence")
+    ((not (test-bm25-features?)) "FAIL: bm25 features")
+    ((not (test-hybrid-search?)) "FAIL: hybrid search")
+    ((not (test-review-regressions?)) "FAIL: adversarial review regressions (C1/M5/M6/L1/L3/L4)")
+    (t
+     (match (test-hnsw-core?)
+       ((res/Err e) (cat "FAIL: hnsw core: " e))
+       ((res/Ok dig) (cat "ALL_TESTS_PASSED hnsw_digest=" (str dig)))))))

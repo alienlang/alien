@@ -5,8 +5,8 @@
           build-steady-summary build-steady-table build-verif-table build-token-table
           build-code-table build-concurrency-table build-concurrency-summary build-ml-table
           build-ml-summary build-ml-infer-summary build-ml-headline)
-  (import exp.str :as s)
-  (import exp.sjson :as j)
+  (import str :as s)
+  (import sjson :as j)
   (import bench_docs_common)
 
   ;; ===========================================================================

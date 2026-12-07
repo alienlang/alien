@@ -16,11 +16,11 @@
 ;;;       Benchmarks real 48L 128-expert Qwen3-30B-A3B training throughput (global tok/s, step_ms,
 ;;;       hardware-timed All-to-All comm ms & %, peak VRAM / GPU GiB) at EP=W.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.ep8_moe_train :as ep8)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.ep8_moe_train :as ep8)
 
 ;; Unwraps (ok . v) or raises with label.
 (def- must ((label str) (r (pair sym any))) -> any !io

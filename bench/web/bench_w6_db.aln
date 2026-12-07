@@ -1,12 +1,12 @@
 ;;; W6: AlienWeb HTTP/1.1 over transactional AlienDB with fenced snapshot reads.
 (import result :as res)
 (import acr_net :as net)
-(import exp.db.store :as db)
-(import exp.db.types :as dt)
-(import exp.web.data :as lease)
-(import exp.web.router :as wr)
-(import exp.web.server :as srv)
-(import exp.web.types :as wt)
+(import db.store :as db)
+(import db.types :as dt)
+(import web.data :as lease)
+(import web.router :as wr)
+(import web.server :as srv)
+(import web.types :as wt)
 
 ;; Operations routed from HTTP to the actor owning the authoritative commit root.
 (data DbRequest

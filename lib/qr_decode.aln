@@ -1,0 +1,133 @@
+;;; Pure QR Model 2 matrix decoder. Input is a sampled binary matrix, not a raster or photograph.
+(module qr_decode
+  (export qr-decode-matrix qr-decode-matrix-opts)
+  (import result :as res)
+  (import qr_layout :as q)
+  (import qr_mask :as mask)
+  (import qr_segments :as seg)
+  (import reed_solomon :as rs)
+
+  ;; Exposes the unrotated coordinate view without allocating a rotated copy.
+  (def- module-at ((m u8-vec) (n i64) (rot i64) (p i64)) -> i64
+    (if (fx= rot 0) (u8-vec-ref m p)
+      (let* ((x (fxmod p n)) (y (fx/ p n)) (far (fx- n 1)))
+        (u8-vec-ref m (case rot
+          ((1) (fx+ (fx* x n) (fx- far y)))
+          ((2) (fx- (fx- (fx* n n) 1) p))
+          (else (fx+ (fx* (fx- far x) n) y)))))))
+
+  ;; Finder cores are three concentric dark/light/dark rectangles.
+  (def- finder-bit ((x i64) (y i64)) -> i64
+    (if (or (fx= x 0) (fx= x 6) (fx= y 0) (fx= y 6)
+            (and (fx>= x 2) (fx<= x 4) (fx>= y 2) (fx<= y 4))) 1 0))
+
+  ;; Scores finder mismatches, leaving margin for partially damaged finder patterns.
+  (def- finder-distance ((m u8-vec) (n i64) (rot i64) (p i64) (i i64) (diff i64)) -> i64
+    (if (fx= i 49) diff
+      (let* ((x (fxmod i 7)) (y (fx/ i 7)) (k (fx+ p (fx+ (fx* y n) x))))
+        (finder-distance m n rot p (fx+ i 1) (fx+ diff (fxxor (module-at m n rot k) (finder-bit x y)))))))
+
+  ;; Tests the three canonical finder corners, not the intentionally empty fourth corner.
+  (def- plausible? ((m u8-vec) (n i64) (rot i64)) -> bool
+    (let ((far (fx- n 7)))
+      (and (fx<= (finder-distance m n rot 0 0 0) 10) (fx<= (finder-distance m n rot far 0 0) 10)
+           (fx<= (finder-distance m n rot (fx* far n) 0 0) 10))))
+
+  ;; Reads one metadata copy in polynomial-bit order from the oriented input.
+  (def- metadata ((m u8-vec) (n i64) (rot i64) (copy i64) (i i64) (ver bool) (w i64)) -> i64
+    (if (fx< i 0) w
+      (let ((p (if ver (q/qr-version-index n copy i) (q/qr-format-index n copy i))))
+        (metadata m n rot copy (fx- i 1) ver (fxxor (fxshl w 1) (module-at m n rot p))))))
+
+  ;; Counts differing bits, using four as a sentinel outside the correction radius.
+  (def- distance ((x i64) (count i64)) -> i64
+    (if (or (fx= x 0) (fx= count 4)) count (distance (fxand x (fx- x 1)) (fx+ count 1))))
+
+  ;; Packs the unique in-radius match as distance * 32 + format; 128 means no match.
+  (def- format-match ((w i64) (i i64)) -> i64
+    (if (fx= i 32) 128
+      (let ((d (distance (fxxor w (q/qr-format-word (fxshr i 3) (fxand i 7))) 0)))
+        (if (fx< d 4) (fx+ (fxshl d 5) i) (format-match w (fx+ i 1))))))
+
+  ;; The side length pins the expected version. Either redundant copy may certify it.
+  (def- version-ok? ((m u8-vec) (n i64) (rot i64) (v i64)) -> bool
+    (or (fx< v 7)
+        (let ((expected (q/qr-version-word v)))
+          (or (fx< (distance (fxxor expected (metadata m n rot 0 17 t 0)) 0) 4)
+              (fx< (distance (fxxor expected (metadata m n rot 1 17 t 0)) 0) 4)))))
+
+  ;; Extracts codewords in zigzag order, leaving unprotected remainder bits unused.
+  (def- wire ((m u8-vec) (n i64) (rot i64) (ma i64) (route i32-vec) (i i64) (end i64)
+              (a i64) (out !u8-vec)) -> str
+    (if (fx= i end) (bytes-from-tvec out 0 (fxshr end 3))
+      (let* ((p (i32-vec-ref route i)) (b (fxxor (module-at m n rot p) (mask/qr-mask-bit ma (fxmod p n) (fx/ p n))))
+             (v (fxxor (fxshl a 1) b)) (next (fx+ i 1)))
+        (if (fx= (fxand i 7) 7) (wire m n rot ma route next end 0 (u8-vec-set out (fxshr i 3) v))
+          (wire m n rot ma route next end v out)))))
+
+  ;; Gathers one complete systematic block using the encoder's shared column map.
+  (def- gather ((lay q/QrLayout) (s str) (b i64) (d i64) (n i64) (i i64) (out !u8-vec)) -> str
+    (if (fx= i n) (bytes-from-tvec out 0 n)
+      (let ((p (if (fx< i d) (q/qr-data-slot lay b i) (q/qr-ecc-slot lay b (fx- i d)))))
+        (gather lay s b d n (fx+ i 1) (u8-vec-set out i (byte s p))))))
+
+  ;; Decodes each block and concatenates its corrected data in original order.
+  (def- blocks ((lay q/QrLayout) (codec rs/RsCodec) (s str) (b i64) (o !strbuf) (erasures i64-vec)) -> (res/Result str str)
+    (if (fx= b (q/qrlayout-blocks lay)) (res/Ok (strbuf-to-str o))
+      (let* ((d (q/qr-block-data lay b)) (n (fx+ d (q/qrlayout-ecc lay)))
+             (w (gather lay s b d n 0 (u8-vec-make n 0))))
+        (match (rs/rs-decode-with codec w erasures)
+          ((res/Err e) (res/Err e))
+          ((res/Ok data) (blocks lay codec s (fx+ b 1) (strbuf-push-str! o data) erasures))))))
+
+  ;; Separates metadata recovery from the bounded layout and codeword allocations.
+  (def- read-symbol ((m u8-vec) (n i64) (rot i64) (v i64) (fmt i64) (budget i64)) -> (res/Result str str)
+    (let* ((lay (q/qr-layout v (fxshr fmt 3))) (route (q/qr-route lay (q/qr-template v n))) (len (q/qrlayout-total lay))
+           (s (wire m n rot (fxand fmt 7) route 0 (fxshl len 3) 0 (u8-vec-make len 0))))
+      (match (rs/rs-default-codec (q/qrlayout-ecc lay))
+        ((res/Err e) (res/Err e))
+        ((res/Ok codec)
+         (match (blocks lay codec s 0 (strbuf-new (q/qrlayout-data lay)) (i64-vec-make 0 0))
+           ((res/Err e) (res/Err e))
+           ((res/Ok data) (seg/qr-segments data v budget)))))))
+
+  ;; Tries the closer format copy first. A distinct second candidate gets one attempt on failure.
+  (def- read-candidates ((m u8-vec) (n i64) (rot i64) (v i64) (budget i64) (first i64) (second i64)) -> (res/Result str str)
+    (if (fx= first 128) (res/Err "qr: uncorrectable format metadata")
+      (let* ((fmt (fxand first 31)) (other (fxand second 31)))
+        (match (read-symbol m n rot v fmt budget)
+          ((res/Ok value) (res/Ok value))
+          ((res/Err e)
+           (if (or (fx= second 128) (fx= other fmt)) (res/Err e)
+             (read-symbol m n rot v other budget)))))))
+
+  ;; Ranks candidates by their BCH distance, using copy zero first on a tie.
+  (def- read-formats ((m u8-vec) (n i64) (rot i64) (v i64) (budget i64)) -> (res/Result str str)
+    (let ((a (format-match (metadata m n rot 0 14 nil 0) 0)) (b (format-match (metadata m n rot 1 14 nil 0) 0)))
+      (if (fx<= (fxshr a 5) (fxshr b 5)) (read-candidates m n rot v budget a b)
+        (read-candidates m n rot v budget b a))))
+
+  ;; Rotates the coordinate view until a plausible pattern, metadata, and codeword stream are found.
+  (def- orientations ((m u8-vec) (n i64) (r i64) (v i64) (budget i64) (err str)) -> (res/Result str str)
+    (cond
+      ((fx= r 4) (res/Err err))
+      ((not (plausible? m n r)) (orientations m n (fx+ r 1) v budget err))
+      ((not (version-ok? m n r v)) (orientations m n (fx+ r 1) v budget "qr: uncorrectable version metadata"))
+      (t (match (read-formats m n r v budget)
+           ((res/Ok value) (res/Ok value))
+           ((res/Err e) (orientations m n (fx+ r 1) v budget e))))))
+
+  ;; Validates all caller-owned module bytes before applying arithmetic to them.
+  (def- binary? ((m u8-vec) (p i64)) -> bool
+    (or (fx= p (len m)) (and (fx<= (u8-vec-ref m p) 1) (binary? m (fx+ p 1)))))
+
+  ;; Decodes exact payload bytes from one of four rotations of a bounded square binary matrix.
+  (def qr-decode-matrix-opts ((n int) (m u8-vec) (lim q/QrLimits)) -> (res/Result str str)
+    (if (and (fixnump n) (fx>= n 21) (fx<= n 177) (fx= (fxand n 3) 1) (fx= (fx* n n) (len m))
+             (fx<= (len m) (q/qrlimits-modules lim)) (binary? m 0))
+      (orientations m n 0 (fxshr (fx- n 17) 2) (q/qrlimits-bytes lim) "qr: finder patterns not detected")
+      (res/Err "qr: invalid matrix dimensions, limit, or module value")))
+
+  ;; Decodes with default limits sufficient for every QR Model 2 version and level.
+  (def qr-decode-matrix ((n int) (m u8-vec)) -> (res/Result str str)
+    (qr-decode-matrix-opts n m (q/qr-default-limits))))

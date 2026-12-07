@@ -15,8 +15,8 @@
 ;;;   * Head-to-head 325,885 x 128-dim cosine-KNN dot+norm microbenchmark vs gcc -O3.
 ;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/simd_ffi_dot_test.aln
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
 (def sd-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io

@@ -2,7 +2,7 @@
 ;;; Verifies the zero-dependency dlopen Vulkan 1.1 compute backend: emitted SPIR-V kernels, the SPIR-V
 ;;; verifier and CPU interpreter vs FP64, strict gcc/clang/UBSan/AArch64/NDK builds, spirv-val, live GPU.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec

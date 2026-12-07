@@ -1,13 +1,13 @@
 ;;; tests/web/w7_cache_ratelimit_pure_test.aln -- Pure (--caps none --strict-types) tests for
-;;; exp.web.cache_core and exp.web.ratelimit_core (Wave 7 Lane C1).
+;;; web.cache_core and web.ratelimit_core (Wave 7 Lane C1).
 ;;; Run with:
 ;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/web/w7_cache_ratelimit_pure_test.aln --run main
 ;;;   build/alien --caps none --strict-types -O1 --lib-dir lib --file tests/web/w7_cache_ratelimit_pure_test.aln --run main
 
 (import result :as res)
-(import exp.web.types :as wt)
-(import exp.web.cache_core :as cc)
-(import exp.web.ratelimit_core :as rlc)
+(import web.types :as wt)
+(import web.cache_core :as cc)
+(import web.ratelimit_core :as rlc)
 
 ;; Assert ok with diagnostic label.
 (def- chk ((label str) (ok bool)) -> bool

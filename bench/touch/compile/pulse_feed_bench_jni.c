@@ -1,6 +1,6 @@
 /*
  * bench/touch/compile/pulse_feed_bench_jni.c -- Matched Java+JNI native half
- * of pulse_feed for the docs/EXP-TOUCH.md §7.2 compile & iteration suite.
+ * of pulse_feed for the docs/TOUCH.md §7.2 compile & iteration suite.
  * Compiled as a C11 .so paired with PulseFeedBench.java to measure matched
  * Java + JNI build + link time.
  *

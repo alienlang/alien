@@ -6,9 +6,9 @@
 ;;; Darwin ACR objects do not yet accept --strict-types, --acr-coop, or --acr-rt-qos. The regular
 ;;; preemptive ACR pipeline still typechecks and runs the fixtures. Use the Linux runner for those flags.
 
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
 
 (type StrList (list str))
 (type Tally (vec i64))

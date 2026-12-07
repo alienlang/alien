@@ -1,6 +1,6 @@
 ;;; tests/ml/m11_llm_pretrain_4gpu_test.aln -- 4-GPU LLM pretraining engine certification
 ;;;
-;;; Strict 5-step parity of exp.ml.llm_pretrain_4gpu on 4 GPUs (real NCCL) against the same engine
+;;; Strict 5-step parity of ml.llm_pretrain_4gpu on 4 GPUs (real NCCL) against the same engine
 ;;; on 1 GPU with the full global batch, for tiny GPT (LayerNorm, GELU-tanh, learned positions, tied
 ;;; head) and Llama (RMSNorm, RoPE, GQA, SwiGLU) models:
 ;;;   * strategies DDP, ZeRO-1 and 2D TP(2) x DP(2), in f32 (max |diff| <= 1e-4 on every step loss
@@ -23,10 +23,10 @@
 ;;; Prints M11_LLM_PRETRAIN_4GPU_PASSED on success (M11_LLM_PRETRAIN_1GPU_SUBSET_PASSED when the 4-GPU cases
 ;;; were skipped).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llm_pretrain_4gpu :as pt)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llm_pretrain_4gpu :as pt)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

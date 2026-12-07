@@ -1,17 +1,17 @@
 ;;; examples/alienpic/playground/llm_wasm.aln -- Browser wasm32-web KV-Cached Mini-GPT Agentic LLM
 ;;; Pure-Alien (--caps none) Pre-Norm RMSNorm + NeoX Half-Split RoPE + SwiGLU Causal Transformer
 ;;; running over dequantized f32-vec weights from ALNM1 kind=2 (q8_row) packs with dynamically sized
-;;; f32-vec KV caches, exp.ml.bpe tokenization, and exp.ml.sampling JSON-constrained decoding.
+;;; f32-vec KV caches, ml.bpe tokenization, and ml.sampling JSON-constrained decoding.
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alienpic_llm.wasm
 
 (import result :as res)
-(import exp.crypto :as crypto)
-(import exp.json :as json)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.tensor :as ten)
-(import exp.ml.nn :as nn)
-(import exp.ml.bpe :as bpe)
-(import exp.ml.sampling :as samp)
+(import crypto :as crypto)
+(import json :as json)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.nn :as nn)
+(import ml.bpe :as bpe)
+(import ml.sampling :as samp)
 (import alnm_codec :as alnm)
 
 ;; Hard request envelope cap (16 MiB).
@@ -265,7 +265,7 @@
          (ss (jspecs-to-list sv 0 (len sv) nil)))
     (bpe/bpe-make-byte-tokenizer-with-specials ms ss)))
 
-;; Build ordered vocab string list [0..V) for exp.ml.sampling/grammar-json-init.
+;; Build ordered vocab string list [0..V) for ml.sampling/grammar-json-init.
 (def- vocab-str-list ((inv (map i64 str)) (i i64) (v i64) (acc (list str))) -> (list str)
   (if (fx>= i v) (reverse acc) (vocab-str-list inv (fx+ i 1) v (cons (get-or inv i "") acc))))
 
@@ -317,14 +317,14 @@
                     next-pos next-step gen-cap (cdr nr) seen2 next-out))))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Gate A Parity Helper (KV-Cached Logits vs exp.ml.nn/minigpt-forward)
+;; 4. Gate A Parity Helper (KV-Cached Logits vs ml.nn/minigpt-forward)
 ;; ---------------------------------------------------------------------------
 
 ;; Convert raw f32-vec directly to f64 list with zero clamping for exact Gate A parity checks.
 (def- f32-vec-to-raw-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
   (if (fx< i 0) acc (f32-vec-to-raw-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
 
-;; Convert ALNM1 AlnmTensor map into exp.ml.tensor/Tensor map with identical unclamped weights.
+;; Convert ALNM1 AlnmTensor map into ml.tensor/Tensor map with identical unclamped weights.
 (def- alnm-to-ml-tensors ((ks (list str)) (ts (map str alnm/AlnmTensor)) (acc (map str ten/Tensor)))
   -> (map str ten/Tensor)
   (if (null ks)
@@ -448,7 +448,7 @@
                            ",\"text\":" (json/quote-str out-text) "}")
                       out-buf out-cap))))))))))))
 
-;; Gate A parity check: compare KV-cached llm_wasm logits against exp.ml.nn/minigpt-forward on identical weights.
+;; Gate A parity check: compare KV-cached llm_wasm logits against ml.nn/minigpt-forward on identical weights.
 (def llm-parity-check ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1

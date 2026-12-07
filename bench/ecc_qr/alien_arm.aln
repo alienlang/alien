@@ -1,8 +1,8 @@
 ;;; Native Alien benchmark arm. Corpus I/O and transcript checks run outside the four timings.
 (import result :as r)
-(import exp.reed_solomon :as rs)
-(import exp.qr :as qr)
-(import exp.qr_decode :as qd)
+(import reed_solomon :as rs)
+(import qr :as qr)
+(import qr_decode :as qd)
 
 ;; Reuses one RS generator across all systematic words of a workload.
 (def- encode-rs ((c rs/RsCodec) (data str) (p i64) (out !strbuf)) -> str

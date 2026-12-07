@@ -1,6 +1,6 @@
 ;;; tests/ml/m12_recsys_perf_c3_test.aln -- RecSys Perf Cycle 3: zero-list host packing parity & speed gates
 ;;;
-;;; Verifies the Serving v2.5 host path rewrite in exp.ml.recsys_serve / exp.ml.serve_quant:
+;;; Verifies the Serving v2.5 host path rewrite in ml.recsys_serve / ml.serve_quant:
 ;;;   Gate 0: the new pure entry points compile and run under --caps none --no-shake; 0 !dyn in recsys_serve
 ;;;           and serve_pool
 ;;;   Gate 1: both f32 packers match native nearest-even rounding followed by bc/f32-rounded-to-bits;
@@ -17,7 +17,7 @@
 ;;;           reference encoders and round-trip through the decoders; packer error contracts are unchanged
 ;;;   Gate 6: speed regression: packing >= 3x faster than the reference path at B=32 and B=256, the wire
 ;;;           scan >= 1.5x faster than a full decode
-;;;   Gate 7: live daemon (exp.ml.serve_quant executor): fused FP32 / BF16 / INT8 / legacy logits are
+;;;   Gate 7: live daemon (ml.serve_quant executor): fused FP32 / BF16 / INT8 / legacy logits are
 ;;;           bit-identical for parsed, wire and mixed batches, and fused matches legacy within 1e-5
 ;;;   Gate 8: live serve_recsys: binary passthrough logits == JSON, mutated bodies get decode's exact 400
 ;;;           messages, binary requests racing a 4 -> 3 dense reload answer only 200 / 400
@@ -26,16 +26,16 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_recsys_perf_c3_test.aln --run main
 ;;; Optional env: ALIEN_ML_RT_BIN=<path-to-daemon> (e.g. a Clang ASan+UBSan build).
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.tensor :as ten)
-(import exp.ml.recsys :as rec)
-(import exp.ml.data :as mdata)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_quant :as sq)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import ml.data :as mdata)
+(import ml.runtime :as rt)
+(import ml.recsys_serve :as rs)
+(import ml.serve_quant :as sq)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions
@@ -197,12 +197,12 @@
 ;; Gate 0: --caps none --no-shake purity probe
 ;; ---------------------------------------------------------------------------
 
-;; Collects lib/exp/ml/recsys_serve*.aln: the public module plus every internal helper sub-module it imports.
+;; Collects lib/ml/recsys_serve*.aln: the public module plus every internal helper sub-module it imports.
 (def- recsys-serve-sources ((names (list str)) (acc (list str))) -> (list str)
   (cond
     ((null names) (reverse acc))
     ((and (strx/starts-with (car names) "recsys_serve") (strx/ends-with (car names) ".aln"))
-     (recsys-serve-sources (cdr names) (cons (cat "lib/exp/ml/" (car names)) acc)))
+     (recsys-serve-sources (cdr names) (cons (cat "lib/ml/" (car names)) acc)))
     (t (recsys-serve-sources (cdr names) acc))))
 
 ;; Returns t iff x is equal to an element of xs.
@@ -220,14 +220,14 @@
       (assert-true (cat (car paths) " has 0 !dyn") (fx< (string-find (read-file (car paths)) "!dyn" 0) 0))
       (assert-no-dyn (cdr paths) (fx+ n 1)))))
 
-;; Compiles and runs a probe calling every new entry point of exp.ml.recsys_serve (and exp.ml.serve_pool)
+;; Compiles and runs a probe calling every new entry point of ml.recsys_serve (and ml.serve_pool)
 ;; under --caps none --no-shake, and checks recsys_serve (with all its recsys_serve_*.aln helper sub-modules)
 ;; and serve_pool carry zero !dyn annotations.
 (def- gate0 ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmpdir "caps_c3_probe.aln"))
          (bin (sh/path-join tmpdir "caps_c3_probe"))
-         (code (cat "(import exp.ml.recsys_serve :as rs)\n"
-                    "(import exp.ml.serve_pool :as sp)\n"
+         (code (cat "(import ml.recsys_serve :as rs)\n"
+                    "(import ml.serve_pool :as sp)\n"
                     "(def main () -> i64\n"
                     "  (let* ((it (rs/make-predictitem (list 0.5 -1.25) (list (list 1 2) nil)))\n"
                     "         (req (rs/make-predictrequest (list it it) \"\"))\n"
@@ -248,10 +248,10 @@
          (_c (assert-eq (cat "caps-none --no-shake compile: " (at rc 2)) 0 (at rc 0)))
          (rr (sh/exec-cmd (list bin "--call" "main") ""))
          (_r (assert-eq (cat "caps-none probe run: " (at rr 2)) 0 (at rr 0))))
-    (let ((srcs (recsys-serve-sources (sys-readdir "lib/exp/ml") nil)))
-      (assert-true "recsys_serve.aln is among the scanned sources" (has-str-p srcs "lib/exp/ml/recsys_serve.aln"))
+    (let ((srcs (recsys-serve-sources (sys-readdir "lib/ml") nil)))
+      (assert-true "recsys_serve.aln is among the scanned sources" (has-str-p srcs "lib/ml/recsys_serve.aln"))
       (assert-true "recsys_serve helper sub-modules are scanned" (fx> (assert-no-dyn srcs 0) 1)))
-    (assert-true "serve_pool.aln has 0 !dyn" (fx< (string-find (read-file "lib/exp/ml/serve_pool.aln") "!dyn" 0) 0))
+    (assert-true "serve_pool.aln has 0 !dyn" (fx< (string-find (read-file "lib/ml/serve_pool.aln") "!dyn" 0) 0))
     (print (cat "[PASS] Gate 0: recsys_serve + serve_pool compile and run under --caps none --no-shake with 0 !dyn"
                 " (recsys_serve*.aln incl. helper sub-modules)"))
     t))
@@ -586,7 +586,7 @@
       ((strx/starts-with resp (cat "ERR " id " ")) (cons 'err (cat "rts-rpc: " resp)))
       (t (cons 'err (cat "rts-link: unexpected daemon reply: " resp))))))
 
-;; Wraps an exp.ml.runtime session as the shared serve_quant link.
+;; Wraps an ml.runtime session as the shared serve_quant link.
 (def- test-link ((sess rt/RtSession)) -> (sq/RtLink (!io !fs !fs-ro !net !try)) (!io !fs !fs-ro !net !try !dyn)
   (sq/make-rtlink
     (lambda ((cmd str) (tmo i64)) -> (pair sym any)
@@ -710,7 +710,7 @@
   (bytes-concat
     (list
       "(import acr_http :as http)\n"
-      "(import exp.str :as strx)\n"
+      "(import str :as strx)\n"
       ";; POSTs one body and returns (status . body).\n"
       "(def- post1 ((port i64) (path str) (ct str) (body str)) -> (pair i64 str) (!io !actors)\n"
       "  (let ((r (http/acr-http-post \"127.0.0.1\" port path (map \"content-type\" ct \"accept\" ct) body)))\n"

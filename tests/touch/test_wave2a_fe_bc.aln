@@ -1,10 +1,10 @@
 ;;; tests/touch/test_wave2a_fe_bc.aln -- Frontend (fe.aln) & AMBC v1 Bytecode (bc_emit.aln) tests.
 ;;; Verifies positive/negative profile checks, schema hashes, and live C am_bc_verify + am_vm_exec.
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.fe :as fe)
-(import exp.touch.bc_emit :as bc)
-(import exp.touch.aot_c11 :as aot)
+(import touch.proto_ids :as p)
+(import touch.fe :as fe)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
 (import result :as res)
 
 ;; Assert boolean condition and print failure diagnostic on mismatch.

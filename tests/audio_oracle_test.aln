@@ -1,0 +1,345 @@
+;;; tests/audio_oracle_test.aln -- Bit-exact bidirectional differential oracle of flac / flac_enc against
+;;; libFLAC: the reference `flac` CLI ($ALIEN_FLAC_BIN, else flac on PATH) and libsndfile through Python soundfile
+;;; ($ALIEN_PYTHON_BIN, else /usr/bin/python3, else python3 on PATH, with soundfile importable). Sources are
+;;; synthetic waveforms written by wav: silence, DC, sine, chirp, white and pink noise, clipped impulses at 8, 12
+;;; (wasted bits), 16, 20, 24 and 32 bits, mono, stereo, 3 and 6 channels. Direction 1: reference encodings (flac -0,
+;;; -5, -8, -8 -e -p, block sizes 192..16384, LPC order 32 with partition order 15, stereo search on and off,
+;;; LPC-only and VERBATIM-only streams; soundfile levels 0 and 8) decode in Alien to the exact source PCM with a
+;;; verified MD5, sequentially and in 4 parallel runs. Direction 2: Alien encodings (levels 0/5/8, block sizes
+;;; 192..16384, every stereo mode, VERBATIM/FIXED-only, escapes, Rice2, wasted bits, variable block sizes, LPC 32 with
+;;; partition order 15) decode in flac -d (MD5 checked) and soundfile to the exact source PCM. Entry points: main
+;;; (generate and check in a temporary directory), generate DIR (needs the tools) and check DIR (re-decodes every
+;;; reference file and re-encodes every Alien file byte-for-byte in the current mode, so -O1, GC64K and AArch64
+;;; check a corpus generated once). Prints [SKIP] when neither reference tool is available.
+;;; Run: alien -O2 --strict-types --caps io,fs,fs-ro,exec --lib-dir lib --file tests/audio_oracle_test.aln --run main
+
+(import result :as res)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+(import flac :as flac)
+(import flac_enc :as fe)
+(import flac_lpc :as m)
+(import sh :as sh)
+
+;; ---------------------------------------------------------------------------
+;; Sources and settings
+;; ---------------------------------------------------------------------------
+
+;; Next state of a 31-bit LCG.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Sample i of channel c of waveform kind at bits (st: noise state, pk: pink state).
+(def- wave-at ((kind i64) (i i64) (c i64) (bits i64) (st i64) (pk i64)) -> i64
+  (let* ((amp (fx- (fxshl 1 (fx- bits 1)) 1)) (fa (f64 amp)) (lo (fx- (fx- amp) 1)))
+    (cond
+      ((fx= kind 0) 0)
+      ((fx= kind 1) (fx/ amp (fx+ 3 c)))
+      ((fx= kind 2) (m/f64-round-int (f64* (f64* 0.6 fa) (m/f64-sin (f64* (f64 i) (f64* 0.05 (f64 (fx+ c 1))))))))
+      ((fx= kind 3) (m/f64-round-int (f64* (f64* 0.7 fa) (m/f64-sin (f64* (f64 i) (f64* 0.000004 (f64 i)))))))
+      ((fx= kind 4) (fx- (fxand st (fx- (fxshl 1 (if (fx> bits 30) 30 bits)) 1)) (fxshl 1 (fx- (if (fx> bits 30) 30 bits) 1))))
+      ((fx= kind 5) (let ((v (fxshr pk 2))) (cond ((fx> v amp) amp) ((fx< v lo) lo) (t v))))
+      ((fx= kind 6) (cond ((fx= (fxmod i 97) 0) amp) ((fx= (fxmod i 89) 0) lo)
+                          (t (m/f64-round-int (f64* (f64* 0.3 fa) (m/f64-sin (f64* (f64 i) 0.01)))))))
+      (t (fx+ (m/f64-round-int (f64* (f64* 0.4 fa) (m/f64-sin (f64* (f64 i) 0.031))))
+              (fx/ (fx- (fxand st 4095) 2048) (if (fx> bits 12) 1 16)))))))
+
+;; Fills the interleaved samples of a waveform.
+(def- fill-wave ((v !i64-vec) (kind i64) (i i64) (n i64) (ch i64) (c i64) (bits i64) (st i64) (pk i64)) -> !i64-vec
+  (cond
+    ((fx>= i n) v)
+    ((fx>= c ch) (fill-wave v kind (fx+ i 1) n ch 0 bits st pk))
+    (t (let* ((st2 (lcg st)) (w (fx- (fxand st2 65535) 32768)) (pk2 (fx+ (fx- pk (fxshr pk 5)) (fxshl w (if (fx> bits 16) (fx- bits 16) 0)))))
+         (fill-wave (i64-vec-set v (fx+ (fx* i ch) c) (clampb (wave-at kind i c bits st2 pk2) bits)) kind i n ch (fx+ c 1) bits st2 pk2)))))
+
+;; Clamps v to the signed range of bits.
+(def- clampb ((v i64) (bits i64)) -> i64
+  (let ((hi (fx- (fxshl 1 (fx- bits 1)) 1))) (cond ((fx> v hi) hi) ((fx< v (fx- (fx- hi) 1)) (fx- (fx- hi) 1)) (t v))))
+
+;; A source: name, waveform, frames, channels, bits (valid), container bits, wasted shift and rate.
+(struct Src (name str) (kind i64) (frames i64) (ch i64) (bits i64) (cont i64) (shift i64) (rate i64))
+
+;; The source list.
+(def- sources () -> (list Src)
+  (list (make-src "silence16s" 0 9000 2 16 16 0 44100) (make-src "dc16m" 1 7000 1 16 16 0 48000)
+        (make-src "sine16s" 2 40000 2 16 16 0 44100) (make-src "chirp24s" 3 30000 2 24 24 0 96000)
+        (make-src "white16s" 4 20000 2 16 16 0 44100) (make-src "pink24m" 5 25000 1 24 24 0 48000)
+        (make-src "impulse16s" 6 20000 2 16 16 0 44100) (make-src "music8m" 7 15000 1 8 8 0 22050)
+        (make-src "music6ch24" 7 12000 6 24 24 0 48000) (make-src "music3ch16" 7 9000 3 16 16 0 32000)
+        (make-src "wasted16s" 7 20000 2 16 16 4 44100) (make-src "bits20s" 7 15000 2 20 24 0 96000)
+        (make-src "noise32s" 4 8000 2 32 32 0 192000) (make-src "music16s" 7 60000 2 16 16 0 44100)))
+
+;; Integer PCM of a source (samples shifted left by its wasted bits).
+(def- src-pcm ((s Src)) -> pcm/Pcm
+  (let* ((n (src-frames s)) (ch (src-ch s)) (vb (fx- (src-bits s) (src-shift s)))
+         (raw (fill-wave (i64-vec-make (fx* n ch) 0) (src-kind s) 0 n ch 0 vb (fx+ 11 (src-kind s)) 0))
+         (p0 (match (pcm/pcm-int (src-rate s) ch vb raw) ((res/Ok p) p) ((res/Err _) (pcm/make-pcm 8000 1 16 16 0 nil (pcm/empty-i64) (pcm/empty-f64) 0))))
+         (p1 (if (fx> (src-shift s) 0)
+               (match (pcm/pcm-int (src-rate s) ch (src-bits s) (shift-all (pcm/pcm-samples p0) (i64-vec-make (fx* n ch) 0) 0 (fx* n ch) (src-shift s)))
+                 ((res/Ok p) p) ((res/Err _) p0))
+               p0)))
+    (pcm/pcm-with-container p1 (src-cont s))))
+
+;; v << k for every lane.
+(def- shift-all ((v i64-vec) (out !i64-vec) (i i64) (n i64) (k i64)) -> !i64-vec
+  (if (fx>= i n) out (shift-all v (i64-vec-set out i (fxshl (i64-vec-ref v i) k)) (fx+ i 1) n k)))
+
+;; Reference flac CLI cases: (name source args) as a flat list of strings per case.
+(def- ref-cases () -> (list (list str))
+  (list (list "silence16s" "-5") (list "dc16m" "-0") (list "dc16m" "-8") (list "sine16s" "-0") (list "sine16s" "-5") (list "sine16s" "-8")
+        (list "sine16s" "-8" "-b" "192") (list "sine16s" "-5" "-b" "576") (list "sine16s" "-5" "-b" "4608")
+        (list "sine16s" "-5" "-b" "16384" "--lax") (list "chirp24s" "-5") (list "chirp24s" "-8" "-e" "-p")
+        (list "white16s" "-5") (list "white16s" "-8") (list "pink24m" "-8") (list "pink24m" "--lax" "-l" "32" "-r" "15" "-q" "15" "-b" "4096")
+        (list "impulse16s" "-5") (list "impulse16s" "-8" "--no-mid-side") (list "music8m" "-5") (list "music8m" "-8" "-b" "1152")
+        (list "music6ch24" "-5") (list "music6ch24" "-8") (list "music3ch16" "-5") (list "wasted16s" "-5") (list "wasted16s" "-8")
+        (list "bits20s" "-5") (list "noise32s" "-5") (list "music16s" "-0") (list "music16s" "-3") (list "music16s" "-5" "-m")
+        (list "music16s" "-8" "-M") (list "music16s" "-8" "--disable-constant-subframes" "--disable-fixed-subframes")
+        (list "music16s" "-5" "-l" "0" "--disable-constant-subframes" "--disable-fixed-subframes")
+        (list "music16s" "-8" "-r" "8" "--lax" "-l" "32" "-b" "8192")))
+
+;; Alien encoder settings by code.
+(def- alien-opts ((code i64)) -> fe/FlacEncOpts
+  (let ((l5 (fe/enc-level 5)))
+    (case code
+      ((0) (fe/enc-level 0)) ((1) l5) ((2) (fe/enc-level 8)) ((3) (fe/with-blocksize l5 192)) ((4) (fe/with-blocksize l5 4608))
+      ((5) (fe/with-blocksize l5 16384)) ((6) (fe/with-stereo l5 0)) ((7) (fe/with-stereo l5 1)) ((8) (fe/with-stereo l5 2))
+      ((9) (fe/with-stereo l5 3)) ((10) (fe/with-subframes l5 1)) ((11) (fe/with-subframes l5 2)) ((12) (fe/with-escape l5 nil))
+      ((13) (fe/with-blocksizes l5 (list 1152 4096 576 2000 777 16)))
+      ((14) (fe/with-porder (fe/with-lpc (fe/enc-level 8) 32 15) 15)) ((15) (fe/with-threads (fe/enc-level 8) 4))
+      ((16) (fe/with-metadata l5 128 (list "TITLE=oracle") 4096))
+      (else l5))))
+
+;; Alien cases: (source code).
+(def- alien-cases () -> (list (pair str i64))
+  (list (cons "silence16s" 1) (cons "dc16m" 0) (cons "sine16s" 0) (cons "sine16s" 1) (cons "sine16s" 2) (cons "sine16s" 3) (cons "sine16s" 4)
+        (cons "sine16s" 5) (cons "chirp24s" 1) (cons "chirp24s" 14) (cons "white16s" 1) (cons "white16s" 10) (cons "pink24m" 2)
+        (cons "impulse16s" 1) (cons "impulse16s" 12) (cons "music8m" 1) (cons "music6ch24" 1) (cons "music3ch16" 2) (cons "wasted16s" 1)
+        (cons "bits20s" 1) (cons "noise32s" 1) (cons "music16s" 6) (cons "music16s" 7) (cons "music16s" 8) (cons "music16s" 9)
+        (cons "music16s" 11) (cons "music16s" 13) (cons "music16s" 15) (cons "music16s" 16)))
+
+;; The source named name.
+(def- find-src ((xs (list Src)) (name str)) -> Src
+  (cond ((null xs) (make-src name 0 0 1 16 16 0 8000)) ((equal (src-name (car xs)) name) (car xs)) (t (find-src (cdr xs) name))))
+
+;; ---------------------------------------------------------------------------
+;; Checks
+;; ---------------------------------------------------------------------------
+
+;; Decodes a FLAC file in Alien (MD5 verified) sequentially and in 4 runs and compares with the source PCM.
+(def- check-decode ((f str) (p pcm/Pcm)) -> str
+  (match (flac/flac-decode-full f (flac/default-flac-opts))
+    ((res/Err e) (cat "alien decode error: " e))
+    ((res/Ok d)
+     (cond
+       ((not (pcm/pcm-equal (flac/flacdecoded-pcm d) p)) "alien decode differs from source")
+       ((not (flac/flacdecoded-md5-checked d)) "STREAMINFO MD5 missing or unchecked")
+       (t (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t 4))
+            ((res/Ok q) (if (pcm/pcm-equal q p) "" "parallel decode differs"))
+            ((res/Err e) (cat "parallel decode error: " e))))))))
+
+;; Compares a reference-decoded WAV with the source samples.
+(def- check-wav ((w str) (p pcm/Pcm)) -> str
+  (match (wav/wav-decode w)
+    ((res/Err e) (cat "reference WAV unreadable: " e))
+    ((res/Ok q) (if (and (fx= (pcm/pcm-frames q) (pcm/pcm-frames p)) (equal (pcm/pcm-md5 q) (pcm/pcm-md5 p))) "" "reference decode differs"))))
+
+;; Compares raw int32 little-endian samples (scaled to 32 bits) with the source samples.
+(def- check-raw ((r str) (p pcm/Pcm)) -> str
+  (let ((n (pcm/pcm-count p))
+        (sh (fx- 32 (pcm/pcm-bits p))))
+    (cond
+      ((not (fx= (len r) (fx* 4 n))) "soundfile decode length differs")
+      ((raw-eq r (pcm/pcm-samples p) 0 n sh) "")
+      (t "soundfile decode differs"))))
+
+;; True when raw[i] equals v[i] << sh as 32-bit words over [i, n).
+(def- raw-eq ((r str) (v i64-vec) (i i64) (n i64) (sh i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((fx= (bytes-u32-at r (fx* 4 i)) (fxand (fxshl (i64-vec-ref v i) sh) 4294967295)) (raw-eq r v (fx+ i 1) n sh))
+        (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; Generation (needs the reference tools)
+;; ---------------------------------------------------------------------------
+
+;; The flac CLI: $ALIEN_FLAC_BIN or flac on PATH.
+(def- find-flac () -> (? str) (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_FLAC_BIN")))
+    (if (and (stringp e) (sh/exec-p e)) e (sh/which "flac"))))
+
+;; A Python interpreter that imports soundfile, or nil.
+(def- find-python () -> (? str) (!fs-ro !exec)
+  (let* ((e (sh/getenv "ALIEN_PYTHON_BIN"))
+         (py (cond ((and (stringp e) (sh/exec-p e)) e) ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3") (t (sh/which "python3")))))
+    (if (and (stringp py) (fx= (at (sh/exec-cmd (list py "-c" "import soundfile") "") 0) 0)) py nil)))
+
+;; The soundfile job runner: "enc SRC OUT LEVEL BITS" and "dec IN OUT" lines from a job file.
+(def- py-script () -> str
+  (string-join
+    (list "import sys, soundfile as sf, numpy as np"
+          "for line in open(sys.argv[1]).read().split(chr(10)):"
+          "    f = line.split(' ')"
+          "    if f[0] == 'enc':"
+          "        d, r = sf.read(f[1], dtype='int32', always_2d=True)"
+          "        st = {'8': 'PCM_S8', '16': 'PCM_16', '24': 'PCM_24'}[f[4]]"
+          "        sf.write(f[2], d, r, format='FLAC', subtype=st, compression_level=float(f[3]) / 8.0)"
+          "    elif f[0] == 'dec':"
+          "        d, r = sf.read(f[1], dtype='int32', always_2d=True)"
+          "        d.astype('<i4').tofile(f[2])")
+    (bytes-byte 10)))
+
+;; Writes every source WAV; returns the manifest lines.
+(def- gen-sources ((dir str) (xs (list Src)) (acc (list str))) -> (list str) !fs
+  (if (null xs) acc
+    (let ((s (car xs)))
+      (match (wav/wav-encode (src-pcm s))
+        ((res/Ok w) (progn (bytes-write-file w (sh/path-join dir (cat "src_" (src-name s) ".wav")) 420)
+                           (gen-sources dir (cdr xs) (cons (cat "src " (src-name s)) acc))))
+        ((res/Err _) (gen-sources dir (cdr xs) acc))))))
+
+;; Runs the flac CLI cases; returns manifest lines (failures become "fail" lines).
+(def- gen-ref ((dir str) (fl str) (cs (list (list str))) (i i64) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null cs) acc
+    (let* ((c (car cs)) (out (cat "ref_" (str i) ".flac"))
+           (r (sh/exec-cmd (append (list fl "-s" "-f") (append (cdr c) (list "-o" (sh/path-join dir out) (sh/path-join dir (cat "src_" (car c) ".wav"))))) "")))
+      (gen-ref dir fl (cdr cs) (fx+ i 1)
+               (cons (if (fx= (at r 0) 0) (cat "ref " (car c) " " out " flac" (case-args (cdr c))) (cat "fail flac-encode " (car c) (case-args (cdr c)) ": " (at r 2))) acc)))))
+
+;; Arguments joined with underscores for labels.
+(def- case-args ((xs (list str))) -> str
+  (if (null xs) "" (cat "_" (car xs) (case-args (cdr xs)))))
+
+;; Encodes the Alien cases; returns manifest lines.
+(def- gen-alien ((dir str) (cs (list (pair str i64))) (i i64) (acc (list str))) -> (list str) !fs
+  (if (null cs) acc
+    (let* ((c (car cs)) (out (cat "alien_" (str i) ".flac")))
+      (match (fe/flac-encode-opts (src-pcm (find-src (sources) (car c))) (alien-opts (cdr c)))
+        ((res/Ok f) (progn (bytes-write-file f (sh/path-join dir out) 420)
+                           (gen-alien dir (cdr cs) (fx+ i 1) (cons (cat "alien " (car c) " " out " " (str (cdr c))) acc))))
+        ((res/Err e) (gen-alien dir (cdr cs) (fx+ i 1) (cons (cat "fail alien-encode " (car c) ": " e) acc)))))))
+
+;; Decodes every Alien file with flac -d (MD5 checked); returns manifest lines.
+(def- gen-flac-dec ((dir str) (fl str) (lines (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null lines) acc
+    (let ((w (split-sp (car lines))))
+      (if (not (equal (car w) "alien")) (gen-flac-dec dir fl (cdr lines) acc)
+        (let* ((in (nth 2 w)) (out (cat in ".dec.wav"))
+               (r (sh/exec-cmd (list fl "-d" "-s" "-f" "-o" (sh/path-join dir out) (sh/path-join dir in)) "")))
+          (gen-flac-dec dir fl (cdr lines)
+                        (cons (if (fx= (at r 0) 0) (cat "flacdec " (nth 1 w) " " out " " in) (cat "fail flac-decode " in ": " (at r 2))) acc)))))))
+
+;; Space-separated fields of a line.
+(def- split-sp ((s str)) -> (list str)
+  (split-loop s 0 0 nil))
+
+;; Splits at spaces.
+(def- split-loop ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+  (cond ((fx>= i (len s)) (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+        ((fx= (byte s i) 32) (split-loop s (fx+ i 1) (fx+ i 1) (if (fx> i start) (cons (sub s start i) acc) acc)))
+        (t (split-loop s (fx+ i 1) start acc))))
+
+;; True for the depths libsndfile's FLAC codec implements: 8, 16 and 24 bits without padding (no 20 or 32 bits).
+(def- sf-depth-p ((s Src)) -> bool
+  (let ((b (src-cont s))) (and (or (fx= b 8) (fx= b 16) (fx= b 24)) (fx= (src-bits s) b))))
+
+;; Soundfile jobs: encodes of the sources libsndfile supports at levels 0 and 8, and decodes of the Alien files of
+;; those sources.
+(def- sf-jobs ((dir str) (lines (list str)) (acc (list str)) (man (list str))) -> (pair (list str) (list str))
+  (if (null lines) (cons acc man)
+    (let* ((w (split-sp (car lines))) (k (car w)))
+      (cond
+        ((equal k "src")
+         (let* ((s (find-src (sources) (nth 1 w))) (b (src-cont s)) (src (sh/path-join dir (cat "src_" (src-name s) ".wav"))))
+           (if (sf-depth-p s)
+             (sf-jobs dir (cdr lines)
+                      (cons (cat "enc " src " " (sh/path-join dir (cat "sf0_" (src-name s) ".flac")) " 0 " (str b))
+                            (cons (cat "enc " src " " (sh/path-join dir (cat "sf8_" (src-name s) ".flac")) " 8 " (str b)) acc))
+                      (cons (cat "ref " (src-name s) " sf0_" (src-name s) ".flac soundfile_0") (cons (cat "ref " (src-name s) " sf8_" (src-name s) ".flac soundfile_8") man)))
+             (sf-jobs dir (cdr lines) acc man))))
+        ((and (equal k "alien") (sf-depth-p (find-src (sources) (nth 1 w))))
+         (sf-jobs dir (cdr lines) (cons (cat "dec " (sh/path-join dir (nth 2 w)) " " (sh/path-join dir (cat (nth 2 w) ".sf.raw"))) acc)
+                  (cons (cat "sfdec " (nth 1 w) " " (nth 2 w) ".sf.raw " (nth 2 w)) man)))
+        (t (sf-jobs dir (cdr lines) acc man))))))
+
+;; Generates the corpus into dir; prints AUDIO_ORACLE_GEN_OK, or [SKIP] without flac and soundfile.
+(def generate ((dir str)) -> str (!io !fs !exec)
+  (let ((fl (find-flac)) (py (find-python)))
+    (if (and (null fl) (null py)) (progn (print "[SKIP] audio oracle: neither flac nor python3 soundfile found") "SKIP")
+      (let* ((_m (sh/mkdir-p dir))
+             (l1 (gen-sources dir (sources) nil))
+             (l2 (if (stringp fl) (gen-ref dir fl (ref-cases) 0 l1) (progn (print "[SKIP] audio oracle flac CLI cases: flac not found") l1)))
+             (l3 (gen-alien dir (alien-cases) 0 l2))
+             (l4 (if (stringp fl) (gen-flac-dec dir fl l3 l3) l3))
+             (sj (if (stringp py) (sf-jobs dir (reverse l4) nil nil) (cons nil nil)))
+             (_j (if (stringp py) (bytes-write-file (string-join (reverse (car sj)) (bytes-byte 10)) (sh/path-join dir "jobs.txt") 420) nil))
+             (_w (if (stringp py) (bytes-write-file (py-script) (sh/path-join dir "sfjobs.py") 420) nil))
+             (pr (if (stringp py) (sh/exec-cmd (list py (sh/path-join dir "sfjobs.py") (sh/path-join dir "jobs.txt")) "") (vec 0 "" "")))
+             (l5 (if (stringp py) (if (fx= (at pr 0) 0) (append (cdr sj) l4) (cons (cat "fail soundfile: " (at pr 2)) l4))
+                   (progn (print "[SKIP] audio oracle soundfile cases: python3 soundfile not found") l4)))
+             (_s (bytes-write-file (string-join (reverse l5) (bytes-byte 10)) (sh/path-join dir "manifest.txt") 420)))
+        (print (cat "audio oracle corpus: " (str (len l5)) " entries in " dir))
+        "AUDIO_ORACLE_GEN_OK"))))
+
+;; ---------------------------------------------------------------------------
+;; Check (every mode, AArch64 included)
+;; ---------------------------------------------------------------------------
+
+;; Totals: reference files decoded, Alien files re-encoded identically, reference decodes compared, failures.
+(struct Tot (refs i64) (aliens i64) (refdecs i64) (fails (list str)))
+
+;; Checks one manifest line.
+(def- check-line ((dir str) (line str) (t0 Tot)) -> Tot !fs-ro
+  (let* ((w (split-sp line)) (k (if (pairp w) (car w) "")))
+    (cond
+      ((equal k "fail") (make-tot (tot-refs t0) (tot-aliens t0) (tot-refdecs t0) (cons line (tot-fails t0))))
+      ((equal k "ref")
+       (let ((e (check-decode (read-file (sh/path-join dir (nth 2 w))) (src-pcm (find-src (sources) (nth 1 w))))))
+         (make-tot (fx+ (tot-refs t0) 1) (tot-aliens t0) (tot-refdecs t0) (if (equal e "") (tot-fails t0) (cons (cat line ": " e) (tot-fails t0))))))
+      ((equal k "alien")
+       (let* ((p (src-pcm (find-src (sources) (nth 1 w)))) (stored (read-file (sh/path-join dir (nth 2 w))))
+              (e (match (fe/flac-encode-opts p (alien-opts (int (nth 3 w))))
+                   ((res/Ok f) (if (equal f stored) (check-decode f p) "re-encode differs from the generated file"))
+                   ((res/Err x) (cat "encode error: " x)))))
+         (make-tot (tot-refs t0) (fx+ (tot-aliens t0) 1) (tot-refdecs t0) (if (equal e "") (tot-fails t0) (cons (cat line ": " e) (tot-fails t0))))))
+      ((or (equal k "flacdec") (equal k "sfdec"))
+       (let* ((p (src-pcm (find-src (sources) (nth 1 w)))) (data (read-file (sh/path-join dir (nth 2 w))))
+              (e (if (equal k "flacdec") (check-wav data p) (check-raw data p))))
+         (make-tot (tot-refs t0) (tot-aliens t0) (fx+ (tot-refdecs t0) 1) (if (equal e "") (tot-fails t0) (cons (cat line ": " e) (tot-fails t0))))))
+      (t t0))))
+
+;; Checks every line.
+(def- check-loop ((dir str) (lines (list str)) (t0 Tot)) -> Tot !fs-ro
+  (if (null lines) t0 (check-loop dir (cdr lines) (check-line dir (car lines) t0))))
+
+;; Checks the corpus in dir; prints AUDIO_ORACLE_OK with counts.
+(def check ((dir str)) -> str (!io !fs-ro)
+  (let ((mf (sh/path-join dir "manifest.txt")))
+    (if (not (sh/file-p mf))
+      (progn (print (cat "[FAIL] audio oracle: missing " mf)) "FAIL")
+      (let ((tt (check-loop dir (split-lines (read-file mf)) (make-tot 0 0 0 nil))))
+        (print (cat "audio oracle: reference->alien files=" (str (tot-refs tt)) " alien re-encodes=" (str (tot-aliens tt))
+                    " alien->reference decodes=" (str (tot-refdecs tt)) " failures=" (str (len (tot-fails tt)))))
+        (cond
+          ((pairp (tot-fails tt))
+           (progn (print (string-join (reverse (tot-fails tt)) (bytes-byte 10))) "FAIL"))
+          ((fx= (fx+ (tot-refs tt) (tot-refdecs tt)) 0)
+           (progn (print "[SKIP] audio oracle: no reference results in corpus") "SKIP"))
+          (t "AUDIO_ORACLE_OK"))))))
+
+;; Lines of s split at newlines.
+(def- split-lines ((s str)) -> (list str)
+  (lines-loop s 0 0 nil))
+
+;; Splits at byte 10.
+(def- lines-loop ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+  (cond ((fx>= i (len s)) (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+        ((fx= (byte s i) 10) (lines-loop s (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+        (t (lines-loop s (fx+ i 1) start acc))))
+
+;; Generates and checks in a temporary directory.
+(def main () -> str (!io !fs !exec)
+  (let ((dir (sh/mktemp-dir "audio_oracle")))
+    (if (null dir) "FAIL: no temporary directory"
+      (let* ((g (generate dir)) (r (if (equal g "AUDIO_ORACLE_GEN_OK") (check dir) g)))
+        (sh/rm-rf dir)
+        r))))

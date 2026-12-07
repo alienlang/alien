@@ -11,12 +11,12 @@
 ;;;   D: hostile RPC probes (shape, dtype, size, aliasing, overflow, arity, freed handles); zero leaked slots.
 ;;;   E: C1D_WATTN (sliding-window attention) and C1D_RES (fused residual unit) vs float64 references.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.qwen3_tts_serve :as tts)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.math_pure :as mp)
+(import ml.qwen3_tts_serve :as tts)
 
 ;; Asserts cond-ok, printing PASS or raising on failure.
 (def check! ((name str) (cond-ok bool)) -> bool !io

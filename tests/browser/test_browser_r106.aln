@@ -12,15 +12,15 @@
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin /tmp/tr106 && /tmp/tr106 --call main
 
 (import result :as res)
-(import exp.browser.limits :as lim)
-(import exp.browser.aml_parse :as ap)
-(import exp.browser.aml_ast :as ast)
-(import exp.browser.layout :as lay)
-(import exp.browser.paint :as pt)
-(import exp.browser.a11y :as a11y)
-(import exp.browser.reader :as rdr)
-(import exp.browser.js_vm :as js)
-(import exp.browser.js_compile :as jc)
+(import browser.limits :as lim)
+(import browser.aml_parse :as ap)
+(import browser.aml_ast :as ast)
+(import browser.layout :as lay)
+(import browser.paint :as pt)
+(import browser.a11y :as a11y)
+(import browser.reader :as rdr)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
 
 ;; Counts a passing check, or prints the case name and poisons the count.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io

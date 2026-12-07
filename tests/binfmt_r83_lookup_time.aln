@@ -1,0 +1,82 @@
+;;; tests/binfmt_r83_lookup_time.aln -- Times dwarf_line lookups under one wide range over 100,000 short ones
+;;;
+;;; dwarf-line-lookup is documented O(log N), but it walked back over every range whose prefix max-end still exceeded
+;;; the address: one [0, 2^40) sequence below 100,000 short sequences made each lookup scan all of them (about 0.6 ms
+;;; per lookup, 12 s for the 20,000 lookups here). Ranges now carry a max segment tree, so each lookup visits O(log N)
+;;; nodes. Requires correct hits and 20,000 lookups in under 1,000,000 us (best of 3). Run with `--strict-types --caps io`.
+
+(import result :as r)
+(import binfmt_wire :as w)
+(import dwarf_line :as dw)
+
+;; Encodes u16 little-endian.
+(def- le16 ((v i64)) -> str (sub (bytes-u32 v) 0 2))
+
+;; Encodes u32 little-endian.
+(def- le32 ((v int)) -> str (bytes-u32 v))
+
+;; Encodes a non-negative fixnum as ULEB128.
+(def- enc-uleb ((v i64)) -> str
+  (if (fx< v 128) (bytes-byte v) (cat (bytes-byte (fxor 128 (fxand v 127))) (enc-uleb (fxshr v 7)))))
+
+;; One sequence: set_address a, copy, advance_pc d, end_sequence (the range [a, a + d)).
+(def- seq ((a int) (d i64)) -> str
+  (cat (bytes-byte 0) (bytes-byte 9) (bytes-byte 2) (bytes-u64 a) (bytes-byte 1) (bytes-byte 2) (enc-uleb d)
+       (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+
+;; Appends the short sequences [16k, 16k + 1) for k in [k, n].
+(def- short-seqs ((k i64) (n i64) (sb !strbuf)) -> str
+  (if (fx> k n) (strbuf-to-str sb) (short-seqs (fx+ k 1) n (strbuf-push-str! sb (seq (fx* 16 k) 1)))))
+
+;; Builds one DWARF 4 unit: the wide sequence [0, 2^40) followed by n short sequences.
+(def- build ((n i64)) -> str
+  (let* ((z (bytes-byte 0))
+         (std (cat z (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) z z z (bytes-byte 1) z z (bytes-byte 1)))
+         (hbody (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                     std z "a.c" z z z z z))
+         (after (cat (le16 4) (le32 (len hbody)) hbody (seq 0 1099511627776) (short-seqs 1 n (strbuf-new 65536)))))
+    (cat (le32 (len after)) after)))
+
+;; Counts lookups resolving to the wide range, for q addresses just past the last short range.
+(def- wide-hits ((tbl dw/DwarfLineTable) (q i64) (base i64) (hits i64)) -> i64
+  (if (fx= q 0)
+    hits
+    (wide-hits tbl (fx- q 1) base
+      (match (dw/dwarf-line-lookup tbl (fx+ base (fxand q 7)))
+        ((r/Some rg) (if (= (dw/dwarflinerange-end rg) 1099511627776) (fx+ hits 1) hits))
+        ((r/None) hits)))))
+
+;; Returns the best wall time in microseconds over k timed batches, or -1 when a batch misses a hit.
+(def- best-us ((tbl dw/DwarfLineTable) (q i64) (base i64) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (hits (wide-hits tbl q base 0))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (if (fx= hits q)
+        (best-us tbl q base (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best))
+        -1))))
+
+;; True when addr resolves to the range [lo, hi).
+(def- hit? ((tbl dw/DwarfLineTable) (addr int) (lo int) (hi int)) -> bool
+  (match (dw/dwarf-line-lookup tbl addr)
+    ((r/Some rg) (and (= (dw/dwarflinerange-start rg) lo) (= (dw/dwarflinerange-end rg) hi)))
+    ((r/None) nil)))
+
+;; Parses the image, checks exact answers, and times 20,000 wide-range lookups.
+(def main () -> str !io
+  (let ((n 100000))
+    (match (dw/dwarf-line-parse (build n) nil 8 (w/binfmt-default-limits))
+      ((r/Err e) (cat "FAIL: parse: " e))
+      ((r/Ok tbl)
+       (cond
+         ((not (fx= (len (dw/dwarflinetable-ranges tbl)) (fx+ n 1))) "FAIL: range count")
+         ((not (hit? tbl 32 32 33)) "FAIL: short range at 32")
+         ((not (hit? tbl 33 0 1099511627776)) "FAIL: wide range at 33")
+         ((not (hit? tbl 0 0 1099511627776)) "FAIL: wide range at 0")
+         ((match (dw/dwarf-line-lookup tbl 1099511627776) ((r/Some _) t) ((r/None) nil)) "FAIL: hit past the wide range")
+         (t (let ((us (best-us tbl 20000 (fx+ (fx* 16 n) 2) 3 -1)))
+              (cond
+                ((fx< us 0) "FAIL: a timed lookup missed the wide range")
+                ((fx>= us 1000000) (cat "FAIL: 20000 lookups took " (str us) " us (limit 1000000)"))
+                (t (cat "BINFMT_R83_LOOKUP_OK best_us=" (str us) " ALL_TESTS_PASSED"))))))))))

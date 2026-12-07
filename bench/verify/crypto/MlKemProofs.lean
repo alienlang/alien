@@ -1,6 +1,6 @@
 /-
   MlKemProofs: Hand-modelled proofs for Alien's pure FIPS 203 ML-KEM-768/1024 implementation
-  (`lib/exp/crypto_mlkem_ntt.aln` and `lib/exp/crypto_mlkem.aln`), per `docs/ALIEN-CRYPTO-DESIGN.md` S4.2.
+  (`lib/crypto_mlkem_ntt.aln` and `lib/crypto_mlkem.aln`), per `docs/ALIEN-CRYPTO-DESIGN.md` S4.2.
   This is not an extracted source bridge or a proof of compiled constant-time execution.
   Init-only Lean 4.36.0 (no Mathlib, no Lake, zero sorry, zero axiom, zero opaque, 100% `#print axioms`).
 
@@ -287,7 +287,7 @@ theorem zeta_primitive_256 :
 
 theorem q_mul_qinv_mod : (Q * QINV) % 65536 = 1 := by decide
 
-/-- Exact Alien fixnum model of `(mont-red a)` from `lib/exp/crypto_mlkem_ntt.aln`. -/
+/-- Exact Alien fixnum model of `(mont-red a)` from `lib/crypto_mlkem_ntt.aln`. -/
 def fxMontRed (a : Int) : Int :=
   let mt := fxSub (fxXor (fxAnd (fxMul a QINV) 65535) 32768) 32768
   fxShr (fxSub a (fxMul mt Q)) 16
@@ -443,7 +443,7 @@ theorem fxFqmul_spec (a b : Int) (hlo : -(Q * 32768) < a * b) (hhi : a * b < Q *
   rw [fxMul_eq a b (by unfold Q at hlo; omega) (by unfold Q at hhi; omega)]
   exact fxMontRed_spec (a * b) hlo hhi
 
-/-- Exact Alien fixnum model of `(barrett-red a)` from `lib/exp/crypto_mlkem_ntt.aln`. -/
+/-- Exact Alien fixnum model of `(barrett-red a)` from `lib/crypto_mlkem_ntt.aln`. -/
 def fxBarrettRed (a : Int) : Int :=
   let bt := fxShr (fxAdd (fxMul a BARRETT_V) 33554432) 26
   fxSub a (fxMul bt Q)
@@ -486,7 +486,7 @@ theorem fxBarrettRed_bm_pairs_worst (a : Int) (hlo : -26632 ≤ a) (hhi : a ≤ 
     -1664 ≤ fxBarrettRed a ∧ fxBarrettRed a ≤ 1664 ∧ fxBarrettRed a % Q = a % Q :=
   fxBarrettRed_spec a (by omega) (by omega)
 
-/-- Exact Alien fixnum model of `(cadd-q a)` from `lib/exp/crypto_mlkem_ntt.aln`. -/
+/-- Exact Alien fixnum model of `(cadd-q a)` from `lib/crypto_mlkem_ntt.aln`. -/
 def fxCaddQ (a : Int) : Int :=
   fxAdd a (fxAnd (fxShr a 60) Q)
 
@@ -529,7 +529,7 @@ def centeredModQ (x : Int) : Int :=
   let r := x % 3329
   if r > 1664 then r - 3329 else r
 
-/-- Exact 128-entry zeta table from `lib/exp/crypto_mlkem_ntt.aln` (`zeta`), split into 4 chunks of 32
+/-- Exact 128-entry zeta table from `lib/crypto_mlkem_ntt.aln` (`zeta`), split into 4 chunks of 32
     for fast kernel reduction without hitting recursion depth limits. -/
 def alienZetas0 : List Int :=
   [-1044, -758, -359, -1517, 1493, 1422, 287, 202, -171, 622, 1577, 182, 962, -1202, -1474, 1468,
@@ -618,7 +618,7 @@ theorem alienZetas_bounds_all (i : Nat) (hi : i < 128) :
 theorem invntt_factor_spec : (F_INVNTT * 128) % Q = (65536 * 65536) % Q := by decide
 
 /-- Pre-fused inverse-NTT scale constant `1397 = mont-red(1441 * -758)` used in `invntt-pass3`
-    (`lib/exp/crypto_mlkem_ntt.aln`). -/
+    (`lib/crypto_mlkem_ntt.aln`). -/
 def F_INVNTT_Z1 : Int := 1397
 
 /-- Exact equivalence and zero-overflow bound for `invntt-pass3`'s fused `1397` scale factor:
@@ -765,7 +765,7 @@ theorem ntt_zeta_pair_product_all (s m : Nat) (hs : s < 7)
   exact hm'
 
 /-- Single forward NTT layer of block half-size `len` (arithmetically equivalent to the fused
-    `ntt-pass1`, `ntt-pass2`/`ntt-r4-16`, and `ntt-pass3`/`ntt-r8-body` passes in `lib/exp/crypto_mlkem_ntt.aln`,
+    `ntt-pass1`, `ntt-pass2`/`ntt-r4-16`, and `ntt-pass3`/`ntt-r8-body` passes in `lib/crypto_mlkem_ntt.aln`,
     which perform no intermediate reductions and apply one final `barrett-red`). -/
 def nttLayer (len : Nat) (f : Nat → Int) (i : Nat) : Int :=
   let block := i / (2 * len)
@@ -841,7 +841,7 @@ def invnttPass3 (f : Nat → Int) : Nat → Int :=
   invnttLayer128Fused (invnttLayerUnred 64 f)
 
 /-- Exact functional model of Alien's shipped 3-pass fused `invntt-at`
-    (`invntt-pass1`, `invntt-pass2`, `invntt-pass3` in `lib/exp/crypto_mlkem_ntt.aln`). -/
+    (`invntt-pass1`, `invntt-pass2`, `invntt-pass3` in `lib/crypto_mlkem_ntt.aln`). -/
 def invnttFused (f : Nat → Int) : Nat → Int :=
   invnttPass3 (invnttPass2 (invnttPass1 f))
 
@@ -1148,7 +1148,7 @@ theorem invnttFused_ntt_invertible (f : Nat → Int) (i : Nat) (hi : i < 256) :
   apply emod_mul_cancel_65536
   rw [montRed_cong, hcongr, hinv.1, Int.mul_comm 65536 (f i)]
 
-/-- Exact signed zeta used by `bm-pairs-k{1,3,4}`, `bm-k3-{row,col}`, and `bm-acc-term` in `lib/exp/crypto_mlkem_ntt.aln`:
+/-- Exact signed zeta used by `bm-pairs-k{1,3,4}`, `bm-k3-{row,col}`, and `bm-acc-term` in `lib/crypto_mlkem_ntt.aln`:
     `z = +zeta(64 + p/2)` for even `p`, `-zeta(64 + p/2)` for odd `p`. -/
 def basemulZeta (p : Nat) : Int :=
   let z0 := zetaAt (64 + p / 2)
@@ -1614,7 +1614,7 @@ theorem basemulAcc_bounds (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int) (
   exact ⟨hstrict.1, hstrict.2.1, hstrict.2.2.1, hstrict.2.2.2, hb0'.1, hb0'.2, hb1'.1, hb1'.2⟩
 
 /-- Exact inner product `sum_{j < k} a(j) * b(j)` used by Alien's deferred-reduction `bm-pairs-k{1,3,4}`
-    and `bm-k3-{row,col}` fast paths in `lib/exp/crypto_mlkem_ntt.aln`. -/
+    and `bm-k3-{row,col}` fast paths in `lib/crypto_mlkem_ntt.aln`. -/
 def sumProd (k : Nat) (a b : Nat → Int) : Int :=
   match k with
   | 0 => 0
@@ -1637,7 +1637,7 @@ private theorem sumProd_bound (k : Nat) (a b : Nat → Int) (A B : Int) (hA : 0 
     omega
 
 /-- Deferred-`mont-red` BaseCaseMultiply inner product from `bm-pairs-k1`, `bm-pairs-k3`, `bm-pairs-k4`,
-    `bm-k3-row`, and `bm-k3-col` in `lib/exp/crypto_mlkem_ntt.aln`:
+    `bm-k3-row`, and `bm-k3-col` in `lib/crypto_mlkem_ntt.aln`:
     `r0 = mont-red(s00 + mont-red(s11) * z)`, `r1 = mont-red(s01)`. -/
 def basemulDeferred (k : Nat) (a0 a1 b0 b1 : Nat → Int) (z : Int) : Int × Int :=
   let s00 := sumProd k a0 b0
@@ -1810,12 +1810,12 @@ def compressD (x d : Nat) : Nat :=
 def decompressD (y d : Nat) : Nat :=
   (y * 3329 + 2 ^ (d - 1)) / 2 ^ d
 
-/-- Exact Alien fixnum model of `(compress-d x d)` from `lib/exp/crypto_mlkem_ntt.aln`. -/
+/-- Exact Alien fixnum model of `(compress-d x d)` from `lib/crypto_mlkem_ntt.aln`. -/
 def fxCompressD (x : Int) (d : Nat) : Int :=
   fxAnd (fxShr (fxMul (fxAdd (fxShl x d) 1664) (COMPRESS_M : Int)) 40)
     (fxSub (fxShl 1 d) 1)
 
-/-- Exact Alien fixnum model of `(decompress-d y d)` from `lib/exp/crypto_mlkem_ntt.aln`. -/
+/-- Exact Alien fixnum model of `(decompress-d y d)` from `lib/crypto_mlkem_ntt.aln`. -/
 def fxDecompressD (y : Int) (d : Nat) : Int :=
   fxShr (fxAdd (fxMul y Q) (fxShl 1 (d - 1))) d
 
@@ -2107,7 +2107,7 @@ private theorem nat_or_mul_two_pow (a b k : Nat) (ha : a < 2 ^ k) :
       rw [Nat.add_mul_div_right _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt ha, Nat.zero_add]
     rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq, hdiv]
 
-/-- Exact bit-accumulator step loop for `enc-loop` from `lib/exp/crypto_mlkem_ntt.aln` (including `cadd-q`
+/-- Exact bit-accumulator step loop for `enc-loop` from `lib/crypto_mlkem_ntt.aln` (including `cadd-q`
     and fixnum `fxAnd`, `fxShl`, `fxOr`, `fxShr`), structurally recursive on step budget `fuel`. -/
 def fxEncLoopFuel : Nat → List Int → Nat → Nat → Int → Nat → List Nat
   | 0, _, _, _, _, _ => []
@@ -2126,7 +2126,7 @@ def fxEncLoopFuel : Nat → List Int → Nat → Nat → Int → Nat → List Na
 def fxEncLoop (cs : List Int) (d mask : Nat) : List Nat :=
   fxEncLoopFuel (cs.length * (d + 1) + 1) cs d mask 0 0
 
-/-- Exact bit-accumulator step loop for `dec-loop` from `lib/exp/crypto_mlkem_ntt.aln` (with fixnum
+/-- Exact bit-accumulator step loop for `dec-loop` from `lib/crypto_mlkem_ntt.aln` (with fixnum
     `fxShl`, `fxOr`, `fxAnd`, `fxShr`), structurally recursive on step budget `fuel`. -/
 def fxDecLoopFuel : Nat → List Nat → Nat → Nat → Nat → Int → Nat → List Nat
   | 0, _, _, _, _, _, _ => []
@@ -2421,7 +2421,7 @@ theorem fxDecLoop12_prefix (bs suffix : List Nat) (m : Nat) (hlen : bs.length = 
   rw [List.length_append]
   omega
 
-/-- Exact 4-coefficient, 6-byte fast-path block from `enc-d12` in `lib/exp/crypto_mlkem_ntt.aln`
+/-- Exact 4-coefficient, 6-byte fast-path block from `enc-d12` in `lib/crypto_mlkem_ntt.aln`
     (dispatched by `byte-encode` when `d = 12`): packs 4 coefficients into `w0` (u32) + `w1` (u16). -/
 def fxEncD12Block (c0 c1 c2 c3 : Int) : List Nat :=
   let v0 := fxAnd (fxCaddQ c0) 4095
@@ -2513,7 +2513,7 @@ theorem fxEncD12Block_eq_byteEncode12 (c0 c1 c2 c3 : Int)
     (by unfold Q at r0; omega) (by unfold Q at r1; omega)
     (by unfold Q at r2; omega) (by unfold Q at r3; omega)
 
-/-- Exact 6-byte, 4-coefficient fast-path block from `dec-d12` in `lib/exp/crypto_mlkem_ntt.aln`
+/-- Exact 6-byte, 4-coefficient fast-path block from `dec-d12` in `lib/crypto_mlkem_ntt.aln`
     (dispatched by `byte-decode` when `d = 12`): unpacks `w0` (u32) + `w1` (u16) into 4 coefficients. -/
 def fxDecD12Block (b0 b1 b2 b3 b4 b5 : Nat) : List Nat :=
   let w0 : Int := ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 : Nat) : Int)
@@ -2563,7 +2563,7 @@ theorem fxDecD12Block_eq_byteDecode12 (b0 b1 b2 b3 b4 b5 : Nat)
       fxShr_nat u1 4, Int.toNat_natCast, Int.toNat_natCast]
   exact decD12_nat_eq b0 b1 b2 b3 b4 b5 h0 h1 h2 h3 h4 h5
 
-/-- Exact whole-key fast-path `ByteDecode_12` loop (`dec-d12` in `lib/exp/crypto_mlkem_ntt.aln`,
+/-- Exact whole-key fast-path `ByteDecode_12` loop (`dec-d12` in `lib/crypto_mlkem_ntt.aln`,
     dispatched by `byte-decode` when `d = 12`): unpacks `4 * m` coefficients from `6 * m` bytes
     using `fxDecD12Block` per 6-byte chunk. -/
 def fxDecD12 (bs : List Nat) (m : Nat) : List Nat :=
@@ -2667,7 +2667,7 @@ theorem byteDecode12_byteEncode12_eq (cs : List Nat) (h2 : cs.length % 2 = 0)
     congr 1; omega
     congr 1; omega
 
-/-- FIPS 203 S7.2 encapsulation key validation (`ek-valid` in `lib/exp/crypto_mlkem.aln`). -/
+/-- FIPS 203 S7.2 encapsulation key validation (`ek-valid` in `lib/crypto_mlkem.aln`). -/
 def ekValid (ek : List Nat) (k : Nat) : Bool :=
   decide (ek.length = 384 * k + 32) && decide (countGeQ (byteDecode12 (ek.take (384 * k))) = 0)
 
@@ -2833,7 +2833,7 @@ theorem u32Le_inj (a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
   unfold u32Le at heq; omega
 
 /-- 4-byte-word + 1-byte-tail OR-of-XOR accumulator over zipped byte pairs
-    (exact `Nat` model of `diff-loop` in `lib/exp/crypto_mlkem.aln`). -/
+    (exact `Nat` model of `diff-loop` in `lib/crypto_mlkem.aln`). -/
 def diffLoopPairs (ps : List (Nat × Nat)) (acc : Nat) : Nat :=
   match ps with
   | (a0, b0) :: (a1, b1) :: (a2, b2) :: (a3, b3) :: rest =>
@@ -2847,7 +2847,7 @@ def diffLoopPairs (ps : List (Nat × Nat)) (acc : Nat) : Nat :=
   | [] => acc
 termination_by ps.length
 
-/-- Exact Alien fixnum model of `diff-loop` from `lib/exp/crypto_mlkem.aln` (4-byte `bytes-u32-at` words +
+/-- Exact Alien fixnum model of `diff-loop` from `lib/crypto_mlkem.aln` (4-byte `bytes-u32-at` words +
     1-byte tail, using `fxOr` and `fxXor`). -/
 def fxDiffLoopPairs (ps : List (Nat × Nat)) (acc : Int) : Int :=
   match ps with
@@ -3061,7 +3061,7 @@ theorem diffLoopW_eq_zero_iff (as bs : List Nat) (acc : Nat) (hlen : as.length =
   unfold diffLoopW
   rw [diffLoopPairs_eq_zero_iff (as.zip bs) acc (mem_zip_lt ha hb), zip_eq_iff as bs hlen]
 
-/-- Exact Alien fixnum model of `(ct-diff-mask a b)` from `lib/exp/crypto_mlkem.aln` (using the
+/-- Exact Alien fixnum model of `(ct-diff-mask a b)` from `lib/crypto_mlkem.aln` (using the
     4-byte-word + 1-byte-tail `fxDiffLoopW` and arithmetic shift `>> 60`). -/
 def fxCtDiffMask (as bs : List Nat) : Int :=
   if as.length ≠ bs.length then -1
@@ -3155,7 +3155,7 @@ def fxSelectLoopPairs (mask : Int) (ps : List (Nat × Nat)) : List Nat :=
   | [] => []
 termination_by ps.length
 
-/-- Exact Alien model of `(ct-select-bytes mask a b)` from `lib/exp/crypto_mlkem.aln`
+/-- Exact Alien model of `(ct-select-bytes mask a b)` from `lib/crypto_mlkem.aln`
     (4-byte `bytes-u32-at` / `strbuf-push-u32!` words plus 1-byte tail). -/
 def fxSelectLoopW (mask : Int) (as bs : List Nat) : List Nat :=
   fxSelectLoopPairs mask (as.zip bs)
@@ -3297,7 +3297,7 @@ theorem fo_implicit_rejection_exact (ct ct' kbar kprime : List Nat)
   · simp only [heq, ↓reduceIte]
     exact fxSelectLoopW_neg1 kbar kprime hklen hkbar hkprime
 
-/-- `ct-eq` in `lib/exp/crypto.aln` uses the same word/byte scan, but tests the final
+/-- `ct-eq` in `lib/crypto.aln` uses the same word/byte scan, but tests the final
     accumulator for zero directly and returns false on a length mismatch. -/
 def fxCtEq (as bs : List Nat) : Bool :=
   if as.length ≠ bs.length then false else decide (fxDiffLoopW as bs 0 = 0)

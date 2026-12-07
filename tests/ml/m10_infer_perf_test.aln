@@ -40,18 +40,18 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_infer_perf_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_build :as rb)
-(import exp.ml.tensor :as ten)
-(import exp.ml.quant :as qnt)
-(import exp.ml.sampling :as samp)
-(import exp.ml.lora :as lora)
-(import exp.ml.hf_llama :as llama)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.infer_engine :as eng)
-(import exp.ml.kv_pager :as kp)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+(import ml.tensor :as ten)
+(import ml.quant :as qnt)
+(import ml.sampling :as samp)
+(import ml.lora :as lora)
+(import ml.hf_llama :as llama)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
+(import ml.kv_pager :as kp)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and small helpers

@@ -1,0 +1,780 @@
+;;; lib/web/cache_core.aln -- Pure bounded S3-FIFO + monotonic TTL cache core
+;;; 100% pure (--caps none --strict-types), wasm32-compatible. Enforces strict entry,
+;;; ghost, and aggregate retained-byte caps (resident entries, ghost entries, stale
+;;; FIFO slots, and namespace records) with synchronous O(log n) namespace purges.
+
+(module web.cache_core
+  (import result :as res)
+  (export
+    CACHE-MAX-NOW-NS CACHE-ENTRY-OVERHEAD CACHE-GHOST-OVERHEAD CACHE-SLOT-OVERHEAD CACHE-NS-OVERHEAD
+    CACHE-MAX-TTL-MS CACHE-MAX-ENTRIES-LIMIT CACHE-MIN-BYTES CACHE-MAX-BYTES-LIMIT
+    CACHE-MAX-VALUE-BYTES-LIMIT CACHE-MAX-KEY-BYTES-LIMIT CACHE-MAX-EVICT-BUDGET
+    CacheKey make-cachekey cachekey-p cachekey-tenant cachekey-ns cachekey-key
+    cache-ns-prefix cache-key-encode cache-key-decode
+    CacheCfg make-cachecfg cachecfg-p cachecfg-max-entries cachecfg-max-bytes
+    cachecfg-max-value-bytes cachecfg-max-key-bytes cachecfg-small-pct cachecfg-ghost-entries
+    cachecfg-default-ttl-ms cachecfg-max-ttl-ms cachecfg-evict-budget
+    cache-cfg-default cache-cfg-validate cache-ghost-reserve
+    CacheGetRes CacheHit CacheMiss CacheBadClock
+    CachePutRes CachePutOk CachePutBadKey CachePutTooLarge CachePutBadTtl CachePutBusy CachePutBadClock
+    CacheStats make-cachestats cachestats-entries cachestats-live-bytes cachestats-small-bytes
+    cachestats-ghost-entries cachestats-ghost-bytes cachestats-stale-slots cachestats-stale-bytes
+    cachestats-ns-records cachestats-ns-bytes cachestats-retained-bytes
+    cachestats-hits cachestats-misses cachestats-evictions cachestats-purges
+    CacheCore cache-new cache-cfg cache-get cache-put cache-del cache-purge-ns
+    cache-reclaim cache-sweep cache-stats cache-potential)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Bounds
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exclusive upper bound for monotonic nanosecond timestamps (2^59).
+  (def CACHE-MAX-NOW-NS () -> i64 576460752303423488)
+
+  ;; Per-resident-entry logical overhead in bytes (map node, entry record, queue slot).
+  (def CACHE-ENTRY-OVERHEAD () -> i64 64)
+
+  ;; Per-ghost-key logical overhead in bytes (ghost map node plus ghost queue slot).
+  (def CACHE-GHOST-OVERHEAD () -> i64 48)
+
+  ;; Per-stale-slot logical overhead in bytes (retained key reference plus queue slot).
+  (def CACHE-SLOT-OVERHEAD () -> i64 32)
+
+  ;; Per-namespace-record logical overhead in bytes (namespace map node plus epoch record).
+  (def CACHE-NS-OVERHEAD () -> i64 48)
+
+  ;; Maximum allowed TTL in milliseconds (30 days).
+  (def CACHE-MAX-TTL-MS () -> i64 2592000000)
+
+  ;; Maximum allowed resident entry cap.
+  (def CACHE-MAX-ENTRIES-LIMIT () -> i64 1048576)
+
+  ;; Minimum allowed aggregate retained byte cap.
+  (def CACHE-MIN-BYTES () -> i64 4096)
+
+  ;; Maximum allowed aggregate retained byte cap (1 GiB).
+  (def CACHE-MAX-BYTES-LIMIT () -> i64 1073741824)
+
+  ;; Maximum allowed single value length in bytes (16 MiB).
+  (def CACHE-MAX-VALUE-BYTES-LIMIT () -> i64 16777216)
+
+  ;; Maximum allowed encoded key length in bytes.
+  (def CACHE-MAX-KEY-BYTES-LIMIT () -> i64 4096)
+
+  ;; Maximum allowed per-put eviction step budget.
+  (def CACHE-MAX-EVICT-BUDGET () -> i64 65536)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Injective Key Framing & Exact Inverse Decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Structured cache key scoping entries by tenant, namespace, and opaque key bytes.
+  (struct CacheKey
+    (tenant str)
+    (ns str)
+    (key str))
+
+  ;; Encode the canonical length-prefixed (tenant, ns) prefix shared by keys and namespace records.
+  (def cache-ns-prefix ((tenant str) (ns str)) -> str
+    (cat (str (len tenant)) ":" tenant (str (len ns)) ":" ns))
+
+  ;; Encode a CacheKey injectively as "<len tenant>:<tenant><len ns>:<ns><len key>:<key>".
+  (def cache-key-encode ((k CacheKey)) -> str
+    (let ((t-s (cachekey-tenant k))
+          (ns-s (cachekey-ns k))
+          (k-s (cachekey-key k)))
+      (cat (str (len t-s)) ":" t-s (str (len ns-s)) ":" ns-s (str (len k-s)) ":" k-s)))
+
+  ;; Scan canonical non-zero decimal digits starting at i until ':' without overflowing remaining bytes.
+  (def- scan-pos-len ((s str) (i i64) (n i64) (acc i64)) -> (? (pair i64 i64))
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 58)
+           (let ((rem (fx- n (fx+ i 1))))
+             (if (fx> acc rem) nil (cons acc (fx+ i 1)))))
+          ((and (fx>= b 48) (fx<= b 57))
+           (let* ((d (fx- b 48))
+                  (max-rem (fx- n i)))
+             (if (fx> acc max-rem)
+               nil
+               (let ((next (fx+ (fx* acc 10) d)))
+                 (if (fx> next max-rem)
+                   nil
+                   (scan-pos-len s (fx+ i 1) n next))))))
+          (t nil)))))
+
+  ;; Decode one canonical length-prefixed component from s[pos..n), rejecting leading zeros.
+  (def- decode-part ((s str) (pos i64) (n i64)) -> (? (pair str i64))
+    (if (fx>= pos n)
+      nil
+      (let ((b0 (byte s pos)))
+        (cond
+          ((fx= b0 48)
+           (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 58))
+             (cons "" (fx+ pos 2))
+             nil))
+          ((and (fx>= b0 49) (fx<= b0 57))
+           (let ((lp (scan-pos-len s (fx+ pos 1) n (fx- b0 48))))
+             (if (null lp)
+               nil
+               (let* ((clen (car lp))
+                      (start (cdr lp))
+                      (end (fx+ start clen)))
+                 (cons (sub s start end) end)))))
+          (t nil)))))
+
+  ;; Exact inverse of cache-key-encode: returns CacheKey iff s has canonical lengths and no trailing bytes.
+  (def cache-key-decode ((s str)) -> (? CacheKey)
+    (let* ((n (len s))
+           (p1 (decode-part s 0 n)))
+      (if (null p1)
+        nil
+        (let ((p2 (decode-part s (cdr p1) n)))
+          (if (null p2)
+            nil
+            (let ((p3 (decode-part s (cdr p2) n)))
+              (if (or (null p3) (not (fx= (cdr p3) n)))
+                nil
+                (make-cachekey (car p1) (car p2) (car p3)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Configuration & Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Capacity, TTL, S3-FIFO small-queue share, ghost limit, and eviction budget configuration.
+  (struct CacheCfg
+    (max-entries i64)
+    (max-bytes i64)
+    (max-value-bytes i64)
+    (max-key-bytes i64)
+    (small-pct i64)
+    (ghost-entries i64)
+    (default-ttl-ms i64)
+    (max-ttl-ms i64)
+    (evict-budget i64))
+
+  ;; Construct a reasonable default CacheCfg (10k entries, 16 MiB, 256 KiB max value, 512 B max key).
+  (def cache-cfg-default () -> CacheCfg
+    (make-cachecfg 10000 16777216 262144 512 10 5000 60000 2592000000 4096))
+
+  ;; Compute the ghost queue byte reserve (one-eighth of max-bytes).
+  (def cache-ghost-reserve ((max-bytes i64)) -> i64
+    (fx/ max-bytes 8))
+
+  ;; Validate every bound of CacheCfg and confirm a maximal entry plus namespace record fits without ghosts.
+  (def cache-cfg-validate ((c CacheCfg)) -> (res/Result CacheCfg str)
+    (let* ((me (cachecfg-max-entries c))
+           (mb (cachecfg-max-bytes c))
+           (mv (cachecfg-max-value-bytes c))
+           (mk (cachecfg-max-key-bytes c))
+           (sp (cachecfg-small-pct c))
+           (ge (cachecfg-ghost-entries c))
+           (dt (cachecfg-default-ttl-ms c))
+           (mt (cachecfg-max-ttl-ms c))
+           (eb (cachecfg-evict-budget c))
+           (gres (cache-ghost-reserve mb))
+           (max-need (fx+ (fx+ (fx* 2 mk) mv) (fx+ (CACHE-ENTRY-OVERHEAD) (CACHE-NS-OVERHEAD)))))
+      (cond
+        ((or (fx< me 1) (fx> me (CACHE-MAX-ENTRIES-LIMIT)))
+         (res/Err "cache_core: max-entries out of range 1..1048576"))
+        ((or (fx< mb (CACHE-MIN-BYTES)) (fx> mb (CACHE-MAX-BYTES-LIMIT)))
+         (res/Err "cache_core: max-bytes out of range 4096..1073741824"))
+        ((or (fx< mv 1) (fx> mv (CACHE-MAX-VALUE-BYTES-LIMIT)))
+         (res/Err "cache_core: max-value-bytes out of range 1..16777216"))
+        ((or (fx< mk 1) (fx> mk (CACHE-MAX-KEY-BYTES-LIMIT)))
+         (res/Err "cache_core: max-key-bytes out of range 1..4096"))
+        ((or (fx< sp 1) (fx> sp 50))
+         (res/Err "cache_core: small-pct out of range 1..50"))
+        ((or (fx< ge 0) (fx> ge me))
+         (res/Err "cache_core: ghost-entries out of range 0..max-entries"))
+        ((or (fx< mt 1) (fx> mt (CACHE-MAX-TTL-MS)))
+         (res/Err "cache_core: max-ttl-ms out of range 1..2592000000"))
+        ((or (fx< dt 1) (fx> dt mt))
+         (res/Err "cache_core: default-ttl-ms out of range 1..max-ttl-ms"))
+        ((or (fx< eb 1) (fx> eb (CACHE-MAX-EVICT-BUDGET)))
+         (res/Err "cache_core: evict-budget out of range 1..65536"))
+        ((fx> max-need (fx- mb gres))
+         (res/Err "cache_core: maximal entry + namespace record exceeds max-bytes - ghost-reserve"))
+        (t (res/Ok c)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Internal Queues, Entry Records, Results & Core State
+  ;; ---------------------------------------------------------------------------
+
+  ;; S3-FIFO resident queue identifier (Small probationary vs Main protected).
+  (data CacheQueue
+    (QueueSmall)
+    (QueueMain))
+
+  ;; Outcome of cache-get.
+  (data CacheGetRes
+    (CacheHit (value str))
+    (CacheMiss)
+    (CacheBadClock))
+
+  ;; Outcome of cache-put.
+  (data CachePutRes
+    (CachePutOk)
+    (CachePutBadKey)
+    (CachePutTooLarge)
+    (CachePutBadTtl)
+    (CachePutBusy)
+    (CachePutBadClock))
+
+  ;; Resident entry metadata tracking logical charge, access frequency, expiry, generation, and namespace epoch.
+  (struct CacheEntry
+    (value str)
+    (charge i64)
+    (freq i64)
+    (expires-ns i64)
+    (gen i64)
+    (queue CacheQueue)
+    (tns str)
+    (epoch i64))
+
+  ;; Per-namespace epoch and resident entry count record charged inside retained-bytes.
+  (struct NsRec
+    (epoch i64)
+    (count i64)
+    (charge i64))
+
+  ;; Amortized O(1) two-list banker's FIFO queue of (encoded-key . generation) slots.
+  (struct SlotQueue
+    (front (list (pair str i64)))
+    (back (list (pair str i64)))
+    (size i64))
+
+  ;; Snapshot of cache occupancy, byte charges, and operational counters.
+  (struct CacheStats
+    (entries i64)
+    (live-bytes i64)
+    (small-bytes i64)
+    (ghost-entries i64)
+    (ghost-bytes i64)
+    (stale-slots i64)
+    (stale-bytes i64)
+    (ns-records i64)
+    (ns-bytes i64)
+    (retained-bytes i64)
+    (hits i64)
+    (misses i64)
+    (evictions i64)
+    (purges i64))
+
+  ;; Immutable S3-FIFO + TTL cache core holding all live, ghost, stale, and namespace accounting.
+  (struct CacheCore
+    (cfg CacheCfg)
+    (entries (map str CacheEntry))
+    (small-q SlotQueue)
+    (main-q SlotQueue)
+    (ghost-q SlotQueue)
+    (ghost-map (map str i64))
+    (ns-map (map str NsRec))
+    (next-gen i64)
+    (entry-count i64)
+    (live-bytes i64)
+    (small-bytes i64)
+    (ghost-bytes i64)
+    (stale-count i64)
+    (stale-bytes i64)
+    (ns-count i64)
+    (ns-bytes i64)
+    (hits i64)
+    (misses i64)
+    (evictions i64)
+    (purges i64))
+
+  ;; Construct an empty banker's queue.
+  (def- sq-empty () -> SlotQueue
+    (make-slotqueue nil nil 0))
+
+  ;; Enqueue a slot at the head (newest end) of q.
+  (def- sq-push ((q SlotQueue) (item (pair str i64))) -> SlotQueue
+    (make-slotqueue (slotqueue-front q) (cons item (slotqueue-back q)) (fx+ (slotqueue-size q) 1)))
+
+  ;; Dequeue the oldest slot from the tail of q, returning nil when empty.
+  (def- sq-pop ((q SlotQueue)) -> (? (pair (pair str i64) SlotQueue))
+    (let ((fr (slotqueue-front q))
+          (bk (slotqueue-back q))
+          (sz (slotqueue-size q)))
+      (cond
+        ((not (null fr))
+         (cons (car fr) (make-slotqueue (cdr fr) bk (fx- sz 1))))
+        ((not (null bk))
+         (let ((rev (reverse bk)))
+           (cons (car rev) (make-slotqueue (cdr rev) nil (fx- sz 1)))))
+        (t nil))))
+
+  ;; Construct an empty CacheCore from a validated CacheCfg.
+  (def cache-new ((cfg CacheCfg)) -> CacheCore
+    (make-cachecore cfg (map) (sq-empty) (sq-empty) (sq-empty) (map) (map)
+                    1 0 0 0 0 0 0 0 0 0 0 0 0))
+
+  ;; Return the validated CacheCfg of core c.
+  (def cache-cfg ((c CacheCore)) -> CacheCfg
+    (cachecore-cfg c))
+
+  ;; True iff monotonic nanosecond clock now-ns is within [0, 2^59).
+  (def- clock-valid-p ((now-ns i64)) -> bool
+    (and (fx>= now-ns 0) (fx< now-ns (CACHE-MAX-NOW-NS))))
+
+  ;; Total logical retained bytes across resident entries, ghosts, stale slots, and namespace records.
+  (def- retained-bytes ((c CacheCore)) -> i64
+    (fx+ (fx+ (cachecore-live-bytes c) (cachecore-ghost-bytes c))
+         (fx+ (cachecore-stale-bytes c) (cachecore-ns-bytes c))))
+
+  ;; True iff entry e belongs to the small probationary queue.
+  (def- entry-small-p ((e CacheEntry)) -> bool
+    (match (cacheentry-queue e) ((QueueSmall) t) ((QueueMain) nil)))
+
+  ;; True iff entry e has been logically invalidated by a namespace epoch bump.
+  (def- entry-purged-p ((c CacheCore) (e CacheEntry)) -> bool
+    (let ((nr (get (cachecore-ns-map c) (cacheentry-tns e))))
+      (and (not (null nr)) (fx< (cacheentry-epoch e) (nsrec-epoch nr)))))
+
+  ;; True iff entry e is expired at now-ns or logically invalidated by a purge.
+  (def- entry-dead-p ((c CacheCore) (e CacheEntry) (now-ns i64)) -> bool
+    (or (fx<= (cacheentry-expires-ns e) now-ns) (entry-purged-p c e)))
+
+  ;; Decrement the namespace count for tns and delete its record when count reaches zero.
+  (def- dec-ns-record ((c CacheCore) (tns str)) -> CacheCore
+    (let* ((nm (cachecore-ns-map c))
+           (nr (get nm tns)))
+      (if (null nr)
+        c
+        (let ((cnt (fx- (nsrec-count nr) 1)))
+          (if (fx<= cnt 0)
+            (make-cachecore (cachecore-cfg c) (cachecore-entries c) (cachecore-small-q c)
+                            (cachecore-main-q c) (cachecore-ghost-q c) (cachecore-ghost-map c)
+                            (del nm tns) (cachecore-next-gen c) (cachecore-entry-count c)
+                            (cachecore-live-bytes c) (cachecore-small-bytes c) (cachecore-ghost-bytes c)
+                            (cachecore-stale-count c) (cachecore-stale-bytes c)
+                            (fx- (cachecore-ns-count c) 1) (fx- (cachecore-ns-bytes c) (nsrec-charge nr))
+                            (cachecore-hits c) (cachecore-misses c) (cachecore-evictions c) (cachecore-purges c))
+            (let ((nm1 (put nm tns (make-nsrec (nsrec-epoch nr) cnt (nsrec-charge nr)))))
+              (make-cachecore (cachecore-cfg c) (cachecore-entries c) (cachecore-small-q c)
+                              (cachecore-main-q c) (cachecore-ghost-q c) (cachecore-ghost-map c)
+                              nm1 (cachecore-next-gen c) (cachecore-entry-count c)
+                              (cachecore-live-bytes c) (cachecore-small-bytes c) (cachecore-ghost-bytes c)
+                              (cachecore-stale-count c) (cachecore-stale-bytes c)
+                              (cachecore-ns-count c) (cachecore-ns-bytes c)
+                              (cachecore-hits c) (cachecore-misses c) (cachecore-evictions c) (cachecore-purges c))))))))
+
+  ;; Remove a live entry whose queue slot remains in S or M, charging it as a stale slot.
+  (def- remove-live-leaving-slot ((c CacheCore) (ekey str) (e CacheEntry)) -> CacheCore
+    (let* ((chg (cacheentry-charge e))
+           (s-dec (if (entry-small-p e) chg 0))
+           (slot-chg (fx+ (len ekey) (CACHE-SLOT-OVERHEAD)))
+           (c1 (make-cachecore (cachecore-cfg c) (del (cachecore-entries c) ekey) (cachecore-small-q c)
+                               (cachecore-main-q c) (cachecore-ghost-q c) (cachecore-ghost-map c)
+                               (cachecore-ns-map c) (cachecore-next-gen c)
+                               (fx- (cachecore-entry-count c) 1)
+                               (fx- (cachecore-live-bytes c) chg)
+                               (fx- (cachecore-small-bytes c) s-dec)
+                               (cachecore-ghost-bytes c)
+                               (fx+ (cachecore-stale-count c) 1)
+                               (fx+ (cachecore-stale-bytes c) slot-chg)
+                               (cachecore-ns-count c) (cachecore-ns-bytes c)
+                               (cachecore-hits c) (cachecore-misses c)
+                               (cachecore-evictions c) (cachecore-purges c))))
+      (dec-ns-record c1 (cacheentry-tns e))))
+
+  ;; Remove a live entry whose queue slot was already popped from S or M, incrementing eviction count.
+  (def- evict-popped-live ((c CacheCore) (ekey str) (e CacheEntry) (sq SlotQueue) (mq SlotQueue)) -> CacheCore
+    (let* ((chg (cacheentry-charge e))
+           (s-dec (if (entry-small-p e) chg 0))
+           (c1 (make-cachecore (cachecore-cfg c) (del (cachecore-entries c) ekey) sq mq
+                               (cachecore-ghost-q c) (cachecore-ghost-map c)
+                               (cachecore-ns-map c) (cachecore-next-gen c)
+                               (fx- (cachecore-entry-count c) 1)
+                               (fx- (cachecore-live-bytes c) chg)
+                               (fx- (cachecore-small-bytes c) s-dec)
+                               (cachecore-ghost-bytes c)
+                               (cachecore-stale-count c) (cachecore-stale-bytes c)
+                               (cachecore-ns-count c) (cachecore-ns-bytes c)
+                               (cachecore-hits c) (cachecore-misses c)
+                               (fx+ (cachecore-evictions c) 1) (cachecore-purges c))))
+      (dec-ns-record c1 (cacheentry-tns e))))
+
+  ;; Drop a stale slot already popped from S or M, freeing its stale byte charge.
+  (def- discard-popped-stale ((c CacheCore) (ekey str) (sq SlotQueue) (mq SlotQueue)) -> CacheCore
+    (let ((slot-chg (fx+ (len ekey) (CACHE-SLOT-OVERHEAD))))
+      (make-cachecore (cachecore-cfg c) (cachecore-entries c) sq mq
+                      (cachecore-ghost-q c) (cachecore-ghost-map c)
+                      (cachecore-ns-map c) (cachecore-next-gen c)
+                      (cachecore-entry-count c) (cachecore-live-bytes c)
+                      (cachecore-small-bytes c) (cachecore-ghost-bytes c)
+                      (fx- (cachecore-stale-count c) 1)
+                      (fx- (cachecore-stale-bytes c) slot-chg)
+                      (cachecore-ns-count c) (cachecore-ns-bytes c)
+                      (cachecore-hits c) (cachecore-misses c)
+                      (cachecore-evictions c) (cachecore-purges c))))
+
+  ;; Drop oldest ghost slots until a new ghost of charge gchg fits both ghost-entries and ghost-reserve.
+  (def- drop-ghosts-until-fit ((gq SlotQueue) (gm (map str i64)) (gbytes i64) (max-g i64)
+                               (gres i64) (gchg i64)) -> (tuple SlotQueue (map str i64) i64)
+    (if (and (fx< (slotqueue-size gq) max-g) (fx<= (fx+ gbytes gchg) gres))
+      (vec gq gm gbytes)
+      (let ((popped (sq-pop gq)))
+        (if (null popped)
+          (vec gq gm gbytes)
+          (let* ((slot (car popped))
+                 (gq1 (cdr popped))
+                 (gk (car slot))
+                 (ggen (cdr slot))
+                 (old-chg (fx+ (len gk) (CACHE-GHOST-OVERHEAD)))
+                 (cur (get gm gk))
+                 (gm1 (if (and (not (null cur)) (fx= cur ggen)) (del gm gk) gm)))
+            (drop-ghosts-until-fit gq1 gm1 (fx- gbytes old-chg) max-g gres gchg))))))
+
+  ;; Insert ekey into the ghost queue when ghost-entries > 0 and it fits an empty ghost reserve.
+  (def- insert-ghost ((c CacheCore) (ekey str)) -> CacheCore
+    (let* ((cfg (cachecore-cfg c))
+           (max-g (cachecfg-ghost-entries cfg))
+           (gres (cache-ghost-reserve (cachecfg-max-bytes cfg)))
+           (gchg (fx+ (len ekey) (CACHE-GHOST-OVERHEAD))))
+      (if (or (fx<= max-g 0) (fx> gchg gres))
+        c
+        (let* ((trimmed (drop-ghosts-until-fit (cachecore-ghost-q c) (cachecore-ghost-map c)
+                                               (cachecore-ghost-bytes c) max-g gres gchg))
+               (gq1 (at trimmed 0))
+               (gm1 (at trimmed 1))
+               (gb1 (at trimmed 2))
+               (ggen (cachecore-next-gen c))
+               (gq2 (sq-push gq1 (cons ekey ggen)))
+               (gm2 (put gm1 ekey ggen)))
+          (make-cachecore cfg (cachecore-entries c) (cachecore-small-q c) (cachecore-main-q c)
+                          gq2 gm2 (cachecore-ns-map c) (fx+ ggen 1)
+                          (cachecore-entry-count c) (cachecore-live-bytes c)
+                          (cachecore-small-bytes c) (fx+ gb1 gchg)
+                          (cachecore-stale-count c) (cachecore-stale-bytes c)
+                          (cachecore-ns-count c) (cachecore-ns-bytes c)
+                          (cachecore-hits c) (cachecore-misses c)
+                          (cachecore-evictions c) (cachecore-purges c))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. S3-FIFO Eviction Step & Put Loop
+  ;; ---------------------------------------------------------------------------
+
+  ;; Process one popped slot from S: discard stale, evict expired/purged, promote freq>=1 to M, or evict+ghost.
+  (def- step-small-slot ((c CacheCore) (slot (pair str i64)) (sq1 SlotQueue) (now-ns i64)) -> CacheCore
+    (let* ((ekey (car slot))
+           (sgen (cdr slot))
+           (e (get (cachecore-entries c) ekey))
+           (mq (cachecore-main-q c)))
+      (cond
+        ((or (null e) (not (fx= (cacheentry-gen e) sgen)))
+         (discard-popped-stale c ekey sq1 mq))
+        ((entry-dead-p c e now-ns)
+         (evict-popped-live c ekey e sq1 mq))
+        ((fx>= (cacheentry-freq e) 1)
+         (let* ((e2 (make-cacheentry (cacheentry-value e) (cacheentry-charge e) 0
+                                     (cacheentry-expires-ns e) sgen (QueueMain)
+                                     (cacheentry-tns e) (cacheentry-epoch e)))
+                (mq1 (sq-push mq (cons ekey sgen))))
+           (make-cachecore (cachecore-cfg c) (put (cachecore-entries c) ekey e2) sq1 mq1
+                           (cachecore-ghost-q c) (cachecore-ghost-map c)
+                           (cachecore-ns-map c) (cachecore-next-gen c)
+                           (cachecore-entry-count c) (cachecore-live-bytes c)
+                           (fx- (cachecore-small-bytes c) (cacheentry-charge e))
+                           (cachecore-ghost-bytes c) (cachecore-stale-count c) (cachecore-stale-bytes c)
+                           (cachecore-ns-count c) (cachecore-ns-bytes c)
+                           (cachecore-hits c) (cachecore-misses c)
+                           (cachecore-evictions c) (cachecore-purges c))))
+        (t
+         (let ((c1 (evict-popped-live c ekey e sq1 mq)))
+           (insert-ghost c1 ekey))))))
+
+  ;; Process one popped slot from M: discard stale, evict expired/purged, decrement freq>=1, or evict.
+  (def- step-main-slot ((c CacheCore) (slot (pair str i64)) (mq1 SlotQueue) (now-ns i64)) -> CacheCore
+    (let* ((ekey (car slot))
+           (sgen (cdr slot))
+           (e (get (cachecore-entries c) ekey))
+           (sq (cachecore-small-q c)))
+      (cond
+        ((or (null e) (not (fx= (cacheentry-gen e) sgen)))
+         (discard-popped-stale c ekey sq mq1))
+        ((entry-dead-p c e now-ns)
+         (evict-popped-live c ekey e sq mq1))
+        ((fx>= (cacheentry-freq e) 1)
+         (let* ((e2 (make-cacheentry (cacheentry-value e) (cacheentry-charge e)
+                                     (fx- (cacheentry-freq e) 1)
+                                     (cacheentry-expires-ns e) sgen (QueueMain)
+                                     (cacheentry-tns e) (cacheentry-epoch e)))
+                (mq2 (sq-push mq1 (cons ekey sgen))))
+           (make-cachecore (cachecore-cfg c) (put (cachecore-entries c) ekey e2) sq mq2
+                           (cachecore-ghost-q c) (cachecore-ghost-map c)
+                           (cachecore-ns-map c) (cachecore-next-gen c)
+                           (cachecore-entry-count c) (cachecore-live-bytes c)
+                           (cachecore-small-bytes c) (cachecore-ghost-bytes c)
+                           (cachecore-stale-count c) (cachecore-stale-bytes c)
+                           (cachecore-ns-count c) (cachecore-ns-bytes c)
+                           (cachecore-hits c) (cachecore-misses c)
+                           (cachecore-evictions c) (cachecore-purges c))))
+        (t
+         (evict-popped-live c ekey e sq mq1)))))
+
+  ;; Execute one S3-FIFO eviction step with empty-queue fallback; returns nil iff both S and M are empty.
+  (def- evict-one-step ((c CacheCore) (now-ns i64)) -> (? CacheCore)
+    (let* ((cfg (cachecore-cfg c))
+           (prefer-s (fx> (fx* (cachecore-small-bytes c) 100)
+                          (fx* (cachecore-live-bytes c) (cachecfg-small-pct cfg))))
+           (sq (cachecore-small-q c))
+           (mq (cachecore-main-q c)))
+      (if prefer-s
+        (let ((ps (sq-pop sq)))
+          (if (not (null ps))
+            (step-small-slot c (car ps) (cdr ps) now-ns)
+            (let ((pm (sq-pop mq)))
+              (if (null pm) nil (step-main-slot c (car pm) (cdr pm) now-ns)))))
+        (let ((pm (sq-pop mq)))
+          (if (not (null pm))
+            (step-main-slot c (car pm) (cdr pm) now-ns)
+            (let ((ps (sq-pop sq)))
+              (if (null ps) nil (step-small-slot c (car ps) (cdr ps) now-ns))))))))
+
+  ;; True iff a new entry of charge echg in namespace tns fits both max-entries and max-bytes.
+  (def- entry-fits-p ((c CacheCore) (tns str) (echg i64)) -> bool
+    (let* ((cfg (cachecore-cfg c))
+           (ns-extra (if (has (cachecore-ns-map c) tns) 0 (fx+ (len tns) (CACHE-NS-OVERHEAD))))
+           (need (fx+ echg ns-extra)))
+      (and (fx<= (fx+ (cachecore-entry-count c) 1) (cachecfg-max-entries cfg))
+           (fx<= (fx+ (retained-bytes c) need) (cachecfg-max-bytes cfg)))))
+
+  ;; Evict up to rem steps until entry fits; returns (pair ok-bool next-core).
+  (def- evict-until-fits ((c CacheCore) (tns str) (echg i64) (now-ns i64) (rem i64)) -> (pair bool CacheCore)
+    (cond
+      ((entry-fits-p c tns echg) (cons t c))
+      ((fx<= rem 0) (cons nil c))
+      (t
+       (let ((next (evict-one-step c now-ns)))
+         (if (null next)
+           (cons nil c)
+           (evict-until-fits next tns echg now-ns (fx- rem 1)))))))
+
+  ;; Insert a validated entry into its target queue, creating or updating its namespace record.
+  (def- insert-entry ((c CacheCore) (ekey str) (tns str) (v str) (echg i64) (exp-ns i64)
+                      (q CacheQueue) (freq i64) (clear-ghost bool)) -> CacheCore
+    (let* ((nm (cachecore-ns-map c))
+           (nr (get nm tns))
+           (ep (if (null nr) 0 (nsrec-epoch nr)))
+           (ns-chg (fx+ (len tns) (CACHE-NS-OVERHEAD)))
+           (nm1 (if (null nr)
+                  (put nm tns (make-nsrec 0 1 ns-chg))
+                  (put nm tns (make-nsrec ep (fx+ (nsrec-count nr) 1) (nsrec-charge nr)))))
+           (nc1 (if (null nr) (fx+ (cachecore-ns-count c) 1) (cachecore-ns-count c)))
+           (nb1 (if (null nr) (fx+ (cachecore-ns-bytes c) ns-chg) (cachecore-ns-bytes c)))
+           (gen (cachecore-next-gen c))
+           (entry (make-cacheentry v echg freq exp-ns gen q tns ep))
+           (in-s (match q ((QueueSmall) t) ((QueueMain) nil)))
+           (sq1 (if in-s (sq-push (cachecore-small-q c) (cons ekey gen)) (cachecore-small-q c)))
+           (mq1 (if in-s (cachecore-main-q c) (sq-push (cachecore-main-q c) (cons ekey gen))))
+           (gm1 (if clear-ghost (del (cachecore-ghost-map c) ekey) (cachecore-ghost-map c))))
+      (make-cachecore (cachecore-cfg c) (put (cachecore-entries c) ekey entry) sq1 mq1
+                      (cachecore-ghost-q c) gm1 nm1 (fx+ gen 1)
+                      (fx+ (cachecore-entry-count c) 1)
+                      (fx+ (cachecore-live-bytes c) echg)
+                      (fx+ (cachecore-small-bytes c) (if in-s echg 0))
+                      (cachecore-ghost-bytes c)
+                      (cachecore-stale-count c) (cachecore-stale-bytes c)
+                      nc1 nb1
+                      (cachecore-hits c) (cachecore-misses c)
+                      (cachecore-evictions c) (cachecore-purges c))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Public Cache Operations
+  ;; ---------------------------------------------------------------------------
+
+  ;; Increment miss counter on core c.
+  (def- bump-miss ((c CacheCore)) -> CacheCore
+    (make-cachecore (cachecore-cfg c) (cachecore-entries c) (cachecore-small-q c)
+                    (cachecore-main-q c) (cachecore-ghost-q c) (cachecore-ghost-map c)
+                    (cachecore-ns-map c) (cachecore-next-gen c)
+                    (cachecore-entry-count c) (cachecore-live-bytes c) (cachecore-small-bytes c)
+                    (cachecore-ghost-bytes c) (cachecore-stale-count c) (cachecore-stale-bytes c)
+                    (cachecore-ns-count c) (cachecore-ns-bytes c)
+                    (cachecore-hits c) (fx+ (cachecore-misses c) 1)
+                    (cachecore-evictions c) (cachecore-purges c)))
+
+  ;; Look up k at monotonic clock now-ns; evicts expired/purged hits and caps freq at 3.
+  (def cache-get ((c CacheCore) (k CacheKey) (now-ns i64)) -> (pair CacheGetRes CacheCore)
+    (if (not (clock-valid-p now-ns))
+      (cons (CacheBadClock) c)
+      (let* ((ekey (cache-key-encode k))
+             (max-k (cachecfg-max-key-bytes (cachecore-cfg c))))
+        (if (fx> (len ekey) max-k)
+          (cons (CacheMiss) (bump-miss c))
+          (let ((e (get (cachecore-entries c) ekey)))
+            (cond
+              ((null e) (cons (CacheMiss) (bump-miss c)))
+              ((entry-dead-p c e now-ns)
+               (cons (CacheMiss) (bump-miss (remove-live-leaving-slot c ekey e))))
+              (t
+               (let* ((f0 (cacheentry-freq e))
+                      (f1 (if (fx< f0 3) (fx+ f0 1) 3))
+                      (e1 (if (fx= f0 f1)
+                            e
+                            (make-cacheentry (cacheentry-value e) (cacheentry-charge e) f1
+                                             (cacheentry-expires-ns e) (cacheentry-gen e)
+                                             (cacheentry-queue e) (cacheentry-tns e) (cacheentry-epoch e))))
+                      (es1 (if (fx= f0 f1) (cachecore-entries c) (put (cachecore-entries c) ekey e1)))
+                      (c1 (make-cachecore (cachecore-cfg c) es1 (cachecore-small-q c)
+                                          (cachecore-main-q c) (cachecore-ghost-q c) (cachecore-ghost-map c)
+                                          (cachecore-ns-map c) (cachecore-next-gen c)
+                                          (cachecore-entry-count c) (cachecore-live-bytes c) (cachecore-small-bytes c)
+                                          (cachecore-ghost-bytes c) (cachecore-stale-count c) (cachecore-stale-bytes c)
+                                          (cachecore-ns-count c) (cachecore-ns-bytes c)
+                                          (fx+ (cachecore-hits c) 1) (cachecore-misses c)
+                                          (cachecore-evictions c) (cachecore-purges c))))
+                 (cons (CacheHit (cacheentry-value e)) c1)))))))))
+
+  ;; Insert or replace k with value v and ttl-ms at monotonic clock now-ns, using delete-before-insert on replace.
+  (def cache-put ((c CacheCore) (k CacheKey) (v str) (ttl-ms i64) (now-ns i64)) -> (pair CachePutRes CacheCore)
+    (let* ((cfg (cachecore-cfg c))
+           (ekey (cache-key-encode k))
+           (tns (cache-ns-prefix (cachekey-tenant k) (cachekey-ns k))))
+      (cond
+        ((not (clock-valid-p now-ns)) (cons (CachePutBadClock) c))
+        ((fx> (len ekey) (cachecfg-max-key-bytes cfg)) (cons (CachePutBadKey) c))
+        ((fx> (len v) (cachecfg-max-value-bytes cfg)) (cons (CachePutTooLarge) c))
+        ((fx< ttl-ms 1) (cons (CachePutBadTtl) c))
+        (t
+         (let* ((eff-ttl (if (fx> ttl-ms (cachecfg-max-ttl-ms cfg)) (cachecfg-max-ttl-ms cfg) ttl-ms))
+                (exp-ns (fx+ now-ns (fx* eff-ttl 1000000)))
+                (echg (fx+ (fx+ (len ekey) (len v)) (CACHE-ENTRY-OVERHEAD)))
+                (old (get (cachecore-entries c) ekey))
+                (live-rep (and (not (null old)) (not (entry-dead-p c old now-ns))))
+                (c1 (if (null old) c (remove-live-leaving-slot c ekey old)))
+                (ev-res (evict-until-fits c1 tns echg now-ns (cachecfg-evict-budget cfg))))
+           (if (not (car ev-res))
+             (cons (CachePutBusy) (cdr ev-res))
+             (let* ((c2 (cdr ev-res))
+                    (in-ghost (and (not live-rep) (has (cachecore-ghost-map c2) ekey)))
+                    (q (cond
+                         (live-rep (cacheentry-queue old))
+                         (in-ghost (QueueMain))
+                         (t (QueueSmall))))
+                    (f (if live-rep (cacheentry-freq old) 0)))
+               (cons (CachePutOk) (insert-entry c2 ekey tns v echg exp-ns q f in-ghost)))))))))
+
+  ;; Delete key k if present, leaving its queue slot stale until evicted or reclaimed.
+  (def cache-del ((c CacheCore) (k CacheKey)) -> CacheCore
+    (let* ((ekey (cache-key-encode k))
+           (max-k (cachecfg-max-key-bytes (cachecore-cfg c))))
+      (if (fx> (len ekey) max-k)
+        c
+        (let ((e (get (cachecore-entries c) ekey)))
+          (if (null e) c (remove-live-leaving-slot c ekey e))))))
+
+  ;; Synchronously invalidate every resident entry of (tenant, ns) in O(log n) via namespace epoch bump.
+  (def cache-purge-ns ((c CacheCore) (tenant str) (ns str)) -> CacheCore
+    (let* ((tns (cache-ns-prefix tenant ns))
+           (nm (cachecore-ns-map c))
+           (nr (get nm tns)))
+      (if (null nr)
+        c
+        (let ((nm1 (put nm tns (make-nsrec (fx+ (nsrec-epoch nr) 1) (nsrec-count nr) (nsrec-charge nr)))))
+          (make-cachecore (cachecore-cfg c) (cachecore-entries c) (cachecore-small-q c)
+                          (cachecore-main-q c) (cachecore-ghost-q c) (cachecore-ghost-map c)
+                          nm1 (cachecore-next-gen c)
+                          (cachecore-entry-count c) (cachecore-live-bytes c) (cachecore-small-bytes c)
+                          (cachecore-ghost-bytes c) (cachecore-stale-count c) (cachecore-stale-bytes c)
+                          (cachecore-ns-count c) (cachecore-ns-bytes c)
+                          (cachecore-hits c) (cachecore-misses c)
+                          (cachecore-evictions c) (fx+ (cachecore-purges c) 1))))))
+
+  ;; Sweep up to steps slots of queue is-small, discarding stale/purged (and expired when check-exp is t).
+  (def- sweep-queue-loop ((c CacheCore) (is-small bool) (check-exp bool) (now-ns i64) (steps i64)) -> CacheCore
+    (if (fx<= steps 0)
+      c
+      (let* ((sq (cachecore-small-q c))
+             (mq (cachecore-main-q c))
+             (popped (if is-small (sq-pop sq) (sq-pop mq))))
+        (if (null popped)
+          c
+          (let* ((slot (car popped))
+                 (q1 (cdr popped))
+                 (sq1 (if is-small q1 sq))
+                 (mq1 (if is-small mq q1))
+                 (ekey (car slot))
+                 (sgen (cdr slot))
+                 (e (get (cachecore-entries c) ekey)))
+            (cond
+              ((or (null e) (not (fx= (cacheentry-gen e) sgen)))
+               (sweep-queue-loop (discard-popped-stale c ekey sq1 mq1) is-small check-exp now-ns (fx- steps 1)))
+              ((or (entry-purged-p c e) (and check-exp (fx<= (cacheentry-expires-ns e) now-ns)))
+               (sweep-queue-loop (evict-popped-live c ekey e sq1 mq1) is-small check-exp now-ns (fx- steps 1)))
+              (t
+               (let* ((sq2 (if is-small (sq-push sq1 slot) sq1))
+                      (mq2 (if is-small mq1 (sq-push mq1 slot)))
+                      (c1 (make-cachecore (cachecore-cfg c) (cachecore-entries c) sq2 mq2
+                                          (cachecore-ghost-q c) (cachecore-ghost-map c)
+                                          (cachecore-ns-map c) (cachecore-next-gen c)
+                                          (cachecore-entry-count c) (cachecore-live-bytes c)
+                                          (cachecore-small-bytes c) (cachecore-ghost-bytes c)
+                                          (cachecore-stale-count c) (cachecore-stale-bytes c)
+                                          (cachecore-ns-count c) (cachecore-ns-bytes c)
+                                          (cachecore-hits c) (cachecore-misses c)
+                                          (cachecore-evictions c) (cachecore-purges c))))
+                 (sweep-queue-loop c1 is-small check-exp now-ns (fx- steps 1))))))))))
+
+  ;; Reclaim stale slots and logically purged entries across S and M within budget slot pops.
+  (def cache-reclaim ((c CacheCore) (budget i64)) -> CacheCore
+    (if (fx<= budget 0)
+      c
+      (let* ((s-sz (slotqueue-size (cachecore-small-q c)))
+             (s-steps (if (fx< budget s-sz) budget s-sz))
+             (c1 (sweep-queue-loop c t nil 0 s-steps))
+             (rem (fx- budget s-steps))
+             (m-sz (slotqueue-size (cachecore-main-q c1)))
+             (m-steps (if (fx< rem m-sz) rem m-sz)))
+        (sweep-queue-loop c1 nil nil 0 m-steps))))
+
+  ;; Sweep stale, purged, and expired entries across S and M at monotonic clock now-ns within budget pops.
+  (def cache-sweep ((c CacheCore) (now-ns i64) (budget i64)) -> CacheCore
+    (if (or (not (clock-valid-p now-ns)) (fx<= budget 0))
+      c
+      (let* ((s-sz (slotqueue-size (cachecore-small-q c)))
+             (s-steps (if (fx< budget s-sz) budget s-sz))
+             (c1 (sweep-queue-loop c t t now-ns s-steps))
+             (rem (fx- budget s-steps))
+             (m-sz (slotqueue-size (cachecore-main-q c1)))
+             (m-steps (if (fx< rem m-sz) rem m-sz)))
+        (sweep-queue-loop c1 nil t now-ns m-steps))))
+
+  ;; Return a CacheStats snapshot of occupancy, logical byte charges, and operational counters.
+  (def cache-stats ((c CacheCore)) -> CacheStats
+    (make-cachestats
+      (cachecore-entry-count c)
+      (cachecore-live-bytes c)
+      (cachecore-small-bytes c)
+      (slotqueue-size (cachecore-ghost-q c))
+      (cachecore-ghost-bytes c)
+      (cachecore-stale-count c)
+      (cachecore-stale-bytes c)
+      (cachecore-ns-count c)
+      (cachecore-ns-bytes c)
+      (retained-bytes c)
+      (cachecore-hits c)
+      (cachecore-misses c)
+      (cachecore-evictions c)
+      (cachecore-purges c)))
+
+  ;; Sum the S3-FIFO termination potential Phi across all live entries in entries-map.
+  (def- potential-loop ((es (map str CacheEntry)) (ks (list str)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let ((e (get es (car ks))))
+        (if (null e)
+          (potential-loop es (cdr ks) acc)
+          (let ((w (match (cacheentry-queue e)
+                     ((QueueSmall) (if (fx>= (cacheentry-freq e) 1) 2 1))
+                     ((QueueMain) (fx+ (cacheentry-freq e) 1)))))
+            (potential-loop es (cdr ks) (fx+ acc w)))))))
+
+  ;; Compute the exact S3-FIFO decreasing potential Phi = sum_S(2 if f>=1 else 1) + sum_M(f+1) + stale.
+  (def cache-potential ((c CacheCore)) -> i64
+    (let ((es (cachecore-entries c)))
+      (fx+ (potential-loop es (map-keys es) 0) (cachecore-stale-count c)))))

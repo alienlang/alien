@@ -9,11 +9,11 @@
 ;;;                                 3) Hybrid speed & constant-memory decode matrix:
 ;;;                                    B = 1, 4, 8, 16, 32 x S = 512, 2048, 8192, 32768
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.qwen3_next_serve :as qn)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_next_serve :as qn)
 
 ;; Unwraps (ok . v) or aborts with context.
 (def must (name res)

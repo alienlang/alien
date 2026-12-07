@@ -1,6 +1,6 @@
 ;;; tests/db/acr_dist_aql_w10_test.aln -- Wave 10 distributed AlienQL (AQL) cluster tests over ACR shard actors
-;;; Covers exp.db.acr_dist_aql on an 8-shard cluster: point reads / writes / updates, range scatter-gather and
-;;; aggregate pushdown (parity with a single-snapshot exp.db.aql reference), exact distributed vector top-k (L2,
+;;; Covers db.acr_dist_aql on an 8-shard cluster: point reads / writes / updates, range scatter-gather and
+;;; aggregate pushdown (parity with a single-snapshot db.aql reference), exact distributed vector top-k (L2,
 ;;; cosine, IP vs a flat reference), globally-normalized BM25 (8 shards == 1 shard), hybrid RRF, co-located and
 ;;; broadcast joins, Cahill cross-shard SSI (write skew, committed-pivot abort, write-write, pinned MVCC
 ;;; snapshots, READ COMMITTED bypass), live split / merge with data, vectors and documents intact, and
@@ -8,11 +8,11 @@
 ;;; Run with: build/alien --acr --lib-dir lib --file tests/db/acr_dist_aql_w10_test.aln --run main --strict-types
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.aql :as aq)
-(import exp.db.vector :as vec)
-(import exp.db.acr_dist_aql :as da)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.aql :as aq)
+(import db.vector :as vec)
+(import db.acr_dist_aql :as da)
 
 ;; Print one check and return its failure count.
 (def- ck ((name str) (ok bool)) -> i64 !io

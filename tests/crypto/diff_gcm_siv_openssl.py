@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Differential oracle: exp.crypto_safe RFC 8452 AES-256-GCM-SIV vs OpenSSL 3.5+ libcrypto (EVP AES-256-GCM-SIV).
+"""Differential oracle: crypto_safe RFC 8452 AES-256-GCM-SIV vs OpenSSL 3.5+ libcrypto (EVP AES-256-GCM-SIV).
 
 Python only drives the pure Alien test binary (tests/crypto/crypto_safe_suite.aln, --caps none) and calls OpenSSL
 libcrypto through ctypes as an independent external oracle; no Python crypto packages are used. Seeded random cases

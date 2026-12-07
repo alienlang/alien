@@ -1,11 +1,11 @@
 ;;; tests/touch/test_touch_offline_sync.aln -- Unit, persistence, idempotency,
 ;;; fail-closed cursor, and zero-optional-feature-bloat audit for
-;;; lib/exp/touch/offline_sync.aln (opt-in lightweight AlienDB mobile packaging).
+;;; lib/touch/offline_sync.aln (opt-in lightweight AlienDB mobile packaging).
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.touch.offline_sync :as off)
+(import db.types :as dbt)
+(import db.store :as st)
+(import touch.offline_sync :as off)
 
 (def- exec-eng ((eng st/DbEngine) (f (fn (st/DbTxn) (res/Result st/DbTxn dbt/DbErr)))) -> st/DbEngine !try
   (match (st/db-exec-txn eng
@@ -29,12 +29,12 @@
 
 ;; Verify zero optional AlienDB bloat (vector/HNSW, FTS, graph, SQL, Raft, 2PC, DW, AI memory).
 (def- audit-zero-bloat () -> bool !fs-ro
-  (let ((src (read-file "lib/exp/touch/offline_sync.aln"))
-        (st-src (read-file "lib/exp/db/store.aln"))
-        (forbidden (list "exp.db.vector" "exp.db.fts" "exp.db.graph" "exp.db.sql_render"
-                         "exp.db.ai_memory" "exp.db.branch" "exp.db.pitr" "exp.db.dw_"
-                         "exp.db.acr_raft" "exp.db.acr_2pc" "exp.db.acr_alnr" "exp.db.acr_dist"
-                         "exp.db.acr_shard" "exp.db.acr_elastic")))
+  (let ((src (read-file "lib/touch/offline_sync.aln"))
+        (st-src (read-file "lib/db/store.aln"))
+        (forbidden (list "db.vector" "db.fts" "db.graph" "db.sql_render"
+                         "db.ai_memory" "db.branch" "db.pitr" "db.dw_"
+                         "db.acr_raft" "db.acr_2pc" "db.acr_alnr" "db.acr_dist"
+                         "db.acr_shard" "db.acr_elastic")))
     (and (check-no-bloat-list src forbidden)
          (check-no-bloat-list st-src forbidden))))
 

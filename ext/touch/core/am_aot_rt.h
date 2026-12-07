@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* ========================================================================= */
-/* Uniform 64-Bit AmVal Representation (EXP-TOUCH §2.2)                     */
+/* Uniform 64-Bit AmVal Representation (TOUCH §2.2)                     */
 /* ========================================================================= */
 
 typedef uint64_t AmVal;
@@ -251,7 +251,7 @@ typedef struct {
     uint32_t measure_cache_misses;
 } AmAppStats;
 
-/* Freestanding AOT module vtable produced by lib/exp/touch/aot_c11.aln. */
+/* Freestanding AOT module vtable produced by lib/touch/aot_c11.aln. */
 typedef struct {
     uint32_t       abi_version;    /* 1 */
     uint32_t       cap_mask;

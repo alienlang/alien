@@ -2,11 +2,11 @@
   "track": "W10-A5",
   "query_language": "Pure AlienQL (AQL) only -- zero SQL parser",
   "subsystems_verified": [
-    "exp.db.store (DbSnap + TableSchema + st/db-snap-bulk-put-rows + st/db-snap-put + ordered B+Tree idx_code + ColSegment)",
-    "exp.db.store incremental reactive view (ColSegment recompute verified)",
-    "exp.db.vector (HNSW M=16 ef_con=100 + FlatVec exact brute-force Recall@10)",
-    "exp.db.fts (BM25 full-text search + exact sentinel ground-truth verification)",
-    "exp.db.pager (durable file-backed WAL + checkpoint, native/ARM64 targets)"
+    "db.store (DbSnap + TableSchema + st/db-snap-bulk-put-rows + st/db-snap-put + ordered B+Tree idx_code + ColSegment)",
+    "db.store incremental reactive view (ColSegment recompute verified)",
+    "db.vector (HNSW M=16 ef_con=100 + FlatVec exact brute-force Recall@10)",
+    "db.fts (BM25 full-text search + exact sentinel ground-truth verification)",
+    "db.pager (durable file-backed WAL + checkpoint, native/ARM64 targets)"
   ],
   "wasm32_vs_sqljs": {
     "cold_start_methodology": "Fresh child process per sample for both AlienDB and sql.js so initSqlJsPromise and Wasm compilation caches start cold.",

@@ -1,0 +1,389 @@
+;;; tests/image_scale_test.aln -- Vendored 38-fixture byte-exact tests (22 PngSuite + 16 synthetic incl. 256x256 prog JPEG),
+;;; 100 MiB PNG bomb gate, H2 >256 MiB Adam7 PNG gate, M-A >64 MiB single/multi-IDAT PNG gate,
+;;; M1 chunk-CRC and H3 multi-scan complexity gates, and 256x256 decode/resize/normalize scale gates.
+;;; Accepts section arg "png", "png:<tmp-dir>", "jpeg", "image", or "all" so each suite runs once (L6).
+;;; Run with: --strict-types --caps io,fs --lib-dir lib
+
+(import result :as res)
+(import deflate :as z)
+(import png_zlib :as pz)
+(import image :as img)
+(import png :as png)
+(import jpeg :as jpeg)
+
+;; Computes Adler-32 of an Image's pixel buffer.
+(def- img-adler ((im img/Image)) -> i64
+  (let ((bv (img/image-bytes im)))
+    (pz/adler32-update-u8 1 bv (u8-vec-len bv))))
+
+;; Verifies one vendored PNG fixture against exact libpng16 dimensions and Adler-32 checksum.
+(def- check-png-file ((fn str) (w i64) (h i64) (ch i64) (depth i64) (adler i64)) -> bool !fs-ro
+  (let ((raw (read-file (cat "tests/data/image/" fn))))
+    (match (png/png-decode raw)
+      ((res/Err _) nil)
+      ((res/Ok d)
+       (let ((im (png/pngdecoded-image d)))
+         (and (fx= (img/image-width im) w)
+              (fx= (img/image-height im) h)
+              (fx= (img/image-channels im) ch)
+              (fx= (img/image-depth im) depth)
+              (fx= (img-adler im) adler)))))))
+
+;; Verifies one vendored JPEG fixture against exact Pillow/libjpeg-turbo dimensions and Adler-32 checksum.
+(def- check-jpg-file ((fn str) (w i64) (h i64) (ch i64) (adler i64)) -> bool !fs-ro
+  (let ((raw (read-file (cat "tests/data/image/" fn))))
+    (match (jpeg/jpeg-decode raw)
+      ((res/Err _) nil)
+      ((res/Ok d)
+       (let ((im (jpeg/jpegdecoded-image d)))
+         (and (fx= (img/image-width im) w)
+              (fx= (img/image-height im) h)
+              (fx= (img/image-channels im) ch)
+              (fx= (img-adler im) adler)))))))
+
+;; Verifies an EXIF-oriented JPEG fixture for both report-only and apply-orientation modes.
+(def- check-jpg-exif ((fn str) (w i64) (h i64) (ad0 i64) (ori i64) (rw i64) (rh i64) (ad1 i64)) -> bool !fs-ro
+  (let ((raw (read-file (cat "tests/data/image/" fn))))
+    (match (jpeg/jpeg-decode raw)
+      ((res/Err _) nil)
+      ((res/Ok d0)
+       (match (jpeg/jpeg-decode-opts raw (jpeg/jpeg-opts (img/image-default-limits) t))
+         ((res/Err _) nil)
+         ((res/Ok d1)
+          (let ((im0 (jpeg/jpegdecoded-image d0))
+                (im1 (jpeg/jpegdecoded-image d1)))
+            (and (fx= (jpeg/jpegdecoded-orientation d0) ori)
+                 (fx= (img/image-width im0) w) (fx= (img/image-height im0) h) (fx= (img-adler im0) ad0)
+                 (fx= (img/image-width im1) rw) (fx= (img/image-height im1) rh) (fx= (img-adler im1) ad1)))))))))
+
+;; Checks all 23 vendored PNG fixtures (22 valid byte-exact + 1 bad-CRC rejected) plus M6 license presence.
+(def- verify-png-fixtures () -> bool !fs-ro
+  (let ((bad-crc (match (png/png-decode (read-file "tests/data/image/png_bad_crc.png"))
+                   ((res/Err _) t) ((res/Ok _) nil)))
+        (apng-meta (match (png/png-decode (read-file "tests/data/image/png_gama_srgb_apng.png"))
+                     ((res/Ok d) (and (fx= (png/pngdecoded-gamma d) 45455) (fx= (png/pngdecoded-srgb-intent d) 1)))
+                     ((res/Err _) nil)))
+        (lic-ok (fx>= (string-find (read-file "tests/data/image/LICENSE") "Willem van Schaik" 0) 0))
+        (rm-ok (fx>= (string-find (read-file "tests/data/image/README.md") "basn2c08.png" 0) 0)))
+    (and bad-crc apng-meta lic-ok rm-ok
+         (check-png-file "png_gray1.png" 32 32 1 8 1964241436)
+         (check-png-file "png_gray2.png" 32 32 1 8 1054080528)
+         (check-png-file "png_gray4.png" 32 32 1 8 185588752)
+         (check-png-file "png_gray8.png" 32 32 1 8 1003682840)
+         (check-png-file "png_gray16.png" 32 32 1 16 212865586)
+         (check-png-file "png_rgb8.png" 32 32 3 8 2265184121)
+         (check-png-file "png_rgb16.png" 32 32 3 16 3223293640)
+         (check-png-file "png_pal1.png" 32 32 3 8 97660010)
+         (check-png-file "png_pal4.png" 32 32 3 8 2556561179)
+         (check-png-file "png_pal8.png" 32 32 3 8 796915852)
+         (check-png-file "png_ga8.png" 32 32 2 8 1038481518)
+         (check-png-file "png_ga16.png" 32 32 2 16 13863039)
+         (check-png-file "png_rgba8.png" 32 32 4 8 3245541145)
+         (check-png-file "png_rgba16.png" 32 32 4 16 1331589973)
+         (check-png-file "png_adam7_rgb8.png" 32 32 3 8 2265184121)
+         (check-png-file "png_adam7_pal4.png" 32 32 3 8 2556561179)
+         (check-png-file "png_adam7_rgba16.png" 32 32 4 16 1331589973)
+         (check-png-file "png_trns_pal.png" 32 32 4 8 1313208908)
+         (check-png-file "png_trns_gray4.png" 32 32 2 8 3244743908)
+         (check-png-file "png_trns_rgb8.png" 32 32 4 8 3516806492)
+         (check-png-file "png_multi_idat.png" 32 32 3 16 3223293640)
+         (check-png-file "png_gama_srgb_apng.png" 8 8 3 8 3904002689))))
+
+;; Checks all 15 vendored JPEG fixtures (including 256x256 parallel-strip progressive 4:2:0 jpg_prog_256.jpg).
+(def- verify-jpg-fixtures () -> bool !fs-ro
+  (and (check-jpg-file "jpg_base_420.jpg" 33 29 3 3780693740)
+       (check-jpg-file "jpg_base_422.jpg" 33 29 3 2427768890)
+       (check-jpg-file "jpg_base_444.jpg" 33 29 3 2803552544)
+       (check-jpg-file "jpg_prog_420.jpg" 33 29 3 3780693740)
+       (check-jpg-file "jpg_prog_444.jpg" 33 29 3 239194317)
+       (check-jpg-file "jpg_gray_dri.jpg" 33 29 1 4179483322)
+       (check-jpg-file "jpg_prog_dri.jpg" 33 29 3 3780693740)
+       (check-jpg-file "jpg_cmyk.jpg" 17 19 4 4146498909)
+       (check-jpg-file "jpg_ycck.jpg" 17 19 4 2275457605)
+       (check-jpg-file "jpg_odd_1x1.jpg" 1 1 3 41943424)
+       (check-jpg-file "jpg_odd_3x19.jpg" 3 19 3 2913888529)
+       (check-jpg-file "jpg_scale_256.jpg" 256 256 3 754971506)
+       (check-jpg-file "jpg_prog_256.jpg" 256 256 3 1301777737)
+       (check-jpg-exif "jpg_exif6_le.jpg" 23 17 2954348454 6 17 23 1216858022)
+       (check-jpg-exif "jpg_exif8_be.jpg" 23 17 2954348454 8 17 23 2202322854)))
+
+;; Repeats string s exactly k times via doubling.
+(def- rep-str ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= (fxand k 1) 1) (cat s (rep-str s (fx- k 1))))
+    (t (let ((h (rep-str s (fxshr k 1)))) (cat h h)))))
+
+;; Builds k zero bytes by doubling.
+(def- zeros ((k i64)) -> str
+  (rep-str (bytes-byte 0) k))
+
+;; Value of one lowercase hex digit.
+(def- hex-val ((b i64)) -> i64
+  (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Decodes a lowercase hex string into raw bytes.
+(def- unhex-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= (fx+ i 1) n)
+    (strbuf-to-str sb)
+    (unhex-loop h (fx+ i 2) n (strbuf-push-byte! sb (fx+ (fx* 16 (hex-val (byte h i))) (hex-val (byte h (fx+ i 1))))))))
+
+;; Convenience hex decoder.
+(def- unhex ((h str)) -> str
+  (unhex-loop h 0 (len h) (strbuf-new (fxshr (len h) 1))))
+
+;; Appends big-endian u32 to affine strbuf.
+(def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+;; Encodes a 4-byte big-endian u32 string.
+(def- be32-s ((v i64)) -> str
+  (strbuf-to-str (push-be32 (strbuf-new 4) v)))
+
+;; Builds one valid PNG chunk with CRC-32.
+(def- mk-chunk ((ct str) (pl str)) -> str
+  (let* ((crc (pz/crc32-range (pz/crc32-range 0 ct 0 4) pl 0 (len pl)))
+         ((s0 !strbuf) (strbuf-new (fx+ 12 (len pl))))
+         ((s1 !strbuf) (push-be32 s0 (len pl)))
+         ((s2 !strbuf) (strbuf-push-str! s1 ct))
+         ((s3 !strbuf) (strbuf-push-str! s2 pl)))
+    (strbuf-to-str (push-be32 s3 crc))))
+
+;; Builds a 100 MiB PNG decompression bomb (valid 100x100 RGB IHDR with 104.8 MiB compressed zeros in IDAT).
+(def- make-png-bomb () -> str
+  (let* ((sig (unhex "89504e470d0a1a0a"))
+         (ihdr (unhex "00000064000000640802000000"))
+         (raw-bomb (cat (unhex "edc0810000000080a0fda917a9") (zeros 101606) (bytes-byte 24)))
+         (zstream (cat (bytes-byte 120) (bytes-byte 156) raw-bomb (zeros 4))))
+    (cat sig (mk-chunk "IHDR" ihdr) (mk-chunk "IDAT" zstream) (mk-chunk "IEND" ""))))
+
+;; Builds a valid 1x1 PNG containing n empty ancillary chunks (M1 CRC-table complexity regression).
+(def- make-empty-chunk-png ((n i64)) -> str
+  (let* ((sig (unhex "89504e470d0a1a0a"))
+         (ihdr (unhex "00000001000000010800000000"))
+         (ck (mk-chunk "zzZz" ""))
+         (idat (mk-chunk "IDAT" (z/zlib-compress (cat (bytes-byte 0) (bytes-byte 42))))))
+    (cat sig (mk-chunk "IHDR" ihdr) (rep-str ck n) idat (mk-chunk "IEND" ""))))
+
+;; Builds the H2 >256 MiB Adam7 interlaced 16384x4100 RGBA PNG (268,705,288 filtered bytes, 5 output chunks).
+(def- make-h2-adam7-png () -> str
+  (let* ((sig (unhex "89504e470d0a1a0a"))
+         ;; IHDR: w=16384 (0x4000), h=4100 (0x1004), bd=8, ct=6 (RGBA), comp=0, filt=0, interlace=1 (Adam7)
+         (ihdr (unhex "00004000000010040806000001"))
+         ;; Single fixed-Huffman deflate block encoding exactly 268,705,288 zero bytes + exact Adler-32 (0x0e530001).
+         (zstream (cat (unhex "789c631805")
+                       (rep-str (unhex "a360148c8251300a46c1281805") 130186)
+                       (unhex "a360148c8251")
+                       (rep-str (bytes-byte 192) 93)
+                       (unhex "00000e530001"))))
+    (cat sig (mk-chunk "IHDR" ihdr) (mk-chunk "IDAT" zstream) (mk-chunk "IEND" ""))))
+
+;; Appends chunk s to file path k times via append-file.
+(def- append-rep ((path str) (s str) (k i64)) -> bool !fs
+  (if (fx<= k 0)
+    t
+    (progn (append-file path s) (append-rep path s (fx- k 1)))))
+
+;; Updates running IEEE CRC-32 across k copies of s.
+(def- crc-rep ((crc i64) (s str) (k i64)) -> i64
+  (if (fx<= k 0) crc (crc-rep (pz/crc32-range crc s 0 (len s)) s (fx- k 1))))
+
+;; M-A regression: generates and decodes BOTH a >64 MiB single-IDAT PNG and a >64 MiB 71-chunk multi-IDAT PNG
+;; (4096x4097 RGBA uncompressed = 67,136,181 IDAT bytes > 64 MiB, with 1-byte header & trailer chunk splits).
+(def- verify-ma-idat64m ((dir str)) -> bool (!io !fs)
+  (let* ((sig (unhex "89504e470d0a1a0a"))
+         ;; IHDR: w=4096 (0x1000), h=4097 (0x1001), bd=8, ct=6 (RGBA), comp=0, filt=0, interlace=0
+         (ihdr (mk-chunk "IHDR" (unhex "00001000000010010806000000")))
+         (iend (mk-chunk "IEND" ""))
+         (row (cat (bytes-byte 0) (rep-str (unhex "0b1621ff") 4096)))
+         (blk3 (cat (unhex "0003c0fc3f") row row row))
+         (blk20 (rep-str blk3 20))
+         (blk5 (rep-str blk3 5))
+         (blk2 (cat (unhex "010280fd7f") row row))
+         (adler (unhex "7581e13b"))
+         (p-single (cat dir "/ma_single_64m.png"))
+         (p-multi (cat dir "/ma_multi_64m.png"))
+         ;; 1) Single >64 MiB IDAT (67,136,181 B)
+         (c0 (pz/crc32-range (pz/crc32-range 0 "IDAT" 0 4) (unhex "7801") 0 2))
+         (c1 (crc-rep c0 blk20 68))
+         (c2 (pz/crc32-range (pz/crc32-range (pz/crc32-range c1 blk5 0 (len blk5)) blk2 0 (len blk2)) adler 0 4))
+         (_w1 (write-file p-single (cat sig ihdr (be32-s 67136181) "IDAT" (unhex "7801"))))
+         (_w2 (append-rep p-single blk20 68))
+         (_w3 (append-file p-single (cat blk5 blk2 adler (be32-s c2) iend)))
+         (ok-single
+           (let ((r (png/png-decode (read-file p-single))))
+             (progn
+               (sys-unlink p-single)
+               (match r
+                 ((res/Err _) nil)
+                 ((res/Ok d)
+                  (let ((im (png/pngdecoded-image d)))
+                    (and (fx= (img/image-width im) 4096) (fx= (img/image-height im) 4097)
+                         (fx= (img/image-channels im) 4)
+                         (fx= (img/image-sample-at im 0 0 0) 11)
+                         (fx= (img/image-sample-at im 0 0 1) 22)
+                         (fx= (img/image-sample-at im 4095 4096 2) 33)
+                         (fx= (img/image-sample-at im 4095 4096 3) 255))))))))
+         ;; 2) Multi-IDAT >64 MiB (71 chunks with 1-byte zlib header and 1-byte Adler-32 trailer splits!)
+         (ck-blk20 (mk-chunk "IDAT" blk20))
+         (_m1 (write-file p-multi (cat sig ihdr (mk-chunk "IDAT" (unhex "78")) (mk-chunk "IDAT" (unhex "01")))))
+         (_m2 (append-rep p-multi ck-blk20 68))
+         (_m3 (append-file p-multi (cat (mk-chunk "IDAT" (cat blk5 blk2 (sub adler 0 3)))
+                                        (mk-chunk "IDAT" (sub adler 3 4)) iend)))
+         (ok-multi
+           (let ((r (png/png-decode (read-file p-multi))))
+             (progn
+               (sys-unlink p-multi)
+               (match r
+                 ((res/Err _) nil)
+                 ((res/Ok d)
+                  (let ((im (png/pngdecoded-image d)))
+                    (and (fx= (img/image-width im) 4096) (fx= (img/image-height im) 4097)
+                         (fx= (img/image-channels im) 4)
+                         (fx= (img/image-sample-at im 0 0 0) 11)
+                         (fx= (img/image-sample-at im 4095 4096 2) 33)
+                         (fx= (img/image-sample-at im 4095 4096 3) 255)))))))))
+    (and ok-single ok-multi)))
+
+;; Builds a 512x512 4:4-luma baseline JPEG with 1 full Y scan + n small Cb scans (H3 quadratic-cloning regression).
+(def- make-multiscan-jpg ((n-cb i64)) -> str
+  (let* ((dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64)))
+         (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+         ;; 512x512: comp 1 = 4x4 (64x64=4096 blocks -> 1024 zero bytes), comps 2,3 = 1x1 (16x16=256 blocks -> 64 bytes)
+         (sof (unhex "ffc00011080200020003014400021100031100"))
+         (sos1 (cat (unhex "ffda0008010100003f00") (zeros 1024)))
+         (sos2 (cat (unhex "ffda0008010200003f00") (zeros 64)))
+         (sos3 (cat (unhex "ffda0008010300003f00") (zeros 64))))
+    (cat (unhex "ffd8") dqt dht-dc dht-ac sof sos1 sos3 (rep-str sos2 n-cb) (unhex "ffd9"))))
+
+;; Best wall time in microseconds over k runs for PNG bomb rejection (-1 if bomb is not rejected).
+(def- best-bomb-us ((bomb str) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (r (png/png-decode bomb))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (match r
+        ((res/Ok _) -1)
+        ((res/Err _) (best-bomb-us bomb (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)))))))
+
+;; Best wall time in microseconds over k runs for valid PNG decode (-1 on error).
+(def- best-png-us ((raw str) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (r (png/png-decode raw))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (match r
+        ((res/Err _) -1)
+        ((res/Ok _) (best-png-us raw (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)))))))
+
+;; Best wall time in microseconds over k runs for valid JPEG decode (-1 on error).
+(def- best-jpg-us ((raw str) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (r (jpeg/jpeg-decode raw))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (match r
+        ((res/Err _) -1)
+        ((res/Ok _) (best-jpg-us raw (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)))))))
+
+;; Best wall time in microseconds over k runs for 256x256 PNG decode + resize + CHW f32 normalize.
+(def- best-pipeline-us ((png-raw str) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (match (png/png-decode-image png-raw)
+                 ((res/Err _) nil)
+                 ((res/Ok im)
+                  (match (img/image-resize-bilinear im 128 128)
+                    ((res/Err _) nil)
+                    ((res/Ok r1)
+                     (match (img/image-resize-area im 64 64)
+                       ((res/Err _) nil)
+                       ((res/Ok _)
+                        (match (img/image-to-f32-chw r1 (list 0.485 0.456 0.406) (list 0.229 0.224 0.225))
+                          ((res/Err _) nil)
+                          ((res/Ok fv) (fx= (f32-vec-len fv) 49152))))))))))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (if ok (best-pipeline-us png-raw (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+;; Runs the PNG section: 23 fixtures, M6 license, 100 MiB bomb, M1 10k-chunk gate, H2 >256 MiB Adam7 gate, and M-A >64 MiB IDAT gate.
+(def- run-png-section ((tmp-dir str)) -> str (!io !fs)
+  (if (not (verify-png-fixtures))
+    "FAIL: vendored PNG fixtures"
+    (let* ((bomb-us (best-bomb-us (make-png-bomb) 5 -1))
+           (ck1k-us (best-png-us (make-empty-chunk-png 1000) 5 -1))
+           (ck10k-us (best-png-us (make-empty-chunk-png 10000) 5 -1))
+           (h2-raw (make-h2-adam7-png))
+           (t0 (sys-time-ns))
+           (h2-res (png/png-decode h2-raw))
+           (h2-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (h2-ok (match h2-res
+                    ((res/Err _) nil)
+                    ((res/Ok d)
+                     (let ((im (png/pngdecoded-image d)))
+                       (and (fx= (img/image-width im) 16384)
+                            (fx= (img/image-height im) 4100)
+                            (fx= (img/image-channels im) 4)
+                            (fx= (vec-len (img/image-chunks im)) 5)
+                            (fx= (img/image-sample-at im 0 0 0) 0)
+                            (fx= (img/image-sample-at im 16383 4099 3) 0))))))
+           (ma-ok (if (fx> (len tmp-dir) 0) (verify-ma-idat64m tmp-dir) t)))
+      (cond
+        ((or (fx< bomb-us 0) (fx>= bomb-us 25000))
+         (cat "FAIL: PNG 100 MiB bomb took " (str bomb-us) " us (limit 25000)"))
+        ((or (fx< ck1k-us 0) (fx< ck10k-us 0) (fx>= ck10k-us 100000))
+         (cat "FAIL: M1 10k empty PNG chunks took " (str ck10k-us) " us (limit 100000)"))
+        ((or (not h2-ok) (fx>= h2-ms 30000))
+         (cat "FAIL: H2 >256 MiB Adam7 PNG failed or took " (str h2-ms) " ms (limit 30000)"))
+        ((not ma-ok) "FAIL: M-A >64 MiB single/multi-IDAT PNG decode")
+        (t (cat "PNG_SCALE_OK bomb_us=" (str bomb-us) " ck10k_us=" (str ck10k-us) " h2_ms=" (str h2-ms)))))))
+
+;; Runs the JPEG section: 15 fixtures (incl. 256x256 prog 4:2:0), 256x256 throughput gate, and H3 80-scan gate.
+(def- run-jpeg-section () -> str (!io !fs-ro)
+  (if (not (verify-jpg-fixtures))
+    "FAIL: vendored JPEG fixtures"
+    (let* ((jpg256 (read-file "tests/data/image/jpg_scale_256.jpg"))
+           (jpg-us (best-jpg-us jpg256 5 -1))
+           (ms10-us (best-jpg-us (make-multiscan-jpg 10) 3 -1))
+           (ms80-us (best-jpg-us (make-multiscan-jpg 80) 3 -1))
+           (base-us (if (fx< ms10-us 500) 500 ms10-us)))
+      (cond
+        ((or (fx< jpg-us 0) (fx>= jpg-us 100000))
+         (cat "FAIL: 256x256 JPEG decode took " (str jpg-us) " us (limit 100000)"))
+        ((or (fx< ms10-us 0) (fx< ms80-us 0) (fx> ms80-us (fx* base-us 16)) (fx>= ms80-us 250000))
+         (cat "FAIL: H3 80-scan baseline JPEG took " (str ms80-us) " us vs 10-scan " (str ms10-us) " us"))
+        (t (cat "JPEG_SCALE_OK jpg256_us=" (str jpg-us) " ms10_us=" (str ms10-us) " ms80_us=" (str ms80-us)))))))
+
+;; Runs the Image section: 256x256 PNG decode + bilinear/area resize + CHW f32 normalize scale gate.
+(def- run-image-section () -> str (!io !fs-ro)
+  (let* ((jpg256 (read-file "tests/data/image/jpg_scale_256.jpg"))
+         (im256 (match (jpeg/jpeg-decode-image jpg256) ((res/Ok im) im) ((res/Err e) (error e))))
+         (png256 (match (png/png-encode im256) ((res/Ok s) s) ((res/Err e) (error e))))
+         (pipe-us (best-pipeline-us png256 5 -1)))
+    (if (or (fx< pipe-us 0) (fx>= pipe-us 250000))
+      (cat "FAIL: 256x256 PNG+resize+norm pipeline took " (str pipe-us) " us (limit 250000)")
+      (cat "IMAGE_SCALE_OK pipe256_us=" (str pipe-us)))))
+
+;; Dispatches the requested scale section ("png", "png:<tmp-dir>", "jpeg", "image", or "all").
+(def main ((section str)) -> str (!io !fs)
+  (cond
+    ((equal section "png") (run-png-section ""))
+    ((and (fx> (len section) 4) (string-eq-at section 0 "png:"))
+     (run-png-section (sub section 4 (len section))))
+    ((equal section "jpeg") (run-jpeg-section))
+    ((equal section "image") (run-image-section))
+    (t (let ((p (run-png-section ""))
+             (j (run-jpeg-section))
+             (i (run-image-section)))
+         (if (and (string-eq-at p 0 "PNG_SCALE_OK")
+                  (string-eq-at j 0 "JPEG_SCALE_OK")
+                  (string-eq-at i 0 "IMAGE_SCALE_OK"))
+           (cat "ALL_SCALE_OK " p " | " j " | " i)
+           (cat "FAIL: " p " | " j " | " i))))))

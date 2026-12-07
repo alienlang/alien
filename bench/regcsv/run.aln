@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
-;;; Cross-language benchmark runner for exp.regex, exp.csv, exp.template, and exp.datetime.
+;;; Cross-language benchmark runner for regex, csv, template, and datetime.
 
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as s)
+(import bench :as bench)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
 
 (struct Arm (name str) (argv (list str)) (works (list str)) (missing str) (version str) (is-alien bool))
 (struct Options (against str) (out str) (only str) (reps i64) (pin str))

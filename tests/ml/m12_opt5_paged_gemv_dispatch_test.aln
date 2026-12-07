@@ -3,7 +3,7 @@
 ;;; Usage: build/alien-run -O2 tests/ml/m12_opt5_paged_gemv_dispatch_test.aln BASELINE CANDIDATE
 ;;; Repeat with ALIEN_ML_SHM=0/1 and ALIEN_ML_THREADS=1/8. Timing is informational.
 
-(import exp.ml.runtime :as rt)
+(import ml.runtime :as rt)
 
 ;; Unwraps runtime results while keeping the operation name in any failure.
 (def- ok! ((label str) (r (pair sym any))) -> any

@@ -9,7 +9,7 @@ import java.util.Map;
 /**
  * Pure bounded Wave 3 image LRU cache and work-queue manager implementing the
  * exact admission, eviction, draw-geometry, and reservation accounting from
- * docs/EXP-TOUCH-WAVE3.md section A.5.1:
+ * docs/TOUCH-WAVE3.md section A.5.1:
  *
  * <ul>
  *   <li>At most 2 worker jobs, 64 queued distinct requests (shared with

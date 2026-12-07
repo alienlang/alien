@@ -1,8 +1,8 @@
 ;;; Exact archive and HTTP serializer caps, plus large DER length-word checks. All fixtures are in-memory.
 (import corpus :as c)
-(import exp.archive :as a)
-(import exp.asn1 :as d)
-(import exp.http1 :as h)
+(import archive :as a)
+(import asn1 :as d)
+(import http1 :as h)
 (import result :as r)
 
 ;; Require the supported archive or HTTP wire value to match the runtime string ceiling exactly.

@@ -3,9 +3,9 @@
 ;;; auto-vectorization across x86-64 (-O1/-O2/GC64K), AArch64 (-O1/-O2 under qemu-aarch64), alien-eval & ir-verify.
 ;;; Usage: [COMPILER=...] [ALIEN=...] [EVAL=...] [IRV=...] ./tests/compiler/p9_loop_v2_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

@@ -120,7 +120,7 @@ def bench_gemm_f32_256(
 
 
 # ---------------------------------------------------------------------------
-# Benchmark 2: minigpt_step_small (exact mirror of exp.ml.nn MiniGPT)
+# Benchmark 2: minigpt_step_small (exact mirror of ml.nn MiniGPT)
 # ---------------------------------------------------------------------------
 
 
@@ -184,7 +184,7 @@ class MiniGptBlock(nn.Module):
 
 
 class MiniGptModel(nn.Module):
-    """2-layer MiniGPT matching exp.ml.nn/minigpt-forward."""
+    """2-layer MiniGPT matching ml.nn/minigpt-forward."""
 
     def __init__(
         self,
@@ -450,7 +450,7 @@ def bench_cold_compile_plan(device: torch.device, iters: int) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Benchmark 4: gpt2_kv_decode (exact mirror of exp.ml.hf_gpt2)
+# Benchmark 4: gpt2_kv_decode (exact mirror of ml.hf_gpt2)
 # ---------------------------------------------------------------------------
 
 
@@ -503,7 +503,7 @@ class Gpt2Block(nn.Module):
 
 
 class Gpt2Model(nn.Module):
-    """2-layer GPT-2 matching exp.ml.hf_gpt2 (V=256, pos=64, D=64, L=2, H=4)."""
+    """2-layer GPT-2 matching ml.hf_gpt2 (V=256, pos=64, D=64, L=2, H=4)."""
 
     def __init__(
         self,

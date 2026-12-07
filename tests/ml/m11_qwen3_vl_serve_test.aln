@@ -13,11 +13,11 @@
 ;;;   6. Optional live --ckpt-dir check on real Qwen3-VL-8B-Instruct weights
 ;;; Prints M11_QWEN3_VL_SERVE_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.qwen3_vl_serve :as vlm)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_vl_serve :as vlm)
 
 ;; Unwraps an (ok . v) result or raises with label.
 (def must (name res)

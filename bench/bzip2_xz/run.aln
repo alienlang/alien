@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; Run from repo root: bench/bzip2_xz/run.aln SCRATCH CPU [ROUNDS].
 ;;; All arms use file I/O and process startup, are pinned to one CPU, and rotate order each round.
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.bench :as bench)
-(import exp.compress_bytes :as b)
-(import exp.crypto :as crypto)
+(import sh :as sh)
+(import str :as s)
+(import bench :as bench)
+(import compress_bytes :as b)
+(import crypto :as crypto)
 (import result :as res)
 
 ;; An arm runs one format and operation with an argv already pointing at scratch files.

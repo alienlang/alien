@@ -7,21 +7,21 @@
 ;;; Every run is verified: point values, exact SUM/COUNT checksums, zero in-doubt intents, conserved balances and
 ;;; hybrid results identical to the single-node oracle. Results go to the "wave_13_3" section of
 ;;; bench/db/results_dist_alnr_w11.json (earlier sections are kept; W11-4 and W12-3 medians are every row's
-;;; baselines). The "mtls" mode benchmarks the opt-in keep-alive mTLS ALNR client pool (exp.db.acr_alnr_client)
-;;; against one-shot exp.db.acr_mtls handshakes and plaintext TCP on a separate server process (1, 4 and 8 clients,
+;;; baselines). The "mtls" mode benchmarks the opt-in keep-alive mTLS ALNR client pool (db.acr_alnr_client)
+;;; against one-shot db.acr_mtls handshakes and plaintext TCP on a separate server process (1, 4 and 8 clients,
 ;;; fdatasync and async tiers, median of 3 verified trials) and writes bench/db/results_mtls_pool_w12.json.
 ;;; Arguments: dist | mtls | all (default all) | quick <mode nodes rf>... (probe a few configurations, no file).
 (import result :as res)
 (import acr_net :as net)
 (import acr_tls :as tls)
-(import exp.crypto :as crypto)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as disk)
-(import exp.db.acr_alnr_srv :as rpc)
-(import exp.db.acr_alnr_client :as cli)
-(import exp.db.acr_dist_alnr :as da)
-(import exp.db.acr_dist_alnr_node :as dn)
+(import crypto :as crypto)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as disk)
+(import db.acr_alnr_srv :as rpc)
+(import db.acr_alnr_client :as cli)
+(import db.acr_dist_alnr :as da)
+(import db.acr_dist_alnr_node :as dn)
 
 ;; Benchmark shape: accounts, point clients x ops, transfer clients x transfers, search clients x queries, runs.
 (def- ACCTS () -> i64 256)
@@ -438,7 +438,7 @@
       (cond ((fx< j 0) (reverse (cons (sub line i (len line)) acc))) ((fx= j i) (words-from line (fx+ i 1) acc))
             (t (words-from line (fx+ j 1) (cons (sub line i j) acc)))))))
 
-;; Pool configuration of an arm kind: 0 plaintext TCP, 1 keep-alive mTLS, 2 fresh-handshake mTLS (exp.db.acr_mtls).
+;; Pool configuration of an arm kind: 0 plaintext TCP, 1 keep-alive mTLS, 2 fresh-handshake mTLS (db.acr_mtls).
 (def- arm-cfg ((ep Ep) (kind i64)) -> cli/AlnrPoolCfg
   (cond ((fx= kind 0) (cli/alnr-pool-plain-cfg "127.0.0.1" (ep-port ep)))
         ((fx= kind 1) (cli/alnr-pool-mtls-cfg "127.0.0.1" (ep-tport ep) (ep-pin ep) "bench" (ep-key ep)))
@@ -558,10 +558,10 @@
 
 ;; Results document of the pool benchmark.
 (def- mjson ((as (list Arm)) (hist i64) (cpus str)) -> str
-  (cat "{\n  \"track\": \"W12-3\",\n  \"benchmark\": \"Opt-in keep-alive mTLS ALNR client pool (exp.db.acr_alnr_client) vs fresh-handshake mTLS vs plaintext TCP\",\n"
+  (cat "{\n  \"track\": \"W12-3\",\n  \"benchmark\": \"Opt-in keep-alive mTLS ALNR client pool (db.acr_alnr_client) vs fresh-handshake mTLS vs plaintext TCP\",\n"
     "  \"method\": \"separate ALNR v1 server process (100000 accounts, TRANSFER opcode 7 or OP_PIPELINE of 16 TRANSFERs), median of 3 trials per arm; "
     "keep-alive pools open and authenticate (TLS 1.3 + pinned Ed25519 server key + per-peer PSK proof) once per client before the timed run; "
-    "fresh_handshake_mtls runs exp.db.acr_mtls/mtls-call (new TCP + TLS 1.3 handshake + PSK proof) per transfer; every trial verified "
+    "fresh_handshake_mtls runs db.acr_mtls/mtls-call (new TCP + TLS 1.3 handshake + PSK proof) per transfer; every trial verified "
     "(every transfer acknowledged with status 0, server history row count equals all acknowledged transfers)\",\n"
     "  \"baseline_w10_fresh_handshake_mtls_tps\": {\"fsync_1c\": 466.9, \"async_1c\": 666.4},\n"
     "  \"server_history_rows\": " (str hist) ",\n  \"host_cpus\": " cpus ",\n  \"results\": [\n" (jarms as "") "\n  ]\n}\n"))

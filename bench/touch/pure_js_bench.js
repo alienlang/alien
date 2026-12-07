@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * bench/touch/pure_js_bench.js -- Arm 6 driver (Pure-JS VDOM + JS Flexbox
- * Proxy), docs/EXP-TOUCH.md §7.1.
+ * Proxy), docs/TOUCH.md §7.1.
  *
  * Reimplements the same 5 AlienTouch benchmark workloads in pure JavaScript
  * (no N-API, no native C11 engine): integer Flexbox main-axis resolve,

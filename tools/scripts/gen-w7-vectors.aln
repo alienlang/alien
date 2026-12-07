@@ -8,9 +8,9 @@
 ;;; Usage:
 ;;;   ./tools/scripts/gen-w7-vectors.aln [--check] [--root <repo>]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.cli :as cli)
+(import str :as s)
+(import sh :as sh)
+(import cli :as cli)
 
 ;; Locate the Alien repository root from --root, ALIEN_ROOT, ALIEN_SCRIPT_PATH, or cwd.
 (def- gw7v-detect-root ((root-opt (? str))) -> (? str) (!fs-ro !exec !try)

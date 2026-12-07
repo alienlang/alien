@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Build, verify and run the six-arm Multi-User Board MVC benchmark from the repository root.
-(import exp.sh :as sh)
-(import exp.str :as text)
+(import sh :as sh)
+(import str :as text)
 
 ;; Print compiler or tool output even on failure so conformance diagnostics stay visible.
 (def- checked ((args (list str))) -> i64 (!io !exec)

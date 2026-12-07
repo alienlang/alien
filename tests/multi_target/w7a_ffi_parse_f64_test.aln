@@ -3,8 +3,8 @@
 ;;; Cross-target parity: x86-64 (-O1/-O2/GC64K), AArch64 (-O1/-O2/GC64K via qemu-aarch64),
 ;;; Apple arm64 cross-compile, Tier-1 sandbox refusal, and alien-eval refusal.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Print compilable fixture definitions, one per line.
 (def- fixture-source ((forms (list any))) -> str

@@ -6,18 +6,18 @@
 ;;;   ALIEN_M11_RT_BIN : override the alien-ml-rt daemon binary (e.g. an ASan+UBSan build)
 ;;;   ALIEN_M11_BASE_RT_BIN : compare skewed backward against a before-build and report timing
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as optim)
-(import exp.ml.recsys :as rec)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as ex)
-(import exp.ml.fuse_rt :as frt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as ex)
+(import ml.fuse_rt :as frt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and deterministic data

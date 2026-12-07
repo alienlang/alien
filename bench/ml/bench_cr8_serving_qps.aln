@@ -7,15 +7,15 @@
 ;;; wave (concurrent), so clock ramps, heap growth and GPU state affect both modes equally.
 ;;; This measures Alien I/O and batching, not HTTP or a comparison to another framework.
 
-(import exp.ml.ckpt :as ck)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.pt_import :as pt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.serve_gpu :as sg)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as sx)
+(import ml.ckpt :as ck)
+(import ml.recsys_serve :as rs)
+(import ml.pt_import :as pt)
+(import ml.runtime :as rt)
+(import ml.serve_gpu :as sg)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as sx)
 
 ;; Keep all graph buckets identical across A and B, using a tensor-core-sized candidate matrix.
 (def- write-fixture! ((dir str)) -> (pair str str) (!fs !try)

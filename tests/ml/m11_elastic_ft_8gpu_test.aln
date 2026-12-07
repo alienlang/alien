@@ -19,14 +19,14 @@
 ;;;   /tmp/m11_eft_test --call main -- [--rt build/alien-ml-rt --port 27400 --dir /tmp/m11_eft_run]
 ;;; Prints M11_ELASTIC_FT_8GPU_PASSED on full certification (or [SKIP] when <8 GPUs).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_streams :as cst)
-(import exp.ml.llm_pretrain_4gpu :as pt)
-(import exp.ml.fsdp2_8gpu :as f2)
-(import exp.ml.elastic_ft_8gpu :as eft)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_streams :as cst)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.fsdp2_8gpu :as f2)
+(import ml.elastic_ft_8gpu :as eft)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

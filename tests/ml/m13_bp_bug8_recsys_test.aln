@@ -22,9 +22,9 @@
 ;;; scalar (-mno-avx512f -mno-avx2), clang -march=native when present, and with ASan+UBSan (portable and
 ;;; -march=native) when a compiler can (ALIEN_ML_SAN_CC overrides the probe). Missing tools print "[SKIP] <check>: <tool> not found".
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool

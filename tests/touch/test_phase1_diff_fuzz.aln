@@ -2,11 +2,11 @@
 ;;; corpus format and build/run commands. Only the shell reads or prints files.
 ;;; Cases 520 and above replay under AM_PROFILE_UI_V1, all earlier ones under LEGACY_V1.
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.layout :as lay)
-(import exp.touch.reconcile :as rec)
-(import exp.touch.codec :as cod)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as lay)
+(import touch.reconcile :as rec)
+(import touch.codec :as cod)
 (import result :as res)
 
 ;; Decode one signed fixture word, rejecting truncated input.

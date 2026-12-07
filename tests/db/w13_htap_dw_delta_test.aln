@@ -1,23 +1,23 @@
 ;;; tests/db/w13_htap_dw_delta_test.aln -- Wave 13-4 End-to-End HTAP DwDeltaTable Bridge Tests
 ;;; Verifies:
 ;;;   1. Exact analytical parity (COUNT, SUM, AVG, MIN, MAX, GROUP BY on DwStrDict & i64 columns)
-;;;      between live HtapDeltaSession -> exp.dw.aql / DwPlan vs fresh full rebuild across:
+;;;      between live HtapDeltaSession -> dw.aql / DwPlan vs fresh full rebuild across:
 ;;;      inserts, upserts (base & delta), deletes (base & delta & full-stripe), delete+reinsert,
 ;;;      insert+delete, multi-stripe accumulation, explicit compaction, and auto-compaction.
 ;;;   2. Strict monotonic (tx-id, lsn) fencing and fail-closed schema/PK/DDL validation.
-;;;   3. Real ADBW WAL replay via exp.db.wal/wal-replay: full replay, torn-tail clean prefix
+;;;   3. Real ADBW WAL replay via db.wal/wal-replay: full replay, torn-tail clean prefix
 ;;;      recovery, mid-frame corruption fail-closed rejection, epoch mismatch, and stale replay.
 
 (import result :as r)
-(import exp.db.types :as dt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.db.dw_htap_delta :as hd)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.plan :as p)
-(import exp.dw.db_bridge :as dwb)
-(import exp.dw.aql :as da)
+(import db.types :as dt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.dw_htap_delta :as hd)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.db_bridge :as dwb)
+(import dw.aql :as da)
 
 ;; Assert a boolean invariant with a case-specific diagnostic.
 (def- check ((ok bool) (label str)) -> bool
@@ -69,7 +69,7 @@
   (da/dwaqlresult-rows (dw-ok (da/dw-aql-query (s/dw-default-config) (put (map) "orders" tbl) sql))))
 
 ;; Verify full analytical parity (global agg, GROUP BY region StrDict, GROUP BY part, filtered agg)
-;; against BOTH htap-delta-rebuild-baseline AND exp.dw.db_bridge/dw-db-ingest-snap.
+;; against BOTH htap-delta-rebuild-baseline AND dw.db_bridge/dw-db-ingest-snap.
 (def- assert-parity ((sess hd/HtapDeltaSession) (label str)) -> bool
   (let* ((snap (hd/htap-delta-snap sess))
          (sc (orders-schema))
@@ -223,7 +223,7 @@
          (check (fx= (hd/htap-delta-watermark s1) 100) "failed batches must not mutate watermark")
          (assert-parity s1 "state intact after rejected batches"))))
 
-;; Pure adapter bridging exp.db.wal/wal-replay into htap-delta-apply-wal.
+;; Pure adapter bridging db.wal/wal-replay into htap-delta-apply-wal.
 (def- wal-replay-adapter ((base st/DbSnap) (epoch i64) (bytes str))
     -> (r/Result (tuple st/DbSnap i64 i64 bool) dt/DbErr)
   (match (wal/wal-replay base epoch bytes)

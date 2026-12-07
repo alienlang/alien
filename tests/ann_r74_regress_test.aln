@@ -1,0 +1,320 @@
+;;; tests/ann_r74_regress_test.aln -- R74 regressions: binary64-sound exact L2 certificate (far queries and
+;;; f64 ties), PQ codes-only centroid range, binary64-sound PQ/IVF-PQ nearest-centroid certificates (far points),
+;;; faithful AHN1 slab restoration, and stamp-based duplicate-edge checks.
+(import result :as res)
+(import ann :as ann)
+(import ann_hnsw :as h)
+
+;; Deterministic 60-bit PRNG step.
+(def- rng-step ((s i64)) -> (pair i64 i64)
+  (let* ((s1 (fxand (fx+ s 704602925438635313) 1152921504606846975))
+         (z1 (fxand (fx* (fxxor s1 (fxshr s1 30)) 692096980949156205) 1152921504606846975))
+         (z2 (fxand (fx* (fxxor z1 (fxshr z1 27)) 965449036638838211) 1152921504606846975)))
+    (cons s1 (fxand (fxxor z2 (fxshr z2 31)) 1152921504606846975))))
+
+;; Uniform double in [-1, 1) from 52 PRNG bits.
+(def- uni ((s i64)) -> (pair i64 f64)
+  (let ((st (rng-step s)))
+    (cons (car st) (f64- (f64* 2.0 (f64/ (f64 (fxand (cdr st) 4503599627370495)) 4503599627370496.0)) 1.0))))
+
+;; Fills off + sig * u, optionally quantized to lv levels per unit (exact ties when lv > 0).
+(def- fill! ((i i64) (n i64) (s i64) (off f64) (sig f64) (lv i64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (if (fx>= i n)
+    (cons s out)
+    (let* ((u (uni s))
+           (x (if (fx> lv 0) (f64/ (f64 (f64->int (f64* (cdr u) (f64 lv)))) (f64 lv)) (cdr u))))
+      (fill! (fx+ i 1) n (car u) off sig lv (f32-vec-set out i (f64+ off (f64* sig x)))))))
+
+;; Aborts the suite with a labeled failure.
+(def- check! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "ANN R74 FAILED: " msg))))
+
+;; Reference distance with the documented exact metric definitions (raw rows, binary64).
+(def- ref-dist ((mc i64) (q f32-vec) (qo i64) (data f32-vec) (r i64) (d i64)) -> f64
+  (cond
+    ((fx= mc 0) (h/ann-exact-l2-at q qo data (fx* r d) 0 d 0.0))
+    ((fx= mc 1)
+     (let ((qn2 (h/ann-row-norm2-f64 q qo d))
+           (vn2 (h/ann-row-norm2-f64 data (fx* r d) d)))
+       (if (or (not (f64> qn2 0.0)) (not (f64> vn2 0.0)))
+         1.0
+         (let* ((dot (h/ann-exact-dot-at q qo data (fx* r d) 0 d 0.0))
+                (den (f64* (f64sqrt qn2) (f64sqrt vn2)))
+                (cs (if (f64> den 0.0) (f64/ dot den) 0.0))
+                (c (cond ((f64> cs 1.0) 1.0) ((f64< cs -1.0) -1.0) (t cs))))
+           (f64- 1.0 c)))))
+    (t (f64- 0.0 (h/ann-exact-dot-at q qo data (fx* r d) 0 d 0.0)))))
+
+;; Brute-force scan of every row for one query.
+(def- ref-scan ((mc i64) (data f32-vec) (q f32-vec) (qo i64) (i i64) (n i64) (d i64)
+                (acc (list ann/AnnHit))) -> (list ann/AnnHit)
+  (if (fx>= i n)
+    acc
+    (ref-scan mc data q qo (fx+ i 1) n d (cons (ann/make-annhit i (ref-dist mc q qo data i d)) acc))))
+
+;; True iff the first k hits agree in id and distance bits.
+(def- same-hits? ((a (vec ann/AnnHit)) (b (vec ann/AnnHit)) (i i64) (k i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((not (= (ann/annhit-id (vec-ref a i)) (ann/annhit-id (vec-ref b i)))) nil)
+    ((not (f64= (ann/annhit-dist (vec-ref a i)) (ann/annhit-dist (vec-ref b i)))) nil)
+    (t (same-hits? a b (fx+ i 1) k))))
+
+;; Counts batch queries whose canonical top-k differs from the brute-force reference.
+(def- count-bad ((mc i64) (data f32-vec) (qs f32-vec) (got (vec (vec ann/AnnHit))) (i i64) (nq i64)
+                 (n i64) (d i64) (k i64) (bad i64)) -> i64
+  (if (fx>= i nq)
+    bad
+    (let* ((ref (h/ann-sort-hits (ref-scan mc data qs (fx* i d) 0 n d nil)))
+           (kk (if (fx< k n) k n))
+           (ok (and (fx= (len (vec-ref got i)) kk) (same-hits? (vec-ref got i) ref 0 kk))))
+      (count-bad mc data qs got (fx+ i 1) nq n d k (if ok bad (fx+ bad 1))))))
+
+;; Runs one exact top-k batch for metric code mc.
+(def- exact-batch ((mc i64) (data f32-vec) (d i64) (qs f32-vec) (k i64)) -> (res/Result (vec (vec ann/AnnHit)) str)
+  (cond
+    ((fx= mc 0) (ann/ann-exact-topk-batch data d qs k 'l2 (ann/default-ann-limits)))
+    ((fx= mc 1) (ann/ann-exact-topk-batch data d qs k 'cosine (ann/default-ann-limits)))
+    (t (ann/ann-exact-topk-batch data d qs k 'dot (ann/default-ann-limits)))))
+
+;; y_j = 1 - j * 2^-24 stored at id g-1-j, mirrored negatives at ids g..2g-1 (not offset-dominated).
+(def- fill-ties! ((i i64) (g i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i g)
+    out
+    (let* ((j (fx- (fx- g 1) i))
+           (y (f64- 1.0 (f64* (f64 j) 5.960464477539063e-8))))
+      (fill-ties! (fx+ i 1) g (f32-vec-set (f32-vec-set out i y) (fx+ i g) (f64- 0.0 y))))))
+
+;; Far queries 2^40 + t * 2^17: up to 1025 rows tie in binary64 distance, so the certificate must not
+;; drop a lower-id tied row that was not a candidate (118/160 cases did before R74).
+(def- far-query-ties ((data f32-vec) (n i64) (t i64) (ks (list i64)) (all-ks (list i64)) (bad i64)) -> i64
+  (cond
+    ((fx>= t 12) bad)
+    ((null ks) (far-query-ties data n (fx+ t 1) all-ks all-ks bad))
+    (t
+     (let* ((q (f32-vec-set (f32-vec-make 1 0.0) 0 (f64+ 1099511627776.0 (f64* (f64 t) 131072.0))))
+            (got (match (exact-batch 0 data 1 q (car ks)) ((res/Ok v) v) ((res/Err e) (error e)))))
+       (far-query-ties data n t (cdr ks) all-ks (count-bad 0 data q got 0 1 n 1 (car ks) bad))))))
+
+;; One randomized exact top-k configuration: metric, dimension, scale, offset, query distance, ties.
+(def- fuzz-trial ((s i64)) -> (pair i64 i64)
+  (let* ((r1 (rng-step s)) (z (cdr r1))
+         (d (vec-ref (vec 1 2 3 5 8 17) (fxmod z 6)))
+         (n (fx+ 65 (fxmod (fxshr z 3) 300)))
+         (mc (fxmod (fxshr z 13) 3))
+         (k (fx+ 1 (fxmod (fxshr z 15) 60)))
+         (lv (vec-ref (vec 0 0 4 16 256) (fxmod (fxshr z 22) 5)))
+         (off (vec-ref (vec 0.0 0.0 10.0 1000.0 1.0e6) (fxmod (fxshr z 25) 5)))
+         (sig (vec-ref (vec 1.0 1.0e-3 1.0e3 1.0e-20 1.0e15) (fxmod (fxshr z 28) 5)))
+         (qd (vec-ref (vec 1.0 1.0e3 1.0e6 1.0e9 1.0e12 1.0e15) (fxmod (fxshr z 31) 6)))
+         (dp (fill! 0 (fx* n d) (car r1) off sig lv (f32-vec-make (fx* n d) 0.0)))
+         (qp (fill! 0 (fx* 4 d) (car dp) off (f64* sig qd) lv (f32-vec-make (fx* 4 d) 0.0))))
+    (match (exact-batch mc (cdr dp) d (cdr qp) k)
+      ((res/Err e) (error e))
+      ((res/Ok bs) (cons (car qp) (count-bad mc (cdr dp) (cdr qp) bs 0 4 n d k 0))))))
+
+;; Runs randomized trials and sums mismatching queries.
+(def- fuzz-loop ((i i64) (n i64) (s i64) (bad i64)) -> i64
+  (if (fx>= i n) bad (let ((r (fuzz-trial s))) (fuzz-loop (fx+ i 1) n (car r) (fx+ bad (cdr r))))))
+
+;; Exact top-k must equal the brute-force canonical (dist asc, id asc) answer, even for far queries.
+(def- test-exact-certificate () -> i64
+  (let* ((g 2600) (n (fx* 2 g))
+         (data (fill-ties! 0 g (f32-vec-make n 0.0)))
+         (bad-ties (far-query-ties data n 0 (list 500 800 1000) (list 500 800 1000) 0))
+         (bad-fuzz (fuzz-loop 0 400 20261206 0)))
+    (check! (fx= bad-ties 0) (cat "far-query f64 ties: " (str bad-ties) " of 36 queries differ from brute force"))
+    (check! (fx= bad-fuzz 0) (cat "randomized exact top-k: " (str bad-fuzz) " of 1600 queries differ"))
+    2))
+
+;; Codes-only PQ must reject centroid lanes whose ADC distances overflow (search silently dropped those rows).
+(def- test-pq-centroid-range () -> i64
+  (let* ((lim (ann/default-ann-limits))
+         (codes (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 2 1) 3 1))
+         (huge (ann/pq-from-codes 4 2 1 2 (f64-vec-from-list (list 1.0e200 1.0e200 0.0 0.0)) codes lim))
+         (over (ann/pq-from-codes 4 2 1 2 (f64-vec-from-list (list 3.402823466385289e38 0.0 0.0 0.0)) codes lim))
+         (edge (ann/pq-from-codes 4 2 1 2
+                 (f64-vec-from-list (list 3.4028234663852886e38 -3.4028234663852886e38 0.0 0.0)) codes lim)))
+    (check! (match huge ((res/Err e) (equal e "pq: centroid entry outside f32 range")) ((res/Ok _) nil))
+            "1e200 centroid accepted")
+    (check! (match over ((res/Err _) t) ((res/Ok _) nil)) "centroid just past the f32 range accepted")
+    (match edge
+      ((res/Err e) (check! nil (cat "f32-max centroid rejected: " e)))
+      ((res/Ok p)
+       (let* ((q (f32-vec-set (f32-vec-set (f32-vec-make 2 0.0) 0 -3.4028234663852886e38) 1 3.4028234663852886e38))
+              (hits (match (ann/pq-search p q 4 0) ((res/Ok v) v) ((res/Err e) (error e))))
+              (bh (match (ann/pq-search-batch p (f32-vec-make 4 0.0) 4 0) ((res/Ok v) v) ((res/Err e) (error e)))))
+         (check! (and (fx= (len hits) 4) (h/ann-finite? (ann/annhit-dist (vec-ref hits 3))))
+                 "f32-range PQ search must return all 4 rows with finite ADC distances")
+         (check! (and (fx= (len (vec-ref bh 0)) 4) (fx= (len (vec-ref bh 1)) 4)) "batch PQ search lost rows"))))
+    3))
+
+;; Training prototype p (0..31) on coordinate j: 12 tight f32 values 0.984975 + p * 49 * 2^-24 on coordinate 0 (one
+;; binary64 distance class for far points near 2^48), 20 spread values in [-1, 0.5], small values elsewhere.
+(def- pq-proto ((p i64) (j i64)) -> f64
+  (cond
+    ((fx> j 0) (f64* 0.001 (f64 (fxmod (fx+ (fx* p 7) (fx* j 13)) 17))))
+    ((fx< p 12) (f64+ 0.984975 (f64* (f64 p) 2.9206275939941406e-6)))
+    (t (f64+ -1.0 (f64* (f64 (fx- p 12)) 0.075)))))
+
+;; Rows 0..4095 cycle through the prototypes (the training sample); row 4096, never sampled, is the far point x0 * e0.
+(def- far-data! ((i i64) (d i64) (x0 f64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i (fx* 4097 d))
+    out
+    (let ((r (fx/ i d)) (j (fxmod i d)))
+      (far-data! (fx+ i 1) d x0
+        (f32-vec-set out i (cond ((fx< r 4096) (pq-proto (fxmod r 32) j)) ((fx= j 0) x0) (t 0.0)))))))
+
+;; Library-order binary64 squared distance from residual q - c0 (c0 = 0 for direct points) to centroid row co.
+(def- cent-d2 ((q f32-vec) (qo i64) (c0 f64-vec) (c f64-vec) (co i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d)
+    acc
+    (let ((df (f64- (f64- (f32-vec-ref q (fx+ qo j)) (f64-vec-ref c0 j)) (f64-vec-ref c (fx+ co j)))))
+      (cent-d2 q qo c0 c co (fx+ j 1) d (f64+ acc (f64* df df))))))
+
+;; Canonical exact nearest centroid: smallest binary64 distance, lowest id on ties.
+(def- cent-argmin ((q f32-vec) (qo i64) (c0 f64-vec) (c f64-vec) (k i64) (d i64) (j i64) (bi i64) (bd f64)) -> i64
+  (if (fx>= j k)
+    bi
+    (let* ((dd (cent-d2 q qo c0 c (fx* j d) 0 d 0.0))
+           (better (f64< dd bd)))
+      (cent-argmin q qo c0 c k d (fx+ j 1) (if better j bi) (if better dd bd)))))
+
+;; (assigned . canonical) for the far row: kind 0 = pq-build code, 1 = IVF coarse list, 2 = IVF residual code.
+(def- far-pair ((kind i64) (d i64) (x0 f64) (seed i64)) -> (pair i64 i64)
+  (let ((data (far-data! 0 d x0 (f32-vec-make (fx* 4097 d) 0.0)))
+        (qo (fx* 4096 d))
+        (z (f64-vec-make d 0.0)))
+    (cond
+      ((fx= kind 0)
+       (match (ann/pq-build data d (ann/pq-config 1 32 1 seed))
+         ((res/Err e) (error e))
+         ((res/Ok p)
+          (cons (u8-vec-ref (ann/pqindex-codes p) 4096)
+                (cent-argmin data qo z (ann/pqindex-centroids p) 32 d 0 0 1.0e308)))))
+      ((fx= kind 1)
+       (match (ann/ivfpq-build data d (ann/ivfpq-config 32 1 16 1 1 seed))
+         ((res/Err e) (error e))
+         ((res/Ok x)
+          (cons (i32-vec-ref (ann/ivfpqindex-vec-list x) 4096)
+                (cent-argmin data qo z (ann/ivfpqindex-coarse-cents x) 32 d 0 0 1.0e308)))))
+      (t
+       (match (ann/ivfpq-build data d (ann/ivfpq-config 1 1 32 1 1 seed))
+         ((res/Err e) (error e))
+         ((res/Ok x)
+          (let ((c0 (ann/ivfpqindex-coarse-cents x)))
+            (cons (u8-vec-ref (ann/ivfpqindex-list-codes x) (i32-vec-ref (ann/ivfpqindex-vec-pos x) 4096))
+                  (cent-argmin data qo c0 (ann/ivfpqindex-pq-cents x) 32 d 0 0 1.0e308)))))))))
+
+;; Counts seeds in [s, s1) whose far-row assignment differs from the canonical exact nearest centroid.
+(def- far-bad ((kind i64) (d i64) (x0 f64) (s i64) (s1 i64) (bad i64)) -> i64
+  (if (fx>= s s1)
+    bad
+    (let ((pr (far-pair kind d x0 s)))
+      (far-bad kind d x0 (fx+ s 1) s1 (if (fx= (car pr) (cdr pr)) bad (fx+ bad 1))))))
+
+;; Far points (|x|^2 near 2^96, under the 1e30 fallback) put 12 centroids in one binary64 distance class while the
+;; AVX2 top-8 can miss the lowest id; the nearest-centroid certificate must budget binary64 rounding (31 of 67 were wrong).
+(def- test-pq-far-points () -> i64
+  (let ((p1 (far-bad 0 1 281474976710656.0 1 14 0))
+        (p1b (far-bad 0 1 562949953421312.0 5 14 0))
+        (p2 (far-bad 0 2 281474976710656.0 5 14 0))
+        (p16 (far-bad 0 16 281474976710656.0 5 11 0))
+        (p64 (far-bad 0 64 281474976710656.0 5 11 0))
+        (ic (far-bad 1 1 281474976710656.0 1 14 0))
+        (ir (far-bad 2 1 281475010265088.0 1 12 0)))
+    (check! (fx= p1 0) (cat "pq-build 1-D far point 2^48: " (str p1) " of 13 codes differ from the exact f64 argmin"))
+    (check! (fx= p1b 0) (cat "pq-build 1-D far point 2^49: " (str p1b) " of 9 codes differ from the exact f64 argmin"))
+    (check! (fx= p2 0) (cat "pq-build 2-D far point: " (str p2) " of 9 codes differ from the exact f64 argmin"))
+    (check! (fx= p16 0) (cat "pq-build 16-D far point: " (str p16) " of 6 codes differ from the exact f64 argmin"))
+    (check! (fx= p64 0) (cat "pq-build 64-D far point: " (str p64) " of 6 codes differ from the exact f64 argmin"))
+    (check! (fx= ic 0) (cat "ivfpq-build far coarse lists: " (str ic) " of 13 differ from the exact f64 argmin"))
+    (check! (fx= ir 0) (cat "ivfpq-build far residual codes: " (str ir) " of 11 differ from the exact f64 argmin"))
+    7))
+
+;; Counts slab lanes whose bits differ.
+(def- slab-diff ((a f32-vec) (b f32-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (f32-vec-len a))
+    acc
+    (slab-diff a b (fx+ i 1)
+      (if (fx= (bytes-u32-at (bytes-from-tvec a i 1) 0) (bytes-u32-at (bytes-from-tvec b i 1) 0)) acc (fx+ acc 1)))))
+
+;; Counts batch queries whose hits differ between two indexes.
+(def- batch-diff ((a (vec (vec ann/AnnHit))) (b (vec (vec ann/AnnHit))) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len a))
+    acc
+    (let ((x (vec-ref a i)) (y (vec-ref b i)))
+      (batch-diff a b (fx+ i 1) (if (and (fx= (len x) (len y)) (same-hits? x y 0 (len x))) acc (fx+ acc 1))))))
+
+;; Builds, encodes and decodes one index, requiring the decoded slab and searches to be identical.
+(def- round-trip ((tag str) (idx ann/HnswIndex) (qs f32-vec)) -> bool
+  (let* ((dec (match (ann/hnsw-decode (match (ann/hnsw-encode idx) ((res/Ok b) b) ((res/Err e) (error e)))
+                       (ann/default-ann-limits))
+                ((res/Ok x) x) ((res/Err e) (error e))))
+         (sd (slab-diff (ann/hnswindex-slab idx) (ann/hnswindex-slab dec) 0 0))
+         (r1 (match (ann/hnsw-search-batch idx qs 10 10) ((res/Ok x) x) ((res/Err e) (error e))))
+         (r2 (match (ann/hnsw-search-batch dec qs 10 10) ((res/Ok x) x) ((res/Err e) (error e))))
+         (qd (batch-diff r1 r2 0 0)))
+    (check! (and (fx= sd 0) (fx= qd 0))
+            (cat tag ": decoded slab lanes differ=" (str sd) ", searches differ=" (str qd)))))
+
+;; Centered cosine (rounded unit rows) and centered L2 with a non-dyadic sample mean (n < 64) must round-trip exactly.
+(def- test-decode-fidelity () -> i64
+  (let* ((d 4) (n 1200)
+         (cd (fill! 0 (fx* n d) 21 10.0 1.0 0 (f32-vec-make (fx* n d) 0.0)))
+         (cq (fill! 0 (fx* 200 d) (car cd) 10.0 1.0 0 (f32-vec-make (fx* 200 d) 0.0)))
+         (cos-idx (match (ann/hnsw-build (cdr cd) d (ann/hnsw-config 'cosine 4 16 16 42))
+                    ((res/Ok x) x) ((res/Err e) (error e))))
+         (ld (fill! 0 (fx* 50 d) 37 1000.0 0.05 0 (f32-vec-make (fx* 50 d) 0.0)))
+         (lq (fill! 0 (fx* 100 d) 41 1000.0 0.05 0 (f32-vec-make (fx* 100 d) 0.0)))
+         (l2-idx (match (ann/hnsw-build (cdr ld) d (ann/hnsw-config 'l2 4 16 16 42)) ((res/Ok x) x) ((res/Err e) (error e)))))
+    (round-trip "centered cosine" cos-idx (cdr cq))
+    (round-trip "centered L2" l2-idx (cdr lq))
+    2))
+
+;; Pushes a list of u32 words.
+(def- push-u32s! ((sb !strbuf) (ws (list i64))) -> !strbuf
+  (if (null ws) sb (push-u32s! (strbuf-push-u32! sb (car ws)) (cdr ws))))
+
+;; Builds a sealed AHN1 v2 blob for 3 one-dimensional L2 nodes with M = 2 and the given graph words.
+(def- tiny-blob ((lvls (list i64)) (uoff (list i64)) (us i64) (maxl i64) (graph (list i64))) -> str
+  (let* (((sb !strbuf) (strbuf-new 512))
+         ((s1 !strbuf) (push-u32s! sb (list 827213889 2 0 3 1 2 8 8 0 0 us 1 (fx+ maxl 1) 0 0)))
+         ((s2 !strbuf) (strbuf-push-f64! s1 1.0))
+         ((s3 !strbuf) (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! s2 0.0) 1.0) 2.0))
+         ((s4 !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! s3 0.0) 1.0) 4.0))
+         ((s5 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s4 0) 0) 0))
+         ((s6 !strbuf) (push-u32s! (push-u32s! (push-u32s! s5 lvls) uoff) graph))
+         (body (strbuf-to-str s6)))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body)
+                     (bytes-crc32c body 0 (len body))))))
+
+;; True iff the crafted blob decodes.
+(def- tiny-ok? ((graph (list i64))) -> bool
+  (match (ann/hnsw-decode (tiny-blob (list 1 1 0) (list 0 1 4294967295) 2 1 graph) (ann/default-ann-limits))
+    ((res/Ok _) t)
+    ((res/Err _) nil)))
+
+;; The linear stamp check must still reject duplicates per block while allowing one neighbor on two layers.
+(def- test-duplicate-edges () -> i64
+  (let* ((l0 (list 2 1 2 0 0  2 0 2 0 0  2 0 1 0 0))
+         (good (append l0 (list 1 1 0  1 0 0)))
+         (dup0 (append (list 2 1 1 0 0  2 0 2 0 0  2 0 1 0 0) (list 1 1 0  1 0 0)))
+         (dup1 (append l0 (list 2 1 1  1 0 0)))
+         (lvl1 (append l0 (list 1 2 0  1 0 0)))
+         (pad1 (append l0 (list 1 1 1  1 0 0))))
+    (check! (tiny-ok? good) "valid blob with a neighbor on two layers rejected")
+    (check! (not (tiny-ok? dup0)) "duplicate layer-0 neighbor accepted")
+    (check! (not (tiny-ok? dup1)) "duplicate upper-layer neighbor accepted")
+    (check! (not (tiny-ok? lvl1)) "upper-layer neighbor below its level accepted")
+    (check! (not (tiny-ok? pad1)) "non-zero upper-layer padding accepted")
+    5))
+
+;; Runs every R74 regression and emits one marker.
+(def main () -> str
+  (let* ((a (test-exact-certificate))
+         (b (test-pq-centroid-range))
+         (f (test-pq-far-points))
+         (c (test-decode-fidelity))
+         (d (test-duplicate-edges)))
+    (cat "ANN_R74_OK checks=" (str (fx+ (fx+ (fx+ a b) f) (fx+ c d))) " ALL_TESTS_PASSED")))

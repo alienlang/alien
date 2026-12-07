@@ -1,0 +1,16 @@
+;;; Seed-zero XXH32 and XXH64 for LZ4 and Zstandard frame integrity (not cryptographic), over the native range
+;;; hashes `bytes-xxh32`, `bytes-xxh64` and `bytes-xxh64-low` (untagged 4-lane stripe loops, no allocation).
+(module compress_xxh
+  (export xxh32 xxh32-range xxh64 xxh64-low)
+
+  ;; Hashes a caller-checked slice for frame and block checksums without allocating a substring.
+  (def xxh32-range ((s str) (p i64) (end i64)) -> i64 (bytes-xxh32 s p end 0))
+
+  ;; Exposes the unsigned seed-zero XXH32 value.
+  (def xxh32 ((s str)) -> i64 (bytes-xxh32 s 0 (len s) 0))
+
+  ;; Returns the unsigned seed-zero hash as an exact integer.
+  (def xxh64 ((s str)) -> int (bytes-xxh64 s 0 (len s) 0))
+
+  ;; Returns only the low word, as required by the Zstandard frame checksum.
+  (def xxh64-low ((s str)) -> i64 (bytes-xxh64-low s 0 (len s) 0)))

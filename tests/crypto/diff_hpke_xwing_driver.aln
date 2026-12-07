@@ -1,9 +1,9 @@
-;;; Pure RPC driver for tests/crypto/diff_hpke_xwing.py: exposes exp.crypto_hpke (RFC 9180 Base / PSK / Auth /
+;;; Pure RPC driver for tests/crypto/diff_hpke_xwing.py: exposes crypto_hpke (RFC 9180 Base / PSK / Auth /
 ;;; AuthPSK over DHKEM(X25519) and X-Wing 0x647A, AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305, Export) to the
 ;;; independent Python + OpenSSL oracle. Built once with --strict-types --caps none and called as
 ;;; `<bin> --call rpc --arg "<op> <hex fields...>"`; "-" stands for an empty field and "," separates list items.
-(import exp.crypto :as c)
-(import exp.crypto_hpke :as h)
+(import crypto :as c)
+(import crypto_hpke :as h)
 (import result :as r)
 
 ;; Collect space-separated words of s from position i (newest first).

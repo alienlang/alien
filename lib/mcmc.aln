@@ -1,0 +1,51 @@
+;;; Pure deterministic chains and scalar convergence diagnostics.
+(module mcmc
+  (import mcmc_sampler :as s)
+  (import mcmc_diagnostics :as d)
+  (import prob_limits :as p)
+  (import result :as r)
+  (export HmcOptions MhOptions McmcChain mcmc-hmc-options mcmc-mh-options mcmcchain-draws
+    mcmcchain-accepted mcmcchain-divergent mcmcchain-step-size mcmc-hmc mcmc-hmc-par mcmc-hmc-serial
+    mcmc-mh mcmc-rhat mcmc-ess)
+  (type HmcOptions s/HmcOptions)
+  (type MhOptions s/MhOptions)
+  (type McmcChain s/McmcChain)
+  (type Target (fn (f64-vec) (pair f64 f64-vec)))
+
+  ;; Configures a fixed leapfrog trajectory length with optional warmup-only step-size adaptation.
+  (def mcmc-hmc-options ((warmup i64) (draws i64) (step f64) (leaps i64) (adapt bool)) -> HmcOptions
+    (s/make-HmcOptions warmup draws step leaps adapt))
+  ;; Configures a symmetric isotropic Gaussian random walk.
+  (def mcmc-mh-options ((warmup i64) (draws i64) (scale f64)) -> MhOptions
+    (s/make-MhOptions warmup draws scale))
+  ;; Returns retained draws, flattened in draw/coordinate order.
+  (def mcmcchain-draws ((x McmcChain)) -> f64-vec (s/mcmcchain-draws x))
+  ;; Returns the number of accepted draws after warmup.
+  (def mcmcchain-accepted ((x McmcChain)) -> i64 (s/mcmcchain-accepted x))
+  ;; Returns the number of post-warmup proposals discarded for nonfinite dynamics or invalid callback output.
+  (def mcmcchain-divergent ((x McmcChain)) -> i64 (s/mcmcchain-divergent x))
+  ;; Returns the fixed post-warmup step size or proposal standard deviation.
+  (def mcmcchain-step-size ((x McmcChain)) -> f64 (s/mcmcchain-step-size x))
+
+  ;; Draws one identity-mass Hamiltonian chain using a pure log-density and gradient callback.
+  (def mcmc-hmc ((fn Target) (start f64-vec) (opts HmcOptions) (seed i64) (chain-id i64) (l p/ProbLimits)) -> (r/Result McmcChain str)
+    (s/hmc fn start opts seed chain-id l))
+
+  ;; Runs independent chains using pmap-vec, deriving seeds from the chain index before scheduling.
+  (def mcmc-hmc-par ((fn Target) (starts (vec f64-vec)) (opts HmcOptions) (seed i64) (l p/ProbLimits)) -> (r/Result (vec McmcChain) str)
+    (s/hmc-chains fn starts opts seed l t))
+
+  ;; Runs the identical batch and seed schedule without the worker pool.
+  (def mcmc-hmc-serial ((fn Target) (starts (vec f64-vec)) (opts HmcOptions) (seed i64) (l p/ProbLimits)) -> (r/Result (vec McmcChain) str)
+    (s/hmc-chains fn starts opts seed l nil))
+
+  ;; Draws one gradient-free random-walk Metropolis-Hastings chain.
+  (def mcmc-mh ((fn (fn (f64-vec) f64)) (start f64-vec) (opts MhOptions) (seed i64) (l p/ProbLimits)) -> (r/Result McmcChain str)
+    (s/mh fn start opts seed l))
+
+  ;; Reports the larger of rank-normalized and folded split R-hat.
+  ;; Pooled constant draws return Err; distinct constant split chains return Ok with positive infinity.
+  (def mcmc-rhat ((chains (vec f64-vec)) (l p/ProbLimits)) -> (r/Result f64 str) (d/rhat chains l))
+
+  ;; Reports split-chain raw scalar ESS with Geyer's initial positive and monotone sequences.
+  (def mcmc-ess ((chains (vec f64-vec)) (l p/ProbLimits)) -> (r/Result f64 str) (d/ess chains l)))

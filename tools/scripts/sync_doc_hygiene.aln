@@ -12,10 +12,10 @@
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-parse-extra-tokens
           sdh-ci-contains sdh-has-local-home-leak-p sdh-has-local-users-leak-p
           sdh-step-bench-line)
-  (import exp.str :as s)
-  (import exp.sh :as sh)
-  (import exp.fs_safe :as fs)
-  (import exp.path :as path)
+  (import str :as s)
+  (import sh :as sh)
+  (import fs_safe :as fs)
+  (import path :as path)
 
   ;; ===========================================================================
   ;; Pure Core: Case-Insensitive & Byte-Level Scanning Helpers
@@ -481,7 +481,7 @@
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'verify/acr/' (missing 'bench/' prefix)") e3)
                    e3))
              (e5 (if (sdh-has-bounded-substr-loop line "lib/exp/mobile/" 0)
-                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'lib/exp/mobile/' (use 'lib/exp/touch/')") e4)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'lib/exp/mobile/' (use 'lib/touch/')") e4)
                    e4))
              (e6 (if (sdh-has-bounded-substr-loop line "bench/mobile/" 0)
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'bench/mobile/' (use 'bench/touch/')") e5)
@@ -496,7 +496,7 @@
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'ext/mobile/' (use 'ext/touch/')") e8)
                    e8)))
         (if (sdh-ci-contains line "exp-mobile.md")
-          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'EXP-MOBILE.md' (use 'EXP-TOUCH.md')") e9)
+          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'EXP-MOBILE.md' (use 'TOUCH.md')") e9)
           e9))))
 
   ;; Scans line[i..n) to check whether every byte is a Markdown table separator char (| - : space tab CR) with at least one | and -.

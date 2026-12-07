@@ -6,21 +6,21 @@
 ;;;   ALIEN_ML_CR5_CUDA=1 /tmp/cr5-w4-recsys --call main
 ;;; ALIEN_ML_RT_BIN may select a prebuilt daemon. Otherwise build in a private temporary directory.
 
-(import exp.ml.autograd :as ag)
-(import exp.ml.cuda_fuse_recsys :as cr)
-(import exp.ml.fuse :as fu)
-(import exp.ml.graph :as gr)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.nn :as nn)
-(import exp.ml.ops :as ops)
-(import exp.ml.philox :as ph)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.autograd :as ag)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.fuse :as fu)
+(import ml.graph :as gr)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.nn :as nn)
+(import ml.ops :as ops)
+(import ml.philox :as ph)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
 
 ;; Two same-shaped feeds exercise changed input values without recompiling the graph.
 (struct Case

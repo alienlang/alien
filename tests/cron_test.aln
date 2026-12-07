@@ -1,0 +1,303 @@
+;;; tests/cron_test.aln -- Conformance, error and forged-value suite for cron (Vixie/Quartz cron + RFC 5545 RRULE)
+;;; Runs under `--strict-types --caps none` across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
+
+(import cron :as c)
+(import result :as res)
+
+;; Prepends label to fails unless ok.
+(def- chk ((label str) (ok bool) (fails (list str))) -> (list str)
+  (if ok fails (cons label fails)))
+
+;; True when r is Ok holding exactly v.
+(def- (is? a) ((r (res/Result a str)) (v a)) -> bool
+  (match r
+    ((res/Ok x) (equal x v))
+    ((res/Err _) nil)))
+
+;; True when r is an Err whose message contains needle.
+(def- (err? a) ((r (res/Result a str)) (needle str)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err m) (fx>= (string-find m needle 0) 0))))
+
+;; Parses a 5-field expression, falling back to every-minute so later checks fail loudly instead of raising.
+(def- cp ((s str)) -> c/CronExpr
+  (match (c/cron-parse s)
+    ((res/Ok e) e)
+    ((res/Err _) (res/ok-val (c/cron-parse "0 0 1 1 *")))))
+
+;; Parses with options (6 fields when secs?, AND days when strict?).
+(def- cpo ((s str) (secs? bool) (strict? bool)) -> c/CronExpr
+  (match (c/cron-parse-opts s secs? strict?)
+    ((res/Ok e) e)
+    ((res/Err _) (res/ok-val (c/cron-parse "0 0 1 1 *")))))
+
+;; Parses an RRULE anchored at dts (an always-empty rule on failure).
+(def- rp ((s str) (dts i64)) -> c/RRule
+  (match (c/rrule-parse s dts)
+    ((res/Ok r) r)
+    ((res/Err _) (res/ok-val (c/rrule-parse "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30" 0)))))
+
+;; UTC civil time to Unix seconds (-1 on error).
+(def- ut ((y i64) (mo i64) (d i64) (h i64) (mi i64) (s i64)) -> i64
+  (match (c/cron-civil-to-unix y mo d h mi s)
+    ((res/Ok v) v)
+    ((res/Err _) -1)))
+
+;; Erases a static type so tests can splice raw schedule parts into forged vectors.
+(def- (cast a b) ((x a)) -> b
+  (let ((y (if (eq 0 1) 0 x))) y))
+
+;; Rewrites slot i of raw schedule part `part` in place, the way vec-set can on a genuine struct.
+(def- (poke a b) ((x a) (part i64) (i i64) (v b)) -> a
+  (let* (((outer (vec (vec b))) (cast x)) (p2 (vec-set (vec-ref outer part) i v))) (cast (vec-set outer part p2))))
+
+;; True when r is a Result at all (the call returned instead of raising).
+(def- (returned? a) ((r (res/Result a str))) -> bool (or (res/ok-p r) (res/err-p r)))
+
+;; Length of a listing result, or -1 for an error.
+(def- len-of ((r (res/Result (list i64) str))) -> i64
+  (match r
+    ((res/Ok xs) (len xs))
+    ((res/Err _) -1)))
+
+;; Repeats s 2^k times.
+(def- dbl ((s str) (k i64)) -> str
+  (if (fx= k 0) s (dbl (cat s s) (fx- k 1))))
+
+;; Civil arithmetic, macros, grammar and parse errors.
+(def- test-grammar ((fails (list str))) -> (list str)
+  (->> fails
+    (chk "civil epoch" (and (fx= (ut 1970 1 1 0 0 0) 0) (fx= (ut 9999 12 31 23 59 59) (c/cron-max-time))
+                            (fx= (ut 2104 2 29 0 0 0) 4233686400) (fx= (ut 2100 2 29 0 0 0) -1) (fx= (ut 2000 2 29 0 0 0) 951782400)))
+    (chk "civil inverse" (is? (c/cron-unix-to-civil 4233686400) (list 2104 2 29 0 0 0 5)))
+    (chk "macros" (and (is? (c/cron-next (cp "@yearly") 1704067200) 1735689600) (is? (c/cron-next (cp "@ANNUALLY") 1704067200) 1735689600)
+                       (is? (c/cron-next (cp "@weekly") 1704067200) 1704585600) (is? (c/cron-next (cp " @hourly ") 1704067200) 1704070800)
+                       (is? (c/cron-next (cp "@midnight") 1704067200) 1704153600) (is? (c/cron-next (cp "@monthly") 1704067200) 1706745600)
+                       (err? (c/cron-parse "@reboot") "unknown macro")))
+    (chk "names and sunday 0/7" (and (is? (c/cron-next (cp "0 0 * * 7") 1704067200) 1704585600)
+                                     (is? (c/cron-next (cp "0 0 * * sun") 1704067200) 1704585600)
+                                     (is? (c/cron-next (cp "0 0 1 FeB-mAr *") 1704067200) 1706745600)))
+    (chk "steps" (and (is? (c/cron-take (cp "*/20 * * * *") 1704067200 3) (list 1704068400 1704069600 1704070800))
+                      (is? (c/cron-take (cp "50/5 * * * *") 1704067200 3) (list 1704070200 1704070500 1704073800))
+                      (is? (c/cron-take (cp "10-20/5 * * * *") 1704067200 3) (list 1704067800 1704068100 1704068400))))
+    (chk "6 fields" (and (is? (c/cron-next (cpo "*/20 * * * * *" t nil) 1704067259) 1704067260) (c/cron-has-seconds? (cpo "* * * * * *" t nil))
+                         (not (c/cron-has-seconds? (cp "* * * * *")))))
+    (chk "bad fields" (and (err? (c/cron-parse "60 * * * *") "invalid") (err? (c/cron-parse "* 24 * * *") "invalid")
+                           (err? (c/cron-parse "* * 0 * *") "invalid") (err? (c/cron-parse "* * * 13 *") "invalid")
+                           (err? (c/cron-parse "* * * * 8") "invalid") (err? (c/cron-parse "5-1 * * * *") "invalid")
+                           (err? (c/cron-parse "*/0 * * * *") "invalid") (err? (c/cron-parse "*/61 * * * *") "invalid")
+                           (err? (c/cron-parse "1,,2 * * * *") "invalid") (err? (c/cron-parse "1, * * * *") "invalid")
+                           (err? (c/cron-parse "* * * *") "invalid") (err? (c/cron-parse "* * * * * *") "invalid")
+                           (err? (c/cron-parse "? * * * *") "invalid") (err? (c/cron-parse "* * 32W * *") "invalid")
+                           (err? (c/cron-parse "* * L-31 * *") "invalid") (err? (c/cron-parse "* * * * 5#6") "invalid")
+                           (err? (c/cron-parse "* * * * 5#0") "invalid") (err? (c/cron-parse "* * 5L * *") "invalid")
+                           (err? (c/cron-parse "* * * * JUL") "invalid") (err? (c/cron-parse "0001 * * * *") "invalid")
+                           (err? (c/cron-parse "") "invalid") (err? (c/cron-parse "* * * * MON-") "invalid")))
+    (chk "error text is clipped" (err? (c/cron-parse (cat (dbl "x" 7) " * * * *")) "xxxx..."))
+    (chk "weekday steps end at Saturday" (and (err? (c/cron-parse "0 0 * * */8") "invalid") (err? (c/cron-parse "0 0 * * 7/2") "invalid")
+                                              (is? (c/cron-take (cp "0 0 * * 1/2") 1704067200 4) (list 1704240000 1704412800 1704672000 1704844800))
+                                              (is? (c/cron-take (cp "0 0 * * 5-7/2") 1704067200 2) (list 1704412800 1704585600))
+                                              (is? (c/cron-take (cp "0 0 * * */7") 1704067200 2) (list 1704585600 1705190400))))
+    (chk "? only as a whole day field, L-1..L-30" (and (err? (c/cron-parse "0 0 1,? * 1") "invalid") (err? (c/cron-parse "0 0 ?,1 * 1") "invalid")
+                                                       (err? (c/cron-parse "0 0 * * ?,1") "invalid") (err? (c/cron-parse "0 0 L-0 * *") "invalid")
+                                                       (is? (c/cron-next (cp "0 0 ? * 1") 1704067200) 1704672000)
+                                                       (is? (c/cron-next (cp "0 0 L-1 2 *") 1704067200) 1709078400)))
+    (chk "strict AND flag" (and (not (c/cron-strict-and? (cp "* * * * *"))) (not (c/cron-strict-and? (cp "0 0 15 * *")))
+                                (c/cron-strict-and? (cpo "0 0 15 * *" nil t)) (c/cron-strict-and? (cpo "* * * * *" nil t))))))
+
+;; Calendar edge cases, Quartz extensions and DOM/DOW semantics.
+(def- test-calendar ((fails (list str))) -> (list str)
+  (->> fails
+    (chk "feb 29 across 2100" (and (is? (c/cron-next (cp "0 0 29 2 *") 3981398400) 4233686400)
+                                   (is? (c/cron-prev (cp "0 0 29 2 *") 4233686400) 3981312000)
+                                   (is? (c/cron-next (cp "0 0 29 2 *") 1709164800) 1835395200)))
+    (chk "impossible schedules" (and (err? (c/cron-next (cp "0 0 31 2 *") 0) "never") (err? (c/cron-prev (cp "0 0 30 2 *") 1704067200) "never")
+                                     (err? (c/cron-next (cp "0 0 31 4,6,9,11 *") 0) "never")
+                                     (is? (c/cron-take (cp "0 0 31 2 *") 0 5) nil)))
+    (chk "W nearest weekday" (and (is? (c/cron-next (cp "0 12 15W * *") 1717200000) 1718366400) (is? (c/cron-next (cp "0 12 15W * *") 1725148800) 1726488000)
+                                  (is? (c/cron-next (cp "0 0 1W * *") 1717113600) 1717372800) (is? (c/cron-next (cp "0 0 31W * *") 1709251200) 1711670400)))
+    (chk "L, L-n and LW" (and (is? (c/cron-next (cp "0 0 L 2 *") 1672531200) 1677542400) (is? (c/cron-next (cp "0 0 L 2 *") 1704067200) 1709164800)
+                              (is? (c/cron-next (cp "0 0 L-3 * *") 1706745600) 1708905600) (is? (c/cron-next (cp "0 0 LW * *") 1717200000) 1719532800)))
+    (chk "nth and last weekday" (and (is? (c/cron-next (cp "0 9 * * 5#3") 1704067200) 1705654800) (is? (c/cron-next (cp "0 9 * * FRI#5") 1704067200) 1711702800)
+                                     (is? (c/cron-next (cp "0 0 * * 5L") 1704067200) 1706227200)))
+    (chk "Vixie OR vs strict AND" (and (is? (c/cron-next (cp "0 0 13 * 5") 1704067200) 1704412800) (is? (c/cron-next (cpo "0 0 13 * 5" nil t) 1704067200) 1726185600)
+                                       (c/cron-strict-and? (cpo "0 0 13 * 5" nil t)) (not (c/cron-strict-and? (cp "0 0 13 * 5")))
+                                       (is? (c/cron-next (cp "0 0 */2 * 1") 1704067200) 1705276800)))
+    (chk "matches and inverse" (let ((e (cp "*/15 9-17 * * MON-FRI")))
+                                 (and (is? (c/cron-matches? e 1733400000) t) (is? (c/cron-matches? e 1733400001) nil)
+                                      (is? (c/cron-next e 1733400000) 1733400900) (is? (c/cron-prev e 1733400900) 1733400000))))
+    (chk "domain ends" (and (err? (c/cron-next (cp "* * * * *") (c/cron-max-time)) "no occurrence") (err? (c/cron-prev (cp "* * * * *") 0) "no occurrence")
+                            (is? (c/cron-prev (cp "* * * * *") (c/cron-max-time)) 253402300740)
+                            (is? (c/cron-take (cp "59 23 31 12 *") 253402300000 3) (list 253402300740))))
+    (chk "between and caps" (and (is? (c/cron-between (cp "0 0 * * *") 1704067200 1704240000) (list 1704067200 1704153600 1704240000))
+                                 (err? (c/cron-between (cp "* * * * *") 0 100000000) "100000")
+                                 (is? (c/cron-take (cp "* * * * *") 0 0) nil) (err? (c/cron-take (cp "* * * * *") 0 100001) "count")))))
+
+;; RFC 5545 recurrence rules against python-dateutil results.
+(def- test-rrule ((fails (list str))) -> (list str)
+  (->> fails
+    (chk "last business day" (is? (c/rrule-take (rp "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1" 1704067200) 4)
+                                  (list 1706659200 1709164800 1711670400 1714435200)))
+    (chk "BYMONTHDAY=-1" (is? (c/rrule-take (rp "FREQ=MONTHLY;BYMONTHDAY=-1" 1704067200) 3) (list 1706659200 1709164800 1711843200)))
+    (chk "2MO" (is? (c/rrule-take (rp "rrule:freq=monthly;byday=+2mo" 1704067200) 3) (list 1704672000 1707696000 1710115200)))
+    (chk "-1FR and 20MO" (and (is? (c/rrule-take (rp "FREQ=YEARLY;BYDAY=-1FR" 1704067200) 3) (list 1735257600 1766707200 1798156800))
+                              (is? (c/rrule-take (rp "FREQ=YEARLY;BYDAY=20MO" 1704067200) 3) (list 1715558400 1747612800 1779062400))))
+    (chk "COUNT and UNTIL" (and (is? (c/rrule-take (rp "FREQ=DAILY;COUNT=3" 1704099600) 10) (list 1704099600 1704186000 1704272400))
+                                (is? (c/rrule-take (rp "FREQ=WEEKLY;UNTIL=20240122T090000Z;BYDAY=MO" 1704099600) 10)
+                                     (list 1704099600 1704704400 1705309200 1705914000))
+                                (err? (c/rrule-next (rp "FREQ=DAILY;COUNT=3" 1704099600) 1704272400) "no occurrence")))
+    (chk "HOURLY interval with BYHOUR" (is? (c/rrule-take (rp "FREQ=HOURLY;INTERVAL=5;BYHOUR=3,4" 1704067200) 4) (list 1704337200 1704427200 1704769200 1704859200)))
+    (chk "feb 29 yearly" (is? (c/rrule-take (rp "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29" 3976214400) 3) (list 3981312000 4233686400 4359916800)))
+    (chk "WKST changes biweekly sets" (and (is? (c/rrule-take (rp "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO" 870771600) 9) (list 870771600 871203600 871981200 872413200))
+                                           (is? (c/rrule-take (rp "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU" 870771600) 9) (list 870771600 871808400 871981200 873018000))))
+    (chk "mixed BYDAY is a union (RFC 5545)" (is? (c/rrule-take (rp "FREQ=MONTHLY;BYDAY=1TU,SA" 1704067200) 3) (list 1704153600 1704499200 1705104000)))
+    (chk "impossible rules" (and (is? (c/rrule-take (rp "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30" 0) 5) nil)
+                                 (err? (c/rrule-next (rp "FREQ=MONTHLY;BYMONTHDAY=31;BYMONTH=4,6,9,11" 0) 0) "no occurrence")
+                                 (is? (c/rrule-take (rp "FREQ=HOURLY;INTERVAL=2;BYHOUR=1" 1704067200) 3) nil)
+                                 (is? (c/rrule-take (rp "FREQ=DAILY;INTERVAL=7;BYDAY=MO" 1704153600) 3) nil)
+                                 (is? (c/rrule-take (rp "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=6" 0) 3) nil)))
+    (chk "trivial queries never search" (let ((h (rp "FREQ=HOURLY;INTERVAL=7;BYDAY=MO;BYHOUR=0" 1704153600))
+                                              (f (rp "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29" 4000000000)))
+                                          (and (is? (c/rrule-matches? h 0) nil) (is? (c/rrule-between h 0 100) nil) (is? (c/rrule-take h 0) nil)
+                                               (is? (c/rrule-take h 3) nil) (is? (c/rrule-take f 0) nil) (is? (c/rrule-between f 0 100) nil)
+                                               (is? (c/rrule-take (rp "FREQ=MINUTELY;INTERVAL=7;BYDAY=MO;BYHOUR=0;BYMINUTE=0" 1704153600) 3) nil)
+                                               (is? (c/cron-between (cp "0 0 29 2 *") 1704067200 1704067300) nil))))
+    (chk "BYSETPOS matches and dedupe" (let ((b (rp "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1" 1704067200)))
+                                         (and (is? (c/rrule-matches? b 1706659200) t) (is? (c/rrule-matches? b 1706572800) nil)
+                                              (is? (c/rrule-take (rp "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1,1,1,1,1,1,1,1,1,1,1,1,1,1" 1704067200) 2)
+                                                   (list 1704067200 1707091200)))))
+    (chk "INTERVAL alignment in the never analysis"
+         (and (is? (c/rrule-take (rp "FREQ=MONTHLY;INTERVAL=2;BYMONTH=1,2,4,6;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11;BYSETPOS=366,-366,365,-365,364,-364,363,-363,362,-362,361,-361;COUNT=1" 2678400) 3) nil)
+              (is? (c/rrule-take (rp "FREQ=YEARLY;INTERVAL=4;BYMONTH=2;BYMONTHDAY=29" 1609459200) 3) nil)
+              (is? (c/rrule-take (rp "FREQ=YEARLY;INTERVAL=4;BYMONTH=2;BYMONTHDAY=29" 1704067200) 2) (list 1709164800 1835395200))
+              (is? (c/rrule-take (rp "FREQ=YEARLY;INTERVAL=2;BYDAY=46MO;BYMONTHDAY=-20,1,29;BYHOUR=4,5;COUNT=37" 561483145) 3) nil)
+              (is? (c/rrule-take (rp "FREQ=MONTHLY;INTERVAL=24;BYMONTH=2;BYMONTHDAY=29" 536457600) 3) nil)
+              (is? (c/rrule-take (rp "FREQ=YEARLY;INTERVAL=28;BYDAY=53FR" 0) 3) (list 23888476800 24772089600 25655702400))))
+    (chk "COUNT closed forms, month counting and budget" (let ((m (rp "FREQ=MINUTELY;BYHOUR=9;COUNT=100000" 0)) (s (rp "FREQ=SECONDLY;COUNT=100000" 0)))
+                                                         (and (is? (c/rrule-next m 143977139) 143977140) (err? (c/rrule-next m 143977140) "no occurrence")
+                                                              (is? (c/rrule-next s 99998) 99999) (err? (c/rrule-next s 99999) "no occurrence")
+                                                              (is? (c/rrule-take (rp "FREQ=SECONDLY;INTERVAL=9973;BYSECOND=0;COUNT=3" 0) 9) (list 0 598380 1196760)))))
+    (chk "listings and COUNT never run dry on simple rules"
+         (and (fx= (len-of (c/rrule-take (rp "FREQ=HOURLY;INTERVAL=24;COUNT=2500" 1264896000) 2500)) 2500)
+              (fx= (len-of (c/rrule-take (rp "FREQ=HOURLY;INTERVAL=25" 1704067200) 2000)) 2000)
+              (fx= (len-of (c/rrule-between (rp "FREQ=HOURLY;INTERVAL=37;BYDAY=WE" 1204243200) 1204243200 2404428521)) 1286)
+              (res/ok-p (c/rrule-parse "FREQ=MINUTELY;INTERVAL=2;BYHOUR=2,11;BYDAY=MO,WE,SA;COUNT=365" 6803240433))
+              (res/ok-p (c/rrule-parse "FREQ=HOURLY;INTERVAL=2;BYMINUTE=0,30;COUNT=1000" 1704067200))
+              (res/ok-p (c/rrule-parse "FREQ=HOURLY;INTERVAL=3;BYDAY=MO;COUNT=2000" 1704067200))
+              (res/ok-p (c/rrule-parse "FREQ=MONTHLY;COUNT=17000" 1704067200))
+              (res/ok-p (c/rrule-parse "FREQ=YEARLY;BYDAY=1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO,1MO" 0))))
+    (chk "UNTIL accepts lowercase t and z" (is? (c/rrule-until (rp "FREQ=DAILY;UNTIL=20240102t000000z" 0)) 1704153600))
+    (chk "accessors" (let ((r (rp "FREQ=WEEKLY;INTERVAL=3;COUNT=7;WKST=SU" 1704067200)))
+                       (and (is? (c/rrule-freq r) "WEEKLY") (is? (c/rrule-interval r) 3) (is? (c/rrule-count r) 7) (is? (c/rrule-until r) -1)
+                            (is? (c/rrule-dtstart r) 1704067200) (is? (c/rrule-wkst r) "SU") (is? (c/rrule-matches? r 1704067200) t))))
+    (chk "rule errors" (and (err? (c/rrule-parse "INTERVAL=2" 0) "FREQ is required") (err? (c/rrule-parse "FREQ=DAILY;FREQ=DAILY" 0) "duplicate")
+                            (err? (c/rrule-parse "FREQ=DAILY;FOO=1" 0) "unknown") (err? (c/rrule-parse "FREQ=DAILY;COUNT=2;UNTIL=20240101T000000Z" 0) "mutually")
+                            (err? (c/rrule-parse "FREQ=FORTNIGHTLY" 0) "FREQ") (err? (c/rrule-parse "FREQ=DAILY;INTERVAL=0" 0) "INTERVAL")
+                            (err? (c/rrule-parse "FREQ=DAILY;INTERVAL=10001" 0) "INTERVAL") (err? (c/rrule-parse "FREQ=DAILY;COUNT=100001" 0) "COUNT")
+                            (err? (c/rrule-parse "FREQ=DAILY;UNTIL=20240101" 0) "UNTIL") (err? (c/rrule-parse "FREQ=DAILY;UNTIL=20240230T000000Z" 0) "UNTIL")
+                            (err? (c/rrule-parse "FREQ=WEEKLY;BYDAY=1MO" 0) "ordinals") (err? (c/rrule-parse "FREQ=WEEKLY;BYMONTHDAY=1" 0) "WEEKLY")
+                            (err? (c/rrule-parse "FREQ=MONTHLY;BYSETPOS=1" 0) "BYSETPOS") (err? (c/rrule-parse "FREQ=MONTHLY;BYDAY=6MO" 0) "monthly")
+                            (err? (c/rrule-parse "FREQ=YEARLY;BYDAY=54MO" 0) "BYDAY") (err? (c/rrule-parse "FREQ=DAILY;BYMONTHDAY=0" 0) "BYMONTHDAY")
+                            (err? (c/rrule-parse "FREQ=DAILY;BYMONTHDAY=32" 0) "BYMONTHDAY") (err? (c/rrule-parse "FREQ=DAILY;BYSECOND=60" 0) "BYSECOND")
+                            (err? (c/rrule-parse "FREQ=DAILY;BYHOUR=24" 0) "BYHOUR") (err? (c/rrule-parse "FREQ=DAILY;BYMONTH=13" 0) "BYMONTH")
+                            (err? (c/rrule-parse "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=367" 0) "BYSETPOS") (err? (c/rrule-parse "FREQ=DAILY;" 0) "malformed")
+                            (err? (c/rrule-parse "FREQ=DAILY;;COUNT=1" 0) "malformed") (err? (c/rrule-parse "FREQ=DAILY;BYYEARDAY=1" 0) "unsupported")
+                            (err? (c/rrule-parse "FREQ=DAILY;WKST=XX" 0) "WKST") (err? (c/rrule-parse "FREQ=DAILY." 0) "unknown")
+                            (err? (c/rrule-parse "FREQ=DAILY;COUNT.=2" 0) "unknown")
+                            (err? (c/rrule-parse "FREQ=YEARLY;BYDAY=1MO,2MO,3MO,4MO,5MO,6MO,7MO,8MO,9MO,10MO,11MO,12MO,13MO,14MO,15MO,16MO,17MO,18MO,19MO" 0) "BYDAY")
+                            (err? (c/rrule-parse "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1,2,3,4,5,6,7,8,9,10,11,12,13" 0) "BYSETPOS") (err? (c/rrule-parse "FREQ=DAILY;BYDAY=MO,,TU" 0) "BYDAY")))))
+
+;; Forged vectors, BigInts, NaN, improper lists and 64 MiB strings never raise.
+(def- test-forged ((fails (list str))) -> (list str)
+  (let* ((tag "#(__struct_cron/sched ")
+         (f1 (car (parse-lisp (cat tag "0 1 1 1 2 2 0 0 127 0 0 -1 1 0 0 0 0 0 0 0 0 0 0 0 0 0)"))))
+         (f2 (car (parse-lisp (cat tag "1 1 1 1 2 2 0 0 127 0 0 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0)"))))
+         (f3 (car (parse-lisp (cat tag "\"x\" 1 1 1 2 2 0 0 127 0 0 -1 1 0 0 0 0 0 0 0 0 0 0 0 0 0)"))))
+         (f4 (car (parse-lisp (cat tag "0 1000000000000000000000000000000 1 1 2 2 0 0 127 0 0 -1 1 0 0 0 0 0 0 0 0 0 0 0 0 0)"))))
+         (f5 (car (parse-lisp (cat tag "0 1 1 1 2 2 0 0 127 0 0 -1 1 0 0 0 0 0 0 0 0 0 0 0 0)"))))
+         (f6 (car (parse-lisp (cat tag "1 1 1 1 2 2 0 0 127 0 0 9 1 0 0 0 0 0 0 0 0 0 0 0 0 -1)"))))
+         (f7 (car (parse-lisp (cat tag "1 1 1 1 2 2 0 0 127 0 0 3 1 0 0 0 0 0 0 0 0 0 0 13 0 -1)"))))
+         (f8 (car (parse-lisp "#(__struct_cron/sched #(__struct_cron/pa 0 1 1 1 2 2) #(__struct_cron/pb 0 0 127 0 0 -1) #(__struct_cron/pc 1 0 0 0 0 0) #(__struct_cron/pd 0 0 0 0 0 0) #(__struct_cron/pe 0 -1))")))
+         (b62 (car (parse-lisp "4611686018427387904"))) (nb62 (car (parse-lisp "-4611686018427387904")))
+         (i64max (car (parse-lisp "9223372036854775807"))) (i64min (car (parse-lisp "-9223372036854775808")))
+         (b100 (car (parse-lisp (cat "1" (dbl "0" 6) (dbl "0" 5) (dbl "0" 2))))) (nan (f64/ 0.0 0.0)) (imp (cons 1 2))
+         (big (dbl "*" 26)) (e (cp "* * * * *")) (r (rp "FREQ=DAILY" 0)))
+    (->> fails
+      (chk "forged flat vectors" (and (not (c/cron-expr? f1)) (not (c/rrule? f1)) (not (c/rrule? f2)) (err? (c/rrule-next f2 0) "RRule")
+                                      (err? (c/cron-matches? f1 0) "CronExpr") (err? (c/rrule-take f2 3) "RRule") (err? (c/rrule-freq f2) "RRule")
+                                      (not (c/cron-expr? f3)) (err? (c/cron-next f3 0) "CronExpr") (not (c/cron-expr? f4))
+                                      (err? (c/cron-prev f4 0) "CronExpr") (not (c/cron-expr? f5)) (not (c/rrule? f6)) (not (c/rrule? f7))
+                                      (err? (c/rrule-between f7 0 1) "RRule") (not (c/cron-has-seconds? f3)) (not (c/cron-strict-and? f5))
+                                      (not (c/cron-expr? f8)) (err? (c/cron-next f8 0) "CronExpr")
+                                      (err? (c/cron-between imp 0 1) "CronExpr") (err? (c/cron-next r 0) "CronExpr") (err? (c/rrule-next e 0) "RRule")))
+      (chk "spliced parts from different schedules are rejected"
+           (let* (((ve (vec c/CronExpr)) (cast (cp "0 0 1 1 *")))
+                  ((vr (vec c/CronExpr)) (cast (rp "FREQ=YEARLY;INTERVAL=10000;BYMONTH=1;BYMONTHDAY=1" 1704067200)))
+                  ((vs (vec c/CronExpr)) (cast (rp "FREQ=MONTHLY;BYDAY=-1FR,2MO;BYSETPOS=1,-1;INTERVAL=3;COUNT=9" 1704067200)))
+                  (m1 (vec (vec-ref ve 0) (vec-ref ve 1) (vec-ref vr 2) (vec-ref vr 3) (vec-ref vr 4) (vec-ref vr 5)))
+                  (m2 (vec (vec-ref ve 0) (vec-ref ve 1) (vec-ref vs 2) (vec-ref vs 3) (vec-ref vs 4) (vec-ref vs 5)))
+                  (m3 (vec (vec-ref ve 0) (vec-ref vs 1) (vec-ref ve 2) (vec-ref ve 3) (vec-ref ve 4) (vec-ref ve 5))))
+             (and (not (c/cron-expr? m1)) (err? (c/cron-prev m1 1704067200) "CronExpr") (not (c/cron-expr? m2))
+                  (not (c/rrule? m3)) (err? (c/rrule-take m3 50) "RRule") (returned? (c/cron-take m3 0 5)))))
+      (chk "vec-set mutations of genuine parts are rejected"
+           (let ((rd (rp "FREQ=DAILY;INTERVAL=2" 1704067200)) (ry (rp "FREQ=YEARLY;BYDAY=20MO" 1704067200))
+                 (rs (rp "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1" 1704067200)) (rw (rp "FREQ=WEEKLY" 1704067200))
+                 (rh (rp "FREQ=HOURLY;INTERVAL=2" 0)) (rm (rp "FREQ=MINUTELY;INTERVAL=2" 0))
+                 (rsec (rp "FREQ=SECONDLY;INTERVAL=2" 0)))
+             (and (err? (c/rrule-next (poke rd 3 1 0) 1704067200) "RRule") (err? (c/rrule-next (poke ry 4 6 10000000) 1704067200) "RRule")
+                  (err? (c/rrule-next (poke rs 5 1 10000000) 1704067200) "RRule") (err? (c/rrule-wkst (poke rw 3 5 999)) "RRule")
+                  (err? (c/rrule-next (poke rd 1 2 i64max) 0) "RRule") (err? (c/rrule-next (poke rd 1 1 128) 0) "RRule")
+                  (err? (c/rrule-next (poke rd 2 6 7) 0) "RRule") (err? (c/cron-next (poke e 2 6 3) 0) "CronExpr")
+                  (err? (c/cron-next (poke e 3 1 2) 0) "CronExpr") (err? (c/rrule-next (poke rd 3 3 (fx+ (c/cron-max-time) 1)) 0) "RRule")
+                  (err? (c/rrule-matches? (poke rh 1 4 0) 0) "RRule") (err? (c/rrule-next (poke rh 1 4 0) 0) "RRule")
+                  (err? (c/rrule-next (poke rm 1 3 0) 0) "RRule") (err? (c/rrule-next (poke rm 1 4 0) 0) "RRule")
+                  (err? (c/rrule-next (poke rsec 1 2 0) 0) "RRule") (err? (c/rrule-next (poke rsec 1 3 0) 0) "RRule")
+                  (err? (c/rrule-next (poke rsec 1 4 0) 0) "RRule") (err? (c/cron-next (poke e 1 2 0) 0) "CronExpr")
+                  (err? (c/cron-next (poke e 1 3 0) 0) "CronExpr") (err? (c/cron-next (poke e 1 4 0) 0) "CronExpr")
+                  (err? (c/cron-next (poke e 1 5 0) 0) "CronExpr") (err? (c/cron-prev (poke e 1 5 1) 1704067200) "CronExpr")
+                  (err? (c/cron-next (poke e 1 6 1) 0) "CronExpr") (err? (c/cron-next (poke e 2 1 1) 0) "CronExpr")
+                  (err? (c/cron-next (poke e 2 2 1) 0) "CronExpr")
+                  (is? (c/rrule-next (poke rd 3 3 1704240000) 1704067200) 1704240000))))
+      (chk "bulk cron-take honors a spliced seconds mask"
+           (let* ((changed (poke e 1 2 2)) (start 1704067200) (first (fx+ start 1)))
+             (match (c/cron-take changed start 64)
+               ((res/Ok xs) (and (fx= (len xs) 64) (fx= (car xs) first)
+                                  (is? (c/cron-take changed start 1) (list first))
+                                  (is? (c/cron-next changed start) first)
+                                  (is? (c/cron-matches? changed first) t)))
+               ((res/Err _) nil))))
+      (chk "cumulative listing and COUNT budget"
+           (let ((sparse "FREQ=SECONDLY;INTERVAL=701;BYDAY=MO;BYHOUR=20,21,22,23;BYMINUTE=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;BYSECOND=0,1,2,3")
+                 (dense53 "FREQ=SECONDLY;INTERVAL=53;BYHOUR=5,19,20,21;BYMINUTE=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59;BYSECOND=23")
+                 (ysp "FREQ=YEARLY;BYMONTH=1,2,3,4,5,6,7,8,9,10,11,12;BYMONTHDAY=1;BYSETPOS=1,2,3,4,5,6,7,8,9,10,11,12"))
+             (and (err? (c/rrule-parse (cat sparse ";COUNT=100000") 0) "budget")
+                  (err? (c/rrule-take (rp sparse 0) 100000) "budget")
+                  (fx= (len-of (c/rrule-take (rp sparse 0) 10)) 10)
+                  (err? (c/rrule-parse (cat dense53 ";COUNT=100000") 0) "budget")
+                  (err? (c/rrule-take (rp dense53 0) 100000) "budget")
+                  (fx= (len-of (c/rrule-take (rp dense53 0) 10)) 10)
+                  (fx= (len-of (c/rrule-take (rp "FREQ=MINUTELY;INTERVAL=3600;BYHOUR=11,14,21,22" 5900812199) 10000)) 10000)
+                  (res/ok-p (c/rrule-parse "FREQ=MINUTELY;INTERVAL=120;BYHOUR=4,10,20;COUNT=40000" 732759902))
+                  (equal (c/rrule-take (rp "FREQ=MINUTELY;INTERVAL=120;BYHOUR=4,10,20;COUNT=40000" 732759902) 50)
+                         (c/rrule-take (rp "FREQ=HOURLY;INTERVAL=2;BYHOUR=4,10,20;COUNT=40000" 732759902) 50))
+                  (fx= (len-of (c/rrule-take (rp "FREQ=HOURLY;INTERVAL=997" 1704069030) 100000)) 70127)
+                  (res/ok-p (c/rrule-parse "FREQ=HOURLY;INTERVAL=36;BYMINUTE=15;COUNT=100000" 1704067200))
+                  (equal (c/rrule-between (rp "FREQ=HOURLY;INTERVAL=36;BYMINUTE=15" 1704067200) 1704067200 (c/cron-max-time))
+                         (res/Err "rrule: more than 100000 results"))
+                  (fx= (len-of (c/rrule-take (rp ysp 0) 100000)) 96360)
+                  (res/ok-p (c/rrule-parse (cat ysp ";COUNT=80000") 0))
+                  (fx= (len-of (c/rrule-take (rp "FREQ=MONTHLY;BYMONTHDAY=1;BYSETPOS=1,-1" 0) 12)) 12))))
+      (chk "hostile numbers" (and (err? (c/cron-next e b62) "range") (err? (c/cron-next e nb62) "range") (err? (c/cron-prev e i64max) "range")
+                                  (err? (c/cron-take e i64min 1) "range") (err? (c/cron-take e 0 b100) "count") (err? (c/cron-next e nan) "range")
+                                  (err? (c/rrule-parse "FREQ=DAILY" b100) "DTSTART") (err? (c/rrule-take r nan) "count")
+                                  (err? (c/cron-civil-to-unix b100 1 1 0 0 0) "civil") (err? (c/cron-unix-to-civil nan) "range")
+                                  (err? (c/cron-parse-opts imp nil nil) "string") (err? (c/rrule-parse imp 0) "string")))
+      (chk "huge inputs" (and (err? (c/cron-parse big) "1024") (err? (c/cron-parse-6 big) "1024") (err? (c/rrule-parse (dbl "FREQ=DAILY;" 22) 0) "4096")
+                              (err? (c/rrule-parse "FREQ=DAILY;INTERVAL=100000000000000000000000" 0) "INTERVAL")
+                              (err? (c/rrule-parse "FREQ=DAILY;COUNT=-1" 0) "COUNT"))))))
+
+;; Runs every cron conformance group.
+(def main () -> str
+  (let ((fails (->> nil (test-grammar) (test-calendar) (test-rrule) (test-forged))))
+    (if (null fails) "ALL_TESTS_PASSED" (error (cat "cron_test failed: " (string-join (reverse fails) " | "))))))
