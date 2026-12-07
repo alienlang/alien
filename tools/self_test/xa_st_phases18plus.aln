@@ -2761,7 +2761,7 @@
 ;;; Section 15: CLI Argument Parser & Exported Standalone Entry Point
 ;;; ============================================================================
 
-;; Construct the default test-runner configuration map (paths, jobs=6, all 24 phases).
+;; Construct the default test-runner configuration map (paths, jobs=16, all 24 phases).
 (def xat-default-cfg ()
   (let* ((m (map))
          (m (put m "dir" "src"))
@@ -2771,7 +2771,8 @@
          (m (put m "cli" "build/alien"))
          (m (put m "regress-dir" "tests/regress"))
          (m (put m "only" -1))
-         (m (put m "jobs" 6))
+         (m (put m "jobs" 16))
+         (m (put m "skip-bootstrap" nil))
          (m (put m "phases" nil))
          (m (put m "worker" nil))
          (m (put m "skip-out" ""))

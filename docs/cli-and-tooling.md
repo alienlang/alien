@@ -769,8 +769,10 @@ All major subsystem and formal-verification runners support parallel execution a
 | `make test-lib` / `make test-lib-fast` | `tests/run_pkg_test.aln` (194 library suites; `--fast` runs `-O2` + `-O2 GC64K` and omits `-O1` & QEMU `aarch64`) | `PKG_TEST_JOBS=16`, `PKG_TEST_FAST=1`, `PKG_TEST_ARGS='--fast\|--full --jobs N'` |
 | `make test-mvc` / `make test-mvc-fast` | `tests/mvc/run_mvc_tests.aln` (parallel pure/negative/wasm32/ACR/AlienPic suites; `--fast` omits `-O1` duplicates, QEMU, and slow CLI scaffold) | `MVC_TEST_JOBS=16`, `MVC_TEST_ARGS='--fast\|--full --jobs N'` |
 | `make test-db` | `tests/db/run_all_db_tests.aln` (parallel fail-closed runner over all `tests/db/*.aln` suites) | `DB_TEST_JOBS=16` (`--jobs N`, `--filter SUBSTR`) |
-| `make test-dw` | `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite) | `PKG_TEST_ARGS` |
+| `make test-dw` | `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite) | `PKG_TEST_FAST=1` |
 | `make test-touch` | `tests/touch/run_touch_tests.aln` (consolidated mobile VM/AOT/Wasm32/MVC suite) | none |
 | `make test-browser` | `tests/browser/run_browser_tests.aln` (security, corpus, fuzz, wasm32, live loopback) | none |
 | `make test-ml-cpu` | `tests/ml/run_ml_tests.aln --fast cpu` (`m0,m1a,m1b,m2b,m3a,m3b,m4`; pass `ML_TEST_ARGS=--full` for `m2a,m8` + 3-mode matrix) | `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'` |
 | `make verify` (`verify-{acr,ml,crypto,mvc,web-core,wave6,wave7,db,dw,os}`) | Lean 4 formal proof gates (`verify-acr` & `verify-ml` run in parallel) | `VERIFY_JOBS=16` |
+
+- **`build/alien-test`**: supports `--jobs N` (`1..64`, default `16`) and `--skip-bootstrap` (omits Phase 2 Stage-2==Stage-3 rebuild with an explicit `[SKIP]` when `make compiler` already verified the fixed point).
