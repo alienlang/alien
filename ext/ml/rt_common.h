@@ -759,6 +759,9 @@ typedef struct {
     bool l3am_tried;
     bool q3_wide_ok;  /* this session's chunk kernels accepted RT_Q3_WIDE_SMEM of dynamic shared memory */
     int q3_wide_mode; /* Q3_MOE_WIDE of this session: 0 = auto (default), 1 = on, 2 = off */
+    /* BF16 Active-Expert MoE kernels (Q3_MOE_BF16_GATE_UP_SILU / Q3_MOE_BF16_DOWN_ACC) */
+    CUmodule q3_bf16_mod;
+    CUfunction q3_bf16_fn[2];
     /* Jagged FlashAttention-2 / HSTU state (RtJagState*, rt_cuda_jagged_attn.h) */
     void *jagged;
     void (*jagged_teardown)(void *st);

@@ -362,6 +362,10 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.q3_mod = NULL;
         }
         st->cu.q3_wide_ok = false;
+        if (st->cu.q3_bf16_mod) {
+            st->cu.cuModuleUnload(st->cu.q3_bf16_mod);
+            st->cu.q3_bf16_mod = NULL;
+        }
         if (st->cu.l3am_mod) {
             st->cu.cuModuleUnload(st->cu.l3am_mod);
             st->cu.l3am_mod = NULL;
