@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 1142" width="386" height="1142" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 808 747" width="808" height="747" role="img" aria-labelledby="title desc">
   <title id="title">AlienOS IPC, concurrency, and recovery</title>
   <desc id="desc">Pinned medians for scheduled IPC, fan-out, and crashes. Separate panels isolate primitive controls and the SDK simulator.</desc>
   <style>
@@ -7,106 +7,109 @@
     text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;fill:var(--ink)}
     .bg{fill:var(--bg);stroke:var(--line)}.card{fill:var(--card);stroke:var(--line)}
     .track{fill:var(--track)}.alien{fill:var(--alien)}.other{fill:var(--other)}
-    .title{font-size:19px;font-weight:700}.heading{font-size:17px;font-weight:700}
-    .muted{fill:var(--muted);font-size:13.5px}.name{font-size:14.5px}.bold{font-weight:700}
+    .title{font-size:16px;font-weight:700}.heading{font-size:13px;font-weight:700}
+    .muted{fill:var(--muted);font-size:11px}.name{font-size:11px}.bold{font-weight:700}
   </style>
-  <rect class="bg" x="1" y="1" width="384" height="1140" rx="10"/>
-  <text class="title" x="20" y="29">AlienOS: IPC and recovery</text>
-  <text class="muted" x="20" y="49">x86-64 medians | 7 pinned rounds</text>
-  <rect class="card" x="6" y="65" width="374" height="238" rx="8"/>
-  <text class="heading" x="20" y="88">Scheduled IPC ping-pong</text>
-  <text class="muted" x="20" y="108">ns/round-trip | lower is better | sqrt bars</text>
-  <text class="name bold" x="20" y="131">Alien ACR</text>
-  <text class="name bold" x="366" y="131" text-anchor="end">142.00</text>
-  <rect class="track" x="20" y="136" width="346" height="8" rx="3"/>
-  <rect class="alien" x="20" y="136" width="39" height="8" rx="3"/>
-  <text class="name" x="20" y="157">Go channel</text>
-  <text class="name" x="366" y="157" text-anchor="end">373.32</text>
-  <rect class="track" x="20" y="162" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="162" width="64" height="8" rx="3"/>
-  <text class="name" x="20" y="183">Node MessageChannel</text>
-  <text class="name" x="366" y="183" text-anchor="end">10649.96</text>
-  <rect class="track" x="20" y="188" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="188" width="346" height="8" rx="3"/>
-  <text class="name" x="20" y="209">Linux pipe2</text>
-  <text class="name" x="366" y="209" text-anchor="end">2085.47</text>
-  <rect class="track" x="20" y="214" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="214" width="153" height="8" rx="3"/>
-  <text class="name" x="20" y="235">Linux AF_UNIX</text>
-  <text class="name" x="366" y="235" text-anchor="end">3603.50</text>
-  <rect class="track" x="20" y="240" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="240" width="201" height="8" rx="3"/>
-  <text class="name" x="20" y="261">Linux eventfd</text>
-  <text class="name" x="366" y="261" text-anchor="end">1974.60</text>
-  <rect class="track" x="20" y="266" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="266" width="148" height="8" rx="3"/>
-  <text class="name" x="20" y="287">C pthread + futex</text>
-  <text class="name" x="366" y="287" text-anchor="end">1885.07</text>
-  <rect class="track" x="20" y="292" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="292" width="145" height="8" rx="3"/>
-  <rect class="card" x="6" y="315" width="374" height="160" rx="8"/>
-  <text class="heading" x="20" y="338">Four-worker fan-out / fan-in</text>
-  <text class="muted" x="20" y="358">M completed requests/s | higher is better</text>
-  <text class="name bold" x="20" y="381">Alien ACR</text>
-  <text class="name bold" x="366" y="381" text-anchor="end">10.10</text>
-  <rect class="track" x="20" y="386" width="346" height="8" rx="3"/>
-  <rect class="alien" x="20" y="386" width="346" height="8" rx="3"/>
-  <text class="name" x="20" y="407">Go channels</text>
-  <text class="name" x="366" y="407" text-anchor="end">6.81</text>
-  <rect class="track" x="20" y="412" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="412" width="233" height="8" rx="3"/>
-  <text class="name" x="20" y="433">C pthreads</text>
-  <text class="name" x="366" y="433" text-anchor="end">1.04</text>
-  <rect class="track" x="20" y="438" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="438" width="35" height="8" rx="3"/>
-  <text class="name" x="20" y="459">Node Workers</text>
-  <text class="name" x="366" y="459" text-anchor="end">0.29</text>
-  <rect class="track" x="20" y="464" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="464" width="9" height="8" rx="3"/>
-  <rect class="card" x="6" y="487" width="374" height="134" rx="8"/>
-  <text class="heading" x="20" y="510">Crash and replacement readiness</text>
-  <text class="muted" x="20" y="530">us/restart | lower is better | sqrt bars</text>
-  <text class="name bold" x="20" y="553">Alien ACR supervisor</text>
-  <text class="name bold" x="366" y="553" text-anchor="end">3.65</text>
-  <rect class="track" x="20" y="558" width="346" height="8" rx="3"/>
-  <rect class="alien" x="20" y="558" width="3" height="8" rx="3"/>
-  <text class="name" x="20" y="579">Linux fork + waitpid</text>
-  <text class="name" x="366" y="579" text-anchor="end">86.93</text>
-  <rect class="track" x="20" y="584" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="584" width="17" height="8" rx="3"/>
-  <text class="name" x="20" y="605">Node Worker</text>
-  <text class="name" x="366" y="605" text-anchor="end">35852.39</text>
-  <rect class="track" x="20" y="610" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="610" width="346" height="8" rx="3"/>
-  <rect class="card" x="6" y="633" width="374" height="108" rx="8"/>
-  <text class="heading" x="20" y="656">SDK reference simulator</text>
-  <text class="muted" x="20" y="676">us/cycle | in-process simulation only</text>
-  <text class="name bold" x="20" y="699">Alien SDK native</text>
-  <text class="name bold" x="366" y="699" text-anchor="end">15.22</text>
-  <text class="name bold" x="20" y="725">Alien SDK Wasm32</text>
-  <text class="name bold" x="366" y="725" text-anchor="end">305.31</text>
-  <rect class="card" x="6" y="753" width="374" height="212" rx="8"/>
-  <text class="heading" x="20" y="776">Layer-0 vs same-work C -O3</text>
-  <text class="muted" x="20" y="796">ns/op | local ring, CapSlot, and Frame</text>
-  <text class="name bold" x="20" y="819">Two-ring IPC / Alien-S</text>
-  <text class="name bold" x="366" y="819" text-anchor="end">6.82</text>
-  <text class="name" x="20" y="845">Two-ring IPC / C -O3 reference</text>
-  <text class="name" x="366" y="845" text-anchor="end">7.50</text>
-  <text class="name bold" x="20" y="871">CapSlot / Alien-S</text>
-  <text class="name bold" x="366" y="871" text-anchor="end">7.17</text>
-  <text class="name" x="20" y="897">CapSlot / C -O3 reference</text>
-  <text class="name" x="366" y="897" text-anchor="end">7.13</text>
-  <text class="name bold" x="20" y="923">Frame / Alien-S</text>
-  <text class="name bold" x="366" y="923" text-anchor="end">3.10</text>
-  <text class="name" x="20" y="949">Frame / C -O3 reference</text>
-  <text class="name" x="366" y="949" text-anchor="end">3.25</text>
-  <rect class="card" x="6" y="977" width="374" height="108" rx="8"/>
-  <text class="heading" x="20" y="1000">Linux syscall context</text>
-  <text class="muted" x="20" y="1020">ns/op | not equivalent to Layer-0</text>
-  <text class="name" x="20" y="1043">Linux mmap + touch + munmap</text>
-  <text class="name" x="366" y="1043" text-anchor="end">2104.10</text>
-  <text class="name" x="20" y="1069">Linux getpid syscall</text>
-  <text class="name" x="366" y="1069" text-anchor="end">63.28</text>
-  <text class="muted" x="20" y="1103">Isolation differs across runtimes.</text>
-  <text class="muted" x="20" y="1122">Method and QEMU data: bench/alien_os/.</text>
+  <rect class="bg" x="1" y="1" width="806" height="745" rx="10"/>
+  <text class="title" x="22" y="30">AlienOS: IPC, concurrency, and recovery</text>
+  <text class="muted" x="22" y="51">Linux x86-64 | AMD EPYC-Genoa Processor | Median of 7 rotating, pinned rounds</text>
+  <rect class="card" x="22" y="68" width="374" height="245" rx="8"/>
+  <text class="heading" x="36" y="91">Scheduled IPC ping-pong</text>
+  <text class="muted" x="36" y="109">ns/round-trip | lower is better | square-root bars</text>
+  <text class="name bold" x="36" y="132">Alien ACR</text>
+  <text class="name bold" x="382" y="132" text-anchor="end">142.00</text>
+  <rect class="track" x="36" y="137" width="346" height="8" rx="3"/>
+  <rect class="alien" x="36" y="137" width="39" height="8" rx="3"/>
+  <text class="name" x="36" y="158">Go channel</text>
+  <text class="name" x="382" y="158" text-anchor="end">373.32</text>
+  <rect class="track" x="36" y="163" width="346" height="8" rx="3"/>
+  <rect class="other" x="36" y="163" width="64" height="8" rx="3"/>
+  <text class="name" x="36" y="184">Node MessageChannel</text>
+  <text class="name" x="382" y="184" text-anchor="end">10649.96</text>
+  <rect class="track" x="36" y="189" width="346" height="8" rx="3"/>
+  <rect class="other" x="36" y="189" width="346" height="8" rx="3"/>
+  <text class="name" x="36" y="210">Linux pipe2</text>
+  <text class="name" x="382" y="210" text-anchor="end">2085.47</text>
+  <rect class="track" x="36" y="215" width="346" height="8" rx="3"/>
+  <rect class="other" x="36" y="215" width="153" height="8" rx="3"/>
+  <text class="name" x="36" y="236">Linux AF_UNIX</text>
+  <text class="name" x="382" y="236" text-anchor="end">3603.50</text>
+  <rect class="track" x="36" y="241" width="346" height="8" rx="3"/>
+  <rect class="other" x="36" y="241" width="201" height="8" rx="3"/>
+  <text class="name" x="36" y="262">Linux eventfd</text>
+  <text class="name" x="382" y="262" text-anchor="end">1974.60</text>
+  <rect class="track" x="36" y="267" width="346" height="8" rx="3"/>
+  <rect class="other" x="36" y="267" width="148" height="8" rx="3"/>
+  <text class="name" x="36" y="288">C pthread + futex</text>
+  <text class="name" x="382" y="288" text-anchor="end">1885.07</text>
+  <rect class="track" x="36" y="293" width="346" height="8" rx="3"/>
+  <rect class="other" x="36" y="293" width="145" height="8" rx="3"/>
+  <rect class="card" x="412" y="68" width="374" height="245" rx="8"/>
+  <text class="heading" x="426" y="91">Four-worker fan-out / fan-in</text>
+  <text class="muted" x="426" y="109">M completed requests/s | higher is better | linear bars</text>
+  <text class="name bold" x="426" y="132">Alien ACR</text>
+  <text class="name bold" x="772" y="132" text-anchor="end">10.10</text>
+  <rect class="track" x="426" y="137" width="346" height="8" rx="3"/>
+  <rect class="alien" x="426" y="137" width="346" height="8" rx="3"/>
+  <text class="name" x="426" y="158">Go channels</text>
+  <text class="name" x="772" y="158" text-anchor="end">6.81</text>
+  <rect class="track" x="426" y="163" width="346" height="8" rx="3"/>
+  <rect class="other" x="426" y="163" width="233" height="8" rx="3"/>
+  <text class="name" x="426" y="184">C pthreads</text>
+  <text class="name" x="772" y="184" text-anchor="end">1.04</text>
+  <rect class="track" x="426" y="189" width="346" height="8" rx="3"/>
+  <rect class="other" x="426" y="189" width="35" height="8" rx="3"/>
+  <text class="name" x="426" y="210">Node Workers</text>
+  <text class="name" x="772" y="210" text-anchor="end">0.29</text>
+  <rect class="track" x="426" y="215" width="346" height="8" rx="3"/>
+  <rect class="other" x="426" y="215" width="9" height="8" rx="3"/>
+  <rect class="card" x="22" y="329" width="374" height="144" rx="8"/>
+  <text class="heading" x="36" y="352">Crash and replacement readiness</text>
+  <text class="muted" x="36" y="370">µs/restart | lower is better | square-root bars</text>
+  <text class="name bold" x="36" y="393">Alien ACR supervisor</text>
+  <text class="name bold" x="382" y="393" text-anchor="end">3.65</text>
+  <rect class="track" x="36" y="398" width="346" height="8" rx="3"/>
+  <rect class="alien" x="36" y="398" width="3" height="8" rx="3"/>
+  <text class="name" x="36" y="419">Linux fork + waitpid</text>
+  <text class="name" x="382" y="419" text-anchor="end">86.93</text>
+  <rect class="track" x="36" y="424" width="346" height="8" rx="3"/>
+  <rect class="other" x="36" y="424" width="17" height="8" rx="3"/>
+  <text class="name" x="36" y="445">Node Worker</text>
+  <text class="name" x="382" y="445" text-anchor="end">35852.39</text>
+  <rect class="track" x="36" y="450" width="346" height="8" rx="3"/>
+  <rect class="other" x="36" y="450" width="346" height="8" rx="3"/>
+  <rect class="card" x="412" y="329" width="374" height="144" rx="8"/>
+  <text class="heading" x="426" y="352">SDK reference simulator</text>
+  <text class="muted" x="426" y="370">µs/restart | same model workload, not process isolation</text>
+  <text class="name bold" x="426" y="393">Alien SDK native</text>
+  <text class="name bold" x="772" y="393" text-anchor="end">15.22</text>
+  <rect class="track" x="426" y="398" width="346" height="8" rx="3"/>
+  <rect class="alien" x="426" y="398" width="17" height="8" rx="3"/>
+  <text class="name bold" x="426" y="419">Alien SDK Wasm32</text>
+  <text class="name bold" x="772" y="419" text-anchor="end">305.31</text>
+  <rect class="track" x="426" y="424" width="346" height="8" rx="3"/>
+  <rect class="alien" x="426" y="424" width="346" height="8" rx="3"/>
+  <rect class="card" x="22" y="489" width="374" height="213" rx="8"/>
+  <text class="heading" x="36" y="512">Layer-0 primitives: same-work C controls</text>
+  <text class="muted" x="36" y="530">ns/op | two local rings, CapSlot, or Frame metadata</text>
+  <text class="name bold" x="36" y="553">Two-ring IPC / Alien-S</text>
+  <text class="name bold" x="382" y="553" text-anchor="end">6.82</text>
+  <text class="name" x="36" y="579">Two-ring IPC / C -O3 reference</text>
+  <text class="name" x="382" y="579" text-anchor="end">7.50</text>
+  <text class="name bold" x="36" y="605">CapSlot / Alien-S</text>
+  <text class="name bold" x="382" y="605" text-anchor="end">7.17</text>
+  <text class="name" x="36" y="631">CapSlot / C -O3 reference</text>
+  <text class="name" x="382" y="631" text-anchor="end">7.13</text>
+  <text class="name bold" x="36" y="657">Frame / Alien-S</text>
+  <text class="name bold" x="382" y="657" text-anchor="end">3.10</text>
+  <text class="name" x="36" y="683">Frame / C -O3 reference</text>
+  <text class="name" x="382" y="683" text-anchor="end">3.25</text>
+  <rect class="card" x="412" y="489" width="374" height="213" rx="8"/>
+  <text class="heading" x="426" y="512">Linux syscall context</text>
+  <text class="muted" x="426" y="530">ns/op | different semantics from Layer-0 metadata</text>
+  <text class="name" x="426" y="553">Linux mmap + touch + munmap</text>
+  <text class="name" x="772" y="553" text-anchor="end">2104.10</text>
+  <text class="name" x="426" y="579">Linux getpid syscall</text>
+  <text class="name" x="772" y="579" text-anchor="end">63.28</text>
+  <text class="muted" x="22" y="726">Isolation differs across runtimes. Methodology, raw timings and AArch64 QEMU samples: bench/alien_os/.</text>
 </svg>
