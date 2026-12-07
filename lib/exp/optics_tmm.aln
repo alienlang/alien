@@ -1,0 +1,306 @@
+;;; Coherent thin-film optics for isotropic, passive nonmagnetic layers.
+(module exp.optics_tmm
+  (import result :as r)
+  (import exp.sharm_basis :as b)
+  (import exp.stats_num :as num)
+  (import exp.ml.math_pure :as math)
+  (export optics-tmm-single optics-tmm-spectrum optics-brewster-angle optics-quarter-wave-ar optics-bragg-mirror)
+
+  ;; Complex numbers and scaled boundary states never cross the public API.
+  (struct Z (re f64) (im f64))
+  (struct Boundary (f Z) (g Z) (phase Z) (atten f64))
+
+  ;; Adds two amplitudes in the outgoing-wave convention.
+  (def- plus ((a Z) (b Z)) -> Z
+    (make-z (f64+ (z-re a) (z-re b)) (f64+ (z-im a) (z-im b))))
+
+  ;; Forms a difference without cancellation in an unrelated lane.
+  (def- minus ((a Z) (b Z)) -> Z
+    (make-z (f64- (z-re a) (z-re b)) (f64- (z-im a) (z-im b))))
+
+  ;; Multiplies complex field components.
+  (def- times ((a Z) (b Z)) -> Z
+    (let ((x (z-re a)) (y (z-im a)) (u (z-re b)) (v (z-im b)))
+      (make-z (f64- (f64* x u) (f64* y v)) (f64+ (f64* x v) (f64* y u)))))
+
+  ;; Scales both components of one field.
+  (def- scale ((a Z) (s f64)) -> Z (make-z (f64* (z-re a) s) (f64* (z-im a) s)))
+
+  ;; Bounds a complex amplitude without computing a possibly unrepresentable squared magnitude.
+  (def- maxabs ((a Z)) -> f64 (num/max-f (num/abs (z-re a)) (num/abs (z-im a))))
+
+  ;; Checks both lanes before a state leaves a numerical kernel.
+  (def- z-finite? ((a Z)) -> bool (and (num/finite? (z-re a)) (num/finite? (z-im a))))
+
+  ;; Divides using a normalized denominator, avoiding its squared overflow or underflow.
+  (def- divide ((a Z) (b Z)) -> Z
+    (let* ((m (maxabs b)) (u (f64/ (z-re b) m)) (v (f64/ (z-im b) m))
+           (q (f64+ (f64* u u) (f64* v v))) (x (f64/ (z-re a) m)) (y (f64/ (z-im a) m)))
+      (make-z (f64/ (f64+ (f64* x u) (f64* y v)) q) (f64/ (f64- (f64* y u) (f64* x v)) q))))
+
+  ;; Computes power only after field scaling has brought the components into representable range.
+  (def- squared ((a Z)) -> f64 (f64+ (num/square (z-re a)) (num/square (z-im a))))
+
+  ;; Uses the passive square-root branch of (n+ik)^2-p^2, with exact behavior at a real critical angle.
+  (def- normal-q ((n f64) (k f64) (p f64)) -> Z
+    (let ((m (num/max-f n (num/max-f k p))))
+      (if (f64= m 0.0) (make-z 0.0 0.0)
+        (let* ((a (f64/ n m)) (b (f64/ k m)) (c (f64/ p m))
+               (x (f64- (f64* (f64/ (f64- n p) m) (f64+ a c)) (f64* b b))) (y (f64* (f64* 2.0 a) b))
+               (h (f64sqrt (f64* 0.5 (f64+ (f64sqrt (f64+ (f64* x x) (f64* y y))) (num/abs x))))))
+          (cond ((f64= h 0.0) (make-z 0.0 0.0))
+                ((f64< x 0.0) (make-z (f64* m (f64/ (f64* 0.5 y) h)) (f64* m h)))
+                (t (make-z (f64* m h) (f64* m (f64/ (f64* 0.5 y) h)))))))))
+
+  ;; Uses n*cos(theta) directly for matched media so grazing incidence does not round to the critical point.
+  (def- q-for ((n f64) (k f64) (p f64) (n0 f64) (q0 f64)) -> Z
+    (cond ((f64= p 0.0) (make-z n k))
+          ((and (f64= n n0) (f64= k 0.0)) (make-z q0 0.0))
+          (t (normal-q n k p))))
+
+  ;; Chooses (E,H) for TE and (H,E) for TM so the computed r agrees with standard Fresnel signs.
+  (def- admittance ((q Z) (index Z) (tm bool)) -> Z
+    (if tm (divide (divide q index) index) q))
+
+  ;; Calculates a propagation phase, trying alternate orders for extreme but finite products.
+  (def- delta ((q f64) (d f64) (w f64)) -> f64
+    (if (f64= q 0.0) 0.0
+      (let* ((a (f64* (f64* (f64/ d w) q) 6.283185307179586))
+             (v (if (and (num/finite? a) (not (f64= a 0.0))) a (f64* 6.283185307179586 (f64/ (f64* d q) w)))))
+        (if (and (num/finite? v) (not (f64= v 0.0))) v
+          (let ((u (math/exp (f64+ 1.8378770664093453 (f64+ (f64- (math/log d) (math/log w)) (math/log (num/abs q)))))))
+            (if (f64< q 0.0) (f64* -1.0 u) u))))))
+
+  ;; Computes (1-exp(-2y))/2 close to zero without losing a thin film's imaginary phase.
+  (def- half-loss ((y f64) (a f64)) -> f64
+    (if (f64< y 1e-4)
+      (f64* y (f64+ 1.0 (f64* y (f64+ -1.0 (f64* y (f64+ 0.6666666666666666 (f64* y -0.3333333333333333)))))))
+      (f64* 0.5 (f64- 1.0 a))))
+
+  ;; Direct complex division by a real scale also handles subnormals whose reciprocal overflows.
+  (def- divide-real ((a Z) (d f64)) -> Z (make-z (f64/ (z-re a) d) (f64/ (z-im a) d)))
+
+  ;; Rescales only near range limits; the removed factor contributes to the transmission exponent.
+  (def- renorm ((f Z) (g Z) (phase Z) (atten f64)) -> Boundary
+    (let ((m (num/max-f (maxabs f) (maxabs g))))
+      (if (or (f64> m 1e70) (and (f64> m 0.0) (f64< m 1e-70)))
+        (make-boundary (divide-real f m) (divide-real g m) phase (f64+ atten (math/log m)))
+        (make-boundary f g phase atten))))
+
+  ;; Applies one scaled characteristic matrix to the right boundary field, retaining the removed phase.
+  (def- apply-film ((st Boundary) (c Z) (u Z) (v Z) (phase Z) (y f64)) -> Boundary
+    (let* ((f (boundary-f st)) (g (boundary-g st))
+           (nf (plus (times c f) (times u g))) (ng (plus (times v f) (times c g))))
+      (renorm nf ng (times (boundary-phase st) phase) (f64+ (boundary-atten st) y))))
+
+  ;; Handles delta=0 from q=0 analytically: (-i*sin(delta))/q tends to -i*2*pi*d/lambda.
+  (def- critical-film ((st Boundary) (n Z) (tm bool) (d f64) (w f64)) -> (r/Result Boundary str)
+    (let* ((s (make-z 0.0 (f64* -1.0 (delta 1.0 d w))))
+           (u (if tm (times (times s n) n) s)))
+      (if (z-finite? u)
+        (r/Ok (apply-film st (make-z 1.0 0.0) u (make-z 0.0 0.0) (make-z 1.0 0.0) 0.0))
+        (r/Err "optics: critical-layer propagation overflow"))))
+
+  ;; Replaces an opaque layer by its front admittance instead of multiplying a singular rank-one matrix.
+  (def- opaque-at ((ad Z)) -> Boundary
+    (make-boundary (make-z 1.0 0.0) ad (make-z 1.0 0.0) 10000.0))
+
+  ;; The two boundary components share the same growing-wave projection. Forming it once avoids
+  ;; independent cancellation near a resonant rear load and keeps the decaying wave explicit.
+  (def- wave-film ((st Boundary) (ad Z) (c f64) (s f64) (a f64) (y f64)) -> Boundary
+    (let* ((f (boundary-f st)) (h (divide (boundary-g st) ad)) (sp (plus f h)) (sm (minus f h))
+           (e2 (make-z (f64* a (f64- (f64* c c) (f64* s s))) (f64* a (f64* 2.0 (f64* s c)))))
+           (t2 (times e2 sm)) (nf (scale (plus sp t2) 0.5)) (ng (times ad (scale (minus sp t2) 0.5))))
+      (if (and (f64> y 354.0) (f64= (maxabs nf) 0.0) (f64= (maxabs ng) 0.0))
+        (opaque-at ad)
+        (renorm nf ng (times (boundary-phase st) (make-z c s)) (f64+ (boundary-atten st) y)))))
+
+  ;; Keeps the thin-film form near the identity, avoiding cancellation in small off-diagonals.
+  (def- thin-film ((st Boundary) (ad Z) (c f64) (s f64) (a f64) (y f64)) -> (r/Result Boundary str)
+    (let* ((h (make-z (f64+ (half-loss y a) (f64* a (f64* s s))) (f64* -1.0 (f64* a (f64* s c)))))
+           (cv (minus (make-z 1.0 0.0) h)) (u (divide h ad)) (v (times h ad)))
+      (if (and (z-finite? u) (z-finite? v))
+        (r/Ok (apply-film st cv u v (make-z c s) y))
+        (r/Err "optics: scaled layer matrix outside numeric range"))))
+
+  ;; Factors exp(-i*delta) out of Abeles' matrix, so no growing evanescent exponential is formed.
+  (def- regular-film ((st Boundary) (q Z) (n Z) (tm bool) (d f64) (w f64)) -> (r/Result Boundary str)
+    (let* ((ad (admittance q n tm)) (x (delta (z-re q) d w)) (y (delta (z-im q) d w)))
+      (cond ((not (z-finite? ad)) (r/Err "optics: layer admittance outside numeric range"))
+            ((f64> y 380.0) (r/Ok (opaque-at ad)))
+            ((not (and (num/finite? x) (num/finite? y))) (r/Err "optics: layer phase outside numeric range"))
+            (t
+             (let ((c (math/cos x)) (s (math/sin x)) (a (math/exp (f64* -2.0 y))))
+               (if (f64> y 0.5) (r/Ok (wave-film st ad c s a y)) (thin-film st ad c s a y)))))))
+
+  ;; Returns a limiting opaque boundary for a positive-thickness exact ENZ TM film at oblique incidence.
+  (def- opaque () -> Boundary (make-boundary (make-z 0.0 0.0) (make-z 1.0 0.0) (make-z 1.0 0.0) 10000.0))
+
+  ;; Walks from the substrate toward the incident medium, skipping identity films.
+  (def- films ((stack f64-vec) (i i64) (p f64) (n0 f64) (q0 f64) (tm bool) (w f64) (st Boundary)) -> (r/Result Boundary str)
+    (if (fx= i 0) (r/Ok st)
+      (let ((n (f64-vec-ref stack i)) (k (f64-vec-ref stack (fx+ i 1))) (d (f64-vec-ref stack (fx+ i 2))))
+        (cond ((f64= d 0.0) (films stack (fx- i 3) p n0 q0 tm w st))
+              ((and tm (f64= n 0.0) (f64= k 0.0)) (films stack (fx- i 3) p n0 q0 tm w (opaque)))
+              (t
+               (let* ((index (make-z n k)) (q (q-for n k p n0 q0))
+                      (res (if (f64= (maxabs q) 0.0) (critical-film st index tm d w) (regular-film st q index tm d w))))
+                 (match res
+                   ((r/Err msg) (r/Err msg))
+                   ((r/Ok next)
+                    (if (and (z-finite? (boundary-f next)) (z-finite? (boundary-g next)))
+                      (films stack (fx- i 3) p n0 q0 tm w next)
+                      (r/Err "optics: field propagation overflow"))))))))))
+
+  ;; Gives atan on [0,tan(pi/8)] with a small alternating tail.
+  (def- atan-series ((z f64) (term f64) (j i64) (sum f64)) -> f64
+    (if (fx> j 43) sum
+      (atan-series z (f64* term z) (fx+ j 2) (f64+ sum (f64/ term (f64 j))))))
+
+  ;; Reduces positive ratios above tan(pi/8) before series evaluation.
+  (def- atan-unit ((x f64)) -> f64
+    (let* ((large (f64> x 0.41421356237309503)) (u (if large (f64/ (f64- x 1.0) (f64+ x 1.0)) x)))
+      (f64+ (if large 0.7853981633974483 0.0) (atan-series (f64* -1.0 (f64* u u)) u 1 0.0))))
+
+  ;; Returns principal phase; defines the phase of the zero amplitude as zero.
+  (def- argument ((y f64) (x f64)) -> f64
+    (let ((a (num/abs x)) (b (num/abs y)))
+      (if (and (f64= a 0.0) (f64= b 0.0)) 0.0
+        (let* ((s (if (f64> b a) (f64- 1.5707963267948966 (atan-unit (f64/ a b))) (atan-unit (f64/ b a))))
+               (u (if (f64< x 0.0) (f64- 3.141592653589793 s) s)))
+          (if (f64< y 0.0) (f64* -1.0 u) u)))))
+
+  ;; Reports fluxes, electric-field amplitudes, principal t phase and phase delay in seconds (wavelength in meters).
+  (def- report ((st Boundary) (adm f64) (exit Z) (n0 f64) (ns Z) (tm bool) (swap bool) (w f64)) -> (r/Result f64-vec str)
+    (let* ((f (scale (boundary-f st) adm)) (g (boundary-g st)) (den (plus f g))
+           (rr (scale (divide (minus f g) den) (if swap -1.0 1.0)))
+           (atten (boundary-atten st))
+           (hh (if (f64> atten 760.0) (make-z 0.0 0.0)
+                 (times (divide (make-z (f64* 2.0 adm) 0.0) den) (scale (boundary-phase st) (math/exp (f64* -1.0 atten))))))
+           (tt (if (and tm (not (f64= (maxabs hh) 0.0))) (divide (scale hh n0) ns) hh))
+           (rx (squared rr)) (tx (if (f64= (z-re exit) 0.0) 0.0 (f64* (f64/ (z-re exit) adm) (squared hh))))
+           (ph (argument (z-im tt) (z-re tt))) (delay (f64* (f64/ ph 1883651567.3088531) w))
+           (v (f64-vec-from-list (list rx tx (f64- (f64- 1.0 rx) tx) (z-re rr) (z-im rr) (z-re tt) (z-im tt) ph delay))))
+      (if (num/finite-vector? v) (r/Ok v) (r/Err "optics: singular boundary or unrepresentable result"))))
+
+  ;; Forms the exact outgoing substrate condition before multiplying the stack backward.
+  (def- solve ((stack f64-vec) (theta f64) (w f64) (p-pol bool)) -> (r/Result f64-vec str)
+    (let* ((end (fx- (len stack) 3)) (n0 (f64-vec-ref stack 0)) (p (f64* n0 (math/sin theta)))
+           (q0 (f64* n0 (math/cos theta))) (tm (and p-pol (not (f64= p 0.0))))
+           (n (f64-vec-ref stack end)) (k (f64-vec-ref stack (fx+ end 1))) (ns (make-z n k))
+           (zero-sub (and tm (f64= n 0.0) (f64= k 0.0)))
+           (ye (if zero-sub (make-z 0.0 0.0) (admittance (q-for n k p n0 q0) ns tm)))
+           (y0 (if tm (f64/ (math/cos theta) n0) q0))
+           (start (if zero-sub (opaque) (make-boundary (make-z 1.0 0.0) ye (make-z 1.0 0.0) 0.0))))
+      (if (not (and (z-finite? ye) (num/finite? y0) (f64> y0 0.0)))
+        (r/Err "optics: boundary admittance outside numeric range")
+        (match (films stack (fx- end 3) p n0 q0 tm w start)
+          ((r/Err msg) (r/Err msg))
+          ((r/Ok st) (report st y0 ye n0 ns tm (and p-pol (not tm)) w))))))
+
+  ;; Requires passive media and nonnegative thicknesses before any optics evaluation.
+  (def- media? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v))
+      (and (not (f64< (f64-vec-ref v i) 0.0)) (not (f64< (f64-vec-ref v (fx+ i 1)) 0.0))
+           (not (f64< (f64-vec-ref v (fx+ i 2)) 0.0)) (media? v (fx+ i 3)))))
+
+  ;; Validates the packed [n,k,d] stack with lossless incident medium and semi-infinite endpoints.
+  (def- stack? ((v f64-vec) (theta f64) (pol sym) (cap (pair i64 i64))) -> bool
+    (let ((size (len v)))
+      (and (fx>= size 6) (fx<= size (car cap)) (fx= (fxmod size 3) 0) (fx<= (fx- (fx/ size 3) 2) (cdr cap))
+           (or (eq pol 's) (eq pol 'p)) (num/finite? theta) (not (f64< theta 0.0)) (f64< theta 1.5707963267948966)
+           (f64> (f64-vec-ref v 0) 0.0) (f64= (f64-vec-ref v 1) 0.0) (f64= (f64-vec-ref v 2) 0.0)
+           (f64= (f64-vec-ref v (fx- size 1)) 0.0) (num/finite-vector? v) (media? v 0))))
+
+  ;; Allows any strictly positive finite vacuum wavelength.
+  (def- wavelength? ((w f64)) -> bool (and (num/finite? w) (f64> w 0.0)))
+
+  ;; Returns [R,T,A,re(r),im(r),re(t),im(t),arg(t),phase delay]; theta is in radians.
+  (def (optics-tmm-single a) ((stack f64-vec) (theta f64) (w f64) (pol sym) (lim a)) -> (r/Result f64-vec str)
+    (match (b/sharm-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fx>= (car cap) 9) (wavelength? w) (stack? stack theta pol cap)) (solve stack theta w (eq pol 'p))
+         (r/Err "optics: invalid stack, angle, wavelength, polarization or budget")))))
+
+  ;; Checks strictly increasing wavelengths before creating a result grid.
+  (def- scan-wavelengths ((w f64-vec) (j i64) (prev f64)) -> bool
+    (or (fx= j (len w))
+      (let ((x (f64-vec-ref w j)))
+        (and (wavelength? x) (f64> x prev) (scan-wavelengths w (fx+ j 1) x)))))
+
+  ;; Copies the single-wavelength columns into a result with space for one group delay column.
+  (def- copy-report ((a f64-vec) (j i64) (base i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j 9) out
+      (copy-report a (fx+ j 1) base (f64-vec-set out (fx+ base j) (f64-vec-ref a j)))))
+
+  ;; Evaluates the stack on the validated wavelength grid in fixed row order.
+  (def- spectrum ((stack f64-vec) (theta f64) (w f64-vec) (tm bool) (j i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= j (len w)) (r/Ok out)
+      (match (solve stack theta (f64-vec-ref w j) tm)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok row) (spectrum stack theta w tm (fx+ j 1) (copy-report row 0 (fx* j 10) out))))))
+
+  ;; Unwraps one adjacent phase difference. Correct group delay needs a sampling interval with phase change < pi.
+  (def- wrap-phase ((x f64)) -> f64
+    (cond ((f64> x 3.141592653589793) (f64- x 6.283185307179586))
+          ((f64< x -3.141592653589793) (f64+ x 6.283185307179586))
+          (t x)))
+
+  ;; Uses divided differences of phase with respect to angular frequency, avoiding reciprocal subtraction.
+  (def- slope ((lo f64) (hi f64) (dp f64)) -> f64
+    (let ((u (f64/ (f64- lo hi) hi))) (f64* (f64/ (f64/ dp u) 1883651567.3088531) lo)))
+
+  ;; Uses adjacent segment slopes at endpoints and a centered secant in the interior.
+  (def- delays ((w f64-vec) (j i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (or (fx<= (len w) 1) (fx= j (len w))) (r/Ok out)
+      (let* ((lo (if (fx= j 0) 0 (fx- j 1))) (hi (if (fx= (fx+ j 1) (len w)) j (fx+ j 1)))
+             (pl (f64-vec-ref out (fx+ 7 (fx* lo 10)))) (pj (f64-vec-ref out (fx+ 7 (fx* j 10))))
+             (ph (f64-vec-ref out (fx+ 7 (fx* hi 10))))
+             (d (slope (f64-vec-ref w lo) (f64-vec-ref w hi) (f64+ (wrap-phase (f64- pj pl)) (wrap-phase (f64- ph pj))))))
+        (if (num/finite? d) (delays w (fx+ j 1) (f64-vec-set out (fx+ (fx* j 10) 9) d))
+          (r/Err "optics: unrepresentable group delay")))))
+
+  ;; Returns the single-wavelength columns plus estimated group delay, with one row per increasing wavelength.
+  (def (optics-tmm-spectrum a) ((stack f64-vec) (theta f64) (w f64-vec) (pol sym) (lim a)) -> (r/Result f64-vec str)
+    (match (b/sharm-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (stack? stack theta pol cap) (fx<= (len w) (fx/ (car cap) 10))
+                (fx<= (len w) (fx/ 33554432 (fx/ (len stack) 3))) (scan-wavelengths w 0 0.0))
+         (match (spectrum stack theta w (eq pol 'p) 0 (f64-vec-make (fx* 10 (len w)) 0.0))
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok v) (delays w 0 (f64-vec-scale v 1.0))))
+         (r/Err "optics: invalid spectral input or workspace budget")))))
+
+  ;; Computes the p-polarized Brewster angle for an interface between two lossless dielectrics.
+  (def optics-brewster-angle ((n0 f64) (ns f64)) -> (r/Result f64 str)
+    (if (and (wavelength? n0) (wavelength? ns)) (r/Ok (argument ns n0)) (r/Err "optics: expected positive dielectric indices")))
+
+  ;; Uses the geometric mean index and one quarter optical wavelength at normal incidence.
+  (def optics-quarter-wave-ar ((n0 f64) (ns f64) (w f64)) -> (r/Result f64-vec str)
+    (if (and (wavelength? n0) (wavelength? ns) (wavelength? w))
+      (let* ((n (f64* (f64sqrt n0) (f64sqrt ns))) (d (f64* 0.25 (f64/ w n))))
+        (if (and (wavelength? n) (wavelength? d)) (r/Ok (f64-vec-from-list (list n0 0.0 0.0 n 0.0 d ns 0.0 0.0)))
+          (r/Err "optics: unrepresentable AR coating")))
+      (r/Err "optics: invalid AR indices or wavelength")))
+
+  ;; Writes alternating high/low quarter-wave layers into the prechecked packed stack.
+  (def- bragg ((v !f64-vec) (j i64) (end i64) (nh f64) (nl f64) (dh f64) (dl f64)) -> f64-vec
+    (if (fx= j end) v
+      (bragg (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v j nh) (fx+ j 2) dh) (fx+ j 3) nl) (fx+ j 5) dl)
+        (fx+ j 6) end nh nl dh dl)))
+
+  ;; Returns a packed N-pair quarter-wave dielectric mirror, starting with the high index.
+  (def (optics-bragg-mirror a) ((n0 f64) (ns f64) (nh f64) (nl f64) (w f64) (pairs int) (lim a)) -> (r/Result f64-vec str)
+    (match (b/sharm-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump pairs) (fx>= pairs 0) (fx<= pairs (fx/ (cdr cap) 2)) (fx>= (car cap) 6)
+                (fx<= pairs (fx/ (fx- (car cap) 6) 6))
+                (wavelength? n0) (wavelength? ns) (wavelength? nl) (wavelength? nh) (f64> nh nl) (wavelength? w))
+         (let* ((dh (f64* 0.25 (f64/ w nh))) (dl (f64* 0.25 (f64/ w nl))) (end (fx+ 3 (fx* 6 pairs))))
+           (if (or (fx= pairs 0) (and (wavelength? dh) (wavelength? dl)))
+             (r/Ok (bragg (f64-vec-set (f64-vec-set (f64-vec-make (fx+ end 3) 0.0) 0 n0) end ns) 3 end nh nl dh dl))
+             (r/Err "optics: unrepresentable Bragg thickness")))
+         (r/Err "optics: invalid Bragg mirror inputs or budget"))))))

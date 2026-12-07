@@ -1,0 +1,309 @@
+;;; Real Gauss-Legendre spherical transforms and active ZYZ rotations.
+(module exp.sharm_transform
+  (import result :as r)
+  (import exp.sharm_basis :as b)
+  (import exp.stats_num :as num)
+  (import exp.ml.math_pure :as math)
+  (export sharm-analyze sharm-synthesize sharm-wigner-d sharm-rotate sharm-power sharm-convolve-zonal)
+
+  ;; Precomputed latitude rows and longitude Fourier factors are private to a transform call.
+  (struct Grid (n i64) (p i64) (lat f64-vec) (weights f64-vec) (trig f64-vec))
+
+  ;; Uses l*l + l + m for signed real coefficients, including l=0.
+  (def- coeff ((l i64) (m i64)) -> i64 (fx+ (fx* l (fx+ l 1)) m))
+
+  ;; Gives the index of degree m in the order-major triangular latitude table.
+  (def- order-offset ((n i64) (m i64)) -> i64
+    (fx- (fx* m n) (fx/ (fx* m (fx- m 1)) 2)))
+
+  ;; Checks every packed allocation before constructing a grid.
+  (def- transform-fits? ((l i64) (p i64) (cap i64)) -> bool
+    (and (fx>= l 0) (fx<= l 128)
+      (let ((n (fx+ l 1)))
+        (and (or (fx= p (fx- (fx* n 2) 1)) (fx= p (fx* n 2)) (and (fx> l 0) (fx= p (fx* l 2))))
+             (fx<= (fx* n (fx/ (fx* n (fx+ n 1)) 2)) cap)
+             (fx<= (fx* (fx* n p) 2) cap) (fx<= (fx* n 3) cap)))))
+
+  ;; Transposes a single latitude row so coefficient analysis walks contiguous latitudes.
+  (def- lat-copy ((v f64-vec) (i i64) (dst i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len v)) out
+      (lat-copy v (fx+ i 1) (fx+ dst n) n (f64-vec-set out dst (f64-vec-ref v i)))))
+
+  ;; Builds the shared positive-order latitude factors, with quadrature weights stored separately.
+  (def- lat-table ((nodes f64-vec) (n i64) (j i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= j n) (r/Ok out)
+      (let ((i (fx* j 3)))
+        (match (b/sharm-latitude (fx- n 1) (f64-vec-ref nodes i) (f64-vec-ref nodes (fx+ i 1)))
+          ((r/Err msg) (r/Err msg))
+          ((r/Ok v) (lat-table nodes n (fx+ j 1) (lat-copy v 0 j n out)))))))
+
+  ;; Stores cos and sin of one longitude having reduced its integer phase before multiplying by pi.
+  (def- trig-one ((p i64) (j i64) (m i64) (idx i64) (v !f64-vec)) -> !f64-vec
+    (let* ((k (fxmod (fx* j m) p)) (west (fx> k (fx/ p 2))) (u (if west (fx- p k) k))
+           (a (f64* 6.283185307179586 (f64/ (f64 u) (f64 p))))
+           (s (if (or (fx= u 0) (fx= (fx* u 2) p)) 0.0 (math/sin a))))
+      (f64-vec-set (f64-vec-set v idx (math/cos a)) (fx+ idx 1) (if west (f64* -1.0 s) s))))
+
+  ;; Constructs a compact Fourier lookup table once per transform.
+  (def- trig-table ((p i64) (n i64) (m i64) (j i64) (idx i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= m n) out)
+          ((fx= j p) (trig-table p n (fx+ m 1) 0 idx out))
+          (t (trig-table p n m (fx+ j 1) (fx+ idx 2) (trig-one p j m idx out)))))
+
+  ;; Builds the plan for either direction without trusting plans supplied by callers.
+  (def- grid ((l i64) (p i64)) -> (r/Result Grid str)
+    (let ((n (fx+ l 1)))
+      (match (b/sharm-gauss-legendre n)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok nodes)
+         (match (lat-table nodes n 0 (f64-vec-make (fx* n (fx/ (fx* n (fx+ n 1)) 2)) 0.0))
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok lat) (r/Ok (make-grid n p lat nodes (trig-table p n 0 0 0 (f64-vec-make (fx* 2 (fx* n p)) 0.0))))))))))
+
+  ;; Leaves the ambiguous Nyquist sine and cosine slots zero on the optional 2L grid.
+  (def- order-count ((g Grid)) -> i64
+    (if (fx= (grid-p g) (fx* 2 (fx- (grid-n g) 1))) (fx- (grid-n g) 1) (grid-n g)))
+
+  ;; Computes both real Fourier dot products for one latitude and nonnegative order.
+  (def- fourier-dot ((v f64-vec) (tr f64-vec) (i i64) (end i64) (j i64) (c f64) (s f64)) -> (values f64 f64)
+    (if (fx= i end) (values c s)
+      (let ((x (f64-vec-ref v i)))
+        (fourier-dot v tr (fx+ i 1) end (fx+ j 2)
+          (f64+ c (f64* x (f64-vec-ref tr j))) (f64+ s (f64* x (f64-vec-ref tr (fx+ j 1))))))))
+
+  ;; Projects one hemisphere quadrature row onto both real Fourier lanes and incorporates its weight.
+  (def- fourier-row ((g Grid) (v f64-vec) (j i64) (m i64) (fac f64) (out !f64-vec)) -> !f64-vec
+    (let* ((n (grid-n g)) (p (grid-p g)) (base (fx* j p)) (dest (fx+ (fx* (fx* 2 m) n) (fx* 2 j)))
+           (w (f64* fac (f64-vec-ref (grid-weights g) (fx+ (fx* j 3) 2)))))
+      (if (fx= m (order-count g)) out
+        (bind (c s) (fourier-dot v (grid-trig g) base (fx+ base p) (fx* 2 (fx* m p)) 0.0 0.0)
+          (let ((w0 (if (fx= m 0) w (f64* w 1.4142135623730951))))
+            (fourier-row g v j (fx+ m 1) fac
+              (f64-vec-set (f64-vec-set out dest (f64* c w0)) (fx+ dest 1) (f64* s w0))))))))
+
+  ;; The weighted positive-order Fourier projections need two real lanes per order.
+  (def- fourier-pass ((g Grid) (v f64-vec) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (grid-n g)) out
+      (fourier-pass g v (fx+ j 1) (fourier-row g v j 0 (f64/ 6.283185307179586 (f64 (grid-p g))) out))))
+
+  ;; Integrates a latitude column against the two modes of the same absolute order.
+  (def- analyze-dot ((lat f64-vec) (freq f64-vec) (i i64) (end i64) (j i64) (c f64) (s f64)) -> (values f64 f64)
+    (if (fx= i end) (values c s)
+      (let ((a (f64-vec-ref lat i)))
+        (analyze-dot lat freq (fx+ i 1) end (fx+ j 2)
+          (f64+ c (f64* a (f64-vec-ref freq j))) (f64+ s (f64* a (f64-vec-ref freq (fx+ j 1))))))))
+
+  ;; Writes every coefficient in the public l*l+l+m layout.
+  (def- analyze-coeffs ((g Grid) (freq f64-vec) (m i64) (l i64) (col i64) (out !f64-vec)) -> f64-vec
+    (let ((n (grid-n g)))
+      (cond ((fx= m n) out)
+            ((fx= l n) (analyze-coeffs g freq (fx+ m 1) (fx+ m 1) col out))
+            (t (bind (c s) (analyze-dot (grid-lat g) freq col (fx+ col n) (fx* 2 (fx* m n)) 0.0 0.0)
+                 (let (((v !f64-vec) (f64-vec-set out (coeff l m) c)))
+                   (analyze-coeffs g freq m (fx+ l 1) (fx+ col n)
+                     (if (fx= m 0) v (f64-vec-set v (coeff l (fx- 0 m)) s)))))))))
+
+  ;; Rejects numerical overflow instead of returning non-finite coefficient or sample lanes.
+  (def- finite-result ((v f64-vec)) -> (r/Result f64-vec str)
+    (if (num/finite-vector? v) (r/Ok v) (r/Err "sharm: transform overflow")))
+
+  ;; Analyzes real samples in latitude-major order, with longitude j at 2*pi*j/p.
+  (def (sharm-analyze a) ((l int) (p int) (samples f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (match (b/sharm-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump l) (fixnump p) (transform-fits? l p (car cap))
+                (fx= (len samples) (fx* (fx+ l 1) p)) (num/finite-vector? samples))
+         (match (grid l p)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok g)
+            (let* ((n (grid-n g)) (freq (fourier-pass g samples 0 (f64-vec-make (fx* 2 (fx* n n)) 0.0))))
+              (finite-result (analyze-coeffs g freq 0 0 0 (f64-vec-make (fx* n n) 0.0))))))
+         (r/Err "sharm: invalid transform degrees, grid, samples or budget")))))
+
+  ;; Evaluates the two real spectral degree series sharing one absolute order.
+  (def- synth-degree ((lat f64-vec) (a f64-vec) (n i64) (l i64) (m i64) (i i64) (c f64) (s f64)) -> (values f64 f64)
+    (if (fx= l n) (values c s)
+      (let* ((y (f64-vec-ref lat i)) (vp (f64-vec-ref a (coeff l m)))
+             (vm (if (fx= m 0) 0.0 (f64-vec-ref a (coeff l (fx- 0 m))))))
+        (synth-degree lat a n (fx+ l 1) m (fx+ i n) (f64+ c (f64* y vp)) (f64+ s (f64* y vm))))))
+
+  ;; Forms one latitude's Fourier amplitudes from the signed real coefficients.
+  (def- synth-orders ((g Grid) (a f64-vec) (j i64) (m i64) (out !f64-vec)) -> f64-vec
+    (let ((n (grid-n g)))
+      (if (fx= m (order-count g)) out
+        (bind (c s) (synth-degree (grid-lat g) a n m m (fx+ j (fx* n (order-offset n m))) 0.0 0.0)
+          (let ((idx (fx* 2 m)) (scale (if (fx= m 0) 1.0 1.4142135623730951)))
+            (synth-orders g a j (fx+ m 1)
+              (f64-vec-set (f64-vec-set out idx (f64* scale c)) (fx+ idx 1) (f64* scale s))))))))
+
+  ;; Evaluates a real Fourier series at a single grid longitude.
+  (def- synth-dot ((v f64-vec) (tr f64-vec) (m i64) (end i64) (i i64) (step i64) (acc f64)) -> f64
+    (if (fx= m end) acc
+      (let ((p (f64* (f64-vec-ref v m) (f64-vec-ref tr i)))
+            (q (f64* (f64-vec-ref v (fx+ m 1)) (f64-vec-ref tr (fx+ i 1)))))
+        (synth-dot v tr (fx+ m 2) end (fx+ i step) step (f64+ acc (f64+ p q))))))
+
+  ;; Evaluates all longitudes at one latitude with previously assembled Fourier amplitudes.
+  (def- synth-longitudes ((g Grid) (v f64-vec) (off i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (let ((p (grid-p g)))
+      (if (fx= k p) out
+        (synth-longitudes g v off (fx+ k 1)
+          (f64-vec-set out (fx+ off k) (synth-dot v (grid-trig g) 0 (len v) (fx* k 2) (fx* p 2) 0.0))))))
+
+  ;; Keeps only one temporary Fourier row live while filling the requested signal grid.
+  (def- synth-rows ((g Grid) (a f64-vec) (j i64) (out !f64-vec)) -> f64-vec
+    (let ((n (grid-n g)))
+      (if (fx= j n) out
+        (synth-rows g a (fx+ j 1) (synth-longitudes g
+          (synth-orders g a j 0 (f64-vec-make (fx* 2 n) 0.0)) (fx* j (grid-p g)) 0 out)))))
+
+  ;; A 2L grid is injective only for zero coefficients at orders +/-L.
+  (def- nyquist-free? ((l i64) (p i64) (a f64-vec)) -> bool
+    (or (not (fx= p (fx* 2 l))) (and (f64= (at a (fx* l l)) 0.0) (f64= (at a (fx- (len a) 1)) 0.0))))
+
+  ;; Synthesizes real samples on the same Gauss-Legendre and longitude grid as sharm-analyze.
+  (def (sharm-synthesize a) ((l int) (p int) (a f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (match (b/sharm-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump l) (fixnump p) (transform-fits? l p (car cap))
+                (fx= (len a) (fx* (fx+ l 1) (fx+ l 1))) (nyquist-free? l p a) (num/finite-vector? a))
+         (match (grid l p)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok g) (finite-result (synth-rows g a 0 (f64-vec-make (fx* (grid-n g) p) 0.0)))))
+         (r/Err "sharm: invalid transform degrees, grid, coefficients or budget")))))
+
+  ;; One row of the two Clebsch-Gordan embedding weights for coupling spin j with spin 1/2.
+  (def- cg ((k i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx> i k) out
+      (cg k (fx+ i 1) (f64-vec-set out i (f64sqrt (f64/ (f64 i) (f64 k)))))))
+
+  ;; One reduced Wigner-d cell from four terms of the maximum-spin tensor product.
+  (def- spin-cell ((old f64-vec) (w f64-vec) (k i64) (i i64) (j i64) (c f64) (s f64)) -> f64
+    (let* ((x (f64-vec-ref w (fx- k i))) (y (f64-vec-ref w i))
+           (u (f64-vec-ref w (fx- k j))) (v (f64-vec-ref w j))
+           (p (if (and (fx< i k) (fx< j k))
+                (f64* (f64* (f64* x u) c) (f64-vec-ref old (fx+ (fx* i k) j))) 0.0))
+           (q (if (and (fx< i k) (fx> j 0))
+                (f64* (f64* (f64* x v) s) (f64-vec-ref old (fx- (fx+ (fx* i k) j) 1))) 0.0))
+           (a (if (and (fx> i 0) (fx< j k))
+                (f64* (f64* (f64* y u) s) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) j))) 0.0))
+           (b (if (and (fx> i 0) (fx> j 0))
+                (f64* (f64* (f64* y v) c) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) (fx- j 1)))) 0.0)))
+      (f64+ (f64+ p q) (f64- b a))))
+
+  ;; Materializes one spin k/2 matrix for the next step or for application at integer spin.
+  (def- spin-fill ((old f64-vec) (w f64-vec) (k i64) (i i64) (j i64) (idx i64) (c f64) (s f64) (out !f64-vec)) -> f64-vec
+    (cond ((fx> i k) out)
+          ((fx> j k) (spin-fill old w k (fx+ i 1) 0 idx c s out))
+          (t (spin-fill old w k i (fx+ j 1) (fx+ idx 1) c s (f64-vec-set out idx (spin-cell old w k i j c s))))))
+
+  ;; Recurs in half-integer spin via a real 2x2 fundamental rotation, not a factorial sum.
+  (def- spin-step ((old f64-vec) (k i64) (c f64) (s f64)) -> f64-vec
+    (let ((n (fx+ k 1)))
+      (spin-fill old (cg k 0 (f64-vec-make n 0.0)) k 0 0 0 c s (f64-vec-make (fx* n n) 0.0))))
+
+  ;; Continues the spin recurrence without retaining smaller matrices.
+  (def- spin-through ((old f64-vec) (k i64) (end i64) (c f64) (s f64)) -> f64-vec
+    (if (fx> k end) old (spin-through (spin-step old k c s) (fx+ k 1) end c s)))
+
+  ;; Guards both the public spin degree and all internal matrix buffers.
+  (def- rotation-fits? ((l i64) (cap i64)) -> bool
+    (and (fx>= l 0) (fx<= l 64)
+      (let ((n (fx+ (fx* 2 l) 1))) (and (fx<= (fx* n n) cap) (fx<= (fx* 2 n) cap)))))
+
+  ;; Returns d_l(beta), row-major in ascending orders -l..l, for the active Y rotation.
+  (def (sharm-wigner-d a) ((l int) (beta f64) (lim a)) -> (r/Result f64-vec str)
+    (match (b/sharm-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump l) (rotation-fits? l (car cap)) (num/finite? beta))
+         (let ((h (f64* 0.5 beta)))
+           (finite-result (spin-through (f64-vec-make 1 1.0) 1 (fx* 2 l) (math/cos h) (math/sin h))))
+         (r/Err "sharm: invalid Wigner degree, angle or budget")))))
+
+  ;; Applies e^(-im*angle) to complex coordinates (x,y), keeping the phase local to one spin block.
+  (def- phase ((x f64) (y f64) (m i64) (angle f64)) -> (values f64 f64)
+    (let* ((t0 (f64* (f64 m) angle)) (c (math/cos t0)) (s (math/sin t0)))
+      (values (f64+ (f64* x c) (f64* y s)) (f64- (f64* y c) (f64* x s)))))
+
+  ;; Converts the real basis to complex coefficients, then applies the right Euler phase.
+  (def- spin-input ((a f64-vec) (l i64) (m i64) (i i64) (gamma f64) (out !f64-vec)) -> f64-vec
+    (if (fx> m l) out
+      (let* ((k (if (fx< m 0) (fx- 0 m) m))
+             (f (if (and (fx< m 0) (fx= (fxand k 1) 1)) -0.7071067811865475 0.7071067811865475))
+             (x (f64* (if (fx= m 0) 1.0 f) (f64-vec-ref a (coeff l k))))
+             (y (if (fx= m 0) 0.0 (f64* (if (fx< m 0) f (f64* -1.0 f)) (f64-vec-ref a (coeff l (fx- 0 k)))))))
+        (bind (re im) (phase x y m gamma)
+          (spin-input a l (fx+ m 1) (fx+ i 2) gamma (f64-vec-set (f64-vec-set out i re) (fx+ i 1) im))))))
+
+  ;; Multiplies one reduced Wigner row into the right-phased complex vector.
+  (def- spin-dot ((d f64-vec) (v f64-vec) (i i64) (j i64) (re f64) (im f64)) -> (values f64 f64)
+    (if (fx= j (len v)) (values re im)
+      (let ((a (f64-vec-ref d i)))
+        (spin-dot d v (fx+ i 1) (fx+ j 2) (f64+ re (f64* a (f64-vec-ref v j)))
+          (f64+ im (f64* a (f64-vec-ref v (fx+ j 1))))))))
+
+  ;; Uses only nonnegative output orders: conjugate symmetry supplies the real negative slots.
+  (def- spin-output ((d f64-vec) (v f64-vec) (l i64) (m i64) (alpha f64) (out !f64-vec)) -> !f64-vec
+    (if (fx> m l) out
+      (bind (x y) (spin-dot d v (fx* (fx+ l m) (fx+ (fx* 2 l) 1)) 0 0.0 0.0)
+        (bind (re im) (phase x y m alpha)
+          (let (((v0 !f64-vec) (f64-vec-set out (coeff l m) (if (fx= m 0) re (f64* 1.4142135623730951 re)))))
+            (spin-output d v l (fx+ m 1) alpha
+              (if (fx= m 0) v0 (f64-vec-set v0 (coeff l (fx- 0 m)) (f64* -1.4142135623730951 im)))))))))
+
+  ;; Reuses each degree's Wigner matrix while advancing to the next even spin step.
+  (def- rotate-degrees ((a f64-vec) (d f64-vec) (l i64) (end i64) (c f64) (s f64)
+                        (alpha f64) (gamma f64) (out !f64-vec)) -> f64-vec
+    (let* ((v (spin-input a l (fx- 0 l) 0 gamma (f64-vec-make (fx+ (fx* 4 l) 2) 0.0)))
+           ((o !f64-vec) (spin-output d v l 0 alpha out)))
+      (if (fx= l end) o
+        (let ((k (fx+ (fx* 2 l) 1)))
+          (rotate-degrees a (spin-step (spin-step d k c s) (fx+ k 1) c s) (fx+ l 1) end c s alpha gamma o)))))
+
+  ;; Applies active R=Rz(alpha) Ry(beta) Rz(gamma), returning coefficients of f(R^T omega).
+  (def (sharm-rotate a) ((l int) (a f64-vec) (alpha f64) (beta f64) (gamma f64) (lim a)) -> (r/Result f64-vec str)
+    (match (b/sharm-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump l) (rotation-fits? l (car cap)) (fx= (len a) (fx* (fx+ l 1) (fx+ l 1)))
+                (num/finite-vector? a) (num/finite? beta) (f64< (num/abs alpha) 1e290) (f64< (num/abs gamma) 1e290))
+         (let ((h (f64* 0.5 beta)))
+           (finite-result (rotate-degrees a (f64-vec-make 1 1.0) 0 l (math/cos h) (math/sin h) alpha gamma
+             (f64-vec-make (len a) 0.0))))
+         (r/Err "sharm: invalid rotation degrees, angles, coefficients or budget")))))
+
+  ;; Computes the mean square within a degree block using a fixed accumulation order.
+  (def- power-block ((a f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx= i end) acc
+      (let ((x (f64-vec-ref a i))) (power-block a (fx+ i 1) end (f64+ acc (f64* x x))))))
+
+  ;; Walks the consecutive degree blocks without allocating per-degree scratch.
+  (def- powers ((a f64-vec) (l i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx> l end) out
+      (let* ((n (fx+ l 1)) (size (fx+ (fx* 2 l) 1)) (p (power-block a (fx* l l) (fx* n n) 0.0)))
+        (powers a n end (f64-vec-set out l (f64/ p (f64 size)))))))
+
+  ;; Reports C_l = sum_m a_lm^2/(2*l+1) for an orthonormal real expansion.
+  (def sharm-power ((l int) (a f64-vec)) -> (r/Result f64-vec str)
+    (if (and (fixnump l) (fx>= l 0) (fx<= l 512) (fx= (len a) (fx* (fx+ l 1) (fx+ l 1))) (num/finite-vector? a))
+      (finite-result (powers a 0 l (f64-vec-make (fx+ l 1) 0.0))) (r/Err "sharm: invalid power spectrum inputs")))
+
+  ;; Multiplies one degree by the rotationally symmetric kernel's Legendre multiplier.
+  (def- scale-block ((a f64-vec) (i i64) (end i64) (s f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i end) out
+      (scale-block a (fx+ i 1) end s (f64-vec-set out i (f64* s (f64-vec-ref a i))))))
+
+  ;; The Funk-Hecke theorem diagonalizes convolution with a north-pole-centered kernel.
+  (def- zonal ((a f64-vec) (h f64-vec) (l i64) (out !f64-vec)) -> f64-vec
+    (if (fx= l (len h)) out
+      (let* ((n (fx+ l 1)) (s (f64* (f64sqrt (f64/ 12.566370614359172 (f64 (fx+ (fx* 2 l) 1)))) (f64-vec-ref h l))))
+        (zonal a h n (scale-block a (fx* l l) (fx* n n) s out)))))
+
+  ;; Convolves coefficients with a zonal kernel specified by its orthonormal m=0 coefficients.
+  (def sharm-convolve-zonal ((l int) (a f64-vec) (kernel f64-vec)) -> (r/Result f64-vec str)
+    (if (and (fixnump l) (fx>= l 0) (fx<= l 512) (fx= (len kernel) (fx+ l 1))
+             (fx= (len a) (fx* (len kernel) (len kernel))) (num/finite-vector? a) (num/finite-vector? kernel))
+      (finite-result (zonal a kernel 0 (f64-vec-make (len a) 0.0))) (r/Err "sharm: invalid zonal convolution inputs"))))
