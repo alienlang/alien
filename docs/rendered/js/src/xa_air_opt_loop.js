@@ -2056,7 +2056,7 @@ function xaAirOptLoopGconds(gs, ep, st, fx) {
  * `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne` guard, every group test (xa-air-opt-loop-gcond)
  * free of signed overflow, and the writable plan's probes (`wf`). Returns nil when a term cannot be materialized.
  */
-function xaAirOptLoopBceCond(cks, wf, lp, iv, fx, dk) {
+function xaAirOptLoopBceCond(cks, fcks, wf, lp, iv, fx, dk) {
   const am = al_vec_ref(dk, 2n);
   const pval = al_vec_ref(iv, 2n);
   const c = al_vec_ref(iv, 5n);
@@ -2105,12 +2105,15 @@ function xaAirOptLoopBceCond(cks, wf, lp, iv, fx, dk) {
         ? xaAirOptLoopSemit(tail(ulo), "lv_uh", "i64", "l.sar", [head(xhi), [sym("imm-i"), 3n]], fx)
         : cons(head(xhi), tail(ulo))
     );
+    const ep = [head(b0), head(xhi), head(ulo), head(uhi)];
     const gs = xaAirOptLoopGroups(cks, lp, fx, am, al_vec_ref(tail(uhi), 2n), null);
-    const st = (
+    const st0 = (
       (gs === null)
         ? null
-        : xaAirOptLoopNobad(xaAirOptLoopGconds(head(gs), [head(b0), head(xhi), head(ulo), head(uhi)], [al_vec_ref(tail(uhi), 0n), al_vec_ref(tail(uhi), 1n), tail(gs)], fx), fx)
+        : xaAirOptLoopGconds(head(gs), ep, [al_vec_ref(tail(uhi), 0n), al_vec_ref(tail(uhi), 1n), tail(gs)], fx)
     );
+    const st1 = ((st0 === null) ? null : xaAirOptLoopFfiConds(fcks, lp, iv, fx, am, ep, st0, new Map()));
+    const st = ((st1 === null) ? null : xaAirOptLoopNobad(st1, fx));
     const wc = ((st === null) ? null : ((wf === null) ? cons(al_vec_ref(st, 0n), al_vec_ref(st, 2n)) : xaAirOptLoopWfConds(wf, am, al_vec_ref(st, 2n), al_vec_ref(st, 0n), fx)));
     const ok = ((wc === null) ? null : xaAirOptLoopAll(head(wc), tail(wc), fx));
     if ((ok === null)) {
@@ -2372,14 +2375,15 @@ function xaAirOptLoopBce(fn, fx, lp, iv) {
 }
 
 /**
- * Loop BCE versioning of one canonical loop with at least `mn` bounds checks: returns (new-fn . header-names) or nil.
- * When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
- * containers writable and the clone drops their sandbox and ownership checks with the bounds checks.
+ * Loop BCE/FFI versioning of one canonical loop with at least `mn` bounds or FFI guards: returns (new-fn . header-names)
+ * or nil. When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
+ * containers writable and the clone drops their sandbox and ownership checks with the bounds and FFI checks.
  */
 /** @param {bigint} mn */
 function xaAirOptLoopBceN(fn, fx, lp, iv, mn) {
   const cks = xaAirOptLoopChecks(al_vec_ref(lp, 2n), lp, iv, fx, null);
-  if ((xaListLen(cks) < mn)) {
+  const fcks = xaAirOptLoopFfiChecks(al_vec_ref(lp, 2n), lp, iv, fx, null);
+  if ((al_wrap((xaListLen(cks) + xaListLen(fcks))) < mn)) {
     return null;
   } else {
     const rg = xaAirOptLoopRegion(lp, fx);
@@ -2387,13 +2391,13 @@ function xaAirOptLoopBceN(fn, fx, lp, iv, mn) {
     if (al_eq(lc, sym("no"))) {
       return null;
     } else {
-      const wf = xaAirOptLoopWfPlan(fx, lp, iv, cks);
+      const wf = xaAirOptLoopWfPlan(fx, lp, iv, cks, fcks);
       const dk = xaAirOptLoopDisp(lp, fx, tail(lc));
-      const cr = xaAirOptLoopBceCond(cks, wf, lp, iv, fx, dk);
+      const cr = xaAirOptLoopBceCond(cks, fcks, wf, lp, iv, fx, dk);
       if ((cr === null)) {
         return null;
       } else {
-        return xaAirOptLoopBceApply(fn, fx, lp, iv, cks, head(lc), dk, cr, tail(rg), wf);
+        return xaAirOptLoopBceApply(fn, fx, lp, iv, cks, fcks, head(lc), dk, cr, tail(rg), wf);
       }
     }
   }
@@ -2474,12 +2478,17 @@ function xaAirOptLoopAllInSetP(ids, set_2) {
  * its first block sends short trips to the original loop, its second block (marked `lv-wdisp` under a writable plan,
  * for the ACR revocation xa-air-opt-loop-unforce-fn) picks the clone when every term `cr` holds.
  */
-function xaAirOptLoopBceApply(fn, fx, lp, iv, cks, rm, dk, cr, rids, wf) {
+function xaAirOptLoopBceApply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf) {
   const blocks = al_vec_ref(fx, 0n);
   const ms = al_vec_ref(cr, 3n);
   const cl = xaAirOptLoopClone(xaAirOptLoopCurBlks(rids, rm, blocks, null), fx, "_lf", al_vec_ref(ms, 1n));
   const bmap = al_vec_ref(cl, 1n);
-  const cb1 = xaAirOptLoopForce(al_vec_ref(cl, 0n), xaAirOptLoopCkBids(cks, null), blocks, bmap, 1n);
+  const cb1 = xaAirOptLoopFfiForce(
+    fcks,
+    xaAirOptLoopForce(al_vec_ref(cl, 0n), xaAirOptLoopCkBids(cks, null), blocks, bmap, 1n),
+    blocks,
+    bmap
+  );
   const cb2 = xaAirOptLoopForce(cb1, al_vec_ref(iv, 9n), blocks, bmap, 2n);
   const hn = al_vec_ref(lp, 5n);
   const fh = (bmap.get(hn) ?? null);
@@ -2900,7 +2909,7 @@ function xaAirOptLoopHdrop(sites, blocks, uses, m) {
  * header): the body's setter sites, their distinct container parameters, the forcing map and the check-block test
  * lengths (xa-air-opt-loop-hdrop).
  */
-function xaAirOptLoopWfPlan(fx, lp, iv, cks) {
+function xaAirOptLoopWfPlan(fx, lp, iv, cks, fcks) {
   const blocks = al_vec_ref(fx, 0n);
   const nb = al_len(blocks);
   const blkidx = al_vec_ref(fx, 1n);
@@ -2915,7 +2924,10 @@ function xaAirOptLoopWfPlan(fx, lp, iv, cks) {
   if (((sites === null) || al_eq(sites, sym("no")))) {
     return null;
   } else {
-    const fm = xaAirOptLoopFmapSites(sites, xaAirOptLoopFmapArm(xaAirOptLoopCkBids(cks, null), 1n, xaAirOptLoopFmapArm(al_vec_ref(iv, 9n), 2n, new Map())));
+    const fm = xaAirOptLoopFmapSites(sites, xaAirOptLoopFfiFmap(
+      fcks,
+      xaAirOptLoopFmapArm(xaAirOptLoopCkBids(cks, null), 1n, xaAirOptLoopFmapArm(al_vec_ref(iv, 9n), 2n, new Map()))
+    ));
     const rs = xaAirOptLoopReach([al_vec_ref(lp, 0n)], fm, blocks, blkidx, al_vec_ref(lp, 1n), new Map());
     const hps = (
       al_truthy(xaAirOptLoopSafeBlksP(mapKeys(rs), blocks))

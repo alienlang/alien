@@ -1447,7 +1447,6 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     } else {
         0
     };
-    let _lin = xa_vlin_check_signature(params, ptypes, rtype, rawptypes, rawret);
     let _effok = if (al_truthy(&(hastyp)) ||
             al_truthy(&(head(sig))) ||
             al_truthy(&(xa_list_has_nonnil_p(rawptypes)))) {
@@ -2955,6 +2954,9 @@ pub fn xa_static_fix_expr_p(expr: Val, pfix: Val, funs: Val) -> Val {
                         "f64-vec-len",
                         "i64-vec-len",
                         "f32-vec-len",
+                        "i64-popcnt",
+                        "i64-ctz",
+                        "i64-clz",
                         "i32-vec-len",
                         "i32-vec-ref",
                         "u8-vec-len",

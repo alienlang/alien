@@ -5798,6 +5798,7 @@ xa_air_opt_l_idx_const_disp(IdxOp, ScOp, DispOp, Ci64M) ->
                 (not is_number(K)) orelse
                 (not is_number(Sc)) orelse
                 (not is_number(D)) orelse
+                ((D > 0) andalso (K < 0)) orelse
                 (K < -2147483648) orelse
                 (K > 2147483647) orelse
                 (Sc < 1) orelse

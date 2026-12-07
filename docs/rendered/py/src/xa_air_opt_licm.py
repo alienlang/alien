@@ -95,6 +95,7 @@ def xa_air_opt_licm_pure_ops():
         "l.rotr32",
         "l.ptr.add",
         "l.ptr.from.i64",
+        "l.i64.to.ptr",
         "l.ptr.to.i64",
         "l.sym.addr",
         "h.const"

@@ -2553,7 +2553,128 @@ xa_air_rt_w2s_unbacked_jit_routines() ->
             ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_nojit"]],
             [ret, [nil]]
         ],
-        [routine, "rt_aot_jit_unwind", [[msg, val]], '->', [val], [attrs, noguard], [ret, msg]]
+        [routine, "rt_aot_jit_unwind", [[msg, val]], '->', [val], [attrs, noguard], [ret, msg]],
+        [
+            routine,
+            "rt_sb_unlock_locks_nopar",
+            [[msg, val]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [[tc, i64, ['tc-load', base]], [locks, i64, [load, i64, ['i64->ptr', ['+', tc, 432]], 0]]],
+                [
+                    'if',
+                    ['!=', locks, 0],
+                    [
+                        progn,
+                        [
+                            'if',
+                            ['!=', ['and', locks, 1], 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_perm_lock"]], 0, 0]
+                        ],
+                        [
+                            'if',
+                            ['!=', ['and', locks, 2], 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_sym_lock"]], 0, 0]
+                        ],
+                        [
+                            'if',
+                            ['!=', ['and', locks, 4], 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_lock"]], 0, 0]
+                        ],
+                        [
+                            'if',
+                            ['!=', ['and', locks, 8], 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l1_lock"]], 0, 0]
+                        ],
+                        [
+                            'if',
+                            ['!=', ['and', locks, 16], 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_ux_fd_lock"]], 0, 0]
+                        ],
+                        [
+                            'if',
+                            ['!=', ['and', locks, 32], 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_fut_lock"]], 0, 0]
+                        ],
+                        [
+                            'if',
+                            ['!=', ['and', locks, 64], 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_peer_lock"]], 0, 0]
+                        ]
+                    ]
+                ],
+                [store, i64, ['i64->ptr', ['+', tc, 432]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 440]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 448]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 456]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 464]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 472]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 496]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 504]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 63400]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', tc, 65528]], 0, 0],
+                [
+                    'let',
+                    [
+                        [jht, i64, [load, i64, ['i64->ptr', ['+', tc, 69728]], 0]],
+                        [jhsz, i64, [load, i64, ['i64->ptr', ['+', tc, 69736]], 0]]
+                    ],
+                    [store, i64, ['i64->ptr', ['+', tc, 69728]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', tc, 69736]], 0, 0],
+                    [store, val, ['i64->ptr', ['+', tc, 69744]], 0, [nil]],
+                    ['if', ['!=', jht, 0], ['sys-void', munmap, jht, jhsz]]
+                ],
+                ['tc-store', 'is-major', 0],
+                ['tc-store', 'mv-count', 0],
+                [
+                    'let',
+                    [[mv, ptr, ['i64->ptr', ['+', tc, 232]]]],
+                    [store, val, mv, 0, [nil]],
+                    [store, val, mv, 8, [nil]],
+                    [store, val, mv, 16, [nil]],
+                    [store, val, mv, 24, [nil]]
+                ],
+                [
+                    'let',
+                    [
+                        [maddr, i64, [load, i64, ['i64->ptr', ['+', tc, 88]], 0]],
+                        [msz, i64, [load, i64, ['i64->ptr', ['+', tc, 312]], 0]]
+                    ],
+                    [
+                        'if',
+                        ['!=', maddr, 0],
+                        [
+                            progn,
+                            [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                            [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                            ['sys-void', munmap, maddr, msz]
+                        ]
+                    ]
+                ],
+                [
+                    'let',
+                    [
+                        [ebuf, i64, [load, i64, ['i64->ptr', ['+', tc, 65504]], 0]],
+                        [esz, i64, [load, i64, ['i64->ptr', ['+', tc, 65512]], 0]]
+                    ],
+                    [store, i64, ['i64->ptr', ['+', tc, 65504]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', tc, 65512]], 0, 0],
+                    ['if', ['!=', ebuf, 0], ['sys-void', munmap, ebuf, esz]]
+                ],
+                [
+                    'let',
+                    [[fdp1, i64, [load, i64, ['i64->ptr', ['+', tc, 65520]], 0]]],
+                    [
+                        'if',
+                        ['!=', fdp1, 0],
+                        [progn, [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0], ['sys-void', close, ['-', fdp1, 1]]]
+                    ]
+                ]
+            ]
+        ]
     ].
 
 %% Part 02 of the sb routine bundle assembled by xa-air-rt-w2s-sb-routines: rt_b_xa_jit_call.

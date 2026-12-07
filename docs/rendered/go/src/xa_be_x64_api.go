@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 244 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 245 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1999,10 +1999,32 @@ func xaBeX64NzcVarImm(args any, valtbl any) any {
 	}
 }
 
-// True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
-// `~v` for k = -1, so it is nonzero wherever v != k is known.
+// True when `v` is `(l.val.bits p)` of a proven fixnum `p` (low 3 bits zero, so `v != 0` iff `(v >> 3) != 0`).
 // local
-func xaBeX64NzcDiffP(ins any, v any, k any) any {
+func xaBeX64NzcFixBitsP(v any, defs any, valtbl any) any {
+	vd := alGet(defs, v)
+	vargs := func() any { if ((!(vd == nil)) && alEqual(alStr(xaAirInstOp(vd)), "l.val.bits")) { return xaAirInstArgs(vd) }; return nil }()
+	p := func() any { if (pairp(vargs) && alEq(xaAirVOpTag(alHead(vargs)), alSym("var"))) { return xaAirVOpArg1(alHead(vargs)) }; return nil }()
+	vt := func() any { if (p == nil) { return nil }; return alGet(valtbl, p) }()
+	fs := func() any { if pairp(vt) { return nth(2, vt) }; return nil }()
+	pd := func() any { if (p == nil) { return nil }; return alGet(defs, p) }()
+	return alAnd(
+		(!(p == nil)),
+		func() any {
+			return alOr(
+				xaAirVHasFactP(fs, "fix"),
+				func() any {
+					return ((!(pd == nil)) && alEqual(alStr(xaAirInstOp(pd)), "l.fix.word"))
+				},
+			)
+		},
+	)
+}
+
+// True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)`,
+// `~v` for k = -1, or `(l.sar v 3)` when `v-fix-p` proves low 3 bits of `v` zero (`k = 0`).
+// local
+func xaBeX64NzcDiffP(ins any, v any, k any, vFixP any) any {
 	op := alStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
 	a := nth(0, args)
@@ -2041,6 +2063,18 @@ func xaBeX64NzcDiffP(ins any, v any, k any) any {
 		)
 	} else if alEqual(op, "l.not") {
 		return alAnd(aV, func() any { return (k == -1) })
+	} else if alEqual(op, "l.sar") {
+		return alAnd(
+			vFixP,
+			func() any {
+				return alAnd(
+					aV,
+					func() any {
+						return (alEq(xaAirVOpTag(b), alSym("imm-i")) && (xaAirVOpArg1(b) == 3))
+					},
+				)
+			},
+		)
 	} else {
 		return nil
 	}
@@ -2049,7 +2083,7 @@ func xaBeX64NzcDiffP(ins any, v any, k any) any {
 // Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
 // `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
 // local
-func xaBeX64NzcScan(insts any, i any, n any, v any, k any, nzs any, res any) any {
+func xaBeX64NzcScan(insts any, i any, n any, v any, k any, vFixP any, nzs any, res any) any {
 	if (i >= n) {
 		return res
 	} else {
@@ -2059,16 +2093,16 @@ func xaBeX64NzcScan(insts any, i any, n any, v any, k any, nzs any, res any) any
 		args := xaAirInstArgs(ins)
 		a := func() any { if pairp(args) { return alHead(args) }; return nil }()
 		if (d == nil) {
-			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, nzs, res)
+			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, vFixP, nzs, res)
 		} else if (alEqual(alStr(xaAirInstOp(ins)), "l.ctz") &&
 			alEq(xaAirVOpTag(a), alSym("var")) &&
 			alEqual(alStr(xaAirVDstType(d)), "i64") &&
 			alHas(nzs, xaAirVOpArg1(a))) {
-			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, nzs, alPut(res, xaAirVDstName(d), true))
-		} else if alTruthy(xaBeX64NzcDiffP(ins, v, k)) {
-			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, alPut(nzs, xaAirVDstName(d), true), res)
+			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, vFixP, nzs, alPut(res, xaAirVDstName(d), true))
+		} else if alTruthy(xaBeX64NzcDiffP(ins, v, k, vFixP)) {
+			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, vFixP, alPut(nzs, xaAirVDstName(d), true), res)
 		} else {
-			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, nzs, res)
+			return xaBeX64NzcScan(insts, alWrap((i + 1)), n, v, k, vFixP, nzs, res)
 		}
 	}
 }
@@ -2104,13 +2138,22 @@ func xaBeX64NzcBlk(blks any, i any, defs any, refs any, valtbl any, entry any, r
 		(!(alGet(refs, sn) == 1))) {
 		return res
 	} else {
-		return xaBeX64NzcTarget(blks, 0, xaAirVNblks(blks), sn, alHead(vk), alTail(vk), res)
+		return xaBeX64NzcTarget(
+			blks,
+			0,
+			xaAirVNblks(blks),
+			sn,
+			alHead(vk),
+			alTail(vk),
+			alAnd((alTail(vk) == 0), func() any { return xaBeX64NzcFixBitsP(alHead(vk), defs, valtbl) }),
+			res,
+		)
 	}
 }
 
 // Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
 // local
-func xaBeX64NzcTarget(blks any, j any, n any, sn any, v any, k any, res any) any {
+func xaBeX64NzcTarget(blks any, j any, n any, sn any, v any, k any, vFixP any, res any) any {
 	if (j >= n) {
 		return res
 	} else if alEqual(xaAirBlkName(xaAirVBlkAt(blks, j)), sn) {
@@ -2121,11 +2164,12 @@ func xaBeX64NzcTarget(blks any, j any, n any, sn any, v any, k any, res any) any
 			xaAirVNinsts(insts),
 			v,
 			k,
+			vFixP,
 			func() any { if (k == 0) { return alPut(map[any]any{}, v, true) }; return map[any]any{} }(),
 			res,
 		)
 	} else {
-		return xaBeX64NzcTarget(blks, alWrap((j + 1)), n, sn, v, k, res)
+		return xaBeX64NzcTarget(blks, alWrap((j + 1)), n, sn, v, k, vFixP, res)
 	}
 }
 

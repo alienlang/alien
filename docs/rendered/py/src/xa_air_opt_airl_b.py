@@ -3997,6 +3997,7 @@ def xa_air_opt_l_idx_const_disp(idx_op, sc_op, disp_op, ci64_m):
             (not numberp(k)) or
             (not numberp(sc)) or
             (not numberp(d)) or
+            ((d > 0) and (k < 0)) or
             (k < -2147483648) or
             (k > 2147483647) or
             (sc < 1) or

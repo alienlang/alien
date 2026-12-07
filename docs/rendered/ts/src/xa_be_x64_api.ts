@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 244 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 245 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2015,12 +2015,39 @@ function xaBeX64NzcVarImm(args: unknown, valtbl: unknown): unknown {
   }
 }
 
+/** True when `v` is `(l.val.bits p)` of a proven fixnum `p` (low 3 bits zero, so `v != 0` iff `(v >> 3) != 0`). */
+// local
+function xaBeX64NzcFixBitsP(v: unknown, defs: unknown, valtbl: unknown): unknown {
+  const vd = (defs.get(v) ?? null);
+  const vargs = (
+    ((!(vd === null)) && al_equal(al_str(xaAirInstOp(vd)), "l.val.bits"))
+      ? xaAirInstArgs(vd)
+      : null
+  );
+  const p = (
+    (pairp(vargs) && al_eq(xaAirVOpTag(head(vargs)), sym("var")))
+      ? xaAirVOpArg1(head(vargs))
+      : null
+  );
+  const vt = ((p === null) ? null : (valtbl.get(p) ?? null));
+  const fs = (pairp(vt) ? nth(2n, vt) : null);
+  const pd = ((p === null) ? null : (defs.get(p) ?? null));
+  return (
+    (!(p === null))
+      ? al_or(
+        xaAirVHasFactP(fs, "fix"),
+        () => (al_bool((!(pd === null))) && al_equal(al_str(xaAirInstOp(pd)), "l.fix.word"))
+      )
+      : null
+  );
+}
+
 /**
- * True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
- * `~v` for k = -1, so it is nonzero wherever v != k is known.
+ * True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)`,
+ * `~v` for k = -1, or `(l.sar v 3)` when `v-fix-p` proves low 3 bits of `v` zero (`k = 0`).
  */
 // local
-function xaBeX64NzcDiffP(ins: unknown, v: unknown, k: unknown): unknown {
+function xaBeX64NzcDiffP(ins: unknown, v: unknown, k: unknown, vFixP: unknown): unknown {
   const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   const a = nth(0n, args);
@@ -2050,6 +2077,16 @@ function xaBeX64NzcDiffP(ins: unknown, v: unknown, k: unknown): unknown {
     );
   } else if (al_equal(op, "l.not")) {
     return (al_truthy(aV) ? al_bool((k === -1n)) : null);
+  } else if (al_equal(op, "l.sar")) {
+    return (
+      al_truthy(vFixP)
+        ? (
+          al_truthy(aV)
+            ? (al_eq(xaAirVOpTag(b), sym("imm-i")) && al_bool((xaAirVOpArg1(b) === 3n)))
+            : null
+        )
+        : null
+    );
   } else {
     return null;
   }
@@ -2060,7 +2097,7 @@ function xaBeX64NzcDiffP(ins: unknown, v: unknown, k: unknown): unknown {
  * `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
  */
 // local
-function xaBeX64NzcScan(insts: unknown, i: unknown, n: unknown, v: unknown, k: unknown, nzs: unknown, res: unknown): unknown {
+function xaBeX64NzcScan(insts: unknown, i: unknown, n: unknown, v: unknown, k: unknown, vFixP: unknown, nzs: unknown, res: unknown): unknown {
   if ((i >= n)) {
     return res;
   } else {
@@ -2070,16 +2107,16 @@ function xaBeX64NzcScan(insts: unknown, i: unknown, n: unknown, v: unknown, k: u
     const args = xaAirInstArgs(ins);
     const a = (pairp(args) ? head(args) : null);
     if ((d === null)) {
-      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, nzs, res);
+      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, vFixP, nzs, res);
     } else if ((al_equal(al_str(xaAirInstOp(ins)), "l.ctz") &&
       al_eq(xaAirVOpTag(a), sym("var")) &&
       al_equal(al_str(xaAirVDstType(d)), "i64") &&
       nzs.has(xaAirVOpArg1(a)))) {
-      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, nzs, mapPut(res, xaAirVDstName(d), true));
-    } else if (al_truthy(xaBeX64NzcDiffP(ins, v, k))) {
-      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, mapPut(nzs, xaAirVDstName(d), true), res);
+      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, vFixP, nzs, mapPut(res, xaAirVDstName(d), true));
+    } else if (al_truthy(xaBeX64NzcDiffP(ins, v, k, vFixP))) {
+      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, vFixP, mapPut(nzs, xaAirVDstName(d), true), res);
     } else {
-      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, nzs, res);
+      return xaBeX64NzcScan(insts, al_wrap((i + 1n)), n, v, k, vFixP, nzs, res);
     }
   }
 }
@@ -2119,20 +2156,20 @@ function xaBeX64NzcBlk(blks: unknown, i: unknown, defs: unknown, refs: unknown, 
     (!((refs.get(sn) ?? null) === 1n)))) {
     return res;
   } else {
-    return xaBeX64NzcTarget(blks, 0n, xaAirVNblks(blks), sn, head(vk), tail(vk), res);
+    return xaBeX64NzcTarget(blks, 0n, xaAirVNblks(blks), sn, head(vk), tail(vk), ((tail(vk) === 0n) ? xaBeX64NzcFixBitsP(head(vk), defs, valtbl) : null), res);
   }
 }
 
 /** Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0). */
 // local
-function xaBeX64NzcTarget(blks: unknown, j: unknown, n: unknown, sn: unknown, v: unknown, k: unknown, res: unknown): unknown {
+function xaBeX64NzcTarget(blks: unknown, j: unknown, n: unknown, sn: unknown, v: unknown, k: unknown, vFixP: unknown, res: unknown): unknown {
   if ((j >= n)) {
     return res;
   } else if (al_equal(xaAirBlkName(xaAirVBlkAt(blks, j)), sn)) {
     const insts = xaAirBlkInsts(xaAirVBlkAt(blks, j));
-    return xaBeX64NzcScan(insts, 0n, xaAirVNinsts(insts), v, k, ((k === 0n) ? mapPut(new Map(), v, true) : new Map()), res);
+    return xaBeX64NzcScan(insts, 0n, xaAirVNinsts(insts), v, k, vFixP, ((k === 0n) ? mapPut(new Map(), v, true) : new Map()), res);
   } else {
-    return xaBeX64NzcTarget(blks, al_wrap((j + 1n)), n, sn, v, k, res);
+    return xaBeX64NzcTarget(blks, al_wrap((j + 1n)), n, sn, v, k, vFixP, res);
   }
 }
 

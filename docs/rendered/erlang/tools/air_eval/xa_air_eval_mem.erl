@@ -3061,6 +3061,9 @@ xaire_packed_rt_spec(Rname) ->
         AlCase_19 when AlCase_19 =:= "rt_b_strbuf_clear"; AlCase_19 =:= "rt_fbip_strbuf_clear" -> al_cons(1, 'strbuf-clear!');
         "rt_b_f64_to_bits" -> al_cons(1, 'f64->bits');
         "rt_b_bits_to_f64" -> al_cons(1, 'bits->f64');
+        "rt_b_i64_popcnt" -> al_cons(1, 'i64-popcnt');
+        "rt_b_i64_ctz" -> al_cons(1, 'i64-ctz');
+        "rt_b_i64_clz" -> al_cons(1, 'i64-clz');
         _ -> nil
     end.
 

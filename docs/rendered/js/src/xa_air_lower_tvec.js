@@ -287,7 +287,7 @@ function xaAirH2lTvecRefFinish(ek, rtn, xOp, iOp, er, sblk, jblk, src, dst, fact
  * `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
  */
 function xaAirH2lEmitTvecRefChk(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
-  if (al_truthy(xaAirH2lTvecTrapP(ek, rtn, known))) {
+  if (al_truthy(xaAirH2lTvecTrapP(ek, rtn, known, attrs))) {
     return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st);
   } else {
     return xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st);
@@ -296,12 +296,13 @@ function xaAirH2lEmitTvecRefChk(ek, rtn, xOp, iOp, known, constK, knownFix, inb,
 
 /**
  * True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
- * receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn`.
+ * receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn` unless
+ * `fxuse` proves the immediately following instruction is an `h.fx.*` op that traps `int` on any non-fixnum.
  */
 // local
-function xaAirH2lTvecTrapP(ek, rtn, known) {
+function xaAirH2lTvecTrapP(ek, rtn, known, attrs) {
   return (
-    (!(al_eq(ek, sym("i64"))))
+    ((!(al_eq(ek, sym("i64")))) || (!(xaAirVGetAttr(attrs, "fxuse") === null)))
       ? (al_truthy(known) ? known : al_bool((!(al_equal(rtn, "rt_b_at")))))
       : null
   );
@@ -450,8 +451,8 @@ function xaAirH2lCloseTrapCall(rtn, xOp, iOp, src, st) {
 }
 
 /**
- * Finish a trap-form read in its load block: floats join the unboxed-f64 map and i32/u8 lanes become `tag0`
- * fixnums directly in `dst`.
+ * Finish a trap-form read in its load block: floats join the unboxed-f64 map, i32/u8 lanes become `tag0`
+ * fixnums directly in `dst`, and fixnum-consumed i64 lanes check 61-bit range with `l.mul.ovf` and trap `int`.
  */
 // local
 function xaAirH2lTvecRefFinishTr(ek, er, dst, facts, attrs, st) {
@@ -460,6 +461,25 @@ function xaAirH2lTvecRefFinishTr(ek, er, dst, facts, attrs, st) {
   } else if (al_eq(ek, sym("f32"))) {
     const wr = xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(er)]], st);
     return tail(xaAirH2lBoxF64To(head(wr), dst, facts, attrs, tail(wr)));
+  } else if (al_eq(ek, sym("i64"))) {
+    const src = xaAirH2lStSrc(st);
+    const brt = xaAirH2lEnsureTypeTrapBlk("int", src, st);
+    const itblk = head(brt);
+    const sxv = xaAirH2lFreshVal(tail(brt));
+    const ovv = xaAirH2lFreshVal(tail(sxv));
+    const s1 = xaAirH2lEmit(
+      [[head(sxv), "i64"], [head(ovv), "b1"]],
+      "l.mul.ovf",
+      [[sym("var"), head(er)], [sym("imm-i"), 8n]],
+      null,
+      tail(ovv)
+    );
+    const bro = xaAirH2lFreshBlk(s1);
+    const s2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(ovv), itblk, null, head(bro), null, src), tail(bro));
+    const s3 = xaAirH2lFinishLocalTrapBlk("int", itblk, src, s2);
+    const s4 = xaAirH2lOpenBlk(head(bro), null, null, s3);
+    const s5 = xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(sxv)]], [["tag0", true]], s4);
+    return xaAirH2lStSetKinds(s5, xaSbPut(dst, "fix", xaAirH2lStKmap(s5)), xaAirH2lStDkmap(s5));
   } else {
     const xr = xaAirH2lEmitFresh(
       "i64",
@@ -529,11 +549,15 @@ function xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb
   return xaAirH2lTvecRefFinish(ek, rtn, xOp, iOp, er, sblk, jblk, src, dst, facts, attrs, tail(er));
 }
 
-/** Unbox/validate lane value `x` for packed setter of kind `ek` and emit `l.storex`. */
+/**
+ * Unbox/validate lane value `x` for packed setter of kind `ek` and emit `l.storex`. For 8-byte lanes (`f64`/`i64`),
+ * `i-var` holds the tagged fixnum bits (byte offset, scale 1) matching `xa-air-h2l-tvec-load-raw`.
+ */
 // local
 function xaAirH2lEmitPackedSetStore(ek, v, iVar, x, knownX, fail, src, st) {
   const ty = xaAirH2lTvecEty(ek);
-  const sc = xaAirH2lTvecScale(ek);
+  const sc0 = xaAirH2lTvecScale(ek);
+  const sc = ((sc0 === 8n) ? 1n : sc0);
   if (al_truthy(xaAirH2lTvecFloatP(ek))) {
     const fr = xaAirH2lUnboxF64Chk(x, knownX, fail, src, st);
     const lane = (
@@ -591,15 +615,17 @@ function xaAirH2lEmitPackedSetStore(ek, v, iVar, x, knownX, fail, src, st) {
  * Checks sandbox != 2, subtag (skipped if `known-v`), in-place ownership via `rt_w1d_vec_writable` (the nursery or
  * current arena, or old space outside arenas: the exact test the FBIP routines apply, so large vectors stay inline;
  * expanded inline on x86-64, zero privileged TC slot reads in user AIR!), non-negative in-bounds fixnum index, and raw
- * lane value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). Cold slow path
- * re-boxes elided f64 if needed and delegates to the full FBIP routine for frozen/sandboxed/negative-index/
- * fixnum-to-f64/error cases.
+ * lane value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). For 8-byte lanes (`i64`/`f64`),
+ * checks the tagged fixnum bits directly against `len << 3` and stores with scale 1, sharing the exact bounds expression
+ * and byte offset with `i64-vec-ref`/`f64-vec-ref`. Cold slow path re-boxes elided f64 if needed and delegates to the
+ * full FBIP routine for frozen/sandboxed/negative-index/fixnum-to-f64/error cases.
  */
 function xaAirH2lEmitPackedSet(ek, args, knownV, knownI, knownX, dst, st) {
   const v = nth(1n, args);
   const idx = nth(2n, args);
   const x = nth(3n, args);
   const uvX = (al_truthy(xaAirH2lTvecFloatP(ek)) ? xaAirH2lLookupUnboxedF64(x, st) : null);
+  const bitsP = xaAirH2lTvecBitsIdxP(ek);
   const src = xaAirH2lStSrc(st);
   const slow = xaAirH2lFreshBlk(st);
   const fail = head(slow);
@@ -623,8 +649,17 @@ function xaAirH2lEmitPackedSet(ek, args, knownV, knownI, knownX, dst, st) {
   const s3 = xaAirH2lGuard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0n]], fail, src, tail(owner));
   const s4 = (al_truthy(knownI) ? s3 : xaAirH2lEmitFixGuard(idx, fail, src, s3));
   const iw = xaAirH2lEmitFresh("i64", "l.val.bits", [idx], s4);
-  const i = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(iw)], [sym("imm-i"), 3n]], tail(iw));
-  const lenr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], v, [sym("imm-i"), 3n]], tail(i));
+  const i = (
+    al_truthy(bitsP)
+      ? iw
+      : xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(iw)], [sym("imm-i"), 3n]], tail(iw))
+  );
+  const lenr0 = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], v, [sym("imm-i"), 3n]], tail(i));
+  const lenr = (
+    al_truthy(bitsP)
+      ? xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(lenr0)], [sym("imm-i"), 3n]], tail(lenr0))
+      : lenr0
+  );
   const s5 = xaAirH2lGuard("l.ult", [[sym("var"), head(i)], [sym("var"), head(lenr)]], fail, src, tail(lenr));
   const s7 = xaAirH2lEmitPackedSetStore(ek, v, head(i), x, (al_truthy(knownX) ? knownX : al_bool((!(uvX === null)))), fail, src, s5);
   const s8 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [xaAirVOpArg1(v)], src), s7);

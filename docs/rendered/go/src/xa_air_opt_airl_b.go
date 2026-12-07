@@ -5535,6 +5535,7 @@ func xaAirOptLIdxConstDisp(idxOp any, scOp any, dispOp any, ci64M any) any {
 			(!numberp(k)) ||
 			(!numberp(sc)) ||
 			(!numberp(d)) ||
+			((d > 0) && (k < 0)) ||
 			(k < -2147483648) ||
 			(k > 2147483647) ||
 			(sc < 1) ||
