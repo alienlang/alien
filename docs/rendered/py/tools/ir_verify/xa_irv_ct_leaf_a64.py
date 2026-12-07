@@ -158,6 +158,15 @@ def xcl_a64_dpi(w: int):
             return xcl_bad(4, "unallocated move wide")
     elif al_num_eq(k, 3):
         return xcl_bad(4, "add/sub immediate with tags")
+    elif (al_num_eq(k, 6) and
+        al_num_eq(xcl_ab(w, 29, 3), 6) and
+        al_num_eq(xcl_ab(w, 16, 7), 64) and
+        (xcl_ab(w, 10, 6) <= 30)):
+        return vec_set(
+            xcl_ins(4, 16, xcl_az(rd), xcl_az(rn), None, -1, "ubfx lo"),
+            9,
+            al_wrap((al_wrap((2 << (xcl_ab(w, 10, 6) & 63))) - 1))
+        )
     elif al_num_eq(k, 6):
         return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), (xcl_az(rd) if al_num_eq(xcl_ab(w, 29, 2), 1) else None)), "bitfield")
     else:
@@ -190,6 +199,8 @@ def xcl_a64_dpr(w: int):
             return xcl_a4(cons(80, xcl_az(rd)), xav_append_fast(xcl_az(rn), xcl_az(rm)), "ands")
         elif (al_num_eq(opc, 1) and
             al_num_eq(nb, 0) and
+            al_truthy(sh0) and
+            al_num_eq(xcl_ab(w, 31, 1), 1) and
             (not al_num_eq(rn, rm)) and
             (not al_num_eq(rn, 31)) and
             (not al_num_eq(rm, 31))):
@@ -396,7 +407,9 @@ def xcl_a64_simd(w: int):
         return xcl_a4([rd], [rd, rn, rm], "sha256 3-reg")
     elif al_num_eq((w & 4294839296), 1579681792):
         return xcl_a4([rd], [rd, rn], "sha256su0")
-    elif al_num_eq((w & 4292915200), 3462430720):
+    elif al_num_eq((w & 4292934656), 3462433792):
+        return xcl_a4([rd], [rn, rm], "rax1")
+    elif (al_num_eq((w & 4292931584), 3462430720) and (xcl_ab(w, 10, 2) <= 2)):
         return xcl_a4([rd], [rd, rn, rm], "sha512 3-reg")
     elif al_num_eq((w & 4294963200), 3468722176):
         return xcl_a4([rd], [rd, rn], "sha512su0")
@@ -601,8 +614,71 @@ def xcl_unit_cases():
             "",
             "rt_aead_aes128_gcm_hw"
         ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
         ["aarch64", "0000c03d 2028a14e c0035fd6", None, "secret left in v0"],
         ["aarch64", "0000c03d 2040a14e c0035fd6", None, "secret left in v0"],
+        ["aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", None, "secret left in v3"],
+        ["aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", True, ""],
+        ["aarch64", "0000c03d 808c65ce c0035fd6", True, ""],
+        ["aarch64", "ff831ff8 c0035fd6", None, "outside the allocated frame"],
+        ["aarch64", "e10340f9 c0035fd6", None, "outside the allocated frame"],
+        ["aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", True, ""],
+        [
+            "aarch64",
+            "010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        ["aarch64", "0b0040f9 610140b9 c0035fd6", None, "secret left in x1", "rt_aead_aes128_ecb_hw"],
+        ["aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", True, "", "rt_aead_aes128_ecb_hw"],
+        [
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+            True,
+            "",
+            "rt_aead_chacha20_avx2"
+        ],
+        [
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_chacha20_avx2"
+        ],
         [
             "aarch64",
             "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",

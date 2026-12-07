@@ -1,10 +1,13 @@
-// [Alien pure view (js) | 128 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 131 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -684,6 +687,28 @@ function xclStepStack(st, ins, op, av) {
   }
 }
 
+/** AArch64 has no red zone: tracked stack accesses must fit in the currently allocated frame. */
+function xclA64FrameErr(st, ins, av) {
+  const mem = al_at(ins, 4n);
+  if (((mem === null) || (!(al_at(av, 0n) === 31n)))) {
+    return null;
+  } else {
+    const ea = xclEa(st, mem);
+    const k = al_at(ea, 0n);
+    const sp = xclRv(st, 31n);
+    if ((k === 1n)) {
+      return "unbounded offset in AArch64 stack access";
+    } else if (((k === 0n) &&
+      ((!(xclK(sp) === 5n)) ||
+        (al_at(ea, 1n) < xclSphi(sp)) ||
+        (al_wrap((al_at(ea, 2n) + al_at(mem, 3n))) > 0n)))) {
+      return "stack access outside the allocated frame";
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Transfer of one non-branch instruction under arch info av (vec spk fk vkeys pubm): (pair state errors). */
 function xclStep(st, ins, av) {
   const op = al_at(ins, 1n);
@@ -691,18 +716,8 @@ function xclStep(st, ins, av) {
   const pubm = al_at(av, 3n);
   const ml = xclMload(st, ins, pubm);
   const lv = head(ml);
-  const e0 = (
-    (tail(ml) === null)
-      ? (() => {
-        const e = xclSaddrErr(st, ins);
-        if ((e === null)) {
-          return null;
-        } else {
-          return [e];
-        }
-      })()
-      : [tail(ml)]
-  );
+  const err = al_or(tail(ml), () => al_or(xclSaddrErr(st, ins), () => xclA64FrameErr(st, ins, av)));
+  const e0 = ((err === null) ? null : [err]);
   const sv = xclJkeys(st, al_at(ins, 3n), ((lv === -1n) ? -1n : lv));
   const gv = ((sv === -1n) ? 1n : sv);
   if ((op === 14n)) {
@@ -716,6 +731,8 @@ function xclStep(st, ins, av) {
       return xclFinish(st, ins, xclLeaV(st, al_at(ins, 4n)), av, e0);
     } else if ((op === 13n)) {
       return xclFinish(st, ins, xclNorm(gv), av, ((gv === 2n) ? cons("bit scan of a secret operand", e0) : e0));
+    } else if ((op === 16n)) {
+      return xclFinish(st, ins, ((xclK(gv) === 1n) ? xclPv(al_at(ins, 9n)) : xclNorm(gv)), av, e0);
     } else {
       return xclFinish(st, ins, xclAdd2V(xclRv(st, head(al_at(ins, 3n))), xclRv(st, nth(1n, al_at(ins, 3n)))), av, e0);
     }
@@ -819,9 +836,54 @@ function xclProp(cx, j0, st) {
   }
 }
 
+/** Check that no branch can enter a verdict sequence after its first instruction. */
+/** @param {bigint} lo @param {bigint} hi */
+function xclVerdictLinear(lo, hi, leaders) {
+  return (
+    (lo > hi)
+      ? true
+      : ((!leaders.has(lo)) ? xclVerdictLinear(al_wrap((lo + 1n)), hi, leaders) : null)
+  );
+}
+
 /**
- * Check that a conditional branch tests public data, or is a declared verdict branch (prev is an OR fold / vptest
- * whose result the branch tests): (pair cx verdict-p).
+ * The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
+ * (tag pointer load, two tag loads, two XORs, ORR); the only variable encoding is the CBZ target.
+ */
+/** @param {bigint} i @param {bigint} key */
+function xclCcVerdict(cx, i, ins, st, key) {
+  const sig = (cx.get("cc-verdict") ?? null);
+  const off = al_wrap((al_at(ins, 11n) - 24n));
+  return (
+    (sig === null)
+      ? true
+      : (
+        (off >= 0n)
+          ? (
+            (key === 8n)
+              ? (
+                (al_at(ins, 9n) === 10n)
+                  ? (
+                    (xclRv(st, 15n) === 3n)
+                      ? (
+                        al_truthy(xclVerdictLinear(al_wrap((i - 5n)), i, (cx.get("lead") ?? null)))
+                          ? stringEqAt((cx.get("code") ?? null), al_wrap(((cx.get("base") ?? null) + off)), sig)
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+  );
+}
+
+/**
+ * Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
+ * AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
  */
 /** @param {bigint} i */
 function xclCondChk(cx, i, ins, st, prev) {
@@ -832,7 +894,10 @@ function xclCondChk(cx, i, ins, st, prev) {
   } else if (((!(prev === null)) &&
     al_truthy(al_at(prev, 7n)) &&
     al_truthy(member(key, al_at(prev, 2n))) &&
-    (al_at((cx.get("pol") ?? null), 1n) > 0n))) {
+    (al_at((cx.get("pol") ?? null), 1n) > 0n) &&
+    ((!(al_equal((cx.get("arch") ?? null), "aarch64"))) ||
+      (al_truthy(member(al_at(ins, 9n), [10n, 11n])) && (!(cx.get("lead") ?? null).has(i)))) &&
+    al_truthy(xclCcVerdict(cx, i, ins, st, key)))) {
     return cons(mapPut(cx, "vd", mapPut((cx.get("vd") ?? null), i, true)), true);
   } else {
     return cons(xclErr(cx, i, "conditional branch on secret data"), null);
@@ -915,7 +980,7 @@ function xclSecKeys(st, ks, acc) {
   }
 }
 
-/** Checks at `ret`: balanced stack pointer, untainted AArch64 link register, no secret vector register and no secret frame cell. */
+/** Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return. */
 /** @param {bigint} i */
 function xclRet(cx, i, st) {
   const av = (cx.get("av") ?? null);
@@ -926,7 +991,7 @@ function xclRet(cx, i, st) {
       ? xclErr(cx0, i, "secret link register x30 at ret")
       : cx0
   );
-  const vs = xclSecKeys(st, al_at(av, 2n), null);
+  const vs = xclSecKeys(st, append((cx.get("wipe-gprs") ?? null), al_at(av, 2n)), null);
   const cx2 = (
     (vs === null)
       ? cx1
@@ -1080,8 +1145,8 @@ function xclResolve(im, om, n, addr, i, lead, errs) {
 }
 
 /**
- * Policy of a known leaf: (vec kind max-verdicts) with kind 0 = probe (public inputs only), 1 = context struct in the
- * first argument register, 2 = pointer arguments; nil for an unknown symbol.
+ * Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+ * probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
  */
 /** @param {string} arch @param {string} name */
 function xclPolicy(arch, name) {
@@ -1091,12 +1156,15 @@ function xclPolicy(arch, name) {
         ["rt_aead_hw_probe", 0n, 0n],
         ["rt_sha512_hw_probe", 0n, 0n],
         ["rt_pqc_hw_probe", 0n, 0n],
-        ["rt_aead_aes128_ecb_hw", 1n, 0n],
+        ["rt_aead_aes128_ecb_hw", 1n, 0n, [1n, 2n, 3n, 4n, 9n]],
         ["rt_aead_aes128_gcm_hw", 1n, 1n],
         ["rt_aead_aes256_gcm_hw", 1n, 1n],
-        ["rt_aead_chacha20_avx2", 1n, 0n],
+        ["rt_aead_chacha20_avx2", 1n, 1n, sym("strict-cc")],
         ["rt_sha512_blocks_hw", 2n, 0n],
-        ["rt_sha256_blocks_shani", 2n, 0n]
+        ["rt_keccak1x_hw", 2n, 0n],
+        ["rt_sha256_blocks_shani", 2n, 0n],
+        ["rt_ntt_a64", 2n, 0n],
+        ["rt_pqmul_a64", 2n, 0n]
       ]
       : [
         ["rt_aead_hw_probe", 0n, 0n],
@@ -1122,8 +1190,13 @@ function xclPolicy(arch, name) {
 function xclPolicyFind(tbl, name) {
   if ((tbl === null)) {
     return null;
-  } else if (al_equal(head(head(tbl)), name)) {
-    return [nth(1n, head(tbl)), nth(2n, head(tbl))];
+  } else if (al_equal(caar(tbl), name)) {
+    const row = cdar(tbl);
+    if ((tail(tail(row)) === null)) {
+      return [head(row), nth(1n, row)];
+    } else {
+      return [head(row), nth(1n, row), nth(2n, row)];
+    }
   } else {
     return xclPolicyFind(tail(tbl), name);
   }
@@ -1142,7 +1215,10 @@ function xclKnownLeaves(arch) {
       "rt_aead_aes256_gcm_hw",
       "rt_aead_chacha20_avx2",
       "rt_sha512_blocks_hw",
-      "rt_sha256_blocks_shani"
+      "rt_keccak1x_hw",
+      "rt_sha256_blocks_shani",
+      "rt_ntt_a64",
+      "rt_pqmul_a64"
     ];
   } else {
     return [
@@ -1254,7 +1330,22 @@ function xclAudit(code, p, size, addr, arch, sym_2, pol) {
   const av = xclAv(arch, pk);
   const ctxk = (al_equal(arch, "aarch64") ? 0n : 7n);
   const st0 = xclInitSt(al_at(av, 0n), ((pk === 1n) ? [cons(ctxk, 3n)] : null));
+  const extra = ((al_len(pol) > 2n) ? al_at(pol, 2n) : null);
+  const strictCc = al_eq(extra, sym("strict-cc"));
+  const ccSig = (
+    al_truthy(strictCc)
+      ? xclUnhex("ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa", 0n, null)
+      : null
+  );
   const cx0 = xclCxNew([
+    "cc-verdict",
+    ccSig,
+    "wipe-gprs",
+    (al_truthy(strictCc) ? null : extra),
+    "code",
+    code,
+    "base",
+    p,
     "ins",
     al_at(r, 0n),
     "n",
