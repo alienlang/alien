@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 208 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_hdr_tnames/3, xa_mod_rw_hdr_tcon/2, xa_mod_rw_hdr_tcons/3, xa_mod_rw_where_cons/4, xa_mod_rw_type_all/4, xa_mod_rw_def_hdr_cons/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_trait_name/2, xa_mod_rw_method_name/3, xa_mod_tp_set/2, xa_mod_rw_trait_ctrs/4, xa_mod_rw_trait_msig/3, xa_mod_rw_trait_method/5, xa_mod_rw_trait_methods/6, xa_mod_rw_super_spec/2, xa_mod_rw_super_list/3, xa_mod_rw_super_entry/2, xa_mod_rw_trait_form/2, xa_mod_rw_impl_method/4, xa_mod_rw_impl_methods/5, xa_mod_rw_assoc_decl/4, xa_mod_rw_assoc_bind/2, xa_mod_rw_impl_form/2, xa_mod_rw_cimpl_form/2, xa_mod_rw_pimpl_form/2, xa_mod_pimpl_tp_set/2, xa_mod_rw_pimpl_tps/3, xa_mod_rw_top_list_u/6, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_ext/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_ext/5, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_push_pairs/2, xa_mod_chk_expr_slow/3, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_xam_mangled_p/1, xa_mod_own_of_def/3, xa_tr_impl_helper_p/1, xa_mod_decl_own/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_some_spec/5, xa_ta_rw_some_inits/6, xa_ta_rw_some_ents/6, xa_ta_rw_pat/5, xa_ta_rw_pslots/6, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_expand_lim_d/3, xa_ta_chk_foreign_refined/2, xa_ta_mark_refined_metas/3, xa_ta_own_metas/2, xa_ta_own_metas_d/2, xa_ta_xif_expand_if/2, xa_ta_xif_expand_d/2, xa_expand_macros_body/2, xa_expand_macros_pre_b/2, xa_expand_macros_post_b/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_cmod_xcmqlbls/1, xa_cmod_xcmdbg/1, xa_cmod_qlbl_find/2, xa_cmod_quote_lbl_get/3, xa_cmod_add_quote_lbl/4, xa_cmod_prereg_quote/4, xa_cmod_prereg_quote_item/2, xa_cmod_prereg_quote_keys/3, xa_cmod_prereg_quote_dm/2]).
+-export([xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_hdr_tnames/3, xa_mod_rw_hdr_tcon/2, xa_mod_rw_hdr_tcons/3, xa_mod_rw_where_cons/4, xa_mod_rw_type_all/4, xa_mod_rw_def_hdr_cons/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_trait_name/2, xa_mod_rw_method_name/3, xa_mod_tp_set/2, xa_mod_rw_trait_ctrs/4, xa_mod_rw_trait_msig/3, xa_mod_rw_trait_method/5, xa_mod_rw_trait_methods/6, xa_mod_rw_super_spec/2, xa_mod_rw_super_list/3, xa_mod_rw_super_entry/2, xa_mod_rw_trait_form/2, xa_mod_rw_impl_method/4, xa_mod_rw_impl_methods/5, xa_mod_rw_assoc_decl/4, xa_mod_rw_assoc_bind/2, xa_mod_rw_impl_form/2, xa_mod_rw_cimpl_form/2, xa_mod_rw_pimpl_form/2, xa_mod_pimpl_tp_set/2, xa_mod_rw_pimpl_tps/3, xa_mod_rw_top_list_u/6, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_ext/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_ext/5, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_push_pairs/2, xa_mod_chk_expr_slow/3, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_decl_names/2, xa_mod_trait_members/2, xa_mod_impl_members/2, xa_mod_chk_names_own/2, xa_mod_chk_mtop_members/2, xa_mod_xam_mangled_p/1, xa_mod_own_of_def/3, xa_tr_impl_helper_p/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_gen_collisions/2, xa_mod_gen_own_all/3, xa_mod_gen_own_rev/3, xa_mod_gen_head/1, xa_mod_gen_units/2, xa_mod_gen_hdr_str/1, xa_mod_gen_scan/5, xa_mod_gen_note_all/7, xa_mod_gen_note/7, xa_mod_gen_scope/1, xa_mod_gen_decl_names/3, xa_mod_gen_sfields/3, xa_mod_gen_sure_type_p/3, xa_mod_gen_builtin_type_p/1, xa_mod_gen_decls/2, xa_mod_chk_decl_members/3, xa_mod_chk_variant_members/2, xa_mod_chk_no_slash_names/1, xa_mod_gen_sure_fields/1, xa_mod_gen_sym_in_p/2, xa_mod_gen_variant_names/2, xa_mod_gen_same_p/3, xa_mod_gen_canon/5, xa_mod_gen_pins/3, xa_mod_gen_pin_strs/2, xa_mod_gen_pin_walk/2, xa_mod_gen_pin_rec/3, xa_mod_gen_pin_vec/4, xa_mod_gen_pin_clauses/3, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_some_spec/5, xa_ta_rw_some_inits/6, xa_ta_rw_some_ents/6, xa_ta_rw_pat/5, xa_ta_rw_pslots/6, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_expand_lim_d/3, xa_ta_chk_foreign_refined/2, xa_ta_mark_refined_metas/3, xa_ta_own_metas/2, xa_ta_own_metas_d/2, xa_ta_xif_expand_if/2, xa_ta_xif_expand_d/2, xa_expand_macros_body/2, xa_expand_macros_pre_b/2, xa_expand_macros_post_b/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_cmod_xcmqlbls/1, xa_cmod_xcmdbg/1, xa_cmod_qlbl_find/2, xa_cmod_quote_lbl_get/3, xa_cmod_add_quote_lbl/4, xa_cmod_prereg_quote/4, xa_cmod_prereg_quote_item/2, xa_cmod_prereg_quote_keys/3, xa_cmod_prereg_quote_dm/2]).
 
 %% Merges local module type arities with unqualified imported exported types into one lookup map.
 xa_mod_all_types_env(Env) ->
@@ -1201,8 +1201,8 @@ xa_mod_put_exp_keys(Tname, Gkeys, Acc) ->
     end,
     xa_avl_put(("exp:" ++ Tname), xa_append_fast(Gkeys, Prev), Acc).
 
-%% Tallies every legitimate module-qualified function, macro, struct, and ADT emitted by `xa-expand-modules`
-%% to block forged `/` defs.
+%% Tallies every legitimate module-qualified function, macro, struct, ADT, trait (`trt:<name>`) and impl (`imp:<module>`,
+%% one per impl block a module writes) emitted by `xa-expand-modules` to block forged `/` declarations.
 xa_mod_build_authcounts(Stbl, Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Acc;
@@ -1218,46 +1218,64 @@ xa_mod_build_authcounts(Stbl, Forms, Acc) ->
                             true -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), xa_mod_ac_inc(("fn:" ++ Low), Acc));
                             false -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), Acc)
                         end;
-                        false -> case ((Hn =:= "defmacro") andalso is_atom(al_nth(1, F))) of
-                            true -> Low_1 = string:lowercase(al_str(al_nth(1, F))),
-                            case (string_find(Low_1, "/", 0) >= 0) of
-                                true -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), xa_mod_ac_inc(("mac:" ++ Low_1), Acc));
-                                false -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), Acc)
-                            end;
-                            false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
-                                true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
-                                Sname = al_nth(0, Hinfo),
-                                case (string_find(Sname, "/", 0) >= 0) of
-                                    true ->
-                                        Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
-                                        Fields = xa_mac_struct_fields_in_with(F, Stbl, Tpset),
-                                        Gkeys = xa_mod_struct_gen_keys(Sname, Fields),
-                                        _Th1 = Acc,
-                                        _Th2 = xa_mod_ac_inc(("typ:" ++ Sname), _Th1),
-                                        _Th3 = xa_mod_put_exp_keys(Sname, Gkeys, _Th2),
-                                        xa_mod_build_authcounts(Stbl, al_cdr(Forms), _Th3);
+                        false -> case ((Hn =:= "trait") orelse (Hn =:= "impl")) of
+                            true -> Names = xa_mod_decl_names(Hn, F),
+                            Own = case (Names =:= nil orelse Names =:= []) of
+                                true -> nil;
+                                false -> xa_tr_name_mod(al_car(Names))
+                            end,
+                            xa_mod_build_authcounts(
+                                Stbl,
+                                al_cdr(Forms),
+                                case (Own =:= nil orelse Own =:= []) of
+                                    true -> Acc;
+                                    false -> case (Hn =:= "trait") of
+                                        true -> xa_mod_ac_inc(("trt:" ++ al_car(Names)), Acc);
+                                        false -> xa_mod_ac_inc(("imp:" ++ Own), Acc)
+                                    end
+                                end
+                            );
+                            false -> case ((Hn =:= "defmacro") andalso is_atom(al_nth(1, F))) of
+                                true -> Low_1 = string:lowercase(al_str(al_nth(1, F))),
+                                case (string_find(Low_1, "/", 0) >= 0) of
+                                    true -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), xa_mod_ac_inc(("mac:" ++ Low_1), Acc));
                                     false -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), Acc)
                                 end;
-                                false -> case (Hn =:= "data") of
-                                    true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
-                                    Tname = al_nth(0, Hinfo_1),
-                                    case (string_find(Tname, "/", 0) >= 0) of
+                                false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+                                    true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
+                                    Sname = al_nth(0, Hinfo),
+                                    case (string_find(Sname, "/", 0) >= 0) of
                                         true ->
-                                            Gkeys_1 = xa_mod_data_gen_keys(Tname, al_cdr(al_cdr(F))),
-                                            _Th1_1 = Acc,
-                                            _Th2_1 = xa_mod_ac_inc(("typ:" ++ Tname), _Th1_1),
-                                            _Th3_1 = xa_mod_put_exp_keys(Tname, Gkeys_1, _Th2_1),
-                                            xa_mod_build_authcounts(Stbl, al_cdr(Forms), _Th3_1);
+                                            Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
+                                            Fields = xa_mac_struct_fields_in_with(F, Stbl, Tpset),
+                                            Gkeys = xa_mod_struct_gen_keys(Sname, Fields),
+                                            _Th1 = Acc,
+                                            _Th2 = xa_mod_ac_inc(("typ:" ++ Sname), _Th1),
+                                            _Th3 = xa_mod_put_exp_keys(Sname, Gkeys, _Th2),
+                                            xa_mod_build_authcounts(Stbl, al_cdr(Forms), _Th3);
                                         false -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), Acc)
                                     end;
-                                    false -> case (Hn =:= "type") of
-                                        true -> Hinfo_2 = xa_parse_type_hdr(al_nth(1, F), "Type error"),
-                                        Tname_1 = al_nth(0, Hinfo_2),
-                                        case (string_find(Tname_1, "/", 0) >= 0) of
-                                            true -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), xa_mod_ac_inc(("typ:" ++ Tname_1), Acc));
+                                    false -> case (Hn =:= "data") of
+                                        true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
+                                        Tname = al_nth(0, Hinfo_1),
+                                        case (string_find(Tname, "/", 0) >= 0) of
+                                            true ->
+                                                Gkeys_1 = xa_mod_data_gen_keys(Tname, al_cdr(al_cdr(F))),
+                                                _Th1_1 = Acc,
+                                                _Th2_1 = xa_mod_ac_inc(("typ:" ++ Tname), _Th1_1),
+                                                _Th3_1 = xa_mod_put_exp_keys(Tname, Gkeys_1, _Th2_1),
+                                                xa_mod_build_authcounts(Stbl, al_cdr(Forms), _Th3_1);
                                             false -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), Acc)
                                         end;
-                                        false -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), Acc)
+                                        false -> case (Hn =:= "type") of
+                                            true -> Hinfo_2 = xa_parse_type_hdr(al_nth(1, F), "Type error"),
+                                            Tname_1 = al_nth(0, Hinfo_2),
+                                            case (string_find(Tname_1, "/", 0) >= 0) of
+                                                true -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), xa_mod_ac_inc(("typ:" ++ Tname_1), Acc));
+                                                false -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), Acc)
+                                            end;
+                                            false -> xa_mod_build_authcounts(Stbl, al_cdr(Forms), Acc)
+                                        end
                                     end
                                 end
                             end
@@ -2390,7 +2408,10 @@ xa_mod_find_privmeta(Forms, Hasmeta, Privmap, Hasauth, Authcounts) ->
             end
     end.
 
-%% Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+%% Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions): the
+%% definition or type name, the variant and field names a declaration derives definitions from
+%% (`xa-mod-chk-mtop-members`), and every name a trait, impl or `extern-c` binds (module flattening leaves its own
+%% trait and impl declarations unwrapped, so a wrapped one is macro output).
 xa_mod_chk_mtop_inner_def(Inner) ->
     case ((is_list(Inner) andalso Inner =/= []) andalso
         is_atom(al_car(Inner)) andalso
@@ -2421,12 +2442,112 @@ xa_mod_chk_mtop_inner_def(Inner) ->
                     Tname = al_nth(0, Hinfo),
                     case (string_find(Tname, "/", 0) >= 0) of
                         true -> error(("Module error: identifier cannot contain '/': " ++ Tname));
-                        false -> true
+                        false -> xa_mod_chk_mtop_members(Hn, Inner)
                     end;
-                    false -> true
+                    false -> case al_truthy(xa_str_in(Hn, "trait", "impl", "extern-c")) of
+                        true -> xa_mod_chk_names_own(xa_mod_decl_names(Hn, Inner), nil);
+                        false -> true
+                    end
                 end
             end;
         false -> true
+    end.
+
+%% The lowercase names declaration `f` (head `hn`) binds globally, in order: a trait's name (`""` when its header is
+%% malformed) and then its members (`xa-mod-trait-members`), an impl's methods, or an `extern-c` binding.
+xa_mod_decl_names(Hn, F) ->
+    A1 = case al_pairp(al_cdr(F)) of
+        true -> al_nth(1, F);
+        false -> nil
+    end,
+    case (Hn =:= "trait") of
+        true -> al_cons(case ((is_list(A1) andalso A1 =/= []) andalso is_atom(al_car(A1)) andalso (not al_null(al_car(A1)))) of
+    true -> string:lowercase(al_str(al_car(A1)));
+    false -> ""
+end, lists:reverse(xa_mod_trait_members(
+    case al_pairp(al_cdr(F)) of
+        true -> al_cdr(al_cdr(F));
+        false -> nil
+    end,
+    nil
+)));
+        false -> case (Hn =:= "impl") of
+            true -> lists:reverse(xa_mod_impl_members(al_cdr(F), nil));
+            false -> case (is_atom(A1) andalso (not (A1 =:= nil orelse A1 =:= []))) of
+                true -> [string:lowercase(al_str(A1))];
+                false -> nil
+            end
+        end
+    end.
+
+%% The lowercase member names trait body `ms` binds, onto `acc` (reversed): each required method `(m ...)`, default
+%% method `(def m ...)` and associated type `(:type Name ...)`; the `:super` clause names other traits and is skipped.
+xa_mod_trait_members(Ms, Acc) ->
+    case (not (is_list(Ms) andalso Ms =/= [])) of
+        true -> Acc;
+        false -> case (al_truthy(xa_tr_super_kw_p(al_car(Ms))) andalso al_pairp(al_cdr(Ms))) of
+            true -> xa_mod_trait_members(al_cdr(al_cdr(Ms)), Acc);
+            false -> M = al_car(Ms),
+            S = case (not (is_list(M) andalso M =/= [])) of
+                true -> nil;
+                false -> case (al_truthy(xa_trmp_assoc_entry_p(M)) orelse al_truthy(xa_mod_trait_def_entry_p(M))) of
+                    true -> xa_nth_safe(1, M);
+                    false -> al_car(M)
+                end
+            end,
+            xa_mod_trait_members(
+                al_cdr(Ms),
+                case (is_atom(S) andalso (not (S =:= nil orelse S =:= []))) of
+                    true -> al_cons(string:lowercase(al_str(S)), Acc);
+                    false -> Acc
+                end
+            )
+        end
+    end.
+
+%% The lowercase names of the method definitions among impl entries `xs`, onto `acc` (reversed), each read as
+%% `xa-tr-impl-owner-loop` reads the first (whose module owns the impl).
+xa_mod_impl_members(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false ->
+            X = al_car(Xs),
+            xa_mod_impl_members(
+                al_cdr(Xs),
+                case ((is_list(X) andalso X =/= []) andalso
+                    is_atom(al_car(X)) andalso
+                    (not al_null(al_car(X))) andalso
+                    al_truthy(xa_str_in(string:lowercase(al_str(al_car(X))), "def", "defun", "def-", "defun-local")) andalso
+                    al_pairp(al_cdr(X)) andalso
+                    is_atom(al_nth(1, X)) andalso
+                    (not al_null(al_nth(1, X)))) of
+                    true -> al_cons(string:lowercase(al_str(al_nth(1, X))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Rejects the first of `names` (lowercase binder names) that is no member of module `own`: a name carrying `/` must be
+%% `own/<member>`, so a top-level declaration (nil `own`) or one that macro output wraps binds `/`-free names only.
+xa_mod_chk_names_own(Names, Own) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> true;
+        false -> case ((string_find(al_car(Names), "/", 0) >= 0) andalso
+            ((Own =:= nil orelse Own =:= []) orelse (not (xa_tr_name_mod(al_car(Names)) =:= Own)))) of
+            true -> error(("Module error: identifier cannot contain '/': " ++ al_car(Names)));
+            false -> xa_mod_chk_names_own(al_cdr(Names), Own)
+        end
+    end.
+
+%% The `xa-mod-chk-decl-members` check of a macro-generated declaration `f` (head `hn`, unqualified type) over the
+%% member names that are names under every struct reading (`xa-mod-gen-sure-fields`); the guard checks the rest.
+xa_mod_chk_mtop_members(Hn, F) ->
+    case (Hn =:= "data") of
+        true -> xa_mod_chk_variant_members(al_cdr(al_cdr(F)), "");
+        false -> case (Hn =:= "type") of
+            true -> true;
+            false -> xa_mod_chk_no_slash_names(xa_mod_gen_sure_fields(al_cdr(al_cdr(F))))
+        end
     end.
 
 %% Reports whether `nm` is a generated XAO prelude-mangled name `__xam_p<digits>_...`, whose embedded `/` is
@@ -2465,24 +2586,6 @@ xa_mod_own_of_def(Lowfn, Hassl, Privmap) ->
 %% Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
 xa_tr_impl_helper_p(Nm) ->
     (is_list(Nm) andalso (al_len(Nm) >= 11) andalso (al_sub(Nm, 0, 11) =:= "__xat_impl_")).
-
-%% Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
-%% qualified: a trait declares itself under its module, and an impl defines its methods under the module that
-%% wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
-xa_mod_decl_own(F) ->
-    Hn = string:lowercase(al_str(al_car(F))),
-    case (Hn =:= "trait") of
-        true ->
-            Hdr = case al_pairp(al_cdr(F)) of
-                true -> al_nth(1, F);
-                false -> nil
-            end,
-            case ((is_list(Hdr) andalso Hdr =/= []) andalso is_atom(al_car(Hdr))) of
-                true -> xa_tr_name_mod(string:lowercase(al_str(al_car(Hdr))));
-                false -> nil
-            end;
-        false -> xa_tr_impl_owner(F)
-    end.
 
 %% Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
 %% authorized `/` defs (`chk-types-p` enables type-annotation privacy checks before type-alias expansion).
@@ -2594,9 +2697,30 @@ xa_mod_enforce_loop(Forms, Privmap, Hasauth, Authcounts, ChkTypesP, Acc) ->
                                             false -> case (Hn =:= "export") of
                                                 true -> _Ok_7 = xa_mod_chk_export_priv(al_cdr(F), Privmap),
                                                 xa_mod_enforce_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, ChkTypesP, al_cons(F, Acc));
-                                                false -> case ((Hn =:= "trait") orelse (Hn =:= "impl")) of
-                                                    true -> _Ok_8 = xa_mod_chk_priv_loop_ex([F], Privmap, xa_mod_decl_own(F), ChkTypesP),
-                                                    xa_mod_enforce_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, ChkTypesP, al_cons(F, Acc));
+                                                false -> case al_truthy(xa_str_in(Hn, "trait", "impl", "extern-c")) of
+                                                    true -> Names = xa_mod_decl_names(Hn, F),
+                                                    Own = case ((Names =:= nil orelse Names =:= []) orelse (Hn =:= "extern-c")) of
+                                                        true -> nil;
+                                                        false -> xa_tr_name_mod(al_car(Names))
+                                                    end,
+                                                    _M = xa_mod_chk_names_own(Names, Own),
+                                                    Cr_3 = case (al_truthy(Own) andalso al_truthy(Hasauth)) of
+                                                        true ->
+                                                            xa_mod_ac_consume(
+                                                                case (Hn =:= "trait") of
+                                                                    true -> ("trt:" ++ al_car(Names));
+                                                                    false -> ("imp:" ++ Own)
+                                                                end,
+                                                                Authcounts
+                                                            );
+                                                        false -> al_cons(true, Authcounts)
+                                                    end,
+                                                    _Auth_3 = case al_truthy(al_car(Cr_3)) of
+                                                        true -> true;
+                                                        false -> error(("Module error: identifier cannot contain '/': " ++ al_car(Names)))
+                                                    end,
+                                                    _Ok_8 = xa_mod_chk_priv_loop_ex([F], Privmap, Own, ChkTypesP),
+                                                    xa_mod_enforce_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_3), ChkTypesP, al_cons(F, Acc));
                                                     false -> case ((Hn =:= "__xa_struct_meta") orelse (Hn =:= "__xa_data_meta")) of
                                                         true -> case (al_truthy(Hasauth) andalso
                                                             al_pairp(al_cdr(F)) andalso
@@ -2606,15 +2730,15 @@ xa_mod_enforce_loop(Forms, Privmap, Hasauth, Authcounts, ChkTypesP, Acc) ->
                                                                 Tname_1 = al_nth(1, F),
                                                                 case (string_find(Tname_1, "/", 0) >= 0) of
                                                                     true ->
-                                                                        Cr_3 = xa_mod_ac_consume(("typ:" ++ Tname_1), Authcounts),
-                                                                        _Auth_3 = case al_null(al_car(Cr_3)) of
+                                                                        Cr_4 = xa_mod_ac_consume(("typ:" ++ Tname_1), Authcounts),
+                                                                        _Auth_4 = case al_null(al_car(Cr_4)) of
                                                                             true -> error(("Module error: identifier cannot contain '/': " ++ Tname_1));
                                                                             false -> true
                                                                         end,
-                                                                        Ehit = xa_avl_get(("exp:" ++ Tname_1), al_cdr(Cr_3)),
+                                                                        Ehit = xa_avl_get(("exp:" ++ Tname_1), al_cdr(Cr_4)),
                                                                         Ac2 = case (Ehit =:= nil orelse Ehit =:= []) of
-                                                                            true -> al_cdr(Cr_3);
-                                                                            false -> xa_mod_ac_inc_list(al_cdr(Ehit), al_cdr(Cr_3))
+                                                                            true -> al_cdr(Cr_4);
+                                                                            false -> xa_mod_ac_inc_list(al_cdr(Ehit), al_cdr(Cr_4))
                                                                         end,
                                                                         xa_mod_enforce_loop(al_cdr(Forms), Privmap, Hasauth, Ac2, ChkTypesP, al_cons(F, Acc));
                                                                     false -> xa_mod_enforce_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, ChkTypesP, al_cons(F, Acc))
@@ -2643,7 +2767,630 @@ xa_mod_enforce_privs_opts(Forms, ChkTypesP) ->
     Mr = xa_mod_find_privmeta(Forms, nil, nil, nil, nil),
     case al_null(al_nth(0, Mr)) of
         true -> Forms;
-        false -> xa_mod_enforce_loop(Forms, al_nth(1, Mr), al_nth(2, Mr), al_nth(3, Mr), ChkTypesP, nil)
+        false ->
+            _Gc = xa_mod_chk_gen_collisions(Forms, nil),
+            xa_mod_enforce_loop(Forms, al_nth(1, Mr), al_nth(2, Mr), al_nth(3, Mr), ChkTypesP, nil)
+    end.
+
+%% Generated-name collision guard. Macro output in a `__xa_mod_top` wrapper defines global names (by design), so a
+%% same-named definition with a different form from another scope (a module, or top-level code) would silently rebind
+%% the first scope's calls; such a pair is rejected. Tracked: every `/`-free `def`/`def-`/`defun`/`defun-local` name
+%% and every helper a `/`-free `struct`/`defstruct`/`data` declaration generates. One scope may repeat a name (last
+%% wins) until a second scope binds it; from then on every definition of it, from any scope, must be equivalent. Every
+%% declaration's member names are checked for a forged `/` too (`xa-mod-chk-decl-members`).
+xa_mod_chk_gen_collisions(Forms, Seen) ->
+    Units = xa_mod_gen_units(xa_mod_gen_own_all(nil, Forms, nil), nil),
+    xa_mod_gen_scan(Units, Units, Seen, nil, xa_mod_gen_decls(Forms, nil)).
+
+%% Prepends `(own . x)` for every form x of `xs` (in order) onto `rest`.
+xa_mod_gen_own_all(Own, Xs, Rest) ->
+    xa_append_fast(xa_mod_gen_own_rev(Own, Xs, nil), Rest).
+
+%% `(own . x)` for each form x of `xs`, preserving order.
+xa_mod_gen_own_rev(Own, Xs, Acc) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xa_mod_gen_own_rev(Own, al_cdr(Xs), al_cons(al_cons(Own, al_car(Xs)), Acc));
+        false -> lists:reverse(Acc)
+    end.
+
+%% Lowercase head of a top-level form with at least one argument, or "".
+xa_mod_gen_head(F) ->
+    case ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (not al_null(al_car(F))) andalso
+        al_pairp(al_cdr(F))) of
+        true -> string:lowercase(al_str(al_car(F)));
+        false -> ""
+    end.
+
+%% The `(own . form)` units of the work list `stk`, in order: a `progn` body is spliced under its owner and the form of
+%% a `(__xa_mod_top mod form)` wrapper belongs to module `mod` (nil owns top-level code).
+xa_mod_gen_units(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            U = al_car(Stk),
+            F = al_cdr(U),
+            Hn = xa_mod_gen_head(F),
+            case ((Hn =:= "__xa_mod_top") andalso al_pairp(al_cdr(al_cdr(F)))) of
+                true -> xa_mod_gen_units(al_cons(al_cons(al_nth(1, F), al_nth(2, F)), al_cdr(Stk)), Acc);
+                false -> case ((Hn =:= "progn") andalso al_truthy(xa_proper_list_p(F))) of
+                    true -> xa_mod_gen_units(xa_mod_gen_own_all(al_car(U), al_cdr(F), al_cdr(Stk)), Acc);
+                    false -> xa_mod_gen_units(al_cdr(Stk), al_cons(U, Acc))
+                end
+            end
+    end.
+
+%% Lowercase header name of a definition or type declaration `f`, or "" when it has none.
+xa_mod_gen_hdr_str(F) ->
+    Nm0 = xa_def_hdr_name(al_nth(1, F)),
+    case (is_atom(Nm0) andalso (not (Nm0 =:= nil orelse Nm0 =:= []))) of
+        true -> string:lowercase(al_str(Nm0));
+        false -> ""
+    end.
+
+%% Folds the guard over `rest`, a suffix of `units`; `seen` and `pins` as in `xa-mod-gen-note`, `decls` the declared
+%% types of `xa-mod-gen-decls`.
+xa_mod_gen_scan(Rest, Units, Seen, Pins, Decls) ->
+    case (Rest =:= nil orelse Rest =:= []) of
+        true -> true;
+        false ->
+            Own = al_car(al_car(Rest)),
+            F = al_cdr(al_car(Rest)),
+            Hn = xa_mod_gen_head(F),
+            R = case al_truthy(xa_str_in(Hn, "def", "def-", "defun", "defun-local")) of
+                true -> Nm = xa_mod_gen_hdr_str(F),
+                case ((Nm =:= "") orelse (string_find(Nm, "/", 0) >= 0)) of
+                    true -> al_cons(Seen, Pins);
+                    false ->
+                        xa_mod_gen_note(
+                            Nm,
+                            Own,
+                            al_cons(case al_truthy(xa_str_in(Hn, "def", "defun")) of
+                                true -> def;
+                                false -> 'def-'
+                            end, al_cdr(F)),
+                            Units,
+                            Seen,
+                            Pins,
+                            Decls
+                        )
+                end;
+                false -> case al_truthy(xa_str_in(Hn, "struct", "defstruct", "data")) of
+                    true -> _M = xa_mod_chk_decl_members(Hn, F, Decls),
+                    xa_mod_gen_note_all(
+                        xa_mod_gen_decl_names(Hn, F, Decls),
+                        Own,
+                        [
+                            '__xa_gen_decl',
+                            al_cons(case (Hn =:= "data") of
+                                true -> data;
+                                false -> struct
+                            end, al_cdr(F))
+                        ],
+                        Units,
+                        Seen,
+                        Pins,
+                        Decls
+                    );
+                    false -> al_cons(Seen, Pins)
+                end
+            end,
+            xa_mod_gen_scan(al_cdr(Rest), Units, al_car(R), al_cdr(R), Decls)
+    end.
+
+%% `xa-mod-gen-note` for each of `names` with one shared `form`; returns `(seen . pins)`.
+xa_mod_gen_note_all(Names, Own, Form, Units, Seen, Pins, Decls) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(Seen, Pins);
+        false ->
+            R = xa_mod_gen_note(al_car(Names), Own, Form, Units, Seen, Pins, Decls),
+            xa_mod_gen_note_all(al_cdr(Names), Own, Form, Units, al_car(R), al_cdr(R), Decls)
+    end.
+
+%% Records definition `form` of global name `nm` from scope `own` (a module name, nil for top-level code); returns
+%% `(seen . pins)`. `seen` maps a name to `(first-own shared other-own form)`: while one scope owns the name it may
+%% redefine it (last wins); an equivalent definition from another scope makes the name shared, and from then on every
+%% definition from any scope must stay equivalent. Anything else raises, naming a scope other than `own`. `pins` is nil
+%% until a comparison first needs `(list (xa-mod-gen-pins units nil decls))`.
+xa_mod_gen_note(Nm, Own, Form, Units, Seen, Pins, Decls) ->
+    Hit = xa_avl_get(Nm, Seen),
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> al_cons(xa_avl_put(Nm, [Own, nil, nil, Form], Seen), Pins);
+        false -> case (al_null(al_nth(1, al_cdr(Hit))) andalso (Own =:= al_nth(0, al_cdr(Hit)))) of
+            true -> al_cons(xa_avl_put(Nm, [Own, nil, nil, Form], Seen), Pins);
+            false -> E = al_cdr(Hit),
+            Pins1 = case ((not (Pins =:= nil orelse Pins =:= [])) orelse (al_nth(3, E) =:= Form)) of
+                true -> Pins;
+                false -> [xa_mod_gen_pins(Units, nil, Decls)]
+            end,
+            case al_truthy(xa_mod_gen_same_p(al_nth(3, E), Form, al_car(Pins1))) of
+                true ->
+                    al_cons(case al_truthy(al_nth(1, E)) of
+    true -> Seen;
+    false -> xa_avl_put(Nm, [al_nth(0, E), true, Own, al_nth(3, E)], Seen)
+end, Pins1);
+                false ->
+                    error(("Module error: generated definition `" ++ Nm ++ "` in " ++ xa_mod_gen_scope(Own) ++ " conflicts with the one in " ++ xa_mod_gen_scope(
+    case (al_truthy(al_nth(1, E)) andalso (Own =:= al_nth(0, E))) of
+        true -> al_nth(2, E);
+        false -> al_nth(0, E)
+    end
+) ++ " (macro-generated definition names are global; give each expansion a distinct name)"))
+            end
+        end
+    end.
+
+%% Diagnostic name of a definition scope: `module NAME`, or `top-level code` for nil.
+xa_mod_gen_scope(Own) ->
+    case (Own =:= nil orelse Own =:= []) of
+        true -> "top-level code";
+        false -> ("module " ++ al_str(Own))
+    end.
+
+%% The global helper names (lowercase) a `/`-free struct/defstruct (`hn`) or data declaration `f` generates; nil for a
+%% qualified or unnamed one. `decls` as in `xa-mod-gen-sfields`.
+xa_mod_gen_decl_names(Hn, F, Decls) ->
+    Nm = xa_mod_gen_hdr_str(F),
+    case ((Nm =:= "") orelse (string_find(Nm, "/", 0) >= 0)) of
+        true -> nil;
+        false -> case (Hn =:= "data") of
+            true -> xa_mod_gen_variant_names(al_cdr(al_cdr(F)), [(Nm ++ "-p")]);
+            false -> xa_mres_field_names(
+                Nm,
+                xa_mod_gen_sfields(al_nth(1, F), al_cdr(al_cdr(F)), Decls),
+                [("make-" ++ Nm), (Nm ++ "-p")]
+            )
+        end
+    end.
+
+%% Field specs of struct specs `r2` (header `hdr`), read as `xa-mac-struct-fields-in-with` does: a lone list spec
+%% `(a X)`, or `(a X (pred ...))` with an inline refinement, is the typed field `a` when X is surely a type
+%% (`xa-mod-gen-sure-type-p`, with the declared types `decls`); otherwise it may be the old-syntax field list `a X ...`,
+%% decided later against the type table, whose names include the typed reading's, so its elements are returned.
+xa_mod_gen_sfields(Hdr, R2, Decls) ->
+    F0 = case ((is_list(R2) andalso R2 =/= []) andalso al_null(al_cdr(R2))) of
+        true -> al_car(R2);
+        false -> nil
+    end,
+    case (not (is_list(F0) andalso F0 =/= [])) of
+        true -> R2;
+        false -> case (is_atom(al_car(F0)) andalso
+            al_pairp(al_cdr(F0)) andalso
+            al_truthy(xa_ref_field_tail_ok_p(al_cdr(al_cdr(F0)))) andalso
+            al_truthy(xa_mod_gen_sure_type_p(al_nth(1, F0), Hdr, Decls))) of
+            true -> R2;
+            false -> F0
+        end
+    end.
+
+%% Whether field type `x` is a type to the struct reader whatever else the program declares: a type application
+%% `(C ...)`, a `/`-qualified name, a `!` name (a unique container or an effect), a builtin type the reader takes bare
+%% (`xa-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters.
+xa_mod_gen_sure_type_p(X, Hdr, Decls) ->
+    case (is_list(X) andalso X =/= []) of
+        true -> case is_atom(al_car(X)) of
+            true ->
+                case (not al_null(al_car(X))) of true -> xa_proper_list_p(X); false -> nil end;
+            false -> nil
+        end;
+        false -> case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+            true -> S = string:lowercase(al_str(X)),
+            case (string_find(S, "/", 0) >= 0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case ((al_len(S) > 1) andalso (al_at(S, 0) =:= 33)) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case xa_mod_gen_builtin_type_p(S) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (not al_null(xa_avl_get(S, Decls))) of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (is_list(Hdr) andalso Hdr =/= []) of
+                                                true ->
+                                                    xa_mod_gen_sym_in_p(S, al_cdr(Hdr));
+                                                false -> nil
+                                            end
+                                    end
+                            end
+                    end
+            end;
+            false -> nil
+        end
+    end.
+
+%% Builtin type names the struct reader takes as a bare field type: every primitive name (`xa-prim-type-name-p`, with
+%% `num` and `number`, types even when a declaration shadows them) but the keywords `xa-is-type-expr-loop` refuses.
+xa_mod_gen_builtin_type_p(S) ->
+    case al_truthy(xa_prim_type_name_p(S)) of
+        true ->
+            (not al_truthy(xa_str_in(
+    S,
+    "values",
+    "struct",
+    "data",
+    "type",
+    "module",
+    "import",
+    "t",
+    "nil",
+    "_",
+    "?",
+    "or",
+    "tuple"
+)));
+        false -> nil
+    end.
+
+%% The lowercase names (a set) of the struct, defstruct, data and type declarations the struct reader knows as declared
+%% types: each written directly at top level or as the form of a `(__xa_mod_top mod form)` wrapper, whose headers
+%% `xa-mac-collect-hdrs` registers (a `progn` body is not registered, so its types stay unknown to the reader).
+xa_mod_gen_decls(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F0 = al_car(Forms),
+            F = case ((xa_mod_gen_head(F0) =:= "__xa_mod_top") andalso al_pairp(al_cdr(al_cdr(F0)))) of
+                true -> al_nth(2, F0);
+                false -> F0
+            end,
+            DeclP = case (is_list(F) andalso F =/= []) of
+                true ->
+                    case is_atom(al_car(F)) of
+                        true ->
+                            case al_pairp(al_cdr(F)) of
+                                true ->
+                                    xa_str_in(string:lowercase(al_str(al_car(F))), "struct", "defstruct", "data", "type");
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Nm = case al_truthy(DeclP) of
+                true -> xa_mod_gen_hdr_str(F);
+                false -> ""
+            end,
+            xa_mod_gen_decls(
+                al_cdr(Forms),
+                case (Nm =:= "") of
+                    true -> Acc;
+                    false -> xa_avl_put(Nm, true, Acc)
+                end
+            )
+    end.
+
+%% Rejects a forged `/` in a member name of struct/defstruct/data declaration `f` (head `hn`), whose generated
+%% constructor, predicate or accessor would define another module's qualified function: every struct field (read with
+%% `decls`, `xa-mod-gen-sfields`) and variant field must be `/`-free under any type name, and every variant too under an
+%% unqualified type; a module's own flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/`.
+xa_mod_chk_decl_members(Hn, F, Decls) ->
+    Nm = xa_mod_gen_hdr_str(F),
+    Sl = xa_mod_last_slash(Nm, 0, -1),
+    case (Hn =:= "data") of
+        true ->
+            xa_mod_chk_variant_members(
+                al_cdr(al_cdr(F)),
+                case (Sl < 0) of
+                    true -> "";
+                    false -> al_sub(Nm, 0, (Sl + 1))
+                end
+            );
+        false -> xa_mod_chk_no_slash_names(xa_mod_gen_sfields(al_nth(1, F), al_cdr(al_cdr(F)), Decls))
+    end.
+
+%% Checks data variants `vars` for `xa-mod-chk-decl-members`: a variant name may carry `/` only inside the prefix `pfx`
+%% of its qualified type (empty for an unqualified type), and a variant field never.
+xa_mod_chk_variant_members(Vars, Pfx) ->
+    case (not (is_list(Vars) andalso Vars =/= [])) of
+        true -> true;
+        false ->
+            V = al_car(Vars),
+            Vs = case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> V
+            end,
+            Vn = case (is_atom(Vs) andalso (not (Vs =:= nil orelse Vs =:= []))) of
+                true -> string:lowercase(al_str(Vs));
+                false -> ""
+            end,
+            OwnP = ((al_len(Pfx) > 0) andalso
+                (al_len(Vn) >= al_len(Pfx)) andalso
+                (al_sub(Vn, 0, al_len(Pfx)) =:= Pfx)),
+            _Vn = case (string_find(
+                Vn,
+                "/",
+                case al_truthy(OwnP) of
+                    true -> al_len(Pfx);
+                    false -> 0
+                end
+            ) >= 0) of
+                true -> error(("Module error: identifier cannot contain '/': " ++ al_str(Vs)));
+                false -> true
+            end,
+            _Vf = case (is_list(V) andalso V =/= []) of
+                true -> xa_mod_chk_no_slash_names(al_cdr(V));
+                false -> true
+            end,
+            xa_mod_chk_variant_members(al_cdr(Vars), Pfx)
+    end.
+
+%% Rejects a `/` in the name of any field spec of `specs` (a bare name or `(name T ...)`).
+xa_mod_chk_no_slash_names(Specs) ->
+    case (not (is_list(Specs) andalso Specs =/= [])) of
+        true -> true;
+        false ->
+            Fs = xa_mac_field_name(al_car(Specs)),
+            _Ok = case (is_atom(Fs) andalso
+                (not (Fs =:= nil orelse Fs =:= [])) andalso
+                (string_find(al_str(Fs), "/", 0) >= 0)) of
+                true -> error(("Module error: identifier cannot contain '/': " ++ al_str(Fs)));
+                false -> true
+            end,
+            xa_mod_chk_no_slash_names(al_cdr(Specs))
+    end.
+
+%% The field specs of struct specs `r2` that name a field however the reader takes a lone list spec: a lone `(a X)` or
+%% `(a X (pred ...))` gives only `a` (X is a field only when it is no type, so then it carries no `/`, and only the
+%% declared-type-aware guard can tell a refinement from a field); every other spec list is all fields.
+xa_mod_gen_sure_fields(R2) ->
+    F0 = case ((is_list(R2) andalso R2 =/= []) andalso al_null(al_cdr(R2))) of
+        true -> al_car(R2);
+        false -> nil
+    end,
+    case (not (is_list(F0) andalso F0 =/= [])) of
+        true -> R2;
+        false -> case (is_atom(al_car(F0)) andalso
+            al_pairp(al_cdr(F0)) andalso
+            al_truthy(xa_ref_field_tail_ok_p(al_cdr(al_cdr(F0))))) of
+            true -> [al_car(F0)];
+            false -> F0
+        end
+    end.
+
+%% Whether some symbol of list `xs` has the lowercase name `s`.
+xa_mod_gen_sym_in_p(S, Xs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case (is_atom(al_car(Xs)) andalso
+            (not al_null(al_car(Xs))) andalso
+            (string:lowercase(al_str(al_car(Xs))) =:= S)) of
+            true -> true;
+            false -> xa_mod_gen_sym_in_p(S, al_cdr(Xs))
+        end
+    end.
+
+%% The `/`-free constructor, predicate and field accessor names of data variants `vars`, onto `acc`.
+xa_mod_gen_variant_names(Vars, Acc) ->
+    case (not (is_list(Vars) andalso Vars =/= [])) of
+        true -> Acc;
+        false ->
+            V = al_car(Vars),
+            Vs = case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> V
+            end,
+            Vn = case (is_atom(Vs) andalso (not (Vs =:= nil orelse Vs =:= []))) of
+                true -> string:lowercase(al_str(Vs));
+                false -> ""
+            end,
+            xa_mod_gen_variant_names(
+                al_cdr(Vars),
+                case ((Vn =:= "") orelse (string_find(Vn, "/", 0) >= 0)) of
+                    true -> Acc;
+                    false -> case (is_list(V) andalso V =/= []) of
+                        true -> xa_mres_vfield_names(Vn, al_cdr(V), [Vn | al_cons((Vn ++ "-p"), Acc)]);
+                        false -> [Vn | al_cons((Vn ++ "-p"), Acc)]
+                    end
+                end
+            )
+    end.
+
+%% True when generated definitions `a` and `b` are equal up to a consistent renaming of the gensym ids (`__mg_<id>_`) of
+%% their local names, so two expansions of one hygienic macro match. A gensym in `pins` (it names a global or is used as
+%% data somewhere) must match exactly: copies that call their own expansion's hidden helper, or compare against their
+%% own expansion's quoted tag, never compare equal.
+xa_mod_gen_same_p(A, B, Pins) ->
+    case (A =:= B) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_mpm_tokens_eq(xa_mod_gen_canon([A], nil, nil, 0, Pins), xa_mod_gen_canon([B], nil, nil, 0, Pins))
+    end.
+
+%% `xa-mpm-canon-loop` keeping every symbol of `pins` (lowercase names) as a plain symbol.
+xa_mod_gen_canon(Stk, Acc, Idmap, Nid, Pins) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (X =:= nil orelse X =:= []) of
+                true -> xa_mod_gen_canon(Rem, al_cons(["n"], Acc), Idmap, Nid, Pins);
+                false -> case is_atom(X) of
+                    true -> S = al_str(X),
+                    Ls = string:lowercase(S),
+                    Sp = case al_null(xa_avl_get(Ls, Pins)) of
+                        true -> xa_mpm_mg_span(Ls);
+                        false -> nil
+                    end,
+                    case (Sp =:= nil orelse Sp =:= []) of
+                        true -> xa_mod_gen_canon(Rem, al_cons(al_cons("s", S), Acc), Idmap, Nid, Pins);
+                        false ->
+                            Id = al_sub(S, (al_car(Sp) + 5), al_cdr(Sp)),
+                            Hit = xa_avl_get(Id, Idmap),
+                            K = case (Hit =:= nil orelse Hit =:= []) of
+                                true -> Nid;
+                                false -> al_cdr(Hit)
+                            end,
+                            xa_mod_gen_canon(
+                                Rem,
+                                al_cons(al_cons("g", (al_sub(S, 0, al_car(Sp)) ++ "__mg_c" ++ al_str(K) ++ al_sub(S, al_cdr(Sp), al_len(S)))), Acc),
+                                case (Hit =:= nil orelse Hit =:= []) of
+                                    true -> xa_avl_put(Id, K, Idmap);
+                                    false -> Idmap
+                                end,
+                                case (Hit =:= nil orelse Hit =:= []) of
+                                    true -> (Nid + 1);
+                                    false -> Nid
+                                end,
+                                Pins
+                            )
+                    end;
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xa_mod_gen_canon([al_car(X) | al_cons(al_cdr(X), Rem)], al_cons(["p"], Acc), Idmap, Nid, Pins);
+                        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                            true -> xa_mod_gen_canon(
+                                xa_umac_push_vec(X, 0, al_len(X), Rem),
+                                al_cons(al_cons("v", al_len(X)), Acc),
+                                Idmap,
+                                Nid,
+                                Pins
+                            );
+                            false -> xa_mod_gen_canon(Rem, al_cons(al_cons("a", X), Acc), Idmap, Nid, Pins)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% The gensym-bearing (`__mg_`) names (lowercase set) that `xa-mod-gen-same-p` must compare exactly, over the top-level
+%% `units`: global names (definition names, struct/data type and helper names, read with the declared types `decls`)
+%% and every gensym used as data (`xa-mod-gen-pin-walk`); in any other top-level form, every gensym. What is left is a
+%% gensym used only as a local name inside one definition, whose consistent renaming keeps the definition's meaning.
+xa_mod_gen_pins(Units, Acc, Decls) ->
+    case (Units =:= nil orelse Units =:= []) of
+        true -> Acc;
+        false ->
+            F = al_cdr(al_car(Units)),
+            Hn = xa_mod_gen_head(F),
+            xa_mod_gen_pins(
+                al_cdr(Units),
+                case al_truthy(xa_str_in(Hn, "def", "def-", "defun", "defun-local")) of
+                    true -> xa_mod_gen_pin_walk([[F]], xa_mod_gen_pin_strs([xa_mod_gen_hdr_str(F)], Acc));
+                    false -> case al_truthy(xa_str_in(Hn, "struct", "defstruct", "data")) of
+                        true -> xa_mod_gen_pin_walk(
+                            [[F]],
+                            xa_mod_gen_pin_strs(al_cons(xa_mod_gen_hdr_str(F), xa_mod_gen_decl_names(Hn, F, Decls)), Acc)
+                        );
+                        false -> xa_mod_gen_pin_walk([al_cons(F, true)], Acc)
+                    end
+                end,
+                Decls
+            )
+    end.
+
+%% Adds each gensym-bearing name of `strs` to the set `acc`.
+xa_mod_gen_pin_strs(Strs, Acc) ->
+    case (Strs =:= nil orelse Strs =:= []) of
+        true -> Acc;
+        false -> case (string_find(al_car(Strs), "__mg_", 0) >= 0) of
+            true -> xa_mod_gen_pin_strs(al_cdr(Strs), xa_avl_put(al_car(Strs), true, Acc));
+            false -> xa_mod_gen_pin_strs(al_cdr(Strs), Acc)
+        end
+    end.
+
+%% Adds to the set `acc` the lowercase name of every gensym-bearing symbol of the work list `stk` of `(x . data)` items
+%% that sits in a data position (`data` non-nil): under `quote`, in a vector literal (a raw vector or its `__xa_vec_lit`
+%% form), among `case` keys, as the key of a `(record ...)` / `(!record ...)` field (a map key), or inside a
+%% `quasiquote` template, whose depth `data` counts so an evaluated `,x` / `,@x` hole stays code.
+xa_mod_gen_pin_walk(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(al_car(Stk)),
+            D = al_cdr(al_car(Stk)),
+            Rem = al_cdr(Stk),
+            Hn = case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso (not al_null(al_car(X)))) of
+                true -> string:lowercase(al_str(al_car(X)));
+                false -> ""
+            end,
+            case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+                true -> xa_mod_gen_pin_walk(
+                    Rem,
+                    case al_truthy(D) of
+                        true -> xa_mod_gen_pin_strs([string:lowercase(al_str(X))], Acc);
+                        false -> Acc
+                    end
+                );
+                false -> case al_truthy(xa_str_in(Hn, "quote", "__xa_vec_lit")) of
+                    true -> xa_mod_gen_pin_walk(al_cons(al_cons(al_cdr(X), true), Rem), Acc);
+                    false -> case (Hn =:= "quasiquote") of
+                        true -> xa_mod_gen_pin_walk(
+                            al_cons(al_cons(al_cdr(X), case (D =:= nil orelse D =:= []) of
+                                true -> 1;
+                                false -> case (D =:= true) of
+                                    true -> true;
+                                    false -> (D + 1)
+                                end
+                            end), Rem),
+                            Acc
+                        );
+                        false -> case (al_truthy(xa_str_in(Hn, "unquote", "unquote-splicing")) andalso is_number(D)) of
+                            true -> xa_mod_gen_pin_walk(
+                                al_cons(al_cons(al_cdr(X), case (D > 1) of
+                                    true -> (D - 1);
+                                    false -> nil
+                                end), Rem),
+                                Acc
+                            );
+                            false -> case ((Hn =:= "case") andalso al_pairp(al_cdr(X))) of
+                                true -> xa_mod_gen_pin_walk(
+                                    al_cons(al_cons(al_nth(1, X), D), xa_mod_gen_pin_clauses(al_cdr(al_cdr(X)), D, Rem)),
+                                    Acc
+                                );
+                                false -> case al_truthy(xa_str_in(Hn, "record", "!record")) of
+                                    true -> xa_mod_gen_pin_walk(xa_mod_gen_pin_rec(al_cdr(X), D, Rem), Acc);
+                                    false -> case (is_list(X) andalso X =/= []) of
+                                        true -> xa_mod_gen_pin_walk([al_cons(al_car(X), D) | al_cons(al_cons(al_cdr(X), D), Rem)], Acc);
+                                        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                                            true -> xa_mod_gen_pin_walk(xa_mod_gen_pin_vec(X, 0, al_len(X), Rem), Acc);
+                                            false -> xa_mod_gen_pin_walk(Rem, Acc)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Pushes the items `its` of a record type onto `rem` for `xa-mod-gen-pin-walk`: each field's key as data, the rest of
+%% the field (`:opt` and its type) and every other item (`&open` and a row variable) as `d`.
+xa_mod_gen_pin_rec(Its, D, Rem) ->
+    case (not (is_list(Its) andalso Its =/= [])) of
+        true -> al_cons(al_cons(Its, D), Rem);
+        false -> case al_pairp(al_car(Its)) of
+            true -> xa_mod_gen_pin_rec(
+                al_cdr(Its),
+                D,
+                [al_cons(al_car(al_car(Its)), true) | al_cons(al_cons(al_cdr(al_car(Its)), D), Rem)]
+            );
+            false -> xa_mod_gen_pin_rec(al_cdr(Its), D, al_cons(al_cons(al_car(Its), D), Rem))
+        end
+    end.
+
+%% Pushes the elements of vector `v` from index `i` onto `rem` as data items.
+xa_mod_gen_pin_vec(V, I, N, Rem) ->
+    case (I >= N) of
+        true -> Rem;
+        false -> xa_mod_gen_pin_vec(V, (I + 1), N, al_cons(al_cons(al_at(V, I), true), Rem))
+    end.
+
+%% Pushes the `case` clauses `cls` onto `rem` for `xa-mod-gen-pin-walk`: each clause's keys as data, its body as `d`.
+xa_mod_gen_pin_clauses(Cls, D, Rem) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> al_cons(al_cons(Cls, D), Rem);
+        false -> case al_pairp(al_car(Cls)) of
+            true -> xa_mod_gen_pin_clauses(
+                al_cdr(Cls),
+                D,
+                [al_cons(al_car(al_car(Cls)), true) | al_cons(al_cons(al_cdr(al_car(Cls)), D), Rem)]
+            );
+            false -> xa_mod_gen_pin_clauses(al_cdr(Cls), D, al_cons(al_cons(al_car(Cls), D), Rem))
+        end
     end.
 
 %% Non-stripping pre-pass checking module privacy and `authcounts` before alias expansion or between macro waves.

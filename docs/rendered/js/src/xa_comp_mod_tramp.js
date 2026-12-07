@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 52 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -16,6 +16,27 @@ function al_equal(a, b) { // equal: structural; returns true or null
   }
   return null;
 }
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Set up the native thread/heap and find xa-cli-main in the finished export table. */
 function xaAirM4bTrampStartPrefixIr(acc) {
@@ -2339,6 +2360,21 @@ function xaRtBmi2Bytes(bs, acc) {
   }
 }
 
+/** Environment key whose value `1` makes `rt_ffi_bmi2_probe` pick the portable LEB128/ZigZag path (14 bytes). */
+function xaRtBmi2EnvKey() {
+  return "ALIEN_NO_BMI2=";
+}
+
+/**
+ * Little-endian 32-bit word of env-key bytes `i..i+3`, so the probe's stack copy of the key always spells it
+ * (hand-typed immediates once stored "ALIEN_NO?BMI2=" and silently ignored ALIEN_NO_BMI2=1).
+ */
+// local
+function xaRtBmi2KeyLe32(i) {
+  const k = xaRtBmi2EnvKey();
+  return (al_at(k, i) | (al_wrap((al_at(k, al_wrap((i + 1n))) << 8n)) | (al_wrap((al_at(k, al_wrap((i + 2n))) << 16n)) | al_wrap((al_at(k, al_wrap((i + 3n))) << 24n)))));
+}
+
 /** Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback). */
 // local
 function xaRtFfiBmi2ProbeOnto(acc) {
@@ -2349,15 +2385,15 @@ function xaRtFfiBmi2ProbeOnto(acc) {
     cmpRi(8n, 0n),
     jcc("e", ".Lbmi2_cpuid"),
     subRi(4n, 24n),
-    movRi(0n, 1162431553n),
+    movRi(0n, xaRtBmi2KeyLe32(0n)),
     movMr32(4n, 0n, 0n),
-    movRi(0n, 1330536270n),
+    movRi(0n, xaRtBmi2KeyLe32(4n)),
     movMr32(4n, 4n, 0n),
-    movRi(0n, 1229799999n),
+    movRi(0n, xaRtBmi2KeyLe32(8n)),
     movMr32(4n, 8n, 0n),
-    movRi(0n, 50n),
+    movRi(0n, al_at(xaRtBmi2EnvKey(), 12n)),
     movMr8(4n, 12n, 0n),
-    movRi(0n, 61n),
+    movRi(0n, al_at(xaRtBmi2EnvKey(), 13n)),
     movMr8(4n, 13n, 0n),
     label(".Lbmi2_env_lp"),
     movRm(9n, 8n, 0n),
@@ -2833,5 +2869,35 @@ function xaRtFfiBmi2X64Ir() {
       return xaRtFfiBmi2EncOneOnto(__th_5);
     })()
   );
+}
+
+/**
+ * Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
+ * `mov-ri rax, imm` and the contiguous 4- or 1-byte rax store after it (self-test guard), or nil when not contiguous.
+ */
+function xaRtBmi2ProbeKey(ir, imm, acc, n) {
+  if ((ir === null)) {
+    return null;
+  } else {
+    const ins = head(ir);
+    const op = head(ins);
+    if (((op === 0n) && al_equal(nth(1n, ins), ".Lbmi2_env_lp"))) {
+      return bytesConcat(reverse(acc));
+    } else if (((op === 4n) && (nth(1n, ins) === 0n))) {
+      return xaRtBmi2ProbeKey(tail(ir), nth(2n, ins), acc, n);
+    } else if (((op === 136n) && (nth(1n, ins) === 4n) && (nth(2n, ins) === n) && (nth(3n, ins) === 0n))) {
+      return xaRtBmi2ProbeKey(tail(ir), imm, cons(
+        bytesByte(((imm >> 24n) & 255n)),
+        cons(
+          bytesByte(((imm >> 16n) & 255n)),
+          cons(bytesByte(((imm >> 8n) & 255n)), cons(bytesByte((imm & 255n)), acc))
+        )
+      ), al_wrap((n + 4n)));
+    } else if (((op === 39n) && (nth(1n, ins) === 4n) && (nth(2n, ins) === n) && (nth(3n, ins) === 0n))) {
+      return xaRtBmi2ProbeKey(tail(ir), imm, cons(bytesByte((imm & 255n)), acc), al_wrap((n + 1n)));
+    } else {
+      return xaRtBmi2ProbeKey(tail(ir), imm, acc, n);
+    }
+  }
 }
 

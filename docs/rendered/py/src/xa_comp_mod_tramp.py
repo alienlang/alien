@@ -1,8 +1,9 @@
-# [Alien pure view (python) | 52 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -17,6 +18,10 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Set up the native thread/heap and find xa-cli-main in the finished export table.
 def xa_air_m4b_tramp_start_prefix_ir(acc):
@@ -2280,6 +2285,17 @@ def xa_rt_bmi2_bytes(bs, acc):
     else:
         return xa_rt_bmi2_bytes(tail(bs), cons(bytes_byte(head(bs)), acc))
 
+# Environment key whose value `1` makes `rt_ffi_bmi2_probe` pick the portable LEB128/ZigZag path (14 bytes).
+def xa_rt_bmi2_env_key():
+    return "ALIEN_NO_BMI2="
+
+# Little-endian 32-bit word of env-key bytes `i..i+3`, so the probe's stack copy of the key always spells it
+# (hand-typed immediates once stored "ALIEN_NO?BMI2=" and silently ignored ALIEN_NO_BMI2=1).
+# local
+def xa_rt_bmi2_key_le32(i):
+    k = xa_rt_bmi2_env_key()
+    return (al_at(k, i) | (al_wrap((al_at(k, al_wrap((i + 1))) << 8)) | (al_wrap((al_at(k, al_wrap((i + 2))) << 16)) | al_wrap((al_at(k, al_wrap((i + 3))) << 24)))))
+
 # Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback).
 # local
 def xa_rt_ffi_bmi2_probe_onto(acc):
@@ -2290,15 +2306,15 @@ def xa_rt_ffi_bmi2_probe_onto(acc):
         cmp_ri(8, 0),
         jcc("e", ".Lbmi2_cpuid"),
         sub_ri(4, 24),
-        mov_ri(0, 1162431553),
+        mov_ri(0, xa_rt_bmi2_key_le32(0)),
         mov_mr32(4, 0, 0),
-        mov_ri(0, 1330536270),
+        mov_ri(0, xa_rt_bmi2_key_le32(4)),
         mov_mr32(4, 4, 0),
-        mov_ri(0, 1229799999),
+        mov_ri(0, xa_rt_bmi2_key_le32(8)),
         mov_mr32(4, 8, 0),
-        mov_ri(0, 50),
+        mov_ri(0, al_at(xa_rt_bmi2_env_key(), 12)),
         mov_mr8(4, 12, 0),
-        mov_ri(0, 61),
+        mov_ri(0, al_at(xa_rt_bmi2_env_key(), 13)),
         mov_mr8(4, 13, 0),
         label(".Lbmi2_env_lp"),
         mov_rm(9, 8, 0),
@@ -2768,4 +2784,35 @@ def xa_rt_ffi_bmi2_x64_ir():
                 )(xa_rt_ffi_bmi2_probe_onto(__th_1))
         )(None)
     )
+
+# Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
+# `mov-ri rax, imm` and the contiguous 4- or 1-byte rax store after it (self-test guard), or nil when not contiguous.
+def xa_rt_bmi2_probe_key(ir, imm, acc, n):
+    if (ir is None):
+        return None
+    else:
+        ins = head(ir)
+        op = head(ins)
+        if (al_num_eq(op, 0) and al_equal(nth(1, ins), ".Lbmi2_env_lp")):
+            return bytes_concat(reverse(acc))
+        elif (al_num_eq(op, 4) and al_num_eq(nth(1, ins), 0)):
+            return xa_rt_bmi2_probe_key(tail(ir), nth(2, ins), acc, n)
+        elif (al_num_eq(op, 136) and
+            al_num_eq(nth(1, ins), 4) and
+            al_num_eq(nth(2, ins), n) and
+            al_num_eq(nth(3, ins), 0)):
+            return xa_rt_bmi2_probe_key(tail(ir), imm, cons(
+                bytes_byte(((imm >> 24) & 255)),
+                cons(
+                    bytes_byte(((imm >> 16) & 255)),
+                    cons(bytes_byte(((imm >> 8) & 255)), cons(bytes_byte((imm & 255)), acc))
+                )
+            ), al_wrap((n + 4)))
+        elif (al_num_eq(op, 39) and
+            al_num_eq(nth(1, ins), 4) and
+            al_num_eq(nth(2, ins), n) and
+            al_num_eq(nth(3, ins), 0)):
+            return xa_rt_bmi2_probe_key(tail(ir), imm, cons(bytes_byte((imm & 255)), acc), al_wrap((n + 1)))
+        else:
+            return xa_rt_bmi2_probe_key(tail(ir), imm, acc, n)
 

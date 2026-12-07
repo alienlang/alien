@@ -2874,7 +2874,9 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	}
 }()
 	_mscw := func() any { if (alLen(scope) > 0) { return xaeModChkScopeBinds(expanded1, scope) }; return true }()
-	expanded := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, true, authcounts2, nil) }; return expanded1 }()
+	stripped := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeMhStripLoop(expanded1, nil) }; return expanded1 }()
+	_gcol := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModChkGenCollisions(stripped, map[any]any{}) }; return true }()
+	expanded := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModEnforcePrivsLoop(stripped, privmap, true, authcounts2, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expanded) }; return true }()
 	smap1 := xaeT15PrescanAssocs(expanded, xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv)))
 	_smv := xaeSmvProgram(expanded, smap1)

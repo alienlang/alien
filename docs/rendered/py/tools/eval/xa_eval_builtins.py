@@ -1672,8 +1672,9 @@ def xae_mod_add_data_var_defs(vname: str, fspecs: Any, defmap: XaeStrSet) -> Xae
         fnm = string_downcase(str(fsym))
         return xae_mod_add_data_var_defs(vname, tail(fspecs), map_put(defmap, (vname + "-" + fnm), True))
 
-# Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
-# improper variant list or field list is left to the expanded `data` validator, matching the compiler).
+# Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl, rejecting a
+# `/` in a variant or field name (an improper variant list or field list is left to the expanded `data` validator,
+# matching the compiler).
 def xae_mod_add_data_vars(tname: str, vars: Any, defmap: XaeStrSet, adtset: dict[str, str]) -> tuple[XaeStrSet, dict[str, str]]:
     if (not pairp(vars)):
         return cons(defmap, adtset)
@@ -1682,6 +1683,7 @@ def xae_mod_add_data_vars(tname: str, vars: Any, defmap: XaeStrSet, adtset: dict
         vsym = (v if symbolp(v) else (head(v) if pairp(v) else None))
         vn = xae_mod_check_no_slash_sym(vsym, ("variant of " + tname))
         fspecs = (None if symbolp(v) else tail(v))
+        _fchk = xae_mod_chk_no_slash_names(fspecs)
         d1 = map_put(map_put(defmap, vn, True), (vn + "-p"), True)
         d2 = xae_mod_add_data_var_defs(vn, fspecs, d1)
         a1 = map_put(adtset, vn, (sym("nullary") if (fspecs is None) else sym("ctor")))
@@ -1906,7 +1908,8 @@ def xae_mod_prescan_types(forms, acc):
         else:
             return xae_mod_prescan_types(tail(forms), acc)
 
-# Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested modules/defvar.
+# Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested
+# modules/defvar and a `/` in a definition, type, variant or field name.
 def xae_mod_scan_body(field_types, mod_exptyps, body, mname, exps, defmap, typmap, adtset):
     if (body is None):
         return [reverse(exps), defmap, typmap, adtset]
@@ -1973,6 +1976,7 @@ def xae_mod_scan_body(field_types, mod_exptyps, body, mname, exps, defmap, typma
                     _pchk = (True if al_truthy(xae_proper_list_p(f)) else xae_raise("Struct error: malformed struct form"))
                     tpset = xae_tparam_set(al_at(hinfo, 2), {})
                     fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, map_merge(field_types, typmap))
+                    _fchk = xae_mod_chk_no_slash_names(fields)
                     d0 = map_put(map_put(map_put(defmap, sname, True), ("make-" + sname), True), (sname + "-p"), True)
                     d1 = xae_mod_add_struct_defs(sname, fields, d0)
                     return xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, d1, map_put(typmap, sname, ntparams), adtset)

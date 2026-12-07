@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 169 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 208 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_super_spec/2, xae_mod_rw_super_list/3, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_cs_tp_set/2, xae_mod_rw_impl_par_form/2, xae_mod_rw_impl_plain_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_decl_own/1, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/5, xae_mres_xam_mangled_p/1, xae_mres_split/1, xae_mres_member/1, xae_mres_field_sym/1, xae_mres_field_names/3, xae_mres_vfield_names/3, xae_mres_variant_names/2, xae_mres_form_names/3, xae_mres_put_all/2, xae_mres_index/2, xae_mres_cands/1, xae_mres_def_mod/2, xae_mres_ctx/2, xae_mres_out/3, xae_mres_sym/4, xae_mres_opq_p/1, xae_mres_spf_p/1, xae_mres_ctr_p/1, xae_mres_cap_p/1, xae_mres_len/1, xae_mres_revon/2, xae_mres_xr/3, xae_mres_xs/3, xae_mres_pop/3, xae_mres_pr/3, xae_mres_ps/3, xae_mres_rt/3, xae_mres_cb/4, xae_mres_def/3, xae_mres_lam/3, xae_mres_bn/8, xae_mres_let/4, xae_mres_aft_p/1, xae_mres_cl/4, xae_mres_clr/4, xae_mres_form/4, xae_mres_ex/5, xae_mres_qq/4, xae_mres_run/4, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2]).
+-export([xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_super_spec/2, xae_mod_rw_super_list/3, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_cs_tp_set/2, xae_mod_rw_impl_par_form/2, xae_mod_rw_impl_plain_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_chk_mtop_members/2, xae_mod_decl_names/2, xae_mod_trait_members/2, xae_mod_impl_members/2, xae_mod_chk_names_own/2, xae_mod_ac_decl/2, xae_mod_decl_auth/5, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_chk_priv_stk/3, xae_mod_chk_gen_collisions/2, xae_mod_gen_own_all/3, xae_mod_gen_own_rev/3, xae_mod_gen_head/1, xae_mod_gen_def_head_p/1, xae_mod_gen_decl_head_p/1, xae_mod_gen_units/2, xae_mod_gen_hdr_str/1, xae_mod_gen_scan/5, xae_mod_gen_note_all/7, xae_mod_gen_note/7, xae_mod_gen_scope/1, xae_mod_gen_decl_names/3, xae_mod_gen_sfields/3, xae_mod_gen_sure_type_p/3, xae_mod_gen_builtin_type_p/2, xae_mod_gen_decls/2, xae_mod_chk_decl_members/3, xae_mod_chk_variant_members/2, xae_mod_chk_no_slash_names/1, xae_mod_gen_sure_fields/1, xae_mod_gen_sym_in_p/2, xae_mod_gen_variant_names/2, xae_mod_gen_same_p/3, xae_mod_gen_mg_span/1, xae_mod_gen_digits_end/3, xae_mod_gen_canon/5, xae_mod_gen_pins/3, xae_mod_gen_pin_strs/2, xae_mod_gen_pin_walk/2, xae_mod_gen_pin_rec/3, xae_mod_gen_pin_vec/4, xae_mod_gen_pin_clauses/3, xae_mod_enforce_privs_loop/5, xae_mres_xam_mangled_p/1, xae_mres_split/1, xae_mres_member/1, xae_mres_field_sym/1, xae_mres_field_names/3, xae_mres_vfield_names/3, xae_mres_variant_names/2, xae_mres_form_names/3, xae_mres_put_all/2, xae_mres_index/2, xae_mres_cands/1, xae_mres_def_mod/2, xae_mres_ctx/2, xae_mres_out/3, xae_mres_sym/4, xae_mres_opq_p/1, xae_mres_spf_p/1, xae_mres_ctr_p/1, xae_mres_cap_p/1, xae_mres_len/1, xae_mres_revon/2, xae_mres_xr/3, xae_mres_xs/3, xae_mres_pop/3, xae_mres_pr/3, xae_mres_ps/3, xae_mres_rt/3, xae_mres_cb/4, xae_mres_def/3, xae_mres_lam/3, xae_mres_bn/8, xae_mres_let/4, xae_mres_aft_p/1, xae_mres_cl/4, xae_mres_clr/4, xae_mres_form/4, xae_mres_ex/5, xae_mres_qq/4, xae_mres_run/4, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2]).
 
 %% ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
 %% whose result reaches a macro result) can become part of an expansion ----
@@ -2857,8 +2857,9 @@ xae_mod_ac_consume(K, Acc) ->
         false -> al_cons(nil, Acc)
     end.
 
-%% Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
-%% so post-macro enforcement blocks forged `/` declarations.
+%% Tallies legitimate module-qualified defs, macros, structs, ADTs, type aliases, traits (`trt:<name>`) and impls
+%% (`imp:<module>`, one per impl block a module writes, which flattening wraps in `__xa_mod_top`) emitted by module
+%% flattening so post-macro enforcement blocks forged `/` declarations.
 % -spec xae_mod_build_authcounts(list(any()), xae_str_int_map()) -> xae_str_int_map().
 xae_mod_build_authcounts(Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
@@ -2868,39 +2869,42 @@ xae_mod_build_authcounts(Forms, Acc) ->
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
-                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
-                        (not al_truthy(xae_mh_copy_form_p(F))) andalso
-                        (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
-                        true -> Low = string:lowercase(al_str(xae_def_hdr_name(al_car(al_cdr(F))))),
-                        xae_mod_build_authcounts(
-                            al_cdr(Forms),
-                            case (string_find(Low, "/", 0) >= 0) of
-                                true -> xae_mod_ac_inc(("fn:" ++ Low), Acc);
-                                false -> Acc
-                            end
-                        );
-                        false -> case ((Hn =:= "defmacro") andalso
-                            is_atom(al_car(al_cdr(F))) andalso
-                            (not al_null(al_car(al_cdr(F))))) of
-                            true -> Low_1 = string:lowercase(al_str(al_car(al_cdr(F)))),
+                    case ((Hn =:= "trait") orelse (Hn =:= "impl") orelse (Hn =:= "__xa_mod_top")) of
+                        true -> xae_mod_build_authcounts(al_cdr(Forms), xae_mod_ac_decl(xae_unwrap_mod_top(F), Acc));
+                        false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                            (not al_truthy(xae_mh_copy_form_p(F))) andalso
+                            (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
+                            true -> Low = string:lowercase(al_str(xae_def_hdr_name(al_car(al_cdr(F))))),
                             xae_mod_build_authcounts(
                                 al_cdr(Forms),
-                                case (string_find(Low_1, "/", 0) >= 0) of
-                                    true -> xae_mod_ac_inc(("mac:" ++ Low_1), Acc);
+                                case (string_find(Low, "/", 0) >= 0) of
+                                    true -> xae_mod_ac_inc(("fn:" ++ Low), Acc);
                                     false -> Acc
                                 end
                             );
-                            false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "type")) andalso
-                                (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
-                                true -> Low_2 = string:lowercase(al_str(xae_def_hdr_name(al_car(al_cdr(F))))),
+                            false -> case ((Hn =:= "defmacro") andalso
+                                is_atom(al_car(al_cdr(F))) andalso
+                                (not al_null(al_car(al_cdr(F))))) of
+                                true -> Low_1 = string:lowercase(al_str(al_car(al_cdr(F)))),
                                 xae_mod_build_authcounts(
                                     al_cdr(Forms),
-                                    case (string_find(Low_2, "/", 0) >= 0) of
-                                        true -> xae_mod_ac_inc(("typ:" ++ Low_2), Acc);
+                                    case (string_find(Low_1, "/", 0) >= 0) of
+                                        true -> xae_mod_ac_inc(("mac:" ++ Low_1), Acc);
                                         false -> Acc
                                     end
                                 );
-                                false -> xae_mod_build_authcounts(al_cdr(Forms), Acc)
+                                false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "type")) andalso
+                                    (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
+                                    true -> Low_2 = string:lowercase(al_str(xae_def_hdr_name(al_car(al_cdr(F))))),
+                                    xae_mod_build_authcounts(
+                                        al_cdr(Forms),
+                                        case (string_find(Low_2, "/", 0) >= 0) of
+                                            true -> xae_mod_ac_inc(("typ:" ++ Low_2), Acc);
+                                            false -> Acc
+                                        end
+                                    );
+                                    false -> xae_mod_build_authcounts(al_cdr(Forms), Acc)
+                                end
                             end
                         end
                     end;
@@ -2908,7 +2912,10 @@ xae_mod_build_authcounts(Forms, Acc) ->
             end
     end.
 
-%% Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+%% Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions): the
+%% definition or type name, the variant and field names a declaration derives definitions from
+%% (`xae-mod-chk-mtop-members`) and an `extern-c` binding. Module flattening wraps a module's own trait and impl
+%% declarations, so those are authorized by `xae-mod-decl-auth` instead.
 % -spec xae_mod_chk_mtop_inner_def(any()) -> boolean().
 xae_mod_chk_mtop_inner_def(Inner) ->
     case ((is_list(Inner) andalso Inner =/= []) andalso
@@ -2929,45 +2936,171 @@ xae_mod_chk_mtop_inner_def(Inner) ->
                 case ((not (Nm0 =:= nil orelse Nm0 =:= [])) andalso
                     (string_find(string:lowercase(al_str(Nm0)), "/", 0) >= 0)) of
                     true -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Nm0)));
-                    false -> true
+                    false -> xae_mod_chk_mtop_members(Hn, Inner)
                 end;
-                false -> true
+                false -> case (Hn =:= "extern-c") of
+                    true -> xae_mod_chk_names_own(xae_mod_decl_names(Hn, Inner), nil);
+                    false -> true
+                end
             end;
         false -> true
     end.
 
-%% Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
-%% qualified: a trait declares itself under its module, and an impl defines its methods under the module that
-%% wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
-xae_mod_decl_own(F) ->
-    Hn = string:lowercase(al_str(al_car(F))),
+%% The `xae-mod-chk-decl-members` check of a macro-generated declaration `f` (head `hn`, unqualified type) over the
+%% member names that are names under every struct reading (`xae-mod-gen-sure-fields`; xa-mod-chk-mtop-members).
+% -spec xae_mod_chk_mtop_members(string(), any()) -> boolean().
+xae_mod_chk_mtop_members(Hn, F) ->
+    case (Hn =:= "data") of
+        true -> xae_mod_chk_variant_members(al_cdr(al_cdr(F)), "");
+        false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+            true -> xae_mod_chk_no_slash_names(xae_mod_gen_sure_fields(al_cdr(al_cdr(F))));
+            false -> true
+        end
+    end.
+
+%% The lowercase names declaration `f` (head `hn`) binds globally, in order (xa-mod-decl-names): a trait's name (`""`
+%% when its header is malformed) and then its members, an impl's methods, or an `extern-c` binding.
+% -spec xae_mod_decl_names(string(), any()) -> list(string()).
+xae_mod_decl_names(Hn, F) ->
+    A1 = case al_pairp(al_cdr(F)) of
+        true -> al_car(al_cdr(F));
+        false -> nil
+    end,
     case (Hn =:= "trait") of
-        true ->
-            Hdr = case al_pairp(al_cdr(F)) of
-                true -> al_car(al_cdr(F));
-                false -> nil
-            end,
-            case ((is_list(Hdr) andalso Hdr =/= []) andalso
-                is_atom(al_car(Hdr)) andalso
-                (not al_null(al_car(Hdr)))) of
-                true -> xae_name_mod(string:lowercase(al_str(al_car(Hdr))));
-                false -> nil
-            end;
-        false ->
-            D = case (al_truthy(xae_impl_par_form_p(al_cdr(F))) andalso al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
-                true -> al_nth(3, F);
-                false -> case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
-                    true -> al_nth(2, F);
-                    false -> nil
-                end
-            end,
-            case ((is_list(D) andalso D =/= []) andalso
-                al_pairp(al_cdr(D)) andalso
-                is_atom(al_car(al_cdr(D))) andalso
-                (not al_null(al_car(al_cdr(D))))) of
-                true -> xae_name_mod(string:lowercase(al_str(al_car(al_cdr(D)))));
+        true -> al_cons(case ((is_list(A1) andalso A1 =/= []) andalso is_atom(al_car(A1)) andalso (not al_null(al_car(A1)))) of
+    true -> string:lowercase(al_str(al_car(A1)));
+    false -> ""
+end, lists:reverse(xae_mod_trait_members(
+    case al_pairp(al_cdr(F)) of
+        true -> al_cdr(al_cdr(F));
+        false -> nil
+    end,
+    nil
+)));
+        false -> case (Hn =:= "impl") of
+            true -> lists:reverse(xae_mod_impl_members(al_cdr(F), nil));
+            false -> case (is_atom(A1) andalso (not (A1 =:= nil orelse A1 =:= []))) of
+                true -> [string:lowercase(al_str(A1))];
                 false -> nil
             end
+        end
+    end.
+
+%% The lowercase member names trait body `ms` binds, onto `acc` (reversed): each required method `(m ...)`, default
+%% method (`xae-impl-def-head-p`, as module flattening reads it) and associated type `(:type Name ...)`; the `:super`
+%% clause names other traits and is skipped (xa-mod-trait-members).
+% -spec xae_mod_trait_members(any(), list(string())) -> list(string()).
+xae_mod_trait_members(Ms, Acc) ->
+    case (not (is_list(Ms) andalso Ms =/= [])) of
+        true -> Acc;
+        false -> case (al_truthy(xae_super_kw_p(al_car(Ms))) andalso al_pairp(al_cdr(Ms))) of
+            true -> xae_mod_trait_members(al_cdr(al_cdr(Ms)), Acc);
+            false -> M = al_car(Ms),
+            S = case (not (is_list(M) andalso M =/= [])) of
+                true -> nil;
+                false -> case (al_truthy(xae_t15_assoc_form_p(M)) orelse al_truthy(xae_impl_def_head_p(al_car(M)))) of
+                    true -> case al_pairp(al_cdr(M)) of
+                        true -> al_car(al_cdr(M));
+                        false -> nil
+                    end;
+                    false -> al_car(M)
+                end
+            end,
+            xae_mod_trait_members(
+                al_cdr(Ms),
+                case (is_atom(S) andalso (not (S =:= nil orelse S =:= []))) of
+                    true -> al_cons(string:lowercase(al_str(S)), Acc);
+                    false -> Acc
+                end
+            )
+        end
+    end.
+
+%% The lowercase names of the method definitions among impl entries `xs`, onto `acc` (reversed); the first one's module
+%% owns the impl (xa-mod-impl-members).
+% -spec xae_mod_impl_members(any(), list(string())) -> list(string()).
+xae_mod_impl_members(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false ->
+            X = al_car(Xs),
+            xae_mod_impl_members(
+                al_cdr(Xs),
+                case ((is_list(X) andalso X =/= []) andalso
+                    al_truthy(xae_impl_def_head_p(al_car(X))) andalso
+                    al_pairp(al_cdr(X)) andalso
+                    is_atom(al_car(al_cdr(X))) andalso
+                    (not al_null(al_car(al_cdr(X))))) of
+                    true -> al_cons(string:lowercase(al_str(al_car(al_cdr(X)))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Rejects the first of `names` (lowercase binder names) that is no member of module `own`: a name carrying `/` must be
+%% `own/<member>`, so nil `own` admits `/`-free names only (xa-mod-chk-names-own).
+% -spec xae_mod_chk_names_own(any(), any()) -> boolean().
+xae_mod_chk_names_own(Names, Own) ->
+    case (not (is_list(Names) andalso Names =/= [])) of
+        true -> true;
+        false -> case ((string_find(al_car(Names), "/", 0) >= 0) andalso
+            ((Own =:= nil orelse Own =:= []) orelse (not (xae_name_mod(al_car(Names)) =:= Own)))) of
+            true -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_car(Names)));
+            false -> xae_mod_chk_names_own(al_cdr(Names), Own)
+        end
+    end.
+
+%% Counts one module-flattened trait (`trt:<name>`) or impl (`imp:<module>`) form `f` into `acc`.
+% -spec xae_mod_ac_decl(any(), xae_str_int_map()) -> xae_str_int_map().
+xae_mod_ac_decl(F, Acc) ->
+    Hn = xae_mod_gen_head(F),
+    Names = case ((Hn =:= "trait") orelse (Hn =:= "impl")) of
+        true -> xae_mod_decl_names(Hn, F);
+        false -> nil
+    end,
+    Own = case (is_list(Names) andalso Names =/= []) of
+        true -> xae_name_mod(al_car(Names));
+        false -> nil
+    end,
+    case (Own =:= nil orelse Own =:= []) of
+        true -> Acc;
+        false -> case (Hn =:= "trait") of
+            true -> xae_mod_ac_inc(("trt:" ++ al_car(Names)), Acc);
+            false -> xae_mod_ac_inc(("imp:" ++ Own), Acc)
+        end
+    end.
+
+%% Authorizes trait, impl or `extern-c` form `f` (head `hn`) that module `wown` wraps (nil at top level), returning
+%% `(ok . counts)`: its names must be members of its owner (the trait's module, or the module of the impl's first
+%% method), and a module-owned one must sit in that module's own wrapper and consume the count flattening gave it; an
+%% `extern-c` binding is never module-qualified (xa-mod-enforce-loop).
+% -spec xae_mod_decl_auth(string(), any(), any(), boolean(), xae_str_int_map()) -> any().
+xae_mod_decl_auth(Hn, F, Wown, Hasauth, Ac) ->
+    Names = xae_mod_decl_names(Hn, F),
+    Own = case ((not (is_list(Names) andalso Names =/= [])) orelse (Hn =:= "extern-c")) of
+        true -> nil;
+        false -> xae_name_mod(al_car(Names))
+    end,
+    _M = xae_mod_chk_names_own(Names, Own),
+    Cr = case (Own =:= nil orelse Own =:= []) of
+        true -> al_cons(true, Ac);
+        false -> case (not (Own =:= Wown)) of
+            true -> al_cons(nil, Ac);
+            false -> case (not al_truthy(Hasauth)) of
+                true -> al_cons(true, Ac);
+                false -> xae_mod_ac_consume(
+                    case (Hn =:= "trait") of
+                        true -> ("trt:" ++ al_car(Names));
+                        false -> ("imp:" ++ Own)
+                    end,
+                    Ac
+                )
+            end
+        end
+    end,
+    case al_truthy(al_car(Cr)) of
+        true -> Cr;
+        false -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_car(Names)))
     end.
 
 %% Records all non-exported module definitions as qualified private keys mapped to their owning module.
@@ -3033,7 +3166,682 @@ xae_mod_chk_priv_stk(Stk, Privmap, Ownmod) ->
             end
     end.
 
-%% Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers.
+%% Generated-name collision guard (twin of the compiler's xa-mod-chk-gen-collisions). Macro output in a `__xa_mod_top`
+%% wrapper defines global names, so a same-named definition with a different form from another scope (a module, or
+%% top-level code) would silently rebind the first scope's calls; such a pair is rejected. Tracked: every `/`-free
+%% `def`/`def-`/`defun`/`defun-local` name and every helper a `/`-free `struct`/`defstruct`/`data` declaration
+%% generates. One scope may repeat a name (last wins) until a second scope binds it; from then on every definition of
+%% it, from any scope, must be equivalent. Every declaration's member names are checked for a forged `/` too
+%% (`xae-mod-chk-decl-members`).
+% -spec xae_mod_chk_gen_collisions(list(any()), #{string() => any()}) -> boolean().
+xae_mod_chk_gen_collisions(Forms, Seen) ->
+    Units = xae_mod_gen_units(xae_mod_gen_own_all(nil, Forms, nil), nil),
+    xae_mod_gen_scan(Units, Units, Seen, nil, xae_mod_gen_decls(Forms, #{})).
+
+%% Prepends `(own . x)` for every form x of `xs` (in order) onto `rest`.
+% -spec xae_mod_gen_own_all(any(), any(), list(any())) -> list(any()).
+xae_mod_gen_own_all(Own, Xs, Rest) ->
+    (xae_mod_gen_own_rev(Own, Xs, nil) ++ Rest).
+
+%% `(own . x)` for each form x of `xs`, preserving order.
+% -spec xae_mod_gen_own_rev(any(), any(), list(any())) -> list(any()).
+xae_mod_gen_own_rev(Own, Xs, Acc) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xae_mod_gen_own_rev(Own, al_cdr(Xs), al_cons(al_cons(Own, al_car(Xs)), Acc));
+        false -> lists:reverse(Acc)
+    end.
+
+%% Lowercase head of a top-level form with at least one argument, or "".
+% -spec xae_mod_gen_head(any()) -> string().
+xae_mod_gen_head(F) ->
+    case ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (not al_null(al_car(F))) andalso
+        al_pairp(al_cdr(F))) of
+        true -> string:lowercase(al_str(al_car(F)));
+        false -> ""
+    end.
+
+%% Whether `hn` is a definition head (`def`, `def-`, `defun`, `defun-local`).
+% -spec xae_mod_gen_def_head_p(string()) -> boolean().
+xae_mod_gen_def_head_p(Hn) ->
+    ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")).
+
+%% Whether `hn` is a struct/data declaration head (`struct`, `defstruct`, `data`).
+% -spec xae_mod_gen_decl_head_p(string()) -> boolean().
+xae_mod_gen_decl_head_p(Hn) ->
+    ((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data")).
+
+%% The `(own . form)` units of the work list `stk`, in order: a `progn` body is spliced under its owner and the form of
+%% a `(__xa_mod_top mod form)` wrapper belongs to module `mod` (nil owns top-level code).
+% -spec xae_mod_gen_units(list(any()), list(any())) -> list(any()).
+xae_mod_gen_units(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            U = al_car(Stk),
+            F = al_cdr(U),
+            Hn = xae_mod_gen_head(F),
+            case ((Hn =:= "__xa_mod_top") andalso al_pairp(al_cdr(al_cdr(F)))) of
+                true -> xae_mod_gen_units(al_cons(al_cons(al_car(al_cdr(F)), al_nth(2, F)), al_cdr(Stk)), Acc);
+                false -> case ((Hn =:= "progn") andalso al_truthy(xae_proper_list_p(F))) of
+                    true -> xae_mod_gen_units(xae_mod_gen_own_all(al_car(U), al_cdr(F), al_cdr(Stk)), Acc);
+                    false -> xae_mod_gen_units(al_cdr(Stk), al_cons(U, Acc))
+                end
+            end
+    end.
+
+%% Lowercase header name of a definition or type declaration `f`, or "" when it has none.
+% -spec xae_mod_gen_hdr_str(any()) -> string().
+xae_mod_gen_hdr_str(F) ->
+    Nm0 = xae_def_hdr_name(al_car(al_cdr(F))),
+    case (Nm0 =:= nil orelse Nm0 =:= []) of
+        true -> "";
+        false -> string:lowercase(al_str(Nm0))
+    end.
+
+%% Folds the guard over `rest`, a suffix of `units`; `seen` and `pins` as in `xae-mod-gen-note`, `decls` the declared
+%% types of `xae-mod-gen-decls`.
+% -spec xae_mod_gen_scan(list(any()), list(any()), #{string() => any()}, any(), any()) -> boolean().
+xae_mod_gen_scan(Rest, Units, Seen, Pins, Decls) ->
+    case (Rest =:= nil orelse Rest =:= []) of
+        true -> true;
+        false ->
+            Own = al_car(al_car(Rest)),
+            F = al_cdr(al_car(Rest)),
+            Hn = xae_mod_gen_head(F),
+            R = case al_truthy(xae_mod_gen_def_head_p(Hn)) of
+                true -> Nm = xae_mod_gen_hdr_str(F),
+                case ((Nm =:= "") orelse (string_find(Nm, "/", 0) >= 0)) of
+                    true -> al_cons(Seen, Pins);
+                    false ->
+                        xae_mod_gen_note(
+                            Nm,
+                            Own,
+                            al_cons(case ((Hn =:= "def") orelse (Hn =:= "defun")) of
+                                true -> def;
+                                false -> 'def-'
+                            end, al_cdr(F)),
+                            Units,
+                            Seen,
+                            Pins,
+                            Decls
+                        )
+                end;
+                false -> case al_truthy(xae_mod_gen_decl_head_p(Hn)) of
+                    true -> _M = xae_mod_chk_decl_members(Hn, F, Decls),
+                    xae_mod_gen_note_all(
+                        xae_mod_gen_decl_names(Hn, F, Decls),
+                        Own,
+                        [
+                            '__xa_gen_decl',
+                            al_cons(case (Hn =:= "data") of
+                                true -> data;
+                                false -> struct
+                            end, al_cdr(F))
+                        ],
+                        Units,
+                        Seen,
+                        Pins,
+                        Decls
+                    );
+                    false -> al_cons(Seen, Pins)
+                end
+            end,
+            xae_mod_gen_scan(al_cdr(Rest), Units, al_car(R), al_cdr(R), Decls)
+    end.
+
+%% `xae-mod-gen-note` for each of `names` with one shared `form`; returns `(seen . pins)`.
+% -spec xae_mod_gen_note_all(any(), any(), any(), list(any()), #{string() => any()}, any(), any()) -> any().
+xae_mod_gen_note_all(Names, Own, Form, Units, Seen, Pins, Decls) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(Seen, Pins);
+        false ->
+            R = xae_mod_gen_note(al_car(Names), Own, Form, Units, Seen, Pins, Decls),
+            xae_mod_gen_note_all(al_cdr(Names), Own, Form, Units, al_car(R), al_cdr(R), Decls)
+    end.
+
+%% Records definition `form` of global name `nm` from scope `own` (a module name, nil for top-level code); returns
+%% `(seen . pins)`. `seen` maps a name to `(first-own shared other-own form)`: while one scope owns the name it may
+%% redefine it (last wins); an equivalent definition from another scope makes the name shared, and from then on every
+%% definition from any scope must stay equivalent. Anything else raises, naming a scope other than `own`. `pins` is nil
+%% until a comparison first needs `(list (xae-mod-gen-pins units (map) decls))` (xa-mod-gen-note).
+% -spec xae_mod_gen_note(string(), any(), any(), list(any()), #{string() => any()}, any(), any()) -> any().
+xae_mod_gen_note(Nm, Own, Form, Units, Seen, Pins, Decls) ->
+    case (not maps:is_key(Nm, Seen)) of
+        true -> al_cons(al_put(Seen, Nm, [Own, nil, nil, Form]), Pins);
+        false -> case (al_null(al_nth(1, maps:get(Nm, Seen, nil))) andalso
+            (Own =:= al_nth(0, maps:get(Nm, Seen, nil)))) of
+            true -> al_cons(al_put(Seen, Nm, [Own, nil, nil, Form]), Pins);
+            false -> E = maps:get(Nm, Seen, nil),
+            Pins1 = case ((not (Pins =:= nil orelse Pins =:= [])) orelse (al_nth(3, E) =:= Form)) of
+                true -> Pins;
+                false -> [xae_mod_gen_pins(Units, #{}, Decls)]
+            end,
+            case al_truthy(xae_mod_gen_same_p(al_nth(3, E), Form, al_car(Pins1))) of
+                true ->
+                    al_cons(case al_truthy(al_nth(1, E)) of
+    true -> Seen;
+    false -> al_put(Seen, Nm, [al_nth(0, E), true, Own, al_nth(3, E)])
+end, Pins1);
+                false ->
+                    xae_raise(
+                        ("Module error: generated definition `" ++ Nm ++ "` in " ++ xae_mod_gen_scope(Own) ++ " conflicts with the one in " ++ xae_mod_gen_scope(
+                            case (al_truthy(al_nth(1, E)) andalso (Own =:= al_nth(0, E))) of
+                                true -> al_nth(2, E);
+                                false -> al_nth(0, E)
+                            end
+                        ) ++ " (macro-generated definition names are global; give each expansion a distinct name)")
+                    )
+            end
+        end
+    end.
+
+%% Diagnostic name of a definition scope: `module NAME`, or `top-level code` for nil.
+% -spec xae_mod_gen_scope(any()) -> string().
+xae_mod_gen_scope(Own) ->
+    case (Own =:= nil orelse Own =:= []) of
+        true -> "top-level code";
+        false -> ("module " ++ al_str(Own))
+    end.
+
+%% The global helper names (lowercase) a `/`-free struct/defstruct (`hn`) or data declaration `f` generates; nil for a
+%% qualified or unnamed one; `decls` as in `xae-mod-gen-sfields` (xa-mod-gen-decl-names).
+% -spec xae_mod_gen_decl_names(string(), any(), any()) -> list(string()).
+xae_mod_gen_decl_names(Hn, F, Decls) ->
+    Nm = xae_mod_gen_hdr_str(F),
+    case ((Nm =:= "") orelse (string_find(Nm, "/", 0) >= 0)) of
+        true -> nil;
+        false -> case (Hn =:= "data") of
+            true -> xae_mod_gen_variant_names(al_cdr(al_cdr(F)), [(Nm ++ "-p")]);
+            false -> xae_mres_field_names(
+                Nm,
+                xae_mod_gen_sfields(al_car(al_cdr(F)), al_cdr(al_cdr(F)), Decls),
+                [("make-" ++ Nm), (Nm ++ "-p")]
+            )
+        end
+    end.
+
+%% Field specs of struct specs `r2` (header `hdr`), read as `xae-defstruct-raw-fields` does: a lone list spec `(a X)`
+%% is the typed field `a` when X is surely a type (`xae-mod-gen-sure-type-p`, with the declared types `decls`);
+%% otherwise it may be the old-syntax field list `a X ...`, decided later against the type table, whose names include
+%% the typed reading's, so its elements are returned (xa-mod-gen-sfields, which also takes an inline refinement).
+xae_mod_gen_sfields(Hdr, R2, Decls) ->
+    F0 = case ((is_list(R2) andalso R2 =/= []) andalso al_null(al_cdr(R2))) of
+        true -> al_car(R2);
+        false -> nil
+    end,
+    case (not (is_list(F0) andalso F0 =/= [])) of
+        true -> R2;
+        false -> case (is_atom(al_car(F0)) andalso
+            al_pairp(al_cdr(F0)) andalso
+            al_null(al_cdr(al_cdr(F0))) andalso
+            al_truthy(xae_mod_gen_sure_type_p(al_car(al_cdr(F0)), Hdr, Decls))) of
+            true -> R2;
+            false -> F0
+        end
+    end.
+
+%% Whether field type `x` is a type to the struct reader whatever else the program declares: a type application
+%% `(C ...)`, a `/`-qualified name, a `!` name (a unique container), a builtin type both readers take bare
+%% (`xae-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters
+%% (xa-mod-gen-sure-type-p).
+% -spec xae_mod_gen_sure_type_p(any(), any(), any()) -> boolean().
+xae_mod_gen_sure_type_p(X, Hdr, Decls) ->
+    case (is_list(X) andalso X =/= []) of
+        true -> case is_atom(al_car(X)) of
+            true ->
+                case (not al_null(al_car(X))) of true -> xae_proper_list_p(X); false -> nil end;
+            false -> nil
+        end;
+        false -> case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+            true -> S = string:lowercase(al_str(X)),
+            case (string_find(S, "/", 0) >= 0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case ((al_len(S) > 1) andalso (al_at(S, 0) =:= 33)) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case xae_mod_gen_builtin_type_p(X, S) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case maps:is_key(S, Decls) of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (is_list(Hdr) andalso Hdr =/= []) of
+                                                true ->
+                                                    xae_mod_gen_sym_in_p(S, al_cdr(Hdr));
+                                                false -> nil
+                                            end
+                                    end
+                            end
+                    end
+            end;
+            false -> nil
+        end
+    end.
+
+%% Builtin type names (`s`, lowercase of symbol `x`) both struct readers take as a bare field type: the known type names
+%% but the keywords and non-type spellings the compiler's reader refuses (xa-mod-gen-builtin-type-p).
+% -spec xae_mod_gen_builtin_type_p(any(), string()) -> boolean().
+xae_mod_gen_builtin_type_p(X, S) ->
+    case al_truthy(xae_known_type_sym_p(X)) of
+        true ->
+            (not ((S =:= "values") orelse
+    (S =:= "struct") orelse
+    (S =:= "data") orelse
+    (S =:= "type") orelse
+    (S =:= "module") orelse
+    (S =:= "import") orelse
+    (S =:= "t") orelse
+    (S =:= "nil") orelse
+    (S =:= "_") orelse
+    (S =:= "?") orelse
+    (S =:= "tuple")));
+        false -> nil
+    end.
+
+%% The lowercase names (a set) of the struct, defstruct, data and type declarations written directly at top level or as
+%% the form of a `(__xa_mod_top mod form)` wrapper, all registered by the prescan before any struct is read; the
+%% compiler's reader leaves a `progn` body's declarations unknown, so neither tool counts them (xa-mod-gen-decls).
+% -spec xae_mod_gen_decls(list(any()), #{string() => any()}) -> #{string() => any()}.
+xae_mod_gen_decls(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F0 = al_car(Forms),
+            F = case ((xae_mod_gen_head(F0) =:= "__xa_mod_top") andalso
+                al_pairp(al_cdr(al_cdr(F0))) andalso
+                al_null(al_cdr(al_cdr(al_cdr(F0))))) of
+                true -> al_nth(2, F0);
+                false -> F0
+            end,
+            Hn = xae_mod_gen_head(F),
+            Hdr = case (Hn =:= "") of
+                true -> nil;
+                false -> al_car(al_cdr(F))
+            end,
+            Ok = case (Hn =:= "type") of
+                true -> (xae_proper_list_len_loop(F, 0) =:= 3);
+                false -> case al_truthy(xae_mod_gen_decl_head_p(Hn)) of
+                    true -> (is_atom(Hdr) orelse
+                        ((is_list(Hdr) andalso Hdr =/= []) andalso (xae_proper_list_len_loop(al_cdr(Hdr), 0) > 0)));
+                    false -> nil
+                end
+            end,
+            Nm = case al_truthy(Ok) of
+                true -> xae_mod_gen_hdr_str(F);
+                false -> ""
+            end,
+            xae_mod_gen_decls(
+                al_cdr(Forms),
+                case (Nm =:= "") of
+                    true -> Acc;
+                    false -> al_put(Acc, Nm, true)
+                end
+            )
+    end.
+
+%% Rejects a forged `/` in a member name of struct/defstruct/data declaration `f` (head `hn`): every struct field (read
+%% with `decls`) and variant field must be `/`-free under any type name, and every variant too under an unqualified type;
+%% a module's own flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/` (xa-mod-chk-decl-members).
+% -spec xae_mod_chk_decl_members(string(), any(), any()) -> boolean().
+xae_mod_chk_decl_members(Hn, F, Decls) ->
+    Nm = xae_mod_gen_hdr_str(F),
+    Sl = xae_mod_last_slash(Nm, 0, -1),
+    case (Hn =:= "data") of
+        true ->
+            xae_mod_chk_variant_members(
+                al_cdr(al_cdr(F)),
+                case (Sl < 0) of
+                    true -> "";
+                    false -> al_sub(Nm, 0, al_wrap((Sl + 1)))
+                end
+            );
+        false -> xae_mod_chk_no_slash_names(xae_mod_gen_sfields(al_car(al_cdr(F)), al_cdr(al_cdr(F)), Decls))
+    end.
+
+%% Checks data variants `vars` for `xae-mod-chk-decl-members`: a variant name may carry `/` only inside the prefix `pfx`
+%% of its qualified type (empty for an unqualified type), and a variant field never.
+% -spec xae_mod_chk_variant_members(any(), string()) -> boolean().
+xae_mod_chk_variant_members(Vars, Pfx) ->
+    case (not (is_list(Vars) andalso Vars =/= [])) of
+        true -> true;
+        false ->
+            V = al_car(Vars),
+            Vs = case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> V
+            end,
+            Vn = case (is_atom(Vs) andalso (not (Vs =:= nil orelse Vs =:= []))) of
+                true -> string:lowercase(al_str(Vs));
+                false -> ""
+            end,
+            OwnP = ((al_len(Pfx) > 0) andalso
+                (al_len(Vn) >= al_len(Pfx)) andalso
+                (al_sub(Vn, 0, al_len(Pfx)) =:= Pfx)),
+            _Vn = case (string_find(
+                Vn,
+                "/",
+                case al_truthy(OwnP) of
+                    true -> al_len(Pfx);
+                    false -> 0
+                end
+            ) >= 0) of
+                true -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Vs)));
+                false -> true
+            end,
+            _Vf = case (is_list(V) andalso V =/= []) of
+                true -> xae_mod_chk_no_slash_names(al_cdr(V));
+                false -> true
+            end,
+            xae_mod_chk_variant_members(al_cdr(Vars), Pfx)
+    end.
+
+%% Rejects a `/` in the name of any field spec of `specs` (a bare name or `(name T ...)`).
+% -spec xae_mod_chk_no_slash_names(any()) -> boolean().
+xae_mod_chk_no_slash_names(Specs) ->
+    case (not (is_list(Specs) andalso Specs =/= [])) of
+        true -> true;
+        false ->
+            Fs = xae_mres_field_sym(al_car(Specs)),
+            _Ok = case (is_atom(Fs) andalso
+                (not (Fs =:= nil orelse Fs =:= [])) andalso
+                (string_find(al_str(Fs), "/", 0) >= 0)) of
+                true -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Fs)));
+                false -> true
+            end,
+            xae_mod_chk_no_slash_names(al_cdr(Specs))
+    end.
+
+%% The field specs of struct specs `r2` that name a field however the reader takes a lone list spec: a lone `(a X)`
+%% gives only `a` (X is a field only when it is no type, so then it carries no `/`); every other spec list is all
+%% fields (xa-mod-gen-sure-fields).
+xae_mod_gen_sure_fields(R2) ->
+    F0 = case ((is_list(R2) andalso R2 =/= []) andalso al_null(al_cdr(R2))) of
+        true -> al_car(R2);
+        false -> nil
+    end,
+    case (not (is_list(F0) andalso F0 =/= [])) of
+        true -> R2;
+        false -> case (is_atom(al_car(F0)) andalso al_pairp(al_cdr(F0)) andalso al_null(al_cdr(al_cdr(F0)))) of
+            true -> [al_car(F0)];
+            false -> F0
+        end
+    end.
+
+%% Whether some symbol of list `xs` has the lowercase name `s`.
+% -spec xae_mod_gen_sym_in_p(string(), any()) -> boolean().
+xae_mod_gen_sym_in_p(S, Xs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case (is_atom(al_car(Xs)) andalso
+            (not al_null(al_car(Xs))) andalso
+            (string:lowercase(al_str(al_car(Xs))) =:= S)) of
+            true -> true;
+            false -> xae_mod_gen_sym_in_p(S, al_cdr(Xs))
+        end
+    end.
+
+%% The `/`-free constructor, predicate and field accessor names of data variants `vars`, onto `acc`.
+% -spec xae_mod_gen_variant_names(any(), list(string())) -> list(string()).
+xae_mod_gen_variant_names(Vars, Acc) ->
+    case (not (is_list(Vars) andalso Vars =/= [])) of
+        true -> Acc;
+        false ->
+            V = al_car(Vars),
+            Vs = case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> V
+            end,
+            Vn = case (is_atom(Vs) andalso (not (Vs =:= nil orelse Vs =:= []))) of
+                true -> string:lowercase(al_str(Vs));
+                false -> ""
+            end,
+            xae_mod_gen_variant_names(
+                al_cdr(Vars),
+                case ((Vn =:= "") orelse (string_find(Vn, "/", 0) >= 0)) of
+                    true -> Acc;
+                    false -> case (is_list(V) andalso V =/= []) of
+                        true -> xae_mres_vfield_names(Vn, al_cdr(V), [Vn | al_cons((Vn ++ "-p"), Acc)]);
+                        false -> [Vn | al_cons((Vn ++ "-p"), Acc)]
+                    end
+                end
+            )
+    end.
+
+%% True when generated definitions `a` and `b` are equal up to a consistent renaming of the gensym ids (`__mg_<id>_`) of
+%% their local names; a gensym in `pins` (it names a global or is used as data) must match exactly (xa-mod-gen-same-p).
+% -spec xae_mod_gen_same_p(any(), any(), any()) -> boolean().
+xae_mod_gen_same_p(A, B, Pins) ->
+    ((A =:= B) orelse
+        (xae_mod_gen_canon([A], nil, #{}, 0, Pins) =:= xae_mod_gen_canon([B], nil, #{}, 0, Pins))).
+
+%% Gensym id span of a lowercase symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits), or
+%% nil when the name carries no gensym (the compiler's xa-mpm-mg-span).
+% -spec xae_mod_gen_mg_span(string()) -> any().
+xae_mod_gen_mg_span(S) ->
+    I = string_find(S, "__mg_", 0),
+    case (I < 0) of
+        true -> nil;
+        false ->
+            J = xae_mod_gen_digits_end(S, al_wrap((I + 5)), al_len(S)),
+            case ((J > al_wrap((I + 5))) andalso (J < al_len(S)) andalso (al_at(S, J) =:= 95)) of
+                true -> al_cons(I, J);
+                false -> nil
+            end
+    end.
+
+%% Index of the first non-digit byte of `s` at or after `i`.
+% -spec xae_mod_gen_digits_end(string(), integer(), integer()) -> integer().
+xae_mod_gen_digits_end(S, I, N) ->
+    case ((I < N) andalso (al_at(S, I) >= 48) andalso (al_at(S, I) =< 57)) of
+        true -> xae_mod_gen_digits_end(S, al_wrap((I + 1)), N);
+        false -> I
+    end.
+
+%% Flattens a work list of forms into canonical tokens (reversed), renumbering gensym ids by first occurrence (tag "g")
+%% except in the names of `pins`, which stay plain symbols (tag "s", exact case) like every other symbol.
+% -spec xae_mod_gen_canon(list(any()), list(any()), any(), integer(), any()) -> list(any()).
+xae_mod_gen_canon(Stk, Acc, Idmap, Nid, Pins) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (X =:= nil orelse X =:= []) of
+                true -> xae_mod_gen_canon(Rem, al_cons(["n"], Acc), Idmap, Nid, Pins);
+                false -> case is_atom(X) of
+                    true -> S = al_str(X),
+                    Ls = string:lowercase(S),
+                    Sp = case ((not (Pins =:= nil orelse Pins =:= [])) andalso maps:is_key(Ls, Pins)) of
+                        true -> nil;
+                        false -> xae_mod_gen_mg_span(Ls)
+                    end,
+                    case (Sp =:= nil orelse Sp =:= []) of
+                        true -> xae_mod_gen_canon(Rem, al_cons(al_cons("s", S), Acc), Idmap, Nid, Pins);
+                        false ->
+                            Id = al_sub(S, al_wrap((al_car(Sp) + 5)), al_cdr(Sp)),
+                            K = case maps:is_key(Id, Idmap) of
+                                true -> maps:get(Id, Idmap, nil);
+                                false -> Nid
+                            end,
+                            xae_mod_gen_canon(
+                                Rem,
+                                al_cons(al_cons("g", (al_sub(S, 0, al_car(Sp)) ++ "__mg_c" ++ al_str(K) ++ al_sub(S, al_cdr(Sp), al_len(S)))), Acc),
+                                case maps:is_key(Id, Idmap) of
+                                    true -> Idmap;
+                                    false -> al_put(Idmap, Id, K)
+                                end,
+                                case maps:is_key(Id, Idmap) of
+                                    true -> Nid;
+                                    false -> al_wrap((Nid + 1))
+                                end,
+                                Pins
+                            )
+                    end;
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xae_mod_gen_canon([al_car(X) | al_cons(al_cdr(X), Rem)], al_cons(["p"], Acc), Idmap, Nid, Pins);
+                        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                            true -> xae_mod_gen_canon(
+                                xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem),
+                                al_cons(al_cons("v", al_len(X)), Acc),
+                                Idmap,
+                                Nid,
+                                Pins
+                            );
+                            false -> xae_mod_gen_canon(Rem, al_cons(al_cons("a", X), Acc), Idmap, Nid, Pins)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% The gensym-bearing (`__mg_`) names (lowercase set) that `xae-mod-gen-same-p` must compare exactly, over the top-level
+%% `units`: global names (definition names, struct/data type and helper names, read with the declared types `decls`)
+%% and every gensym used as data (`xae-mod-gen-pin-walk`); in any other top-level form, every gensym (xa-mod-gen-pins).
+% -spec xae_mod_gen_pins(list(any()), any(), any()) -> any().
+xae_mod_gen_pins(Units, Acc, Decls) ->
+    case (Units =:= nil orelse Units =:= []) of
+        true -> Acc;
+        false ->
+            F = al_cdr(al_car(Units)),
+            Hn = xae_mod_gen_head(F),
+            xae_mod_gen_pins(
+                al_cdr(Units),
+                case al_truthy(xae_mod_gen_def_head_p(Hn)) of
+                    true -> xae_mod_gen_pin_walk([[F]], xae_mod_gen_pin_strs([xae_mod_gen_hdr_str(F)], Acc));
+                    false -> case al_truthy(xae_mod_gen_decl_head_p(Hn)) of
+                        true -> xae_mod_gen_pin_walk(
+                            [[F]],
+                            xae_mod_gen_pin_strs(al_cons(xae_mod_gen_hdr_str(F), xae_mod_gen_decl_names(Hn, F, Decls)), Acc)
+                        );
+                        false -> xae_mod_gen_pin_walk([al_cons(F, true)], Acc)
+                    end
+                end,
+                Decls
+            )
+    end.
+
+%% Adds each gensym-bearing name of `strs` to the set `acc`.
+xae_mod_gen_pin_strs(Strs, Acc) ->
+    case (Strs =:= nil orelse Strs =:= []) of
+        true -> Acc;
+        false -> case (string_find(al_car(Strs), "__mg_", 0) >= 0) of
+            true -> xae_mod_gen_pin_strs(al_cdr(Strs), al_put(Acc, al_car(Strs), true));
+            false -> xae_mod_gen_pin_strs(al_cdr(Strs), Acc)
+        end
+    end.
+
+%% Adds to the set `acc` the lowercase name of every gensym-bearing symbol of the work list `stk` of `(x . data)` items
+%% that sits in a data position (`data` non-nil): under `quote`, in a vector literal (a raw vector or its `__xa_vec_lit`
+%% form), among `case` keys, as the key of a `(record ...)` / `(!record ...)` field (a map key), or inside a `quasiquote`
+%% template, whose depth `data` counts so an evaluated `,x` / `,@x` hole stays code (xa-mod-gen-pin-walk).
+% -spec xae_mod_gen_pin_walk(list(any()), any()) -> any().
+xae_mod_gen_pin_walk(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(al_car(Stk)),
+            D = al_cdr(al_car(Stk)),
+            Rem = al_cdr(Stk),
+            Hn = case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso (not al_null(al_car(X)))) of
+                true -> string:lowercase(al_str(al_car(X)));
+                false -> ""
+            end,
+            case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+                true -> xae_mod_gen_pin_walk(
+                    Rem,
+                    case al_truthy(D) of
+                        true -> xae_mod_gen_pin_strs([string:lowercase(al_str(X))], Acc);
+                        false -> Acc
+                    end
+                );
+                false -> case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                    true -> xae_mod_gen_pin_walk(al_cons(al_cons(al_cdr(X), true), Rem), Acc);
+                    false -> case (Hn =:= "quasiquote") of
+                        true -> xae_mod_gen_pin_walk(
+                            al_cons(al_cons(al_cdr(X), case (D =:= nil orelse D =:= []) of
+                                true -> 1;
+                                false -> case (D =:= true) of
+                                    true -> true;
+                                    false -> al_wrap((D + 1))
+                                end
+                            end), Rem),
+                            Acc
+                        );
+                        false -> case (((Hn =:= "unquote") orelse (Hn =:= "unquote-splicing")) andalso is_number(D)) of
+                            true -> xae_mod_gen_pin_walk(
+                                al_cons(al_cons(al_cdr(X), case (D > 1) of
+                                    true -> al_wrap((D - 1));
+                                    false -> nil
+                                end), Rem),
+                                Acc
+                            );
+                            false -> case ((Hn =:= "case") andalso al_pairp(al_cdr(X))) of
+                                true -> xae_mod_gen_pin_walk(
+                                    al_cons(al_cons(al_car(al_cdr(X)), D), xae_mod_gen_pin_clauses(al_cdr(al_cdr(X)), D, Rem)),
+                                    Acc
+                                );
+                                false -> case ((Hn =:= "record") orelse (Hn =:= "!record")) of
+                                    true -> xae_mod_gen_pin_walk(xae_mod_gen_pin_rec(al_cdr(X), D, Rem), Acc);
+                                    false -> case (is_list(X) andalso X =/= []) of
+                                        true -> xae_mod_gen_pin_walk([al_cons(al_car(X), D) | al_cons(al_cons(al_cdr(X), D), Rem)], Acc);
+                                        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                                            true -> xae_mod_gen_pin_walk(xae_mod_gen_pin_vec(X, 0, al_len(X), Rem), Acc);
+                                            false -> xae_mod_gen_pin_walk(Rem, Acc)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Pushes the items `its` of a record type onto `rem` for `xae-mod-gen-pin-walk`: each field's key as data, the rest of
+%% the field (`:opt` and its type) and every other item (`&open` and a row variable) as `d` (xa-mod-gen-pin-rec).
+% -spec xae_mod_gen_pin_rec(any(), any(), list(any())) -> list(any()).
+xae_mod_gen_pin_rec(Its, D, Rem) ->
+    case (not (is_list(Its) andalso Its =/= [])) of
+        true -> al_cons(al_cons(Its, D), Rem);
+        false -> case al_pairp(al_car(Its)) of
+            true -> xae_mod_gen_pin_rec(
+                al_cdr(Its),
+                D,
+                [al_cons(al_car(al_car(Its)), true) | al_cons(al_cons(al_cdr(al_car(Its)), D), Rem)]
+            );
+            false -> xae_mod_gen_pin_rec(al_cdr(Its), D, al_cons(al_cons(al_car(Its), D), Rem))
+        end
+    end.
+
+%% Pushes the elements of vector `v` from index `i` onto `rem` as data items.
+% -spec xae_mod_gen_pin_vec(any(), integer(), integer(), list(any())) -> list(any()).
+xae_mod_gen_pin_vec(V, I, N, Rem) ->
+    case (I >= N) of
+        true -> Rem;
+        false -> xae_mod_gen_pin_vec(V, al_wrap((I + 1)), N, al_cons(al_cons(al_at(V, I), true), Rem))
+    end.
+
+%% Pushes the `case` clauses `cls` onto `rem` for `xae-mod-gen-pin-walk`: each clause's keys as data, its body as `d`.
+% -spec xae_mod_gen_pin_clauses(any(), any(), list(any())) -> list(any()).
+xae_mod_gen_pin_clauses(Cls, D, Rem) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> al_cons(al_cons(Cls, D), Rem);
+        false -> case al_pairp(al_car(Cls)) of
+            true -> xae_mod_gen_pin_clauses(
+                al_cdr(Cls),
+                D,
+                [al_cons(al_car(al_car(Cls)), true) | al_cons(al_cons(al_cdr(al_car(Cls)), D), Rem)]
+            );
+            false -> xae_mod_gen_pin_clauses(al_cdr(Cls), D, al_cons(al_cons(al_car(Cls), D), Rem))
+        end
+    end.
+
+%% Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers
+%% and splicing every proper `progn` body (wrapped bodies stay with their module), whose declarations the evaluator runs
+%% as top-level ones.
 % -spec xae_mod_enforce_privs_loop(list(any()), xae_str_map(), boolean(), xae_str_int_map(), list(any())) -> list(any()).
 xae_mod_enforce_privs_loop(Forms, Privmap, Hasauth, Authcounts, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
@@ -3043,92 +3851,119 @@ xae_mod_enforce_privs_loop(Forms, Privmap, Hasauth, Authcounts, Acc) ->
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
-                    case ((Hn =:= "__xa_mod_top") andalso
-                        al_pairp(al_cdr(F)) andalso
-                        al_pairp(al_cdr(al_cdr(F))) andalso
-                        al_null(al_cdr(al_cdr(al_cdr(F))))) of
-                        true -> Own = al_car(al_cdr(F)),
-                        Inn = al_nth(2, F),
-                        _Ns = xae_mod_chk_mtop_inner_def(Inn),
-                        _Ok = xae_mod_chk_priv_stk([Inn], Privmap, Own),
-                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(Inn, Acc));
-                        false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                    case ((Hn =:= "progn") andalso al_truthy(xae_proper_list_p(F))) of
+                        true -> xae_mod_enforce_privs_loop((al_cdr(F) ++ al_cdr(Forms)), Privmap, Hasauth, Authcounts, Acc);
+                        false -> case ((Hn =:= "__xa_mod_top") andalso
                             al_pairp(al_cdr(F)) andalso
-                            (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
-                            true -> Fn0 = xae_def_hdr_name(al_car(al_cdr(F))),
-                            Lowfn = string:lowercase(al_str(Fn0)),
-                            Hassl = (string_find(Lowfn, "/", 0) >= 0),
-                            Cr = case (al_truthy(Hassl) andalso al_truthy(Hasauth)) of
-                                true -> xae_mod_ac_consume(("fn:" ++ Lowfn), Authcounts);
-                                false -> al_cons(true, Authcounts)
-                            end,
-                            _Auth = case al_truthy(al_car(Cr)) of
-                                true -> true;
-                                false -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Fn0)))
-                            end,
-                            Own_1 = case al_truthy(Hassl) of
-                                true -> xae_mod_priv_of_fn(Lowfn);
-                                false -> nil
-                            end,
-                            Chk = case al_pairp(al_car(al_cdr(F))) of
-                                true -> al_cons(al_cdr(al_car(al_cdr(F))), al_cdr(al_cdr(F)));
-                                false -> al_cdr(al_cdr(F))
-                            end,
-                            _Ok_1 = xae_mod_chk_priv_stk([Chk], Privmap, Own_1),
-                            xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr), al_cons(F, Acc));
-                            false -> case ((Hn =:= "defmacro") andalso
+                            al_pairp(al_cdr(al_cdr(F))) andalso
+                            al_null(al_cdr(al_cdr(al_cdr(F)))) andalso
+                            (xae_mod_gen_head(al_nth(2, F)) =:= "progn") andalso
+                            al_truthy(xae_proper_list_p(al_nth(2, F)))) of
+                            true -> xae_mod_enforce_privs_loop(
+                                (lists:reverse(xae_mac_wrap_mtop_onto(al_car(al_cdr(F)), al_cdr(al_nth(2, F)), nil)) ++ al_cdr(Forms)),
+                                Privmap,
+                                Hasauth,
+                                Authcounts,
+                                Acc
+                            );
+                            false -> case ((Hn =:= "__xa_mod_top") andalso
                                 al_pairp(al_cdr(F)) andalso
-                                is_atom(al_car(al_cdr(F))) andalso
-                                (not al_null(al_car(al_cdr(F))))) of
-                                true -> Fn0_1 = al_car(al_cdr(F)),
-                                Lowfn_1 = string:lowercase(al_str(Fn0_1)),
-                                Hassl_1 = (string_find(Lowfn_1, "/", 0) >= 0),
-                                Cr_1 = case (al_truthy(Hassl_1) andalso al_truthy(Hasauth)) of
-                                    true -> xae_mod_ac_consume(("mac:" ++ Lowfn_1), Authcounts);
+                                al_pairp(al_cdr(al_cdr(F))) andalso
+                                al_null(al_cdr(al_cdr(al_cdr(F))))) of
+                                true -> Own = al_car(al_cdr(F)),
+                                Inn = al_nth(2, F),
+                                Ihn = xae_mod_gen_head(Inn),
+                                _Ns = xae_mod_chk_mtop_inner_def(Inn),
+                                Cr = case ((Ihn =:= "trait") orelse (Ihn =:= "impl")) of
+                                    true -> xae_mod_decl_auth(Ihn, Inn, Own, Hasauth, Authcounts);
                                     false -> al_cons(true, Authcounts)
                                 end,
-                                _Auth_1 = case al_truthy(al_car(Cr_1)) of
-                                    true -> true;
-                                    false -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Fn0_1)))
-                                end,
-                                Own_2 = case al_truthy(Hassl_1) of
-                                    true -> xae_mod_priv_of_fn(Lowfn_1);
-                                    false -> nil
-                                end,
-                                _Ok_2 = xae_mod_chk_priv_stk([al_cdr(al_cdr(F))], Privmap, Own_2),
-                                xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_1), al_cons(F, Acc));
-                                false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "type")) andalso
-                                    al_pairp(al_cdr(F)) andalso
-                                    (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
-                                    true -> Tn0 = xae_def_hdr_name(al_car(al_cdr(F))),
-                                    Lowt = string:lowercase(al_str(Tn0)),
-                                    Hassl_2 = (string_find(Lowt, "/", 0) >= 0),
-                                    Cr_2 = case (al_truthy(Hassl_2) andalso al_truthy(Hasauth)) of
-                                        true -> xae_mod_ac_consume(("typ:" ++ Lowt), Authcounts);
-                                        false -> al_cons(true, Authcounts)
-                                    end,
-                                    _Auth_2 = case al_truthy(al_car(Cr_2)) of
-                                        true -> true;
-                                        false -> xae_raise(("Module error: identifier cannot contain '/': " ++ Lowt))
-                                    end,
-                                    Own_3 = case al_truthy(Hassl_2) of
-                                        true -> xae_mod_priv_of_fn(Lowt);
-                                        false -> nil
-                                    end,
-                                    _Ok_3 = xae_mod_chk_priv_stk([al_cdr(al_cdr(F))], Privmap, Own_3),
-                                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_2), al_cons(F, Acc));
-                                    false -> case (Hn =:= "export") of
-                                        true -> _Ok_4 = xae_mod_chk_export_priv(al_cdr(F), Privmap),
-                                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(F, Acc));
-                                        false -> _Ok_5 = xae_mod_chk_priv_stk([F], Privmap, nil),
-                                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(F, Acc))
+                                _Ok = xae_mod_chk_priv_stk([Inn], Privmap, Own),
+                                xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr), al_cons(Inn, Acc));
+                                false -> case ((Hn =:= "trait") orelse (Hn =:= "impl") orelse (Hn =:= "extern-c")) of
+                                    true -> Cr_1 = xae_mod_decl_auth(Hn, F, nil, Hasauth, Authcounts),
+                                    _Ok_1 = xae_mod_chk_priv_stk([F], Privmap, nil),
+                                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_1), al_cons(F, Acc));
+                                    false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                                        al_pairp(al_cdr(F)) andalso
+                                        (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
+                                        true -> Fn0 = xae_def_hdr_name(al_car(al_cdr(F))),
+                                        Lowfn = string:lowercase(al_str(Fn0)),
+                                        Hassl = (string_find(Lowfn, "/", 0) >= 0),
+                                        Cr_2 = case (al_truthy(Hassl) andalso al_truthy(Hasauth)) of
+                                            true -> xae_mod_ac_consume(("fn:" ++ Lowfn), Authcounts);
+                                            false -> al_cons(true, Authcounts)
+                                        end,
+                                        _Auth = case al_truthy(al_car(Cr_2)) of
+                                            true -> true;
+                                            false -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Fn0)))
+                                        end,
+                                        Own_1 = case al_truthy(Hassl) of
+                                            true -> xae_mod_priv_of_fn(Lowfn);
+                                            false -> nil
+                                        end,
+                                        Chk = case al_pairp(al_car(al_cdr(F))) of
+                                            true -> al_cons(al_cdr(al_car(al_cdr(F))), al_cdr(al_cdr(F)));
+                                            false -> al_cdr(al_cdr(F))
+                                        end,
+                                        _Ok_2 = xae_mod_chk_priv_stk([Chk], Privmap, Own_1),
+                                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_2), al_cons(F, Acc));
+                                        false -> case ((Hn =:= "defmacro") andalso
+                                            al_pairp(al_cdr(F)) andalso
+                                            is_atom(al_car(al_cdr(F))) andalso
+                                            (not al_null(al_car(al_cdr(F))))) of
+                                            true -> Fn0_1 = al_car(al_cdr(F)),
+                                            Lowfn_1 = string:lowercase(al_str(Fn0_1)),
+                                            Hassl_1 = (string_find(Lowfn_1, "/", 0) >= 0),
+                                            Cr_3 = case (al_truthy(Hassl_1) andalso al_truthy(Hasauth)) of
+                                                true -> xae_mod_ac_consume(("mac:" ++ Lowfn_1), Authcounts);
+                                                false -> al_cons(true, Authcounts)
+                                            end,
+                                            _Auth_1 = case al_truthy(al_car(Cr_3)) of
+                                                true -> true;
+                                                false -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Fn0_1)))
+                                            end,
+                                            Own_2 = case al_truthy(Hassl_1) of
+                                                true -> xae_mod_priv_of_fn(Lowfn_1);
+                                                false -> nil
+                                            end,
+                                            _Ok_3 = xae_mod_chk_priv_stk([al_cdr(al_cdr(F))], Privmap, Own_2),
+                                            xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_3), al_cons(F, Acc));
+                                            false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "type")) andalso
+                                                al_pairp(al_cdr(F)) andalso
+                                                (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
+                                                true -> Tn0 = xae_def_hdr_name(al_car(al_cdr(F))),
+                                                Lowt = string:lowercase(al_str(Tn0)),
+                                                Hassl_2 = (string_find(Lowt, "/", 0) >= 0),
+                                                Cr_4 = case (al_truthy(Hassl_2) andalso al_truthy(Hasauth)) of
+                                                    true -> xae_mod_ac_consume(("typ:" ++ Lowt), Authcounts);
+                                                    false -> al_cons(true, Authcounts)
+                                                end,
+                                                _Auth_2 = case al_truthy(al_car(Cr_4)) of
+                                                    true -> true;
+                                                    false -> xae_raise(("Module error: identifier cannot contain '/': " ++ Lowt))
+                                                end,
+                                                Own_3 = case al_truthy(Hassl_2) of
+                                                    true -> xae_mod_priv_of_fn(Lowt);
+                                                    false -> nil
+                                                end,
+                                                _Ok_4 = xae_mod_chk_priv_stk([al_cdr(al_cdr(F))], Privmap, Own_3),
+                                                xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_4), al_cons(F, Acc));
+                                                false -> case (Hn =:= "export") of
+                                                    true -> _Ok_5 = xae_mod_chk_export_priv(al_cdr(F), Privmap),
+                                                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(F, Acc));
+                                                    false -> _Ok_6 = xae_mod_chk_priv_stk([F], Privmap, nil),
+                                                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(F, Acc))
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
                         end
                     end;
                 false ->
-                    _Ok_6 = xae_mod_chk_priv_stk([F], Privmap, nil),
+                    _Ok_7 = xae_mod_chk_priv_stk([F], Privmap, nil),
                     xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(F, Acc))
             end
     end.

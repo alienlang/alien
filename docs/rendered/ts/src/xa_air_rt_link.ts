@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2064,7 +2064,10 @@ export function xaAirRtJitFilterKeys(xs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures). */
+/**
+ * Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
+ * every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
+ */
 export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
   const bclo = xaAirRtBcloTable();
   const tramps = [
@@ -2412,7 +2415,8 @@ export function xaAirRtM4bStrInP(s: unknown, xs: unknown): unknown {
 
 /**
  * Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
- * and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
+ * that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call, that the JIT
+ * symbol list exports no raw-memory, --lib or PAL symbol, and that the BMI2 probe matches its ALIEN_NO_BMI2 key.
  */
 export function xaAirRtM4bSelftest(): unknown {
   const mX64 = xaAirRtFullMod("x86-64");
@@ -2468,11 +2472,88 @@ export function xaAirRtM4bSelftest(): unknown {
   const stale = xaAirRtM4bStalePads(trampIr, pads, null);
   const e4 = ((!(al_truthy(xaAirRtM4bStrInP("rt_sb_catch", pads)) &&
     al_truthy(xaAirRtM4bStrInP("rt_try_catch", pads)))) ? cons(("m4b unwind landing pads not found: " + al_str(pads)), e3) : ((stale === null) ? e3 : cons(("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " + al_str(stale)), e3)));
-  if ((e4 === null)) {
+  const leaks = xaAirRtJitRawLeaks(xaAirRtJitSymsFrom(lmap), null);
+  const e5a = (
+    (leaks === null)
+      ? e4
+      : cons(("rt_jit_symtab exports raw-memory/--lib/PAL symbols: " + al_str(leaks)), e4)
+  );
+  const probe = [
+    "rt_b_sys_fd_pread_ptr",
+    "rt_clo_sys_fd_writev_ptr",
+    "rt_clo_pal_mmap",
+    "rt_fbip_lib_init",
+    "rt_w1x_ffi_peek",
+    "rt_b_sys_fd_read",
+    "rt_w1s_mmap_anon",
+    "rt_calibrate_ptr"
+  ];
+  const plk = xaAirRtJitRawLeaks(probe, null);
+  const e5 = (
+    al_equal(plk, [
+      "rt_b_sys_fd_pread_ptr",
+      "rt_clo_sys_fd_writev_ptr",
+      "rt_clo_pal_mmap",
+      "rt_fbip_lib_init",
+      "rt_w1x_ffi_peek"
+    ])
+      ? e5a
+      : cons(("xa-air-rt-jit-raw-leaks misses Phase 23 raw-symbol shapes: " + al_str(plk)), e5a)
+  );
+  const bkey = xaRtBmi2ProbeKey(xaRtFfiBmi2X64Ir(), 0n, null, 0n);
+  const e6 = (
+    al_equal(bkey, "ALIEN_NO_BMI2=")
+      ? e5
+      : cons(("rt_ffi_bmi2_probe env key is not ALIEN_NO_BMI2=: " + al_str(bkey)), e5)
+  );
+  if ((e6 === null)) {
     return [true, "xa-air-rt-m4b-selftest", xaListLen(xaAirModFuncs(mX64))];
   } else {
-    return [null, "xa-air-rt-m4b-selftest", reverse(e4)];
+    return [null, "xa-air-rt-m4b-selftest", reverse(e6)];
   }
+}
+
+/** JIT-exported names (in order) that `xa-air-rt-jit-raw-leak-p` flags; nil when `rt_jit_symtab` is clean. */
+export function xaAirRtJitRawLeaks(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(xs);
+    return xaAirRtJitRawLeaks(tail(xs), (al_truthy(xaAirRtJitRawLeakP(s)) ? cons(s, acc) : acc));
+  }
+}
+
+/**
+ * Whether JIT-exported name `s` reaches raw-memory, --lib or PAL code: a skip-listed name, any name containing the
+ * `_ffi_`, `_pal_` or `_lib_` marker (escaped namespaces such as `rt_fbip_ffi_*` or `rt_clo_pal_*` carry them too), or
+ * any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 opus_r16 jit_symtab scan's pattern).
+ */
+export function xaAirRtJitRawLeakP(s: unknown): unknown {
+  return al_or(
+    xaAirRtJitSkipKeyP(s),
+    () => (
+      stringp(s) &&
+      (
+        al_bool((stringFind(s, "_ffi_", 0n) >= 0n)) ||
+        (
+          al_bool((stringFind(s, "_pal_", 0n) >= 0n)) ||
+          (
+            al_bool((stringFind(s, "_lib_", 0n) >= 0n)) ||
+            (
+              (
+                al_bool((stringFind(s, "rt_b_sys_fd_", 0n) === 0n)) ||
+                al_bool((stringFind(s, "rt_clo_sys_fd_", 0n) === 0n))
+              ) &&
+              (
+                al_bool((al_len(s) >= 4n)) &&
+                al_equal(al_sub(s, al_wrap((al_len(s) - 4n)), al_len(s)), "_ptr")
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
 /** Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot. */

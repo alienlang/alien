@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1270,8 +1270,8 @@ func xaModPutExpKeys(tname any, gkeys any, acc any) any {
 	return xaAvlPut(alCat("exp:", tname), xaAppendFast(gkeys, prev), acc)
 }
 
-// Tallies every legitimate module-qualified function, macro, struct, and ADT emitted by `xa-expand-modules`
-// to block forged `/` defs.
+// Tallies every legitimate module-qualified function, macro, struct, ADT, trait (`trt:<name>`) and impl (`imp:<module>`,
+// one per impl block a module writes) emitted by `xa-expand-modules` to block forged `/` declarations.
 func xaModBuildAuthcounts(stbl any, forms any, acc any) any {
 	if (forms == nil) {
 		return acc
@@ -1290,6 +1290,22 @@ func xaModBuildAuthcounts(stbl any, forms any, acc any) any {
 				} else {
 					return xaModBuildAuthcounts(stbl, alTail(forms), acc)
 				}
+			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
+				names := xaModDeclNames(hn, f)
+				own := func() any { if (names == nil) { return nil }; return xaTrNameMod(alHead(names)) }()
+				return xaModBuildAuthcounts(
+					stbl,
+					alTail(forms),
+					func() any {
+						if (own == nil) {
+							return acc
+						} else if alEqual(hn, "trait") {
+							return xaModAcInc(alCat("trt:", alHead(names)), acc)
+						} else {
+							return xaModAcInc(alCat("imp:", own), acc)
+						}
+					}(),
+				)
 			} else if (alEqual(hn, "defmacro") && symbolp(nth(1, f))) {
 				low := stringDowncase(alStr(nth(1, f)))
 				if (stringFind(low, "/", 0) >= 0) {
@@ -2436,7 +2452,10 @@ func xaModFindPrivmeta(forms any, hasmeta any, privmap any, hasauth any, authcou
 	}
 }
 
-// Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+// Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions): the
+// definition or type name, the variant and field names a declaration derives definitions from
+// (`xa-mod-chk-mtop-members`), and every name a trait, impl or `extern-c` binds (module flattening leaves its own
+// trait and impl declarations unwrapped, so a wrapped one is macro output).
 func xaModChkMtopInnerDef(inner any) any {
 	if (pairp(inner) && symbolp(alHead(inner)) && pairp(alTail(inner))) {
 		hn := stringDowncase(alStr(alHead(inner)))
@@ -2471,13 +2490,111 @@ func xaModChkMtopInnerDef(inner any) any {
 			if (stringFind(tname, "/", 0) >= 0) {
 				panic(alCat("Module error: identifier cannot contain '/': ", tname))
 			} else {
-				return true
+				return xaModChkMtopMembers(hn, inner)
 			}
+		} else if alTruthy(xaStrIn(hn, "trait", "impl", "extern-c")) {
+			return xaModChkNamesOwn(xaModDeclNames(hn, inner), nil)
 		} else {
 			return true
 		}
 	} else {
 		return true
+	}
+}
+
+// The lowercase names declaration `f` (head `hn`) binds globally, in order: a trait's name (`""` when its header is
+// malformed) and then its members (`xa-mod-trait-members`), an impl's methods, or an `extern-c` binding.
+func xaModDeclNames(hn any, f any) any {
+	a1 := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
+	if alEqual(hn, "trait") {
+		return alCons(func() any { if (pairp(a1) && symbolp(alHead(a1)) && (!(alHead(a1) == nil))) { return stringDowncase(alStr(alHead(a1))) }; return "" }(), reverse(
+			xaModTraitMembers(
+				func() any { if pairp(alTail(f)) { return alTail(alTail(f)) }; return nil }(),
+				nil,
+			),
+		))
+	} else if alEqual(hn, "impl") {
+		return reverse(xaModImplMembers(alTail(f), nil))
+	} else if (symbolp(a1) && (!(a1 == nil))) {
+		return []any{stringDowncase(alStr(a1))}
+	} else {
+		return nil
+	}
+}
+
+// The lowercase member names trait body `ms` binds, onto `acc` (reversed): each required method `(m ...)`, default
+// method `(def m ...)` and associated type `(:type Name ...)`; the `:super` clause names other traits and is skipped.
+func xaModTraitMembers(ms any, acc any) any {
+	if (!pairp(ms)) {
+		return acc
+	} else if (alTruthy(xaTrSuperKwP(alHead(ms))) && pairp(alTail(ms))) {
+		return xaModTraitMembers(alTail(alTail(ms)), acc)
+	} else {
+		m := alHead(ms)
+		s := func() any {
+			if (!pairp(m)) {
+				return nil
+			} else if (alTruthy(xaTrmpAssocEntryP(m)) || alTruthy(xaModTraitDefEntryP(m))) {
+				return xaNthSafe(1, m)
+			} else {
+				return alHead(m)
+			}
+		}()
+		return xaModTraitMembers(
+			alTail(ms),
+			func() any { if (symbolp(s) && (!(s == nil))) { return alCons(stringDowncase(alStr(s)), acc) }; return acc }(),
+		)
+	}
+}
+
+// The lowercase names of the method definitions among impl entries `xs`, onto `acc` (reversed), each read as
+// `xa-tr-impl-owner-loop` reads the first (whose module owns the impl).
+func xaModImplMembers(xs any, acc any) any {
+	if (!pairp(xs)) {
+		return acc
+	} else {
+		x := alHead(xs)
+		return xaModImplMembers(
+			alTail(xs),
+			func() any {
+				if (pairp(x) &&
+					symbolp(alHead(x)) &&
+					(!(alHead(x) == nil)) &&
+					alTruthy(xaStrIn(stringDowncase(alStr(alHead(x))), "def", "defun", "def-", "defun-local")) &&
+					pairp(alTail(x)) &&
+					symbolp(nth(1, x)) &&
+					(!(nth(1, x) == nil))) {
+					return alCons(stringDowncase(alStr(nth(1, x))), acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Rejects the first of `names` (lowercase binder names) that is no member of module `own`: a name carrying `/` must be
+// `own/<member>`, so a top-level declaration (nil `own`) or one that macro output wraps binds `/`-free names only.
+func xaModChkNamesOwn(names any, own any) any {
+	if (names == nil) {
+		return true
+	} else if ((stringFind(alHead(names), "/", 0) >= 0) &&
+		((own == nil) || (!(alEqual(xaTrNameMod(alHead(names)), own))))) {
+		panic(alCat("Module error: identifier cannot contain '/': ", alHead(names)))
+	} else {
+		return xaModChkNamesOwn(alTail(names), own)
+	}
+}
+
+// The `xa-mod-chk-decl-members` check of a macro-generated declaration `f` (head `hn`, unqualified type) over the
+// member names that are names under every struct reading (`xa-mod-gen-sure-fields`); the guard checks the rest.
+func xaModChkMtopMembers(hn any, f any) any {
+	if alEqual(hn, "data") {
+		return xaModChkVariantMembers(alTail(alTail(f)), "")
+	} else if alEqual(hn, "type") {
+		return true
+	} else {
+		return xaModChkNoSlashNames(xaModGenSureFields(alTail(alTail(f))))
 	}
 }
 
@@ -2519,23 +2636,6 @@ func xaModOwnOfDef(lowfn any, hassl any, privmap any) any {
 // Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
 func xaTrImplHelperP(nm any) any {
 	return (stringp(nm) && (alLen(nm) >= 11) && alEqual(alSub(nm, 0, 11), "__xat_impl_"))
-}
-
-// Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
-// qualified: a trait declares itself under its module, and an impl defines its methods under the module that
-// wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
-func xaModDeclOwn(f any) any {
-	hn := stringDowncase(alStr(alHead(f)))
-	if alEqual(hn, "trait") {
-		hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
-		if (pairp(hdr) && symbolp(alHead(hdr))) {
-			return xaTrNameMod(stringDowncase(alStr(alHead(hdr))))
-		} else {
-			return nil
-		}
-	} else {
-		return xaTrImplOwner(f)
-	}
 }
 
 // Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
@@ -2621,9 +2721,23 @@ func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, chkTy
 			} else if alEqual(hn, "export") {
 				_ok := xaModChkExportPriv(alTail(f), privmap)
 				return xaModEnforceLoop(alTail(forms), privmap, hasauth, authcounts, chkTypesP, alCons(f, acc))
-			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
-				_ok := xaModChkPrivLoopEx([]any{f}, privmap, xaModDeclOwn(f), chkTypesP)
-				return xaModEnforceLoop(alTail(forms), privmap, hasauth, authcounts, chkTypesP, alCons(f, acc))
+			} else if alTruthy(xaStrIn(hn, "trait", "impl", "extern-c")) {
+				names := xaModDeclNames(hn, f)
+				own := func() any { if ((names == nil) || alEqual(hn, "extern-c")) { return nil }; return xaTrNameMod(alHead(names)) }()
+				_m := xaModChkNamesOwn(names, own)
+				cr := func() any {
+					if (alTruthy(own) && alTruthy(hasauth)) {
+						return xaModAcConsume(
+							func() any { if alEqual(hn, "trait") { return alCat("trt:", alHead(names)) }; return alCat("imp:", own) }(),
+							authcounts,
+						)
+					} else {
+						return alCons(true, authcounts)
+					}
+				}()
+				_auth := func() any { if alTruthy(alHead(cr)) { return true }; return func() any { panic(alCat("Module error: identifier cannot contain '/': ", alHead(names))) }() }()
+				_ok := xaModChkPrivLoopEx([]any{f}, privmap, own, chkTypesP)
+				return xaModEnforceLoop(alTail(forms), privmap, hasauth, alTail(cr), chkTypesP, alCons(f, acc))
 			} else if (alEqual(hn, "__xa_struct_meta") || alEqual(hn, "__xa_data_meta")) {
 				if (alTruthy(hasauth) &&
 					pairp(alTail(f)) &&
@@ -2659,7 +2773,582 @@ func xaModEnforcePrivsOpts(forms any, chkTypesP any) any {
 	if (nth(0, mr) == nil) {
 		return forms
 	} else {
+		_gc := xaModChkGenCollisions(forms, nil)
 		return xaModEnforceLoop(forms, nth(1, mr), nth(2, mr), nth(3, mr), chkTypesP, nil)
+	}
+}
+
+// Generated-name collision guard. Macro output in a `__xa_mod_top` wrapper defines global names (by design), so a
+// same-named definition with a different form from another scope (a module, or top-level code) would silently rebind
+// the first scope's calls; such a pair is rejected. Tracked: every `/`-free `def`/`def-`/`defun`/`defun-local` name
+// and every helper a `/`-free `struct`/`defstruct`/`data` declaration generates. One scope may repeat a name (last
+// wins) until a second scope binds it; from then on every definition of it, from any scope, must be equivalent. Every
+// declaration's member names are checked for a forged `/` too (`xa-mod-chk-decl-members`).
+func xaModChkGenCollisions(forms any, seen any) any {
+	units := xaModGenUnits(xaModGenOwnAll(nil, forms, nil), nil)
+	return xaModGenScan(units, units, seen, nil, xaModGenDecls(forms, nil))
+}
+
+// Prepends `(own . x)` for every form x of `xs` (in order) onto `rest`.
+func xaModGenOwnAll(own any, xs any, rest any) any {
+	return xaAppendFast(xaModGenOwnRev(own, xs, nil), rest)
+}
+
+// `(own . x)` for each form x of `xs`, preserving order.
+func xaModGenOwnRev(own any, xs any, acc any) any {
+	if pairp(xs) {
+		return xaModGenOwnRev(own, alTail(xs), alCons(alCons(own, alHead(xs)), acc))
+	} else {
+		return reverse(acc)
+	}
+}
+
+// Lowercase head of a top-level form with at least one argument, or "".
+func xaModGenHead(f any) any {
+	if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)) && pairp(alTail(f))) {
+		return stringDowncase(alStr(alHead(f)))
+	} else {
+		return ""
+	}
+}
+
+// The `(own . form)` units of the work list `stk`, in order: a `progn` body is spliced under its owner and the form of
+// a `(__xa_mod_top mod form)` wrapper belongs to module `mod` (nil owns top-level code).
+func xaModGenUnits(stk any, acc any) any {
+	if (stk == nil) {
+		return reverse(acc)
+	} else {
+		u := alHead(stk)
+		f := alTail(u)
+		hn := xaModGenHead(f)
+		if (alEqual(hn, "__xa_mod_top") && pairp(alTail(alTail(f)))) {
+			return xaModGenUnits(alCons(alCons(nth(1, f), nth(2, f)), alTail(stk)), acc)
+		} else if (alEqual(hn, "progn") && alTruthy(xaProperListP(f))) {
+			return xaModGenUnits(xaModGenOwnAll(alHead(u), alTail(f), alTail(stk)), acc)
+		} else {
+			return xaModGenUnits(alTail(stk), alCons(u, acc))
+		}
+	}
+}
+
+// Lowercase header name of a definition or type declaration `f`, or "" when it has none.
+func xaModGenHdrStr(f any) any {
+	nm0 := xaDefHdrName(nth(1, f))
+	if (symbolp(nm0) && (!(nm0 == nil))) {
+		return stringDowncase(alStr(nm0))
+	} else {
+		return ""
+	}
+}
+
+// Folds the guard over `rest`, a suffix of `units`; `seen` and `pins` as in `xa-mod-gen-note`, `decls` the declared
+// types of `xa-mod-gen-decls`.
+func xaModGenScan(rest any, units any, seen any, pins any, decls any) any {
+	if (rest == nil) {
+		return true
+	} else {
+		own := alHead(alHead(rest))
+		f := alTail(alHead(rest))
+		hn := xaModGenHead(f)
+		r := func() any {
+			if alTruthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) {
+				nm := xaModGenHdrStr(f)
+				if (alEqual(nm, "") || (stringFind(nm, "/", 0) >= 0)) {
+					return alCons(seen, pins)
+				} else {
+					return xaModGenNote(
+						nm,
+						own,
+						alCons(func() any { if alTruthy(xaStrIn(hn, "def", "defun")) { return alSym("def") }; return alSym("def-") }(), alTail(f)),
+						units,
+						seen,
+						pins,
+						decls,
+					)
+				}
+			} else if alTruthy(xaStrIn(hn, "struct", "defstruct", "data")) {
+				_m := xaModChkDeclMembers(hn, f, decls)
+				return xaModGenNoteAll(
+					xaModGenDeclNames(hn, f, decls),
+					own,
+					[]any{
+						alSym("__xa_gen_decl"),
+						alCons(func() any { if alEqual(hn, "data") { return alSym("data") }; return alSym("struct") }(), alTail(f)),
+					},
+					units,
+					seen,
+					pins,
+					decls,
+				)
+			} else {
+				return alCons(seen, pins)
+			}
+		}()
+		return xaModGenScan(alTail(rest), units, alHead(r), alTail(r), decls)
+	}
+}
+
+// `xa-mod-gen-note` for each of `names` with one shared `form`; returns `(seen . pins)`.
+func xaModGenNoteAll(names any, own any, form any, units any, seen any, pins any, decls any) any {
+	if (names == nil) {
+		return alCons(seen, pins)
+	} else {
+		r := xaModGenNote(alHead(names), own, form, units, seen, pins, decls)
+		return xaModGenNoteAll(alTail(names), own, form, units, alHead(r), alTail(r), decls)
+	}
+}
+
+// Records definition `form` of global name `nm` from scope `own` (a module name, nil for top-level code); returns
+// `(seen . pins)`. `seen` maps a name to `(first-own shared other-own form)`: while one scope owns the name it may
+// redefine it (last wins); an equivalent definition from another scope makes the name shared, and from then on every
+// definition from any scope must stay equivalent. Anything else raises, naming a scope other than `own`. `pins` is nil
+// until a comparison first needs `(list (xa-mod-gen-pins units nil decls))`.
+func xaModGenNote(nm any, own any, form any, units any, seen any, pins any, decls any) any {
+	hit := xaAvlGet(nm, seen)
+	if (hit == nil) {
+		return alCons(xaAvlPut(nm, []any{own, nil, nil, form}, seen), pins)
+	} else if ((nth(1, alTail(hit)) == nil) && alEqual(own, nth(0, alTail(hit)))) {
+		return alCons(xaAvlPut(nm, []any{own, nil, nil, form}, seen), pins)
+	} else {
+		e := alTail(hit)
+		pins1 := func() any { if ((!(pins == nil)) || alEqual(nth(3, e), form)) { return pins }; return []any{xaModGenPins(units, nil, decls)} }()
+		if alTruthy(xaModGenSameP(nth(3, e), form, alHead(pins1))) {
+			return alCons(func() any { if alTruthy(nth(1, e)) { return seen }; return xaAvlPut(nm, []any{nth(0, e), true, own, nth(3, e)}, seen) }(), pins1)
+		} else {
+			panic(alCat("Module error: generated definition `", nm, "` in ", xaModGenScope(own), " conflicts with the one in ", xaModGenScope(func() any { if (alTruthy(nth(1, e)) && alEqual(own, nth(0, e))) { return nth(2, e) }; return nth(0, e) }()), " (macro-generated definition names are global; give each expansion a distinct name)"))
+		}
+	}
+}
+
+// Diagnostic name of a definition scope: `module NAME`, or `top-level code` for nil.
+func xaModGenScope(own any) any {
+	if (own == nil) {
+		return "top-level code"
+	} else {
+		return alCat("module ", alStr(own))
+	}
+}
+
+// The global helper names (lowercase) a `/`-free struct/defstruct (`hn`) or data declaration `f` generates; nil for a
+// qualified or unnamed one. `decls` as in `xa-mod-gen-sfields`.
+func xaModGenDeclNames(hn any, f any, decls any) any {
+	nm := xaModGenHdrStr(f)
+	if (alEqual(nm, "") || (stringFind(nm, "/", 0) >= 0)) {
+		return nil
+	} else if alEqual(hn, "data") {
+		return xaModGenVariantNames(alTail(alTail(f)), []any{alCat(nm, "-p")})
+	} else {
+		return xaMresFieldNames(
+			nm,
+			xaModGenSfields(nth(1, f), alTail(alTail(f)), decls),
+			[]any{alCat("make-", nm), alCat(nm, "-p")},
+		)
+	}
+}
+
+// Field specs of struct specs `r2` (header `hdr`), read as `xa-mac-struct-fields-in-with` does: a lone list spec
+// `(a X)`, or `(a X (pred ...))` with an inline refinement, is the typed field `a` when X is surely a type
+// (`xa-mod-gen-sure-type-p`, with the declared types `decls`); otherwise it may be the old-syntax field list `a X ...`,
+// decided later against the type table, whose names include the typed reading's, so its elements are returned.
+func xaModGenSfields(hdr any, r2 any, decls any) any {
+	f0 := func() any { if (pairp(r2) && (alTail(r2) == nil)) { return alHead(r2) }; return nil }()
+	if (!pairp(f0)) {
+		return r2
+	} else if (symbolp(alHead(f0)) &&
+		pairp(alTail(f0)) &&
+		alTruthy(xaRefFieldTailOkP(alTail(alTail(f0)))) &&
+		alTruthy(xaModGenSureTypeP(nth(1, f0), hdr, decls))) {
+		return r2
+	} else {
+		return f0
+	}
+}
+
+// Whether field type `x` is a type to the struct reader whatever else the program declares: a type application
+// `(C ...)`, a `/`-qualified name, a `!` name (a unique container or an effect), a builtin type the reader takes bare
+// (`xa-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters.
+func xaModGenSureTypeP(x any, hdr any, decls any) any {
+	if pairp(x) {
+		return alAnd(
+			symbolp(alHead(x)),
+			func() any {
+				return alAnd((!(alHead(x) == nil)), func() any { return xaProperListP(x) })
+			},
+		)
+	} else if (symbolp(x) && (!(x == nil))) {
+		s := stringDowncase(alStr(x))
+		return alOr(
+			(stringFind(s, "/", 0) >= 0),
+			func() any {
+				return alOr(
+					((alLen(s) > 1) && alEqual(alAt(s, 0), 33)),
+					func() any {
+						return alOr(
+							xaModGenBuiltinTypeP(s),
+							func() any {
+								return alOr(
+									(!(xaAvlGet(s, decls) == nil)),
+									func() any {
+										return alAnd(pairp(hdr), func() any { return xaModGenSymInP(s, alTail(hdr)) })
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Builtin type names the struct reader takes as a bare field type: every primitive name (`xa-prim-type-name-p`, with
+// `num` and `number`, types even when a declaration shadows them) but the keywords `xa-is-type-expr-loop` refuses.
+func xaModGenBuiltinTypeP(s any) any {
+	return alAnd(
+		xaPrimTypeNameP(s),
+		func() any {
+			return (!alTruthy(xaStrIn(
+				s,
+				"values",
+				"struct",
+				"data",
+				"type",
+				"module",
+				"import",
+				"t",
+				"nil",
+				"_",
+				"?",
+				"or",
+				"tuple",
+			)))
+		},
+	)
+}
+
+// The lowercase names (a set) of the struct, defstruct, data and type declarations the struct reader knows as declared
+// types: each written directly at top level or as the form of a `(__xa_mod_top mod form)` wrapper, whose headers
+// `xa-mac-collect-hdrs` registers (a `progn` body is not registered, so its types stay unknown to the reader).
+func xaModGenDecls(forms any, acc any) any {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f0 := alHead(forms)
+		f := func() any { if (alEqual(xaModGenHead(f0), "__xa_mod_top") && pairp(alTail(alTail(f0)))) { return nth(2, f0) }; return f0 }()
+		declP := alAnd(
+			pairp(f),
+			func() any {
+				return alAnd(
+					symbolp(alHead(f)),
+					func() any {
+						return alAnd(
+							pairp(alTail(f)),
+							func() any {
+								return xaStrIn(stringDowncase(alStr(alHead(f))), "struct", "defstruct", "data", "type")
+							},
+						)
+					},
+				)
+			},
+		)
+		nm := func() any { if alTruthy(declP) { return xaModGenHdrStr(f) }; return "" }()
+		return xaModGenDecls(
+			alTail(forms),
+			func() any { if alEqual(nm, "") { return acc }; return xaAvlPut(nm, true, acc) }(),
+		)
+	}
+}
+
+// Rejects a forged `/` in a member name of struct/defstruct/data declaration `f` (head `hn`), whose generated
+// constructor, predicate or accessor would define another module's qualified function: every struct field (read with
+// `decls`, `xa-mod-gen-sfields`) and variant field must be `/`-free under any type name, and every variant too under an
+// unqualified type; a module's own flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/`.
+func xaModChkDeclMembers(hn any, f any, decls any) any {
+	nm := xaModGenHdrStr(f)
+	sl := xaModLastSlash(nm, 0, -1)
+	if alEqual(hn, "data") {
+		return xaModChkVariantMembers(
+			alTail(alTail(f)),
+			func() any { if (sl < 0) { return "" }; return alSub(nm, 0, (sl + 1)) }(),
+		)
+	} else {
+		return xaModChkNoSlashNames(xaModGenSfields(nth(1, f), alTail(alTail(f)), decls))
+	}
+}
+
+// Checks data variants `vars` for `xa-mod-chk-decl-members`: a variant name may carry `/` only inside the prefix `pfx`
+// of its qualified type (empty for an unqualified type), and a variant field never.
+func xaModChkVariantMembers(vars any, pfx any) any {
+	if (!pairp(vars)) {
+		return true
+	} else {
+		v := alHead(vars)
+		vs := func() any { if pairp(v) { return alHead(v) }; return v }()
+		vn := func() any { if (symbolp(vs) && (!(vs == nil))) { return stringDowncase(alStr(vs)) }; return "" }()
+		ownP := ((alLen(pfx) > 0) && (alLen(vn) >= alLen(pfx)) && alEqual(alSub(vn, 0, alLen(pfx)), pfx))
+		_vn := func() any { if (stringFind(vn, "/", func() any { if alTruthy(ownP) { return alLen(pfx) }; return 0 }()) >= 0) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", alStr(vs))) }() }; return true }()
+		_vf := func() any { if pairp(v) { return xaModChkNoSlashNames(alTail(v)) }; return true }()
+		return xaModChkVariantMembers(alTail(vars), pfx)
+	}
+}
+
+// Rejects a `/` in the name of any field spec of `specs` (a bare name or `(name T ...)`).
+func xaModChkNoSlashNames(specs any) any {
+	if (!pairp(specs)) {
+		return true
+	} else {
+		fs := xaMacFieldName(alHead(specs))
+		_ok := func() any { if (symbolp(fs) && (!(fs == nil)) && (stringFind(alStr(fs), "/", 0) >= 0)) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", alStr(fs))) }() }; return true }()
+		return xaModChkNoSlashNames(alTail(specs))
+	}
+}
+
+// The field specs of struct specs `r2` that name a field however the reader takes a lone list spec: a lone `(a X)` or
+// `(a X (pred ...))` gives only `a` (X is a field only when it is no type, so then it carries no `/`, and only the
+// declared-type-aware guard can tell a refinement from a field); every other spec list is all fields.
+func xaModGenSureFields(r2 any) any {
+	f0 := func() any { if (pairp(r2) && (alTail(r2) == nil)) { return alHead(r2) }; return nil }()
+	if (!pairp(f0)) {
+		return r2
+	} else if (symbolp(alHead(f0)) && pairp(alTail(f0)) && alTruthy(xaRefFieldTailOkP(alTail(alTail(f0))))) {
+		return []any{alHead(f0)}
+	} else {
+		return f0
+	}
+}
+
+// Whether some symbol of list `xs` has the lowercase name `s`.
+func xaModGenSymInP(s any, xs any) any {
+	if (!pairp(xs)) {
+		return nil
+	} else if (symbolp(alHead(xs)) && (!(alHead(xs) == nil)) && alEqual(stringDowncase(alStr(alHead(xs))), s)) {
+		return true
+	} else {
+		return xaModGenSymInP(s, alTail(xs))
+	}
+}
+
+// The `/`-free constructor, predicate and field accessor names of data variants `vars`, onto `acc`.
+func xaModGenVariantNames(vars any, acc any) any {
+	if (!pairp(vars)) {
+		return acc
+	} else {
+		v := alHead(vars)
+		vs := func() any { if pairp(v) { return alHead(v) }; return v }()
+		vn := func() any { if (symbolp(vs) && (!(vs == nil))) { return stringDowncase(alStr(vs)) }; return "" }()
+		return xaModGenVariantNames(
+			alTail(vars),
+			func() any {
+				if (alEqual(vn, "") || (stringFind(vn, "/", 0) >= 0)) {
+					return acc
+				} else if pairp(v) {
+					return xaMresVfieldNames(vn, alTail(v), alCons(vn, alCons(alCat(vn, "-p"), acc)))
+				} else {
+					return alCons(vn, alCons(alCat(vn, "-p"), acc))
+				}
+			}(),
+		)
+	}
+}
+
+// True when generated definitions `a` and `b` are equal up to a consistent renaming of the gensym ids (`__mg_<id>_`) of
+// their local names, so two expansions of one hygienic macro match. A gensym in `pins` (it names a global or is used as
+// data somewhere) must match exactly: copies that call their own expansion's hidden helper, or compare against their
+// own expansion's quoted tag, never compare equal.
+func xaModGenSameP(a any, b any, pins any) any {
+	return alOr(
+		alEqual(a, b),
+		func() any {
+			return xaMpmTokensEq(
+				xaModGenCanon([]any{a}, nil, nil, 0, pins),
+				xaModGenCanon([]any{b}, nil, nil, 0, pins),
+			)
+		},
+	)
+}
+
+// `xa-mpm-canon-loop` keeping every symbol of `pins` (lowercase names) as a plain symbol.
+func xaModGenCanon(stk any, acc any, idmap any, nid any, pins any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xaModGenCanon(rem, alCons(alCons("n", nil), acc), idmap, nid, pins)
+		} else if symbolp(x) {
+			s := alStr(x)
+			ls := stringDowncase(s)
+			sp := func() any { if (xaAvlGet(ls, pins) == nil) { return xaMpmMgSpan(ls) }; return nil }()
+			if (sp == nil) {
+				return xaModGenCanon(rem, alCons(alCons("s", s), acc), idmap, nid, pins)
+			} else {
+				id := alSub(s, (alHead(sp) + 5), alTail(sp))
+				hit := xaAvlGet(id, idmap)
+				k := func() any { if (hit == nil) { return nid }; return alTail(hit) }()
+				return xaModGenCanon(
+					rem,
+					alCons(alCons("g", alCat(alSub(s, 0, alHead(sp)), "__mg_c", alStr(k), alSub(s, alTail(sp), alLen(s)))), acc),
+					func() any { if (hit == nil) { return xaAvlPut(id, k, idmap) }; return idmap }(),
+					func() any { if (hit == nil) { return (nid + 1) }; return nid }(),
+					pins,
+				)
+			}
+		} else if pairp(x) {
+			return xaModGenCanon(
+				alCons(alHead(x), alCons(alTail(x), rem)),
+				alCons(alCons("p", nil), acc),
+				idmap,
+				nid,
+				pins,
+			)
+		} else if vecp(x) {
+			return xaModGenCanon(
+				xaUmacPushVec(x, 0, alLen(x), rem),
+				alCons(alCons("v", alLen(x)), acc),
+				idmap,
+				nid,
+				pins,
+			)
+		} else {
+			return xaModGenCanon(rem, alCons(alCons("a", x), acc), idmap, nid, pins)
+		}
+	}
+}
+
+// The gensym-bearing (`__mg_`) names (lowercase set) that `xa-mod-gen-same-p` must compare exactly, over the top-level
+// `units`: global names (definition names, struct/data type and helper names, read with the declared types `decls`)
+// and every gensym used as data (`xa-mod-gen-pin-walk`); in any other top-level form, every gensym. What is left is a
+// gensym used only as a local name inside one definition, whose consistent renaming keeps the definition's meaning.
+func xaModGenPins(units any, acc any, decls any) any {
+	if (units == nil) {
+		return acc
+	} else {
+		f := alTail(alHead(units))
+		hn := xaModGenHead(f)
+		return xaModGenPins(
+			alTail(units),
+			func() any {
+				if alTruthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) {
+					return xaModGenPinWalk([]any{alCons(f, nil)}, xaModGenPinStrs([]any{xaModGenHdrStr(f)}, acc))
+				} else if alTruthy(xaStrIn(hn, "struct", "defstruct", "data")) {
+					return xaModGenPinWalk(
+						[]any{alCons(f, nil)},
+						xaModGenPinStrs(alCons(xaModGenHdrStr(f), xaModGenDeclNames(hn, f, decls)), acc),
+					)
+				} else {
+					return xaModGenPinWalk([]any{alCons(f, true)}, acc)
+				}
+			}(),
+			decls,
+		)
+	}
+}
+
+// Adds each gensym-bearing name of `strs` to the set `acc`.
+func xaModGenPinStrs(strs any, acc any) any {
+	if (strs == nil) {
+		return acc
+	} else if (stringFind(alHead(strs), "__mg_", 0) >= 0) {
+		return xaModGenPinStrs(alTail(strs), xaAvlPut(alHead(strs), true, acc))
+	} else {
+		return xaModGenPinStrs(alTail(strs), acc)
+	}
+}
+
+// Adds to the set `acc` the lowercase name of every gensym-bearing symbol of the work list `stk` of `(x . data)` items
+// that sits in a data position (`data` non-nil): under `quote`, in a vector literal (a raw vector or its `__xa_vec_lit`
+// form), among `case` keys, as the key of a `(record ...)` / `(!record ...)` field (a map key), or inside a
+// `quasiquote` template, whose depth `data` counts so an evaluated `,x` / `,@x` hole stays code.
+func xaModGenPinWalk(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(alHead(stk))
+		d := alTail(alHead(stk))
+		rem := alTail(stk)
+		hn := func() any { if (pairp(x) && symbolp(alHead(x)) && (!(alHead(x) == nil))) { return stringDowncase(alStr(alHead(x))) }; return "" }()
+		if (symbolp(x) && (!(x == nil))) {
+			return xaModGenPinWalk(
+				rem,
+				func() any { if alTruthy(d) { return xaModGenPinStrs([]any{stringDowncase(alStr(x))}, acc) }; return acc }(),
+			)
+		} else if alTruthy(xaStrIn(hn, "quote", "__xa_vec_lit")) {
+			return xaModGenPinWalk(alCons(alCons(alTail(x), true), rem), acc)
+		} else if alEqual(hn, "quasiquote") {
+			return xaModGenPinWalk(
+				alCons(alCons(alTail(x), func() any {
+					if (d == nil) {
+						return 1
+					} else if alEq(d, true) {
+						return true
+					} else {
+						return (d + 1)
+					}
+				}()), rem),
+				acc,
+			)
+		} else if (alTruthy(xaStrIn(hn, "unquote", "unquote-splicing")) && numberp(d)) {
+			return xaModGenPinWalk(
+				alCons(alCons(alTail(x), func() any { if (d > 1) { return (d - 1) }; return nil }()), rem),
+				acc,
+			)
+		} else if (alEqual(hn, "case") && pairp(alTail(x))) {
+			return xaModGenPinWalk(
+				alCons(alCons(nth(1, x), d), xaModGenPinClauses(alTail(alTail(x)), d, rem)),
+				acc,
+			)
+		} else if alTruthy(xaStrIn(hn, "record", "!record")) {
+			return xaModGenPinWalk(xaModGenPinRec(alTail(x), d, rem), acc)
+		} else if pairp(x) {
+			return xaModGenPinWalk(alCons(alCons(alHead(x), d), alCons(alCons(alTail(x), d), rem)), acc)
+		} else if vecp(x) {
+			return xaModGenPinWalk(xaModGenPinVec(x, 0, alLen(x), rem), acc)
+		} else {
+			return xaModGenPinWalk(rem, acc)
+		}
+	}
+}
+
+// Pushes the items `its` of a record type onto `rem` for `xa-mod-gen-pin-walk`: each field's key as data, the rest of
+// the field (`:opt` and its type) and every other item (`&open` and a row variable) as `d`.
+func xaModGenPinRec(its any, d any, rem any) any {
+	if (!pairp(its)) {
+		return alCons(alCons(its, d), rem)
+	} else if pairp(alHead(its)) {
+		return xaModGenPinRec(
+			alTail(its),
+			d,
+			alCons(alCons(alHead(alHead(its)), true), alCons(alCons(alTail(alHead(its)), d), rem)),
+		)
+	} else {
+		return xaModGenPinRec(alTail(its), d, alCons(alCons(alHead(its), d), rem))
+	}
+}
+
+// Pushes the elements of vector `v` from index `i` onto `rem` as data items.
+func xaModGenPinVec(v any, i any, n any, rem any) any {
+	if (i >= n) {
+		return rem
+	} else {
+		return xaModGenPinVec(v, (i + 1), n, alCons(alCons(alAt(v, i), true), rem))
+	}
+}
+
+// Pushes the `case` clauses `cls` onto `rem` for `xa-mod-gen-pin-walk`: each clause's keys as data, its body as `d`.
+func xaModGenPinClauses(cls any, d any, rem any) any {
+	if (!pairp(cls)) {
+		return alCons(alCons(cls, d), rem)
+	} else if pairp(alHead(cls)) {
+		return xaModGenPinClauses(
+			alTail(cls),
+			d,
+			alCons(alCons(alHead(alHead(cls)), true), alCons(alCons(alTail(alHead(cls)), d), rem)),
+		)
+	} else {
+		return xaModGenPinClauses(alTail(cls), d, alCons(alCons(alHead(cls), d), rem))
 	}
 }
 

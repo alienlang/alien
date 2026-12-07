@@ -421,8 +421,8 @@ func xaModAddDataVarDefs(vname any, fspecs any, defmap any) any {
 	}
 }
 
-// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
-// (an improper variant list is left to the post-expansion `data` validator).
+// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
+// rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
 func xaModAddDataVars(tname any, vars any, defmap any, adtset any, mname any) any {
 	if (!pairp(vars)) {
 		return alCons(defmap, adtset)
@@ -439,6 +439,7 @@ func xaModAddDataVars(tname any, vars any, defmap any, adtset any, mname any) an
 		}()
 		vn := xaModCheckNoSlashSym(vsym, alCat("variant of ", tname))
 		fspecs := func() any { if symbolp(v) { return nil }; return alTail(v) }()
+		_fchk := xaModChkNoSlashNames(fspecs)
 		d1 := xaAvlPut(vn, true, xaAvlPut(alCat(vn, "-p"), true, defmap))
 		d2 := xaModAddDataVarDefs(vn, fspecs, d1)
 		a1 := xaAvlPut(
@@ -692,7 +693,7 @@ func xaModScanImpDecls(impform any, modExptyps any, decls any) any {
 }
 
 // Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
-// nested modules.
+// nested modules and a `/` in a definition, type, trait, variant or field name.
 func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset any, fieldDecls any, modExptyps any) any {
 	if (body == nil) {
 		return []any{reverse(exps), defmap, typmap, adtset}
@@ -776,6 +777,7 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 					tpset := xaStrListToAvl(nth(2, hinfo), nil)
 					stbl := xaModPutTdecls(xaAvlKeysStk([]any{typmap}, nil), typmap, fieldDecls)
 					fields := xaMacStructFieldsInWith(f, stbl, tpset)
+					_fchk := xaModChkNoSlashNames(fields)
 					d0 := xaAvlPut(
 						sname,
 						true,

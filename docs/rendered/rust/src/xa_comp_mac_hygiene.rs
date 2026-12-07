@@ -263,8 +263,8 @@ pub fn xa_mod_add_data_var_defs(vname: Val, fspecs: Val, defmap: Val) -> Val {
     }
 }
 
-/// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
-/// (an improper variant list is left to the post-expansion `data` validator).
+/// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
+/// rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
 pub fn xa_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val, mname: Val) -> Val {
     if (!pairp(vars)) {
         cons(defmap, adtset)
@@ -273,6 +273,7 @@ pub fn xa_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val, mna
         let vsym = (if symbolp(v) { v } else { (if pairp(v) { head(v) } else { None }) });
         let vn = xa_mod_check_no_slash_sym(vsym, concat("variant of ", tname));
         let fspecs = (if symbolp(v) { None } else { tail(v) });
+        let _fchk = xa_mod_chk_no_slash_names(fspecs);
         let d1 = xa_avl_put(vn, true, xa_avl_put(concat(vn, "-p"), true, defmap));
         let d2 = xa_mod_add_data_var_defs(vn, fspecs, d1);
         let a1 = xa_avl_put(vn, (if fspecs.is_none() { sym("nullary") } else { sym("ctor") }), adtset);
@@ -510,7 +511,7 @@ pub fn xa_mod_scan_imp_decls(impform: Val, mod_exptyps: Val, decls: Val) -> Val 
 }
 
 /// Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
-/// nested modules.
+/// nested modules and a `/` in a definition, type, trait, variant or field name.
 pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: Val, adtset: Val, field_decls: Val, mod_exptyps: Val) -> Val {
     if body.is_none() {
         vec![reverse(exps), defmap, typmap, adtset]
@@ -563,6 +564,7 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                     let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                     let stbl = xa_mod_put_tdecls(xa_avl_keys_stk(vec![typmap], None), typmap, field_decls);
                     let fields = xa_mac_struct_fields_in_with(f, stbl, tpset);
+                    let _fchk = xa_mod_chk_no_slash_names(fields);
                     let d0 = xa_avl_put(
                         sname,
                         true,

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -1103,8 +1104,8 @@ function xaModPutExpKeys(tname, gkeys, acc) {
 }
 
 /**
- * Tallies every legitimate module-qualified function, macro, struct, and ADT emitted by `xa-expand-modules`
- * to block forged `/` defs.
+ * Tallies every legitimate module-qualified function, macro, struct, ADT, trait (`trt:<name>`) and impl (`imp:<module>`,
+ * one per impl block a module writes) emitted by `xa-expand-modules` to block forged `/` declarations.
  */
 function xaModBuildAuthcounts(stbl, forms, acc) {
   if ((forms === null)) {
@@ -1124,6 +1125,10 @@ function xaModBuildAuthcounts(stbl, forms, acc) {
         } else {
           return xaModBuildAuthcounts(stbl, tail(forms), acc);
         }
+      } else if ((al_equal(hn, "trait") || al_equal(hn, "impl"))) {
+        const names = xaModDeclNames(hn, f);
+        const own = ((names === null) ? null : xaTrNameMod(head(names)));
+        return xaModBuildAuthcounts(stbl, tail(forms), ((own === null) ? acc : (al_equal(hn, "trait") ? xaModAcInc(("trt:" + head(names)), acc) : xaModAcInc(("imp:" + own), acc))));
       } else if ((al_equal(hn, "defmacro") && symbolp(nth(1n, f)))) {
         const low = stringDowncase(al_str(nth(1n, f)));
         if ((stringFind(low, "/", 0n) >= 0n)) {
@@ -2230,7 +2235,12 @@ function xaModFindPrivmeta(forms, hasmeta, privmap, hasauth, authcounts) {
   }
 }
 
-/** Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions). */
+/**
+ * Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions): the
+ * definition or type name, the variant and field names a declaration derives definitions from
+ * (`xa-mod-chk-mtop-members`), and every name a trait, impl or `extern-c` binds (module flattening leaves its own
+ * trait and impl declarations unwrapped, so a wrapped one is macro output).
+ */
 function xaModChkMtopInnerDef(inner) {
   if ((pairp(inner) && symbolp(head(inner)) && pairp(tail(inner)))) {
     const hn = stringDowncase(al_str(head(inner)));
@@ -2257,13 +2267,107 @@ function xaModChkMtopInnerDef(inner) {
       if ((stringFind(tname, "/", 0n) >= 0n)) {
         throw new Error(("Module error: identifier cannot contain '/': " + tname));
       } else {
-        return true;
+        return xaModChkMtopMembers(hn, inner);
       }
+    } else if (al_truthy(xaStrIn(hn, "trait", "impl", "extern-c"))) {
+      return xaModChkNamesOwn(xaModDeclNames(hn, inner), null);
     } else {
       return true;
     }
   } else {
     return true;
+  }
+}
+
+/**
+ * The lowercase names declaration `f` (head `hn`) binds globally, in order: a trait's name (`""` when its header is
+ * malformed) and then its members (`xa-mod-trait-members`), an impl's methods, or an `extern-c` binding.
+ */
+function xaModDeclNames(hn, f) {
+  const a1 = (pairp(tail(f)) ? nth(1n, f) : null);
+  if (al_equal(hn, "trait")) {
+    return cons(
+      (
+        (pairp(a1) && symbolp(head(a1)) && (!(head(a1) === null)))
+          ? stringDowncase(al_str(head(a1)))
+          : ""
+      ),
+      reverse(xaModTraitMembers((pairp(tail(f)) ? tail(tail(f)) : null), null))
+    );
+  } else if (al_equal(hn, "impl")) {
+    return reverse(xaModImplMembers(tail(f), null));
+  } else if ((symbolp(a1) && (!(a1 === null)))) {
+    return [stringDowncase(al_str(a1))];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The lowercase member names trait body `ms` binds, onto `acc` (reversed): each required method `(m ...)`, default
+ * method `(def m ...)` and associated type `(:type Name ...)`; the `:super` clause names other traits and is skipped.
+ */
+function xaModTraitMembers(ms, acc) {
+  if ((!pairp(ms))) {
+    return acc;
+  } else if ((al_truthy(xaTrSuperKwP(head(ms))) && pairp(tail(ms)))) {
+    return xaModTraitMembers(tail(tail(ms)), acc);
+  } else {
+    const m = head(ms);
+    const s = ((!pairp(m)) ? null : ((al_truthy(xaTrmpAssocEntryP(m)) || al_truthy(xaModTraitDefEntryP(m))) ? xaNthSafe(1n, m) : head(m)));
+    return xaModTraitMembers(tail(ms), ((symbolp(s) && (!(s === null))) ? cons(stringDowncase(al_str(s)), acc) : acc));
+  }
+}
+
+/**
+ * The lowercase names of the method definitions among impl entries `xs`, onto `acc` (reversed), each read as
+ * `xa-tr-impl-owner-loop` reads the first (whose module owns the impl).
+ */
+function xaModImplMembers(xs, acc) {
+  if ((!pairp(xs))) {
+    return acc;
+  } else {
+    const x = head(xs);
+    return xaModImplMembers(tail(xs), (
+      (pairp(x) &&
+        symbolp(head(x)) &&
+        (!(head(x) === null)) &&
+        al_truthy(xaStrIn(stringDowncase(al_str(head(x))), "def", "defun", "def-", "defun-local")) &&
+        pairp(tail(x)) &&
+        symbolp(nth(1n, x)) &&
+        (!(nth(1n, x) === null)))
+        ? cons(stringDowncase(al_str(nth(1n, x))), acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Rejects the first of `names` (lowercase binder names) that is no member of module `own`: a name carrying `/` must be
+ * `own/<member>`, so a top-level declaration (nil `own`) or one that macro output wraps binds `/`-free names only.
+ */
+function xaModChkNamesOwn(names, own) {
+  if ((names === null)) {
+    return true;
+  } else if (((stringFind(head(names), "/", 0n) >= 0n) &&
+    ((own === null) || (!(al_equal(xaTrNameMod(head(names)), own)))))) {
+    throw new Error(("Module error: identifier cannot contain '/': " + head(names)));
+  } else {
+    return xaModChkNamesOwn(tail(names), own);
+  }
+}
+
+/**
+ * The `xa-mod-chk-decl-members` check of a macro-generated declaration `f` (head `hn`, unqualified type) over the
+ * member names that are names under every struct reading (`xa-mod-gen-sure-fields`); the guard checks the rest.
+ */
+function xaModChkMtopMembers(hn, f) {
+  if (al_equal(hn, "data")) {
+    return xaModChkVariantMembers(tail(tail(f)), "");
+  } else if (al_equal(hn, "type")) {
+    return true;
+  } else {
+    return xaModChkNoSlashNames(xaModGenSureFields(tail(tail(f))));
   }
 }
 
@@ -2311,25 +2415,6 @@ function xaModOwnOfDef(lowfn, hassl, privmap) {
 /** Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns. */
 function xaTrImplHelperP(nm) {
   return (stringp(nm) && (al_bool((al_len(nm) >= 11n)) && al_equal(al_sub(nm, 0n, 11n), "__xat_impl_")));
-}
-
-/**
- * Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
- * qualified: a trait declares itself under its module, and an impl defines its methods under the module that
- * wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
- */
-function xaModDeclOwn(f) {
-  const hn = stringDowncase(al_str(head(f)));
-  if (al_equal(hn, "trait")) {
-    const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
-    if ((pairp(hdr) && symbolp(head(hdr)))) {
-      return xaTrNameMod(stringDowncase(al_str(head(hdr))));
-    } else {
-      return null;
-    }
-  } else {
-    return xaTrImplOwner(f);
-  }
 }
 
 /**
@@ -2437,9 +2522,22 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
       } else if (al_equal(hn, "export")) {
         const _ok = xaModChkExportPriv(tail(f), privmap);
         return xaModEnforceLoop(tail(forms), privmap, hasauth, authcounts, chkTypesP, cons(f, acc));
-      } else if ((al_equal(hn, "trait") || al_equal(hn, "impl"))) {
-        const _ok = xaModChkPrivLoopEx([f], privmap, xaModDeclOwn(f), chkTypesP);
-        return xaModEnforceLoop(tail(forms), privmap, hasauth, authcounts, chkTypesP, cons(f, acc));
+      } else if (al_truthy(xaStrIn(hn, "trait", "impl", "extern-c"))) {
+        const names = xaModDeclNames(hn, f);
+        const own = (((names === null) || al_equal(hn, "extern-c")) ? null : xaTrNameMod(head(names)));
+        const _m = xaModChkNamesOwn(names, own);
+        const cr = (
+          (al_truthy(own) && al_truthy(hasauth))
+            ? xaModAcConsume((al_equal(hn, "trait") ? ("trt:" + head(names)) : ("imp:" + own)), authcounts)
+            : cons(true, authcounts)
+        );
+        const _auth = (
+          al_truthy(head(cr))
+            ? true
+            : (() => { throw new Error(("Module error: identifier cannot contain '/': " + head(names))); })()
+        );
+        const _ok = xaModChkPrivLoopEx([f], privmap, own, chkTypesP);
+        return xaModEnforceLoop(tail(forms), privmap, hasauth, tail(cr), chkTypesP, cons(f, acc));
       } else if ((al_equal(hn, "__xa_struct_meta") || al_equal(hn, "__xa_data_meta"))) {
         if ((al_truthy(hasauth) &&
           pairp(tail(f)) &&
@@ -2479,7 +2577,508 @@ function xaModEnforcePrivsOpts(forms, chkTypesP) {
   if ((nth(0n, mr) === null)) {
     return forms;
   } else {
+    const _gc = xaModChkGenCollisions(forms, null);
     return xaModEnforceLoop(forms, nth(1n, mr), nth(2n, mr), nth(3n, mr), chkTypesP, null);
+  }
+}
+
+/**
+ * Generated-name collision guard. Macro output in a `__xa_mod_top` wrapper defines global names (by design), so a
+ * same-named definition with a different form from another scope (a module, or top-level code) would silently rebind
+ * the first scope's calls; such a pair is rejected. Tracked: every `/`-free `def`/`def-`/`defun`/`defun-local` name
+ * and every helper a `/`-free `struct`/`defstruct`/`data` declaration generates. One scope may repeat a name (last
+ * wins) until a second scope binds it; from then on every definition of it, from any scope, must be equivalent. Every
+ * declaration's member names are checked for a forged `/` too (`xa-mod-chk-decl-members`).
+ */
+function xaModChkGenCollisions(forms, seen) {
+  const units = xaModGenUnits(xaModGenOwnAll(null, forms, null), null);
+  return xaModGenScan(units, units, seen, null, xaModGenDecls(forms, null));
+}
+
+/** Prepends `(own . x)` for every form x of `xs` (in order) onto `rest`. */
+function xaModGenOwnAll(own, xs, rest) {
+  return xaAppendFast(xaModGenOwnRev(own, xs, null), rest);
+}
+
+/** `(own . x)` for each form x of `xs`, preserving order. */
+function xaModGenOwnRev(own, xs, acc) {
+  if (pairp(xs)) {
+    return xaModGenOwnRev(own, tail(xs), cons(cons(own, head(xs)), acc));
+  } else {
+    return reverse(acc);
+  }
+}
+
+/** Lowercase head of a top-level form with at least one argument, or "". */
+function xaModGenHead(f) {
+  if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f)))) {
+    return stringDowncase(al_str(head(f)));
+  } else {
+    return "";
+  }
+}
+
+/**
+ * The `(own . form)` units of the work list `stk`, in order: a `progn` body is spliced under its owner and the form of
+ * a `(__xa_mod_top mod form)` wrapper belongs to module `mod` (nil owns top-level code).
+ */
+function xaModGenUnits(stk, acc) {
+  if ((stk === null)) {
+    return reverse(acc);
+  } else {
+    const u = head(stk);
+    const f = tail(u);
+    const hn = xaModGenHead(f);
+    if ((al_equal(hn, "__xa_mod_top") && pairp(tail(tail(f))))) {
+      return xaModGenUnits(cons(cons(nth(1n, f), nth(2n, f)), tail(stk)), acc);
+    } else if ((al_equal(hn, "progn") && al_truthy(xaProperListP(f)))) {
+      return xaModGenUnits(xaModGenOwnAll(head(u), tail(f), tail(stk)), acc);
+    } else {
+      return xaModGenUnits(tail(stk), cons(u, acc));
+    }
+  }
+}
+
+/** Lowercase header name of a definition or type declaration `f`, or "" when it has none. */
+function xaModGenHdrStr(f) {
+  const nm0 = xaDefHdrName(nth(1n, f));
+  if ((symbolp(nm0) && (!(nm0 === null)))) {
+    return stringDowncase(al_str(nm0));
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Folds the guard over `rest`, a suffix of `units`; `seen` and `pins` as in `xa-mod-gen-note`, `decls` the declared
+ * types of `xa-mod-gen-decls`.
+ */
+function xaModGenScan(rest, units, seen, pins, decls) {
+  if ((rest === null)) {
+    return true;
+  } else {
+    const own = head(head(rest));
+    const f = tail(head(rest));
+    const hn = xaModGenHead(f);
+    const r = (al_truthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) ? (() => {
+      const nm = xaModGenHdrStr(f);
+      if ((al_equal(nm, "") || (stringFind(nm, "/", 0n) >= 0n))) {
+        return cons(seen, pins);
+      } else {
+        return xaModGenNote(nm, own, cons((al_truthy(xaStrIn(hn, "def", "defun")) ? sym("def") : sym("def-")), tail(f)), units, seen, pins, decls);
+      }
+    })() : (al_truthy(xaStrIn(hn, "struct", "defstruct", "data")) ? (() => {
+      const _m = xaModChkDeclMembers(hn, f, decls);
+      return xaModGenNoteAll(xaModGenDeclNames(hn, f, decls), own, [sym("__xa_gen_decl"), cons((al_equal(hn, "data") ? sym("data") : sym("struct")), tail(f))], units, seen, pins, decls);
+    })() : cons(seen, pins)));
+    return xaModGenScan(tail(rest), units, head(r), tail(r), decls);
+  }
+}
+
+/** `xa-mod-gen-note` for each of `names` with one shared `form`; returns `(seen . pins)`. */
+function xaModGenNoteAll(names, own, form, units, seen, pins, decls) {
+  if ((names === null)) {
+    return cons(seen, pins);
+  } else {
+    const r = xaModGenNote(head(names), own, form, units, seen, pins, decls);
+    return xaModGenNoteAll(tail(names), own, form, units, head(r), tail(r), decls);
+  }
+}
+
+/**
+ * Records definition `form` of global name `nm` from scope `own` (a module name, nil for top-level code); returns
+ * `(seen . pins)`. `seen` maps a name to `(first-own shared other-own form)`: while one scope owns the name it may
+ * redefine it (last wins); an equivalent definition from another scope makes the name shared, and from then on every
+ * definition from any scope must stay equivalent. Anything else raises, naming a scope other than `own`. `pins` is nil
+ * until a comparison first needs `(list (xa-mod-gen-pins units nil decls))`.
+ */
+function xaModGenNote(nm, own, form, units, seen, pins, decls) {
+  const hit = xaAvlGet(nm, seen);
+  if ((hit === null)) {
+    return cons(xaAvlPut(nm, [own, null, null, form], seen), pins);
+  } else if (((nth(1n, tail(hit)) === null) && al_equal(own, nth(0n, tail(hit))))) {
+    return cons(xaAvlPut(nm, [own, null, null, form], seen), pins);
+  } else {
+    const e = tail(hit);
+    const pins1 = (((!(pins === null)) || al_equal(nth(3n, e), form)) ? pins : [xaModGenPins(units, null, decls)]);
+    if (al_truthy(xaModGenSameP(nth(3n, e), form, head(pins1)))) {
+      return cons(
+        (al_truthy(nth(1n, e)) ? seen : xaAvlPut(nm, [nth(0n, e), true, own, nth(3n, e)], seen)),
+        pins1
+      );
+    } else {
+      throw new Error(("Module error: generated definition `" + nm + "` in " + xaModGenScope(own) + " conflicts with the one in " + xaModGenScope(((al_truthy(nth(1n, e)) && al_equal(own, nth(0n, e))) ? nth(2n, e) : nth(0n, e))) + " (macro-generated definition names are global; give each expansion a distinct name)"));
+    }
+  }
+}
+
+/** Diagnostic name of a definition scope: `module NAME`, or `top-level code` for nil. */
+function xaModGenScope(own) {
+  if ((own === null)) {
+    return "top-level code";
+  } else {
+    return ("module " + al_str(own));
+  }
+}
+
+/**
+ * The global helper names (lowercase) a `/`-free struct/defstruct (`hn`) or data declaration `f` generates; nil for a
+ * qualified or unnamed one. `decls` as in `xa-mod-gen-sfields`.
+ */
+function xaModGenDeclNames(hn, f, decls) {
+  const nm = xaModGenHdrStr(f);
+  if ((al_equal(nm, "") || (stringFind(nm, "/", 0n) >= 0n))) {
+    return null;
+  } else if (al_equal(hn, "data")) {
+    return xaModGenVariantNames(tail(tail(f)), [(nm + "-p")]);
+  } else {
+    return xaMresFieldNames(
+      nm,
+      xaModGenSfields(nth(1n, f), tail(tail(f)), decls),
+      [("make-" + nm), (nm + "-p")]
+    );
+  }
+}
+
+/**
+ * Field specs of struct specs `r2` (header `hdr`), read as `xa-mac-struct-fields-in-with` does: a lone list spec
+ * `(a X)`, or `(a X (pred ...))` with an inline refinement, is the typed field `a` when X is surely a type
+ * (`xa-mod-gen-sure-type-p`, with the declared types `decls`); otherwise it may be the old-syntax field list `a X ...`,
+ * decided later against the type table, whose names include the typed reading's, so its elements are returned.
+ */
+function xaModGenSfields(hdr, r2, decls) {
+  const f0 = ((pairp(r2) && (tail(r2) === null)) ? head(r2) : null);
+  if ((!pairp(f0))) {
+    return r2;
+  } else if ((symbolp(head(f0)) &&
+    pairp(tail(f0)) &&
+    al_truthy(xaRefFieldTailOkP(tail(tail(f0)))) &&
+    al_truthy(xaModGenSureTypeP(nth(1n, f0), hdr, decls)))) {
+    return r2;
+  } else {
+    return f0;
+  }
+}
+
+/**
+ * Whether field type `x` is a type to the struct reader whatever else the program declares: a type application
+ * `(C ...)`, a `/`-qualified name, a `!` name (a unique container or an effect), a builtin type the reader takes bare
+ * (`xa-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters.
+ */
+function xaModGenSureTypeP(x, hdr, decls) {
+  if (pairp(x)) {
+    return (symbolp(head(x)) ? ((!(head(x) === null)) ? xaProperListP(x) : null) : null);
+  } else if ((symbolp(x) && (!(x === null)))) {
+    const s = stringDowncase(al_str(x));
+    return (
+      (stringFind(s, "/", 0n) >= 0n)
+        ? true
+        : (
+          ((al_len(s) > 1n) && al_equal(al_at(s, 0n), 33n))
+            ? true
+            : al_or(
+              xaModGenBuiltinTypeP(s),
+              () => ((!(xaAvlGet(s, decls) === null)) ? true : (pairp(hdr) ? xaModGenSymInP(s, tail(hdr)) : null))
+            )
+        )
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Builtin type names the struct reader takes as a bare field type: every primitive name (`xa-prim-type-name-p`, with
+ * `num` and `number`, types even when a declaration shadows them) but the keywords `xa-is-type-expr-loop` refuses.
+ */
+function xaModGenBuiltinTypeP(s) {
+  return (
+    al_truthy(xaPrimTypeNameP(s))
+      ? al_bool((!(al_truthy(xaStrIn(
+        s,
+        "values",
+        "struct",
+        "data",
+        "type",
+        "module",
+        "import",
+        "t",
+        "nil",
+        "_",
+        "?",
+        "or",
+        "tuple"
+      )))))
+      : null
+  );
+}
+
+/**
+ * The lowercase names (a set) of the struct, defstruct, data and type declarations the struct reader knows as declared
+ * types: each written directly at top level or as the form of a `(__xa_mod_top mod form)` wrapper, whose headers
+ * `xa-mac-collect-hdrs` registers (a `progn` body is not registered, so its types stay unknown to the reader).
+ */
+function xaModGenDecls(forms, acc) {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f0 = head(forms);
+    const f = ((al_equal(xaModGenHead(f0), "__xa_mod_top") && pairp(tail(tail(f0)))) ? nth(2n, f0) : f0);
+    const declP = (
+      pairp(f)
+        ? (
+          symbolp(head(f))
+            ? (
+              pairp(tail(f))
+                ? xaStrIn(stringDowncase(al_str(head(f))), "struct", "defstruct", "data", "type")
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const nm = (al_truthy(declP) ? xaModGenHdrStr(f) : "");
+    return xaModGenDecls(tail(forms), (al_equal(nm, "") ? acc : xaAvlPut(nm, true, acc)));
+  }
+}
+
+/**
+ * Rejects a forged `/` in a member name of struct/defstruct/data declaration `f` (head `hn`), whose generated
+ * constructor, predicate or accessor would define another module's qualified function: every struct field (read with
+ * `decls`, `xa-mod-gen-sfields`) and variant field must be `/`-free under any type name, and every variant too under an
+ * unqualified type; a module's own flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/`.
+ */
+function xaModChkDeclMembers(hn, f, decls) {
+  const nm = xaModGenHdrStr(f);
+  const sl = xaModLastSlash(nm, 0n, -1n);
+  if (al_equal(hn, "data")) {
+    return xaModChkVariantMembers(tail(tail(f)), ((sl < 0n) ? "" : al_sub(nm, 0n, (sl + 1n))));
+  } else {
+    return xaModChkNoSlashNames(xaModGenSfields(nth(1n, f), tail(tail(f)), decls));
+  }
+}
+
+/**
+ * Checks data variants `vars` for `xa-mod-chk-decl-members`: a variant name may carry `/` only inside the prefix `pfx`
+ * of its qualified type (empty for an unqualified type), and a variant field never.
+ */
+function xaModChkVariantMembers(vars, pfx) {
+  if ((!pairp(vars))) {
+    return true;
+  } else {
+    const v = head(vars);
+    const vs = (pairp(v) ? head(v) : v);
+    const vn = ((symbolp(vs) && (!(vs === null))) ? stringDowncase(al_str(vs)) : "");
+    const ownP = (
+      al_bool((al_len(pfx) > 0n)) &&
+      (al_bool((al_len(vn) >= al_len(pfx))) && al_equal(al_sub(vn, 0n, al_len(pfx)), pfx))
+    );
+    const _vn = (
+      (stringFind(vn, "/", (al_truthy(ownP) ? al_len(pfx) : 0n)) >= 0n)
+        ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + al_str(vs))); })()
+        : true
+    );
+    const _vf = (pairp(v) ? xaModChkNoSlashNames(tail(v)) : true);
+    return xaModChkVariantMembers(tail(vars), pfx);
+  }
+}
+
+/** Rejects a `/` in the name of any field spec of `specs` (a bare name or `(name T ...)`). */
+function xaModChkNoSlashNames(specs) {
+  if ((!pairp(specs))) {
+    return true;
+  } else {
+    const fs = xaMacFieldName(head(specs));
+    const _ok = (
+      (symbolp(fs) && (!(fs === null)) && (stringFind(al_str(fs), "/", 0n) >= 0n))
+        ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + al_str(fs))); })()
+        : true
+    );
+    return xaModChkNoSlashNames(tail(specs));
+  }
+}
+
+/**
+ * The field specs of struct specs `r2` that name a field however the reader takes a lone list spec: a lone `(a X)` or
+ * `(a X (pred ...))` gives only `a` (X is a field only when it is no type, so then it carries no `/`, and only the
+ * declared-type-aware guard can tell a refinement from a field); every other spec list is all fields.
+ */
+function xaModGenSureFields(r2) {
+  const f0 = ((pairp(r2) && (tail(r2) === null)) ? head(r2) : null);
+  if ((!pairp(f0))) {
+    return r2;
+  } else if ((symbolp(head(f0)) && pairp(tail(f0)) && al_truthy(xaRefFieldTailOkP(tail(tail(f0)))))) {
+    return [head(f0)];
+  } else {
+    return f0;
+  }
+}
+
+/** Whether some symbol of list `xs` has the lowercase name `s`. */
+function xaModGenSymInP(s, xs) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)) && al_equal(stringDowncase(al_str(head(xs))), s))) {
+    return true;
+  } else {
+    return xaModGenSymInP(s, tail(xs));
+  }
+}
+
+/** The `/`-free constructor, predicate and field accessor names of data variants `vars`, onto `acc`. */
+function xaModGenVariantNames(vars, acc) {
+  if ((!pairp(vars))) {
+    return acc;
+  } else {
+    const v = head(vars);
+    const vs = (pairp(v) ? head(v) : v);
+    const vn = ((symbolp(vs) && (!(vs === null))) ? stringDowncase(al_str(vs)) : "");
+    return xaModGenVariantNames(tail(vars), ((al_equal(vn, "") || (stringFind(vn, "/", 0n) >= 0n)) ? acc : (pairp(v) ? xaMresVfieldNames(vn, tail(v), cons(vn, cons((vn + "-p"), acc))) : cons(vn, cons((vn + "-p"), acc)))));
+  }
+}
+
+/**
+ * True when generated definitions `a` and `b` are equal up to a consistent renaming of the gensym ids (`__mg_<id>_`) of
+ * their local names, so two expansions of one hygienic macro match. A gensym in `pins` (it names a global or is used as
+ * data somewhere) must match exactly: copies that call their own expansion's hidden helper, or compare against their
+ * own expansion's quoted tag, never compare equal.
+ */
+function xaModGenSameP(a, b, pins) {
+  return (
+    al_equal(a, b)
+      ? true
+      : xaMpmTokensEq(xaModGenCanon([a], null, null, 0n, pins), xaModGenCanon([b], null, null, 0n, pins))
+  );
+}
+
+/** `xa-mpm-canon-loop` keeping every symbol of `pins` (lowercase names) as a plain symbol. */
+function xaModGenCanon(stk, acc, idmap, nid, pins) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xaModGenCanon(rem, cons(cons("n", null), acc), idmap, nid, pins);
+    } else if (symbolp(x)) {
+      const s = al_str(x);
+      const ls = stringDowncase(s);
+      const sp = ((xaAvlGet(ls, pins) === null) ? xaMpmMgSpan(ls) : null);
+      if ((sp === null)) {
+        return xaModGenCanon(rem, cons(cons("s", s), acc), idmap, nid, pins);
+      } else {
+        const id = al_sub(s, (head(sp) + 5n), tail(sp));
+        const hit = xaAvlGet(id, idmap);
+        const k = ((hit === null) ? nid : tail(hit));
+        return xaModGenCanon(rem, cons(
+          cons("g", (al_sub(s, 0n, head(sp)) + "__mg_c" + al_str(k) + al_sub(s, tail(sp), al_len(s)))),
+          acc
+        ), ((hit === null) ? xaAvlPut(id, k, idmap) : idmap), ((hit === null) ? (nid + 1n) : nid), pins);
+      }
+    } else if (pairp(x)) {
+      return xaModGenCanon(cons(head(x), cons(tail(x), rem)), cons(cons("p", null), acc), idmap, nid, pins);
+    } else if (vecp(x)) {
+      return xaModGenCanon(xaUmacPushVec(x, 0n, al_len(x), rem), cons(cons("v", al_len(x)), acc), idmap, nid, pins);
+    } else {
+      return xaModGenCanon(rem, cons(cons("a", x), acc), idmap, nid, pins);
+    }
+  }
+}
+
+/**
+ * The gensym-bearing (`__mg_`) names (lowercase set) that `xa-mod-gen-same-p` must compare exactly, over the top-level
+ * `units`: global names (definition names, struct/data type and helper names, read with the declared types `decls`)
+ * and every gensym used as data (`xa-mod-gen-pin-walk`); in any other top-level form, every gensym. What is left is a
+ * gensym used only as a local name inside one definition, whose consistent renaming keeps the definition's meaning.
+ */
+function xaModGenPins(units, acc, decls) {
+  if ((units === null)) {
+    return acc;
+  } else {
+    const f = tail(head(units));
+    const hn = xaModGenHead(f);
+    return xaModGenPins(tail(units), (al_truthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) ? xaModGenPinWalk([cons(f, null)], xaModGenPinStrs([xaModGenHdrStr(f)], acc)) : (al_truthy(xaStrIn(hn, "struct", "defstruct", "data")) ? xaModGenPinWalk([cons(f, null)], xaModGenPinStrs(cons(xaModGenHdrStr(f), xaModGenDeclNames(hn, f, decls)), acc)) : xaModGenPinWalk([cons(f, true)], acc))), decls);
+  }
+}
+
+/** Adds each gensym-bearing name of `strs` to the set `acc`. */
+function xaModGenPinStrs(strs, acc) {
+  if ((strs === null)) {
+    return acc;
+  } else if ((stringFind(head(strs), "__mg_", 0n) >= 0n)) {
+    return xaModGenPinStrs(tail(strs), xaAvlPut(head(strs), true, acc));
+  } else {
+    return xaModGenPinStrs(tail(strs), acc);
+  }
+}
+
+/**
+ * Adds to the set `acc` the lowercase name of every gensym-bearing symbol of the work list `stk` of `(x . data)` items
+ * that sits in a data position (`data` non-nil): under `quote`, in a vector literal (a raw vector or its `__xa_vec_lit`
+ * form), among `case` keys, as the key of a `(record ...)` / `(!record ...)` field (a map key), or inside a
+ * `quasiquote` template, whose depth `data` counts so an evaluated `,x` / `,@x` hole stays code.
+ */
+function xaModGenPinWalk(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(head(stk));
+    const d = tail(head(stk));
+    const rem = tail(stk);
+    const hn = ((pairp(x) && symbolp(head(x)) && (!(head(x) === null))) ? stringDowncase(al_str(head(x))) : "");
+    if ((symbolp(x) && (!(x === null)))) {
+      return xaModGenPinWalk(rem, (al_truthy(d) ? xaModGenPinStrs([stringDowncase(al_str(x))], acc) : acc));
+    } else if (al_truthy(xaStrIn(hn, "quote", "__xa_vec_lit"))) {
+      return xaModGenPinWalk(cons(cons(tail(x), true), rem), acc);
+    } else if (al_equal(hn, "quasiquote")) {
+      return xaModGenPinWalk(cons(cons(tail(x), ((d === null) ? 1n : (al_eq(d, true) ? true : (d + 1n)))), rem), acc);
+    } else if ((al_truthy(xaStrIn(hn, "unquote", "unquote-splicing")) && numberp(d))) {
+      return xaModGenPinWalk(cons(cons(tail(x), ((d > 1n) ? (d - 1n) : null)), rem), acc);
+    } else if ((al_equal(hn, "case") && pairp(tail(x)))) {
+      return xaModGenPinWalk(cons(cons(nth(1n, x), d), xaModGenPinClauses(tail(tail(x)), d, rem)), acc);
+    } else if (al_truthy(xaStrIn(hn, "record", "!record"))) {
+      return xaModGenPinWalk(xaModGenPinRec(tail(x), d, rem), acc);
+    } else if (pairp(x)) {
+      return xaModGenPinWalk(cons(cons(head(x), d), cons(cons(tail(x), d), rem)), acc);
+    } else if (vecp(x)) {
+      return xaModGenPinWalk(xaModGenPinVec(x, 0n, al_len(x), rem), acc);
+    } else {
+      return xaModGenPinWalk(rem, acc);
+    }
+  }
+}
+
+/**
+ * Pushes the items `its` of a record type onto `rem` for `xa-mod-gen-pin-walk`: each field's key as data, the rest of
+ * the field (`:opt` and its type) and every other item (`&open` and a row variable) as `d`.
+ */
+function xaModGenPinRec(its, d, rem) {
+  if ((!pairp(its))) {
+    return cons(cons(its, d), rem);
+  } else if (pairp(head(its))) {
+    return xaModGenPinRec(tail(its), d, cons(cons(head(head(its)), true), cons(cons(tail(head(its)), d), rem)));
+  } else {
+    return xaModGenPinRec(tail(its), d, cons(cons(head(its), d), rem));
+  }
+}
+
+/** Pushes the elements of vector `v` from index `i` onto `rem` as data items. */
+function xaModGenPinVec(v, i, n, rem) {
+  if ((i >= n)) {
+    return rem;
+  } else {
+    return xaModGenPinVec(v, (i + 1n), n, cons(cons(al_at(v, i), true), rem));
+  }
+}
+
+/** Pushes the `case` clauses `cls` onto `rem` for `xa-mod-gen-pin-walk`: each clause's keys as data, its body as `d`. */
+function xaModGenPinClauses(cls, d, rem) {
+  if ((!pairp(cls))) {
+    return cons(cons(cls, d), rem);
+  } else if (pairp(head(cls))) {
+    return xaModGenPinClauses(tail(cls), d, cons(cons(head(head(cls)), true), cons(cons(tail(head(cls)), d), rem)));
+  } else {
+    return xaModGenPinClauses(tail(cls), d, cons(cons(head(cls), d), rem));
   }
 }
 

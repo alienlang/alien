@@ -2113,8 +2113,9 @@ function xaeModAddDataVarDefs(vname, fspecs, defmap) {
 }
 
 /**
- * Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
- * improper variant list or field list is left to the expanded `data` validator, matching the compiler).
+ * Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl, rejecting a
+ * `/` in a variant or field name (an improper variant list or field list is left to the expanded `data` validator,
+ * matching the compiler).
  */
 /** @param {string} tname @param {unknown} vars @param {XaeStrSet} defmap @param {ReadonlyMap<string, string>} adtset @returns {[XaeStrSet, ReadonlyMap<string, string>]} */
 function xaeModAddDataVars(tname, vars, defmap, adtset) {
@@ -2125,6 +2126,7 @@ function xaeModAddDataVars(tname, vars, defmap, adtset) {
     const vsym = (symbolp(v) ? v : (pairp(v) ? head(v) : null));
     const vn = xaeModCheckNoSlashSym(vsym, ("variant of " + tname));
     const fspecs = (symbolp(v) ? null : tail(v));
+    const _fchk = xaeModChkNoSlashNames(fspecs);
     const d1 = mapPut(mapPut(defmap, vn, true), (vn + "-p"), true);
     const d2 = xaeModAddDataVarDefs(vn, fspecs, d1);
     const a1 = mapPut(adtset, vn, ((fspecs === null) ? sym("nullary") : sym("ctor")));
@@ -2394,7 +2396,10 @@ function xaeModPrescanTypes(forms, acc) {
   }
 }
 
-/** Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested modules/defvar. */
+/**
+ * Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested
+ * modules/defvar and a `/` in a definition, type, variant or field name.
+ */
 function xaeModScanBody(fieldTypes, modExptyps, body, mname, exps, defmap, typmap, adtset) {
   if ((body === null)) {
     return [reverse(exps), defmap, typmap, adtset];
@@ -2465,6 +2470,7 @@ function xaeModScanBody(fieldTypes, modExptyps, body, mname, exps, defmap, typma
           const _pchk = (al_truthy(xaeProperListP(f)) ? true : xaeRaise("Struct error: malformed struct form"));
           const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
           const fields = xaeModRawStructFields(tail(tail(f)), tpset, mapMerge(fieldTypes, typmap));
+          const _fchk = xaeModChkNoSlashNames(fields);
           const d0 = mapPut(mapPut(mapPut(defmap, sname, true), ("make-" + sname), true), (sname + "-p"), true);
           const d1 = xaeModAddStructDefs(sname, fields, d0);
           return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, d1, mapPut(typmap, sname, ntparams), adtset);

@@ -2381,8 +2381,18 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     (expanded0, authcounts)
 };
     let _mscw = (if (scope.len() > 0) { xae_mod_chk_scope_binds(expanded1, scope) } else { true });
+    let stripped = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
+        xae_mh_strip_loop(expanded1, None)
+    } else {
+        expanded1
+    };
+    let _gcol = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
+        xae_mod_chk_gen_collisions(stripped, HashMap::new())
+    } else {
+        true
+    };
     let expanded = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
-        xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, true, authcounts2, None)
+        xae_mod_enforce_privs_loop(stripped, privmap, true, authcounts2, None)
     } else {
         expanded1
     };

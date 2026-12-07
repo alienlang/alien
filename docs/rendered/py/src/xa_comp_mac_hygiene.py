@@ -252,8 +252,8 @@ def xa_mod_add_data_var_defs(vname, fspecs, defmap):
         fnm = string_downcase(str(xa_mac_field_name(head(fspecs))))
         return xa_mod_add_data_var_defs(vname, tail(fspecs), xa_avl_put((vname + ("-" + fnm)), True, defmap))
 
-# Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
-# (an improper variant list is left to the post-expansion `data` validator).
+# Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
+# rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
 def xa_mod_add_data_vars(tname, vars, defmap, adtset, mname):
     if (not pairp(vars)):
         return cons(defmap, adtset)
@@ -262,6 +262,7 @@ def xa_mod_add_data_vars(tname, vars, defmap, adtset, mname):
         vsym = (v if symbolp(v) else (head(v) if pairp(v) else None))
         vn = xa_mod_check_no_slash_sym(vsym, ("variant of " + tname))
         fspecs = (None if symbolp(v) else tail(v))
+        _fchk = xa_mod_chk_no_slash_names(fspecs)
         d1 = xa_avl_put(vn, True, xa_avl_put((vn + "-p"), True, defmap))
         d2 = xa_mod_add_data_var_defs(vn, fspecs, d1)
         a1 = xa_avl_put(vn, (sym("nullary") if (fspecs is None) else sym("ctor")), adtset)
@@ -465,7 +466,7 @@ def xa_mod_scan_imp_decls(impform, mod_exptyps, decls):
         return decls
 
 # Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
-# nested modules.
+# nested modules and a `/` in a definition, type, trait, variant or field name.
 def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps):
     if (body is None):
         return [reverse(exps), defmap, typmap, adtset]
@@ -516,6 +517,7 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset, field_decls, mod
                     tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                     stbl = xa_mod_put_tdecls(xa_avl_keys_stk([typmap], None), typmap, field_decls)
                     fields = xa_mac_struct_fields_in_with(f, stbl, tpset)
+                    _fchk = xa_mod_chk_no_slash_names(fields)
                     d0 = xa_avl_put(
                         sname,
                         True,
