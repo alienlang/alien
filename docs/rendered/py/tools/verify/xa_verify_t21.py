@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 260 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 271 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -862,8 +862,8 @@ def xat21_param_env(ps, env, tvs):
         p = xat21_param(head(ps))
         return xat21_param_env(tail(ps), xat21_env_bind(env, head(p), xat21_decl_ty(tail(p), tvs)), tvs)
 
-# Forget every symbol a pattern binds, typing `(: v T)` binders with `T`.
-def xat21_pat_env(pat, env, tvs):
+# Forget every variable a `match` pattern binds, typing `(: v T)` binders with `T` and skipping constructor heads.
+def xat21_pat_env(pat, env, tvs, st):
     if (pairp(pat) and
         al_truthy(xat21_is(head(pat), ":")) and
         al_num_eq(xat21_plen(pat), 3) and
@@ -871,12 +871,39 @@ def xat21_pat_env(pat, env, tvs):
         return xat21_env_bind(env, nth(1, pat), xat21_decl_ty(nth(2, pat), tvs))
     elif (pairp(pat) and al_truthy(xat21_is(head(pat), "quote"))):
         return env
+    elif (pairp(pat) and al_truthy(xat21_name_p(head(pat)))):
+        return xat21_pat_list_env(tail(pat), env, tvs, st)
     elif pairp(pat):
-        return xat21_pat_env(tail(pat), xat21_pat_env(head(pat), env, tvs), tvs)
-    elif al_truthy(xat21_name_p(pat)):
+        return xat21_pat_env(tail(pat), xat21_pat_env(head(pat), env, tvs, st), tvs, st)
+    elif (al_truthy(xat21_name_p(pat)) and
+        (not al_equal(xat21_lc(pat), "_")) and
+        (not (xat21_lc(pat) in al_at(st, 7)))):
         return xat21_env_bind(env, pat, None)
     else:
         return env
+
+# Bind variables across sub-patterns of a compound `match` pattern.
+def xat21_pat_list_env(ps, env, tvs, st):
+    if (not pairp(ps)):
+        return env
+    else:
+        return xat21_pat_list_env(tail(ps), xat21_pat_env(head(ps), env, tvs, st), tvs, st)
+
+# Bind every name of an `mv-let` / `bind` binder list (with optional `(: v T)` or `(v T)` annotations).
+def xat21_vars_env(vs, env, tvs):
+    if (not pairp(vs)):
+        return env
+    elif (pairp(head(vs)) and
+        al_truthy(xat21_is(head(head(vs)), ":")) and
+        al_num_eq(xat21_plen(head(vs)), 3) and
+        al_truthy(xat21_name_p(nth(1, head(vs))))):
+        return xat21_vars_env(tail(vs), xat21_env_bind(env, nth(1, head(vs)), xat21_decl_ty(nth(2, head(vs)), tvs)), tvs)
+    elif (pairp(head(vs)) and al_truthy(xat21_name_p(head(head(vs)))) and pairp(tail(head(vs)))):
+        return xat21_vars_env(tail(vs), xat21_env_bind(env, head(head(vs)), xat21_decl_ty(head(tail(head(vs))), tvs)), tvs)
+    elif al_truthy(xat21_name_p(head(vs))):
+        return xat21_vars_env(tail(vs), xat21_env_bind(env, head(vs), None), tvs)
+    else:
+        return xat21_vars_env(tail(vs), env, tvs)
 
 # Element type of a `(list T)`, `(vec T)` or `(pvec T)` type, or nil.
 def xat21_elem_ty(ty):
@@ -1068,7 +1095,7 @@ def xat21_walk_binds(bs, env, cx, acc, seq, out):
 # Walk `mv-let` / `bind`: `(head (vars) init body...)`, vars unknown-typed in the body.
 def xat21_walk_mv(e, env, cx, acc):
     ri = xat21_walk(nth(2, e), env, cx, acc)
-    env2 = xat21_pat_env(nth(1, e), env, al_at(cx, 2))
+    env2 = xat21_vars_env(nth(1, e), env, al_at(cx, 2))
     rb = xat21_walk_list(tail(tail(tail(e))), env2, cx, tail(ri), None)
     return cons(cons(head(e), cons(nth(1, e), cons(head(ri), head(rb)))), tail(rb))
 
@@ -1097,7 +1124,7 @@ def xat21_walk_clauses(cs, env, cx, acc, out):
     elif (not (pairp(head(cs)) and al_truthy(xat21_plist_p(head(cs))))):
         return xat21_walk_clauses(tail(cs), env, cx, acc, cons(head(cs), out))
     else:
-        rb = xat21_walk_list(tail(head(cs)), xat21_pat_env(head(head(cs)), env, al_at(cx, 2)), cx, acc, None)
+        rb = xat21_walk_list(tail(head(cs)), xat21_pat_env(head(head(cs)), env, al_at(cx, 2), al_at(cx, 0)), cx, acc, None)
         return xat21_walk_clauses(tail(cs), env, cx, tail(rb), cons(cons(head(head(cs)), head(rb)), out))
 
 # Walk `case` clauses: keys are data, bodies are code.
@@ -1154,7 +1181,13 @@ def xat21_special_head_p(h) -> bool:
                                         al_equal(s, "match") or
                                         (
                                             al_equal(s, "recv-match") or
-                                            (al_equal(s, "case") or (al_equal(s, "progn") or al_equal(s, "if")))
+                                            (
+                                                al_equal(s, "case") or
+                                                (
+                                                    al_equal(s, "progn") or
+                                                    (al_equal(s, "if") or (al_equal(s, "cond") or (al_equal(s, "and") or al_equal(s, "or"))))
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -2260,7 +2293,12 @@ def xat21_label_trait(lb: str) -> str:
 # Closed-set size a dispatch factor may split on: its own group, or the largest group whose closure holds the
 # method's trait when the receiver type is unknown; 0 for a statically known non-dyn receiver.
 def xat21_factor_size(f, table, st):
-    ty = al_at(f, 2)
+    raw = (
+        al_at(f, 2)
+        if ((al_at(f, 2) is None) or vecp(al_at(f, 2)))
+        else xat21_norm_ty(al_at(f, 2), st, 16)
+    )
+    ty = (lambda uq: (raw if (uq is None) else uq))(xat21_unq(raw))
     if (pairp(ty) and al_truthy(xat21_is(head(ty), "dyn"))):
         g = al_map_get_or(table, xat21_gkey(xat21_spec(head(tail(ty))), st), None)
         if (g is None):
@@ -2342,7 +2380,7 @@ def xat21_dyn_desugar(forms, pre, reach):
                                                 lambda idx:
                                                     xat21_let_ok((_d8(xat21_chk_d8(map_keys(head(idx)), idx)))(), cons(True, out))
                                             )(xat21_cg_index(out, xat21_collect(out), {}, {}))
-                                    )(xat21_app(head(gf), xat21_app(body, tail(gf))))
+                                    )(xat21_app(head(gf), xat21_app(body, xat21_rw_dyn_list(tail(gf), st, al_at(tab, 0), None))))
                             )(xat21_gen_forms(al_at(tab, 1), None, None))
                     )(xat21_finish_forms(al_at(w2, 0), al_at(w2, 2), st, al_at(tab, 0), al_at(tab, 2), None))
             )(xat21_walk_all(forms, st, reach, al_at(tab, 0), [None, None], None, None, None)))
@@ -2370,6 +2408,10 @@ def xat21_msg_free(ctx: str, n) -> str:
 # Reserved binder spelling.
 def xat21_msg_reserved(b) -> str:
     return ("Invalid binder " + xat21_lc(b) + ": the __xa_ prefix is reserved")
+
+# Duplicate binder in a predicate `let` or `lambda`.
+def xat21_msg_dup(what: str, nm, form: str, ctx: str) -> str:
+    return ("Duplicate " + what + " " + xat21_lc(nm) + " in " + form + " in " + ctx)
 
 # True for a user binder spelled with the reserved `__xa_` prefix.
 def xat21_reserved_p(b) -> bool:
@@ -2620,8 +2662,17 @@ def xat21_rp(e, ren, rs, ctx: str):
         al_truthy(xat21_is(head(e), "match")) or
         al_truthy(xat21_is(head(e), "case"))):
         return cons(None, xat21_msg_r3(ctx, head(e)))
+    elif al_truthy(xat21_is(head(e), "cond")):
+        return xat21_rp_cond(tail(e), ren, rs, ctx, None)
     else:
-        return xat21_let_ok((r(xat21_rp_list(tail(e), ren, rs, ctx, None)))(), cons(True, cons(cons(head(e), head(r)), tail(r))))
+        return xat21_let_ok((r(xat21_rp_list(tail(e), ren, rs, ctx, None)))(), (
+            lambda hd:
+                cons(True, cons(cons(hd, head(r)), tail(r)))
+        )((
+                al_map_get_or(ren, xat21_lc(head(e)), head(e))
+                if (al_truthy(xat21_name_p(head(e))) and (not al_truthy(xat21_special_head_p(head(e)))))
+                else head(e)
+            )))
 
 # `xat21-rp` over a list.
 def xat21_rp_list(es, ren, rs, ctx: str, acc):
@@ -2630,15 +2681,24 @@ def xat21_rp_list(es, ren, rs, ctx: str, acc):
     else:
         return xat21_let_ok((r(xat21_rp(head(es), ren, rs, ctx)))(), xat21_rp_list(tail(es), ren, tail(r), ctx, cons(head(r), acc)))
 
+# `cond` clauses: every clause element, its test included, is a value position (renamed like any other).
+def xat21_rp_cond(cs, ren, rs, ctx: str, acc):
+    if (cs is None):
+        return cons(True, cons(cons(sym("cond"), reverse(acc)), rs))
+    elif (pairp(head(cs)) and al_truthy(xat21_plist_p(head(cs)))):
+        return xat21_let_ok((r(xat21_rp_list(head(cs), ren, rs, ctx, None)))(), xat21_rp_cond(tail(cs), ren, tail(r), ctx, cons(head(r), acc)))
+    else:
+        return cons(None, xat21_msg_r3(ctx, sym("cond")))
+
 # Rename `let` / `let*` binders: initializers under the outer (let) or growing (let*) map, bodies under the new one.
 def xat21_rp_let(e, ren, rs, ctx: str):
-    return xat21_let_ok((bs(xat21_rp_binds(head(tail(e)), ren, ren, rs, ctx, xat21_is(head(e), "let*"), None)))(), (
+    return xat21_let_ok((bs(xat21_rp_binds(head(tail(e)), ren, ren, rs, ctx, xat21_is(head(e), "let*"), {}, None)))(), (
         lambda ren2, rs2:
             xat21_let_ok((body(xat21_rp_list(tail(tail(e)), ren2, rs2, ctx, None)))(), cons(True, cons(cons(head(e), cons(al_at(bs, 0), head(body))), tail(body))))
     )(al_at(bs, 1), al_at(bs, 2)))
 
 # Binding list renaming: `(cons t (vec binds new-map state))`.
-def xat21_rp_binds(bs, ren0, ren, rs, ctx: str, seq, acc):
+def xat21_rp_binds(bs, ren0, ren, rs, ctx: str, seq, seen, acc):
     if (bs is None):
         return cons(True, [reverse(acc), ren, rs])
     else:
@@ -2648,6 +2708,8 @@ def xat21_rp_binds(bs, ren0, ren, rs, ctx: str, seq, acc):
             return cons(None, xat21_msg_r3(ctx, sym("let")))
         elif al_truthy(xat21_reserved_p(nm)):
             return cons(None, xat21_msg_reserved(nm))
+        elif ((not al_truthy(seq)) and (xat21_lc(nm) in seen)):
+            return cons(None, xat21_msg_dup("binding", nm, "let", ctx))
         elif (pairp(head(b)) and
             pairp(tail(head(b))) and
             al_truthy(xat21_refine_shape_p(head(tail(head(b))), {}))):
@@ -2657,7 +2719,7 @@ def xat21_rp_binds(bs, ren0, ren, rs, ctx: str, seq, acc):
                 lambda fr:
                     (
                         lambda nb:
-                            xat21_rp_binds(tail(bs), ren0, map_put(ren, xat21_lc(nm), head(fr)), tail(fr), ctx, seq, cons(nb, acc))
+                            xat21_rp_binds(tail(bs), ren0, map_put(ren, xat21_lc(nm), head(fr)), tail(fr), ctx, seq, map_put(seen, xat21_lc(nm), True), cons(nb, acc))
                     )(([cons(head(fr), tail(head(b))), head(iv)] if pairp(head(b)) else [head(fr), head(iv)]))
             )(xat21_fresh_sym(tail(iv))))
 
@@ -2674,7 +2736,7 @@ def xat21_rp_beta(e, ren, rs, ctx: str):
         (pairp(body) and al_truthy(xat21_is(head(body), "->")))):
         return cons(None, xat21_msg_r2(ctx))
     else:
-        return xat21_let_ok((ra(xat21_rp_list(args, ren, rs, ctx, None)))(bs(xat21_beta_binds(ps, head(ra), None, None, ctx, al_at(tail(ra), 2)))), xat21_rp_beta_bind(head(bs), xat21_and_tests(tail(bs), (head(body) if (tail(body) is None) else cons(sym("progn"), body))), ren, tail(ra), ctx, None))
+        return xat21_let_ok((ra(xat21_rp_list(args, ren, rs, ctx, None)))(bs(xat21_beta_binds(ps, head(ra), None, None, ctx, al_at(tail(ra), 2), {}))), xat21_rp_beta_bind(head(bs), xat21_and_tests(tail(bs), (head(body) if (tail(body) is None) else cons(sym("progn"), body))), ren, tail(ra), ctx, None))
 
 # Bind the already-renamed arguments of a reduced lambda to fresh names (the arguments are never walked twice) and
 # rename, reduce and check the body under the extended map: `(cons t (cons (let ...) rs))`.
@@ -2686,28 +2748,26 @@ def xat21_rp_beta_bind(binds, body, ren, rs, ctx: str, acc):
         return xat21_rp_beta_bind(tail(binds), body, map_put(ren, xat21_lc(head(head(binds))), head(fr)), tail(fr), ctx, cons([head(fr), head(tail(head(binds)))], acc))
 
 # Let bindings and kind tests of a reduced lambda: `(cons t (cons binds tests))`.
-def xat21_beta_binds(ps, args, bs, ts, ctx: str, pts):
+def xat21_beta_binds(ps, args, bs, ts, ctx: str, pts, seen):
     if (ps is None):
         return cons(True, cons(reverse(bs), reverse(ts)))
     else:
         p = head(ps)
-        if (al_truthy(xat21_name_p(p)) and
-            (not al_truthy(xat21_is(p, "&rest"))) and
-            (not al_truthy(xat21_reserved_p(p)))):
-            return xat21_beta_binds(tail(ps), tail(args), cons([p, head(args)], bs), ts, ctx, pts)
-        elif (pairp(p) and
-            al_num_eq(xat21_plen(p), 2) and
-            al_truthy(xat21_name_p(head(p))) and
-            (not al_truthy(xat21_reserved_p(head(p)))) and
-            (not (xat21_kind_test(head(tail(p)), head(p)) is None))):
-            return xat21_beta_binds(tail(ps), tail(args), cons([head(p), head(args)], bs), (
+        nm = (head(p) if (pairp(p) and al_num_eq(xat21_plen(p), 2)) else p)
+        ty = (head(tail(p)) if (pairp(p) and al_num_eq(xat21_plen(p), 2)) else None)
+        if ((not al_truthy(xat21_name_p(nm))) or al_truthy(xat21_is(nm, "&rest"))):
+            return cons(None, xat21_msg_r2(ctx))
+        elif al_truthy(xat21_reserved_p(nm)):
+            return cons(None, xat21_msg_reserved(nm))
+        elif (xat21_lc(nm) in seen):
+            return cons(None, xat21_msg_dup("parameter", nm, "lambda", ctx))
+        elif (not pairp(p)):
+            return xat21_beta_binds(tail(ps), tail(args), cons([nm, head(args)], bs), ts, ctx, pts, map_put(seen, xat21_lc(nm), True))
+        elif (not (xat21_kind_test(ty, nm) is None)):
+            return xat21_beta_binds(tail(ps), tail(args), cons([nm, head(args)], bs), (
                 lambda k:
-                    (
-                        ts
-                        if (al_eq(k, True) or al_truthy(xat21_guarded_p(head(args), head(tail(p)), pts)))
-                        else cons(k, ts)
-                    )
-            )(xat21_kind_test(head(tail(p)), head(p))), ctx, pts)
+                    (ts if (al_eq(k, True) or al_truthy(xat21_guarded_p(head(args), ty, pts))) else cons(k, ts))
+            )(xat21_kind_test(ty, nm)), ctx, pts, map_put(seen, xat21_lc(nm), True))
         else:
             return cons(None, xat21_msg_r2(ctx))
 
@@ -2735,6 +2795,8 @@ def xat21_pred_free(e, bound):
         (xat21_plen(e) >= 3) and
         al_truthy(xat21_plist_p(head(tail(e))))):
         return xat21_pred_free_let(head(tail(e)), tail(tail(e)), bound, bound, xat21_is(head(e), "let*"))
+    elif al_truthy(xat21_is(head(e), "cond")):
+        return xat21_pred_free_cond(tail(e), bound)
     elif pairp(head(e)):
         return xat21_pred_free_list(e, bound)
     else:
@@ -2748,6 +2810,23 @@ def xat21_pred_free_list(xs, bound):
         a = xat21_pred_free(head(xs), bound)
         if (a is None):
             return xat21_pred_free_list(tail(xs), bound)
+        else:
+            return a
+
+# Free-name scan over `cond` clauses: clause tests and bodies are all value positions.
+def xat21_pred_free_cond(cs, bound):
+    if (not pairp(cs)):
+        return None
+    elif (pairp(head(cs)) and al_truthy(xat21_plist_p(head(cs)))):
+        a = xat21_pred_free_list(head(cs), bound)
+        if (a is None):
+            return xat21_pred_free_cond(tail(cs), bound)
+        else:
+            return a
+    else:
+        a = xat21_pred_free(head(cs), bound)
+        if (a is None):
+            return xat21_pred_free_cond(tail(cs), bound)
         else:
             return a
 
@@ -2786,16 +2865,61 @@ def xat21_names_set(xs, acc):
     else:
         return xat21_names_set(tail(xs), xat21_env_bind_set(acc, head(xs)))
 
-# Substitute a symbol in an expression, never inside quoted data.
+# Substitute a symbol in value positions of an expression, preserving special-form heads, quotes, and let binders/types.
 def xat21_subst_sym(e, from_, to):
     if (al_truthy(xat21_name_p(e)) and al_equal(xat21_lc(e), xat21_lc(from_))):
         return to
-    elif (not pairp(e)):
+    elif (not (pairp(e) and al_truthy(xat21_plist_p(e)))):
         return e
     elif al_truthy(xat21_is(head(e), "quote")):
         return e
+    elif ((al_truthy(xat21_is(head(e), "let")) or al_truthy(xat21_is(head(e), "let*"))) and
+        (xat21_plen(e) >= 3) and
+        al_truthy(xat21_plist_p(head(tail(e))))):
+        return cons(
+            head(e),
+            cons(
+                xat21_subst_binds(head(tail(e)), from_, to, None),
+                xat21_subst_list(tail(tail(e)), from_, to, None)
+            )
+        )
+    elif al_truthy(xat21_is(head(e), "cond")):
+        return cons(head(e), xat21_subst_cond(tail(e), from_, to, None))
+    elif (al_truthy(xat21_name_p(head(e))) and al_truthy(xat21_special_head_p(head(e)))):
+        return cons(head(e), xat21_subst_list(tail(e), from_, to, None))
     else:
-        return cons(xat21_subst_sym(head(e), from_, to), xat21_subst_sym(tail(e), from_, to))
+        return xat21_subst_list(e, from_, to, None)
+
+# Value-position substitution over `cond` clauses: every clause element (test included) is a value expression.
+def xat21_subst_cond(cs, from_, to, acc):
+    if (cs is None):
+        return reverse(acc)
+    elif (pairp(head(cs)) and al_truthy(xat21_plist_p(head(cs)))):
+        return xat21_subst_cond(tail(cs), from_, to, cons(xat21_subst_list(head(cs), from_, to, None), acc))
+    else:
+        return xat21_subst_cond(tail(cs), from_, to, cons(xat21_subst_sym(head(cs), from_, to), acc))
+
+# Value-position substitution over a list of expressions.
+def xat21_subst_list(xs, from_, to, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xat21_subst_list(tail(xs), from_, to, cons(xat21_subst_sym(head(xs), from_, to), acc))
+
+# Value-position substitution over `let` / `let*` binding initializers (binder names and types stay untouched).
+def xat21_subst_binds(bs, from_, to, acc):
+    if (bs is None):
+        return reverse(acc)
+    else:
+        b = head(bs)
+        return xat21_subst_binds(tail(bs), from_, to, cons(
+            (
+                cons(head(b), cons(xat21_subst_sym(nth(1, b), from_, to), tail(tail(b))))
+                if (pairp(b) and pairp(tail(b)))
+                else b
+            ),
+            acc
+        ))
 
 # Rename, reduce and substitute an inline refinement's predicates into one conjunction: `(cons t (cons q rs))`.
 def xat21_rf_conj(preds, binder, subj, base, rs, ctx: str):
@@ -2808,7 +2932,7 @@ def xat21_rf_conj(preds, binder, subj, base, rs, ctx: str):
                     [al_at(tail(r), 0), al_at(tail(r), 1), al_at(rs, 2)]
                 )
             )
-    )(xat21_subst_sym(head(r), binder, subj)))
+    )(xat21_subst_list(head(r), binder, subj, None)))
 
 # State with one name's static type (lowercased) set in the parameter-type map, or removed when the type is not a
 # plain name, so a stale outer type never vouches for a kind test.
@@ -2844,22 +2968,25 @@ def xat21_rf_param(p, ptys, bound, rs, ctx: str):
     else:
         return cons(True, cons(p, rs))
 
-# Build `(x T q)` (or the nullable form), checking the predicate's scope.
+# Build `(x T q)` (or the nullable form), checking reserved binders and predicate scope.
 def xat21_rf_checked(nm, base, preds, binder, nullable, ptys, bound, rs, ctx: str):
-    return xat21_let_ok((c(xat21_rf_conj(preds, binder, nm, (None if pairp(base) else base), rs, ctx)))(), (
-        lambda free:
-            (
-                cons(None, xat21_msg_free(ctx, free))
-                if (not (free is None))
-                else cons(
-                    True,
-                    cons(
-                        [nm, base, ([sym("or"), [sym("null"), nm], head(c)] if al_truthy(nullable) else head(c))],
-                        tail(c)
+    if al_truthy(xat21_reserved_p(binder)):
+        return cons(None, xat21_msg_reserved(binder))
+    else:
+        return xat21_let_ok((c(xat21_rf_conj(preds, binder, nm, (None if pairp(base) else base), rs, ctx)))(), (
+            lambda free:
+                (
+                    cons(None, xat21_msg_free(ctx, free))
+                    if (not (free is None))
+                    else cons(
+                        True,
+                        cons(
+                            [nm, base, ([sym("or"), [sym("null"), nm], head(c)] if al_truthy(nullable) else head(c))],
+                            tail(c)
+                        )
                     )
                 )
-            )
-    )(xat21_pred_free(head(c), bound)))
+        )(xat21_pred_free(head(c), bound)))
 
 # Rewrite a parameter list.
 def xat21_rf_params(ps, ptys, bound, rs, ctx: str, acc):
@@ -2871,14 +2998,17 @@ def xat21_rf_params(ps, ptys, bound, rs, ctx: str, acc):
 # Rewrite a return type: `(T r p ...)` to `(T q)` with `r := result`; `(T pred)` predicates renamed; R1 nested.
 def xat21_rf_ret(rt, ptys, bound, rs, ctx: str):
     if al_truthy(xat21_refine_shape_p(rt, ptys)):
-        return xat21_let_ok((c(xat21_rf_conj(tail(tail(rt)), head(tail(rt)), sym("result"), head(rt), rs, ctx)))(), (
-            lambda free:
-                (
-                    cons(None, xat21_msg_free(ctx, free))
-                    if (not (free is None))
-                    else cons(True, cons([head(rt), head(c)], tail(c)))
-                )
-        )(xat21_pred_free(head(c), map_put(bound, "result", True))))
+        if al_truthy(xat21_reserved_p(head(tail(rt)))):
+            return cons(None, xat21_msg_reserved(head(tail(rt))))
+        else:
+            return xat21_let_ok((c(xat21_rf_conj(tail(tail(rt)), head(tail(rt)), sym("result"), head(rt), rs, ctx)))(), (
+                lambda free:
+                    (
+                        cons(None, xat21_msg_free(ctx, free))
+                        if (not (free is None))
+                        else cons(True, cons([head(rt), head(c)], tail(c)))
+                    )
+            )(xat21_pred_free(head(c), map_put(bound, "result", True))))
     elif (pairp(rt) and
         al_num_eq(xat21_plen(rt), 2) and
         al_truthy(xat21_name_p(head(rt))) and
@@ -2902,7 +3032,7 @@ def xat21_unq(ty):
     else:
         return None
 
-# Body scan: reserved binders, refined `let` / `lambda` annotations (R1).
+# Body scan: reserved binders, refined `let` / `lambda` / `match` annotations (R1).
 def xat21_rf_scan(stk, ptys, ctx: str):
     if (stk is None):
         return None
@@ -2920,11 +3050,64 @@ def xat21_rf_scan(stk, ptys, ctx: str):
             pairp(tail(e)) and
             al_truthy(xat21_plist_p(head(tail(e))))) else (xat21_params_bad(head(tail(e)), ptys, ctx) if ((al_truthy(xat21_is(head(e), "mv-let")) or al_truthy(xat21_is(head(e), "bind"))) and
             pairp(tail(e)) and
-            al_truthy(xat21_plist_p(head(tail(e))))) else None)))
+            al_truthy(xat21_plist_p(head(tail(e))))) else (xat21_clauses_bad(tail(tail(e)), ptys, ctx) if ((al_truthy(xat21_is(head(e), "match")) or al_truthy(xat21_is(head(e), "recv-match"))) and
+            (xat21_plen(e) >= 2)) else None))))
         if (not (bad is None)):
             return bad
         else:
             return xat21_rf_scan(xat21_app(e, tail(stk)), ptys, ctx)
+
+# Reserved or refined binders in `match` / `recv-match` clause patterns.
+def xat21_clauses_bad(cs, ptys, ctx: str):
+    if (not pairp(cs)):
+        return None
+    elif (pairp(head(cs)) and al_truthy(xat21_plist_p(head(cs)))):
+        b = xat21_pat_bad(head(head(cs)), ptys, ctx)
+        if (not (b is None)):
+            return b
+        else:
+            return xat21_clauses_bad(tail(cs), ptys, ctx)
+    else:
+        return xat21_clauses_bad(tail(cs), ptys, ctx)
+
+# Reserved or refined binders in one `match` pattern.
+def xat21_pat_bad(pat, ptys, ctx: str):
+    if (pairp(pat) and
+        al_truthy(xat21_is(head(pat), ":")) and
+        al_num_eq(xat21_plen(pat), 3) and
+        al_truthy(xat21_name_p(nth(1, pat)))):
+        ty = nth(2, pat)
+        if al_truthy(xat21_reserved_p(nth(1, pat))):
+            return xat21_msg_reserved(nth(1, pat))
+        elif (al_truthy(xat21_refine_shape_p(ty, ptys)) or (not (xat21_nested_refine(ty, ptys) is None))):
+            return xat21_msg_r1(ty, ctx)
+        else:
+            return None
+    elif (pairp(pat) and al_truthy(xat21_is(head(pat), "quote"))):
+        return None
+    elif (pairp(pat) and al_truthy(xat21_name_p(head(pat)))):
+        return xat21_pat_list_bad(tail(pat), ptys, ctx)
+    elif pairp(pat):
+        a = xat21_pat_bad(head(pat), ptys, ctx)
+        if (not (a is None)):
+            return a
+        else:
+            return xat21_pat_bad(tail(pat), ptys, ctx)
+    elif al_truthy(xat21_reserved_p(pat)):
+        return xat21_msg_reserved(pat)
+    else:
+        return None
+
+# Scan sub-patterns of a compound `match` pattern.
+def xat21_pat_list_bad(ps, ptys, ctx: str):
+    if (not pairp(ps)):
+        return None
+    else:
+        a = xat21_pat_bad(head(ps), ptys, ctx)
+        if (not (a is None)):
+            return a
+        else:
+            return xat21_pat_list_bad(tail(ps), ptys, ctx)
 
 # Reserved or refined `let` binders.
 def xat21_binds_bad(bs, ptys, ctx: str):
@@ -3010,6 +3193,8 @@ def xat21_rf_def(f, off: int, ptys, rs0):
 def xat21_rf_decl_ty(ty, ptys, rs, ctx: str):
     if (not al_truthy(xat21_refine_shape_p(ty, ptys))):
         return cons(True, cons(ty, rs))
+    elif al_truthy(xat21_reserved_p(head(tail(ty)))):
+        return cons(None, xat21_msg_reserved(head(tail(ty))))
     else:
         return xat21_let_ok((r(xat21_rp_list(tail(tail(ty)), {}, rs, ctx, None)))(), cons(True, cons(cons(head(ty), cons(head(tail(ty)), head(r))), tail(r))))
 
@@ -3192,7 +3377,20 @@ def xat21_st_good():
         [
             "t21_rf_pos_params",
             "(def sub2 ((a (i64 q (and (> q 0) (< q 1000)))) (b (i64 p (and (< p a) (> p 0))))) -> (i64 r (> r 0)) (- a b))"
-        ]
+        ],
+        [
+            "t21_pos_cross_dyn",
+            "(trait (Get a) (get-val ((x a)) -> i64 (ensures (>= result 1)))) (trait (Use a) (use-it ((x a) (g (dyn Get))) -> i64 (ensures (>= result 1)))) (struct One (v i64)) (struct U1 (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Use U1) (def use-it ((x U1) (g (dyn Get))) -> i64 (get-val g))) (def run ((u (dyn Use)) (g (dyn Get))) -> (i64 (>= result 1)) (use-it u g)) (def main () -> i64 (run (pack-dyn Use (make-U1 0)) (pack-dyn Get (make-One 1))))"
+        ],
+        [
+            "t21_pos_match_ctor_pack",
+            "(trait (Get a) (get-val ((x a)) -> i64)) (data Opt (Non) (Som (v i64))) (impl (Get Opt) (def get-val ((x Opt)) -> i64 (match x ((Som v) 1) (Non 0)))) (def run ((d (dyn Get))) -> (i64 (>= result 0)) (get-val d)) (def f ((o Opt)) -> i64 (match o ((Som v) (run (pack-dyn Get (Som 1)))) (Non 0))) (def main () -> i64 (f (Som 1)))"
+        ],
+        [
+            "t21_rf_pos_callhead_let",
+            "(def f ((x (i64 let (let ((y let)) (> y 0))))) -> (i64 (> result 0)) x)"
+        ],
+        ["t21_rf_pos_callhead_if", "(def f ((x (i64 if (if (> if 0) t nil)))) -> (i64 (> result 0)) x)"]
     ]
 
 # Kernel negatives `(vec name source spec witness)`: the false contract must be refuted at theorem `spec`; a
@@ -3318,6 +3516,18 @@ def xat21_st_refuted():
             "(type Pos (i64 x (let ((y (- x 1))) (>= y 0)))) (def f ((a Pos)) -> (i64 (> result 1)) a)",
             "f_spec",
             "¬ (f_typed 1 (by decide) > 1)"
+        ],
+        [
+            "t21_neg_default_self_dyn",
+            "(trait (Get a) (get-val ((x a)) -> i64) (def as-dyn ((x a)) -> (dyn Get) (pack-dyn Get x))) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def main () -> i64 (run (as-dyn (make-One 1))))",
+            "run_spec",
+            "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)"
+        ],
+        [
+            "t21_neg_bind_typed_shadow",
+            "(trait (Get a) (get-val ((x a)) -> i64)) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def f ((a One)) -> i64 (bind ((a Two) (n i64)) (values (make-Two 0) 0) (run (pack-dyn Get a)))) (def main () -> i64 (+ (run (pack-dyn Get (make-One 1))) (f (make-One 1))))",
+            "run_spec",
+            "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)"
         ]
     ]
 
@@ -3419,6 +3629,36 @@ def xat21_st_bad():
             "t21_rf_reserved",
             "(def f ((x i64)) -> i64 (let ((__xa_q x)) __xa_q))",
             "Invalid binder __xa_q: the __xa_ prefix is reserved"
+        ],
+        [
+            "t21_rf_reserved_inline",
+            "(def f ((x (i64 __xa_p (> __xa_p 0)))) -> i64 x)",
+            "Invalid binder __xa_p: the __xa_ prefix is reserved"
+        ],
+        [
+            "t21_rf_reserved_type",
+            "(type Bad (i64 __xa_v (> __xa_v 0))) (def f ((x Bad)) -> i64 x)",
+            "Invalid binder __xa_v: the __xa_ prefix is reserved"
+        ],
+        [
+            "t21_rf_reserved_match",
+            "(data Opt (Non) (Som (v i64))) (def f ((o Opt)) -> i64 (match o ((Som __xa_v) __xa_v) (_ 0)))",
+            "Invalid binder __xa_v: the __xa_ prefix is reserved"
+        ],
+        [
+            "t21_rf_dup_let",
+            "(def f ((x i64 (let ((y x) (y 5)) (> y 0)))) -> i64 x)",
+            "Duplicate binding y in let"
+        ],
+        [
+            "t21_rf_dup_lambda",
+            "(def f ((x i64 (funcall (lambda (q q) (> q 0)) x 5))) -> i64 x)",
+            "Duplicate parameter q in lambda"
+        ],
+        [
+            "t21_rf_free_cond",
+            "(def f ((x (i64 p (cond (z (> p 0)) (t (> p 1)))))) -> i64 x)",
+            "uses the free name 'z'"
         ]
     ]
 
