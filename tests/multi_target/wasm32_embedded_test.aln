@@ -1,0 +1,386 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32_embedded_test.aln -- opt-in freestanding wasm32 output (--wasm-* flags)
+;;; Run from the repository root after make compiler and make tools:
+;;;   build/alien-run --lib-dir lib tests/multi_target/wasm32_embedded_test.aln
+;;; Builds one realistic --lib module (export-c scalars, f64, bool, c-str, a host `env` import, GC churn, an
+;;; auto-vectorizable loop and a failing export) with the default flags and every --wasm-* variant, then:
+;;;   1. decodes every emitted .wasm here (sections, type, import, global and local value types, and every function
+;;;      body instruction by instruction) and checks the tag section (id 13), exception-handling opcodes, v128 value
+;;;      types and 0xFD SIMD opcodes, the custom `name` section and the initial memory pages of each variant;
+;;;   2. runs every variant in Node and Bun (SKIP when absent), calling the exports and the host import, and compares
+;;;      the exact output (an Alien error returns the zero sentinel with exception handling, and traps without it;
+;;;      a throwing host import followed by alien_wasm_reset recovers in both modes);
+;;;   3. checks the CLI rejections of a non-wasm target and an out-of-range --wasm-min-pages.
+;;; The default build keeps its tag, name section, SIMD and 128-page floor, so the defaults are unchanged.
+
+(import sh :as sh)
+
+;; ---------------------------------------------------------------------------
+;; Fixtures
+;; ---------------------------------------------------------------------------
+
+;; Library under test: scalar, float, bool and c-str exports, a host import, GC churn over 40+ byte strings (the GC
+;; moves them with the 16-byte copies --wasm-no-simd scalarizes) and a vectorizable kernel.
+(def- emb-source () -> str
+  (cat "(extern-c host-add \"host_add\" ((x i64) (y i64)) -> i64)\n"
+       "(def- build ((k i64) (acc any)) -> any\n"
+       "  (if (<= k 0) acc (build (- k 1) (cons (cat \"v\" (str k) \"-0123456789abcdef0123456789abcdef\") acc))))\n"
+       "(def- total ((xs any) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (+ acc (len (car xs))))))\n"
+       "(def churn ((n i64) (rounds i64)) -> i64\n"
+       "  (if (<= rounds 0) 0 (+ (total (build n nil) 0) (churn n (- rounds 1)))))\n"
+       "(def fib ((n i64)) -> i64 (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))\n"
+       "(def mean ((a f64) (b f64)) -> f64 (f64/ (f64+ a b) 2.0))\n"
+       "(def is-even ((n i64)) -> bool (= (mod n 2) 0))\n"
+       "(def dbl-len ((s str)) -> i64 (len (cat s s)))\n"
+       "(def via-host ((a i64)) -> i64 !ffi (host-add a (* a 10)))\n"
+       "(def fails () -> i64 (error \"embedded-boom\"))\n"
+       "(def- k-cmul ((ar !f64-vec) (ai !f64-vec) (br f64-vec) (bi f64-vec) (i i64) (n i64)) -> list\n"
+       "  (if (fx>= i n) (list ar ai)\n"
+       "    (let* ((xr (f64-vec-ref ar i)) (xi (f64-vec-ref ai i)) (yr (f64-vec-ref br i)) (yi (f64-vec-ref bi i)))\n"
+       "      (k-cmul (f64-vec-set ar i (f64- (f64* xr yr) (f64* xi yi)))\n"
+       "              (f64-vec-set ai i (f64+ (f64* xr yi) (f64* xi yr))) br bi (fx+ i 1) n))))\n"
+       "(def- uvec ((n i64) (x f64)) -> !f64-vec (f64-vec-make n x))\n"
+       "(def cm ((n i64)) -> f64\n"
+       "  (let ((r (k-cmul (uvec n 1.0) (uvec n 2.0) (f64-vec-make n 3.0) (f64-vec-make n 0.5) 0 n)))\n"
+       "    (f64-vec-ref (car (cdr r)) 1)))\n"
+       "(export-c \"churn\" churn ((n i64) (rounds i64)) -> i64)\n"
+       "(export-c \"fib\" fib ((n i64)) -> i64)\n"
+       "(export-c \"mean\" mean ((a f64) (b f64)) -> f64)\n"
+       "(export-c \"is_even\" is-even ((n i64)) -> bool)\n"
+       "(export-c \"dbl_len\" dbl-len ((s c-str)) -> i64)\n"
+       "(export-c \"via_host\" via-host ((a i64)) -> i64)\n"
+       "(export-c \"fails\" fails () -> i64)\n"
+       "(export-c \"cm\" cm ((n i64)) -> f64)\n"))
+
+;; Engine-neutral ES module host (Node and Bun): prints the initial page count, then every export and import result.
+(def- emb-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const path = process.argv[2]; const calls = []; let boom = false;\n"
+       "const env = {host_add: (x, y) => { if (boom) throw new Error('host-boom'); calls.push(x); return x + y; }};\n"
+       "const {instance} = await WebAssembly.instantiate(fs.readFileSync(path), {env});\n"
+       "const e = instance.exports; const mem = () => new Uint8Array(e.memory.buffer);\n"
+       "const pages = e.memory.buffer.byteLength / 65536;\n"
+       "const cstr = (s) => { const b = new TextEncoder().encode(s + '\\0'); const p = e.alien_wasm_alloc(b.length);\n"
+       "  mem().set(b, p); return p; };\n"
+       "const lastErr = () => { const p = e.alien_last_error(); let s = '';\n"
+       "  if (p) { const m = mem(); for (let q = p; m[q]; ++q) s += String.fromCharCode(m[q]); } return s.trim(); };\n"
+       "const out = [e.alien_lib_init(), e.fib(20n), e.mean(1.5, 2.5), e.is_even(10n), e.is_even(7n),\n"
+       "  e.dbl_len(cstr('hello')), e.via_host(4n), e.churn(500n, 12n), e.cm(9n)];\n"
+       "let f; try { f = 'ret:' + e.fails(); } catch (x) { f = 'trap'; }\n"
+       "out.push(f, lastErr(), e.fib(10n));\n"
+       "e.alien_wasm_gc_stress(1); out.push(e.churn(300n, 2n), e.cm(5n)); e.alien_wasm_gc_stress(0);\n"
+       "out.push('gc=' + (e.alien_wasm_gc_stress_count() > 0n));\n"
+       "let h = 0; for (let i = 0; i < 200; ++i) { boom = true; try { e.via_host(2n); } catch (x) { ++h; }\n"
+       "  boom = false; e.alien_wasm_reset(); }\n"
+       "out.push('host-throws=' + h, e.via_host(1n), calls.length);\n"
+       "console.log('pages=' + pages + ' ' + out.join(' '));\n"))
+
+;; Expected host output after the page count: `fails` returns 0 when exceptions are caught, else traps; a host import
+;; that throws propagates in both modes and alien_wasm_reset at top level recovers the suspended activation.
+(def- emb-want ((eh bool)) -> str
+  (cat "0 6765 2 1 0 10 44 220704 6.5 " (if eh "ret:0" "trap")
+       " LispError: embedded-boom 55 21984 6.5 gc=true host-throws=200 11 2\n"))
+
+;; ---------------------------------------------------------------------------
+;; Binary decoder
+;; ---------------------------------------------------------------------------
+
+;; Position after the LEB128 integer at p.
+(def- leb-end ((b str) (p i64)) -> i64
+  (if (fx>= (at b p) 128) (leb-end b (fx+ p 1)) (fx+ p 1)))
+
+;; Unsigned LEB128 value at p (accumulated from shift sh).
+(def- leb-val ((b str) (p i64) (sh i64) (acc i64)) -> i64
+  (let* ((x (at b p)) (v (fx+ acc (fxshl (fxand x 127) sh))))
+    (if (fx>= x 128) (leb-val b (fx+ p 1) (fx+ sh 7) v) v)))
+
+;; Position after n consecutive LEB128 integers from p.
+(def- lebs-end ((b str) (p i64) (n i64)) -> i64
+  (if (fx<= n 0) p (lebs-end b (leb-end b p) (fx- n 1))))
+
+;; Decoder tallies: v128 value types, 0xFD SIMD opcodes, exception-handling opcodes, decoded instructions.
+(struct Tally (v128 i64) (simd i64) (eh i64) (insns i64))
+
+;; Tally with the given increments.
+(def- bump ((tl Tally) (v i64) (s i64) (e i64) (n i64)) -> Tally
+  (make-tally (fx+ (tally-v128 tl) v) (fx+ (tally-simd tl) s) (fx+ (tally-eh tl) e) (fx+ (tally-insns tl) n)))
+
+;; Position after a block type at p (empty 0x40, a one-byte value type, or an s33 type index).
+(def- blocktype-end ((b str) (p i64)) -> i64
+  (let ((x (at b p))) (if (or (fx= x 64) (fx>= x 111)) (fx+ p 1) (leb-end b p))))
+
+;; Position after the immediates of the 0xFC (bulk memory / saturating truncation) instruction whose sub-opcode is at p.
+(def- fc-end ((b str) (p i64)) -> i64
+  (let ((k (leb-val b p 0 0)) (q (leb-end b p)))
+    (cond
+      ((fx<= k 7) q)
+      ((fx= k 8) (fx+ (leb-end b q) 1))
+      ((fx= k 10) (fx+ q 2))
+      ((fx= k 11) (fx+ q 1))
+      ((or (fx= k 12) (fx= k 14)) (lebs-end b q 2))
+      ((fx<= k 17) (leb-end b q))
+      (t -1))))
+
+;; Position after the immediates of the 0xFD (SIMD128) instruction whose sub-opcode is at p.
+(def- fd-end ((b str) (p i64)) -> i64
+  (let ((k (leb-val b p 0 0)) (q (leb-end b p)))
+    (cond
+      ((or (fx<= k 11) (fx= k 92) (fx= k 93)) (lebs-end b q 2))
+      ((or (fx= k 12) (fx= k 13)) (fx+ q 16))
+      ((and (fx>= k 21) (fx<= k 34)) (fx+ q 1))
+      ((and (fx>= k 84) (fx<= k 91)) (fx+ (lebs-end b q 2) 1))
+      (t q))))
+
+;; Position after the instruction at p with immediates, or -1 for an opcode outside the decoded set.
+(def- insn-end ((b str) (p i64)) -> i64
+  (let ((op (at b p)) (q (fx+ p 1)))
+    (cond
+      ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 209)
+           (and (fx>= op 69) (fx<= op 196)))
+       q)
+      ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (blocktype-end b q))
+      ((or (and (fx>= op 7) (fx<= op 9)) (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18) (fx= op 24) (fx= op 210)
+           (and (fx>= op 32) (fx<= op 38)) (fx= op 65) (fx= op 66))
+       (leb-end b q))
+      ((or (fx= op 17) (fx= op 19) (and (fx>= op 40) (fx<= op 62))) (lebs-end b q 2))
+      ((fx= op 14) (leb-end b (lebs-end b (leb-end b q) (leb-val b q 0 0))))
+      ((fx= op 28) (fx+ (leb-end b q) (leb-val b q 0 0)))
+      ((or (fx= op 63) (fx= op 64) (fx= op 208)) (fx+ q 1))
+      ((fx= op 67) (fx+ q 4))
+      ((fx= op 68) (fx+ q 8))
+      ((fx= op 252) (fc-end b q))
+      ((fx= op 253) (fd-end b q))
+      (t -1))))
+
+;; Tally of the instruction at p: an EH opcode (try, catch, throw, rethrow, delegate, catch_all), a SIMD prefix, or a
+;; block type / typed select naming v128.
+(def- insn-tally ((b str) (p i64) (tl Tally)) -> Tally
+  (let ((op (at b p)))
+    (bump tl (if (and (or (and (fx>= op 2) (fx<= op 4)) (fx= op 6) (fx= op 28)) (fx= (at b (fx+ p 1)) 123)) 1 0)
+      (if (fx= op 253) 1 0) (if (or (and (fx>= op 6) (fx<= op 9)) (fx= op 24) (fx= op 25)) 1 0) 1)))
+
+;; Decode every instruction in [p, end), failing on an unknown opcode or a body that does not end exactly at end.
+(def- insns ((b str) (p i64) (end i64) (tl Tally)) -> Tally
+  (cond
+    ((fx= p end) tl)
+    ((fx> p end) (error (cat "wasm decode: instruction overruns its body at " (str p))))
+    (t (let ((q (insn-end b p)))
+         (if (fx< q 0)
+           (error (cat "wasm decode: unknown opcode " (str (at b p)) " at " (str p)))
+           (insns b q end (insn-tally b p tl)))))))
+
+;; Tally n local declarations (count, value type) starting at p; returns (position . tally).
+(def- locals ((b str) (p i64) (n i64) (tl Tally)) -> any
+  (if (fx<= n 0)
+    (cons p tl)
+    (let ((q (leb-end b p)))
+      (locals b (fx+ q 1) (fx- n 1) (bump tl (if (fx= (at b q) 123) 1 0) 0 0 0)))))
+
+;; Tally n function bodies of the code section from p.
+(def- bodies ((b str) (p i64) (n i64) (tl Tally)) -> Tally
+  (if (fx<= n 0)
+    tl
+    (let* ((q (leb-end b p)) (end (fx+ q (leb-val b p 0 0)))
+           (lr (locals b (leb-end b q) (leb-val b q 0 0) tl)))
+      (bodies b end (fx- n 1) (insns b (car lr) end (cdr lr))))))
+
+;; Count v128 bytes among n one-byte value types from p.
+(def- vt128 ((b str) (p i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (vt128 b (fx+ p 1) (fx- n 1) (if (fx= (at b p) 123) (fx+ acc 1) acc))))
+
+;; Tally n function types (0x60, params, results) of the type section from p.
+(def- ftypes ((b str) (p i64) (n i64) (tl Tally)) -> Tally
+  (if (fx<= n 0)
+    tl
+    (let* ((np (leb-val b (fx+ p 1) 0 0)) (pq (leb-end b (fx+ p 1)))
+           (nr (leb-val b (fx+ pq np) 0 0)) (rq (leb-end b (fx+ pq np))))
+      (ftypes b (fx+ rq nr) (fx- n 1) (bump tl (fx+ (vt128 b pq np 0) (vt128 b rq nr 0)) 0 0 0)))))
+
+;; Tally n globals (value type, mutability, constant init expression) of the global section from p.
+(def- globals ((b str) (p i64) (n i64) (tl Tally)) -> Tally
+  (if (fx<= n 0)
+    tl
+    (let* ((t1 (bump tl (if (fx= (at b p) 123) 1 0) 0 0 0)) (q (insn-end b (fx+ p 2))))
+      (if (or (fx< q 0) (not (fx= (at b q) 11)))
+        (error "wasm decode: unsupported global initializer")
+        (globals b (fx+ q 1) (fx- n 1) t1)))))
+
+;; Position after one import entry at p (module and field names, then a func/table/memory/global/tag description).
+(def- import-end ((b str) (p i64)) -> i64
+  (let* ((m (fx+ (leb-end b p) (leb-val b p 0 0))) (f (fx+ (leb-end b m) (leb-val b m 0 0))) (k (at b f)))
+    (cond
+      ((or (fx= k 0) (fx= k 4)) (leb-end b (fx+ f (if (fx= k 4) 2 1))))
+      ((fx= k 1) (lebs-end b (fx+ f 3) (if (fx= (fxand (at b (fx+ f 2)) 1) 1) 2 1)))
+      ((fx= k 2) (lebs-end b (fx+ f 2) (if (fx= (fxand (at b (fx+ f 1)) 1) 1) 2 1)))
+      (t (fx+ f 3)))))
+
+;; Tally the v128 global imports among n imports from p.
+(def- imports ((b str) (p i64) (n i64) (tl Tally)) -> Tally
+  (if (fx<= n 0)
+    tl
+    (let* ((m (fx+ (leb-end b p) (leb-val b p 0 0))) (f (fx+ (leb-end b m) (leb-val b m 0 0))))
+      (imports b (import-end b p) (fx- n 1) (bump tl (if (and (fx= (at b f) 3) (fx= (at b (fx+ f 1)) 123)) 1 0) 0 0 0)))))
+
+;; Section summaries (id name content-start content-end) from p to the end of the module.
+(def- sections ((b str) (p i64) (acc list)) -> list
+  (if (fx>= p (len b))
+    (reverse acc)
+    (let* ((id (at b (fx+ p 0))) (q (leb-end b (fx+ p 1))) (end (fx+ q (leb-val b (fx+ p 1) 0 0)))
+           (nm (if (fx= id 0) (sub b (leb-end b q) (fx+ (leb-end b q) (leb-val b q 0 0))) "")))
+      (sections b end (cons (list id nm q end) acc)))))
+
+;; First section with the given id, or nil.
+(def- sec ((ss list) (id i64)) -> any
+  (cond ((null ss) nil) ((fx= (car (car ss)) id) (car ss)) (t (sec (cdr ss) id))))
+
+;; Whether a custom section named nm exists.
+(def- custom-p ((ss list) (nm str)) -> bool
+  (cond ((null ss) nil) ((and (fx= (car (car ss)) 0) (equal (nth 1 (car ss)) nm)) t) (t (custom-p (cdr ss) nm))))
+
+;; Run a vector-section decoder f over section id (count first), or keep tl when the section is absent.
+(def- over ((b str) (ss list) (id i64) (f any) (tl Tally)) -> Tally
+  (let ((s (sec ss id)))
+    (if (null s) tl (funcall f b (leb-end b (nth 2 s)) (leb-val b (nth 2 s) 0 0) tl))))
+
+;; Initial page count of the defined memory (section 5), or -1.
+(def- mem-pages ((b str) (ss list)) -> i64
+  (let ((s (sec ss 5))) (if (null s) -1 (leb-val b (fx+ (leb-end b (nth 2 s)) 1) 0 0))))
+
+;; Section ids in order, custom sections as 0:<name>.
+(def- sec-list ((ss list) (acc str)) -> str
+  (if (null ss)
+    acc
+    (let* ((s (car ss)) (id (car s)) (x (if (fx= id 0) (cat "0:" (nth 1 s)) (str id))))
+      (sec-list (cdr ss) (if (equal acc "") x (cat acc "," x))))))
+
+;; Decoded facts of a module: (tally pages tag-p name-p section-list).
+(def- analyze ((path str)) -> list !fs-ro
+  (let* ((b (read-file path))
+         (_m (if (and (fx> (len b) 8) (fx= (at b 0) 0) (fx= (at b 1) 97) (fx= (at b 2) 115) (fx= (at b 3) 109)) t
+               (error (cat path ": not a wasm module"))))
+         (ss (sections b 8 nil))
+         (t0 (make-tally 0 0 0 0))
+         (t1 (over b ss 1 ftypes t0))
+         (t2 (over b ss 2 imports t1))
+         (t3 (over b ss 6 globals t2))
+         (t4 (over b ss 10 bodies t3)))
+    (list t4 (mem-pages b ss) (not (null (sec ss 13))) (custom-p ss "name") (sec-list ss ""))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Run argv and return stdout, failing with both streams on a non-zero exit.
+(def- emb-run ((label str) (argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (equal (car r) 0) (nth 1 r) (error (cat label ": failed (" (str (car r)) ")\n" (nth 1 r) (nth 2 r))))))
+
+;; Check a compile-time rejection: a non-zero exit whose diagnostics contain msg.
+(def- emb-reject ((label str) (msg str) (argv (list str))) -> i64 (!exec !io)
+  (let* ((r (sys-exec argv "")) (txt (cat (nth 1 r) (nth 2 r))))
+    (if (and (not (equal (car r) 0)) (fx>= (string-find txt msg 0) 0))
+      (progn (print (cat "[PASS] " label)) 1)
+      (error (cat label ": expected diagnostic " msg ", got " txt)))))
+
+;; gzip -9 size of path, or -1 (reported as SKIP) when gzip is absent.
+(def- gz-size ((path str)) -> i64 (!fs-ro !exec)
+  (if (null (sh/which "gzip"))
+    -1
+    (let ((r (sys-exec (list "/bin/sh" "-c" "gzip -9c -- \"$1\" | wc -c" "_" path) "")))
+      (if (equal (car r) 0) (string-to-number (trim-ws (nth 1 r))) -1))))
+
+;; Strip surrounding spaces and newlines.
+(def- trim-ws ((s str)) -> str
+  (let ((n (len s)))
+    (cond
+      ((fx= n 0) s)
+      ((or (fx= (at s 0) 32) (fx= (at s 0) 10)) (trim-ws (sub s 1 n)))
+      ((or (fx= (at s (fx- n 1)) 32) (fx= (at s (fx- n 1)) 10)) (trim-ws (sub s 0 (fx- n 1))))
+      (t s))))
+
+;; Build variants: (name flags eh simd name-p page-check), page-check 'floor (128), 'small (<= 12, inside the 16-page
+;; embedded budget), or an exact page count.
+(def- emb-variants () -> list
+  (list (list "default" (list "-O2") t t t 'floor)
+        (list "no-eh" (list "-O2" "--wasm-no-eh") nil t t 'floor)
+        (list "no-simd" (list "-O2" "--wasm-no-simd") t nil t 'floor)
+        (list "compact" (list "-O2" "--wasm-compact") t t t 'floor)
+        (list "strip" (list "-O2" "--wasm-strip") t t nil 'floor)
+        (list "compact-min16" (list "-O2" "--wasm-compact" "--wasm-min-pages" "16") t t t 16)
+        (list "embedded-O1" (list "-O1" "--wasm-embedded") nil nil nil 'small)
+        (list "embedded" (list "-O2" "--wasm-embedded") nil nil nil 'small)))
+
+;; Check one variant's decoded facts against its flags; returns the facts.
+(def- check-facts ((v list) (path str)) -> list (!fs-ro !io)
+  (let* ((a (analyze path)) (tl (nth 0 a)) (pages (nth 1 a)) (eh (nth 2 v)) (simd (nth 3 v)) (pc (nth 5 v))
+         (ok-eh (if eh (and (nth 2 a) (fx> (tally-eh tl) 0)) (and (not (nth 2 a)) (fx= (tally-eh tl) 0))))
+         (ok-simd (if simd (fx> (tally-simd tl) 0) (and (fx= (tally-simd tl) 0) (fx= (tally-v128 tl) 0))))
+         (ok-name (equal (nth 3 a) (nth 4 v)))
+         (ok-pages (cond ((eq pc 'floor) (fx= pages 128)) ((eq pc 'small) (fx<= pages 12)) (t (fx= pages pc)))))
+    (if (and ok-eh ok-simd ok-name ok-pages (fx> (tally-insns tl) 0))
+      (progn (print (cat "[PASS] decode " (car v) ": tag=" (str (nth 2 a)) " eh-ops=" (str (tally-eh tl))
+                         " v128-types=" (str (tally-v128 tl)) " simd-ops=" (str (tally-simd tl)) " name=" (str (nth 3 a))
+                         " pages=" (str pages) " insns=" (str (tally-insns tl))))
+             a)
+      (error (cat "decode " (car v) ": eh=" (str ok-eh) " simd=" (str ok-simd) " name=" (str ok-name) " pages="
+                  (str pages) " (" (str (tally-eh tl)) " EH ops, " (str (tally-simd tl)) " SIMD ops, " (str (tally-v128 tl))
+                  " v128 types)")))))
+
+;; Locate a JavaScript engine in the system directories, on PATH, or under $HOME/bin and $HOME/.bun/bin.
+(def- emb-engine ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((hit (sh/which name)) (home (sh/getenv "HOME")))
+    (cond
+      ((stringp hit) hit)
+      ((not (stringp home)) nil)
+      ((sh/exec-p (cat home "/bin/" name)) (cat home "/bin/" name))
+      ((sh/exec-p (cat home "/." name "/bin/" name)) (cat home "/." name "/bin/" name))
+      (t nil))))
+
+;; Run every variant on one engine and compare the exact output; returns the number of passing runs.
+(def- run-engine ((name str) (js str) (dir str) (vs list) (pages list) (acc i64)) -> i64 (!fs-ro !exec !io)
+  (let ((exe (emb-engine name)))
+    (cond
+      ((null exe) (progn (print (cat "[SKIP] wasm32 embedded: " name " not found")) acc))
+      ((null vs) acc)
+      (t (let* ((v (car vs)) (wasm (cat dir "/" (car v) ".wasm"))
+                (want (cat "pages=" (str (car pages)) " " (emb-want (nth 2 v))))
+                (out (emb-run (cat name " " (car v)) (list exe js wasm))))
+           (if (equal out want)
+             (progn (print (cat "[PASS] " name " " (car v) ": " (trim-ws out)))
+                    (run-engine name js dir (cdr vs) (cdr pages) (fx+ acc 1)))
+             (error (cat name " " (car v) " output mismatch\nexpected: " want "actual:   " out))))))))
+
+;; Build, decode and report every variant; returns (passes . initial-pages list).
+(def- build-all ((src str) (dir str) (vs list) (n i64) (pages list)) -> any (!fs-ro !exec !io)
+  (if (null vs)
+    (cons n (reverse pages))
+    (let* ((v (car vs)) (out (cat dir "/" (car v) ".wasm"))
+           (_b (emb-run (cat "build " (car v))
+                 (append (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--file" src "--out-obj" out)
+                         (nth 1 v))))
+           (a (check-facts v out))
+           (gz (gz-size out)))
+      (print (cat "[SIZE] " (car v) ": raw=" (str (len (read-file out))) " B gzip="
+                  (if (fx< gz 0) "SKIP (gzip not found)" (cat (str gz) " B")) " pages=" (str (nth 1 a))
+                  " sections=" (nth 4 a)))
+      (build-all src dir (cdr vs) (fx+ n 1) (cons (nth 1 a) pages)))))
+
+;; Build all fixtures in a private scratch directory and run every check.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io)
+  (let* ((_tools (if (and (sh/file-p "./build/alien-compiler") (sh/file-p "./build/alien")) nil
+                   (error "Run make compiler and make tools first (from the repository root)")))
+         (dir (sh/mktemp-dir "alien-wasm32-embedded"))
+         (_d (if (stringp dir) t (error "could not create a scratch directory")))
+         (src (cat dir "/embedded.aln")) (js (cat dir "/host.mjs"))
+         (_s (write-file src (emb-source))) (_j (write-file js (emb-js)))
+         (vs (emb-variants))
+         (built (build-all src dir vs 0 nil))
+         (rej (+ (emb-reject "non-wasm target rejects --wasm-strip" "--wasm-* flags require"
+                   (list "./build/alien" "--lib" "--wasm-strip" "--file" src "--out-obj" (cat dir "/x.o")))
+                 (emb-reject "--wasm-min-pages 0 rejected" "--wasm-min-pages expects a page count from 1 to 4095"
+                   (list "./build/alien" "--target" "wasm32" "--lib" "--wasm-min-pages" "0" "--file" src
+                         "--out-obj" (cat dir "/x.wasm")))))
+         (runs (+ (run-engine "node" js dir vs (cdr built) 0) (run-engine "bun" js dir vs (cdr built) 0))))
+    (sh/rm-rf dir)
+    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs)) " FAIL=0"))
+    0))

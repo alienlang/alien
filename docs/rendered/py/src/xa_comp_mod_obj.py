@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 11 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -794,11 +794,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         u_irs
     )
     cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
-    link_mode = (
-        None
-        if al_truthy(uses_jit_p)
-        else (sym("compact-lib") if al_truthy(lib_p) else sym("compact"))
-    )
+    link_mode = (None if al_truthy(uses_jit_p) else (sym("compact-lib") if al_truthy(lib_p) else sym("compact")))
     ir_refs = (
         xa_obj_x64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), {}, None)
         if al_eq(link_mode, sym("compact-lib"))
@@ -984,11 +980,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     )
     exp_ir = xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), None)
     cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, xa_be_a64_use_lse_p(cmod0))
-    link_mode = (
-        None
-        if al_truthy(uses_jit_p)
-        else (sym("compact-lib") if al_truthy(lib_p) else sym("compact"))
-    )
+    link_mode = (None if al_truthy(uses_jit_p) else (sym("compact-lib") if al_truthy(lib_p) else sym("compact")))
     ir_refs = (
         xa_obj_a64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), {}, None)
         if al_eq(link_mode, sym("compact-lib"))
@@ -1245,7 +1237,8 @@ def xa_obj_prep_lmod(forms, td, lib_p, pfx, hdr_path, modmap_path, minos, sdk, c
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
-    hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+    hmod0 = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+    hmod = (xa_obj_no_loop_vec_mod(hmod0) if al_truthy(xa_obj_wasm_no_simd_p(td)) else hmod0)
     mod_data = xa_air_mod_data(hmod)
     data_map = xa_air_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod_opts(None, hmod, None)
@@ -1261,6 +1254,47 @@ def xa_obj_prep_lmod(forms, td, lib_p, pfx, hdr_path, modmap_path, minos, sdk, c
     cmod0b = xa_cmod_upd(cmod0, _data, lam_dacc)
     cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b)
     return [cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
+
+# True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map.
+def xa_obj_wasm_no_simd_p(td):
+    wo = nth(8, td)
+    return (
+        (al_bool((not (wo.get("no-simd") is None))) if al_truthy(xa_tgt_wasm_p(td)) else None)
+        if (not (wo is None))
+        else None
+    )
+
+# Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
+# keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
+def xa_obj_no_loop_vec_mod(hmod):
+    return xa_air_mk_mod(
+        xa_air_mod_name(hmod),
+        xa_air_mod_data(hmod),
+        xa_obj_no_loop_vec_fns(xa_air_mod_funcs(hmod), None),
+        xa_air_mod_attrs(hmod)
+    )
+
+# xa-obj-no-loop-vec-mod over a function list, preserving order.
+def xa_obj_no_loop_vec_fns(fns, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        f = head(fns)
+        return xa_obj_no_loop_vec_fns(tail(fns), cons(
+            xa_air_mk_fn(
+                xa_air_fn_name(f),
+                xa_air_fn_params(f),
+                xa_air_fn_rets(f),
+                xa_air_fn_effects(f),
+                xa_air_fn_caps(f),
+                xa_air_fn_blocks(f),
+                xa_air_fn_valtbl(f),
+                xa_air_fn_valord(f),
+                xa_air_fn_blkidx(f),
+                cons("no-loop-vec", xa_air_fn_attrs(f))
+            ),
+            acc
+        ))
 
 # Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes):
@@ -1396,8 +1430,36 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "file", head(rest)))
         elif al_equal(a, "--aln-manifest"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "manifest", head(rest)))
+        elif ((al_len(a) > 7) and al_equal(al_sub(a, 0, 7), "--wasm-")):
+            return xa_obj_cli_wasm_opt(a, rest, opts)
         else:
             return xa_dwarf_obj_cli_opt(a, rest, opts)
+
+# Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
+# --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+def xa_obj_cli_wasm_opt(a, rest, opts):
+    wo = (lambda m: ({} if (m is None) else m))(opts.get("wasm"))
+    k = al_sub(a, 7, al_len(a))
+    if al_equal(k, "min-pages"):
+        raw = ("" if (rest is None) else head(rest))
+        n = (
+            None
+            if (al_num_eq(al_len(raw), 0) or (al_len(raw) > 4))
+            else xa_parse_uint_until((raw + ":"), 0, al_wrap((al_len(raw) + 1)), 58, 0, None)
+        )
+        if ((n is None) or (n < 1) or (n > 4095)):
+            raise RuntimeError(("--wasm-min-pages expects a page count from 1 to 4095, got: " + raw))
+        else:
+            return xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "min-pages", n)))
+    elif al_equal(k, "embedded"):
+        return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(wo, "min-pages", (lambda n: (1 if (n is None) else n))(wo.get("min-pages"))), "no-eh", True), "no-simd", True), "compact", True), "strip", True)))
+    elif (al_equal(k, "no-eh") or
+        al_equal(k, "no-simd") or
+        al_equal(k, "compact") or
+        al_equal(k, "strip")):
+        return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(wo, k, True)))
+    else:
+        raise RuntimeError(("xa-compile-air-obj-cli: unknown option: " + a))
 
 # Validate the decimal size and apply the native startup minimum and page rounding.
 def xa_obj_main_nursery_bytes(raw):
@@ -1438,7 +1500,14 @@ def xa_compile_air_obj_cli():
     man = opts.get("manifest")
     fpath = opts.get("file")
     paths = (xa_obj_split_lines_loop(read_file(man), 0, al_len(read_file(man)), "", None) if (stringp(man) and (al_len(man) > 0)) else ([fpath] if (stringp(fpath) and (al_len(fpath) > 0)) else raise_err("xa-compile-air-obj-cli: missing --file or --aln-manifest")))
-    td = xa_tgt_lookup(opts.get("target"))
+    td0 = xa_tgt_lookup(opts.get("target"))
+    wo = opts.get("wasm")
+    _wchk = (
+        True
+        if ((wo is None) or (pairp(td0) and al_truthy(xa_tgt_wasm_p(td0))))
+        else raise_err(("Target error: --wasm-* flags require a wasm32 target, got " + str(opts.get("target"))))
+    )
+    td = (td0 if (wo is None) else xa_append_fast(td0, [wo]))
     lib_p = al_bool((not (opts.get("lib") is None)))
     lib_pfx = opts.get("lib-prefix")
     hdr = opts.get("emit-header")
@@ -1450,7 +1519,12 @@ def xa_compile_air_obj_cli():
     o2 = al_bool((not (opts.get("o2") is None)))
     contracts = al_bool((not (opts.get("contracts") is None)))
     tc_mode = opts.get("tc")
-    nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), td)
+    gcsz = (
+        "65536"
+        if ((opts.get("gc-size") is None) and (not (wo is None)) and al_truthy(wo.get("compact")))
+        else opts.get("gc-size")
+    )
+    nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td)
     xa_compile_air_obj_opts_stash(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, al_bool((not (opts.get("eval-host") is None))))
     return xa_dwarf_obj_cli_post(opts, out_obj)
 

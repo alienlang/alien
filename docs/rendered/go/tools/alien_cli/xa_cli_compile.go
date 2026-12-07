@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 0 structs | 64 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 62 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -56,8 +56,6 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
-func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
-func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -381,16 +379,10 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 									return xacErr(alCat("xao linker produced no output: ", binPath))
 								}
 							} else {
-								gcszS := alGet(opts, "gc-size")
-								pr := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
-								if (alHead(pr) == nil) {
-									return xacErrOpts(opts, "compile", alTail(pr), 1, t0)
-								} else {
-									if alTruthy(emitOk) {
-										xacEmitBuildOk(opts, binPath, "xao", err, t0)
-									}
-									return 0
+								if alTruthy(emitOk) {
+									xacEmitBuildOk(opts, binPath, "xao", err, t0)
 								}
+								return 0
 							}
 						}(),
 					)
@@ -728,7 +720,8 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 			},
 		)
 		inFlags := xacInputFlags(opts)
-		tail0 := []any{"--out-elf", binPath}
+		gcszS := alGet(opts, "gc-size")
+		tail0 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return []any{"--out-elf", binPath, "--gc-size", gcszS} }; return []any{"--out-elf", binPath} }()
 		tail1 := func() any {
 			if alTruthy(alGet(opts, "no-typecheck")) {
 				return append(tail0, []any{"--no-typecheck"})
@@ -822,235 +815,6 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 	}
 }
 
-// Read a little-endian unsigned 16-bit integer from byte string `s` at `off`.
-// local
-func xacElfU16(s string, off int64) int64 {
-	return (alAt(s, off) | alWrap(alShl(alAt(s, alWrap((off + 1))), 8)))
-}
-
-// Read a little-endian unsigned 32-bit integer from byte string `s` at `off`.
-// local
-func xacElfU32(s string, off int64) int64 {
-	return ((alAt(s, off) | alWrap(alShl(alAt(s, alWrap((off + 1))), 8))) | (alWrap(alShl(alAt(s, alWrap((off + 2))), 16)) | alWrap(alShl(alAt(s, alWrap((off + 3))), 24))))
-}
-
-// Read a little-endian 64-bit integer from byte string `s` at `off` (valid for file offsets, sizes, and user vaddrs).
-// local
-func xacElfU64Lo(s string, off int64) int64 {
-	return (xacElfU32(s, off) + (xacElfU32(s, alWrap((off + 4))) * 4294967296))
-}
-
-// Return true when `rem` consecutive bytes of `s` starting at `off` are all zero.
-// local
-func xacElfZerosP(s string, off int64, rem int64) bool {
-	if (rem <= 0) {
-		return true
-	} else if (!(alAt(s, off) == 0)) {
-		return nil
-	} else {
-		return xacElfZerosP(s, alWrap((off + 1)), alWrap((rem - 1)))
-	}
-}
-
-// Return true when `rem` consecutive bytes of `s` starting at `off` are all 0xFF.
-// local
-func xacElfFf8P(s string, off int64, rem int64) bool {
-	if (rem <= 0) {
-		return true
-	} else if (!(alAt(s, off) == 255)) {
-		return nil
-	} else {
-		return xacElfFf8P(s, alWrap((off + 1)), alWrap((rem - 1)))
-	}
-}
-
-// Match the exact 424-byte runtime global scalar layout centered at `rt_semi_size` (`33554432`) in RW PT_LOAD.
-// local
-func xacElfSemiMatchP(seg string, pos int64) bool {
-	return ((pos >= 80) &&
-		(alWrap((pos + 344)) <= alLen(seg)) &&
-		alTruthy(xacElfZerosP(seg, alWrap((pos - 80)), 80)) &&
-		(xacElfU32(seg, pos) == 33554432) &&
-		(xacElfU32(seg, alWrap((pos + 4))) == 0) &&
-		alTruthy(xacElfZerosP(seg, alWrap((pos + 8)), 24)) &&
-		(xacElfU32(seg, alWrap((pos + 32))) == 2) &&
-		(xacElfU32(seg, alWrap((pos + 36))) == 0) &&
-		alTruthy(xacElfZerosP(seg, alWrap((pos + 40)), 296)) &&
-		alTruthy(xacElfFf8P(seg, alWrap((pos + 336)), 8)))
-}
-
-// Scan 8-byte aligned offsets in RW PT_LOAD for a unique `rt_semi_size` structural match; returns offset or -1.
-// local
-func xacElfFindSemiLoop(seg string, pos int64, lim int64, found int64) int64 {
-	if (pos > lim) {
-		return found
-	} else if alTruthy(xacElfSemiMatchP(seg, pos)) {
-		if (found >= 0) {
-			return -1
-		} else {
-			return xacElfFindSemiLoop(seg, alWrap((pos + 8)), lim, pos)
-		}
-	} else {
-		return xacElfFindSemiLoop(seg, alWrap((pos + 8)), lim, found)
-	}
-}
-
-// Locate `rt_semi_size` within the RW PT_LOAD prefix (fast path at canonical offset, else unique scan).
-// local
-func xacElfFindSemi(seg string, isA64 bool) int64 {
-	fast := func() any { if alTruthy(isA64) { return 1040 }; return 456 }()
-	if alTruthy(xacElfSemiMatchP(seg, fast)) {
-		return fast
-	} else {
-		return xacElfFindSemiLoop(seg, 80, alWrap((alLen(seg) - 344)), -1)
-	}
-}
-
-// Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
-// local
-func xacElfFindA64Movz(chunk string, pos int64) int64 {
-	if (alWrap((pos + 16)) > alLen(chunk)) {
-		return -1
-	} else if ((xacElfU32(chunk, pos) == 3533703189) &&
-		(xacElfU32(chunk, alWrap((pos + 4))) == 3531603991) &&
-		(xacElfU32(chunk, alWrap((pos + 8))) == 3531604022) &&
-		(xacElfU32(chunk, alWrap((pos + 12))) == 3943891679)) {
-		return pos
-	} else {
-		return xacElfFindA64Movz(chunk, alWrap((pos + 4)))
-	}
-}
-
-// Scan ELF64 program headers to find the RX PT_LOAD `(p_offset . p_vaddr)` and RW PT_LOAD `(p_offset . p_filesz)`.
-// local
-func xacElfScanPhdrs(ph string, idx int64, phnum int64, phent int64, rx any, rw any) struct{ Head any; Tail any } {
-	if (idx >= phnum) {
-		return struct{ Head any; Tail any }{Head: rx, Tail: rw}
-	} else {
-		off := alWrap((idx * phent))
-		ptype := xacElfU32(ph, off)
-		pflags := xacElfU32(ph, alWrap((off + 4)))
-		poff := xacElfU64Lo(ph, alWrap((off + 8)))
-		pvaddr := xacElfU64Lo(ph, alWrap((off + 16)))
-		pfsz := xacElfU64Lo(ph, alWrap((off + 32)))
-		rx1 := func() any { if ((rx == nil) && (ptype == 1) && (!((pflags & 1) == 0))) { return alCons(poff, pvaddr) }; return rx }()
-		rw1 := func() any { if ((rw == nil) && (ptype == 1) && (!((pflags & 2) == 0))) { return alCons(poff, pfsz) }; return rw }()
-		return xacElfScanPhdrs(ph, alWrap((idx + 1)), phnum, phent, rx1, rw1)
-	}
-}
-
-// Clamp and align compile-time `--gc-size` into `[65536, 1073741824]` (4 KiB on x86-64, 64 KiB on AArch64).
-// local
-func xacClampElfGcSize(raw string, isA64 bool) int64 {
-	v0 := xacParseUint(raw)
-	v1 := func() any {
-		if (v0 == nil) {
-			return 65536
-		} else if (v0 < 65536) {
-			return 65536
-		} else if (v0 > 1073741824) {
-			return 1073741824
-		} else {
-			return v0
-		}
-	}()
-	v2 := func() any { if alTruthy(isA64) { return (alWrap((v1 + 65535)) & -65536) }; return (alWrap((v1 + 4095)) & -4096) }()
-	if (v2 > 1073741824) {
-		return 1073741824
-	} else {
-		return v2
-	}
-}
-
-// Patch an open ELF64 executable fd in place with compile-time `--gc-size` (x86-64 `rt_semi_size`, AArch64 `rt_semi_size` + `_start` x21).
-// local
-// !caps: !fs
-func xacPatchElfGcSizeFd(fd int64, gcszS string) XacResult[string] {
-	hdr := fdPread(fd, 64, 0)
-	if ((alLen(hdr) < 64) ||
-		(!(alAt(hdr, 0) == 127)) ||
-		(!(alAt(hdr, 1) == 69)) ||
-		(!(alAt(hdr, 2) == 76)) ||
-		(!(alAt(hdr, 3) == 70)) ||
-		(!(alAt(hdr, 4) == 2))) {
-		return alCons(nil, "cannot apply --gc-size: output is not an ELF64 executable")
-	} else {
-		mach := xacElfU16(hdr, 18)
-		isA64 := (mach == 183)
-		eEntry := xacElfU64Lo(hdr, 24)
-		phoff := xacElfU64Lo(hdr, 32)
-		phent := xacElfU16(hdr, 54)
-		phnum := xacElfU16(hdr, 56)
-		if (((!(mach == 62)) && (!alTruthy(isA64))) || (phent < 56) || (phnum <= 0) || (phnum > 64)) {
-			return alCons(nil, "cannot apply --gc-size: unsupported ELF64 header layout")
-		} else {
-			ph := fdPread(fd, alWrap((phent * phnum)), phoff)
-			segs := func() any { if (alLen(ph) < alWrap((phent * phnum))) { return alCons(nil, nil) }; return xacElfScanPhdrs(ph, 0, phnum, phent, nil, nil) }()
-			rx := alHead(segs)
-			rw := alTail(segs)
-			if ((rx == nil) || (rw == nil)) {
-				return alCons(nil, "cannot apply --gc-size: missing ELF64 PT_LOAD segments")
-			} else {
-				rwOff := alHead(rw)
-				rwSz := alTail(rw)
-				scanSz := func() any { if (rwSz > 4096) { return 4096 }; return rwSz }()
-				seg := fdPread(fd, scanSz, rwOff)
-				semiRel := xacElfFindSemi(seg, isA64)
-				if (semiRel < 0) {
-					return alCons(nil, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image")
-				} else {
-					sz := xacClampElfGcSize(gcszS, isA64)
-					szBytes := bytesConcat([]any{bytesU32((sz & 4294967295)), bytesU32(0)})
-					w1 := fdPwrite(fd, szBytes, alWrap((rwOff + semiRel)))
-					if (!(w1 == 8)) {
-						return alCons(nil, "cannot apply --gc-size: failed writing rt_semi_size")
-					} else if (!alTruthy(isA64)) {
-						return alCons(true, "")
-					} else {
-						entryOff := alWrap((alHead(rx) + alWrap((eEntry - alTail(rx)))))
-						chunk := fdPread(fd, 256, entryOff)
-						mrel := func() any { if (xacElfFindA64Movz(chunk, 56) == 56) { return 56 }; return xacElfFindA64Movz(chunk, 0) }()
-						if (mrel < 0) {
-							return alCons(nil, "cannot apply --gc-size: AArch64 _start nursery immediate not found")
-						} else {
-							k := alShr(sz, 16)
-							insn := (3533701141 | alWrap(alShl((k & 65535), 5)))
-							w2 := fdPwrite(fd, bytesU32(insn), alWrap((entryOff + mrel)))
-							if (w2 == 4) {
-								return alCons(true, "")
-							} else {
-								return alCons(nil, "cannot apply --gc-size: failed writing AArch64 _start nursery immediate")
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-// Propagate compile-time `--gc-size` into a staged ELF64 executable without altering file permissions.
-// Uses portable `fd-open` flags 66 = O_RDWR (2) | O_NOFOLLOW (64) (`O_CREAT` is bit 4 in `rt_w1f_flags`).
-// !caps: (!fs !try)
-func xacPatchElfGcSize(binPath string, gcszS string) XacResult[string] {
-	fd := fdOpen(binPath, 66, 0)
-	if (fd < 0) {
-		return alCons(nil, alCat("cannot open staged ELF for --gc-size propagation: ", binPath))
-	} else {
-		tr := xaTry(
-			func() XacResult[string] {
-				return xacPatchElfGcSizeFd(fd, gcszS)
-			},
-		)
-		_cl := fdClose(fd)
-		if alEq(alAt(tr, 0), alSym("ok")) {
-			return alAt(tr, 1)
-		} else {
-			return alCons(nil, alCat("failed applying --gc-size to ELF64 output: ", alStr(alAt(tr, 1))))
-		}
-	}
-}
-
 // Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 // !caps: (!io !fs !exec !try)
 func xacBuildElfAs(opts XacOpts, compiler string, binPath string, bname string, t0 int64, emitOk bool) int64 {
@@ -1074,13 +838,7 @@ func xacBuildElfAs(opts XacOpts, compiler string, binPath string, bname string, 
 				return xacErr("compiler produced no output")
 			}
 		} else {
-			gcszS := alGet(opts, "gc-size")
-			pr := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
-			if (alHead(pr) == nil) {
-				return xacErrOpts(opts, "compile", alTail(pr), 1, t0)
-			} else {
-				return xacFinishBuildSized(opts, binPath, bname, err, t0, emitOk, nth(0, st))
-			}
+			return xacFinishBuildSized(opts, binPath, bname, err, t0, emitOk, nth(0, st))
 		}
 	}
 }
@@ -1383,7 +1141,10 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 	r9 := alCons(func() any { if alTruthy(alGet(opts, "no-shake")) { return "--no-shake" }; return "--shake" }(), r8)
 	r10 := xacPushOptFlag(r9, "--check-contracts", alGet(opts, "check-contracts"))
 	lseF := xacA64LseFlag(opts)
-	r10a := func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }()
+	r10a := xacPushWasmFlags(
+		opts,
+		func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }(),
+	)
 	man := alGet(opts, "manifest")
 	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10a, "--aln-manifest", man) }; return xacPushOptKv(r10a, "--file", alGet(opts, "file")) }()
 	return reverse(xacDebugObjFlags(alGet(opts, "debug-parts"), r11))
@@ -3056,6 +2817,8 @@ func xacValidateObjOutputs(opts XacOpts, compiler string) any {
 	e6 := func() any { if alTruthy(e5) { return e5 }; return xacValidateOutPath(opts, "--emit-modulemap", mm, compiler) }()
 	if (!(e6 == nil)) {
 		return e6
+	} else if (alTruthy(xacWasmFlagsP(opts)) && (!(alTruthy(xacWasmTargetP(opts)) && (!(outObj == nil))))) {
+		return "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>"
 	} else if (!(xacSonameErr(opts) == nil)) {
 		return xacSonameErr(opts)
 	} else if ((!(hdr == nil)) &&
@@ -3615,5 +3378,16 @@ func xacSkipStrBytes(s string, idx int64, n int64) int64 {
 			return xacSkipStrBytes(s, alWrap((idx + 1)), n)
 		}
 	}
+}
+
+// Forward the opt-in embedded wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+// --wasm-min-pages after it still overrides its page floor.
+func xacPushWasmFlags(opts XacOpts, rev XacStrlist) XacStrlist {
+	r0 := xacPushOptFlag(rev, "--wasm-embedded", alGet(opts, "wasm-embedded"))
+	r1 := xacPushOptFlag(r0, "--wasm-no-eh", alGet(opts, "wasm-no-eh"))
+	r2 := xacPushOptFlag(r1, "--wasm-no-simd", alGet(opts, "wasm-no-simd"))
+	r3 := xacPushOptFlag(r2, "--wasm-compact", alGet(opts, "wasm-compact"))
+	r4 := xacPushOptFlag(r3, "--wasm-strip", alGet(opts, "wasm-strip"))
+	return xacPushOptKv(r4, "--wasm-min-pages", alGet(opts, "wasm-min-pages"))
 }
 

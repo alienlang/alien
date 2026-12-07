@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 223 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3299,7 +3299,9 @@ def xa_be_wasm_unsup_insts(insts, i, n, mc):
         ins = xa_air_v_inst_at(insts, i)
         op = str(xa_air_inst_op(ins))
         args = xa_air_inst_args(ins)
-        m = (("AIR-L op " + op) if (not al_truthy(xa_be_wasm_op_supported_p(op))) else ((op + " of a vector that is not 128 bits wide") if (al_truthy(xa_be_wasm_vop_p(op)) and
+        m = (("AIR-L op " + op) if (not al_truthy(xa_be_wasm_op_supported_p(op))) else (("SIMD op " + op + " under --wasm-no-simd") if (al_truthy(xa_be_wasm_vop_p(op)) and
+            (not al_equal(op, "v.zeroupper")) and
+            al_truthy(xa_be_wasm_o(mc, "no-simd"))) else ((op + " of a vector that is not 128 bits wide") if (al_truthy(xa_be_wasm_vop_p(op)) and
             al_truthy(xa_be_wasm_v_wide_p(op, args, xa_air_inst_dsts(ins)))) else ("native hardware I/O fence" if (al_equal(op, "l.fence") and al_truthy(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins)))) else (("native-only call.ext.raw " + str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "call.ext.raw") else ((
             lambda s:
                 (
@@ -3327,7 +3329,7 @@ def xa_be_wasm_unsup_insts(insts, i, n, mc):
             ("closure of " + xa_air_v_callee_name(args))
             if (xa_be_a64_clo_lbl(xa_air_v_callee_name(args), mc.get("flm-any")) is None)
             else None
-        ) if (al_equal(op, "h.clo.new") and (tail(args) is None)) else None))))))))
+        ) if (al_equal(op, "h.clo.new") and (tail(args) is None)) else None)))))))))
         if (not (m is None)):
             return m
         else:
@@ -3841,8 +3843,11 @@ def xa_be_wasm_emit_body(fn, fx, mc):
     a2 = (xa_obj_wasm_end(head(r)) if al_truthy(back) else head(r))
     return cons(xa_obj_wasm_unreachable(a2), tail(r))
 
-# Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.
-def xa_be_wasm_compile_fn(fn, dm, flm, rt_p, mc):
+# Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+# --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
+def xa_be_wasm_compile_fn(fn0, dm, flm, rt_p, mc):
+    ns = xa_be_wasm_o(mc, "no-simd")
+    fn = (xa_be_wasm_nosimd_fn(fn0) if al_truthy(ns) else fn0)
     nm = xa_air_fn_name(fn)
     pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), None)
     msg = xa_be_wasm_fn_unsup(fn, mc)
@@ -3850,8 +3855,172 @@ def xa_be_wasm_compile_fn(fn, dm, flm, rt_p, mc):
         raise RuntimeError(("unsupported on wasm32: " + msg + " in " + str(nm)))
     else:
         fx = xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc)
+        _ = (
+            raise_err(("unsupported on wasm32 with --wasm-no-simd: v128 value in " + str(nm)))
+            if (al_truthy(ns) and
+                (al_truthy(xa_air_v_in_list_p(123, pv)) or
+                    al_truthy(xa_air_v_in_list_p(123, fx.get("res"))) or
+                    al_truthy(xa_air_v_in_list_p(123, fx.get("ltypes")))))
+            else True
+        )
         r = xa_be_wasm_emit_body(fn, fx, mc)
         return cons([nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], tail(r))
+
+# Add one reference to each of names in the count map m.
+def xa_be_wasm_ns_bump(names, m):
+    if (names is None):
+        return m
+    else:
+        c = m.get(head(names))
+        return xa_be_wasm_ns_bump(tail(names), map_put(m, head(names), (1 if (c is None) else al_wrap((c + 1)))))
+
+# --wasm-no-simd use counts of a block's instructions, threading (all references, v.store value references, names
+# defined by 128-bit v.load).
+def xa_be_wasm_ns_count_insts(insts, i, n, c):
+    if (i >= n):
+        return c
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        d = head(xa_air_inst_dsts(ins))
+        v = (nth(3, args) if al_equal(op, "v.store") else None)
+        return xa_be_wasm_ns_count_insts(insts, al_wrap((i + 1)), n, [
+            xa_be_wasm_ns_bump(xa_be_wasm_ops_vars(args, None), nth(0, c)),
+            (
+                xa_be_wasm_ns_bump([nth(1, v)], nth(1, c))
+                if al_eq(xa_air_v_op_tag(v), sym("var"))
+                else nth(1, c)
+            ),
+            (
+                map_put(nth(2, c), xa_air_v_dst_name(d), True)
+                if (al_equal(op, "v.load") and al_truthy(xa_be_wasm_v128_ty_p(xa_air_v_dst_type(d))))
+                else nth(2, c)
+            )
+        ])
+
+# Use counts of all blocks, terminator operands included.
+def xa_be_wasm_ns_count(blks, i, n, c):
+    if (i >= n):
+        return c
+    else:
+        b = xa_air_v_blk_at(blks, i)
+        insts = xa_air_blk_insts(b)
+        c1 = xa_be_wasm_ns_count_insts(insts, 0, xa_air_v_ninsts(insts), c)
+        tm = xa_air_blk_term(b)
+        return xa_be_wasm_ns_count(blks, al_wrap((i + 1)), n, (
+            c1
+            if (tm is None)
+            else cons(xa_be_wasm_ns_bump(xa_be_wasm_ops_vars(xa_air_term_args(tm), None), head(c1)), tail(c1))
+        ))
+
+# Whether 128-bit value nm is scalarized: a v.load result whose every reference is a v.store value.
+def xa_be_wasm_ns_p(nm, c):
+    return (
+        (al_equal((nth(0, c)).get(nm), (nth(1, c)).get(nm)) if al_truthy((nth(2, c)).get(nm)) else None)
+        if (not (nm is None))
+        else None
+    )
+
+# Rewrite a scalarized v.load (v.store) into two i64 l.load (l.store) at off and off + 8, adding the offset in a
+# fresh i64 when it is not an immediate. Returns (insts-rev . valtbl).
+def xa_be_wasm_ns_split(ins, nm, bi, i, vt, acc):
+    args = xa_air_inst_args(ins)
+    ld = al_equal(str(xa_air_inst_op(ins)), "v.load")
+    off = nth(2, args)
+    imm = al_eq(xa_air_v_op_tag(off), sym("imm-i"))
+    tmp = (str(nm) + ("%o" + (str(bi) + ("_" + str(i)))))
+    off8 = ([sym("imm-i"), (nth(1, off) + 8)] if al_truthy(imm) else [sym("var"), tmp])
+    pre = (
+        acc
+        if al_truthy(imm)
+        else cons(xa_air_mk_inst([[tmp, "i64"]], "l.add", [off, [sym("imm-i"), 8]], None, None, None), acc)
+    )
+    lo = (str(nm) + "%lo")
+    hi = (str(nm) + "%hi")
+    ty = [sym("imm-type"), "i64"]
+    base = nth(1, args)
+    vt1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            xa_be_wasm_mput(hi, [hi, "i64", None], __th_3)
+                    )(xa_be_wasm_mput(lo, [lo, "i64", None], __th_2))
+            )(xa_be_wasm_mput(tmp, [tmp, "i64", None], __th_1))
+    )(vt)
+    return cons(
+        (
+            cons(
+                xa_air_mk_inst([[hi, "i64"]], "l.load", [ty, base, off8], None, None, None),
+                cons(xa_air_mk_inst([[lo, "i64"]], "l.load", [ty, base, off], None, None, None), pre)
+            )
+            if al_truthy(ld)
+            else cons(
+                xa_air_mk_inst(None, "l.store", [ty, base, off8, [sym("var"), hi]], None, None, None),
+                cons(xa_air_mk_inst(None, "l.store", [ty, base, off, [sym("var"), lo]], None, None, None), pre)
+            )
+        ),
+        vt1
+    )
+
+# Scalarize one block's instructions. Returns (insts-rev . valtbl).
+def xa_be_wasm_ns_insts(insts, i, n, bi, c, vt, acc):
+    if (i >= n):
+        return cons(acc, vt)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        v = nth(3, xa_air_inst_args(ins))
+        nm = (xa_air_v_dst_name(head(xa_air_inst_dsts(ins))) if al_equal(op, "v.load") else (nth(1, v) if (al_equal(op, "v.store") and al_eq(xa_air_v_op_tag(v), sym("var"))) else None))
+        r = (
+            xa_be_wasm_ns_split(ins, nm, bi, i, vt, acc)
+            if al_truthy(xa_be_wasm_ns_p(nm, c))
+            else cons(cons(ins, acc), vt)
+        )
+        return xa_be_wasm_ns_insts(insts, al_wrap((i + 1)), n, bi, c, tail(r), head(r))
+
+# Scalarize every block. Returns (blocks-rev . valtbl).
+def xa_be_wasm_ns_blks(blks, i, n, c, vt, acc):
+    if (i >= n):
+        return cons(acc, vt)
+    else:
+        b = xa_air_v_blk_at(blks, i)
+        insts = xa_air_blk_insts(b)
+        r = xa_be_wasm_ns_insts(insts, 0, xa_air_v_ninsts(insts), i, c, vt, None)
+        b1 = xa_air_mk_blk(
+            xa_air_blk_id(b),
+            xa_air_blk_name(b),
+            xa_air_blk_params(b),
+            xa_air_list_to_vec(reverse(head(r))),
+            xa_air_blk_term(b),
+            xa_air_blk_attrs(b)
+        )
+        return xa_be_wasm_ns_blks(blks, al_wrap((i + 1)), n, c, tail(r), cons(b1, acc))
+
+# --wasm-no-simd: lower the 128-bit copies of the runtime (a v.load feeding only v.stores, as in the GC's object
+# moves) to scalar i64 loads and stores; any other vector code is left for the fail-closed pre-scan.
+def xa_be_wasm_nosimd_fn(fn):
+    blks = xa_air_fn_blocks(fn)
+    nb = xa_air_v_nblks(blks)
+    c = xa_be_wasm_ns_count(blks, 0, nb, [{}, {}, {}])
+    if al_num_eq(al_len(nth(2, c)), 0):
+        return fn
+    else:
+        r = xa_be_wasm_ns_blks(blks, 0, nb, c, (lambda vt: ({} if (vt is None) else vt))(xa_air_fn_valtbl(fn)), None)
+        return xa_air_mk_fn(
+            xa_air_fn_name(fn),
+            xa_air_fn_params(fn),
+            xa_air_fn_rets(fn),
+            xa_air_fn_effects(fn),
+            xa_air_fn_caps(fn),
+            xa_air_list_to_vec(reverse(head(r))),
+            tail(r),
+            xa_air_fn_valord(fn),
+            xa_air_fn_blkidx(fn),
+            xa_air_fn_attrs(fn)
+        )
 
 # Compile a list of AIR functions, accumulating compiled records (reversed).
 def xa_be_wasm_compile_fns(fns, dm, flm, rt_p, mc, acc):
