@@ -1,8 +1,8 @@
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-web-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/alien-web-icon.svg">
-    <img src="assets/alien-web-icon.svg" alt="AlienWeb icon" width="44">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-web-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-web-banner-light.svg">
+    <img src="assets/alien-web-banner-light.svg" alt="AlienWeb: High-Performance Verified Web Stack" width="440">
   </picture>
 </p>
 

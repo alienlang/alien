@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-banner-light.svg">
+    <img src="assets/alien-os-banner-light.svg" alt="AlienOS: Three-Layer Capability Microkernel and SDK" width="440">
+  </picture>
+</p>
+
 # AlienOS App API & SDK: Capability-Injected Two-Tier Application Interface
 
 - **Status**: Approved v4.3 (v4.0 reached unanimous APPROVE across independent reviews; v4.1 folded in LOW clarifications; v4.2 recorded post-implementation adversarial hardening; v4.3 records subsequent normative hardening, including canonical bytewise `map-keys` snapshot pagination order, strict `AppSpec.roles` launch intersection, boolean `derive` + explicit `mask` validation, trusted `endpoint-response` `ok` boolean, and staged-transfer sequence reservation / ceiling quarantine)

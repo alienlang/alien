@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-ml-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-ml-banner-light.svg">
+    <img src="assets/alien-ml-banner-light.svg" alt="Alien-ML: Unified Verified Machine Learning Stack" width="440">
+  </picture>
+</p>
+
 # Machine Learning with Alien (`exp.ml`): Developer Guide
 
 Modern ML engineering splits one problem across four incompatible worlds: Python for model authoring, C++ for tensor runtimes and allocators, CUDA C++ or Triton for GPU kernels, and C++/NCCL for distributed training.
