@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 33 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -59,6 +59,96 @@ function xavPolJtblDump(fname: string, ngc: bigint, insts: readonly unknown[], j
 // local
 function xavPolDump(fname: string, ngc: bigint, insts: readonly unknown[]): readonly unknown[] {
   return [sym("xa-air-mir-dump"), "v1pol", null, null, [[fname, ngc, 80n, true, insts]]];
+}
+
+/** Pin representative public ACR labels and their argument counts for both MIR backends. */
+// local
+function xavPolAcrPublic(): readonly [string, bigint][] {
+  return [
+    cons("rt_acr_io_fd_flock", 2n),
+    cons("rt_acr_io_fd_fdatasync", 1n),
+    cons("rt_acr_io_fd_fsync_dir", 1n),
+    cons("rt_acr_udp_send_gso", 6n),
+    cons("rt_acr_udp_recv_gro", 3n),
+    cons("rt_acr_unix_read_line", 1n),
+    cons("rt_acr_recv_deadline", 1n),
+    cons("rt_acr_sys_time_ns", 0n)
+  ];
+}
+
+/** Cover the former wildcard families as well as other internal ACR namespaces. */
+// local
+function xavPolAcrInternal(): readonly string[] {
+  return [
+    "rt_acr_udp_cqe",
+    "rt_acr_udp_ring_dispose",
+    "rt_acr_udp_reclaim",
+    "rt_acr_udp_gro_split",
+    "rt_acr_io_fake",
+    "rt_acr_unix_fake",
+    "rt_acr_zc_cqe",
+    "rt_acr_upb_recycle_locked",
+    "rt_acr_dio_flock_wait",
+    "rt_acr_epoll_wait_fd"
+  ];
+}
+
+/** Initialize the fixture's declared argument registers. The direct table assertion below pins arity. */
+// local
+function xavPolAcrArgs(regs: readonly bigint[], n: bigint, acc: readonly unknown[]): readonly unknown[] {
+  if ((n === 0n)) {
+    return reverse(acc);
+  } else {
+    return xavPolAcrArgs(tail(regs), al_wrap((n - 1n)), cons([4n, head(regs), 0n], acc));
+  }
+}
+
+/** Build a framed x86-64 call fixture after a call that clobbers the argument registers. */
+// local
+function xavPolAcrCall(tgt: string, arity: bigint): readonly unknown[] {
+  return xavPolDump("xfn_acr_policy", 0n, append(
+    [[0n, "xfn_acr_policy"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_self"]],
+    append(
+      xavPolAcrArgs([7n, 6n, 2n, 1n, 8n, 9n], arity, null),
+      [[9n, tgt], [1n, 4n, 5n], [19n, 5n], [21n]]
+    )
+  ));
+}
+
+/** Check public call admission and assert the arity table separately. */
+// local
+function xavPolAcrPos(specs: readonly [string, bigint][], acc: readonly unknown[]): readonly unknown[] {
+  if ((specs === null)) {
+    return acc;
+  } else {
+    const spec = head(specs);
+    const tgt = spec[0];
+    const arity = spec[1];
+    if ((!(xavAmirRtArityAcr(tgt) === arity))) {
+      throw new Error(("wrong public ACR arity: " + tgt));
+    } else {
+      return xavPolAcrPos(tail(specs), cons([("acr-public-" + tgt), null, xavPolAcrCall(tgt, arity)], acc));
+    }
+  }
+}
+
+/** Reject every internal callee at the target policy, not due to malformed instructions. */
+// local
+function xavPolAcrNeg(targets: readonly string[], acc: readonly unknown[]): readonly unknown[] {
+  if ((targets === null)) {
+    return acc;
+  } else {
+    const tgt = head(targets);
+    return xavPolAcrNeg(tail(targets), cons(
+      [
+        ("acr-internal-" + tgt),
+        null,
+        xavPolAcrCall(tgt, 6n),
+        ("non-user-callable runtime routine: " + tgt)
+      ],
+      acc
+    ));
+  }
 }
 
 /** Positive Phase V1 policy fixtures: every case MUST pass Tier A (and those marked strict MUST pass Tier B too). */
@@ -3080,11 +3170,11 @@ function xavPolNegArityCases(): readonly unknown[] {
  */
 export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
   const rtB = xavMakeRtTablesOpts(true);
-  const poss = append(
+  const poss = xavPolAcrPos(xavPolAcrPublic(), append(
     xavPolPosCases(),
     append(xavPolPosV2Cases(), append(xavPolPosV3Cases(), xavPolPosArityCases()))
-  );
-  const negs = append(
+  ));
+  const negs = xavPolAcrNeg(xavPolAcrInternal(), append(
     xavPolNegJtblCases(),
     append(
       xavPolNegCallCases(),
@@ -3093,7 +3183,7 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
         append(xavPolNegV2PolicyCases(), append(xavPolNegV3Cases(), xavPolNegArityCases()))
       )
     )
-  );
+  ));
   const [oku, erru] = xavRunRslotsUbndUnitTests(rtA);
   if ((oku === null)) {
     return [null, 0n, 0n, erru];

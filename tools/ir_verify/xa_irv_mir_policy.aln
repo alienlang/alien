@@ -266,37 +266,9 @@
                (equal lbl "rt_w1d_strbuf_writable")))
       (else nil))))
 
-;; Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR: the exact audited
-;; node/recv/tcp names (excluding the internal raw-pointer TCP, node frame, mailbox, scheduler, slab, uring,
-;; reactor, ctx, tc and desc helpers such as rt_acr_tcp_read_core or rt_acr_recv_mbox_impl).
+;; Only names in the public ACR arity table are callable. Family prefixes are dispatch keys, not grants.
 (def- xav-amir-rt-acr-allow-p ((lbl str)) -> bool
-  (if (fx< (len lbl) 10)
-    nil
-    (case (at lbl 7)
-      (100 (equal lbl "rt_acr_demonitor"))
-      (101 (or (equal lbl "rt_acr_exit_signal") (equal lbl "rt_acr_epoll_wait_fd")))
-      (102 (or (equal lbl "rt_acr_future") (equal lbl "rt_acr_force")))
-      (105 (string-eq-at lbl 0 "rt_acr_io_"))
-      (108 (equal lbl "rt_acr_link"))
-      (109 (or (equal lbl "rt_acr_monitor") (equal lbl "rt_acr_monotonic_ns")))
-      (110 (or (equal lbl "rt_acr_node_connect") (equal lbl "rt_acr_node_listen")))
-      (112 (or (equal lbl "rt_acr_poll") (equal lbl "rt_acr_pid_alive") (equal lbl "rt_acr_pmap")
-               (equal lbl "rt_acr_pmap_vec") (equal lbl "rt_acr_pfold") (equal lbl "rt_acr_par_run")))
-      (114 (or (equal lbl "rt_acr_recv") (equal lbl "rt_acr_recv_timeout") (equal lbl "rt_acr_recv_mbox_raw")
-               (equal lbl "rt_acr_recv_f64_vec") (equal lbl "rt_acr_recv_i64_vec")))
-      (115 (or (equal lbl "rt_acr_spawn") (equal lbl "rt_acr_send")
-               (equal lbl "rt_acr_send_move") (equal lbl "rt_acr_self")))
-      (116 (or (equal lbl "rt_acr_trap_exit") (xav-amir-rt-acr-tcp-allow-p lbl)))
-      (117 (or (string-eq-at lbl 0 "rt_acr_udp_") (string-eq-at lbl 0 "rt_acr_unix_")
-               (equal lbl "rt_acr_unlink")))
-      (else nil))))
-
-;; Exact public ACR TCP entrypoints (IPv4 and IPv6) emitted by `src/xa_acr_pass.aln`.
-(def- xav-amir-rt-acr-tcp-allow-p ((lbl str)) -> bool
-  (or (equal lbl "rt_acr_tcp_accept") (equal lbl "rt_acr_tcp_close") (equal lbl "rt_acr_tcp_connect")
-      (equal lbl "rt_acr_tcp_listen") (equal lbl "rt_acr_tcp_listen_reuseport") (equal lbl "rt_acr_tcp_owner_cas")
-      (equal lbl "rt_acr_tcp_read") (equal lbl "rt_acr_tcp_sendfile") (equal lbl "rt_acr_tcp_write")
-      (equal lbl "rt_acr_tcp6_connect") (equal lbl "rt_acr_tcp6_listen") (equal lbl "rt_acr_tcp6_listen_reuseport")))
+  (fx>= (xav-amir-rt-arity-acr lbl) 0))
 
 ;; Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
 ;; src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
@@ -802,7 +774,8 @@
       (122 (if (equal nm "rt_ffi_zeroize") 2 -1))
       (else -1))))
 
-;; Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers.
+;; Public ACR entrypoints emitted by the ACR pass and their exact SysV GPR arities (`0..6`).
+;; Return -1 for everything else, including raw reactor, dirty worker, and UDP buffer helpers.
 (def- xav-amir-rt-arity-acr ((nm str)) -> i64
   (cond
     ((fx< (len nm) 9) -1)
@@ -813,10 +786,11 @@
             (equal nm "rt_acr_io_proc_wait") (equal nm "rt_acr_io_read_file")
             (equal nm "rt_acr_io_sys_lstat") (equal nm "rt_acr_io_sys_mkdir")
             (equal nm "rt_acr_io_sys_readdir") (equal nm "rt_acr_io_sys_readlink")
-            (equal nm "rt_acr_io_sys_stat") (equal nm "rt_acr_io_sys_unlink")) 1)
+            (equal nm "rt_acr_io_sys_stat") (equal nm "rt_acr_io_sys_unlink")
+            (equal nm "rt_acr_io_fd_fdatasync") (equal nm "rt_acr_io_fd_fsync_dir")) 1)
        ((or (equal nm "rt_acr_io_append_file") (equal nm "rt_acr_io_proc_write")
             (equal nm "rt_acr_io_sys_exec") (equal nm "rt_acr_io_sys_rename")
-            (equal nm "rt_acr_io_write_file")) 2)
+            (equal nm "rt_acr_io_write_file") (equal nm "rt_acr_io_fd_flock")) 2)
        ((or (equal nm "rt_acr_io_bytes_write_file") (equal nm "rt_acr_io_shm_ring_call")) 3)
        (t -1)))
     ((string-eq-at nm 7 "tcp")
@@ -835,7 +809,7 @@
        ((equal nm "rt_acr_udp_close") 1)
        ((or (equal nm "rt_acr_udp_bind") (equal nm "rt_acr_udp_set_gro")) 2)
        ((or (equal nm "rt_acr_udp_recv_from") (equal nm "rt_acr_udp_recv_gro")) 3)
-       ((or (equal nm "rt_acr_udp_recv_batch") (equal nm "rt_acr_udp_gro_split")) 4)
+       ((equal nm "rt_acr_udp_recv_batch") 4)
        ((or (equal nm "rt_acr_udp_send_batch") (equal nm "rt_acr_udp_send_to")) 5)
        ((equal nm "rt_acr_udp_send_gso") 6)
        (t -1)))
@@ -847,8 +821,10 @@
        ((equal nm "rt_acr_unix_write") 2)
        ((or (equal nm "rt_acr_unix_read_line_bounded") (equal nm "rt_acr_unix_write_bounded")) 3)
        (t -1)))
-    ((or (equal nm "rt_acr_poll") (equal nm "rt_acr_recv") (equal nm "rt_acr_self")) 0)
+    ((or (equal nm "rt_acr_poll") (equal nm "rt_acr_recv") (equal nm "rt_acr_self")
+         (equal nm "rt_acr_sys_time_ns")) 0)
     ((or (equal nm "rt_acr_demonitor") (equal nm "rt_acr_force") (equal nm "rt_acr_future")
+         (equal nm "rt_acr_recv_deadline")
          (equal nm "rt_acr_link") (equal nm "rt_acr_monitor") (equal nm "rt_acr_monotonic_ns")
          (equal nm "rt_acr_par_run") (equal nm "rt_acr_pid_alive") (equal nm "rt_acr_recv_f64_vec")
          (equal nm "rt_acr_recv_i64_vec") (equal nm "rt_acr_recv_mbox_raw")
@@ -856,7 +832,7 @@
     ((or (equal nm "rt_acr_exit_signal") (equal nm "rt_acr_node_listen") (equal nm "rt_acr_pmap")
          (equal nm "rt_acr_pmap_vec") (equal nm "rt_acr_send") (equal nm "rt_acr_send_move")
          (equal nm "rt_acr_spawn")) 2)
-    ((or (equal nm "rt_acr_epoll_wait_fd") (equal nm "rt_acr_node_connect")) 3)
+    ((equal nm "rt_acr_node_connect") 3)
     ((equal nm "rt_acr_pfold") 4)
     (t -1)))
 

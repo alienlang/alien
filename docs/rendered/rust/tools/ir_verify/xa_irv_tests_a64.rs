@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 36 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 39 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -47,6 +47,52 @@ fn xav_a64_jtbl_dump(fname: String, insts: Vec<Val>, jtbls: Vec<Val>) -> Vec<Val
         None,
         vec![vec![fname, 0, 32, true, insts, jtbls]]
     ]
+}
+
+/// Drive the shared ACR policy through the AArch64 verifier's direct call path.
+// local
+fn xav_a64_acr_call(tgt: String) -> Vec<Val> {
+    xav_a64_dump("xfn_a64_acr_policy", append(
+        vec![
+            vec![sym("lbl"), "xfn_a64_acr_policy"],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31]
+        ],
+        cons(
+            vec![sym("bl"), tgt],
+            vec![vec![sym("mov-rr"), 31, 29], vec![sym("ldp-post"), 29, 30, 31, 2], vec![sym("ret")]]
+        )
+    ))
+}
+
+/// Check AArch64 label admission only. The shared policy test asserts the arity table separately.
+// local
+fn xav_a64_acr_pos(specs: Vec<(String, i64)>, acc: Vec<Val>) -> Vec<Val> {
+    if specs.is_none() {
+        acc
+    } else {
+        let tgt = head(head(specs));
+        xav_a64_acr_pos(tail(specs), cons(vec![concat("a64-acr-public-", tgt), None, xav_a64_acr_call(tgt)], acc))
+    }
+}
+
+/// Check that AArch64 cannot call the same internal labels rejected on x86-64.
+// local
+fn xav_a64_acr_neg(targets: Vec<String>, acc: Vec<Val>) -> Vec<Val> {
+    if targets.is_none() {
+        acc
+    } else {
+        let tgt = head(targets);
+        xav_a64_acr_neg(tail(targets), cons(
+            vec![
+                concat("a64-acr-internal-", tgt),
+                None,
+                xav_a64_acr_call(tgt),
+                concat("non-user-callable runtime routine: ", tgt)
+            ],
+            acc
+        ))
+    }
 }
 
 /// Positive AArch64 MIR fixtures `(name strict-also-p dump)`.
@@ -4628,7 +4674,7 @@ fn xav_a64_run_ct_simd_loop(cases: Vec<Val>, rt_a: Vec<Val>, cnt: i64) -> (bool,
 // !caps: (!fs !exec !try)
 pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: Val) -> Vec<Val> {
     let rt_b = xav_make_rt_tables_opts(true);
-    let negs = append(
+    let negs = xav_a64_acr_neg(xav_pol_acr_internal(), append(
         xav_a64_neg_priv_cases(),
         append(
             xav_a64_neg_frame_cases(),
@@ -4667,11 +4713,11 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                 )
             )
         )
-    );
-    let poss = append(
+    ));
+    let poss = xav_a64_acr_pos(xav_pol_acr_public(), append(
         xav_a64_pos_cases(),
         append(xav_a64_b4_pos_cases(), append(xav_a64_w6_pos_cases(), xav_a64_w7_fuel_pos_cases()))
-    );
+    ));
     let (okp, np, errp) = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0);
     if okp.is_none() {
         vec![None, 0, np, None, errp]

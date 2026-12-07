@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -27,6 +27,96 @@ fn xav_pol_jtbl_dump(fname: String, ngc: i64, insts: Vec<Val>, jtbls: Vec<Val>) 
 // local
 fn xav_pol_dump(fname: String, ngc: i64, insts: Vec<Val>) -> Vec<Val> {
     vec![sym("xa-air-mir-dump"), "v1pol", None, None, vec![vec![fname, ngc, 80, true, insts]]]
+}
+
+/// Pin representative public ACR labels and their argument counts for both MIR backends.
+// local
+fn xav_pol_acr_public() -> Vec<(String, i64)> {
+    vec![
+        cons("rt_acr_io_fd_flock", 2),
+        cons("rt_acr_io_fd_fdatasync", 1),
+        cons("rt_acr_io_fd_fsync_dir", 1),
+        cons("rt_acr_udp_send_gso", 6),
+        cons("rt_acr_udp_recv_gro", 3),
+        cons("rt_acr_unix_read_line", 1),
+        cons("rt_acr_recv_deadline", 1),
+        cons("rt_acr_sys_time_ns", 0)
+    ]
+}
+
+/// Cover the former wildcard families as well as other internal ACR namespaces.
+// local
+fn xav_pol_acr_internal() -> Vec<String> {
+    vec![
+        "rt_acr_udp_cqe",
+        "rt_acr_udp_ring_dispose",
+        "rt_acr_udp_reclaim",
+        "rt_acr_udp_gro_split",
+        "rt_acr_io_fake",
+        "rt_acr_unix_fake",
+        "rt_acr_zc_cqe",
+        "rt_acr_upb_recycle_locked",
+        "rt_acr_dio_flock_wait",
+        "rt_acr_epoll_wait_fd"
+    ]
+}
+
+/// Initialize the fixture's declared argument registers. The direct table assertion below pins arity.
+// local
+fn xav_pol_acr_args(regs: Vec<i64>, n: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (n == 0) {
+        reverse(acc)
+    } else {
+        xav_pol_acr_args(tail(regs), al_wrap((n - 1)), cons(vec![4, head(regs), 0], acc))
+    }
+}
+
+/// Build a framed x86-64 call fixture after a call that clobbers the argument registers.
+// local
+fn xav_pol_acr_call(tgt: String, arity: i64) -> Vec<Val> {
+    xav_pol_dump("xfn_acr_policy", 0, append(
+        vec![vec![0, "xfn_acr_policy"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![9, "rt_acr_self"]],
+        append(
+            xav_pol_acr_args(vec![7, 6, 2, 1, 8, 9], arity, None),
+            vec![vec![9, tgt], vec![1, 4, 5], vec![19, 5], vec![21]]
+        )
+    ))
+}
+
+/// Check public call admission and assert the arity table separately.
+// local
+fn xav_pol_acr_pos(specs: Vec<(String, i64)>, acc: Vec<Val>) -> Vec<Val> {
+    if specs.is_none() {
+        acc
+    } else {
+        let spec = head(specs);
+        let tgt = head(spec);
+        let arity = tail(spec);
+        if (!(xav_amir_rt_arity_acr(tgt) == arity)) {
+            panic!("{}", concat("wrong public ACR arity: ", tgt));
+        } else {
+            xav_pol_acr_pos(tail(specs), cons(vec![concat("acr-public-", tgt), None, xav_pol_acr_call(tgt, arity)], acc))
+        }
+    }
+}
+
+/// Reject every internal callee at the target policy, not due to malformed instructions.
+// local
+fn xav_pol_acr_neg(targets: Vec<String>, acc: Vec<Val>) -> Vec<Val> {
+    if targets.is_none() {
+        acc
+    } else {
+        let tgt = head(targets);
+        xav_pol_acr_neg(tail(targets), cons(
+            vec![
+                concat("acr-internal-", tgt),
+                None,
+                xav_pol_acr_call(tgt, 6),
+                concat("non-user-callable runtime routine: ", tgt)
+            ],
+            acc
+        ))
+    }
 }
 
 /// Positive Phase V1 policy fixtures: every case MUST pass Tier A (and those marked strict MUST pass Tier B too).
@@ -3116,11 +3206,11 @@ fn xav_pol_neg_arity_cases() -> Vec<Val> {
 /// the 160-seed adversarial fuzzer).
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
     let rt_b = xav_make_rt_tables_opts(true);
-    let poss = append(
+    let poss = xav_pol_acr_pos(xav_pol_acr_public(), append(
         xav_pol_pos_cases(),
         append(xav_pol_pos_v2_cases(), append(xav_pol_pos_v3_cases(), xav_pol_pos_arity_cases()))
-    );
-    let negs = append(
+    ));
+    let negs = xav_pol_acr_neg(xav_pol_acr_internal(), append(
         xav_pol_neg_jtbl_cases(),
         append(
             xav_pol_neg_call_cases(),
@@ -3129,7 +3219,7 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                 append(xav_pol_neg_v2_policy_cases(), append(xav_pol_neg_v3_cases(), xav_pol_neg_arity_cases()))
             )
         )
-    );
+    ));
     let (oku, erru) = xav_run_rslots_ubnd_unit_tests(rt_a);
     if oku.is_none() {
         (None, 0, 0, erru)
