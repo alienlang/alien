@@ -743,7 +743,12 @@ function xalT12NestedLenvarP(ty: unknown, topP: boolean, tparams: unknown): bool
     return null;
   } else if ((!al_truthy(xalProperListP(ty)))) {
     return null;
-  } else if (((!al_truthy(topP)) && (!(xalT12TypeLenvar(ty, tparams) === null)))) {
+  } else if (((!al_truthy(topP)) &&
+    ((!(xalT12TypeLenvar(ty, tparams) === null)) ||
+      al_truthy((() => {
+        const p = xalT12VecTypeParts(ty);
+        return ((!(p === null)) ? xalT21cLinShapeP(tail(p)) : null);
+      })())))) {
     return true;
   } else {
     return xalT12NestedLenvarList(tail(ty), tparams);
@@ -1657,7 +1662,12 @@ function xalT12RwDefun(f: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: un
       const info = tail(pinfo);
       const names = al_at(info, 0n);
       const types = al_at(info, 1n);
-      const shapeMsg = xalT12CheckLenShapes(types, (al_truthy(hasret) ? rawret : null), tparams);
+      const hasCmp = xalT21cSigHasCompoundP(types, (al_truthy(hasret) ? rawret : null));
+      const shapeMsg = (
+        al_truthy(hasCmp)
+          ? null
+          : xalT12CheckLenShapes(types, (al_truthy(hasret) ? rawret : null), tparams)
+      );
       if ((!(shapeMsg === null))) {
         return xalT12Err(shapeMsg);
       } else {
@@ -1670,7 +1680,17 @@ function xalT12RwDefun(f: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: un
 /** Second half of the function rewrite: fact generation, body audits and reassembly. */
 // local
 function xalT12RwDefunIn(f: unknown, hr: unknown, praw: unknown, tparams: unknown, hasret: boolean, rawret: unknown, hascap: boolean, rawcap: unknown, bforms: unknown, names: unknown, types: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: unknown, srefs: ReadonlyMap<unknown, unknown>, crefs: ReadonlyMap<unknown, unknown>, decls: ReadonlyMap<unknown, boolean>, lvsigs: ReadonlyMap<unknown, unknown>): [boolean, unknown] {
-  const lvr = xalT12LenvarLoop(tparams, names, types, (al_truthy(hasret) ? rawret : null), tparams, null, null);
+  const lvr = (
+    al_truthy(xalT21cSigHasCompoundP(types, (al_truthy(hasret) ? rawret : null)))
+      ? xalT21cVlenSigFacts(
+        names,
+        types,
+        (al_truthy(hasret) ? rawret : null),
+        tparams,
+        al_str(al_at(hr, 0n))
+      )
+      : xalT12LenvarLoop(tparams, names, types, (al_truthy(hasret) ? rawret : null), tparams, null, null)
+  );
   const pr = xalT12RwParams(praw, amap, tmap, srefs, null, null);
   const rr = xalT12RwRet((al_truthy(hasret) ? rawret : null), amap, tmap, srefs);
   if ((lvr[0] === null)) {

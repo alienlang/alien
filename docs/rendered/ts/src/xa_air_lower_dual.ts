@@ -469,7 +469,7 @@ export function xaAirLDualWrapper(d: unknown, cmod: unknown): unknown {
   const body = (
     (sgi === null)
       ? call
-      : xaAirLCwRewrapBody([call, nth(1n, sgi), nth(2n, sgi), nth(3n, sgi)], null, cmod)
+      : xaAirLCwRewrapBody([call, nth(1n, sgi), nth(2n, sgi), nth(3n, sgi), nth(4n, sgi)], null, cmod)
   );
   return xaDwsDefKeep(
     d,

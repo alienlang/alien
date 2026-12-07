@@ -1011,6 +1011,8 @@ def xal_builtin_unary(op):
         return "aLength"
     elif al_equal(__xar_case_k, sym("vec-len")):
         return "aVecLen"
+    elif al_equal(__xar_case_k, sym("vec-tail")):
+        return "aVecTail"
     elif al_equal(__xar_case_k, sym("map-len")):
         return "aMapLen"
     elif al_equal(__xar_case_k, sym("len")):
@@ -1135,6 +1137,14 @@ def xal_builtin_binary(op):
         return "aCharCodeAt"
     elif al_equal(__xar_case_k, sym("vec-ref")):
         return "aVecRef"
+    elif al_equal(__xar_case_k, sym("vec-append")):
+        return "aVecAppend"
+    elif al_equal(__xar_case_k, sym("vec-push")):
+        return "aVecPush"
+    elif al_equal(__xar_case_k, sym("vec-take")):
+        return "aVecTake"
+    elif al_equal(__xar_case_k, sym("vec-drop")):
+        return "aVecDrop"
     elif al_equal(__xar_case_k, sym("at")):
         return "aAt"
     elif al_equal(__xar_case_k, sym("nth")):
@@ -1183,6 +1193,8 @@ def xal_builtin_ternary(op):
         return "aMapGetOr"
     elif al_equal(__xar_case_k, sym("vec-get-or")):
         return "aVecGetOr"
+    elif al_equal(__xar_case_k, sym("vec-sub")):
+        return "aVecSub"
     elif al_equal(__xar_case_k, sym("f32-vec-set")):
         return "aF32VecSet"
     elif al_equal(__xar_case_k, sym("i32-vec-set")):
@@ -1820,28 +1832,29 @@ def xal_type_kind_in(ty, tp_env, smap, dmap, allow_aval):
             return [sym("list"), (sym("aval") if (ik is None) else ik)]
         elif (al_equal(hs, "i64-vec") and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             return sym("i64vec")
         elif (al_equal(hs, "f64-vec") and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             return sym("f64vec")
         elif (al_equal(hs, "f32-vec") and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             return sym("f32vec")
         elif (al_equal(hs, "i32-vec") and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             return sym("i32vec")
         elif (al_equal(hs, "u8-vec") and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             return sym("u8vec")
         elif ((allow_aval is None) and
             al_equal(hs, "vec") and
             al_num_eq(tlen, 2) and
-            al_truthy(xal_t12_len_sym_p(head(tail(targs))))):
+            (al_truthy(xal_t12_len_sym_p(head(tail(targs)))) or
+                al_truthy(xal_t21c_lin_shape_p(head(tail(targs)))))):
             return sym("bvec")
         elif ((allow_aval is None) and al_equal(hs, "?") and al_num_eq(tlen, 1)):
             ik = xal_type_kind_in(head(targs), tp_env, smap, dmap, None)
@@ -2089,14 +2102,14 @@ def xal_type_to_lean_inner(ty, tpset, smap, dmap, top_p):
                 return ("(" + inner + ")")
         elif ((al_equal(hs, "i64-vec") or al_equal(hs, "i32-vec") or al_equal(hs, "u8-vec")) and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             if al_truthy(top_p):
                 return "List Int"
             else:
                 return "(List Int)"
         elif ((al_equal(hs, "f32-vec") or al_equal(hs, "f64-vec")) and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             if al_truthy(top_p):
                 return "List Float"
             else:
@@ -2180,11 +2193,11 @@ def xal_type_decidable_eq_memo(ty, tpset, smap, dmap, depth, memo):
             return xal_type_decidable_eq_memo(head(targs), tpset, smap, dmap, al_wrap((depth - 1)), memo)
         elif ((al_equal(hs, "f32-vec") or al_equal(hs, "f64-vec")) and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             return (None, memo)
         elif ((al_equal(hs, "i64-vec") or al_equal(hs, "i32-vec") or al_equal(hs, "u8-vec")) and
             al_num_eq(tlen, 1) and
-            ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
+            al_truthy(xal_t21c_len_slot_k_p(head(targs)))):
             return (True, memo)
         elif ((al_equal(hs, "vec") and (al_num_eq(tlen, 1) or al_num_eq(tlen, 2))) or
             ((al_equal(hs, "pvec") or al_equal(hs, "?") or al_equal(hs, "pid")) and al_num_eq(tlen, 1)) or
@@ -3142,6 +3155,8 @@ def xal_vec_known_len_range(vexpr, vt):
                 ml = (head(ra) if (head(ra) >= head(rb)) else head(rb))
                 ex = (tail(ra) if (not (tail(ra) is None)) else tail(rb))
                 return cons(ml, ex)
+            elif al_truthy(xal_t21c_vecx_op_p(hd)):
+                return xal_t21c_vec_known_len_range(hd, tail(vexpr), vt)
             elif (symbolp(hd) and (hd in xal_vt_get_map_k(vt, 14))):
                 ent = (xal_vt_get_map_k(vt, 14)).get(hd)
                 fn_len = head(ent)

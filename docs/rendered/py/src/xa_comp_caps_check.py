@@ -1,5 +1,9 @@
-# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
 # effects: pmap=2
+def al_vec_push(v, x):
+    if not isinstance(v, list): raise TypeError("vec-push: expected vector")
+    if len(v) >= 33554432: raise IndexError("vector size limit exceeded")
+    return [*v, x]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -616,6 +620,26 @@ def xa_uq_consume_any(val, env, dead, fn):
     else:
         return cons(val, dead)
 
+# True when `base` is one of the six vector container bases produced by the family-polymorphic `vec-*` builtins.
+def xa_uq_vecx_base_p(base):
+    return xa_str_in(base, "vec", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+
+# Exact vector family base of a polymorphic `vec-*` call's first argument when it is a `!T`/`&T` variable, else `"!vecx"`.
+def xa_uq_vecx_res_base(args, env):
+    if (pairp(args) and symbolp(head(args))):
+        hit = xa_avl_get(str(head(args)), xa_uq_env_vars(env))
+        if (hit is None):
+            return "!vecx"
+        else:
+            slot = nth(0, tail(hit))
+            b = (slot if stringp(slot) else (nth(1, slot) if al_truthy(xa_bor_slot_p(slot)) else None))
+            if (stringp(b) and al_truthy(xa_uq_vecx_base_p(b))):
+                return b
+            else:
+                return "!vecx"
+    else:
+        return "!vecx"
+
 # Requires a value to be an unconsumed unique handle matching `want` (or `"!any"`), consuming `'uvar` and
 # verifying container base type.
 def xa_uq_consume_to_uniq(val, want, msg, env, dead):
@@ -638,6 +662,8 @@ def xa_uq_consume_to_uniq(val, want, msg, env, dead):
         ubase = nth(1, val)
         if (al_equal(want, "!any") or al_equal(ubase, want)):
             return cons(val, dead)
+        elif (al_equal(ubase, "!vecx") and al_truthy(xa_uq_vecx_base_p(want))):
+            return cons([sym("ufresh"), want], dead)
         else:
             raise RuntimeError((msg + (" (expected !" + (want + (", got !" + (ubase + ")"))))))
     else:
@@ -654,12 +680,17 @@ def xa_uq_join_vals(v1, v2):
         return v2
     elif al_eq(v2, sym("err")):
         return v1
-    elif (pairp(v1) and
-        pairp(v2) and
-        al_eq(head(v1), sym("ufresh")) and
-        al_eq(head(v2), sym("ufresh")) and
-        al_equal(nth(1, v1), nth(1, v2))):
-        return v1
+    elif (pairp(v1) and pairp(v2) and al_eq(head(v1), sym("ufresh")) and al_eq(head(v2), sym("ufresh"))):
+        b1 = nth(1, v1)
+        b2 = nth(1, v2)
+        if al_equal(b1, b2):
+            return v1
+        elif (al_equal(b1, "!vecx") and al_truthy(xa_uq_vecx_base_p(b2))):
+            return v2
+        elif (al_equal(b2, "!vecx") and al_truthy(xa_uq_vecx_base_p(b1))):
+            return v1
+        else:
+            return sym("shared")
     else:
         return sym("shared")
 
@@ -761,23 +792,37 @@ def xa_uq_fresh_prod_type(hn, argc):
         (al_equal(argc, 2) and
             al_truthy(xa_str_in(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))):
         return "u8-vec"
+    elif ((al_equal(argc, 2) and
+            al_truthy(xa_str_in(hn, "vec-append", "vec-push", "vec-take", "vec-drop"))) or
+        (al_equal(argc, 3) and al_equal(hn, "vec-sub")) or
+        (al_equal(argc, 1) and al_equal(hn, "vec-tail"))):
+        return "!vecx"
     else:
         return None
 
-# Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only.
+# Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only.
 def xa_uq_fresh_ro_p(hn, argc):
-    return (
-        xa_str_in(
-            hn,
-            "f64-vec-add",
-            "f64-vec-mul",
-            "f64-vec-scale",
-            "f32-vec-add",
-            "f32-vec-scale",
-            "i32-vec-add"
+    return al_or(
+        (
+            xa_str_in(
+                hn,
+                "f64-vec-add",
+                "f64-vec-mul",
+                "f64-vec-scale",
+                "f32-vec-add",
+                "f32-vec-scale",
+                "i32-vec-add",
+                "vec-append",
+                "vec-take",
+                "vec-drop"
+            )
+            if al_equal(argc, 2)
+            else None
+        ),
+        lambda: (
+            (al_equal(argc, 3) and al_equal(hn, "vec-sub")) or
+            (al_equal(argc, 1) and al_equal(hn, "vec-tail"))
         )
-        if al_equal(argc, 2)
-        else None
     )
 
 # Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
@@ -1260,6 +1305,16 @@ def xa_uq_eval_ro_args(args, env, dead, uid, kstk, state):
     bs = xa_uq_collect_ro_borrows(args, env, None)
     return xa_uq_eval_ro_args_loop(args, env, dead, uid, (kstk if (bs is None) else cons([sym("chk-borrows"), bs], kstk)), state)
 
+# Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
+# position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+def xa_uq_eval_vec_push(bhn, args, env, dead, uid, kstk, state):
+    ro_arg = [nth(0, args)]
+    bs = xa_uq_collect_ro_borrows(ro_arg, env, None)
+    rbase = xa_uq_vecx_res_base(args, env)
+    k1 = cons([sym("ret-fresh"), rbase], kstk)
+    k2 = (k1 if (bs is None) else cons([sym("chk-borrows"), bs], k1))
+    return xa_uq_eval_ro_args_loop(ro_arg, env, dead, uid, cons([sym("call-arg"), None, [nth(1, args)], 1, None, bhn, env], k2), state)
+
 # Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
 # read-only borrows, updaters, and fresh constructors.
 def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
@@ -1315,6 +1370,8 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                         return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-err")], kstk), state)
                     elif (al_equal(argc, 2) and al_equal(bhn, "vec-make")):
                         return xa_uq_eval_fn_args([head(args)], 0, None, bhn, env, dead, uid, cons([sym("vmk-init"), nth(1, args), env], kstk), state)
+                    elif (al_equal(argc, 2) and al_equal(bhn, "vec-push")):
+                        return xa_uq_eval_vec_push(bhn, args, env, dead, uid, kstk, state)
                     elif al_truthy(xa_uq_apply_vec_p(bhn, args, env, state)):
                         return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state)
                     elif ((al_equal(argc, 1) and al_truthy(xa_uq_ro_1arg_p(bhn))) or
@@ -1334,10 +1391,11 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                         else:
                             fprod = xa_uq_fresh_prod_type(bhn, argc)
                             if (not (fprod is None)):
+                                rbase = (xa_uq_vecx_res_base(args, env) if al_equal(fprod, "!vecx") else fprod)
                                 if al_truthy(xa_uq_fresh_ro_p(bhn, argc)):
-                                    return xa_uq_eval_ro_args(args, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state)
+                                    return xa_uq_eval_ro_args(args, env, dead, uid, cons([sym("ret-fresh"), rbase], kstk), state)
                                 else:
-                                    return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state)
+                                    return xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons([sym("ret-fresh"), rbase], kstk), state)
                             else:
                                 _qchk = (
                                     xa_uq_chk_quote_fn(head(args), env, state)

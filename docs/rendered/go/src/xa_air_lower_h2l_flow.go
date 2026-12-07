@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
@@ -3915,14 +3916,11 @@ func xaAirH2lBceMinlen(r any, ml any) any {
 	}
 }
 
-// Record `i < len r`.
+// Record `i < len r` and propagate through dominating H2L-local ` lin:` length relations.
 func xaAirH2lBceAddUb(i any, r any, ml any) any {
 	cur := xaSbGetVal(alCat("B|", i), ml)
-	if alTruthy(xaAirH2lBceMemP(r, cur)) {
-		return ml
-	} else {
-		return xaSbPut(alCat("B|", i), alCons(r, cur), ml)
-	}
+	ml1 := func() any { if alTruthy(xaAirH2lBceMemP(r, cur)) { return ml }; return xaSbPut(alCat("B|", i), alCons(r, cur), ml) }()
+	return xaAirLinUbClosure(i, r, ml1)
 }
 
 // Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
@@ -4025,54 +4023,56 @@ func xaAirH2lBceIdxLen(i any, rel any, truth any, r any, ml any) any {
 	}
 }
 
-// Relational facts of branch condition `c-op` taking value `truth`: an equality of two length reads merges their
-// classes, a length read against an index bounds the index, and a constant against an index bounds it from either side.
-// `lenof` maps each length-read result to `(root . kind)`.
+// Relational facts of branch condition `c-op` taking value `truth`: compound exact linear relations, equality of
+// two length reads, length read against index, and constant against index. `lenof` maps length reads to `(root . kind)`.
 func xaAirH2lBceCondFact(cOp any, truth any, subst any, valtbl any, blocks any, lenof any, ml any) any {
 	ins := func() any { if alEq(xaAirVOpTag(cOp), alSym("var")) { return xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks) }; return nil }()
 	if (ins == nil) {
 		return ml
 	} else {
-		rel := xaAirH2lVsRel(alStr(xaAirInstOp(ins)))
+		op := alStr(xaAirInstOp(ins))
+		rel := xaAirH2lVsRel(op)
 		args := xaAirInstArgs(ins)
 		if ((rel == nil) || (!(xaListLen(args) == 2))) {
 			return ml
 		} else {
-			return xaAirH2lBceCmpFact(rel, truth, nth(0, args), nth(1, args), subst, valtbl, blocks, lenof, ml)
+			return xaAirH2lBceCmpFact(op, rel, truth, nth(0, args), nth(1, args), subst, valtbl, blocks, lenof, ml)
 		}
 	}
 }
 
 // Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`.
-func xaAirH2lBceCmpFact(rel any, truth any, a any, b any, subst any, valtbl any, blocks any, lenof any, ml any) any {
+func xaAirH2lBceCmpFact(op any, rel any, truth any, a any, b any, subst any, valtbl any, blocks any, lenof any, ml any) any {
 	la := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(a), lenof) }; return nil }()
 	lb := func() any { if alEq(xaAirVOpTag(b), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(b), lenof) }; return nil }()
 	ka := func() any { if (la == nil) { return xaAirH2lBceConst(a, valtbl, blocks) }; return nil }()
 	kb := func() any { if (lb == nil) { return xaAirH2lBceConst(b, valtbl, blocks) }; return nil }()
+	lp := xaAirLinCmpPair(op, a, b, la, lb, ka, kb, subst, valtbl, blocks, lenof)
+	ml1 := func() any { if (lp == nil) { return ml }; return xaAirLinCmpFact(op, rel, truth, alHead(lp), alTail(lp), ml) }()
 	if ((!(la == nil)) && (!(lb == nil))) {
 		if (alTruthy(truth) && alEq(rel, alSym("eq"))) {
-			return xaAirH2lBceEqlen(alHead(la), alHead(lb), ml)
+			return xaAirH2lBceEqlen(alHead(la), alHead(lb), ml1)
 		} else {
-			return ml
+			return ml1
 		}
 	} else if (!(la == nil)) {
 		if (kb == nil) {
-			return xaAirH2lBceIdxLen(xaAirH2lVsRoot(b, subst), xaAirH2lVsFlip(rel), truth, alHead(la), ml)
+			return xaAirH2lBceIdxLen(xaAirH2lVsRoot(b, subst), xaAirH2lVsFlip(rel), truth, alHead(la), ml1)
 		} else {
-			return ml
+			return ml1
 		}
 	} else if (!(lb == nil)) {
 		if (ka == nil) {
-			return xaAirH2lBceIdxLen(xaAirH2lVsRoot(a, subst), rel, truth, alHead(lb), ml)
+			return xaAirH2lBceIdxLen(xaAirH2lVsRoot(a, subst), rel, truth, alHead(lb), ml1)
 		} else {
-			return ml
+			return ml1
 		}
 	} else if ((ka == nil) && (!(kb == nil))) {
-		return xaAirH2lBceIdxConst(xaAirH2lVsRoot(a, subst), rel, truth, kb, ml)
+		return xaAirH2lBceIdxConst(xaAirH2lVsRoot(a, subst), rel, truth, kb, ml1)
 	} else if ((kb == nil) && (!(ka == nil))) {
-		return xaAirH2lBceIdxConst(xaAirH2lVsRoot(b, subst), xaAirH2lVsFlip(rel), truth, ka, ml)
+		return xaAirH2lBceIdxConst(xaAirH2lVsRoot(b, subst), xaAirH2lVsFlip(rel), truth, ka, ml1)
 	} else {
-		return ml
+		return ml1
 	}
 }
 
@@ -4138,21 +4138,40 @@ func xaAirH2lBceVarReadOps(vOp any, iOp any, subst any, valtbl any, blocks any) 
 }
 
 // True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
-// class or below a constant that the class's proven minimum length reaches.
+// class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
 func xaAirH2lBceInbP(r any, i any, ml any) any {
 	return alAnd(
 		(!(xaSbGetVal(alCat("Z|", i), ml) == nil)),
 		func() any {
-			return alOr(
-				xaAirH2lBceAnyMemP(xaSbGetVal(alCat("B|", i), ml), xaAirH2lBceClass(r, ml)),
-				func() any {
-					return func() any {
-						k := xaSbGetVal(alCat("K|", i), ml)
-						m := xaAirH2lBceMinlen(r, ml)
-						return (numberp(k) && numberp(m) && (k <= m))
-					}()
-				},
-			)
+			return func() any {
+				bi := xaSbGetVal(alCat("B|", i), ml)
+				cls := xaAirH2lBceClass(r, ml)
+				return alOr(
+					xaAirH2lBceAnyMemP(bi, cls),
+					func() any {
+						return alOr(
+							alAnd(
+								pairp(bi),
+								func() any {
+									return alAnd(
+										(!(xaSbGetVal(alCat(" lin?|", r), ml) == nil)),
+										func() any {
+											return xaAirLinBfs(bi, nil, cls, ml, map[any]any{}, 32)
+										},
+									)
+								},
+							),
+							func() any {
+								return func() any {
+									k := xaSbGetVal(alCat("K|", i), ml)
+									m := xaAirH2lBceMinlen(r, ml)
+									return (numberp(k) && numberp(m) && (k <= m))
+								}()
+							},
+						)
+					},
+				)
+			}()
 		},
 	)
 }
@@ -4169,11 +4188,8 @@ func xaAirH2lBceInst(op any, ins any, subst any, valtbl any, blocks any, ml any,
 	}
 }
 
-// Loop-header induction for block `b`: a `val` parameter is non-negative when every incoming argument is. An argument
-// on an edge from an already walked predecessor must be proven by that block's end facts; one on a back edge (from a
-// block not walked yet) is assumed when it is the parameter itself, a non-negative constant or a sum, and becomes an
-// obligation `(pred param arg)` that `xa-air-h2l-bce-obl-fail` checks against the finished walk. `deny` lists
-// parameters whose obligations failed in an earlier round (`t` denies all). Returns `(ml . obl)`.
+// Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
+// relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
 func xaAirH2lBceInduct(b any, blocks any, predsM any, subst any, valtbl any, ends any, deny any, ml any, obl any) any {
 	blk := alVecRef(blocks, b)
 	ps := xaAirBlkParams(blk)
@@ -4204,7 +4220,11 @@ func xaAirH2lBceInductParams(ps any, j any, bname any, preds any, blocks any, su
 	} else {
 		p := alHead(ps)
 		pn := xaAirVParamName(p)
-		r := func() any { if ((pn == nil) || (!(alEqual(alStr(xaAirVParamType(p)), "val"))) || alTruthy(xaSbHasP(pn, deny))) { return alCons(nil, nil) }; return xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, nil) }()
+		vp := ((!(pn == nil)) && alEqual(alStr(xaAirVParamType(p)), "val"))
+		r := func() any { if ((!alTruthy(vp)) || alTruthy(xaSbHasP(pn, deny))) { return alCons(nil, nil) }; return xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, nil) }()
+		ml1 := func() any { if alTruthy(alHead(r)) { return xaAirH2lBceAddGe0(pn, ml) }; return ml }()
+		obl1 := func() any { if alTruthy(alHead(r)) { return xaAppendFast(alTail(r), obl) }; return obl }()
+		lr := func() any { if ((!alTruthy(vp)) || alTruthy(xaSbHasP(alCat("L|", pn), deny))) { return alCons(ml1, obl1) }; return xaAirLinInductParam(preds, j, pn, bname, blocks, subst, ends, ml1, obl1) }()
 		return xaAirH2lBceInductParams(
 			alTail(ps),
 			alWrap((j + 1)),
@@ -4215,8 +4235,8 @@ func xaAirH2lBceInductParams(ps any, j any, bname any, preds any, blocks any, su
 			valtbl,
 			ends,
 			deny,
-			func() any { if alTruthy(alHead(r)) { return xaAirH2lBceAddGe0(pn, ml) }; return ml }(),
-			func() any { if alTruthy(alHead(r)) { return xaAppendFast(alTail(r), obl) }; return obl }(),
+			alHead(lr),
+			alTail(lr),
 		)
 	}
 }
@@ -4297,18 +4317,26 @@ func xaAirH2lBceBackArgP(a any, pn any, subst any, valtbl any, blocks any) any {
 	}
 }
 
-// Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge: the
-// argument must be proven non-negative by the end facts of its predecessor block.
+// Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge:
+// `ge0` obligations require non-negativity, `'lin` obligations require the exact unchanged dominating SSA value.
 func xaAirH2lBceOblFail(obl any, subst any, valtbl any, blocks any, ends any, acc any) any {
 	if (obl == nil) {
 		return acc
 	} else {
 		o := alHead(obl)
-		pend := xaSbGetVal(nth(0, o), ends)
+		isLin := alEq(alHead(o), alSym("lin"))
+		pend := xaSbGetVal(nth(func() any { if alTruthy(isLin) { return 1 }; return 0 }(), o), ends)
 		ok := alAnd(
 			(!(pend == nil)),
 			func() any {
-				return xaAirH2lBceGe0P(nth(2, o), subst, valtbl, blocks, nth(1, pend))
+				return func() any {
+					if alTruthy(isLin) {
+						return ((alEqual(nth(5, o), nth(2, o)) || alEqual(nth(5, o), nth(4, o))) &&
+							(!(xaSbGetVal(alCat(" lin?|", nth(3, o)), nth(1, pend)) == nil)))
+					} else {
+						return xaAirH2lBceGe0P(nth(2, o), subst, valtbl, blocks, nth(1, pend))
+					}
+				}()
 			},
 		)
 		return xaAirH2lBceOblFail(
@@ -4317,8 +4345,459 @@ func xaAirH2lBceOblFail(obl any, subst any, valtbl any, blocks any, ends any, ac
 			valtbl,
 			blocks,
 			ends,
-			func() any { if alTruthy(ok) { return acc }; return xaSbPut(nth(1, o), true, acc) }(),
+			func() any {
+				if alTruthy(ok) {
+					return acc
+				} else {
+					return xaSbPut(
+						func() any { if alTruthy(isLin) { return alCat("L|", nth(2, o)) }; return nth(1, o) }(),
+						true,
+						acc,
+					)
+				}
+			}(),
 		)
+	}
+}
+
+// True when `n` is an exact integer within the H2L linear arithmetic budget.
+// local
+func xaAirLinOkP(n any) any {
+	return (numberp(n) && (!f64p(n)) && (n >= -268435454) && (n <= 268435454))
+}
+
+// Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms.
+// local
+func xaAirLinAddTerm(root any, sc any, ts any, acc any) any {
+	if (sc == 0) {
+		return xaRevPrepend(acc, ts)
+	} else if (ts == nil) {
+		if (xaListLen(acc) >= 16) {
+			return alSym("bad")
+		} else {
+			return alCons(alCons(root, sc), reverse(acc))
+		}
+	} else if alEqual(alHead(alHead(ts)), root) {
+		nc := (alTail(alHead(ts)) + sc)
+		if (!alTruthy(xaAirLinOkP(nc))) {
+			return alSym("bad")
+		} else if (nc == 0) {
+			return xaRevPrepend(acc, alTail(ts))
+		} else {
+			return xaRevPrepend(acc, alCons(alCons(root, nc), alTail(ts)))
+		}
+	} else {
+		return xaAirLinAddTerm(root, sc, alTail(ts), alCons(alHead(ts), acc))
+	}
+}
+
+// Exact promoting binary arithmetic `(kind a0 a1)` of `ins` (`h.add`/`h.sub`/`h.mul` or `rt_b_add`/`sub`/`mul`), else nil.
+// local
+func xaAirLinArithOp(ins any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	n := xaListLen(args)
+	if ((n == 2) && (alEqual(op, "h.add") || alEqual(op, "h.sub") || alEqual(op, "h.mul"))) {
+		return []any{
+			func() any {
+				if alEqual(op, "h.add") {
+					return alSym("add")
+				} else if alEqual(op, "h.sub") {
+					return alSym("sub")
+				} else {
+					return alSym("mul")
+				}
+			}(),
+			nth(0, args),
+			nth(1, args),
+		}
+	} else if ((n == 3) && alEqual(op, "call.rt") && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+		cn := alStr(xaAirVOpArg1(alHead(args)))
+		if alEqual(cn, "rt_b_add") {
+			return []any{alSym("add"), nth(1, args), nth(2, args)}
+		} else if alEqual(cn, "rt_b_sub") {
+			return []any{alSym("sub"), nth(1, args), nth(2, args)}
+		} else if alEqual(cn, "rt_b_mul") {
+			return []any{alSym("mul"), nth(1, args), nth(2, args)}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Tail-recursively resolve worklist `stk` of `(scale operand depth)` into `(c0 . terms)` over exact promoting arithmetic.
+// local
+func xaAirLinEvalStk(stk any, c0 any, ts any, steps any, subst any, valtbl any, blocks any, lenof any) any {
+	if (stk == nil) {
+		return alCons(c0, ts)
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		sc := nth(0, it)
+		op := nth(1, it)
+		dp := nth(2, it)
+		if ((dp > 8) || (steps >= 32)) {
+			return nil
+		} else {
+			k := xaAirH2lBceConst(op, valtbl, blocks)
+			if (!(k == nil)) {
+				nc := (c0 + (sc * k))
+				if (alTruthy(xaAirLinOkP(k)) && alTruthy(xaAirLinOkP(nc))) {
+					return xaAirLinEvalStk(rem, nc, ts, alWrap((steps + 1)), subst, valtbl, blocks, lenof)
+				} else {
+					return nil
+				}
+			} else if (!(alEq(xaAirVOpTag(op), alSym("var")))) {
+				return nil
+			} else {
+				vn := xaAirVOpArg1(op)
+				lo0 := xaSbGetVal(vn, lenof)
+				rv := func() any { if (lo0 == nil) { return xaAirH2lResolveVar(vn, subst, 0) }; return vn }()
+				lo := func() any { if (lo0 == nil) { return xaSbGetVal(rv, lenof) }; return lo0 }()
+				if (!(lo == nil)) {
+					nt := xaAirLinAddTerm(alHead(lo), sc, ts, nil)
+					if alEq(nt, alSym("bad")) {
+						return nil
+					} else {
+						return xaAirLinEvalStk(rem, c0, nt, alWrap((steps + 1)), subst, valtbl, blocks, lenof)
+					}
+				} else {
+					ins := xaAirH2lVsDefInst(rv, valtbl, blocks)
+					ao := func() any { if (ins == nil) { return nil }; return xaAirLinArithOp(ins) }()
+					dp1 := alWrap((dp + 1))
+					if (ao == nil) {
+						return nil
+					} else if alEq(alHead(ao), alSym("add")) {
+						return xaAirLinEvalStk(
+							alCons([]any{sc, nth(1, ao), dp1}, alCons([]any{sc, nth(2, ao), dp1}, rem)),
+							c0,
+							ts,
+							alWrap((steps + 1)),
+							subst,
+							valtbl,
+							blocks,
+							lenof,
+						)
+					} else if alEq(alHead(ao), alSym("sub")) {
+						nsc := (0 - sc)
+						if alTruthy(xaAirLinOkP(nsc)) {
+							return xaAirLinEvalStk(
+								alCons([]any{sc, nth(1, ao), dp1}, alCons([]any{nsc, nth(2, ao), dp1}, rem)),
+								c0,
+								ts,
+								alWrap((steps + 1)),
+								subst,
+								valtbl,
+								blocks,
+								lenof,
+							)
+						} else {
+							return nil
+						}
+					} else {
+						k0 := xaAirH2lBceConst(nth(1, ao), valtbl, blocks)
+						mc := func() any { if (k0 == nil) { return xaAirH2lBceConst(nth(2, ao), valtbl, blocks) }; return k0 }()
+						arg := func() any { if (k0 == nil) { return nth(1, ao) }; return nth(2, ao) }()
+						nsc := func() any { if ((!(mc == nil)) && alTruthy(xaAirLinOkP(mc))) { return (sc * mc) }; return nil }()
+						if ((!(nsc == nil)) && alTruthy(xaAirLinOkP(nsc))) {
+							return xaAirLinEvalStk(
+								alCons([]any{nsc, arg, dp1}, rem),
+								c0,
+								ts,
+								alWrap((steps + 1)),
+								subst,
+								valtbl,
+								blocks,
+								lenof,
+							)
+						} else {
+							return nil
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms.
+// local
+func xaAirLinSubTs(bts any, ts any) any {
+	if ((bts == nil) || alEq(ts, alSym("bad"))) {
+		return ts
+	} else {
+		nc := (0 - alTail(alHead(bts)))
+		if alTruthy(xaAirLinOkP(nc)) {
+			return xaAirLinSubTs(alTail(bts), xaAirLinAddTerm(alHead(alHead(bts)), nc, ts, nil))
+		} else {
+			return alSym("bad")
+		}
+	}
+}
+
+// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+// local
+func xaAirLinSub(ea any, eb any, cshift any) any {
+	c0 := ((alHead(ea) - alHead(eb)) - cshift)
+	ts := func() any { if alTruthy(xaAirLinOkP(c0)) { return xaAirLinSubTs(alTail(eb), alTail(ea)) }; return alSym("bad") }()
+	if alEq(ts, alSym("bad")) {
+		return nil
+	} else {
+		return alCons(c0, ts)
+	}
+}
+
+// Partition term alist `ts` into `(pos . neg)` with positive magnitudes on both sides.
+// local
+func xaAirLinSplit(ts any, pos any, neg any) any {
+	if (ts == nil) {
+		return alCons(pos, neg)
+	} else if (alTail(alHead(ts)) > 0) {
+		return xaAirLinSplit(alTail(ts), alCons(alHead(ts), pos), neg)
+	} else {
+		return xaAirLinSplit(
+			alTail(ts),
+			pos,
+			alCons(alCons(alHead(alHead(ts)), (0 - alTail(alHead(ts)))), neg),
+		)
+	}
+}
+
+// Record `len(p) >= len(q)` in H2L-local ` lin:` state (capped at 16 peers per key) and mark both roots.
+// local
+func xaAirLinPutGe(p any, q any, ml any) any {
+	if ((p == nil) || (q == nil) || alEqual(p, q)) {
+		return ml
+	} else {
+		k := alCat(" lin:", q)
+		cur := xaSbGetVal(k, ml)
+		ml1 := func() any { if (alTruthy(xaAirH2lBceMemP(p, cur)) || (xaListLen(cur) >= 16)) { return ml }; return xaSbPut(k, alCons(p, cur), ml) }()
+		return xaSbPut(alCat(" lin?|", p), true, xaSbPut(alCat(" lin?|", q), true, ml1))
+	}
+}
+
+// Derive `len(p) >= len(q)` (and minimum length transfer) for each `(q . dq)` in `neg` with `dq >= cp` and `c >= 0`.
+// local
+func xaAirLinRecNeg(p any, cp any, c any, neg any, ml any) any {
+	if (neg == nil) {
+		return ml
+	} else {
+		it := alHead(neg)
+		q := alHead(it)
+		dq := alTail(it)
+		ml1 := func() any {
+			if ((dq >= cp) && (!(alEqual(p, q)))) {
+				ml0 := xaAirLinPutGe(p, q, ml)
+				mq := xaAirH2lBceMinlen(q, ml0)
+				mp := func() any { if (mq == nil) { return nil }; return (mq + alWrap(alDiv(c, cp))) }()
+				if ((!(mp == nil)) && alTruthy(xaAirLinOkP(mp))) {
+					return xaAirH2lVsRaise(p, mp, ml0)
+				} else {
+					return ml0
+				}
+			} else {
+				return ml
+			}
+		}()
+		return xaAirLinRecNeg(p, cp, c, alTail(neg), ml1)
+	}
+}
+
+// Record bounds from exact inequality `c0 + sum(ci * len(ri)) >= 0`: single positive term and non-negative offset only.
+// local
+func xaAirLinRecordGe(diff any, ml any) any {
+	if (diff == nil) {
+		return ml
+	} else {
+		c := (0 - alHead(diff))
+		sp := xaAirLinSplit(alTail(diff), nil, nil)
+		pos := alHead(sp)
+		if ((c < 0) || (pos == nil) || (!(alTail(pos) == nil))) {
+			return ml
+		} else {
+			p := alHead(alHead(pos))
+			cp := alTail(alHead(pos))
+			minp := func() any { if (c > 0) { return alWrap(alDiv((c + (cp - 1)), cp)) }; return 0 }()
+			ml1 := func() any { if ((minp > 0) && alTruthy(xaAirLinOkP(minp))) { return xaAirH2lVsRaise(p, minp, ml) }; return ml }()
+			return xaAirLinRecNeg(p, cp, c, alTail(sp), ml1)
+		}
+	}
+}
+
+// Evaluated pair `(ea . eb)` when `a REL b` is a qualifying exact promoting linear length comparison, else nil.
+// local
+func xaAirLinCmpPair(op any, a any, b any, la any, lb any, ka any, kb any, subst any, valtbl any, blocks any, lenof any) any {
+	if (!(alEqual(op, "h.num.eq") ||
+		alEqual(op, "h.ge") ||
+		alEqual(op, "h.gt") ||
+		alEqual(op, "h.le") ||
+		alEqual(op, "h.lt"))) {
+		return nil
+	} else if (alEqual(op, "h.num.eq") && (!(la == nil)) && (!(lb == nil))) {
+		return nil
+	} else if (((!(la == nil)) && (!(kb == nil))) ||
+		((!(lb == nil)) && (!(ka == nil))) ||
+		((!(ka == nil)) && (!(kb == nil)))) {
+		return nil
+	} else {
+		ea := xaAirLinEvalStk([]any{[]any{1, a, 0}}, 0, nil, 0, subst, valtbl, blocks, lenof)
+		eb := func() any { if (ea == nil) { return nil }; return xaAirLinEvalStk([]any{[]any{1, b, 0}}, 0, nil, 0, subst, valtbl, blocks, lenof) }()
+		if ((!(eb == nil)) && (pairp(alTail(ea)) || pairp(alTail(eb)))) {
+			return alCons(ea, eb)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Record exact linear length relations on the taken edge of `op` (`ea REL eb` with truth value `truth`).
+// local
+func xaAirLinCmpFact(op any, rel any, truth any, ea any, eb any, ml any) any {
+	if alEqual(op, "h.num.eq") {
+		if alTruthy(truth) {
+			return xaAirLinRecordGe(xaAirLinSub(eb, ea, 0), xaAirLinRecordGe(xaAirLinSub(ea, eb, 0), ml))
+		} else {
+			return ml
+		}
+	} else if ((alTruthy(truth) && alEq(rel, alSym("ge"))) || ((!alTruthy(truth)) && alEq(rel, alSym("lt")))) {
+		return xaAirLinRecordGe(xaAirLinSub(ea, eb, 0), ml)
+	} else if ((alTruthy(truth) && alEq(rel, alSym("gt"))) || ((!alTruthy(truth)) && alEq(rel, alSym("le")))) {
+		return xaAirLinRecordGe(xaAirLinSub(ea, eb, 1), ml)
+	} else if ((alTruthy(truth) && alEq(rel, alSym("le"))) || ((!alTruthy(truth)) && alEq(rel, alSym("gt")))) {
+		return xaAirLinRecordGe(xaAirLinSub(eb, ea, 0), ml)
+	} else if ((alTruthy(truth) && alEq(rel, alSym("lt"))) || ((!alTruthy(truth)) && alEq(rel, alSym("ge")))) {
+		return xaAirLinRecordGe(xaAirLinSub(eb, ea, 1), ml)
+	} else {
+		return ml
+	}
+}
+
+// Bounded BFS over `Q|` and ` lin:`: when `i` is non-nil records into `B|i` (returning `ml`), else tests `targets` hit.
+// local
+func xaAirLinBfs(stk any, i any, targets any, ml any, seen any, steps any) any {
+	if ((stk == nil) || (steps <= 0)) {
+		if (i == nil) {
+			return nil
+		} else {
+			return ml
+		}
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if alTruthy(xaSbHasP(x, seen)) {
+			return xaAirLinBfs(rem, i, targets, ml, seen, steps)
+		} else if ((i == nil) && alTruthy(xaAirH2lBceMemP(x, targets))) {
+			return true
+		} else {
+			cur := func() any { if (i == nil) { return nil }; return xaSbGetVal(alCat("B|", i), ml) }()
+			ml1 := func() any { if ((i == nil) || alTruthy(xaAirH2lBceMemP(x, cur)) || (xaListLen(cur) >= 32)) { return ml }; return xaSbPut(alCat("B|", i), alCons(x, cur), ml) }()
+			s1 := xaAppendFast(xaAirH2lBceClass(x, ml1), xaAppendFast(xaSbGetVal(alCat(" lin:", x), ml1), rem))
+			return xaAirLinBfs(s1, i, targets, ml1, xaSbPut(x, true, seen), alWrap((steps - 1)))
+		}
+	}
+}
+
+// Propagate `i < len(r)` to every `p` with `len(p) >= len(r) + C` (`C >= 0`) via H2L-local ` lin:` relations.
+// local
+func xaAirLinUbClosure(i any, r any, ml any) any {
+	if ((xaSbGetVal(alCat(" lin?|", r), ml) == nil) && (xaSbGetVal(alCat("Q|", r), ml) == nil)) {
+		return ml
+	} else {
+		return xaAirLinBfs(xaAirH2lBceClass(r, ml), i, nil, ml, map[any]any{}, 32)
+	}
+}
+
+// Scan edges `eds` from one predecessor for parameter `j` (`pn`) linear invariance: returns `(ok fwd bargs)`.
+// local
+func xaAirLinInductArgs(eds any, j any, pn any, pend any, subst any, ml any, fwd any, bargs any) any {
+	if (eds == nil) {
+		return []any{true, fwd, bargs}
+	} else {
+		ed := alHead(eds)
+		args := alTail(ed)
+		a := func() any { if (j < xaListLen(args)) { return nth(j, args) }; return nil }()
+		if ((a == nil) || (!(alEq(xaAirVOpTag(a), alSym("var"))))) {
+			return []any{nil, nil, nil}
+		} else {
+			anm := xaAirVOpArg1(a)
+			if (!(pend == nil)) {
+				sk := xaAirH2lResolveVar(anm, subst, 0)
+				if ((!(alEqual(anm, pn))) &&
+					(!(xaSbGetVal(alCat(" lin?|", sk), ml) == nil)) &&
+					((fwd == nil) || alEqual(fwd, anm))) {
+					return xaAirLinInductArgs(alTail(eds), j, pn, pend, subst, ml, anm, bargs)
+				} else {
+					return []any{nil, nil, nil}
+				}
+			} else {
+				return xaAirLinInductArgs(
+					alTail(eds),
+					j,
+					pn,
+					pend,
+					subst,
+					ml,
+					fwd,
+					alCons(alCons(alHead(ed), anm), bargs),
+				)
+			}
+		}
+	}
+}
+
+// Collect forward dominating SSA value `fwd` and unwalked back-edge args across all predecessors `preds`.
+// local
+func xaAirLinInductEdges(preds any, j any, pn any, bname any, blocks any, subst any, ends any, ml any, fwd any, bargs any) any {
+	if (preds == nil) {
+		return []any{true, fwd, bargs}
+	} else {
+		pd := alHead(preds)
+		term := xaAirBlkTerm(alVecRef(blocks, pd))
+		eds := func() any { if (term == nil) { return nil }; return xaSbGetVal(bname, xaAirH2lRecEdgeArgs(xaAirTermArgs(term), pd, map[any]any{})) }()
+		r := func() any { if (eds == nil) { return []any{nil, nil, nil} }; return xaAirLinInductArgs(eds, j, pn, xaSbGetVal(pd, ends), subst, ml, fwd, bargs) }()
+		if alTruthy(alHead(r)) {
+			return xaAirLinInductEdges(alTail(preds), j, pn, bname, blocks, subst, ends, ml, nth(1, r), nth(2, r))
+		} else {
+			return []any{nil, nil, nil}
+		}
+	}
+}
+
+// Verify every back-edge arg is the exact raw SSA name `pn` or `fwd` (no alias equivalence); returns `(ok . obls)`.
+// local
+func xaAirLinInductBacks(bargs any, pn any, fwd any, src any, acc any) any {
+	if (bargs == nil) {
+		return alCons(true, acc)
+	} else if (alEqual(alTail(alHead(bargs)), pn) || alEqual(alTail(alHead(bargs)), fwd)) {
+		return xaAirLinInductBacks(
+			alTail(bargs),
+			pn,
+			fwd,
+			src,
+			alCons([]any{alSym("lin"), alHead(alHead(bargs)), pn, src, fwd, alTail(alHead(bargs))}, acc),
+		)
+	} else {
+		return alCons(nil, nil)
+	}
+}
+
+// Carry H2L-local linear relations onto block parameter `pn` only when every back edge passes the exact unchanged SSA value.
+// local
+func xaAirLinInductParam(preds any, j any, pn any, bname any, blocks any, subst any, ends any, ml any, obl any) any {
+	r := xaAirLinInductEdges(preds, j, pn, bname, blocks, subst, ends, ml, nil, nil)
+	fwd := nth(1, r)
+	if ((alHead(r) == nil) || (fwd == nil)) {
+		return alCons(ml, obl)
+	} else {
+		src := xaAirH2lResolveVar(fwd, subst, 0)
+		br := xaAirLinInductBacks(nth(2, r), pn, fwd, src, nil)
+		if (alHead(br) == nil) {
+			return alCons(ml, obl)
+		} else {
+			return alCons(xaAirLinPutGe(src, pn, xaAirLinPutGe(pn, src, ml)), xaAppendFast(alTail(br), obl))
+		}
 	}
 }
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_x64_sysv_bmi2_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_standalone_jit_alts/0, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_jit_raw_leaks/2, xa_air_rt_jit_raw_leak_p/1, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
@@ -266,8 +266,9 @@ xa_air_rt_bclo_add_specs(Specs, M) ->
             xa_air_rt_bclo_add_specs(al_cdr(Specs), xa_sb_put(Clbl, [Flbl, Arity], M))
     end.
 
-%% Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
-xa_air_rt_bclo_table() ->
+%% First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency).
+% local
+xa_air_rt_bclo_table_a() ->
     M0 = xa_air_rt_bclo_add_specs(
         [
             ["cons", 2],
@@ -420,7 +421,7 @@ xa_air_rt_bclo_table() ->
         ],
         #{}
     ),
-    M1 = xa_air_rt_bclo_add_specs(
+    xa_air_rt_bclo_add_specs(
         [
             ["bytes_skip_ws", 2],
             ["bytes_scan_atom", 2],
@@ -525,8 +526,13 @@ xa_air_rt_bclo_table() ->
             ["xa_jit_sandbox_isolated", -1]
         ],
         M0
-    ),
-    M2 = xa_air_rt_bclo_add_specs(
+    ).
+
+%% Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins).
+% local
+xa_air_rt_bclo_table_b(M1) ->
+    _Th1 = M1,
+    _Th2 = xa_air_rt_bclo_add_specs(
         [
             ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
             ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
@@ -540,13 +546,7 @@ xa_air_rt_bclo_table() ->
             ["ffi_read_u32", 2, "rt_ffi_read_u32"],
             ["ffi_write_i32", 3, "rt_ffi_write_i32"],
             ["ffi_read_f64", 2, "rt_ffi_read_f64"],
-            ["ffi_read_f32", 2, "rt_ffi_read_f32"],
             ["ffi_write_f64", 3, "rt_ffi_write_f64"],
-            ["ffi_write_f32", 3, "rt_ffi_write_f32"],
-            ["ffi_read_u32_be", 2, "rt_ffi_read_u32_be"],
-            ["ffi_write_u32_be", 3, "rt_ffi_write_u32_be"],
-            ["ffi_read_u64_be", 2, "rt_ffi_read_u64_be"],
-            ["ffi_write_u64_be", 3, "rt_ffi_write_u64_be"],
             ["ffi_read_u8", 2, "rt_ffi_read_u8"],
             ["ffi_write_u8", 3, "rt_ffi_write_u8"],
             ["ffi_memcpy", 3, "rt_ffi_memcpy"],
@@ -586,9 +586,9 @@ xa_air_rt_bclo_table() ->
             ["sys_fd_read_bytes", 2],
             ["sys_fd_write_bytes", 4]
         ],
-        M1
+        _Th1
     ),
-    M3 = xa_air_rt_bclo_add_specs(
+    _Th3 = xa_air_rt_bclo_add_specs(
         [
             ["fd_open", 3],
             ["fd_close", 1],
@@ -657,9 +657,9 @@ xa_air_rt_bclo_table() ->
             ["uring_ring_pwrite_sync", 5],
             ["uring_ring_pread_u8", 4]
         ],
-        M2
+        _Th2
     ),
-    M4 = xa_air_rt_bclo_add_specs(
+    xa_air_rt_bclo_add_specs(
         [
             ["bytes_u16_at", 2],
             ["bytes_u56_at", 2],
@@ -699,11 +699,20 @@ xa_air_rt_bclo_table() ->
             ["strbuf_push_f64", 2],
             ["strbuf_push_f32", 2],
             ["f64_to_bits", 1],
-            ["bits_to_f64", 1]
+            ["bits_to_f64", 1],
+            ["vecx_append", 2],
+            ["vecx_push", 2],
+            ["vecx_sub", 3],
+            ["vecx_take", 2],
+            ["vecx_drop", 2],
+            ["vecx_tail", 1]
         ],
-        M3
-    ),
-    M4.
+        _Th3
+    ).
+
+%% Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
+xa_air_rt_bclo_table() ->
+    xa_air_rt_bclo_table_b(xa_air_rt_bclo_table_a()).
 
 %% Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
 %% and in-place forms), else nil.

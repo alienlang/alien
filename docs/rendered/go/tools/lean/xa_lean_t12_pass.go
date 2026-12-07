@@ -911,7 +911,12 @@ func xalT12NestedLenvarP(ty any, topP bool, tparams any) bool {
 		return nil
 	} else if (!alTruthy(xalProperListP(ty))) {
 		return nil
-	} else if ((!alTruthy(topP)) && (!(xalT12TypeLenvar(ty, tparams) == nil))) {
+	} else if ((!alTruthy(topP)) &&
+		((!(xalT12TypeLenvar(ty, tparams) == nil)) ||
+			alTruthy(func() any {
+				p := xalT12VecTypeParts(ty)
+				return alAnd((!(p == nil)), func() any { return xalT21cLinShapeP(alTail(p)) })
+			}()))) {
 		return true
 	} else {
 		return xalT12NestedLenvarList(alTail(ty), tparams)
@@ -1831,11 +1836,21 @@ func xalT12RwDefun(f any, amap map[any]any, tmap any, srefs map[any]any, crefs m
 			info := alTail(pinfo)
 			names := alAt(info, 0)
 			types := alAt(info, 1)
-			shapeMsg := xalT12CheckLenShapes(
+			hasCmp := xalT21cSigHasCompoundP(
 				types,
 				func() any { if alTruthy(hasret) { return rawret }; return nil }(),
-				tparams,
 			)
+			shapeMsg := func() any {
+				if alTruthy(hasCmp) {
+					return nil
+				} else {
+					return xalT12CheckLenShapes(
+						types,
+						func() any { if alTruthy(hasret) { return rawret }; return nil }(),
+						tparams,
+					)
+				}
+			}()
 			if (!(shapeMsg == nil)) {
 				return xalT12Err(shapeMsg)
 			} else {
@@ -1866,15 +1881,30 @@ func xalT12RwDefun(f any, amap map[any]any, tmap any, srefs map[any]any, crefs m
 // Second half of the function rewrite: fact generation, body audits and reassembly.
 // local
 func xalT12RwDefunIn(f any, hr any, praw any, tparams any, hasret bool, rawret any, hascap bool, rawcap any, bforms any, names any, types any, amap map[any]any, tmap any, srefs map[any]any, crefs map[any]any, decls map[any]bool, lvsigs map[any]any) struct{ Head bool; Tail any } {
-	lvr := xalT12LenvarLoop(
-		tparams,
-		names,
-		types,
-		func() any { if alTruthy(hasret) { return rawret }; return nil }(),
-		tparams,
-		nil,
-		nil,
-	)
+	lvr := func() any {
+		if alTruthy(xalT21cSigHasCompoundP(
+			types,
+			func() any { if alTruthy(hasret) { return rawret }; return nil }(),
+		)) {
+			return xalT21cVlenSigFacts(
+				names,
+				types,
+				func() any { if alTruthy(hasret) { return rawret }; return nil }(),
+				tparams,
+				alStr(alAt(hr, 0)),
+			)
+		} else {
+			return xalT12LenvarLoop(
+				tparams,
+				names,
+				types,
+				func() any { if alTruthy(hasret) { return rawret }; return nil }(),
+				tparams,
+				nil,
+				nil,
+			)
+		}
+	}()
 	pr := xalT12RwParams(praw, amap, tmap, srefs, nil, nil)
 	rr := xalT12RwRet(
 		func() any { if alTruthy(hasret) { return rawret }; return nil }(),

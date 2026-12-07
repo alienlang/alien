@@ -1704,7 +1704,7 @@ xal_pack_imports_loop(Keys, SelfMods, Acc) ->
 %% Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 % -spec xal_sig_scanner_ver() -> string().
 xal_sig_scanner_ver() ->
-    "xsg8-scan-v8".
+    "xsg8-scan-v9".
 
 %% Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 % -spec xal_sig_entry_hash(string()) -> string().

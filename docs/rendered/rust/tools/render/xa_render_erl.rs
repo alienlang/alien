@@ -3192,6 +3192,7 @@ pub fn xar_erl_call_expr(expr: Val, env: Val, stbl: Val, in_seq: Val, lvl: Val) 
         (hn == "__xar_t15_generic")(xar_t15_erl_render_generic(args, env, stbl, lvl)),
         (hn == "__xar_t18b_dyn_pack")(xar_t18b_erl_dyn_pack(args, env, stbl)),
         (hn == "__xar_t18b_dyn_call")(xar_t18b_erl_dyn_call(args, env, stbl)),
+        (hn == "__xar_t21_vecop")(xar_t21_render_erl(args, env, stbl)),
         ((!al_truthy(&(xar_special_head_p(hn)))) && (!lhit.is_none()))(
             {
                 let (avals0, u1) = xar_erl_expr_list(args, env, stbl, None);

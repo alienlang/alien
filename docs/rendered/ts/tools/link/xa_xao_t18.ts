@@ -545,9 +545,12 @@ export function xalStT18cXif(comp: string): unknown {
   );
 }
 
-/** True for the two exact XIF1 feature markers accepted by the Wave-T18 linker: t15 and t18. */
+/** True for the exact XIF1 feature markers accepted by the Wave-T21 linker: t15, t18, and t21. */
 export function xalT18FeatMarkerP(m: string): boolean {
-  return (al_equal(m, "(__xa_xif_feat \"t15\")") || al_equal(m, "(__xa_xif_feat \"t18\")"));
+  return (
+    al_equal(m, "(__xa_xif_feat \"t15\")") ||
+    (al_equal(m, "(__xa_xif_feat \"t18\")") || al_equal(m, "(__xa_xif_feat \"t21\")"))
+  );
 }
 
 /** Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/xa_comp_mac_struct.aln. */

@@ -363,6 +363,7 @@ xae_t15_validate_rec_fields(Fields, Smap, Tpset, Effset, Depth) ->
         true -> true;
         false ->
             Ft = al_at(al_car(Fields), 2),
+            xae_t21_chk_rec_field_no_lin(Ft),
             xae_validate_type_expr(Ft, Smap, Tpset, Effset, true, nil),
             xae_t15_chk_rec_depth(Ft, Smap, Tpset, al_wrap((Depth + 1))),
             xae_t15_validate_rec_fields(al_cdr(Fields), Smap, Tpset, Effset, Depth)
@@ -557,12 +558,15 @@ xae_t15_pt_to_sexp(Pt) ->
                                                         true -> ['i32-vec', xae_parse_uint_loop(Pt, 6, al_len(Pt), 0)];
                                                         false -> case al_truthy(xae_str_pfx_p(Pt, "u8vn:")) of
                                                             true -> ['u8-vec', xae_parse_uint_loop(Pt, 5, al_len(Pt), 0)];
-                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "opt:")) of
-                                                                true -> Inn = xae_opt_inner_pt(Pt),
-                                                                ['?', xae_t15_pt_to_sexp(Inn)];
-                                                                false -> case is_list(Pt) of
-                                                                    true -> al_sym(Pt);
-                                                                    false -> any
+                                                            false -> case al_truthy(xae_t12_lenvar_pt_p(Pt)) of
+                                                                true -> xae_t21_lenvar_to_sexp(Pt);
+                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "opt:")) of
+                                                                    true -> Inn = xae_opt_inner_pt(Pt),
+                                                                    ['?', xae_t15_pt_to_sexp(Inn)];
+                                                                    false -> case is_list(Pt) of
+                                                                        true -> al_sym(Pt);
+                                                                        false -> any
+                                                                    end
                                                                 end
                                                             end
                                                         end

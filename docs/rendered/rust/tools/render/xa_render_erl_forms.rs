@@ -1587,7 +1587,7 @@ pub fn xar_render_erl_program_docs(forms0: Val, annotate: Val, cases: Val, docs:
         let rec_str = bytes_concat(reverse(rec_acc));
         let type_str = bytes_concat(reverse(type_acc));
         let fn_str = concat(bytes_concat(reverse(fn_acc)), top_fn);
-        let helper_str = concat(xar_erl_render_helpers(fn_str), xar_t11_erl_num_helpers(info));
+        let helper_str = concat(xar_erl_render_helpers(fn_str), xar_t11_erl_num_helpers(info), xar_t21_erl_prelude(fn_str));
         let out = xar_go_fix_utf8(concat(banner, mod_hdr, rec_str, type_str, fn_str, helper_str));
         vec![out, df, st, ef, xar_count_lines(out)]
     };

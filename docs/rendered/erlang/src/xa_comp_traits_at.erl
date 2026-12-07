@@ -1567,7 +1567,7 @@ xa_trmp_valid_binds_p(Bs) ->
         end
     end.
 
-%% Tests whether an interface record is a well-formed meta2 record or the Wave-T15 feature marker.
+%% Tests whether an interface record is a well-formed meta2 record or an accepted XIF1 feature marker.
 xa_trmp_valid_meta_p(M) ->
     H = string:lowercase(al_str(al_car(M))),
     case (H =:= "__xa_trait_meta2") of
@@ -1577,7 +1577,11 @@ xa_trmp_valid_meta_p(M) ->
             false -> case (H =:= "__xa_xif_feat") of
                 true -> case al_truthy(xa_proper_list_p(M)) of
                     true ->
-                        case (xa_list_len(M) =:= 2) of true -> xa_str_in(al_nth(1, M), "t15", "t18"); false -> nil end;
+                        case (xa_list_len(M) =:= 2) of
+                            true ->
+                                xa_str_in(al_nth(1, M), "t15", "t18", "t21");
+                            false -> nil
+                        end;
                     false -> nil
                 end;
                 false -> nil

@@ -691,7 +691,12 @@ fn xal_t12_nested_lenvar_p(ty: Val, top_p: bool, tparams: Val) -> bool {
         None
     } else if (!al_truthy(&(xal_proper_list_p(ty)))) {
         None
-    } else if ((!al_truthy(&(top_p))) && (!(xal_t12_type_lenvar(ty, tparams)).is_none())) {
+    } else if ((!al_truthy(&(top_p))) &&
+        ((!(xal_t12_type_lenvar(ty, tparams)).is_none()) ||
+            al_truthy(&({
+                let p = xal_t12_vec_type_parts(ty);
+                (if (!p.is_none()) { xal_t21c_lin_shape_p(tail(p)) } else { None })
+            })))) {
         true
     } else {
         xal_t12_nested_lenvar_list(tail(ty), tparams)
@@ -1593,7 +1598,12 @@ fn xal_t12_rw_defun(f: Val, amap: HashMap<Val, Val>, tmap: Val, srefs: HashMap<V
             let info = tail(pinfo);
             let names = al_at(info, 0);
             let types = al_at(info, 1);
-            let shape_msg = xal_t12_check_len_shapes(types, (if al_truthy(&(hasret)) { rawret } else { None }), tparams);
+            let has_cmp = xal_t21c_sig_has_compound_p(types, (if al_truthy(&(hasret)) { rawret } else { None }));
+            let shape_msg = if al_truthy(&(has_cmp)) {
+                None
+            } else {
+                xal_t12_check_len_shapes(types, (if al_truthy(&(hasret)) { rawret } else { None }), tparams)
+            };
             if (!shape_msg.is_none()) {
                 xal_t12_err(shape_msg)
             } else {
@@ -1606,7 +1616,17 @@ fn xal_t12_rw_defun(f: Val, amap: HashMap<Val, Val>, tmap: Val, srefs: HashMap<V
 /// Second half of the function rewrite: fact generation, body audits and reassembly.
 // local
 fn xal_t12_rw_defun_in(f: Val, hr: Val, praw: Val, tparams: Val, hasret: bool, rawret: Val, hascap: bool, rawcap: Val, bforms: Val, names: Val, types: Val, amap: HashMap<Val, Val>, tmap: Val, srefs: HashMap<Val, Val>, crefs: HashMap<Val, Val>, decls: HashMap<Val, bool>, lvsigs: HashMap<Val, Val>) -> (bool, Val) {
-    let lvr = xal_t12_lenvar_loop(tparams, names, types, (if al_truthy(&(hasret)) { rawret } else { None }), tparams, None, None);
+    let lvr = if al_truthy(&(xal_t21c_sig_has_compound_p(types, (if al_truthy(&(hasret)) { rawret } else { None })))) {
+        xal_t21c_vlen_sig_facts(
+            names,
+            types,
+            (if al_truthy(&(hasret)) { rawret } else { None }),
+            tparams,
+            (al_at(hr, 0)).to_string()
+        )
+    } else {
+        xal_t12_lenvar_loop(tparams, names, types, (if al_truthy(&(hasret)) { rawret } else { None }), tparams, None, None)
+    };
     let pr = xal_t12_rw_params(praw, amap, tmap, srefs, None, None);
     let rr = xal_t12_rw_ret((if al_truthy(&(hasret)) { rawret } else { None }), amap, tmap, srefs);
     if head(lvr).is_none() {

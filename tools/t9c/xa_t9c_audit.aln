@@ -1007,6 +1007,8 @@
       ((member h '(pvec-ref pvec-set pvec-get-or)) '(pvec i64 nil))
       ((eq h 'vec-len) '(vec))
       ((member h '(vec-ref vec-set vec-get-or)) '(vec i64 nil))
+      ((eq h 'vec-sub) '(nil i64 i64))
+      ((or (eq h 'vec-take) (eq h 'vec-drop)) '(nil i64))
       ((eq h 'pmap-vec) '(nil vec))
       ((eq h 'at) '(__xat9_idx i64))
       ((eq h 'elt) '(__xat9_seq i64))

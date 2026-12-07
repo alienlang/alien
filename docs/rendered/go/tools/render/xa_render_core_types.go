@@ -706,7 +706,10 @@ func xarT11Prepare(forms any, lang string) (any, any) {
 	norms := xarUserNorms(forms)
 	pre := xarT18bPreparePre(forms, lang)
 	ui, un := xarNumTypeUses(pre)
-	out := xarT15Prepare(xarT18bPrepareDyn(xarT11NumPass(xarT11Desugar(pre, lang), lang), lang), lang)
+	out := xarT21PrepareVecops(
+		xarT15Prepare(xarT18bPrepareDyn(xarT11NumPass(xarT11Desugar(pre, lang), lang), lang), lang),
+		lang,
+	)
 	return out, alPut(alPut(alPut(alPut(map[any]any{}, "norms", norms), "ui", ui), "un", un), "helpers", xarT11HelperUses(out, map[any]any{}))
 }
 
@@ -1311,7 +1314,12 @@ func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
 								return alOr(
 									(xarVecTailLen(args) >= 0),
 									func() any {
-										return xarT12LenVarP(alHead(alTail(args)), stbl, tpset)
+										return alOr(
+											xarT12LenVarP(alHead(alTail(args)), stbl, tpset),
+											func() any {
+												return xarT21CompoundLenP(alHead(alTail(args)), stbl, tpset)
+											},
+										)
 									},
 								)
 							},
@@ -1328,7 +1336,17 @@ func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
 			return alAnd(
 				(n == 1),
 				func() any {
-					return alOr((xarPrimVecLen(args) >= 0), func() any { return xarT12LenVarP(alHead(args), stbl, tpset) })
+					return alOr(
+						(xarPrimVecLen(args) >= 0),
+						func() any {
+							return alOr(
+								xarT12LenVarP(alHead(args), stbl, tpset),
+								func() any {
+									return xarT21CompoundLenP(alHead(args), stbl, tpset)
+								},
+							)
+						},
+					)
 				},
 			)
 		} else if alTruthy(isb) {
@@ -1344,7 +1362,12 @@ func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
 								return alOr(
 									(xarVecTailLen(args) >= 0),
 									func() any {
-										return xarT12LenVarP(alHead(alTail(args)), stbl, tpset)
+										return alOr(
+											xarT12LenVarP(alHead(alTail(args)), stbl, tpset),
+											func() any {
+												return xarT21CompoundLenP(alHead(alTail(args)), stbl, tpset)
+											},
+										)
 									},
 								)
 							},

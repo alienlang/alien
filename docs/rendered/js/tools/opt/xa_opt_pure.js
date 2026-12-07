@@ -228,6 +228,30 @@ function xaoPureOpP(sym_2) {
     {
       return true;
     }
+    case sym("vec-append"):
+    {
+      return true;
+    }
+    case sym("vec-push"):
+    {
+      return true;
+    }
+    case sym("vec-sub"):
+    {
+      return true;
+    }
+    case sym("vec-take"):
+    {
+      return true;
+    }
+    case sym("vec-drop"):
+    {
+      return true;
+    }
+    case sym("vec-tail"):
+    {
+      return true;
+    }
     case sym("map-len"):
     {
       return true;
@@ -1088,56 +1112,25 @@ function xaoValidVecLenP(x) {
   return (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= 1048576n)))));
 }
 
-/**
- * Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
- * enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
- */
+/** Wave-T12 #5 / Wave-T21 Pillar C: a vector length slot is a literal, header length variable, or bounded linear length expression. */
 // local
 /** @param {bigint} depth @returns {boolean} */
 function xaoVecLenCtxP(x, tpset, subst, depth) {
-  if (al_truthy(xaoValidVecLenP(x))) {
-    return true;
-  } else if (((depth >= 32n) || (!al_truthy(xaoNonNilSymP(x))))) {
-    return null;
-  } else {
-    const s = stringDowncase(al_str(x));
-    if (((!(subst === null)) && subst.has(s))) {
-      const bnd = (subst.get(s) ?? null);
-      return xaoVecLenCtxP(al_at(bnd, 0n), tpset, al_at(bnd, 1n), al_wrap((depth + 1n)));
-    } else if (((!(tpset === null)) && tpset.has(s))) {
-      return true;
-    } else {
-      return null;
-    }
-  }
+  return xaoT21VecLenCtxP(x, tpset, subst, depth);
 }
 
-/**
- * A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
- * generic header binds it; a literal index keeps its existing freedom, including nested container positions.
- */
+/** Position legality for a vector length slot (compound lengths allowed at top-level, `(? ...)`, and `fn`; atomic in record fields). */
 // local
 /** @returns {boolean} */
 function xaoVecLenPosOkP(x, intarg) {
-  return ((intarg === null) ? true : xaoValidVecLenP(x));
+  return xaoT21LenPosOkP(x, intarg);
 }
 
-/**
- * One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
- * malformed and the def carrying it is kept verbatim.
- */
+/** One header binder is either the element type or a length variable of a vector type, never both. */
 // local
 /** @returns {boolean} */
 function xaoVecElemLenClashP(elem, lenx) {
-  return (
-    al_truthy(xaoNonNilSymP(elem))
-      ? (
-        al_truthy(xaoNonNilSymP(lenx))
-          ? al_equal(stringDowncase(al_str(elem)), stringDowncase(al_str(lenx)))
-          : null
-      )
-      : null
-  );
+  return xaoT21LenMentionsP(elem, lenx);
 }
 
 /**
@@ -1171,18 +1164,10 @@ function xaoTyuseResolve(ty, subst, depth) {
   }
 }
 
-/**
- * Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
- * counts `n` as a length use.
- */
+/** Score a vector length slot (atomic or compound linear expression), resolving through alias substitutions. */
 // local
 function xaoTyuseLenNote(x, subst, tpset, lset) {
-  const r = xaoTyuseResolve(x, subst, 0n);
-  if (al_truthy(xaoNonNilSymP(r))) {
-    return xaoTyuseNote(stringDowncase(al_str(r)), tpset, lset);
-  } else {
-    return lset;
-  }
+  return xaoT21TyuseLenNote(x, subst, tpset, lset);
 }
 
 /** Queue every argument of an applied type for scanning in the enclosing substitution scope. */
@@ -1241,9 +1226,9 @@ function xaoTyuseLoop(stk, tpset, aliases, fuel, lset, eset) {
       const entry = (((!(aliases === null)) && aliases.has(s)) ? (aliases.get(s) ?? null) : null);
       if (al_equal(s, "quote")) {
         return xaoTyuseLoop(rem, tpset, aliases, al_wrap((fuel - 1n)), lset, eset);
-      } else if (((al_equal(s, "vec") || al_equal(s, "!vec")) && (argc === 2n))) {
+      } else if (((al_equal(s, "vec") || al_equal(s, "!vec") || al_equal(s, "&vec")) && (argc === 2n))) {
         return xaoTyuseLoop(cons([head(args), subst, depth], rem), tpset, aliases, al_wrap((fuel - 1n)), xaoTyuseLenNote(head(tail(args)), subst, tpset, lset), eset);
-      } else if (((al_truthy(xaoTypedVecCtorP(s)) || al_truthy(xaoUniqTypedVecCtorP(s))) && (argc === 1n))) {
+      } else if ((al_truthy(xaoT21AnyPackedVecCtorP(s)) && (argc === 1n))) {
         return xaoTyuseLoop(rem, tpset, aliases, al_wrap((fuel - 1n)), xaoTyuseLenNote(head(args), subst, tpset, lset), eset);
       } else if (((!(entry === null)) &&
         al_eq(al_at(entry, 0n), sym("alias")) &&
@@ -1632,42 +1617,42 @@ function xaoBuiltinTypeCtorP(s) {
         al_equal(s, "!vec")
           ? true
           : (
-            al_equal(s, "list")
+            al_equal(s, "&vec")
               ? true
               : (
-                al_equal(s, "pvec")
+                al_equal(s, "list")
                   ? true
                   : (
-                    al_equal(s, "map")
+                    al_equal(s, "pvec")
                       ? true
                       : (
-                        al_equal(s, "!map")
+                        al_equal(s, "map")
                           ? true
                           : (
-                            al_equal(s, "pair")
+                            al_equal(s, "!map")
                               ? true
                               : (
-                                al_equal(s, "values")
+                                al_equal(s, "pair")
                                   ? true
                                   : (
-                                    al_equal(s, "fn")
+                                    al_equal(s, "values")
                                       ? true
                                       : (
-                                        al_equal(s, "struct")
+                                        al_equal(s, "fn")
                                           ? true
                                           : (
-                                            al_equal(s, "?")
+                                            al_equal(s, "struct")
                                               ? true
                                               : (
-                                                al_equal(s, "tuple")
+                                                al_equal(s, "?")
                                                   ? true
                                                   : (
-                                                    al_equal(s, "future")
+                                                    al_equal(s, "tuple")
                                                       ? true
                                                       : (
-                                                        al_equal(s, "pid")
+                                                        al_equal(s, "future")
                                                           ? true
-                                                          : (al_equal(s, "or") ? true : al_or(xaoTypedVecCtorP(s), () => xaoUniqTypedVecCtorP(s)))
+                                                          : (al_equal(s, "pid") ? true : (al_equal(s, "or") ? true : xaoT21AnyPackedVecCtorP(s)))
                                                       )
                                                   )
                                               )
@@ -2225,6 +2210,8 @@ function xaoTypeExprSymStep(expr, intarg, subst, visiting, depth, curAl, rem, tp
     } else {
       return null;
     }
+  } else if (((intarg === null) && (al_equal(s, "&vec") || al_truthy(xaoT21BorTypedVecCtorP(s))))) {
+    return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
   } else if (al_truthy(xaoBuiltinTypeNameP(s))) {
     if ((al_equal(s, "values") ||
       al_equal(s, "struct") ||
@@ -2313,7 +2300,7 @@ function xaoTypeExprAppStep(expr, intarg, subst, visiting, depth, curAl, rem, tp
     al_truthy(xaoRefineTypeFormP(expr, curAl, visiting)) &&
     al_truthy(xaoRefinePredsStrictP(tail(tail(expr)))))) {
     return xaoTypeExprLoopEffCtx(cons([hd, intarg, subst, visiting, depth, curAl], rem), tpset, epset, allowUser, aliases);
-  } else if (al_equal(s, "!vec")) {
+  } else if ((al_equal(s, "!vec") || al_equal(s, "&vec"))) {
     if (((intarg === null) && (argc === 1n))) {
       return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
     } else if (((intarg === null) &&
@@ -2330,7 +2317,7 @@ function xaoTypeExprAppStep(expr, intarg, subst, visiting, depth, curAl, rem, tp
     } else {
       return null;
     }
-  } else if (al_truthy(xaoUniqTypedVecCtorP(s))) {
+  } else if ((al_truthy(xaoUniqTypedVecCtorP(s)) || al_truthy(xaoT21BorTypedVecCtorP(s)))) {
     if (((intarg === null) && (argc === 1n) && al_truthy(xaoVecLenCtxP(head(args), tpset, subst, 0n)))) {
       return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
     } else {
@@ -2361,7 +2348,7 @@ function xaoTypeExprAppStep(expr, intarg, subst, visiting, depth, curAl, rem, tp
     al_equal(s, "future") ||
     al_equal(s, "pid"))) {
     if ((argc === 1n)) {
-      return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
+      return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), ((al_equal(s, "?") && (intarg === null)) ? sym("opt") : true), subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
     } else {
       return null;
     }
@@ -2405,11 +2392,11 @@ function xaoTypeExprAppStep(expr, intarg, subst, visiting, depth, curAl, rem, tp
     }
   } else if (al_equal(s, "fn")) {
     if (((argc === 2n) && al_truthy(xaoProperListP(head(args))))) {
-      return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(head(args)), true, subst, visiting, depth, curAl, cons([head(tail(args)), true, subst, visiting, depth, curAl], rem)), tpset, epset, allowUser, aliases);
+      return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(head(args)), ((intarg === null) ? sym("fn") : true), subst, visiting, depth, curAl, cons([head(tail(args)), ((intarg === null) ? sym("fn") : true), subst, visiting, depth, curAl], rem)), tpset, epset, allowUser, aliases);
     } else if (((argc === 3n) &&
       al_truthy(xaoProperListP(head(args))) &&
       al_truthy(xaoValidFnEffSpecCtxP(nth(2n, args), epset, subst, depth)))) {
-      return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(head(args)), true, subst, visiting, depth, curAl, cons([head(tail(args)), true, subst, visiting, depth, curAl], rem)), tpset, epset, allowUser, aliases);
+      return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(head(args)), ((intarg === null) ? sym("fn") : true), subst, visiting, depth, curAl, cons([head(tail(args)), ((intarg === null) ? sym("fn") : true), subst, visiting, depth, curAl], rem)), tpset, epset, allowUser, aliases);
     } else {
       return null;
     }
@@ -3089,12 +3076,12 @@ function xaoOrLooksLikePredLoop(stk, valEnv) {
       const hs = stringDowncase(al_str(hd));
       if (al_equal(hs, "or")) {
         return xaoOrLooksLikePredLoop(xaoAppendFast(tail(e), rem), valEnv);
-      } else if (((al_truthy(xaoTypedVecCtorP(hs)) || al_truthy(xaoUniqTypedVecCtorP(hs))) &&
+      } else if ((al_truthy(xaoT21AnyPackedVecCtorP(hs)) &&
         (!((!(valEnv === null)) && al_eq(al_map_get_or(valEnv, hd, null), true))))) {
         return xaoOrLooksLikePredLoop(rem, valEnv);
-      } else if (((al_equal(hs, "vec") || al_equal(hs, "!vec")) &&
+      } else if (((al_equal(hs, "vec") || al_equal(hs, "!vec") || al_equal(hs, "&vec")) &&
         al_truthy(xaoListLenEq(tail(e), 2n)) &&
-        al_truthy(xaoValidVecLenP(nth(2n, e))))) {
+        al_truthy(xaoT21LenShapeP(nth(2n, e))))) {
         return xaoOrLooksLikePredLoop(cons(head(tail(e)), rem), valEnv);
       } else if (al_truthy(xaoSymLitTypeP(e))) {
         return xaoOrLooksLikePredLoop(rem, valEnv);
@@ -3269,6 +3256,7 @@ function xaoSplitRetRefinementWithCtx(rawret, tpset, epset, valEnv) {
         al_equal(ts, "vec") ||
         al_equal(ts, "pvec") ||
         al_equal(ts, "!vec") ||
+        al_equal(ts, "&vec") ||
         al_equal(ts, "future") ||
         al_equal(ts, "pid"))) {
         if (al_truthy(xaoRetIsPredWithP(p0, tpset, epset, valEnv))) {
@@ -3276,6 +3264,8 @@ function xaoSplitRetRefinementWithCtx(rawret, tpset, epset, valEnv) {
         } else {
           return cons(rawret, null);
         }
+      } else if ((al_truthy(xaoT21AnyPackedVecCtorP(ts)) && al_truthy(xaoT21LenHeadP(p0, tpset, epset)))) {
+        return cons(rawret, null);
       } else if ((al_truthy(xaoSymBangP(t0)) ||
         al_truthy(xaoBuiltinTypeNameP(ts)) ||
         ((!(tpset === null)) && tpset.has(ts)))) {

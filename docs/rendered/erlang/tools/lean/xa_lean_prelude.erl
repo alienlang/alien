@@ -3438,7 +3438,8 @@ xal_emit_prelude_parts() ->
         al_cons("Text", xal_emit_prelude_strings()),
         al_cons("", (xal_emit_prelude_bytes() ++ xal_emit_prelude_indexed_containers())),
         al_cons("Text", xal_emit_prelude_printing()),
-        al_cons("", xal_emit_prelude_t18())
+        al_cons("", xal_emit_prelude_t18()),
+        al_cons("", xal_emit_prelude_t21c())
     ].
 
 %% Emit the full prelude in its original declaration order for ordinary extraction.
@@ -3487,7 +3488,8 @@ xal_emit_prelude_exports() ->
             "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
             "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
             xal_emit_prelude_bytes_exports(),
-            xal_emit_prelude_t18_exports()
+            xal_emit_prelude_t18_exports(),
+            xal_emit_prelude_t21c_exports()
         ]
     ).
 

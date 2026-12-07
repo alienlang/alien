@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -841,14 +842,17 @@ def xal_t12_vlen_slot_ok_p(n: Any, tmap: Any) -> bool:
     return (
         True
         if (not (xal_vec_len_lit_p(n) is None))
-        else (
+        else al_or(
             (
-                (xal_tmap_entry_is_zero_p(tmap.get(n)) if (n in tmap) else None)
-                if (not (tmap is None))
+                (
+                    (xal_tmap_entry_is_zero_p(tmap.get(n)) if (n in tmap) else None)
+                    if (not (tmap is None))
+                    else None
+                )
+                if al_truthy(xal_t12_len_sym_p(n))
                 else None
-            )
-            if al_truthy(xal_t12_len_sym_p(n))
-            else None
+            ),
+            lambda: xal_t21c_lin_slot_ok_p(n, tmap)
         )
     )
 

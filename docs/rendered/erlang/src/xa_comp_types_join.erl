@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_join_eval/6, xa_gtyp_join_het_keep/3, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/7, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_arg_pairs_fit/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_elem_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_fit_obl_list/6, xa_gtyp_lit_fit_obl/5, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/5, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/3, xa_gtyp_join_list_keep_neg/2, xa_gtyp_eval_vec_elems/3, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/5, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_lit_list_len/3, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_vecset_obl/3, xa_gtyp_vecset_widen/4, xa_gtyp_first_neg/2, xa_gtyp_neg_kept_chk/5, xa_gtyp_upd_keep_neg/4, xa_gtyp_has_err_p/1, xa_gtyp_rec_upd_keep_neg/4, xa_gtyp_put_inferred_map_chk/6, xa_gtyp_merge_inferred_maps/5, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_wd/2, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_elem_next/8, xa_gtyp_quote_cont_elem/4, xa_gtyp_quote_join_elem/9, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/3, xa_gtyp_append_keep_neg/3, xa_gtyp_append_obl/3, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_join/2, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4]).
+-export([xa_gtyp_join_eval/6, xa_gtyp_join_het_keep/3, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/7, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_arg_pairs_fit/4, xa_gtyp_arg_pairs_fit_loop/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_chk_arg_pairs_raise_loop/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_elem_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_fit_obl_list/6, xa_gtyp_lit_fit_obl/5, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/5, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/3, xa_gtyp_join_list_keep_neg/2, xa_gtyp_eval_vec_elems/3, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/5, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_lit_list_len/3, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_vecset_obl/3, xa_gtyp_vecset_widen/4, xa_gtyp_first_neg/2, xa_gtyp_neg_kept_chk/5, xa_gtyp_upd_keep_neg/4, xa_gtyp_has_err_p/1, xa_gtyp_rec_upd_keep_neg/4, xa_gtyp_put_inferred_map_chk/6, xa_gtyp_merge_inferred_maps/5, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_wd/2, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_elem_next/8, xa_gtyp_quote_cont_elem/4, xa_gtyp_quote_join_elem/9, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/3, xa_gtyp_append_keep_neg/3, xa_gtyp_append_obl/3, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_join/2, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4]).
 
 %% Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 %% preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
@@ -574,7 +574,7 @@ xa_gtyp_env_rebind(Vn, Tp, Alias, Env) ->
         false -> 1
     end,
     Vt1 = xa_avl_put(Vn, nil, Vt0),
-    al_cons(Tm, al_put(al_put(Vt1, (" ?al:" ++ Vn), Alias), Vkey, Nver)).
+    al_cons(Tm, al_put(al_put(al_put(Vt1, (" ?al:" ++ Vn), Alias), (" ?le:" ++ Vn), nil), Vkey, Nver)).
 
 %% Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
 xa_gtyp_env_put(Vn, Tp, Env) ->
@@ -1931,9 +1931,22 @@ xa_gtyp_has_noncov_pos_p(Name, Mode, Idx, N, Subst) ->
         end
     end.
 
-%% Non-raising pass of `xa-gtyp-chk-arg-pairs`: returns `(-1 . dyn)` when every argument fits its expected
-%% type (including effect-claim guards and unknown-value absorption), else `(i . dyn)` for the first failing index.
+%% Non-raising pass of `xa-gtyp-chk-arg-pairs` wrapped in a call-level length transaction: returns
+%% `(-1 . dyn')` when every argument fits and the length system commits, else `(i . dyn)` rolled back.
 xa_gtyp_arg_pairs_fit(Args, Exps, Dyn, I) ->
+    R = xa_gtyp_arg_pairs_fit_loop(Args, Exps, xa_vlu_tx_open(Dyn), I),
+    case (al_car(R) < 0) of
+        true ->
+            Cr = xa_vlu_tx_commit(al_cdr(R)),
+            case al_truthy(al_car(Cr)) of
+                true -> al_cons(-1, al_cdr(Cr));
+                false -> al_cons(0, Dyn)
+            end;
+        false -> al_cons(al_car(R), Dyn)
+    end.
+
+%% Worker of `xa-gtyp-arg-pairs-fit` collecting length equations and gradual absorptions per argument.
+xa_gtyp_arg_pairs_fit_loop(Args, Exps, Dyn, I) ->
     case ((Args =:= nil orelse Args =:= []) orelse (Exps =:= nil orelse Exps =:= [])) of
         true -> al_cons(-1, Dyn);
         false ->
@@ -1941,11 +1954,11 @@ xa_gtyp_arg_pairs_fit(Args, Exps, Dyn, I) ->
             Tk = al_car(Exps),
             case al_truthy(xa_gtyp_arg_skip_p(Ta, Tk, Dyn)) of
                 true ->
-                    xa_gtyp_arg_pairs_fit(
+                    xa_gtyp_arg_pairs_fit_loop(
                         al_cdr(Args),
                         al_cdr(Exps),
                         case (Ta =:= nil orelse Ta =:= []) of
-                            true -> al_cons(xa_gtyp_absorb_unk_deep(Tk, al_car(Dyn)), al_cdr(Dyn));
+                            true -> al_cons(xa_vlu_tx_absorb_type(Tk, xa_gtyp_absorb_unk_deep(Tk, al_car(Dyn))), al_cdr(Dyn));
                             false -> Dyn
                         end,
                         (I + 1)
@@ -1953,7 +1966,7 @@ xa_gtyp_arg_pairs_fit(Args, Exps, Dyn, I) ->
                 false ->
                     Ur = xa_gtyp_compat_one(Ta, Tk, Dyn),
                     case al_truthy(al_car(Ur)) of
-                        true -> xa_gtyp_arg_pairs_fit(al_cdr(Args), al_cdr(Exps), al_cdr(Ur), (I + 1));
+                        true -> xa_gtyp_arg_pairs_fit_loop(al_cdr(Args), al_cdr(Exps), al_cdr(Ur), (I + 1));
                         false -> al_cons(I, Dyn)
                     end
             end
@@ -2011,29 +2024,33 @@ xa_gtyp_chk_arg_pairs(Hn, Args, Exps, State, Dyn) ->
     end.
 
 %% Raising left-to-right pass of `xa-gtyp-chk-arg-pairs`: raises capability errors on function sub-effect
-%% mismatches and type errors on all other mismatches.
+%% mismatches, type errors on argument mismatches, and C4/C5/C6/C7 diagnostics on length transaction failure.
 xa_gtyp_chk_arg_pairs_raise(Hn, Args, Exps, State, Dyn) ->
+    xa_gtyp_chk_arg_pairs_raise_loop(Hn, Args, Exps, State, xa_vlu_tx_open(Dyn)).
+
+%% Worker of `xa-gtyp-chk-arg-pairs-raise` running inside the opened call length transaction.
+xa_gtyp_chk_arg_pairs_raise_loop(Hn, Args, Exps, State, Dyn) ->
     case ((Args =:= nil orelse Args =:= []) orelse (Exps =:= nil orelse Exps =:= [])) of
-        true -> Dyn;
+        true -> xa_vlu_tx_commit_or_raise(Dyn);
         false ->
             Ta = al_car(Args),
             Tk = al_car(Exps),
             case al_truthy(xa_gtyp_arg_skip_p(Ta, Tk, Dyn)) of
                 true ->
-                    xa_gtyp_chk_arg_pairs_raise(
+                    xa_gtyp_chk_arg_pairs_raise_loop(
                         Hn,
                         al_cdr(Args),
                         al_cdr(Exps),
                         State,
                         case (Ta =:= nil orelse Ta =:= []) of
-                            true -> al_cons(xa_gtyp_absorb_unk_deep(Tk, al_car(Dyn)), al_cdr(Dyn));
+                            true -> al_cons(xa_vlu_tx_absorb_type(Tk, xa_gtyp_absorb_unk_deep(Tk, al_car(Dyn))), al_cdr(Dyn));
                             false -> Dyn
                         end
                     );
                 false ->
                     Ur = xa_gtyp_compat_one(Ta, Tk, Dyn),
                     case al_truthy(al_car(Ur)) of
-                        true -> xa_gtyp_chk_arg_pairs_raise(Hn, al_cdr(Args), al_cdr(Exps), State, al_cdr(Ur));
+                        true -> xa_gtyp_chk_arg_pairs_raise_loop(Hn, al_cdr(Args), al_cdr(Exps), State, al_cdr(Ur));
                         false ->
                             Da = xa_gtyp_deref(Ta, al_car(Dyn)),
                             Dk = xa_gtyp_deref(Tk, al_car(Dyn)),

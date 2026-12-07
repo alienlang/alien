@@ -1943,36 +1943,43 @@ xaf_is_refinement_base_sym_p(S, Tmap) ->
                         true ->
                             case (not (al_at(S, 0) =:= 33)) of
                                 true ->
-                                    case (not ((S =:= "or") orelse
-                                        al_truthy(xaf_is_type_ctor_head_p(S)) orelse
-                                        (S =:= "quote") orelse
-                                        (S =:= "quasiquote") orelse
-                                        (S =:= "unquote") orelse
-                                        (S =:= "unquote-splicing") orelse
-                                        (S =:= "struct") orelse
-                                        (S =:= "defstruct") orelse
-                                        (S =:= "data") orelse
-                                        (S =:= "type") orelse
-                                        (S =:= "module") orelse
-                                        (S =:= "import") orelse
-                                        (S =:= "trait") orelse
-                                        (S =:= "impl") orelse
-                                        (S =:= "->") orelse
-                                        (S =:= "nil") orelse
-                                        (S =:= "t") orelse
-                                        (S =:= "_"))) of
+                                    case (not (al_at(S, 0) =:= 38)) of
                                         true ->
-                                            case ((not (Tmap =:= nil orelse Tmap =:= [])) andalso maps:is_key(S, Tmap)) of
+                                            case (not ((S =:= "or") orelse
+                                                (S =:= "+") orelse
+                                                (S =:= "-") orelse
+                                                (S =:= "*") orelse
+                                                al_truthy(xaf_is_type_ctor_head_p(S)) orelse
+                                                (S =:= "quote") orelse
+                                                (S =:= "quasiquote") orelse
+                                                (S =:= "unquote") orelse
+                                                (S =:= "unquote-splicing") orelse
+                                                (S =:= "struct") orelse
+                                                (S =:= "defstruct") orelse
+                                                (S =:= "data") orelse
+                                                (S =:= "type") orelse
+                                                (S =:= "module") orelse
+                                                (S =:= "import") orelse
+                                                (S =:= "trait") orelse
+                                                (S =:= "impl") orelse
+                                                (S =:= "->") orelse
+                                                (S =:= "nil") orelse
+                                                (S =:= "t") orelse
+                                                (S =:= "_"))) of
                                                 true ->
-                                                    Ent = maps:get(S, Tmap, nil),
-                                                    case (Ent =:= nominal) of
-                                                        true -> true;
-                                                        false -> case (Ent =:= 'nominal-param') of
-                                                            true -> nil;
-                                                            false -> (al_len(al_at(Ent, 0)) =:= 0)
-                                                        end
+                                                    case ((not (Tmap =:= nil orelse Tmap =:= [])) andalso maps:is_key(S, Tmap)) of
+                                                        true ->
+                                                            Ent = maps:get(S, Tmap, nil),
+                                                            case (Ent =:= nominal) of
+                                                                true -> true;
+                                                                false -> case (Ent =:= 'nominal-param') of
+                                                                    true -> nil;
+                                                                    false -> (al_len(al_at(Ent, 0)) =:= 0)
+                                                                end
+                                                            end;
+                                                        false -> true
                                                     end;
-                                                false -> true
+                                                false -> nil
                                             end;
                                         false -> nil
                                     end;

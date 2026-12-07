@@ -106,7 +106,7 @@ export function xarT21BorErase(ty: unknown): unknown {
 // local
 function xarT21PySized(base: string, vlen: bigint, slen: string): string {
   if ((al_len(slen) > 0n)) {
-    return xarT12SymLenStr(base, "", "", slen, "py", null);
+    return xarT12SymLenStr(base, "", "", slen, "py", true);
   } else if ((vlen >= 0n)) {
     return ("Annotated[" + base + ", " + al_str(vlen) + "]");
   } else {

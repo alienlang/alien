@@ -441,6 +441,21 @@
         (t (cons (list 'ufresh ubase) (xa-uq-dead-mark vuid dead)))))
     (cons val dead)))
 
+;; True when `base` is one of the six vector container bases produced by the family-polymorphic `vec-*` builtins.
+(def xa-uq-vecx-base-p (base)
+  (xa-str-in base "vec" "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))
+
+;; Exact vector family base of a polymorphic `vec-*` call's first argument when it is a `!T`/`&T` variable, else `"!vecx"`.
+(def xa-uq-vecx-res-base (args env)
+  (if (and (pairp args) (symbolp (car args)))
+    (let ((hit (xa-avl-get (str (car args)) (xa-uq-env-vars env))))
+      (if (null hit)
+        "!vecx"
+        (let* ((slot (nth 0 (cdr hit)))
+               (b (cond ((stringp slot) slot) ((xa-bor-slot-p slot) (nth 1 slot)) (t nil))))
+          (if (and (stringp b) (xa-uq-vecx-base-p b)) b "!vecx"))))
+    "!vecx"))
+
 ;; Requires a value to be an unconsumed unique handle matching `want` (or `"!any"`), consuming `'uvar` and
 ;; verifying container base type.
 (def xa-uq-consume-to-uniq (val want msg env dead)
@@ -462,9 +477,10 @@
          (t (cons (list 'ufresh ubase) (xa-uq-dead-mark vuid dead))))))
     ((and (pairp val) (eq (car val) 'ufresh))
      (let ((ubase (nth 1 val)))
-       (if (or (equal want "!any") (equal ubase want))
-         (cons val dead)
-         (error (cat msg (cat " (expected !" (cat want (cat ", got !" (cat ubase ")")))))) )))
+       (cond
+         ((or (equal want "!any") (equal ubase want)) (cons val dead))
+         ((and (equal ubase "!vecx") (xa-uq-vecx-base-p want)) (cons (list 'ufresh want) dead))
+         (t (error (cat msg (cat " (expected !" (cat want (cat ", got !" (cat ubase ")"))))))))))
     (t (error msg))))
 
 ;; Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
@@ -475,12 +491,13 @@
     ((xa-bor-val-p v2) v2)
     ((eq v1 'err) v2)
     ((eq v2 'err) v1)
-    ((and (pairp v1)
-       (pairp v2)
-       (eq (car v1) 'ufresh)
-       (eq (car v2) 'ufresh)
-       (equal (nth 1 v1) (nth 1 v2)))
-     v1)
+    ((and (pairp v1) (pairp v2) (eq (car v1) 'ufresh) (eq (car v2) 'ufresh))
+     (let ((b1 (nth 1 v1)) (b2 (nth 1 v2)))
+       (cond
+         ((equal b1 b2) v1)
+         ((and (equal b1 "!vecx") (xa-uq-vecx-base-p b2)) v2)
+         ((and (equal b2 "!vecx") (xa-uq-vecx-base-p b1)) v1)
+         (t 'shared))))
     (t 'shared)))
 
 ;; Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
@@ -526,13 +543,20 @@
     ((or (and (equal argc 1) (equal hn "u8-vec-from-list"))
          (and (equal argc 2) (xa-str-in hn "u8-vec-make" "ffi-read-bytes" "sys-fd-read-bytes")))
      "u8-vec")
+    ((or (and (equal argc 2) (xa-str-in hn "vec-append" "vec-push" "vec-take" "vec-drop"))
+         (and (equal argc 3) (equal hn "vec-sub"))
+         (and (equal argc 1) (equal hn "vec-tail")))
+     "!vecx")
     (t nil)))
 
-;; Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only.
+;; Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only.
 (def xa-uq-fresh-ro-p (hn argc)
-  (and (equal argc 2)
-    (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
-      "f32-vec-add" "f32-vec-scale" "i32-vec-add")))
+  (or (and (equal argc 2)
+        (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
+          "f32-vec-add" "f32-vec-scale" "i32-vec-add"
+          "vec-append" "vec-take" "vec-drop"))
+      (and (equal argc 3) (equal hn "vec-sub"))
+      (and (equal argc 1) (equal hn "vec-tail"))))
 
 ;; Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
 ;; gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
@@ -948,6 +972,18 @@
       (if (null bs) kstk (cons (list 'chk-borrows bs) kstk))
       state)))
 
+;; Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
+;; position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+(def xa-uq-eval-vec-push (bhn args env dead uid kstk state)
+  (let* ((ro-arg (list (nth 0 args)))
+         (bs (xa-uq-collect-ro-borrows ro-arg env nil))
+         (rbase (xa-uq-vecx-res-base args env))
+         (k1 (cons (list 'ret-fresh rbase) kstk))
+         (k2 (if (null bs) k1 (cons (list 'chk-borrows bs) k1))))
+    (xa-uq-eval-ro-args-loop ro-arg env dead uid
+      (cons (list 'call-arg nil (list (nth 1 args)) 1 nil bhn env) k2)
+      state)))
+
 ;; Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
 ;; read-only borrows, updaters, and fresh constructors.
 (def xa-uq-eval-call (hn args borrow-p env dead uid kstk state)
@@ -998,6 +1034,8 @@
                      ((and (equal argc 2) (equal bhn "vec-make"))
                       (xa-uq-eval-fn-args (list (car args)) 0 nil bhn env dead uid
                         (cons (list 'vmk-init (nth 1 args) env) kstk) state))
+                     ((and (equal argc 2) (equal bhn "vec-push"))
+                      (xa-uq-eval-vec-push bhn args env dead uid kstk state))
                      ((xa-uq-apply-vec-p bhn args env state)
                       (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh "vec") kstk) state))
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
@@ -1014,9 +1052,10 @@
                           (xa-uq-eval-upd bhn args argc tidx env dead uid kstk state)
                           (let ((fprod (xa-uq-fresh-prod-type bhn argc)))
                             (if (not (null fprod))
-                              (if (xa-uq-fresh-ro-p bhn argc)
-                                (xa-uq-eval-ro-args args env dead uid (cons (list 'ret-fresh fprod) kstk) state)
-                                (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh fprod) kstk) state))
+                              (let ((rbase (if (equal fprod "!vecx") (xa-uq-vecx-res-base args env) fprod)))
+                                (if (xa-uq-fresh-ro-p bhn argc)
+                                  (xa-uq-eval-ro-args args env dead uid (cons (list 'ret-fresh rbase) kstk) state)
+                                  (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh rbase) kstk) state)))
                               (let ((_qchk (if (and (or (equal bhn "funcall") (equal bhn "apply")) (pairp args))
                                              (xa-uq-chk-quote-fn (car args) env state)
                                              t)))

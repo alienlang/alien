@@ -1963,6 +1963,30 @@ function xanPureBuiltinP(op) {
     {
       return true;
     }
+    case sym("vec-append"):
+    {
+      return true;
+    }
+    case sym("vec-push"):
+    {
+      return true;
+    }
+    case sym("vec-sub"):
+    {
+      return true;
+    }
+    case sym("vec-take"):
+    {
+      return true;
+    }
+    case sym("vec-drop"):
+    {
+      return true;
+    }
+    case sym("vec-tail"):
+    {
+      return true;
+    }
     case sym("pvec-empty"):
     {
       return true;

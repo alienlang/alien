@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 171 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eff_sub_p/2, xa_gtyp_eff_definite_p/1, xa_gtyp_eff_claim_p/3, xa_gtyp_claim_push_pol/3, xa_gtyp_claim_push_g/6, xa_gtyp_eff_claim_pol_p/3, xa_gtyp_eff_cast_bad_p/2, xa_gtyp_claim_bot_p/2, xa_gtyp_bot_pos_loop/4, xa_gtyp_rigid_key_p/2, xa_gtyp_rigid_mark/2, xa_gtyp_flex_bot_key/2, xa_gtyp_eff_erase_args_bad_p/5, xa_gtyp_eff_erase_bad_p/2, xa_gtyp_absorb_unk_deep/2, xa_gtyp_absorb_deep_loop/3, xa_gtyp_claim_nom_name/1, xa_gtyp_nom_claim_p/2, xa_gtyp_nom_negclaim_p/2, xa_gtyp_nom_pol_claim_p/3, xa_gtyp_nom_tbl_claim_p/3, xa_gtyp_tp_marked_p/2, xa_gtyp_tp_nmarked_p/2, xa_gtyp_var_join/2, xa_gtyp_var_compose/2, xa_gtyp_tvar_init_list/2, xa_gtyp_tvar_decls/4, xa_gtyp_tvar_vmap_seed/3, xa_gtyp_tvar_vmap_read/3, xa_gtyp_tvar_push_pol/3, xa_gtyp_tvar_push_nom/4, xa_gtyp_tvar_all_inv/2, xa_gtyp_tvar_walk/5, xa_gtyp_tvar_pass/3, xa_gtyp_tvar_fix/2, xa_gtyp_tvar_noms/2, xa_gtyp_with_tvar_noms/2, xa_gtyp_with_claim_noms/2, xa_gtyp_claim_noms/2, xa_gtyp_claim_decls/3, xa_gtyp_claim_tmap/2, xa_gtyp_claim_fix/4, xa_gtyp_claim_pass/6, xa_gtyp_eff_tp_bound/5, xa_gtyp_tp_out_filter/4, xa_gtyp_inf_ret_tp_out_p/2, xa_gtyp_res_tp_out_p/3, xa_gtyp_raw_pol_push/3, xa_gtyp_raw_pol_flip/1, xa_gtyp_raw_tp_out_p/3, xa_gtyp_str_list_in_avl_p/2, xa_gtyp_eff_tp_recheck/7, xa_gtyp_eff_tp_chk_call/5, xa_gtyp_eff_tp_recheck_if/7, xa_gtyp_eff_tp_note_ref/5, xa_gtyp_eff_tp_drain/2, xa_gtyp_eff_tp_drain_loop/3, xa_gtyp_eff_refs_ge/4, xa_gtyp_has_uv_ge_deep_p/4, xa_gtyp_tmap_vals/3, xa_gtyp_eff_remap_refs/4, xa_gtyp_eff_remap_tmap/5, xa_gtyp_uv_rename/3, xa_gtyp_uv_ren_subst/5, xa_gtyp_push_one_to_all/3, xa_gtyp_push_all_to_one/3, xa_gtyp_vec_tp_p/1, xa_gtyp_vec_any_p/2, xa_gtyp_has_vec_tp_p/1, xa_gtyp_strip_vec_tp_ev/2, xa_gtyp_strip_vec_tp_cont/2, xa_gtyp_strip_vec_tp/1, xa_gtyp_strip_het_list/1, xa_gtyp_unify_loop/2, xa_gtyp_unify_loop_n/3, xa_gtyp_unify_eff_cov/4, xa_gtyp_unify_het_slots/5, xa_gtyp_unify_lit_slots/6, xa_gtyp_rigid_raw_p/2, xa_gtyp_bot_sink_bad_p/3, xa_gtyp_bot_sinks_bad_p/3, xa_gtyp_bot_sink_loop/4, xa_gtyp_unify_or_some/4, xa_gtyp_unify_or_all/4, xa_gtyp_unify_or_every/4, xa_gtyp_or_subset_p/2, xa_gtyp_or_set_eq_p/2, xa_gtyp_open_uv_p/1, xa_gtyp_init_dyn/3, xa_gtyp_subst_strict_p/1, xa_gtyp_eff_opaque_atom_ok_p/1, xa_gtyp_eff_opaque_builtin_g_p/1, xa_gtyp_tparams_has_eff_p/1, xa_gtyp_eff_opaque_tmap/2, xa_gtyp_eff_opaque_nom_expand/6, xa_gtyp_eff_opaque_p/5, xa_gtyp_gradual_union_ok_p/3, xa_gtyp_inv_arg_ok_p/3, xa_gtyp_cov_arg_ok_p/3, xa_gtyp_eff_eq_p/2, xa_gtyp_inv_eq_loop/2, xa_gtyp_has_effparam_p/1, xa_gtyp_effvar_decls/3, xa_gtyp_ev_flip/1, xa_gtyp_ev_push/3, xa_gtyp_ev_push_nom/4, xa_gtyp_ev_scan/4, xa_gtyp_ev_flags/3, xa_gtyp_ev_pass/3, xa_gtyp_ev_fix/3, xa_gtyp_ev_seed/2, xa_gtyp_effvar_tbl/2, xa_gtyp_eff_cov_at_p/3, xa_gtyp_join_ev_args/6, xa_gtyp_inv_mode/1, xa_gtyp_inv_mode_at/4, xa_gtyp_inv_arg_mode_ok_p/4, xa_gtyp_inv_args_ok_p/6, xa_gtyp_push_g_args/7, xa_gtyp_needs_recheck_p/6, xa_gtyp_inv_recheck_push/6, xa_gtyp_any_open_uv_p/2, xa_gtyp_args_split_p/6, xa_gtyp_pid_split_p/3, xa_gtyp_unify_one/3, xa_gtyp_compat_one/3, xa_gtyp_lit_bot_p/1, xa_gtyp_lit_bot_loop/2, xa_gtyp_has_bot_p/2, xa_gtyp_has_bot_loop/4, xa_gtyp_bot_fill/3, xa_gtyp_bot_narrow/3, xa_gtyp_bot_fill_ev/6, xa_gtyp_bot_fill_cont/5, xa_gtyp_bot_fill_align/3, xa_gtyp_bot_fill_same_head/3, xa_gtyp_bot_fill_or_member/4, xa_gtyp_bot_fill_alits/2, xa_gtyp_bot_fill_hlits/2, xa_gtyp_bot_exp/3, xa_gtyp_bot_keep/3, xa_gtyp_bot_keep_slots/6, xa_gtyp_uv_chain_end/2, xa_gtyp_bot_rebind_p/4, xa_gtyp_bot_rebind_push/5, xa_gtyp_het_vec_slots_p/1, xa_gtyp_join_eff/2, xa_gtyp_join_nil_with/2, xa_gtyp_param_sub_p/3, xa_gtyp_meet_list_pair/3, xa_gtyp_list_pair_shapes_p/2, xa_gtyp_meet_pair_fit/3, xa_gtyp_meet_param_list/4, xa_gtyp_vn_wide/1, xa_gtyp_join_vn/3, xa_gtyp_join_vn_other_elem/1, xa_gtyp_join_vn_one/3, xa_gtyp_vn_unindex/1]).
+-export([xa_gtyp_eff_sub_p/2, xa_gtyp_eff_definite_p/1, xa_gtyp_eff_claim_p/3, xa_gtyp_claim_push_pol/3, xa_gtyp_claim_push_g/6, xa_gtyp_eff_claim_pol_p/3, xa_gtyp_eff_cast_bad_p/2, xa_gtyp_claim_bot_p/2, xa_gtyp_bot_pos_loop/4, xa_gtyp_rigid_key_p/2, xa_gtyp_rigid_mark/2, xa_gtyp_flex_bot_key/2, xa_gtyp_eff_erase_args_bad_p/5, xa_gtyp_eff_erase_bad_p/2, xa_gtyp_absorb_unk_deep/2, xa_gtyp_absorb_deep_loop/3, xa_gtyp_claim_nom_name/1, xa_gtyp_nom_claim_p/2, xa_gtyp_nom_negclaim_p/2, xa_gtyp_nom_pol_claim_p/3, xa_gtyp_nom_tbl_claim_p/3, xa_gtyp_tp_marked_p/2, xa_gtyp_tp_nmarked_p/2, xa_gtyp_var_join/2, xa_gtyp_var_compose/2, xa_gtyp_tvar_init_list/2, xa_gtyp_tvar_decls/4, xa_gtyp_tvar_vmap_seed/3, xa_gtyp_tvar_vmap_read/3, xa_gtyp_tvar_push_pol/3, xa_gtyp_tvar_push_nom/4, xa_gtyp_tvar_all_inv/2, xa_gtyp_tvar_walk/5, xa_gtyp_tvar_pass/3, xa_gtyp_tvar_fix/2, xa_gtyp_tvar_noms/2, xa_gtyp_with_tvar_noms/2, xa_gtyp_with_claim_noms/2, xa_gtyp_claim_noms/2, xa_gtyp_claim_decls/3, xa_gtyp_claim_tmap/2, xa_gtyp_claim_fix/4, xa_gtyp_claim_pass/6, xa_gtyp_eff_tp_bound/5, xa_gtyp_tp_out_filter/4, xa_gtyp_inf_ret_tp_out_p/2, xa_gtyp_res_tp_out_p/3, xa_gtyp_raw_pol_push/3, xa_gtyp_raw_pol_flip/1, xa_gtyp_raw_tp_out_p/3, xa_gtyp_str_list_in_avl_p/2, xa_gtyp_eff_tp_recheck/7, xa_gtyp_eff_tp_chk_call/5, xa_gtyp_eff_tp_recheck_if/7, xa_gtyp_eff_tp_note_ref/5, xa_gtyp_eff_tp_drain/2, xa_gtyp_eff_tp_drain_loop/3, xa_gtyp_eff_refs_ge/4, xa_gtyp_has_uv_ge_deep_p/4, xa_gtyp_tmap_vals/3, xa_gtyp_eff_remap_refs/4, xa_gtyp_eff_remap_tmap/5, xa_gtyp_uv_rename/3, xa_gtyp_uv_ren_subst/5, xa_gtyp_push_one_to_all/3, xa_gtyp_push_all_to_one/3, xa_gtyp_vec_tp_p/1, xa_gtyp_vec_any_p/2, xa_gtyp_has_vec_tp_p/1, xa_gtyp_strip_vec_tp_ev/2, xa_gtyp_strip_vec_tp_cont/2, xa_gtyp_strip_vec_tp/1, xa_gtyp_strip_het_list/1, xa_gtyp_unify_loop/2, xa_gtyp_unify_loop_n/3, xa_gtyp_unify_eff_cov/4, xa_gtyp_unify_het_slots/5, xa_gtyp_unify_lit_slots/6, xa_gtyp_rigid_raw_p/2, xa_gtyp_bot_sink_bad_p/3, xa_gtyp_bot_sinks_bad_p/3, xa_gtyp_bot_sink_loop/4, xa_gtyp_unify_or_some/4, xa_gtyp_unify_or_some_plain/4, xa_gtyp_unify_or_all/4, xa_gtyp_unify_or_every/4, xa_gtyp_or_subset_p/2, xa_gtyp_or_set_eq_p/2, xa_gtyp_open_uv_p/1, xa_gtyp_init_dyn/3, xa_gtyp_subst_strict_p/1, xa_gtyp_eff_opaque_atom_ok_p/1, xa_gtyp_eff_opaque_builtin_g_p/1, xa_gtyp_tparams_has_eff_p/1, xa_gtyp_eff_opaque_tmap/2, xa_gtyp_eff_opaque_nom_expand/6, xa_gtyp_eff_opaque_p/5, xa_gtyp_gradual_union_ok_p/3, xa_gtyp_inv_arg_ok_p/3, xa_gtyp_cov_arg_ok_p/3, xa_gtyp_eff_eq_p/2, xa_gtyp_inv_eq_loop/2, xa_gtyp_has_effparam_p/1, xa_gtyp_effvar_decls/3, xa_gtyp_ev_flip/1, xa_gtyp_ev_push/3, xa_gtyp_ev_push_nom/4, xa_gtyp_ev_scan/4, xa_gtyp_ev_flags/3, xa_gtyp_ev_pass/3, xa_gtyp_ev_fix/3, xa_gtyp_ev_seed/2, xa_gtyp_effvar_tbl/2, xa_gtyp_eff_cov_at_p/3, xa_gtyp_join_ev_args/6, xa_gtyp_inv_mode/1, xa_gtyp_inv_mode_at/4, xa_gtyp_inv_arg_mode_ok_p/4, xa_gtyp_inv_args_ok_p/6, xa_gtyp_push_g_args/7, xa_gtyp_needs_recheck_p/6, xa_gtyp_inv_recheck_push/6, xa_gtyp_any_open_uv_p/2, xa_gtyp_args_split_p/6, xa_gtyp_pid_split_p/3, xa_gtyp_unify_one/3, xa_gtyp_compat_one/3, xa_gtyp_lit_bot_p/1, xa_gtyp_lit_bot_loop/2, xa_gtyp_has_bot_p/2, xa_gtyp_has_bot_loop/4, xa_gtyp_bot_fill/3, xa_gtyp_bot_narrow/3, xa_gtyp_bot_fill_ev/6, xa_gtyp_bot_fill_cont/5, xa_gtyp_bot_fill_align/3, xa_gtyp_bot_fill_same_head/3, xa_gtyp_bot_fill_or_member/4, xa_gtyp_bot_fill_alits/2, xa_gtyp_bot_fill_hlits/2, xa_gtyp_bot_exp/3, xa_gtyp_bot_keep/3, xa_gtyp_bot_keep_slots/6, xa_gtyp_uv_chain_end/2, xa_gtyp_bot_rebind_p/4, xa_gtyp_bot_rebind_push/5, xa_gtyp_het_vec_slots_p/1, xa_gtyp_join_eff/2, xa_gtyp_join_nil_with/2, xa_gtyp_param_sub_p/3, xa_gtyp_meet_list_pair/3, xa_gtyp_list_pair_shapes_p/2, xa_gtyp_meet_pair_fit/3, xa_gtyp_meet_param_list/4, xa_gtyp_vn_wide/1, xa_gtyp_join_vn/3, xa_gtyp_join_vn_other_elem/1, xa_gtyp_join_vn_one/3, xa_gtyp_vn_unindex/1]).
 
 %% Sub-effecting check: returns `t` when actual effect `eff1` is permitted by expected effect `eff2`
 %% (an unconstrained `nil` actual effect cannot satisfy an explicit monomorphic effect bound).
@@ -420,7 +420,11 @@ xa_gtyp_absorb_deep_loop(Stk, Subst, N) ->
                                         false -> case (al_car(T0) =:= "u") of
                                             true -> xa_gtyp_absorb_deep_loop([al_nth(1, T0) | al_cons(al_nth(2, T0), Rem)], Subst_1, (N + 1));
                                             false -> case (al_car(T0) =:= "vn") of
-                                                true -> xa_gtyp_absorb_deep_loop(al_cons(al_nth(2, T0), Rem), Subst_1, (N + 1));
+                                                true -> xa_gtyp_absorb_deep_loop(
+                                                    al_cons(al_nth(2, T0), Rem),
+                                                    xa_vlu_tx_absorb_slot(al_nth(3, T0), Subst_1),
+                                                    (N + 1)
+                                                );
                                                 false -> xa_gtyp_absorb_deep_loop(Rem, Subst_1, (N + 1))
                                             end
                                         end
@@ -2172,7 +2176,7 @@ xa_gtyp_unify_nil_t1(T2, Rem, Subst, N) ->
     case ((T2 =:= "nil") orelse (T2 =:= "bool") orelse (T2 =:= "list")) of
         true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
         false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "?")) of
-            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+            true -> xa_gtyp_unify_loop_n(Rem, xa_vlu_tx_absorb_type(al_nth(1, T2), Subst), N);
             false -> case ((is_list(T2) andalso T2 =/= []) andalso
                 ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "h")) andalso
                 (al_nth(1, T2) =:= "list")) of
@@ -2641,14 +2645,23 @@ end)));
 %% `(ok . subst)`; failed attempts never leak their bindings because `subst` is persistent, and the shared
 %% step count `n` bounds the search.
 xa_gtyp_unify_or_some(T1, Ms, Subst, N) ->
+    case (al_truthy(Subst) andalso
+        (not al_null(maps:get(" ?vltx", Subst, nil))) andalso
+        al_truthy(xa_vlu_or_has_vn_p(Ms, Subst))) of
+        true -> xa_vlu_or_some(T1, Ms, Subst, N);
+        false -> xa_gtyp_unify_or_some_plain(T1, Ms, Subst, N)
+    end.
+
+%% Plain member-by-member union matching when no active length-indexed disjunction is present.
+xa_gtyp_unify_or_some_plain(T1, Ms, Subst, N) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> al_cons(nil, Subst);
         false ->
             _C = xa_gtyp_size_chk(N, (4 * xa_gtyp_size_lim())),
             R = xa_gtyp_unify_loop_n([al_cons(T1, al_car(Ms))], Subst, N),
-            case al_truthy(al_car(R)) of
+            case (al_truthy(al_car(R)) andalso al_truthy(xa_vlu_tx_trial_ok_p(al_cdr(R)))) of
                 true -> R;
-                false -> xa_gtyp_unify_or_some(T1, al_cdr(Ms), Subst, (N + 1))
+                false -> xa_gtyp_unify_or_some_plain(T1, al_cdr(Ms), Subst, (N + 1))
             end
     end.
 
@@ -3082,7 +3095,8 @@ xa_gtyp_inv_eq_loop(Stk, Subst) ->
                                                                                     false -> nil
                                                                                 end;
                                                                                 false -> case (al_car(A) =:= "vn") of
-                                                                                    true -> case ((al_nth(1, A) =:= al_nth(1, B)) andalso (al_nth(3, A) =:= al_nth(3, B))) of
+                                                                                    true -> case ((al_nth(1, A) =:= al_nth(1, B)) andalso
+                                                                                        (xa_vecn_deref_len(al_nth(3, A), Subst) =:= xa_vecn_deref_len(al_nth(3, B), Subst))) of
                                                                                         true -> xa_gtyp_inv_eq_loop(al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem), Subst);
                                                                                         false -> nil
                                                                                     end;
@@ -4475,11 +4489,12 @@ xa_gtyp_join_vn(D1, D2, Subst) ->
                     true -> nil;
                     false -> al_nth(1, D1)
                 end;
-                false -> case (al_nth(3, D1) =:= al_nth(3, D2)) of
+                false -> case ((not al_null(xa_vecn_deref_len(al_nth(3, D1), Subst))) andalso
+                    (xa_vecn_deref_len(al_nth(3, D1), Subst) =:= xa_vecn_deref_len(al_nth(3, D2), Subst))) of
                     true -> xa_gtyp_mk_vn_k(
                         al_nth(1, D1),
                         al_nth(2, D1),
-                        al_nth(3, D1),
+                        xa_vecn_deref_len(al_nth(3, D1), Subst),
                         case xa_nth_safe(4, D1) of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->

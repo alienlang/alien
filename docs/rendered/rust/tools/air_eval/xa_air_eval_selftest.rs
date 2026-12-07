@@ -450,7 +450,8 @@ pub fn xaire_run_all_self_tests() -> XaaeStList {
     let __th_18 = xaire_tests_17(__th_17);
     let __th_19 = xaire_tests_18(__th_18);
     let __th_20 = xaire_tests_19(__th_19);
-    reverse(__th_20)
+    let __th_21 = xaire_tests_20_t21(__th_20);
+    reverse(__th_21)
 }
 
 /// Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

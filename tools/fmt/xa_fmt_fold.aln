@@ -244,6 +244,7 @@
       (equal s "map-keys") (equal s "map-len") (equal s "map-get") (equal s "map-has")
       (equal s "map-put") (equal s "map-del") (equal s "make-map")
       (equal s "vec-len") (equal s "vec-ref")
+      (xaf-t21-vec-builtin-p s)
       (equal s "pvecp") (equal s "pvec-empty") (equal s "pvec-len")
       (equal s "pvec-ref") (equal s "pvec-set") (equal s "pvec-push")
       (equal s "i64") (equal s "f64") (equal s "num") (equal s "number")
@@ -2065,6 +2066,8 @@
                    (values nil nd)))))
             ((xaf-t15-record-head-p hn)
              (xaf-t15-xform-record-type nd items bound flags src))
+            ((and (not (null hn)) (xaf-t21-vecn-head-p hn))
+             (xaf-t21-xform-vecn-type nd items bound flags src))
             ((and (or (equal hn "fn") (equal hn "function")) (pairp (cdr items)))
              (xaf-xform-fn-type nd items bound flags))
             ((equal hn "quote")
@@ -2131,6 +2134,8 @@
             ((and (equal hn "or") (pairp (cdr items)) (xaf-items-have-singleton-type-p (cdr items))) t)
             ((xaf-is-refinement-type-p nd tmap) t)
             ((xaf-t15-record-head-p hn) t)
+            ((and (not (null hn)) (xaf-t21-vecn-head-p hn))
+             (and (xaf-t21-poly-vec-head-p hn) (pairp (cdr items)) (xaf-type-has-wrap-p (xaf-item-node (cadr items)) tmap)))
             (t (xaf-any-p (cdr items) (lambda (it) (xaf-type-has-wrap-p (xaf-item-node it) tmap))))))))))
 
 ;; Tag the `->` atom of a rebuilt `def`/`lambda` return header when its return type follows the 88-col budget.

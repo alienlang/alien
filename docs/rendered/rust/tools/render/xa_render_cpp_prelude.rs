@@ -713,13 +713,7 @@ fn xar_cpp_prelude_sequences(used: HashMap<Val, Val>) -> String {
             "  return c;\n",
             "}\n"
         ),
-        "al_vec_push"(
-            "template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n",
-            "  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n",
-            "  else { (void)v; }\n",
-            "  return c;\n",
-            "}\n"
-        ),
+        "al_vec_push"(xar_t21_cpp_vec_push_def()),
         "al_vec_dot"(
             "template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n",
             "  using E = typename std::decay_t<C>::value_type;\n",
@@ -1473,10 +1467,11 @@ pub fn xar_cpp_render_prelude(body: Val) -> Val {
         )
     );
     let u8 = (if al_truthy(&(needs_val)) { map_put(u7, "AlVal", true) } else { u7 });
-    if (map_keys(u8).len() == 0) {
+    let t21 = xar_t21_cpp_prelude(body);
+    if ((map_keys(u8).len() == 0) && (t21.len() == 0)) {
         ""
     } else {
-        concat("// Alien C++20 lightweight runtime declarations\n", xar_cpp_prelude_code(u8), "\n")
+        concat("// Alien C++20 lightweight runtime declarations\n", xar_cpp_prelude_code(u8), t21, "\n")
     }
 }
 

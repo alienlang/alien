@@ -2737,7 +2737,8 @@ xaf_run_self_test() ->
         xaf_run_wave_t12_self_tests(),
         xaf_run_wave_t15_self_tests(),
         xaf_run_wave_t18_self_tests(),
-        xaf_run_wave_t18b_self_tests()
+        xaf_run_wave_t18b_self_tests(),
+        xaf_run_wave_t21_self_tests()
     ),
     case al_truthy(Ok) of
         true ->

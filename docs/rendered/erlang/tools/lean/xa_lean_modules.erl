@@ -78,7 +78,7 @@ xal_check_i64vec_expr(Expr, Vt, FnName, Vmap) ->
                                                 (rs(xal_check_i64vec_expr(al_car(al_cdr(Expr)), Vt, FnName, Vmap)))(),
                                                 xal_check_i64vec_match_clauses(al_cdr(al_cdr(Expr)), Vt, (Hd =:= match), FnName, Vmap)
                                             );
-                                            false -> case al_truthy(xal_vec_safe_op_p(Hd)) of
+                                            false -> case al_truthy(xal_t21c_vecx_op_p(Hd)) of
                                                 true -> Args = al_cdr(Expr),
                                                 Ra = case al_truthy(xal_proper_list_p(Args)) of
                                                     true -> xal_check_i64vec_list(Args, Vt, FnName, Vmap);
@@ -86,14 +86,25 @@ xal_check_i64vec_expr(Expr, Vt, FnName, Vmap) ->
                                                 end,
                                                 case al_null(al_car(Ra)) of
                                                     true -> Ra;
-                                                    false -> case (al_truthy(xal_proper_list_p(Args)) andalso al_truthy(xal_vec_safe_p(Hd, Args, Vt))) of
-                                                        true -> [true];
-                                                        false -> al_cons(nil, ("Lean verify error: unsafe " ++ al_str(Hd) ++ " in " ++ FnName ++ " (missing provable bounds, range, or matching length guard)"))
-                                                    end
+                                                    false -> xal_t21c_audit_vecx_expr(Hd, Args, Vt, FnName)
                                                 end;
-                                                false -> case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
-                                                    true -> xal_check_i64vec_list(al_cdr(Expr), Vt, FnName, Vmap);
-                                                    false -> [true]
+                                                false -> case al_truthy(xal_vec_safe_op_p(Hd)) of
+                                                    true -> Args_1 = al_cdr(Expr),
+                                                    Ra_1 = case al_truthy(xal_proper_list_p(Args_1)) of
+                                                        true -> xal_check_i64vec_list(Args_1, Vt, FnName, Vmap);
+                                                        false -> [true]
+                                                    end,
+                                                    case al_null(al_car(Ra_1)) of
+                                                        true -> Ra_1;
+                                                        false -> case (al_truthy(xal_proper_list_p(Args_1)) andalso al_truthy(xal_vec_safe_p(Hd, Args_1, Vt))) of
+                                                            true -> [true];
+                                                            false -> al_cons(nil, ("Lean verify error: unsafe " ++ al_str(Hd) ++ " in " ++ FnName ++ " (missing provable bounds, range, or matching length guard)"))
+                                                        end
+                                                    end;
+                                                    false -> case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
+                                                        true -> xal_check_i64vec_list(al_cdr(Expr), Vt, FnName, Vmap);
+                                                        false -> [true]
+                                                    end
                                                 end
                                             end
                                         end
@@ -129,7 +140,7 @@ xal_has_vec_safe_op_loop(Stk) ->
                 true -> Hd = al_car(Expr),
                 Tl = al_cdr(Expr),
                 case is_atom(Hd) of
-                    true -> case al_truthy(xal_vec_safe_op_p(Hd)) of
+                    true -> case (al_truthy(xal_vec_safe_op_p(Hd)) orelse al_truthy(xal_t21c_vecx_op_p(Hd))) of
                         true -> true;
                         false ->
                             xal_has_vec_safe_op_loop(
@@ -2596,14 +2607,14 @@ xal_mod_type_expr_p_with(Expr, Env, AllowBang, InArg) ->
                                     false -> case (N =:= 2) of
                                         true -> case al_truthy(xal_mod_type_expr_p_with(al_car(Args), Env, nil, true)) of
                                             true ->
-                                                xal_vec_len_lit_p(al_car(al_cdr(Args)));
+                                                xal_t21c_len_slot_k_p(al_car(al_cdr(Args)));
                                             false -> nil
                                         end;
                                         false -> nil
                                     end
                                 end;
                                 false -> case al_truthy(xal_packed_vec_base_p(S)) of
-                                    true -> case (N =:= 1) of true -> xal_vec_len_lit_p(al_car(Args)); false -> nil end;
+                                    true -> case (N =:= 1) of true -> xal_t21c_len_slot_k_p(al_car(Args)); false -> nil end;
                                     false -> case (S =:= "map") of
                                         true -> case (N =:= 2) of true -> xal_mod_type_expr_list_p(Args, Env, nil); false -> nil end;
                                         false -> nil
@@ -2618,14 +2629,14 @@ xal_mod_type_expr_p_with(Expr, Env, AllowBang, InArg) ->
                             false -> case (N =:= 2) of
                                 true -> case al_truthy(xal_mod_type_expr_p_with(al_car(Args), Env, nil, true)) of
                                     true ->
-                                        xal_vec_len_lit_p(al_car(al_cdr(Args)));
+                                        xal_t21c_len_slot_k_p(al_car(al_cdr(Args)));
                                     false -> nil
                                 end;
                                 false -> nil
                             end
                         end;
                         false -> case al_truthy(xal_packed_vec_base_p(S)) of
-                            true -> case (N =:= 1) of true -> xal_vec_len_lit_p(al_car(Args)); false -> nil end;
+                            true -> case (N =:= 1) of true -> xal_t21c_len_slot_k_p(al_car(Args)); false -> nil end;
                             false -> case ((S =:= "list") orelse
                                 (S =:= "pvec") orelse
                                 (S =:= "?") orelse

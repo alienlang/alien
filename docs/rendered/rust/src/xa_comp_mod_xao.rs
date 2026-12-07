@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 130 fns, 0 structs | 7 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 7 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1951,23 +1951,351 @@ pub fn xa_xao_dbase_pin_ok_p(m: Val) -> Val {
     }
 }
 
-/// Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
-pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
-    if xs.is_none() {
-        true
-    } else if (!pairp(xs)) {
-        panic!("{}", "Malformed XAO interface items");
+/// Recognizes parameterized `vec` heads (bare, unique `!`, borrowed `&`) whose 3-element form carries a length slot.
+pub fn xa_xao_t21_vec_head_p(hs: Val) -> Val {
+    ((hs == "vec") || ((hs == "!vec") || (hs == "&vec")))
+}
+
+/// Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
+pub fn xa_xao_t21_lenvec_head_p(hs: Val) -> Val {
+    (
+        (hs == "f64-vec") ||
+        (
+            (hs == "i64-vec") ||
+            (
+                (hs == "f32-vec") ||
+                (
+                    (hs == "i32-vec") ||
+                    (
+                        (hs == "u8-vec") ||
+                        (
+                            (hs == "!f64-vec") ||
+                            (
+                                (hs == "!i64-vec") ||
+                                (
+                                    (hs == "!f32-vec") ||
+                                    (
+                                        (hs == "!i32-vec") ||
+                                        (
+                                            (hs == "!u8-vec") ||
+                                            (
+                                                (hs == "&f64-vec") ||
+                                                ((hs == "&i64-vec") || ((hs == "&f32-vec") || ((hs == "&i32-vec") || (hs == "&u8-vec"))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Recognizes structural record type heads (bare, unique `!`, borrowed `&`).
+pub fn xa_xao_t21_rec_head_p(hs: Val) -> Val {
+    ((hs == "record") || ((hs == "!record") || (hs == "&record")))
+}
+
+/// Returns the compound length AST of a direct length-indexed vector type, or nil when atomic or not a vector type.
+pub fn xa_xao_t21_direct_vlin_len(ty: Val) -> Val {
+    if (pairp(ty) && al_truthy(&(xa_proper_list_p(ty))) && symbolp(head(ty)) && (!head(ty).is_none())) {
+        let hs = string_downcase(head(ty).to_string());
+        if (al_truthy(&(xa_xao_t21_vec_head_p(hs))) && (xa_list_len(ty) == 3) && pairp(nth(2, ty))) {
+            nth(2, ty)
+        } else if (al_truthy(&(xa_xao_t21_lenvec_head_p(hs))) && (xa_list_len(ty) == 2) && pairp(nth(1, ty))) {
+            nth(1, ty)
+        } else {
+            None
+        }
     } else {
-        let it = head(xs);
-        if al_truthy(&(xa_xif_item_kind_p(it, "xif-meta"))) {
-            if (pairp(tail(it)) &&
-                tail(tail(it)).is_none() &&
-                al_truthy(&({
-                    let m = nth(1, it);
-                    if pairp(m) {
-                        if symbolp(head(m)) {
-                            {
-                                let mh = string_downcase(head(m).to_string());
+        None
+    }
+}
+
+/// Pushes record field types onto `stk`, rejecting any direct compound vector length in a record field with C9.
+pub fn xa_xao_t21_rec_fields_push(items: Val, stk: Val) -> Val {
+    if pairp(items).is_none() {
+        stk
+    } else if (symbolp(head(items)) &&
+        (!head(items).is_none()) &&
+        (string_downcase(head(items).to_string()) == "&open")) {
+        stk
+    } else {
+        let it = head(items);
+        let fty = (if (pairp(it) && pairp(tail(it))).is_none() { None } else { (if pairp(tail(tail(it))) { nth(2, it) } else { nth(1, it) }) });
+        let bad = xa_xao_t21_direct_vlin_len(fty);
+        if (!bad.is_none()) {
+            panic!("{}", concat("Type error: record field length ", concat(xa_std_format_sexp(bad), " must be a length variable or a literal")));
+        } else {
+            xa_xao_t21_rec_fields_push(tail(items), (if fty.is_none() { stk } else { cons(fty, stk) }))
+        }
+    }
+}
+
+/// Pushes associated-type RHS types of a `(dyn (Trait ...))` spec onto `stk`.
+pub fn xa_xao_t21_dyn_push(items: Val, stk: Val) -> Val {
+    if pairp(items).is_none() {
+        stk
+    } else if (pairp(head(items)) &&
+        al_truthy(&(xa_proper_list_p(head(items)))) &&
+        (xa_list_len(head(items)) == 3) &&
+        symbolp(head(head(items))) &&
+        (head(head(items)).to_string() == "=")) {
+        xa_xao_t21_dyn_push(tail(items), cons(nth(2, head(items)), stk))
+    } else {
+        xa_xao_t21_dyn_push(tail(items), stk)
+    }
+}
+
+/// Validates and reports whether a descriptor string carries an internal `#L:` compound linear length suffix.
+pub fn xa_xao_t21_desc_str_p(s: Val) -> Val {
+    let idx = string_find(s, "#L:", 0);
+    if (idx < 0) {
+        None
+    } else {
+        let slot = xa_vlin_desc_parse((&s[idx..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if slot.is_none() {
+            panic!("{}", "Malformed XAO interface meta item");
+        } else {
+            true
+        }
+    }
+}
+
+/// Walks a type worklist, re-validating every compound length via `xa-vlin-parse` and returning true if any Wave-T21 length occurs.
+pub fn xa_xao_t21_types_chk(stk: Val, found: Val) -> Val {
+    if stk.is_none() {
+        found
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if stringp(x) {
+            xa_xao_t21_types_chk(rem, (if al_truthy(&(found)) { found } else { xa_xao_t21_desc_str_p(x) }))
+        } else if (if pairp(x) { xa_proper_list_p(x) } else { None }).is_none() {
+            xa_xao_t21_types_chk(rem, found)
+        } else if (symbolp(head(x)) && (!head(x).is_none())).is_none() {
+            xa_xao_t21_types_chk(xa_append_fast(x, rem), found)
+        } else {
+            let hs = string_downcase(head(x).to_string());
+            if (hs == "quote") {
+                xa_xao_t21_types_chk(rem, found)
+            } else if (al_truthy(&(xa_xao_t21_vec_head_p(hs))) && (xa_list_len(x) == 3)) {
+                if pairp(nth(2, x)) {
+                    let _v = xa_vlin_parse(nth(2, x));
+                    xa_xao_t21_types_chk(cons(nth(1, x), rem), true)
+                } else {
+                    xa_xao_t21_types_chk(cons(nth(1, x), rem), found)
+                }
+            } else if (al_truthy(&(xa_xao_t21_lenvec_head_p(hs))) && (xa_list_len(x) == 2)) {
+                if pairp(nth(1, x)) {
+                    let _v = xa_vlin_parse(nth(1, x));
+                    xa_xao_t21_types_chk(rem, true)
+                } else {
+                    xa_xao_t21_types_chk(rem, found)
+                }
+            } else if al_truthy(&(xa_xao_t21_rec_head_p(hs))) {
+                xa_xao_t21_types_chk(xa_xao_t21_rec_fields_push(tail(x), rem), found)
+            } else if ((hs == "fn") && pairp(tail(x)) && pairp(tail(tail(x)))) {
+                let rem1 = cons(nth(2, x), rem);
+                xa_xao_t21_types_chk((if al_truthy(&(xa_proper_list_p(nth(1, x)))) { xa_append_fast(nth(1, x), rem1) } else { rem1 }), found)
+            } else if ((hs == "dyn") && pairp(tail(x)) && pairp(nth(1, x))) {
+                xa_xao_t21_types_chk(xa_xao_t21_dyn_push(tail(nth(1, x)), rem), found)
+            } else {
+                xa_xao_t21_types_chk(xa_append_fast(tail(x), rem), found)
+            }
+        }
+    }
+}
+
+/// Collects `:where` constraint type arguments from a generic `def` header tail onto `acc`.
+pub fn xa_xao_t21_where_types(xs: Val, acc: Val) -> Val {
+    if pairp(xs).is_none() {
+        acc
+    } else if (symbolp(head(xs)) &&
+        (!head(xs).is_none()) &&
+        (string_downcase(head(xs).to_string()) == ":where")) {
+        xa_append_fast(tail(xs), acc)
+    } else {
+        xa_xao_t21_where_types(tail(xs), acc)
+    }
+}
+
+/// Collects parameter types, return type, and `:where` constraint types of one `def`/`defun` form onto `acc`.
+pub fn xa_xao_t21_def_types(f: Val, acc: Val) -> Val {
+    if (pairp(f) && (pairp(tail(f)) && pairp(tail(tail(f))))).is_none() {
+        acc
+    } else {
+        let hdr = nth(1, f);
+        let a1 = (if pairp(hdr) { xa_xao_t21_where_types(tail(hdr), acc) } else { acc });
+        let a2 = xa_xif_param_raw_types(nth(2, f), a1);
+        let sig = xa_split_defun_sig(tail(tail(tail(f))));
+        if (al_truthy(&(head(sig))) && (!(stringp(nth(1, sig))))) {
+            cons(nth(1, sig), a2)
+        } else {
+            a2
+        }
+    }
+}
+
+/// Collects parameter and return types from every method tuple of a `__xa_trait_meta` or `__xa_trait_meta2` record.
+pub fn xa_xao_t21_tmethods_types(ms: Val, acc: Val) -> Val {
+    if pairp(ms).is_none() {
+        acc
+    } else {
+        let m = head(ms);
+        xa_xao_t21_tmethods_types(tail(ms), if (pairp(m) && pairp(tail(m)) && pairp(tail(tail(m)))) {
+            xa_xif_param_raw_types(nth(1, m), cons(nth(2, m), acc))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collects associated-type RHS types from `__xa_impl_meta2` bindings onto `acc`.
+pub fn xa_xao_t21_binds_types(bs: Val, acc: Val) -> Val {
+    if pairp(bs).is_none() {
+        acc
+    } else {
+        xa_xao_t21_binds_types(tail(bs), (if (pairp(head(bs)) && pairp(tail(head(bs)))) { cons(nth(1, head(bs)), acc) } else { acc }))
+    }
+}
+
+/// Collects descriptor codes from `__xa_data_meta` variant records and raw field types from `rawvars`.
+pub fn xa_xao_t21_data_types(vmeta: Val, rawvars: Val, acc: Val) -> Val {
+    if pairp(vmeta) {
+        let v = head(vmeta);
+        xa_xao_t21_data_types(tail(vmeta), rawvars, if (pairp(v) && (xa_list_len(v) >= 4) && pairp(nth(3, v))) {
+            xa_append_fast(nth(3, v), acc)
+        } else {
+            acc
+        })
+    } else if pairp(rawvars) {
+        let v = head(rawvars);
+        xa_xao_t21_data_types(None, tail(rawvars), (if (pairp(v) && pairp(tail(v))) { xa_append_fast(tail(v), acc) } else { acc }))
+    } else {
+        acc
+    }
+}
+
+/// Collects signature types from a list of `def`/`defun` forms and a template `links` stub table onto `acc`.
+pub fn xa_xao_t21_defs_links_types(defs: Val, links: Val, acc: Val) -> Val {
+    if pairp(defs) {
+        xa_xao_t21_defs_links_types(tail(defs), links, xa_xao_t21_def_types(head(defs), acc))
+    } else if pairp(links) {
+        let e = head(links);
+        xa_xao_t21_defs_links_types(None, tail(links), if (pairp(e) && (xa_list_len(e) >= 6) && pairp(nth(5, e))) {
+            xa_xao_t21_def_types(nth(5, e), acc)
+        } else {
+            acc
+        })
+    } else {
+        acc
+    }
+}
+
+/// Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+pub fn xa_xao_t21_meta_types(m: Val) -> Val {
+    let mh = string_downcase(head(m).to_string());
+    let ml = xa_list_len(m);
+    if (mh == "__xa_type_meta") {
+        let a0 = (if (ml >= 5) { vec![nth(4, m)] } else { None });
+        if ((ml == 6) &&
+            pairp(nth(5, m)) &&
+            symbolp(head(nth(5, m))) &&
+            (string_downcase((head(nth(5, m))).to_string()) == "ctr") &&
+            pairp(tail(nth(5, m)))) {
+            cons(nth(1, nth(5, m)), a0)
+        } else {
+            a0
+        }
+    } else if (mh == "__xa_struct_meta") {
+        let a0 = (if ((ml >= 4) && pairp(nth(3, m))) { nth(3, m) } else { None });
+        if ((ml >= 6) && pairp(nth(5, m))) {
+            xa_append_fast(nth(5, m), a0)
+        } else {
+            a0
+        }
+    } else if (mh == "__xa_data_meta") {
+        xa_xao_t21_data_types((if (ml >= 4) { nth(3, m) } else { None }), (if (ml >= 7) { nth(6, m) } else { None }), None)
+    } else if ((mh == "__xa_trait_meta") || (mh == "__xa_trait_meta2")) {
+        if (ml >= 5) {
+            xa_xao_t21_tmethods_types(nth(4, m), None)
+        } else {
+            None
+        }
+    } else if (mh == "__xa_impl_meta2") {
+        if (ml >= 6) {
+            xa_xao_t21_binds_types(nth(5, m), None)
+        } else {
+            None
+        }
+    } else if (mh == "__xa_tgen_meta") {
+        xa_xao_t21_defs_links_types((if (ml >= 4) { vec![nth(3, m)] } else { None }), (if (ml >= 5) { nth(4, m) } else { None }), None)
+    } else if (mh == "__xa_pimpl_meta") {
+        xa_xao_t21_defs_links_types((if (ml >= 7) { nth(6, m) } else { None }), (if (ml >= 8) { nth(7, m) } else { None }), None)
+    } else if (mh == "__xa_tdef_meta") {
+        xa_xao_t21_defs_links_types((if (ml >= 5) { vec![nth(4, m)] } else { None }), (if (ml >= 6) { nth(5, m) } else { None }), None)
+    } else {
+        None
+    }
+}
+
+/// Validates any Pillar C compound lengths in metadata form `m` and returns true when `m` requires the `t21` marker.
+pub fn xa_xao_t21_meta_needs_p(m: Val) -> Val {
+    xa_xao_t21_types_chk(xa_xao_t21_meta_types(m), None)
+}
+
+/// Validates any Pillar C compound lengths in signature stub `st` and returns true when `st` requires the `t21` marker.
+pub fn xa_xao_t21_stub_needs_p(st: Val) -> Val {
+    xa_xao_t21_types_chk(xa_xao_t21_def_types(st, None), None)
+}
+
+/// Validates a `(xif-unit <index> <t21-p>)` producer boundary item.
+pub fn xa_xao_t21_unit_ok_p(it: Val) -> Val {
+    (
+        pairp(tail(it)) &&
+        (
+            pairp(tail(tail(it))) &&
+            (
+                tail(tail(tail(it))).is_none() &&
+                (
+                    numberp(nth(1, it)) &&
+                    (
+                        (f64p(nth(1, it))).is_none() &&
+                        ((nth(1, it) >= 0) && (al_eq(nth(2, it), true) || (nth(2, it)).is_none()))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group.
+pub fn xa_xao_t21_chk_marker(need: Val, in_grp: Val, grp_id: Val, grp_t21: Val) -> Val {
+    if (al_truthy(&(need)) && (in_grp.is_none() || grp_t21.is_none())) {
+        panic!("{}", concat("cross-unit interface of ", concat((if al_truthy(&(in_grp)) { grp_id } else { "unknown" }), " uses Wave-T21 records without the t21 marker")));
+    } else {
+        true
+    }
+}
+
+/// Validates one `(xif-meta m)` payload and rejects forged `t21` markers inside a `nil`-boundary group.
+pub fn xa_xao_chk_meta_item_p(it: Val, in_grp: Val, grp_t21: Val) -> Val {
+    if pairp(tail(it)) {
+        if tail(tail(it)).is_none() {
+            {
+                let m = nth(1, it);
+                if pairp(m) {
+                    if symbolp(head(m)) {
+                        {
+                            let mh = string_downcase(head(m).to_string());
+                            if (!(al_truthy(&(in_grp)) &&
+                                    grp_t21.is_none() &&
+                                    (mh == "__xa_xif_feat") &&
+                                    (tail(m) == vec!["t21"]))) {
                                 if (mh == "__xa_struct_meta") {
                                     true
                                 } else {
@@ -1988,7 +2316,10 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                                                                 (if (mh == "__xa_tgen_none") { xa_tgx_valid_none_p(m) } else { None }),
                                                                 || al_or(
                                                                     (if al_truthy(&(xa_trxu_meta_p(m))) { xa_trxu_valid_meta_p(m) } else { None }),
-                                                                    || ((mh == "__xa_xif_feat") && ((tail(m) == vec!["t15"]) || (tail(m) == vec!["t18"])))
+                                                                    || (
+                                                                        (mh == "__xa_xif_feat") &&
+                                                                        ((tail(m) == vec!["t15"]) || ((tail(m) == vec!["t18"]) || (tail(m) == vec!["t21"])))
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -1998,15 +2329,50 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                                         )
                                     }
                                 }
+                            } else {
+                                None
                             }
-                        } else {
-                            None
                         }
                     } else {
                         None
                     }
-                }))) {
-                xa_xao_chk_ifitems(tail(xs))
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
+pub fn xa_xao_chk_ifitems_grp(xs: Val, in_grp: Val, grp_id: Val, grp_t21: Val, seen_pre: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        panic!("{}", "Malformed XAO interface items");
+    } else {
+        let it = head(xs);
+        if al_truthy(&(xa_xif_item_kind_p(it, "xif-unit"))) {
+            if xa_xao_t21_unit_ok_p(it).is_none() {
+                panic!("{}", "Malformed XAO interface unit item");
+            } else if al_truthy(&(seen_pre)) {
+                panic!("{}", "Malformed XAO interface items: item before first xif-unit boundary");
+            } else {
+                xa_xao_chk_ifitems_grp(tail(xs), true, (nth(1, it)).to_string(), (!(nth(2, it)).is_none()), None)
+            }
+        } else if al_truthy(&(xa_xif_item_kind_p(it, "xif-meta"))) {
+            if al_truthy(&(xa_xao_chk_meta_item_p(it, in_grp, grp_t21))) {
+                let neutral = xa_xif_dbase_pin_item_p(it);
+                let _t21 = if al_truthy(&(neutral)) {
+                    true
+                } else {
+                    xa_xao_t21_chk_marker(xa_xao_t21_meta_needs_p(nth(1, it)), in_grp, grp_id, grp_t21)
+                };
+                xa_xao_chk_ifitems_grp(tail(xs), in_grp, grp_id, grp_t21, (if (al_truthy(&(in_grp)) || al_truthy(&(neutral))) { seen_pre } else { true }))
             } else {
                 panic!("{}", "Malformed XAO interface meta item");
             }
@@ -2047,19 +2413,36 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                         None
                     }
                 }))) {
-                xa_xao_chk_ifitems(tail(xs))
+                let _t21 = xa_xao_t21_chk_marker(xa_xao_t21_stub_needs_p(nth(3, it)), in_grp, grp_id, grp_t21);
+                xa_xao_chk_ifitems_grp(tail(xs), in_grp, grp_id, grp_t21, (if al_truthy(&(in_grp)) { seen_pre } else { true }))
             } else {
                 panic!("{}", "Malformed XAO interface sig item");
             }
         } else if al_truthy(&(xa_xif_item_kind_p(it, "xif-ustd"))) {
             if (pairp(tail(it)) && tail(tail(it)).is_none() && stringp(nth(1, it)) && ((nth(1, it)).len() > 0)) {
-                xa_xao_chk_ifitems(tail(xs))
+                xa_xao_chk_ifitems_grp(tail(xs), in_grp, grp_id, grp_t21, seen_pre)
             } else {
                 panic!("{}", "Malformed XAO interface ustd item");
             }
         } else {
             panic!("{}", "Unknown XAO interface item");
         }
+    }
+}
+
+/// Validate that every XAO interface item is a well-formed `(xif-unit ...)`, `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd ...)` tuple.
+pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
+    xa_xao_chk_ifitems_grp(xs, None, None, None, None)
+}
+
+/// Drops `(xif-unit ...)` boundary items after group validation so downstream consumers see one flat item list.
+pub fn xa_xao_drop_unit_items(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_xif_item_kind_p(head(xs), "xif-unit"))) {
+        xa_xao_drop_unit_items(tail(xs), acc)
+    } else {
+        xa_xao_drop_unit_items(tail(xs), cons(head(xs), acc))
     }
 }
 
@@ -2074,9 +2457,11 @@ pub fn xa_xao_unpack_extforms(extforms: Val) -> Val {
         cons(head(extforms), None)
     } else if (pairp(tail(extforms)) && tail(tail(extforms)).is_none()) {
         let _ok1 = xa_xao_chk_extalist(head(extforms));
-        let _ok2 = xa_xao_chk_ifitems(head(tail(extforms)));
-        let _t18 = xa_tref_chk_items_t18(head(tail(extforms)), None, None);
-        cons(head(extforms), head(tail(extforms)))
+        let raw_items = head(tail(extforms));
+        let _ok2 = xa_xao_chk_ifitems(raw_items);
+        let items = xa_xao_drop_unit_items(raw_items, None);
+        let _t18 = xa_tref_chk_items_t18(items, None, None);
+        cons(head(extforms), items)
     } else {
         panic!("{}", "Malformed XAO extforms: unexpected trailing forms");
     }

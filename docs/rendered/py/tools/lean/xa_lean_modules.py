@@ -119,6 +119,17 @@ def xal_check_i64vec_expr(expr, vt, fn_name, vmap):
                 (rs(xal_check_i64vec_expr(head(tail(expr)), vt, fn_name, vmap)))(),
                 xal_check_i64vec_match_clauses(tail(tail(expr)), vt, al_eq(hd, sym("match")), fn_name, vmap)
             )
+        elif al_truthy(xal_t21c_vecx_op_p(hd)):
+            args = tail(expr)
+            ra = (
+                xal_check_i64vec_list(args, vt, fn_name, vmap)
+                if al_truthy(xal_proper_list_p(args))
+                else cons(True, None)
+            )
+            if (head(ra) is None):
+                return ra
+            else:
+                return xal_t21c_audit_vecx_expr(hd, args, vt, fn_name)
         elif al_truthy(xal_vec_safe_op_p(hd)):
             args = tail(expr)
             ra = (
@@ -162,7 +173,7 @@ def xal_has_vec_safe_op_loop(stk):
             hd = head(expr)
             tl = tail(expr)
             if symbolp(hd):
-                if al_truthy(xal_vec_safe_op_p(hd)):
+                if (al_truthy(xal_vec_safe_op_p(hd)) or al_truthy(xal_t21c_vecx_op_p(hd))):
                     return True
                 else:
                     return xal_has_vec_safe_op_loop((rem if (tl is None) else cons(tl, rem)))
@@ -2090,10 +2101,10 @@ def xal_mod_type_expr_p_with(expr, env, allow_bang, in_arg):
         if al_truthy(has_bang):
             return (
                 ((xal_mod_type_expr_p_with(head(args), env, None, True) if al_num_eq(n, 1) else ((
-                    xal_vec_len_lit_p(head(tail(args)))
+                    xal_t21c_len_slot_k_p(head(tail(args)))
                     if al_truthy(xal_mod_type_expr_p_with(head(args), env, None, True))
                     else None
-                ) if al_num_eq(n, 2) else None)) if al_equal(s, "vec") else ((xal_vec_len_lit_p(head(args)) if al_num_eq(n, 1) else None) if al_truthy(xal_packed_vec_base_p(s)) else ((xal_mod_type_expr_list_p(args, env, None) if al_num_eq(n, 2) else None) if al_equal(s, "map") else None)))
+                ) if al_num_eq(n, 2) else None)) if al_equal(s, "vec") else ((xal_t21c_len_slot_k_p(head(args)) if al_num_eq(n, 1) else None) if al_truthy(xal_packed_vec_base_p(s)) else ((xal_mod_type_expr_list_p(args, env, None) if al_num_eq(n, 2) else None) if al_equal(s, "map") else None)))
                 if al_truthy(allow_bang)
                 else None
             )
@@ -2102,14 +2113,14 @@ def xal_mod_type_expr_p_with(expr, env, allow_bang, in_arg):
                 return xal_mod_type_expr_p_with(head(args), env, None, True)
             elif al_num_eq(n, 2):
                 return (
-                    xal_vec_len_lit_p(head(tail(args)))
+                    xal_t21c_len_slot_k_p(head(tail(args)))
                     if al_truthy(xal_mod_type_expr_p_with(head(args), env, None, True))
                     else None
                 )
             else:
                 return None
         elif al_truthy(xal_packed_vec_base_p(s)):
-            return (xal_vec_len_lit_p(head(args)) if al_num_eq(n, 1) else None)
+            return (xal_t21c_len_slot_k_p(head(args)) if al_num_eq(n, 1) else None)
         elif (al_equal(s, "list") or
             al_equal(s, "pvec") or
             al_equal(s, "?") or

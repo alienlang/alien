@@ -1218,7 +1218,8 @@
 ;; admitting a top-level length index only where the caller discharges it.
 (def xan-resolve-type-expr-in (ty tmap norm-amap tp-set ep-set ctx allow-len)
   (if (not (xan-type-expr-p ty tmap tp-set ep-set nil))
-    (cons nil (cat "Invalid type in " ctx ": " (str ty)))
+    (let ((diag (xan-t21c-diagnose-bad-vec-len ty tp-set)))
+      (cons nil (if (not (null diag)) diag (cat "Invalid type in " ctx ": " (str ty)))))
     (xan-let-ok ((_rf (xan-t12-check-refine-pos-in ty tmap norm-amap tp-set ctx allow-len))
                  (exp (xan-t12-expand-type ty tmap norm-amap tp-set allow-len)))
       (if (not (xan-type-expr-expanded-p exp tmap tp-set ep-set nil))
@@ -1237,7 +1238,8 @@
 ;; admitting a top-level length index only where the caller discharges it.
 (def xan-resolve-ret-type-expr-in (ty tmap norm-amap tp-set ep-set ctx allow-len)
   (if (not (xan-type-expr-p ty tmap tp-set ep-set t))
-    (cons nil (cat "Invalid return type in " ctx ": " (str ty)))
+    (let ((diag (xan-t21c-diagnose-bad-vec-len ty tp-set)))
+      (cons nil (if (not (null diag)) diag (cat "Invalid return type in " ctx ": " (str ty)))))
     (xan-let-ok ((_rf (xan-t12-check-refine-pos-in ty tmap norm-amap tp-set ctx allow-len))
                  (exp (xan-t12-expand-type ty tmap norm-amap tp-set allow-len)))
       (if (not (xan-type-expr-expanded-p exp tmap tp-set ep-set t))
@@ -1594,6 +1596,8 @@
                       (xan-type-expr-p p0 tmap tp-set ep-set nil))
                nil
                (or ment (xan-cc-ret-pred-head-p p0))))
+            ((xan-packed-vec-base-p (xan-unbang-type-str t0))
+             (or ment (xan-cc-ret-pred-head-p p0)))
             (t t)))))))
 
 ;; Build the implicit length invariant contributed by a length-indexed vector type, or nil when the type carries
