@@ -22,6 +22,8 @@
        "  gen model <Model> field:type ... [--table-id N]\n"
        "  gen migration <name> [--version N]\n"
        "  gen touch-schema <Model> field:type ... [--table-id N]\n"
+       "  gen openapi --file <api_meta.aln> [--routes-from <app.aln>] [--fn <name>] [--check <path>]\n"
+       "  gen client --lang ts|aln --file <api_meta.aln> [--routes-from <app.aln>] [--fn <name>] [--check <path>]\n"
        "  routes --file <app.aln>\n"
        "  db:status --file <app.aln>\n"
        "  db:migrate --file <app.aln>\n"
@@ -97,6 +99,7 @@
         ((or (not (mvc-cli-name-p key "field")) (s/starts-with key "u-")
              (not (null (member key (list "id" "row-ver" "t" "nil" "false" "p" "schema" "table-id" "unique-cols"
                                         "permit-create" "permit-update" "changeset-create" "changeset-update"
+                                        "api-name" "api-fields" "api-secret-names"
                                         "path" "collection-path" "member-path" "index-view" "show-view" "form-view" "sample"
                                         "valid-p" "validate-custom" "blank-loop" "validate-required" "validate-length"
                                         "validate-range-i64" "included-p" "validate-inclusion" "before-save")))))
@@ -814,20 +817,26 @@
 (def- mvc-cli-head ((xs forms)) -> str
   (if (null xs) "" (mvc-cli-symbol (car xs))))
 
+;; Recognize a route declaration with or without an import qualifier.
 (def- mvc-cli-route-form-p ((head str)) -> bool
   (or (equal head "defroutes") (s/ends-with head "/defroutes")))
 
-;; Collect route declarations in source order, including inside module bodies.
-(def- mvc-cli-route-forms ((xs forms) (acc forms)) -> forms
+;; A defmodel declaration emits a defschema and the same three API accessors.
+(def- mvc-cli-schema-form-p ((head str)) -> bool
+  (or (equal head "defschema") (s/ends-with head "/defschema")
+      (equal head "defmodel") (s/ends-with head "/defmodel")))
+
+;; Collect named declarations in source order, including inside module bodies.
+(def- mvc-cli-decl-forms ((xs forms) (matches (fn (str) bool)) (acc forms)) -> forms
   (if (null xs) (reverse acc)
     (let* ((x (mvc-cli-items (car xs))) (head (mvc-cli-head x)))
       (cond
-        ((and (mvc-cli-route-form-p head) (not (null (cdr x))) (not (equal (mvc-cli-symbol (cadr x)) "")))
-         (mvc-cli-route-forms (cdr xs) (cons (car xs) acc)))
-        ((equal head "progn") (mvc-cli-route-forms (append (cdr x) (cdr xs)) acc))
+        ((and (funcall matches head) (pairp (cdr x)) (not (equal (mvc-cli-symbol (cadr x)) "")))
+         (mvc-cli-decl-forms (cdr xs) matches (cons (car xs) acc)))
+        ((equal head "progn") (mvc-cli-decl-forms (append (cdr x) (cdr xs)) matches acc))
         ((and (equal head "module") (pairp (cdr x)))
-         (mvc-cli-route-forms (append (cddr x) (cdr xs)) acc))
-        (t (mvc-cli-route-forms (cdr xs) acc))))))
+         (mvc-cli-decl-forms (append (cddr x) (cdr xs)) matches acc))
+        (t (mvc-cli-decl-forms (cdr xs) matches acc))))))
 
 (def- mvc-cli-def-p ((xs forms) (name str)) -> bool
   (if (null xs) nil
@@ -836,6 +845,7 @@
             ((equal head "progn") (mvc-cli-def-p (append (cdr x) (cdr xs)) name))
             (t (mvc-cli-def-p (cdr xs) name))))))
 
+;; Derive the macro's exact table names, including names already ending in -routes.
 (def- mvc-cli-table-names ((decls forms) (acc args)) -> args
   (if (null decls) (reverse acc)
     (let ((name (mvc-cli-symbol (cadr (mvc-cli-items (car decls))))))
@@ -924,9 +934,307 @@
               (print (cat "METHOD\tPATH\tCONTROLLER#ACTION\tAUTH\tFORMAT\tHELPER\n" (s/join-nonempty rows "\n"))) 0))))))))
 
 (def- mvc-cli-routes ((tool Toolchain) (path str) (xs forms)) -> i64 (!io !fs-ro !exec !try)
-  (let ((decls (mvc-cli-route-forms xs nil)))
+  (let ((decls (mvc-cli-decl-forms xs mvc-cli-route-form-p nil)))
     (if (null decls) (mvc-cli-error "no defroutes declarations found")
       (sh/with-temp-dir "alien-mvc-routes" (lambda ((dir str)) -> i64 (mvc-cli-routes-temp tool path decls dir))))))
+
+;; Top-level module metadata is not supported; inspect the original file before expanding imports.
+(def- mvc-cli-module-meta-p ((xs forms)) -> bool
+  (and (not (null xs))
+       (let* ((x (mvc-cli-items (car xs))) (h (mvc-cli-head x)))
+         (or (equal h "module")
+             (mvc-cli-module-meta-p (if (equal h "progn") (append (cdr x) (cdr xs)) (cdr xs)))))))
+
+;; Reserve the staging namespace even when the user's import is aliased or selectively opened.
+(def- mvc-cli-reserved-meta-p ((xs forms)) -> bool
+  (and (not (null xs))
+       (let ((x (car xs)))
+         (cond ((pairp x) (mvc-cli-reserved-meta-p (cons (car x) (cons (cdr x) (cdr xs)))))
+               ((and (symbolp x) (or (s/starts-with (str x) "mvc__cli") (s/contains (str x) "/mvc__cli"))) t)
+               (t (mvc-cli-reserved-meta-p (cdr xs)))))))
+
+;; Match the compiler's validated dotted module path grammar before touching the filesystem.
+(def- mvc-cli-module-name-loop ((n str) (i i64) (start bool) (segments i64)) -> bool
+  (if (fx>= i (len n)) (not start)
+    (let* ((b (byte n i)) (alpha (or (mvc-cli-lower b) (mvc-cli-upper b) (fx= b 95))))
+      (cond ((fx= b 46) (and (not start) (fx< segments 8) (mvc-cli-module-name-loop n (fx+ i 1) t (fx+ segments 1))))
+            ((or alpha (and (not start) (or (mvc-cli-digit b) (fx= b 45))))
+             (mvc-cli-module-name-loop n (fx+ i 1) nil segments))
+            (t nil)))))
+
+;; Probe the same ordered module roots, refusing symlinks rather than falling through to another copy.
+(def- mvc-cli-probe-module ((root str) (parts args)) -> (res/Result (? str) str) (!fs-ro !try)
+  (let* ((leaf (null (cdr parts))) (path (sh/path-join root (cat (car parts) (if leaf ".aln" "")))))
+    (cond
+      ((sh/symlink-p path) (res/Err (cat "refusing symlinked module path: " path)))
+      (leaf (cond ((sh/file-p path) (res/Ok path))
+              ((sh/exists-p path) (res/Err (cat "module path is not a regular file: " path)))
+              (t (res/Ok nil))))
+      ((sh/dir-p path) (mvc-cli-probe-module path (cdr parts)))
+      (t (res/Ok nil)))))
+
+;; Resolve each import from the entry directory first, then the configured library root.
+(def- mvc-cli-module-path ((name str) (dir str) (lib str)) -> (res/Result str str) (!fs-ro !try)
+  (if (not (and (fx<= (len name) 64) (mvc-cli-module-name-loop name 0 t 1)))
+    (res/Err (cat "invalid module name: " name))
+    (let ((parts (s/split-char name ".")))
+      (match (mvc-cli-probe-module dir parts)
+        ((res/Err e) (res/Err e))
+        ((res/Ok path)
+         (if (not (null path)) (res/Ok path)
+           (match (mvc-cli-probe-module lib parts)
+             ((res/Err e) (res/Err e))
+             ((res/Ok p) (if (null p) (res/Err (cat "module not found: " name)) (res/Ok p))))))))))
+
+;; Read one dependency and refuse every ambient top-level form, even if the compiler accepts it.
+(def- mvc-cli-read-module ((path str) (name str)) -> (res/Result forms str) !fs-ro
+  (let (((parsed (res/Result forms str)) (res/parse-lisp-result (read-file path))))
+    (match parsed
+      ((res/Err e) (res/Err (cat "cannot parse " path ": " e)))
+      ((res/Ok xs)
+       (let* ((x (if (null xs) nil (mvc-cli-items (car xs))))
+              (right (and (equal (mvc-cli-head x) "module") (pairp (cdr x)) (equal (mvc-cli-symbol (cadr x)) name))))
+         (cond
+           ((and right (null (cdr xs))) (res/Ok (cddr x)))
+           (t (res/Err (cat "imported file " path " must contain exactly one (module " name " ...) form; found "
+                         (cond ((and right (pairp (cdr xs))) (mvc-cli-head (mvc-cli-items (cadr xs))))
+                               ((null xs) "end of file") (t (mvc-cli-head x))))))))))))
+
+;; Check the entire source import closure before expansion, tracking visited module names across cycles.
+(def- mvc-cli-audit-imports ((work forms) (dir str) (lib str) (seen (map str bool))) -> (res/Result bool str) (!fs-ro !try)
+  (if (null work) (res/Ok t)
+    (let* ((x (mvc-cli-items (car work))) (h (mvc-cli-head x)) (tail (cdr work)))
+      (cond
+        ((equal h "progn") (mvc-cli-audit-imports (append (cdr x) tail) dir lib seen))
+        ((not (equal h "import")) (mvc-cli-audit-imports tail dir lib seen))
+        ((mvc-cli-reserved-meta-p (list x)) (res/Err "mvc__cli is reserved for artifact generation"))
+        (t (let ((n (if (pairp (cdr x)) (mvc-cli-symbol (cadr x)) "")))
+             (if (has seen n) (mvc-cli-audit-imports tail dir lib seen)
+               (match (mvc-cli-module-path n dir lib)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok path)
+                  (match (mvc-cli-read-module path n)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok body) (mvc-cli-audit-imports (append body tail) dir lib (put seen n t)))))))))))))
+
+;; Invoke the normal macro expander, capturing only the AST output, not compiler chatter.
+(def- mvc-cli-expand-to ((tool Toolchain) (path str) (out str)) -> (res/Result forms str) (!exec !fs-ro)
+  (let ((r (mvc-cli-compiler tool (list "--expand-macros" "--file" path "--out" out))))
+    (if (fx= (at r 0) 0) (res/parse-lisp-result (read-file out)) (res/Err (at r 2)))))
+
+;; Generic declarations put their name first in a list header.
+(def- mvc-cli-declared-name ((x forms)) -> str
+  (if (not (pairp (cdr x))) ""
+    (let ((n (cadr x))) (mvc-cli-symbol (if (pairp n) (car n) n)))))
+
+;; The expander preserves def and canonicalizes def- to defun-local.
+(def- mvc-cli-expanded-def-p ((h str)) -> bool
+  (or (equal h "def") (equal h "defun") (equal h "defun-local") (equal h "def-")))
+
+;; Inventory every unqualified expanded declaration; no ambient types may generate hidden names.
+(def- mvc-cli-inventory ((xs forms) (path str) (acc (map str bool))) -> (res/Result (map str bool) str)
+  (if (null xs) (res/Ok acc)
+    (let* ((x (mvc-cli-items (car xs))) (h (mvc-cli-head x)) (name (mvc-cli-declared-name x)))
+      (cond
+        ((equal h "progn") (mvc-cli-inventory (append (cdr x) (cdr xs)) path acc))
+        ((or (s/starts-with name "mvc__cli") (s/contains name "/mvc__cli"))
+         (res/Err "mvc__cli is reserved for artifact generation"))
+        ((or (equal h "module") (equal h "import") (s/contains name "/")) (mvc-cli-inventory (cdr xs) path acc))
+        ((and (mvc-cli-expanded-def-p h) (not (equal name ""))) (mvc-cli-inventory (cdr xs) path (put acc name t)))
+        (t (res/Err (cat "unsupported top-level form " h " " name " in " path)))))))
+
+;; Reserve only the three accessors for each declared schema, not arbitrary API-suffixed helpers.
+(def- mvc-cli-api-kinds ((decls forms) (acc (map str sym))) -> (map str sym)
+  (if (null decls) acc
+    (let ((name (mvc-cli-declared-name (mvc-cli-items (car decls)))))
+      (mvc-cli-api-kinds (cdr decls)
+        (put (put (put acc (cat name "-api-name") 'name) (cat name "-api-fields") 'fields)
+          (cat name "-api-secret-names") 'secrets)))))
+
+;; Lookup alone is not enough: ordinary parameterized definitions are never extraction candidates.
+(def- mvc-cli-extract-kind ((x forms) (name str) (tables args) (api-kinds (map str sym))) -> sym
+  (cond ((not (and (pairp (cdr x)) (pairp (cddr x)) (null (nth 2 x)))) 'other)
+        ((member name tables) 'routes)
+        (t (get-or api-kinds name 'other))))
+
+;; Validate the expanded literal body against the exact constructor grammar, not an evaluator.
+(def- mvc-cli-literal-items-p ((xs forms) (kind sym)) -> bool
+  (or (null xs)
+      (and (case kind
+             (routes (not (equal (mvc-cli-route-row (car xs) (map)) "")))
+             (fields (let ((x (mvc-cli-items (car xs))))
+                       (and (fx= (len x) 8) (equal (mvc-cli-head x) "exp.mvc.core/make-apifieldmeta")
+                            (stringp (nth 1 x))
+                            (not (null (member (mvc-cli-quote-value (nth 2 x)) (list "i64" "str" "bool"))))
+                            (mvc-cli-literal-bools-p (cdr (cddr x))))))
+             (secrets (stringp (car xs)))
+             (else nil))
+           (mvc-cli-literal-items-p (cdr xs) kind))))
+
+;; Each projected field flag is a boolean literal, never a callable expression.
+(def- mvc-cli-literal-bools-p ((xs forms)) -> bool
+  (or (null xs) (and (or (eq (car xs) t) (null (car xs))) (mvc-cli-literal-bools-p (cdr xs)))))
+
+;; Match the generated signatures as well as literal bodies, rejecting effect or type expressions.
+(def- mvc-cli-extractable-p ((x forms) (kind sym)) -> bool
+  (and (fx= (len x) 6) (symbolp (cadr x)) (null (nth 2 x)) (eq (nth 3 x) '->)
+       (let ((ty (nth 4 x)) (b (nth 5 x)))
+         (if (eq kind 'name) (and (eq ty 'str) (stringp b))
+           (let* ((ys (mvc-cli-items b))
+                  (want (case kind (routes '(list exp.mvc.core/routedoc))
+                          (fields '(list exp.mvc.core/apifieldmeta)) (else '(list str)))))
+             (and (equal ty want) (equal (mvc-cli-head ys) "list") (mvc-cli-literal-items-p (cdr ys) kind)))))))
+
+;; Compare extracted declarations against the metadata inventory before copying a single form.
+(def- mvc-cli-extract ((xs forms) (path str) (meta str) (names (map str bool)) (tables args) (api-kinds (map str sym))
+                      (seen (map str bool)) (acc forms)) -> (res/Result forms str)
+  (if (null xs) (res/Ok (reverse acc))
+    (let* ((x (mvc-cli-items (car xs))) (h (mvc-cli-head x)) (name (mvc-cli-declared-name x))
+           (kind (if (and (mvc-cli-expanded-def-p h) (not (s/contains name "/")))
+                   (mvc-cli-extract-kind x name tables api-kinds) 'other)))
+      (cond
+        ((equal h "progn") (mvc-cli-extract (append (cdr x) (cdr xs)) path meta names tables api-kinds seen acc))
+        ((eq kind 'other) (mvc-cli-extract (cdr xs) path meta names tables api-kinds seen acc))
+        ((has names name) (res/Err (cat "extracted definition " name " from " path " collides with a definition in " meta)))
+        ((has seen name) (res/Err (cat "duplicate extracted definition " name)))
+        ((not (mvc-cli-extractable-p x kind)) (res/Err (cat name " is not an extractable name or literal definition")))
+        (t (mvc-cli-extract (cdr xs) path meta names tables api-kinds (put seen name t) (cons (car xs) acc)))))))
+
+;; Remove only final LF bytes; other whitespace and non-ASCII bytes are part of the artifact.
+(def- mvc-cli-lf-end ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (mvc-cli-lf-end s (fx- n 1)) n))
+
+;; Stdout and drift checks consume exactly the same bytes.
+(def- mvc-cli-artifact-bytes ((payload str)) -> str
+  (cat (sub payload 0 (mvc-cli-lf-end payload (len payload))) "\n"))
+
+;; Locate the first line whose bytes differ (also reports a truncated file at the right line).
+(def- mvc-cli-drift-line ((expected str) (actual str) (i i64) (line i64)) -> i64
+  (if (or (fx>= i (len expected)) (fx>= i (len actual)) (not (fx= (byte expected i) (byte actual i)))) line
+    (mvc-cli-drift-line expected actual (fx+ i 1) (if (fx= (byte expected i) 10) (fx+ line 1) line))))
+
+;; Avoid print's additional newline; compare only raw bytes on the check path.
+(def- mvc-cli-artifact-output ((payload str) (check (? str))) -> i64 (!io !fs-ro)
+  (let ((artifact (mvc-cli-artifact-bytes payload)))
+    (cond ((null check) (write-stdout artifact) 0)
+          ((not (sh/file-p check)) (mvc-cli-error (cat "not a regular file: " check)))
+          (t (let ((actual (read-file check)))
+               (if (equal artifact actual) 0
+                 (mvc-cli-error (cat "drift in " check " at line " (str (mvc-cli-drift-line artifact actual 0 1))))))))))
+
+;; Decode a single tagged return string from the compiler's last stdout line.
+(def- mvc-cli-decode-artifact ((out str)) -> (res/Result str str)
+  (let* ((n (mvc-cli-lf-end out (len out))) (line (sub out (fx+ 1 (s/last-index-of (sub out 0 n) "\n")) n))
+         ((parsed (res/Result forms str)) (res/parse-lisp-result line)))
+    (match parsed
+      ((res/Ok xs)
+       (if (and (fx= (len xs) 1) (stringp (car xs)))
+         (let ((s (car xs)))
+           (cond ((string-eq-at s 0 "O") (res/Ok (sub s 1 (len s))))
+                 ((string-eq-at s 0 "E") (res/Err (sub s 1 (len s))))
+                 (t (res/Err "invalid artifact result tag"))))
+         (res/Err "expected one artifact result string")))
+      ((res/Err e) (res/Err (cat "cannot decode generated artifact: " e))))))
+
+;; Verify these imports as well, since the staging prelude must not open an ambient module either.
+(def- mvc-cli-artifact-imports () -> forms
+  '((import exp.mvc.openapi :as mvc__cli_oa) (import exp.mvc.core) (import result :as mvc__cli_res)))
+
+;; Build the entry as a reader AST, never interpolating shell or S-expression code.
+(def- mvc-cli-artifact-source ((src str) (defs forms) (kind str) (fn-name str)) -> str
+  (let ((entry `(def mvc__cli-out () -> str
+                  (match (mvc__cli_oa/mvc-openapi-render ,kind (,(sym fn-name)))
+                    ((mvc__cli_res/Ok s) (cat "O" s)) ((mvc__cli_res/Err e) (cat "E" e))))))
+    (cat src "\n" (mvc-cli-print-forms (append (mvc-cli-artifact-imports) defs (list entry)) nil))))
+
+;; Use the common S-expression printer for qualified names and all string escaping.
+(def- mvc-cli-print-forms ((xs forms) (acc args)) -> str
+  (if (null xs) (string-join (reverse acc) "\n")
+    (mvc-cli-print-forms (cdr xs) (cons (format-sexp (car xs)) acc))))
+
+;; Compile and run the staged file without capabilities, reporting compiler diagnostics on failure.
+(def- mvc-cli-run-artifact ((tool Toolchain) (path str) (check (? str))) -> i64 (!io !fs-ro !exec)
+  (let ((r (mvc-cli-compiler tool (list "--caps" "none" "--strict-types" "-O2" "--file" path "--run" "mvc__cli-out"))))
+    (if (not (fx= (at r 0) 0)) (mvc-cli-error (at r 2))
+      (match (mvc-cli-decode-artifact (at r 1))
+        ((res/Ok payload) (mvc-cli-artifact-output payload check)) ((res/Err e) (mvc-cli-error e))))))
+
+;; Exclusively create a mode-0600 sibling, preserving entry-directory module resolution, and always unlink it.
+(def- mvc-cli-stage-artifact ((tool Toolchain) (meta str) (src str) (check (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pid (or (sys-readlink "/proc/self") "cli"))
+         (path (sh/path-join (sh/dirname meta) (cat ".alien-mvc-gen-" pid "-" (sh/rand-hex 16) ".aln")))
+         (fd (fd-open path 77 384)))
+    (if (fx< fd 0) (mvc-cli-error "cannot exclusively create staged metadata file")
+      (let* ((wr (xa-try (lambda () -> i64 (fd-pwrite fd src 0)))) (_closed (fd-close fd))
+             (r (xa-try (lambda () -> i64
+                          (if (and (eq (at wr 0) 'ok) (equal (at wr 1) (len src)))
+                            (mvc-cli-run-artifact tool path check) (mvc-cli-error "cannot write staged metadata file")))))
+             (_removed (sys-unlink path)) ((result (res/Result i64 str)) (res/from-try r)))
+        (match result ((res/Ok code) code) ((res/Err e) (mvc-cli-error e)))))))
+
+;; Read the app's real macro expansion only when requested; never compile or run the effectful app.
+(def- mvc-cli-artifact-extract ((tool Toolchain) (app (? str)) (meta str) (names (map str bool)) (tmp str)) -> (res/Result forms str) (!fs-ro !exec)
+  (cond
+    ((null app) (res/Ok nil))
+    ((not (sh/file-p app)) (res/Err (cat "not a regular file: " app)))
+    (t
+     (let (((parsed (res/Result forms str)) (res/parse-lisp-result (read-file app))))
+       (match parsed
+         ((res/Err e) (res/Err (cat "cannot parse " app ": " e)))
+         ((res/Ok src)
+          (let ((tables (mvc-cli-table-names (mvc-cli-decl-forms src mvc-cli-route-form-p nil) nil))
+                (api-kinds (mvc-cli-api-kinds (mvc-cli-decl-forms src mvc-cli-schema-form-p nil) (map))))
+            (match (mvc-cli-expand-to tool app (sh/path-join tmp "app.aln"))
+              ((res/Err e) (res/Err e))
+              ((res/Ok xs) (mvc-cli-extract xs app meta names tables api-kinds (map) nil))))))))))
+
+;; Inventory metadata first, then stage it only after collision-free extraction.
+(def- mvc-cli-artifact-work ((tool Toolchain) (meta str) (src str) (kind str) (fn-name str) (opts options) (tmp str))
+    -> i64 (!io !fs !fs-ro !exec !try)
+  (match (mvc-cli-expand-to tool meta (sh/path-join tmp "meta.aln"))
+    ((res/Err e) (mvc-cli-error e))
+    ((res/Ok xs)
+     (match (mvc-cli-inventory xs meta (map))
+       ((res/Err e) (mvc-cli-error e))
+       ((res/Ok names)
+        (if (not (has names fn-name)) (mvc-cli-error (cat meta " does not define " fn-name))
+          (match (mvc-cli-artifact-extract tool (get opts "--routes-from") meta names tmp)
+            ((res/Err e) (mvc-cli-error e))
+            ((res/Ok defs)
+             (mvc-cli-stage-artifact tool meta (mvc-cli-artifact-source src defs kind fn-name) (get opts "--check"))))))))))
+
+;; Screen the original file and its transitive imports before requesting even one macro expansion.
+(def- mvc-cli-artifact-meta ((tool Toolchain) (meta str) (src str) (kind str) (fn-name str) (opts options))
+    -> i64 (!io !fs !fs-ro !exec !try)
+  (let (((parsed (res/Result forms str)) (res/parse-lisp-result src)))
+    (match parsed
+      ((res/Err e) (mvc-cli-error (cat "cannot parse " meta ": " e)))
+      ((res/Ok xs)
+       (cond
+         ((mvc-cli-module-meta-p xs) (mvc-cli-error (cat "module metadata files are not supported in v1: " meta)))
+         ((mvc-cli-reserved-meta-p xs) (mvc-cli-error "mvc__cli is reserved for artifact generation"))
+         (t (let ((prelude '((import exp.mvc.openapi) (import exp.mvc.core) (import result))))
+              (match (mvc-cli-audit-imports (append xs prelude) (sh/dirname meta) (toolchain-lib tool) (map))
+                ((res/Err e) (mvc-cli-error e))
+                ((res/Ok _)
+                 (sh/with-temp-dir "alien-mvc-api"
+                   (lambda ((tmp str)) -> i64 (mvc-cli-artifact-work tool meta src kind fn-name opts tmp))))))))))))
+
+;; Check the public command grammar before reading or expanding any source.
+(def- mvc-cli-gen-artifact ((kind str) (in CliInput)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((opts (cliinput-opts in)) (fn-name (get-or opts "--fn" "mvc-openapi-cfg")) (file (get-or opts "--file" ""))
+         (lang (if (equal kind "openapi") "json" (get-or opts "--lang" ""))))
+    (cond
+      ((or (fx= (len fn-name) 0) (fx> (len fn-name) 64) (not (mvc-cli-lower (byte fn-name 0)))
+           (s/starts-with fn-name "mvc__") (not (mvc-cli-name-tail fn-name 1 "field")))
+       (mvc-cli-error "invalid --fn identifier"))
+      ((and (equal kind "client") (not (or (equal lang "ts") (equal lang "aln"))))
+       (mvc-cli-error "gen client requires --lang ts|aln"))
+      ((or (not (null (cliinput-positionals in))) (not (s/ends-with file ".aln")))
+       (mvc-cli-error (cat "expected gen " kind " --file <api_meta.aln>")))
+      ((not (sh/file-p file)) (mvc-cli-error (cat "not a regular file: " file)))
+      (t (let ((path (sh/abs-path file)))
+           (mvc-cli-artifact-meta (mvc-cli-toolchain) path (read-file path) lang fn-name opts))))))
 
 ;; Serve read-only starter previews. Apps that need session or DB wiring supply their own entrypoint.
 (def- mvc-cli-preview ((port str)) -> str
@@ -1000,6 +1308,7 @@
     ((res/Err e) (mvc-cli-error e))
     ((res/Ok in)
      (cond ((equal command "new") (mvc-cli-new in))
+           ((and (equal command "gen") (or (equal kind "openapi") (equal kind "client"))) (mvc-cli-gen-artifact kind in))
            ((equal command "gen") (mvc-cli-gen kind in))
            (t (mvc-cli-file-command command in))))))
 
@@ -1012,7 +1321,10 @@
          (cond ((equal kind "migration") (mvc-cli-accept command kind (cdr rest) (list "--version") nil))
                ((or (equal kind "touch-schema") (equal kind "model") (equal kind "scaffold"))
                 (mvc-cli-accept command kind (cdr rest) (list "--table-id") nil))
-               (t (mvc-cli-error "expected gen scaffold|model|migration|touch-schema (see --help)")))))
+               ((or (equal kind "openapi") (equal kind "client"))
+                (mvc-cli-accept command kind (cdr rest)
+                  (append (list "--file" "--routes-from" "--fn" "--check") (if (equal kind "client") (list "--lang") nil)) nil))
+               (t (mvc-cli-error "expected gen scaffold|model|migration|touch-schema|openapi|client (see --help)")))))
       ((equal command "dev") (mvc-cli-accept command "" rest (list "--file" "--port") nil))
       ((or (equal command "routes") (equal command "db:status") (equal command "db:migrate"))
        (mvc-cli-accept command "" rest (list "--file") nil))
