@@ -5120,6 +5120,11 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
     }
     struct RtCublasLt *lt = st->cublaslt;
     rt_cublaslt_reap_retired(st);
+    /* CR11-W1: zero-stall route (ALIEN_ML_SYM_GEMM / ALIEN_ML_LT_NO_STALL_CACHE) before any cold preparation. */
+    key = rt_lt_packed_defaults(key);
+    int sym = rt_lt_sym_route(st, key, false, (RtSlot *)a, (RtSlot *)b, out, (RtSlot *)bias, NULL,
+                              errcode, errbuf, errsz);
+    if (sym != 0) return sym;
     char bufs_eb[256] = {0};
     RtLtStreamBufs *bufs = rt_lt_stream_bufs(st, bufs_eb, sizeof(bufs_eb));
     if (!bufs) return 0;
@@ -5132,7 +5137,13 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
     if (!hit) {
         if (st->cu.is_capturing) return 0;
         char ec[64] = {0}, eb[256] = {0};
-        if (!rt_lt_entry_prepare(st, bufs, oldest, key, a, b, (RtSlot *)bias, NULL, 0, ec, eb, sizeof(eb))) {
+        uint64_t t0 = rt_sym_now_ns();
+        lt->sym.lt_cache_misses++;
+        const RtSlot *heur_only = rt_sym_gemm_no_stall_cache() ? out : NULL;
+        bool prepared = rt_lt_entry_prepare_ex(st, bufs, oldest, key, a, b, heur_only, (RtSlot *)bias, NULL, 0,
+                                               ec, eb, sizeof(eb));
+        rt_sym_gemm_note_stall(&lt->sym, t0);
+        if (!prepared) {
             if (st->poisoned) {
                 if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", eb);
