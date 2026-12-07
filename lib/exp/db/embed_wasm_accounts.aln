@@ -1,0 +1,51 @@
+;;; Shared pure accounts schema and bulk-load path for the Wasm embeddings.
+
+(module exp.db.embed_wasm_accounts
+  (export max-rows valid-rows-p accounts-schema account-row load-account-rows batch-result)
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+
+  ;; Bound the host-controlled row count to limit the linear-memory budget.
+  (def max-rows () -> i64 200000)
+
+  ;; Require a nonempty batch small enough for wasm32.
+  (def valid-rows-p ((n i64)) -> bool
+    (and (> n 0) (<= n (max-rows))))
+
+  ;; Give both input formats the same table layout and ordered secondary index.
+  (def accounts-schema () -> dbt/TableSchema
+    (dbt/make-tableschema
+      1 "accounts" 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "code" 'i64 nil "")
+            (dbt/make-coldef "balance" 'i64 nil "")
+            (dbt/make-coldef "tier" 'i64 nil ""))
+      (list (dbt/make-indexdef "idx_code" "code" t))
+      'local))
+
+  ;; Keep the caller's code and derive tier from the primary key.
+  (def account-row ((id i64) (bal i64) (code i64)) -> dbt/DbRow
+    (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbInt code)
+                           (dbt/DbInt bal) (dbt/DbInt (fxand id 3)))))
+
+  ;; Bulk insert into a fresh snapshot with an ordered index; duplicates reject the batch.
+  (def load-account-rows ((rows (vec dbt/DbRow))) -> (? st/DbSnap)
+    (match (st/db-create-table (st/db-empty-snap "0123456789abcdef") (accounts-schema))
+      ((res/Err _) nil)
+      ((res/Ok s0)
+       (match (st/db-snap-bulk-put-rows s0 1 rows)
+         ((res/Ok s) s)
+         ((res/Err _) nil)))))
+
+  ;; Return -1 on failure, a count for negative thresholds, or a filtered balance checksum.
+  (def batch-result ((snap (? st/DbSnap)) (thresh i64)) -> i64
+    (cond
+      ((null snap) -1)
+      ((fx< thresh 0) (st/db-snap-count snap 1))
+      (t (match (st/db-build-col-segment snap 1 2)
+           ((res/Err _) -1)
+           ((res/Ok seg)
+            (match (st/db-col-sum-where-ge seg thresh)
+              ((res/Ok pr) (car pr))
+              ((res/Err _) -1))))))))
