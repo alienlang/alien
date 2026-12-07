@@ -69,6 +69,23 @@
   ;; NaN-safe IEEE-754 >= comparison for f64 values.
   (def- f64ge? ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
 
+  ;; exp(x) - 1 without cancellation near 0 (Kahan's rounded-exponential correction); -1 below e^-37, +inf on overflow.
+  (def- expm1 ((x f64)) -> f64
+    (let ((u (m/exp x)))
+      (cond
+        ((f64= u 1.0) x)
+        ((not (f64= (f64- u u) 0.0)) u)
+        ((f64= (f64- u 1.0) -1.0) -1.0)
+        (t (f64* (f64- u 1.0) (f64/ x (m/log u)))))))
+
+  ;; x * exp(a) that survives an over- or underflowing exp(a) when the product itself is representable.
+  (def- mul-exp ((x f64) (a f64)) -> f64
+    (let ((e (m/exp a)))
+      (cond
+        ((f64= x 0.0) x)
+        ((and (sde/stoch-finite? e) (f64> e 2.2250738585072014e-308)) (f64* x e))
+        (t (let ((h (m/exp (f64* 0.5 a)))) (f64* (f64* x h) h))))))
+
   ;; Constructs a validated StochLimits policy through the unified API.
   (def stoch-limits ((max-lanes int) (max-dim int) (max-paths int) (max-steps int)
                      (max-species int) (max-reactions int) (max-events int)) -> (r/Result StochLimits str)
@@ -467,19 +484,18 @@
   ;; Exact Closed-Form Analytical Moments & Strong-Convergence Diagnostics
   ;; ---------------------------------------------------------------------------
 
-  ;; Exact closed-form (mean . variance) of 1D GBM X_T at time T >= 0.
+  ;; Exact closed-form (mean . variance) of 1D GBM X_T at time T >= 0; expm1 keeps small sigma^2 T exact.
   (def stoch-gbm-moments ((x0 f64) (mu f64) (sigma f64) (t-end f64)) -> (r/Result (pair f64 f64) str)
     (if (not (and (sde/stoch-finite? x0) (sde/stoch-finite? mu) (sde/stoch-finite? sigma) (f64ge? sigma 0.0)
                   (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
       (r/Err "stoch: invalid GBM moment parameters")
-      (let* ((em (m/exp (f64* mu t-end)))
-             (mean (f64* x0 em))
-             (var (f64* (f64* mean mean) (f64- (m/exp (f64* (f64* sigma sigma) t-end)) 1.0))))
+      (let* ((mean (mul-exp x0 (f64* mu t-end)))
+             (var (if (f64= x0 0.0) 0.0 (f64* (f64* mean (expm1 (f64* (f64* sigma sigma) t-end))) mean))))
         (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
           (r/Ok (cons mean var))
           (r/Err "stoch: GBM moment overflow")))))
 
-  ;; Exact closed-form (mean . variance) of 1D Ornstein-Uhlenbeck X_T at time T >= 0.
+  ;; Exact closed-form (mean . variance) of 1D Ornstein-Uhlenbeck X_T at time T >= 0, continuous as theta -> 0.
   (def stoch-ou-moments ((x0 f64) (theta f64) (mu f64) (sigma f64) (t-end f64)) -> (r/Result (pair f64 f64) str)
     (if (not (and (sde/stoch-finite? x0) (sde/stoch-finite? theta) (f64ge? theta 0.0) (sde/stoch-finite? mu)
                   (sde/stoch-finite? sigma) (f64ge? sigma 0.0) (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
@@ -487,39 +503,39 @@
       (let* ((s2 (f64* sigma sigma))
              (mean (if (f64= theta 0.0) x0 (f64+ mu (f64* (f64- x0 mu) (m/exp (f64- 0.0 (f64* theta t-end)))))))
              (var (if (f64= theta 0.0) (f64* s2 t-end)
-                    (f64* (f64/ s2 (f64* 2.0 theta)) (f64- 1.0 (m/exp (f64- 0.0 (f64* (f64* 2.0 theta) t-end))))))))
+                    (f64* s2 (f64/ (f64- 0.0 (expm1 (f64- 0.0 (f64* (f64* 2.0 theta) t-end)))) (f64* 2.0 theta))))))
         (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
           (r/Ok (cons mean var))
           (r/Err "stoch: OU moment overflow")))))
 
-  ;; Exact closed-form (mean . variance) of 1D Cox-Ingersoll-Ross X_T at time T >= 0.
+  ;; Exact closed-form (mean . variance) of 1D Cox-Ingersoll-Ross X_T at time T >= 0, continuous as kappa -> 0.
   (def stoch-cir-moments ((x0 f64) (kappa f64) (theta f64) (sigma f64) (t-end f64)) -> (r/Result (pair f64 f64) str)
     (if (not (and (sde/stoch-finite? x0) (f64ge? x0 0.0) (sde/stoch-finite? kappa) (f64> kappa 0.0)
                   (sde/stoch-finite? theta) (f64ge? theta 0.0) (sde/stoch-finite? sigma) (f64ge? sigma 0.0)
                   (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
       (r/Err "stoch: invalid CIR moment parameters")
       (let* ((ek (m/exp (f64- 0.0 (f64* kappa t-end))))
-             (e2k (f64* ek ek))
-             (om (f64- 1.0 ek))
+             (om (f64- 0.0 (expm1 (f64- 0.0 (f64* kappa t-end)))))
+             (gk (f64/ om kappa))
              (s2 (f64* sigma sigma))
              (mean (f64+ theta (f64* (f64- x0 theta) ek)))
-             (var (f64+ (f64* (f64* x0 (f64/ s2 kappa)) (f64- ek e2k))
-                        (f64* (f64* theta (f64/ s2 (f64* 2.0 kappa))) (f64* om om)))))
+             (var (f64+ (f64* (f64* x0 s2) (f64* ek gk))
+                        (f64* (f64* theta s2) (f64* (f64* 0.5 gk) om)))))
         (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
           (r/Ok (cons mean var))
           (r/Err "stoch: CIR moment overflow")))))
 
-  ;; Exact transient (mean . variance) of the Birth-Death CME at time T >= 0 (converging to Poisson k1/k2).
+  ;; Exact transient (mean . variance) of the Birth-Death CME at time T >= 0 (Poisson k1/k2 limit, k1 T as k2 -> 0).
   (def stoch-birth-death-moments ((x0 int) (k1 f64) (k2 f64) (t-end f64)) -> (r/Result (pair f64 f64) str)
     (if (not (and (fixnump x0) (fx>= x0 0) (sde/stoch-finite? k1) (f64ge? k1 0.0)
                   (sde/stoch-finite? k2) (f64> k2 0.0) (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
       (r/Err "stoch: invalid birth-death moment parameters")
       (let* ((fx0 (f64 (sde/stoch-narrow x0)))
              (e (m/exp (f64- 0.0 (f64* k2 t-end))))
-             (om (f64- 1.0 e))
-             (lam (f64/ k1 k2))
-             (mean (f64+ (f64* fx0 e) (f64* lam om)))
-             (var (f64+ (f64* (f64* fx0 e) om) (f64* lam om))))
+             (om (f64- 0.0 (expm1 (f64- 0.0 (f64* k2 t-end)))))
+             (born (f64* k1 (f64/ om k2)))
+             (mean (f64+ (f64* fx0 e) born))
+             (var (f64+ (f64* (f64* fx0 e) om) born)))
         (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
           (r/Ok (cons mean var))
           (r/Err "stoch: birth-death moment overflow")))))
