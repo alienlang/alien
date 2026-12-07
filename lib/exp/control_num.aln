@@ -916,7 +916,7 @@
                      (nz (if (fx<= (fx+ k 4) hi) (f64-vec-ref h3 (fx+ (fx* (fx+ k 4) n) r0)) 0.0)))
                 (qr-chase h3 n lo hi (fx+ k 1) nx ny nz))))))))
 
-  ;; Finds the lowest active row lo <= hi using LAPACK Ahues-Tisseur neighbor deflation and dispatches one QR step.
+  ;; Finds the lowest active row lo <= hi by Ahues-Tisseur deflation, zeroes that subdiagonal as LAPACK does, runs a QR step.
   (def- qr-find-lo ((h !f64-vec) (re !f64-vec) (im !f64-vec) (n i64) (hi i64) (i i64)
                     (iter i64) (tot i64) (max-tot i64) (smlnum f64)) -> (pair f64-vec f64-vec)
     (if (fx<= i 0)
@@ -948,7 +948,7 @@
                             (not (f64> (f64* ba (f64/ ab s))
                                    (fmax smlnum (f64* 2.220446049250313e-16 (f64* bb (f64/ aa s))))))))))))))
         (if defl?
-          (qr-step h re im n i hi iter tot max-tot smlnum)
+          (qr-step (f64-vec-set h (fx+ (fx* i n) i1) 0.0) re im n i hi iter tot max-tot smlnum)
           (qr-find-lo h re im n hi i1 iter tot max-tot smlnum)))))
 
   ;; Deflates a 1x1 or 2x2 block at [lo, hi], or runs one implicit Francis double-shift QR bulge chase.
