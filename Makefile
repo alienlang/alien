@@ -95,7 +95,7 @@ LEAN_MODULES := $(T9C_MODULES) $(LEAN_MODULES)
 # alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
 FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln t15.aln t18.aln t18b.aln selftest.aln) tools/xa_fmt.aln
-IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln ct_air.aln ct.aln ct_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_a64.aln selftest.aln) tools/xa_ir_verify.aln
+IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_a64.aln selftest.aln) tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
 CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln daemon_jit.aln compile.aln bundle.aln verify.aln) tools/xa_cli.aln
@@ -965,7 +965,9 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 #      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 / SSH PQ KEX with live OpenSSL and ssh-keygen).
 #   4. dudect positive control (`ct_dudect_harness.aln`).
 #   5. All 6 OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.py`, PYTHON3 default /usr/bin/python3).
-#   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`).
+#   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`) and the
+#      machine-code audit of every hand-emitted crypto leaf (`alien-ir-verify --ct-leaf` via
+#      `tests/crypto/ct_leaf_audit_test.aln`).
 #   7. PQ ACR TLS / QUIC suites (t63_acr_tls_aes256_mldsa_pq, t64_acr_quic_pq_hw_aead; x86-64 + qemu-aarch64).
 # Set VERIFY_CRYPTO_STRICT=1 to fail on any [SKIP].
 verify-crypto: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify

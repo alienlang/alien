@@ -136,9 +136,94 @@
                          "signed endpoints did not survive recovery")))
             (check (fx= (w/wal-fast-close r out) 0) "buffered test final close failed")))))))
 
+;; Child attempts creation under RLIMIT_FSIZE 0, so its first header write fails with EFBIG.
+(def create-fault-child ((dir str)) -> i64 (!io !fs !fs-ro)
+  (let ((log (w/wal-fast-create dir 16 (w/FastUnbuffered))))
+    (if log
+      (let ((_a (w/wal-fast-abort log))) (print "CREATE-FAULT-OK"))
+      (print "CREATE-FAULT-NIL"))
+    0))
+
+;; True when `path` names nothing, not even a dangling symlink.
+(def- absent? ((path str)) -> bool !fs-ro
+  (null (sys-lstat path)))
+
+;; File type bits of `path` from lstat (S_IFMT), or -1 when it is absent.
+(def- ftype ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (null st) -1 (fxand (nth 2 st) 61440))))
+
+;; Recreate the state a crash inside an older creation left: a log file holding `bytes`, shorter than a header.
+(def- leftover ((dir str) (bytes str)) -> i64 (!fs !fs-ro)
+  (let* ((_m (sys-mkdir dir)) (fd (fd-open (cat dir "/fast.adbw") 22 420))
+         (_ (check (fx>= fd 0) "cannot create leftover fixture"))
+         (rc (if (fx= (len bytes) 0) 0 (fd-pwrite fd bytes 0))) (_c (fd-close fd)))
+    (check (fx= rc (len bytes)) "cannot write leftover fixture")))
+
+;; Create, commit one row, close, then reopen and read the row back.
+(def- create-usable ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((log (must-open (w/wal-fast-create dir 16 (w/FastSync))))
+         ((buf !u8-vec) (w/wal-fast-put log (w/wal-fast-state log) 3 -7 8 -9))
+         (_c (check (fx= (w/wal-fast-close log buf) 0) "close after recreate failed"))
+         (r (must-open (w/wal-fast-open dir 16 (w/FastUnbuffered)))) (st (w/wal-fast-state r)))
+    (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get r st 3)
+      (let* ((_v (check (and ok (fx= a -7) (fx= b 8) (fx= c -9)) "row lost after recreate"))
+             (_t (check (absent? (cat dir "/fast.adbw.tmp")) "creation left fast.adbw.tmp behind")))
+        (check (fx= (w/wal-fast-close r st) 0) "reopen close after recreate failed")))))
+
+;; Creation must fail at once and replace nothing when fast.adbw is a symlink (even to an empty file), a directory
+;; or a FIFO. The FIFO probe runs in a child under timeout, so a blocking open fails the test instead of hanging it.
+(def- special-test ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sl (cat dir "/cf-link")) (_lm (sys-mkdir sl))
+         (_lt (check (write-file (cat sl "/target") "") "cannot write symlink target fixture"))
+         (_ls (check (fx= (at (sys-exec (list "ln" "-s" "target" (cat sl "/fast.adbw")) "") 0) 0)
+                "cannot create symlink fixture"))
+         (_lc (check (and (not (w/wal-fast-create sl 16 (w/FastSync))) (fx= (ftype (cat sl "/fast.adbw")) 40960)
+                          (equal (read-file (cat sl "/target")) "") (absent? (cat sl "/fast.adbw.tmp")))
+                "a symlinked fast.adbw was replaced or written through"))
+         (sd (cat dir "/cf-dir")) (_dm (sys-mkdir sd)) (_dd (sys-mkdir (cat sd "/fast.adbw")))
+         (_dc (check (and (not (w/wal-fast-create sd 16 (w/FastSync))) (fx= (ftype (cat sd "/fast.adbw")) 16384)
+                          (absent? (cat sd "/fast.adbw.tmp")))
+                "a directory named fast.adbw was replaced"))
+         (fi (cat dir "/cf-fifo")) (_fm (sys-mkdir fi))
+         (_fs (check (fx= (at (sys-exec (list "mkfifo" (cat fi "/fast.adbw")) "") 0) 0) "cannot create FIFO fixture"))
+         (r (sys-exec (list "timeout" "30" (car (sys-argv)) "--call" "create-fault-child" "--args" (cat "(\"" fi "\")"))
+              "")))
+    (check (and (fx= (at r 0) 0) (>= (string-find (at r 1) "CREATE-FAULT-NIL" 0) 0)
+                (fx= (ftype (cat fi "/fast.adbw")) 4096) (absent? (cat fi "/fast.adbw.tmp")))
+      "a FIFO named fast.adbw blocked creation or was replaced")))
+
+;; A failed or interrupted creation must leave the directory creatable, never a header-less log on which both
+;; create and open fail forever; a file holding at least a header, or anything but a regular file, is never replaced.
+(def- create-fault-test ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cf (cat dir "/cf")) (_m (sys-mkdir cf))
+         (r (sys-exec (list "sh" "-c" "trap '' XFSZ; ulimit -f 0 && exec \"$0\" --call create-fault-child --args \"$1\""
+                            (car (sys-argv)) (cat "(\"" cf "\")"))
+              ""))
+         (_f (check (>= (string-find (at r 1) "CREATE-FAULT-NIL" 0) 0) "EFBIG did not fail the child creation"))
+         (_g (check (and (absent? (cat cf "/fast.adbw")) (absent? (cat cf "/fast.adbw.tmp")))
+               "EFBIG creation left fast.adbw or fast.adbw.tmp behind"))
+         (_a (create-usable cf))
+         (sc (cat dir "/cf-stale")) (_sm (sys-mkdir sc))
+         (_sw (check (write-file (cat sc "/fast.adbw.tmp") "stale staging bytes from an interrupted creation")
+                "cannot write stale fast.adbw.tmp fixture"))
+         (_s (create-usable sc))
+         (_e (leftover (cat dir "/cf-empty") ""))
+         (_b (create-usable (cat dir "/cf-empty")))
+         (_p (leftover (cat dir "/cf-part") "ADBWF"))
+         (_c (create-usable (cat dir "/cf-part")))
+         (_n (leftover (cat dir "/cf-23") "01234567890123456789012"))
+         (_d (create-usable (cat dir "/cf-23")))
+         (_x (special-test dir))
+         (bad (cat dir "/cf-bad")) (junk "012345678901234567890123") (_j (leftover bad junk)))
+    (check (and (not (w/wal-fast-create bad 16 (w/FastSync))) (not (w/wal-fast-open bad 16 (w/FastSync)))
+                (equal (read-file (cat bad "/fast.adbw")) junk))
+      "a header-sized corrupt log was replaced or opened")))
+
 ;; Exercise the disk modes and failure cases in one private directory tree.
 (def- check-disk ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((_ (kill-test dir))
+  (let* ((_cf (create-fault-test dir))
+         (_ (kill-test dir))
          (_s (replay-tail dir "partial torn record"))
          (_c (replay-tail dir "012345678901234567890123456789012345678901234567"))
          (_ck (checkpoint-test dir)) (_v (victim-test dir)) (_buf (buffered-test dir)))
@@ -369,5 +454,5 @@
       ((res/Ok _)
        (let* ((_cleanup (check (fx= (at rm 0) 0) "test directory cleanup failed"))
               (n (gin-only)) (_v (check (fx= n 500) "GIN count mismatch"))
-              (_p (print "PASS: fast WAL SIGKILL, lifecycle, locking, CRC recovery, checkpoint, sync; 500 GIN oracle edits")))
+              (_p (print "PASS: fast WAL SIGKILL, create faults, lifecycle, locking, CRC recovery, checkpoint, sync; 500 GIN oracle edits")))
          0)))))

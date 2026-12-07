@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 57 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -238,25 +238,27 @@ def xa_a64ae_hash4(acc):
     a1 = xa_a64ae_mul_acc(xa_a64ae_mul_first(a0, 0, 14), 1, 13)
     return xa_a64ae_reduce(xa_a64ae_mul_acc(xa_a64ae_mul_acc(a1, 2, 12), 3, 11), 8)
 
-# Copy `cnt` (1..15) bytes from `[src]` into the zeroed `[sp + 240]` block and load it into v0 (advances `src`,
-# consumes `cnt`, uses x16 and x17).
+# Copy `cnt` (1..15) bytes from `[src]` into the zeroed `[sp + 240]` block and load it into v0. The up-counting
+# frame index x16 = 240 + i < 240 + cnt bounds every stack store to the block (clobbers `src`, `cnt`, x16, x17).
 # local
 def xa_a64ae_partial(acc, lbl, src, cnt):
     __th_1 = acc
     __th_2 = cons([sym("str-x"), 31, 31, 240], __th_1)
     __th_3 = cons([sym("str-x"), 31, 31, 248], __th_2)
-    __th_4 = cons([sym("add-i"), 16, 31, 240], __th_3)
-    __th_5 = cons([sym("lbl"), lbl], __th_4)
-    __th_6 = cons([sym("ldr-b"), 17, src, 0], __th_5)
-    __th_7 = cons([sym("str-b"), 17, 16, 0], __th_6)
-    __th_8 = cons([sym("add-i"), src, src, 1], __th_7)
-    __th_9 = cons([sym("add-i"), 16, 16, 1], __th_8)
-    __th_10 = cons([sym("sub-i"), cnt, cnt, 1], __th_9)
-    __th_11 = cons([sym("cbnz"), cnt, lbl], __th_10)
-    return cons([sym("ldr-q"), 0, 31, 240], __th_11)
+    __th_4 = cons([sym("movz"), 16, 240, 0], __th_3)
+    __th_5 = cons([sym("sub-i"), src, src, 240], __th_4)
+    __th_6 = cons([sym("add-i"), cnt, cnt, 240], __th_5)
+    __th_7 = cons([sym("lbl"), lbl], __th_6)
+    __th_8 = cons([sym("ldr-rb"), 17, src, 16, 0], __th_7)
+    __th_9 = cons([sym("str-rb"), 17, 31, 16, 0], __th_8)
+    __th_10 = cons([sym("add-i"), 16, 16, 1], __th_9)
+    __th_11 = cons([sym("cmp-r"), 16, cnt], __th_10)
+    __th_12 = cons([sym("bcond"), "lo", lbl], __th_11)
+    return cons([sym("ldr-q"), 0, 31, 240], __th_12)
 
 # GHASH `len` bytes at `[ptr]` (4-block aggregated, then 1-block, then zero-padded partial) into X; label prefix
-# `p` must be unique per call site (advances `ptr`, consumes `len`).
+# `p` must be unique per call site. Clobbers `ptr` and `len` (the partial-block copy leaves them biased, not at
+# the buffer end), so callers reload them before reuse.
 # local
 def xa_a64ae_hash_buf(acc, p, ptr, len_2):
     a0 = (
@@ -522,7 +524,8 @@ def xa_a64ae_gcm_ctr_bulk(acc, nr, p):
     )(xa_a64ae_enc1(xa_a64ae_ctr_next(a3, 0), 0, nr))
     return cons([sym("b"), (p + "_b1")], xa_a64ae_hash1(a4))
 
-# Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal.
+# Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal. The
+# up-counting frame index x16 = 240 + i < 240 + x11 (x17 = x16 + 32) bounds every stack access to those blocks.
 # local
 def xa_a64ae_gcm_ctr_tail(acc, nr, p):
     a0 = (
@@ -565,20 +568,20 @@ def xa_a64ae_gcm_ctr_tail(acc, nr, p):
                                                                                                                                                         lambda __th_19:
                                                                                                                                                             cons([sym("ldr-q"), 0, 31, 272], __th_19)
                                                                                                                                                     )(cons([sym("cbnz"), 9, (p + "_ok")], __th_18))
-                                                                                                                                            )(cons([sym("cbnz"), 11, (p + "_rlp")], __th_17))
-                                                                                                                                    )(cons([sym("sub-i"), 11, 11, 1], __th_16))
-                                                                                                                            )(cons([sym("add-i"), 17, 17, 1], __th_15))
-                                                                                                                    )(cons([sym("add-i"), 16, 16, 1], __th_14))
-                                                                                                            )(cons([sym("add-i"), 12, 12, 1], __th_13))
-                                                                                                    )(cons([sym("add-i"), 10, 10, 1], __th_12))
-                                                                                            )(cons([sym("str-b"), 13, 17, 0], __th_11))
-                                                                                    )(cons([sym("str-b"), 13, 12, 0], __th_10))
-                                                                            )(cons([sym("eor-r"), 13, 13, 14], __th_9))
-                                                                    )(cons([sym("ldr-b"), 14, 16, 0], __th_8))
-                                                            )(cons([sym("ldr-b"), 13, 10, 0], __th_7))
-                                                    )(cons([sym("lbl"), (p + "_rlp")], __th_6))
-                                            )(cons([sym("add-i"), 17, 31, 272], __th_5))
-                                    )(cons([sym("add-i"), 16, 31, 240], __th_4))
+                                                                                                                                            )(cons([sym("bcond"), "lo", (p + "_rlp")], __th_17))
+                                                                                                                                    )(cons([sym("cmp-r"), 16, 11], __th_16))
+                                                                                                                            )(cons([sym("add-i"), 16, 16, 1], __th_15))
+                                                                                                                    )(cons([sym("str-rb"), 13, 31, 17, 0], __th_14))
+                                                                                                            )(cons([sym("add-i"), 17, 16, 32], __th_13))
+                                                                                                    )(cons([sym("str-rb"), 13, 12, 16, 0], __th_12))
+                                                                                            )(cons([sym("eor-r"), 13, 13, 14], __th_11))
+                                                                                    )(cons([sym("ldr-rb"), 14, 31, 16, 0], __th_10))
+                                                                            )(cons([sym("ldr-rb"), 13, 10, 16, 0], __th_9))
+                                                                    )(cons([sym("lbl"), (p + "_rlp")], __th_8))
+                                                            )(cons([sym("add-i"), 11, 11, 240], __th_7))
+                                                    )(cons([sym("sub-i"), 12, 12, 240], __th_6))
+                                            )(cons([sym("sub-i"), 10, 10, 240], __th_5))
+                                    )(cons([sym("movz"), 16, 240, 0], __th_4))
                             )(cons([sym("str-x"), 31, 31, 280], __th_3))
                     )(cons([sym("str-x"), 31, 31, 272], __th_2))
             )(cons([sym("str-q"), 0, 31, 240], __th_1))
@@ -593,7 +596,8 @@ def xa_a64ae_gcm_ctr_tail(acc, nr, p):
     __th_2 = cons([sym("lbl"), (p + "_pdone")], __th_1)
     return cons([sym("cbnz"), 9, (p + "_ok")], __th_2)
 
-# Emit the length block, tag computation, seal store / open constant-time compare, and the common epilogue.
+# Emit the length block, tag computation, seal store / open constant-time compare, and the common epilogue, which
+# restores d8..d15 and then zeroes v0..v7, v16..v31 and the key schedule / scratch frame [sp + 0, 288).
 # local
 def xa_a64ae_gcm_final(acc, p):
     a0 = (
@@ -649,9 +653,10 @@ def xa_a64ae_gcm_final(acc, p):
     __th_20 = cons([sym("ldp-d-off"), 10, 11, 31, 38], __th_19)
     __th_21 = cons([sym("ldp-d-off"), 12, 13, 31, 40], __th_20)
     __th_22 = cons([sym("ldp-d-off"), 14, 15, 31, 42], __th_21)
-    __th_23 = cons([sym("add-i"), 31, 31, 352], __th_22)
-    __th_24 = cons([sym("str-x"), 31, 28, 224], __th_23)
-    return cons([sym("ret")], __th_24)
+    __th_23 = xa_a64ae_wipe_tail(288, __th_22)
+    __th_24 = cons([sym("add-i"), 31, 31, 352], __th_23)
+    __th_25 = cons([sym("str-x"), 31, 28, 224], __th_24)
+    return cons([sym("ret")], __th_25)
 
 # Emit a complete AES-GCM leaf at label `lbl` for `nr` rounds with local label prefix `p`.
 # Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
@@ -667,7 +672,22 @@ def xa_a64ae_gcm_ir(lbl, nr, p):
     a4 = xa_a64ae_gcm_ctr_tail(xa_a64ae_gcm_ctr_bulk(a3, nr, p), nr, p)
     return reverse(xa_a64ae_gcm_final(a4, p))
 
-# Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0` at label `lbl` (uses v0, v6, v7, v16..v26 only).
+# Zero v0..v7 and v16..v31, then store v0 over the frame `[sp + 0, n)` (round keys and scratch blocks), so no key
+# schedule, keystream or GHASH state survives a leaf's return.
+# local
+def xa_a64ae_wipe_tail(n, acc):
+    return xa_a64ae_wipe_frame(xa_a64ae_zero_vregs(acc, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]), 0, n)
+
+# Emit zero stores of v0 over `[sp + off, n)` in 16-byte steps.
+# local
+def xa_a64ae_wipe_frame(acc, off, n):
+    if (off >= n):
+        return acc
+    else:
+        return xa_a64ae_wipe_frame(cons([sym("str-q"), 0, 31, off], acc), (off + 16), n)
+
+# Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0` at label `lbl` (uses v0, v6, v7, v16..v26 only; the
+# registers and the 176-byte key schedule frame are zeroed before return).
 # local
 def xa_a64ae_ecb_ir(lbl):
     a0 = xa_a64ae_expand((
@@ -688,9 +708,12 @@ def xa_a64ae_ecb_ir(lbl):
                                     lambda __th_4:
                                         (
                                             lambda __th_5:
-                                                (lambda __th_6: cons([sym("ret")], __th_6))(cons([sym("str-x"), 31, 28, 224], __th_5))
-                                        )(cons([sym("movz"), 0, 0, 0], __th_4))
-                                )(cons([sym("add-i"), 31, 31, 176], __th_3))
+                                                (
+                                                    lambda __th_6:
+                                                        (lambda __th_7: cons([sym("ret")], __th_7))(cons([sym("str-x"), 31, 28, 224], __th_6))
+                                                )(cons([sym("movz"), 0, 0, 0], __th_5))
+                                        )(cons([sym("add-i"), 31, 31, 176], __th_4))
+                                )(xa_a64ae_wipe_tail(176, __th_3))
                         )(cons([sym("str-q"), 0, 13, 0], __th_2))
                 )(cons([sym("ldr-x"), 13, 0, 16], __th_1))
         )(xa_a64ae_enc1((

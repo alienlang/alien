@@ -229,7 +229,7 @@ pub fn xa_acr_a64_manifest_for(a64_asm_ir: Val, td: Val) -> Val {
                 xa_append_fast(
                     xa_acr_rt_asm_roots(),
                     xa_append_fast(
-                        xa_acr_reactor_asm_roots(),
+                        xa_acr_reactor_asm_roots(None),
                         vec![vec!["rt_acr_sys_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]]
                     )
                 )

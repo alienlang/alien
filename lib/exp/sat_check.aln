@@ -1,4 +1,4 @@
-;;; Forward RUP certificate checking on the exp.sat_cdcl arena: the level-0 consequences of the formula and of
+;;; Forward RUP certificate checking on the exp.sat_cdcl_kernel arena: the level-0 consequences of the formula and of
 ;;; every accepted lemma stay assigned, each lemma is checked by assuming its negation at level 1 and propagating
 ;;; with the solver's own two-watched-literal BCP, then retracted and added. Work per lemma is one propagation
 ;;; instead of the quadratic from-scratch replay, and the accepted set is identical: unit propagation reaching a
@@ -7,7 +7,7 @@
 ;;; level-0 facts stay consequences of the original formula, so deletions never make the check accept more.
 (module exp.sat_check
   (import exp.sat_arena)
-  (import exp.sat_cdcl :as c)
+  (import exp.sat_cdcl_kernel :as c)
   (export check-rup-list check-drup-flat)
 
   ;; Copies a signed-literal lemma into the learnt buffer, dropping repeated literals; h-ret gets its size, or -1

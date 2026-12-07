@@ -229,7 +229,7 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                             xa_append_fast(
                                 xa_acr_rt_asm_roots(),
                                 xa_append_fast(
-                                    xa_acr_reactor_asm_roots(),
+                                    xa_acr_reactor_asm_roots(nil),
                                     [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
                                 )
                             );

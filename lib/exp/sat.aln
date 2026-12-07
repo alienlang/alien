@@ -1,11 +1,11 @@
 ;;; Zero-capability CDCL with signed DIMACS literals and independently checkable answers. The search runs on
-;;; the flat-arena engine of exp.sat_cdcl (two watched literals with blockers, binary implication lists, integer
+;;; the flat-arena engine of exp.sat_cdcl_kernel (two watched literals with blockers, binary implication lists, integer
 ;;; EVSIDS heap, first-UIP learning with recursive minimization, Luby restarts and LBD clause reduction), and
 ;;; refutations are replayed by the incremental checker of exp.sat_check.
 (module exp.sat
   (import result :as r)
   (import exp.sat_arena :as a)
-  (import exp.sat_cdcl :as c)
+  (import exp.sat_cdcl_kernel :as c)
   (import exp.sat_check :as k)
   (import exp.sat_dimacs :as d)
   (export SatResult Sat Unsat Unknown SatOpts make-satopts sat-default-opts

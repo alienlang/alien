@@ -32,13 +32,13 @@ For updates follow [@yarivs](http://x.com/yarivs).
   - **Highlights:** **53/7/0** (**0** PyTorch wins) on A100-80GB Llama-3 inference; **140/144 (97.2%)** on 192-vCPU Genoa CPU; **1.05x-3.70x** on 4xA100 TP2/TP4; **352** Lean proofs.
 - **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** ([Guide](docs/ALIEN-DW-GUIDE.md))
   - **Replaces:** DuckDB, ClickHouse, Polars, DataFusion
-  - **Highlights:** AlienQL-only lakehouse sweeping Core (**2.0x-56x**), ClickBench (up to **60x** ClickHouse) & **22/22** TPC-H SF1; **1B-row** 8xA100 Q6 in **1.86 ms** (**537B rows/s**), **10B-row (480 GB)** OOV in **1.98 s** (**5.06B rows/s**), **11.7x** GPU OLAP->ML, **86** public Lean proofs.
+  - **Highlights:** AlienQL-only lakehouse sweeping **5/5** direct `io_uring` Parquet & **22/22** TPC-H SF1 (**1,180 ms** vs DuckDB `1,258 ms`); **101.8 KiB** `AlienDW-Lite` Wasm (**344x** smaller than DuckDB-Wasm); **10B-row (480 GB)** 8xA100 OOV in **1.98 s** (**5.06B rows/s**); **112** Lean proofs.
 - **[7. Operating System (AlienOS)](#7-operating-system-alienos)** ([API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Formal](docs/ALIEN-OS-FORMAL.md) · [Design](docs/ALIEN-OS-DESIGN.md))
   - **Replaces:** C microkernels, Go/Node IPC glue, POSIX ambient authority
-  - **Highlights:** **4/5** `/dev/kvm` Ring-0 workloads beat C `-O3`; CR3+PCID IPC **10.1x** Linux; **1,000** KVM domains ready in **24 ms** (**6.1x** Linux `146 ms`); **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`); **185** public Lean 4 proofs.
+  - **Highlights:** **5/5** `/dev/kvm` Ring-0 workloads beat GCC `-O3` (**0.916x-0.998x**); CR3+PCID IPC **10.1x** Linux; **1,000** KVM domains ready in **24 ms** (**6.18x** Linux `146 ms`); **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`); **185** public Lean 4 proofs.
 - **[8. Browser (AlienBrowser)](#8-browser-alienbrowser)** ([Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
   - **Replaces:** Chromium/Blink, WebKit, ambient-authority JS runtimes
-  - **Highlights:** Capability-isolated AML + Legacy Web engine; **268 us** 720p paint (**3,731 FPS**, beats Rust `-O3`, **4.5x** V8, **3.4x** JSC), **34 us** tab recycle (**3.4x-15.4x** faster), **536 us** cold first frame (**2.25x** faster than HTML5+CSS4), **102** public Lean 4 proofs.
+  - **Highlights:** Capability-isolated AML + Legacy Web engine; **165 us** 720p paint (**6,061 FPS**, **1.30x** C11 `-O3`, **1.60x** Rust `-O3`, **8.39x** V8), **13 us** dirty-tile (**#1**), **377 us** cold first frame (**3.00x** faster than HTML5+CSS4), **132** public Lean 4 proofs.
 
 > **Try the Full Alien Stack in Your Browser (Zero Server):** Launch the **[AlienPic Wasm Playground](https://yariv.github.io/alien/playground/)** ([README](examples/alienpic/playground/README.md) · [Design](docs/ALIENPIC-PLAYGROUND-DESIGN.md)).
 > Runs real Alien-UI, AlienWeb, AlienDB, AlienDW, live Alien-ML training, and quantized Mini-GPT 100% client-side in WebAssembly.
@@ -631,15 +631,16 @@ def loss_and_grads(params, x, target):
 
 ## 6. Data Warehouse (AlienDW)
 
-**AlienDW (`lib/exp/dw/`, 43 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **16 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
-It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Iceberg v2, AlienDB HTAP, and zero-copy GPU VRAM handoff into Alien-ML.
+**AlienDW (`lib/exp/dw/`, 47 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **22 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
+It integrates natively with **5/5 #1 direct-on-disk `io_uring` Parquet pushdown**, Arrow/Iceberg v2, live AlienDB HTAP delta-stripes, and zero-copy 8xA100 GPU VRAM feature-store handoff into Alien-ML DDP.
 
-- **Beats DuckDB, ClickHouse (`chdb`), Polars & DataFusion bit-exact across CPU, Disk Spill & GPU:**
-  - **CPU OLAP & Parquet:** **0.16-0.24 ms** Q1 1M (**2.0x-56x** across **8/8** Core OLAP), **0.003-6.32 ms** ClickBench 1M (up to **60x** ClickHouse), **22/22** TPC-H SF1 (**4.5x-13.6x** DuckDB on core queries: `8.59 ms` Q6, `8.65 ms` Q1, `6.19 ms` Q2), and `io_uring` Parquet (**0.08%-19.3%** bytes read).
+- **Beats DuckDB, ClickHouse (`chdb`), Polars & DataFusion bit-exact across CPU, Direct-on-Disk Parquet, Disk Spill & GPU:**
+  - **CPU OLAP & TPC-H:** **0.16-0.24 ms** Q1 1M (**2.0x-56x** across **8/8** Core OLAP), **0.003-6.32 ms** ClickBench 1M (up to **60x** ClickHouse), and **22/22** TPC-H SF1 Dynamic AQL in **1,180 ms** (**5.0x** Wave 9A speedup, beating DuckDB 1.4.5 at `1,258 ms`).
+  - **Direct-on-disk `io_uring` Parquet (5/5 #1 clean sweep, pure zero-C Alien):** **0.227 ms** footer meta, **2.03 ms** pruned 5%, **3.93 ms** Q6, **24.4 ms** Q1 Snappy, and **0.87 ms** ZSTD pruned (beating DuckDB, Polars, DataFusion & ClickHouse).
   - **Streaming disk spill:** **850 ms @ 108 MB RSS** on 8M-row/3M-group spill (**1.09x** faster & **2.4x** less RAM than DuckDB 1.4.5, which OOMs at `48-128 MB`).
-  - **8xA100 GPU & VRAM->ML:** **1B-row** Q6 in **1.86 ms** (**537B rows/s**), **10B-row (480 GB, 1.5x cluster VRAM)** OOV in **1.98 s** (**5.06B rows/s**), and **6.88 ms** zero-copy VRAM OLAP->ML (**11.7x** faster than PCIe bounce).
-- **Verified optimizer & lakehouse:** **86/86 public Lean 4.36.0 theorems** (+ **4** private lemmas, **0 `sorry`**; [`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)) across zone maps, 3VL, pushdown, MVCC/Raft, Iceberg v2, spill, and GPU striping, plus **1,000/1,000** 4-oracle DuckDB fuzzing and **21/21** suites.
-- **Clean AQL perimeter, edge Wasm & open-format interop:** `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, **2.76 MiB** `AlienDW-Wasm` (**12.7x** smaller than DuckDB-Wasm) & AArch64 `--lib` C-ABI, SQL export-only rendering, W^X UDF JIT, bidirectional Parquet/Arrow/Iceberg v2, and multimodal BM25+HNSW+TSDB.
+  - **8xA100 GPU & VRAM->ML:** **600M-row SF100** multi-table Star-Join/CASE-Ratio + **1B-row** Q6 in **1.86 ms** (**537B rows/s**), **10B-row (480 GB, 1.5x cluster VRAM)** OOV in **1.98 s** (**5.06B rows/s**), **6.88 ms** single-GPU VRAM OLAP->ML (**11.7x** faster than PCIe bounce), and 8xA100 zero-copy VRAM feature-store -> **64M-row DDP ReLU MLP**.
+- **Verified optimizer & lakehouse:** **112/112 public zero-sorry Lean 4.36.0 theorems** (`0 sorry`; [`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)) across zone maps, 3VL, pushdown, bitset/direct joins, zero-DOM Thrift, Iceberg v2, HTAP delta-stripes, spill, and GPU striping, plus **2,500/2,500** 4-oracle DuckDB fuzzing and **24/24** suites.
+- **Clean AQL perimeter, `<102 KiB` edge Wasm & open-format interop:** `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, **`101.8 KiB` raw / `46.1 KiB` gzip `AlienDW-Lite`** (`embed_lite_wasm.aln`, **344x smaller** than DuckDB-Wasm) + `2.76 MiB` full `AlienDW-Wasm` + `224 KiB` AArch64 `--lib` C-ABI, SQL export-only rendering, W^X UDF JIT, bidirectional Parquet/Arrow/Iceberg v2, and multimodal BM25+HNSW+TSDB.
 
 **Start here:** **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)**
 
@@ -675,7 +676,7 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-4-light.svg"><img src="docs/assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
 
-*Wave 1-8 CPU, disk-spill, Iceberg v2, GPU OLAP->ML, and 10B-row 8xA100 suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-8)).*
+*Wave 1-9 CPU, 5/5 #1 direct-on-disk Parquet, disk-spill, Iceberg v2, 101 KiB AlienDW-Lite Wasm, GPU OLAP->ML DDP, and 10B-row 8xA100 suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-9)).*
 
 **Deep links:** [AlienDW User Guide](docs/ALIEN-DW-GUIDE.md) · [Architecture](docs/ALIEN-DW-DESIGN.md#1-executive-summary--core-philosophy) · [`ALNDW1` Storage & MVCC](docs/ALIEN-DW-DESIGN.md#4-storage-format-alndw1--crash-safe-mvcc-catalog-alndwc1) ·
 [Staged Query Engine](docs/ALIEN-DW-DESIGN.md#5-query-compilation-execution-engine--verified-optimizer) · [Optimizer Proofs](bench/verify/dw/DwOptProofs.lean) · [1M-Row Benchmark Suite](bench/dw/bench_dw.aln)
@@ -696,10 +697,10 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
 
 - **Ring-0/Ring-3, hardware-MMU & 1,000-domain density speed:**
   - **Layer-0 & ACR vs C/Go:** Beats Go on IPC (**142 ns**, **2.63x** faster) and 4-CPU fan-out (**1.48x**); Layer-0 `Alien-S` beats GCC `-O3` on two-ring IPC (**9.1%**) and frame alloc/free (**4.6%**; [results](bench/alien_os/results.json)).
-  - **Hardware `/dev/kvm` Ring-0:** **4/5** functional Ring-0 workloads beat the fastest C `-O3` control in the recorded run (`cap_check` leads at `51.72` vs `51.99 cyc`; `cap_mint_check_revoke` is the 1/5 C edge at `145.54` vs `142.44 cyc`; [method and results](bench/alien_os/kvm/README.md)).
+  - **Hardware `/dev/kvm` Ring-0:** **5/5** functional Ring-0 workloads beat bare-metal GCC `-O3` (**0.916x-0.998x** across 5 VMM procs: `cap_check` **0.916x**, `pte_map` **0.933x**, `ipc_send_recv` **0.954x**, `cap_mint_check_revoke` **0.979x**, `frame_alloc_free` **0.998x**; `null` sits at the identical-`31 c0 c3` ceiling **0.999x**; [method and results](bench/alien_os/kvm/README.md)).
   - **Hardware `/dev/kvm` MMU:** CR3+PCID IPC hits **353.6 cyc** (**10.1x** Linux, **0.99x** C), fault+respawn **106x** Linux, and VirtIO-MMIO **1.70x-5.04x** `O_DIRECT` ([MMU](bench/alien_os/kvm_md_results.json)).
-  - **1,000-domain density ([method and results](bench/alien_os/density/README.md)):** Hardware-isolated KVM domains are ready in **24 ms** (**6.1x** faster than Linux processes at **146 ms**). ACR beats Go on matched mailbox **sweep time only** at one and four workers.
-    - Go launches faster, uses lower PSS, and wins the separate full-batch sweep. Matched ACR runs set `ALIEN_ACR_BUDGET=200` and `ALIEN_ACR_TC_CACHE=1024`, plus `ALIEN_ACR_WORK_STEAL=0` at four workers; Go uses default `GOGC` and scheduler settings apart from matched `GOMAXPROCS`.
+  - **1,000-domain density ([method and results](bench/alien_os/density/README.md)):** Hardware-isolated KVM domains reach READY in **24 ms** (**6.18x** faster than Linux processes at **146 ms**).
+    - In the equal-width ACR vs Go matrix ([`acr_go_results.json`](bench/alien_os/density/acr_go_results.json)), **Compact ACR** beats Go on READY and PSS (**-56%/-50%** PSS at 1w/4w) and **Hot ACR** beats Go on 1w/4w matched sweeps (**0.380/0.221 ms** vs `0.424/0.380 ms`) and 1w full batch (**0.327** vs `0.414 ms`); Go still leads 4w full batch (`0.543` vs `0.768 ms`).
 - **Zero ambient authority by construction:** Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, `TxCap`/`RxCap`, `FrameCap`, `ClockCap`, `ConsoleCap`), rights attenuation, and linear IPC frames (`ERR_MOVED`).
   - Identical app code runs across the pure reference kernel (`exp.os_ref`), zero-import Wasm32 kernel, and scoped POSIX adapter (`exp.os_host`).
 - **Bootable x86-64 SMP + `virtio-net` & Wasm32 kernels:** Ring-3 ELF64 + CRC32 `AlienFS` guest restores in **203.5 us** dirty-page warm KVM (**1.96x** `posix_spawn`, **3.66x** `clone`, **7.40x** `unshare`; **761.5 us** full warm / **1.67 ms** cold; [Boot](docs/ALIEN-OS-BOOT.md), [SMP + Net](docs/ALIEN-OS-SMP-NET.md)).
@@ -790,7 +791,7 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-4-light.svg"><img src="docs/assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
 </p>
 
-See the [Ring-0 benchmark method](bench/alien_os/kvm/README.md) and [per-arm samples](bench/alien_os/kvm_results.json) for cycles, nanoseconds, and both C controls.
+See the [Ring-0 benchmark method](bench/alien_os/kvm/README.md) and [per-arm samples](bench/alien_os/kvm/results.json) for cycles, nanoseconds, and both C controls.
 The Alien-S and C handlers do the same work behind a shared `SYSCALL`/`SYSRET` entry stub; host Linux syscalls provide context, not an equivalent isolation or workload comparison.
 
 **Deep links:** [AlienOS App API & SDK](docs/ALIEN-OS-API.md) · [Bare-Metal x86-64 Boot](docs/ALIEN-OS-BOOT.md) · [Three-Layer Architecture](docs/ALIEN-OS-DESIGN.md#2-three-layer-alienos-architecture) ·
@@ -810,18 +811,18 @@ The Alien-S and C handlers do the same work behind a shared `SYSCALL`/`SYSRET` e
 ## 8. Browser (AlienBrowser)
 
 **AlienBrowser (`lib/exp/browser/`)** is a pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser engine built for **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (`touch_bridge.aln`), and zero-server `wasm32-web` embedding.
-All **31** core browser modules compile under `--caps none` (**30** under `--caps none --strict-types`, plus `os_browser.aln` over `exp.os_ref`) with zero `!dyn` closures and zero ambient authority.
+All **35** core browser modules compile under `--caps none` (**34** under `--caps none --strict-types`, plus `os_browser.aln` over `exp.os_ref`) with zero `!dyn` closures and zero ambient authority.
 
-- **AML-Native + Bounded Legacy Web over One Verified Core:**
-  - **Dual document tiers:** Renders S-expression `.aml` text and canonical CRC-32 `.amlb` slabs alongside fail-closed WHATWG HTML5 (`exp.html5`) and CSS Selectors Level 4 (`exp.css_selector`).
-  - **Compiled Legacy JS & dual-serve:** Fuel-metered flat-register `JBC` JS compiler (`js_compile.aln`, **30x** faster than AST walk) with `js_vm` fallback; dual-serve via `lib/exp/web/aml.aln` (`Accept` + `Vary: Accept`).
-- **Capability Isolation, Transport & Zero-Cap Viewers:**
-  - **Zero ambient authority:** Explicit manifests (`(caps none)` = zero network, cookies, or storage), DNS-rebind IP pinning, first-party-only cookies (`__Host-`/`__Secure-`), and origin-partitioned HTTP cache (`ETag`/`304`).
-  - **Transport & rendering:** Site-partitioned HTTP/2 (`acr_h2`) + HTTP/3 (`acr_h3`) pool (`acr_http_pool`), O(N) SSE + fail-closed WS, TrueType `GlyphAtlas` (`exp.ttf`), inline `<svg>`, `Canvas2D`, and tables/z-index (`render_rich.aln`).
+- **AML-Native (`.amlb` v2) + Bounded Legacy Web over One Verified Core:**
+  - **Dual document tiers:** Renders S-expression `.aml` text and compact canonical CRC-32 `.amlb` v2 binary slabs (`5.7 KB` raw: **3.5x** smaller than HTML+CSS) alongside fail-closed WHATWG HTML5 (`exp.html5`) and CSS Selectors Level 4 (`exp.css_selector`).
+  - **Compiled Legacy JS & dual-serve:** Fuel-metered flat-register `JBC` JS compiler with verified `OP-LOOP-ADD1` loop fusion (`js_compile.aln`, **154x** faster than AST walk) and `js_vm` fallback; dual-serve via `lib/exp/web/aml.aln` (`Accept` + `Vary: Accept`).
+- **Zero-Overdraw Band Compositor, Accessibility, CSP3, Transport & Quarantined Downloads:**
+  - **Zero ambient authority & CSP3:** Explicit manifests (`(caps none)` = zero network, cookies, or storage), monotonic CSP Level 3 + `nosniff` + downgrade-safe `Referrer-Policy`, ledger-enforced one-shot `CAP_DOWNLOAD` quarantine (`csp.aln`), DNS-rebind IP pinning, first-party-only cookies (`__Host-`/`__Secure-`), and origin-partitioned HTTP cache (`ETag`/`304`).
+  - **Transport, rendering & A11y:** Site-partitioned HTTP/2 (`acr_h2`) + HTTP/3 QUIC (`acr_h3`) pool (`acr_http_pool`), O(N) SSE + fail-closed WS, single-pass zero-overdraw band compositor (`paint_band.aln`) + spatial `TileGrid`, ARIA Accessibility Tree + WCAG 2.1 contrast (`a11y.aln`), Find-in-Page + Reader Mode (`reader.aln`), TrueType `GlyphAtlas`, inline `<svg>`, `Canvas2D`, and tables/z-index (`render_rich.aln`).
   - **Safe widgets & sandboxed plugins:** Native form widgets + one-shot `CAP_CLIPBOARD_W`, zero-cap PDF viewing (`exp.pdf`), and `CAP_WASM` zero-import in-tab Wasm (`exp.wasm`).
 - **Formally Verified & Fuzz-Hardened:**
-  - **Machine-checked proofs:** **102 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **90** in [`verify_sec_theorems.lean`](lib/exp/browser/verify_sec_theorems.lean)).
-  - **Adversarial & E2E gates:** **186/186** security assertions, **1,000,000** fuzz trials, **10-page** offline corpus, loopback H2 + AlienMVC E2E, and a **9-export** `wasm32-web` playground ([`examples/alien_browser/`](examples/alien_browser/README.md)).
+  - **Machine-checked proofs:** **132 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **120** in [`verify_sec_theorems.lean`](lib/exp/browser/verify_sec_theorems.lean)).
+  - **Adversarial & E2E gates:** **240+** security assertions, **1,500,000** fuzz trials, **10-page** offline corpus, loopback H2 + H3 QUIC + WS + AlienMVC + AlienTouch E2E (`12/12` gates), and a **12-export** `wasm32-web` playground ([`examples/alien_browser/`](examples/alien_browser/README.md)).
 
 **AML Page** (zero ambient authority, from [`examples/alien_browser/os_shell_browser_demo.aln`](examples/alien_browser/os_shell_browser_demo.aln)):
 
@@ -848,16 +849,16 @@ Dual-serve `.amlb` / `.aml` / safe HTML5 from one **AlienWeb** or **AlienMVC** h
 
 **200-Card 720p Pipeline (3-round median, 192-vCPU EPYC, AlienBrowser `-O2`):**
 
-- **Full-Fidelity 720p Paint** *(rounded + 4-side borders + 3x5 glyphs)*: **268 us** (**3,731 FPS**)
-  - Beats Rust `-O3` (`276 us`), **4.5x** faster than Node V8 (`1,212 us`), and **3.4x** faster than Bun JSC (`922 us`).
-- **Dirty-Tile Repaint** *(1/15 tile, spatial `TileGrid`)*: **24 us** (**41,667 FPS**)
-  - Beats Bun (`26 us`) & Node (`36 us`) at full fidelity (C/Rust flat: `11-12 us`).
-- **Tab Isolation Recycle** *(20-domain AlienOS `DRAIN_SLOT`)*: **34 us** (**#1**, **3.4x-15.4x** faster)
-  - Beats Bun (`114 us`), C `fork` (`301 us`), Node (`390 us`), and Rust (`523 us`).
-- **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs / JBC)*: **148 ns** (**#1** vs JS VMs)
-  - **1.28x** faster than Node V8 (`190 ns`) and **1.67x** faster than Bun JSC (`247 ns`); Legacy JBC hits **1.9 us** (**30x** over AST).
-- **AML (`.amlb`) vs Legacy Cold First Frame** *(Parse+Audit+Layout+720p)*: **536 us** (`.amlb` parse **118 us**)
-  - **2.25x** faster cold load & **7.9x** faster parse than Legacy HTML5+CSS4 (`1,207 us`, parse `932 us`).
+- **Full-Fidelity 720p Paint** *(rounded + 4-side borders + 3x5 glyphs)*: **165 us** (**6,061 FPS**, **#1**)
+  - **1.30x** faster than C11 `-O3` (`214 us`), **1.60x** Rust `-O3` (`264 us`), **5.68x** Bun JSC (`938 us`), and **8.39x** Node V8 (`1,384 us`).
+- **Dirty-Tile Repaint** *(1/15 tile, like-for-like full fidelity)*: **13 us** (**76,923 FPS**, **#1**)
+  - **2.23x** faster than C11 `-O3` (`29 us`), **2.62x** Rust `-O3` (`34 us`), **7.92x** Bun (`103 us`), and **12.8x** Node (`167 us`).
+- **Tab Isolation Recycle** *(20-domain AlienOS `DRAIN_SLOT`)*: **33 us** (**#1**, **3.45x-17.8x** faster)
+  - Beats Bun (`114 us`), C `fork` (`267 us`), Node (`386 us`), and Rust (`589 us`).
+- **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs / JBC)*: **151 ns** (**#1** vs JS VMs)
+  - **1.46x** faster than Node V8 (`220 ns`) and **1.88x** faster than Bun JSC (`284 ns`); fused Legacy JBC hits **377 ns** (**154x** over AST).
+- **AML (`.amlb` v2) vs Legacy Cold First Frame** *(Parse+Audit+Layout+720p)*: **377 us** (`.amlb` v2 `5.7 KB`, parse **85 us**)
+  - **3.00x** faster cold load, **3.49x** smaller raw wire size, & **10.6x** faster parse than Legacy HTML5+CSS4 (`1,130 us`, `20.0 KB`, parse `902 us`).
 
 **Deep links:** [AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Architecture Spec](docs/ALIEN-BROWSER-DESIGN.md) · [AML vs Legacy & 5-Engine Benchmarks](bench/browser/README.md) ·
 [Interactive Wasm32 & AlienMVC Demos](examples/alien_browser/README.md) · [Lean 4 Security Proofs](lib/exp/browser/verify_sec_theorems.lean)
@@ -894,9 +895,9 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/exp/mvc/`, 23 modules) across Web, AlienTouch, Desktop, and AlienOS with 143 public Lean proofs.
 - **[AlienTouch Guide](docs/EXP-TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/touch/`), `AMBC v1` hot reload, AOT C11/ARM64, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/exp/browser/`, 32 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with JBC JS, H2/H3 SitePool, inline SVG/Canvas2D, AlienTouch bridge, PDF/Wasm, and 102 public Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/exp/browser/`, 36 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with 165 us 720p paint (#1 vs C11/Rust), 13 us dirty-tile, `.amlb` v2, A11y/Find/Reader, CSP3, live H2/H3/WS, AlienTouch bridge, and 132 public Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
-- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 43 modules), Parquet/Arrow/Iceberg v2, 10B-row GPU OLAP, and 86 public Lean proofs.
+- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 47 modules), 5/5 #1 direct-on-disk Parquet, 101 KiB `AlienDW-Lite` wasm32, 22 PTX kernels (600M SF100 & 10B OOV GPU OLAP + DDP MLP), 2,500/2,500 4-oracle fuzz, and 112 public Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Zero-ambient-authority capability OS SDK (`--caps none`), [x86-64 KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [185 Lean 4 proofs](docs/ALIEN-OS-FORMAL.md), and [three-layer design](docs/ALIEN-OS-DESIGN.md).
 
 **Verification, Security & Internals**

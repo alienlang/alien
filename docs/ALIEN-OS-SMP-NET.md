@@ -4,7 +4,7 @@ This guide covers the multi-vCPU AlienOS guest in [`examples/alien_os/smp_net_x6
 
 For the three-layer architecture see [`ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md); for the single-vCPU boot image and its block device see [`ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md); for the Typed Alien-S subset see [`ALIEN-S.md`](ALIEN-S.md).
 
-<p align="center"><img src="assets/bench-os-smp-net.svg" alt="AlienOS SMP and virtio-net benchmark: UDP echo round trips, per-frame leaf cost, preemptive scheduling and TLB shootdown latency" width="640"></p>
+<p align="center"><img src="assets/bench-os-smp-net.svg" alt="AlienOS SMP and virtio-net benchmark: UDP echo round trips, per-frame leaf cost, preemptive scheduling and TLB shootdown latency" width="420"></p>
 
 ## Quickstart
 
@@ -86,89 +86,137 @@ The wire client (`vmm_wire.h`) builds frames with an independent big-endian chec
 - **Shootdown.** `shoot 32` passes on 2 and 4 vCPUs: every revocation produces one fault per remote probe, and no probe reads more than once after the acknowledgement.
 - **Network & stdout atomicity.** The three-phase wire suite (404 checks) passes for both guests in both device modes with identical reply digests across all four runs, plus repeated stability checks in both `poll` (5x) and `notify` (3x) modes verifying line-buffered COM1 and locked `stdout` never interleave.
 - **Bounds trap.** A checksum request over a truncated 64-byte slice stops in the Alien-S leaf with `#UD` (`rt_prim_oob`), and the kernel reports `(Alien-S bounds trap)`.
-- **`alien-ir-verify --strict-unpriv`.** The AArch64 MIR of all 45 leaves (the same Typed Alien-S module, through `xa-dump-air-a64-s-mir-to`) passes. For the x86-64 bytes in the guest image, the emitter dumps the exact emitted per-leaf instruction lists, renaming only labels into the verifier's `xfn:` namespace and dropping the align32 padding before an entry label. 41 of 45 leaves pass. The other 4 (`vnet_init`, `sched_tick`, `sched_fault`, `tlb_wait`) are rejected only for two x86-64 verifier modeling gaps in noguard leaves: a frameless `push rbx`/`pop rbx` save is not recognized as a callee-save, and a call whose clobber set the backend narrowed through IPRA is treated as clobbering every caller-saved register. The test pins those exact four leaves to their exact diagnostics and fails on any other rejection or on fewer than 41 passing leaves. A missing `build/alien-compiler` or `build/alien-ir-verify` is a failure, not a skip.
+- **`alien-ir-verify --strict-unpriv`.** The AArch64 MIR of all 45 leaves (the same Typed Alien-S module, through `xa-dump-air-a64-s-mir-to`) passes. For the x86-64 bytes in the guest image, the emitter dumps the exact emitted per-leaf instruction lists, renaming only labels into the verifier's `xfn:` namespace and dropping the align32 padding before an entry label. 42 of 45 leaves pass. The other 3 (`vnet_init`, `sched_fault`, `tlb_wait`) are rejected only for two x86-64 verifier modeling gaps in noguard leaves: a frameless `push rbx`/`pop rbx` save is not recognized as a callee-save, and a call whose clobber set the backend narrowed through IPRA is treated as clobbering every caller-saved register. The test pins those exact three leaves to their exact diagnostics and fails on any other rejection or on fewer than 42 passing leaves. A missing `build/alien-compiler` or `build/alien-ir-verify` is a failure, not a skip.
 
 ## 8. Benchmark
 
-`run_smp_net_bench.aln` pins every process inside CPUs 16 to 19 (`taskset -c 16-19`). In the network arms, the vCPU thread runs on 16, the device thread on 17 and the wire client on 18; the Linux server runs on 16 and its client on 18. The leaf benchmark runs on 17, and the 4-vCPU guest uses CPUs 16 to 19. Each of 31 rounds runs all 18 arms in a rotated order, and every figure below is the median of the 31 per-round values. A per-round value is the median of 2,000 timed round trips (latency arms), a 16,000-frame run with 32 frames in flight (throughput), a 200 ms scheduler run, or 64 revocations (shootdown). The paired columns use per-round ratios. The committed run is [`bench/alien_os/smp_net_results.json`](../bench/alien_os/smp_net_results.json); it has raw samples and schema `alien-os-smp-net-bench/1`.
+The committed 31-round run ([`bench/alien_os/smp_net_results.json`](../bench/alien_os/smp_net_results.json), schema `alien-os-smp-net-bench/1`) pins every process inside CPUs 20 to 23 (`taskset -c 20-23`, matching `run_smp_net_bench.aln` with the CPU tuple shifted to 20..23: vCPU thread on 20, device thread on 21, wire client on 22, Linux server on 20 and client on 22, `leaf_bench` on 21, and 4-vCPU guests on 20..23). Each of 31 rounds runs all 18 arms in a rotated order, and every figure below is the median of the 31 per-round values. A per-round value is the median of 2,000 timed round trips (latency arms), a 16,000-frame run with 32 frames in flight (throughput), a 200 ms scheduler run, or 64 revocations (shootdown). The paired columns use per-round ratios.
 
-**Environment.** AMD EPYC-Genoa Processor (a KVM virtual CPU, so every guest here is a nested L2 guest), Linux 6.16.1, gcc 14.4.1, host load average about 8 to 13 on 192 vCPUs with CPUs 16 to 19 otherwise idle.
+**Environment.** AMD EPYC-Genoa Processor (a KVM virtual CPU, so every guest here is a nested L2 guest), Linux 6.16.1, gcc 14.4.1, host load average 6.1 to 6.4 on 192 vCPUs with CPUs 20 to 23 dedicated to the run.
+
+To reproduce the exact CPUs 20-23 run recorded in [`bench/alien_os/smp_net_results.json`](../bench/alien_os/smp_net_results.json) (without modifying the tracked driver's default `16-19` tuple):
+
+```sh
+export PATH="$PWD/build:$PATH"
+WORK=$(mktemp -d)
+sed -e 's/"16-19"/"20-23"/g' -e 's/"16,17,18,19"/"20,21,22,23"/g' \
+    -e 's/"16"/"20"/g' -e 's/"17"/"21"/g' -e 's/"18"/"22"/g' -e 's/"19"/"23"/g' \
+    -e 's/CPUs 16-19/CPUs 20-23/g' \
+    bench/alien_os/run_smp_net_bench.aln > "$WORK/run_smp_net_c20.aln"
+taskset -c 20-23 build/alien-run --lib-dir lib "$WORK/run_smp_net_c20.aln" "$WORK" 31 2000 \
+  bench/alien_os/smp_net_results.json "$WORK/bench-os-smp-net-raw.svg"
+```
 
 ### 8.1 Network: AlienOS vs C -O3 guest
 
-| Workload (median RTT, µs) | AlienOS poll | C -O3 poll | Alien-S/C (wins) | AlienOS doorbell | C -O3 doorbell | Alien-S/C (wins) |
-|---|---:|---:|---:|---:|---:|---:|
-| UDP echo, 64 B | 10.55 | 10.59 | 1.00 (12/31) | 21.82 | 21.62 | 1.01 (12/31) |
-| RPC add | 11.53 | 11.37 | 1.01 (8/31) | 22.11 | 22.00 | 1.00 (15/31) |
-| HTTP/1.0 GET | 11.62 | 11.62 | 1.00 (10/31) | 22.36 | 22.24 | 1.00 (13/31) |
-| UDP echo, 1472 B | 14.85 | 14.81 | 0.99 (16/31) | 25.45 | 25.60 | 1.00 (12/31) |
-| Throughput, 64 B, 32 in flight (kpps, higher is better) | 358.7 | 356.8 | 1.00 (17/31) | 246.0 | 245.9 | 0.99 (13/31) |
+- **Poll mode (no VM exits in steady state):** AlienOS matches the bare-metal C `-O3` twin at parity across every paired metric (paired `0.995x-1.000x`, Alien-S wins 15-17 of 31 rounds):
+  - UDP echo, 64 B: **10.70 us** vs C 10.67 us (paired **0.995x**, Alien-S wins 17/31).
+  - RPC add: **11.54 us** vs C 11.55 us (paired **1.000x**, 15/31).
+  - HTTP/1.0 GET: **11.66 us** vs C 11.61 us (paired **0.996x**, Alien-S wins 17/31).
+  - UDP echo, 1472 B: **14.80 us** vs C 14.80 us (paired **0.998x**, Alien-S wins 17/31).
+  - Throughput, 64 B (32 in flight): **366.3 kpps** vs C 360.4 kpps (paired **1.000x**, 15/31 wins; unpaired medians sit within normal round-to-round spread).
+- **Doorbell mode (`notify`):** parity (`1.000x-1.011x`), with AlienOS slightly ahead on throughput (`213.7` vs `213.0` kpps, 19/31 wins). Each transmission adds one nested `KVM_EXIT_MMIO` (~12 us per round trip).
+- **Guest cycle share:** 1,458 Alien-S vs 1,446 C cycles per frame (`1.007x`, measured around `net_poll` calls returning frames).
 
-End to end, the two guests are at parity: every paired ratio is between 0.99 and 1.01, and the win counts are near even. The guest's own work is about 1.4k cycles per frame in poll mode (1,446 Alien-S vs 1,326 C cycles, measured around `net_poll` calls that returned frames). The rest of the round trip is the host: two socket hops, the device thread and the client wakeup. In doorbell mode each transmission adds one nested `KVM_EXIT_MMIO`, about 11 µs per round trip.
+<details>
+<summary>Full network matrix: AlienOS vs C -O3 (poll & doorbell modes)</summary>
+
+| Workload (median RTT, us) | AlienOS poll | C -O3 poll | Alien-S/C (wins) | AlienOS doorbell | C -O3 doorbell | Alien-S/C (wins) |
+|---|---:|---:|---:|---:|---:|---:|
+| UDP echo, 64 B | 10.70 | 10.67 | 0.995 (17/31) | 22.83 | 22.85 | 1.000 (14/31) |
+| RPC add | 11.54 | 11.55 | 1.000 (15/31) | 23.27 | 23.18 | 1.003 (13/31) |
+| HTTP/1.0 GET | 11.66 | 11.61 | 0.996 (17/31) | 23.30 | 23.33 | 1.002 (13/31) |
+| UDP echo, 1472 B | 14.80 | 14.80 | 0.998 (17/31) | 26.81 | 26.62 | 1.011 (9/31) |
+| Throughput, 64 B, 32 in flight (kpps, higher is better) | 366.3 | 360.4 | 1.000 (15/31) | 213.7 | 213.0 | 1.010 (19/31) |
+
+</details>
 
 ### 8.2 Network: AlienOS vs Linux on the same CPUs
 
-| Workload (median RTT, µs) | AlienOS poll | Linux UDP loopback | Linux Unix socketpair | Linux Unix, spinning server |
-|---|---:|---:|---:|---:|
-| UDP echo, 64 B | **10.55** | 18.77 | 15.63 | 8.80 |
-| RPC add | **11.53** | 19.03 | 15.72 | 9.18 |
-| HTTP/1.0 GET | **11.62** | 19.17 | 15.95 | 9.47 |
-| UDP echo, 1472 B | **14.85** | 19.32 | 16.57 | 9.91 |
-| Throughput, 64 B (kpps) | 358.7 | 196.7 | 468.3 | 467.5 |
+- **64 B UDP echo:** AlienOS poll (**10.70 us**) is **1.78x faster** than Linux UDP loopback (19.07 us) and **1.47x faster** than a blocking Linux Unix socketpair server (15.70 us).
+- **RPC add & HTTP/1.0 GET:** AlienOS poll (**11.54 us** / **11.66 us**) beats Linux UDP loopback (19.03 us / 19.23 us, **1.65x faster**) and blocking Unix socketpair (15.79 us / 15.87 us).
+- **1472 B UDP echo:** AlienOS poll (**14.80 us**) beats Linux UDP loopback (19.45 us, **1.31x faster**) and blocking Unix socketpair (16.36 us).
+- **64 B throughput (32 in flight):** AlienOS poll (**366.3 kpps**) is **1.88x faster** than Linux UDP loopback (195.3 kpps). With a busy-spinning server, Linux Unix sockets (8.92 us / 465.6 kpps) set the floor that this VMM's Unix-socketpair wire builds on: the AlienOS path adds one guest hop through the device thread (~1.8 us at 64 B).
 
-The AlienOS guest answers a 64-byte UDP echo 1.78x faster than Linux UDP loopback and 1.48x faster than a blocking Unix socketpair server. In poll mode it pays one host wakeup per round trip (the client's), because the device thread spins; the blocking Linux servers pay two. With a spinning server as well, Linux Unix sockets set the floor that this design builds on. The AlienOS path is that floor plus a guest hop through the device thread and back, 1.7 µs at 64 bytes. With 32 frames in flight, the extra datagram hop through the device thread caps the guest at 359 kpps against 468 kpps for the Unix socketpair. These comparisons depend on the host: the guest's virtio wire is itself a Unix socket, and a nested `KVM_EXIT_MMIO` doorbell costs about 11 µs.
+<details>
+<summary>Full AlienOS vs Linux baseline table</summary>
+
+| Workload (median RTT, us) | AlienOS poll | Linux UDP loopback | Linux Unix socketpair | Linux Unix, spinning server |
+|---|---:|---:|---:|---:|
+| UDP echo, 64 B | **10.70** | 19.07 | 15.70 | 8.92 |
+| RPC add | **11.54** | 19.03 | 15.79 | 9.29 |
+| HTTP/1.0 GET | **11.66** | 19.23 | 15.87 | 9.49 |
+| UDP echo, 1472 B | **14.80** | 19.45 | 16.36 | 9.93 |
+| Throughput, 64 B (kpps) | 366.3 | 195.3 | 464.5 | 465.6 |
+
+</details>
 
 ### 8.3 Leaf code generation: direct calls, no VM exits
 
-`leaf_bench` calls the Alien-S blob (mapped executable on the host) and the C twin over identical frames with a simulated in-order device. It reports trimmed-mean cycles per frame. Every reply frame, the final net header and counters, and the `sched_tick` results and final scheduler table must match between the two implementations.
+`leaf_bench` calls the Alien-S blob (mapped executable on the host) and the C `-O3` twin over identical frames with a simulated in-order device, reporting trimmed-mean cycles per frame. Every reply frame, the final net header and counters, and the `sched_tick` results and final scheduler table must match between the two implementations.
+
+- **7-workload geomean Alien-S / C `-O3` = `0.996x`** (`0.9963x` after W7-6c leaf codegen and symmetric W8-2b hot-path optimizations): Alien-S beats C on 3/7 workloads (`0.900x-0.934x`, winning 31/31 rounds on `sched_tick`, `udp_echo_1472`, and `http_get`) and trails narrowly on 4/7 small-frame workloads (`1.030x-1.100x` on `udp_echo_64`, `rpc_add`, `arp`, and `udp_echo_64_x32`):
+  - `sched_tick` (7 runnable domains): **65.0** vs C 72.0 cyc = **`0.900x`** (**31/31** wins).
+  - UDP echo, 1472 B: **527.5** vs C 577.7 cyc = **`0.915x`** (**31/31** wins).
+  - HTTP/1.0 GET: **175.3** vs C 187.9 cyc = **`0.934x`** (**31/31** wins).
+  - UDP echo, 64 B: **160.5** vs C 155.0 cyc = `1.030x` (-23.6% vs prior 210.0 cyc baseline).
+  - RPC add: **160.1** vs C 151.6 cyc = `1.054x` (-22.6% vs prior 207.0 cyc baseline).
+  - ARP reply: **118.6** vs C 112.1 cyc = `1.061x` (-18.2% vs prior 145.0 cyc baseline).
+  - UDP echo, 64 B, 32 frames/poll: **61.3** vs C 55.7 cyc/frame = `1.100x` (-42.4% vs prior 106.3 cyc baseline).
+
+<details>
+<summary>Full 7-workload direct-call leaf table</summary>
 
 | Leaf path (cycles per frame) | Alien-S | C -O3 | Alien-S/C (Alien-S wins) |
 |---|---:|---:|---:|
-| UDP echo, 1472 B | **610.8** | 637.5 | 0.96 (29/31) |
-| HTTP/1.0 GET | **223.9** | 226.3 | 0.98 (26/31) |
-| UDP echo, 64 B, 32 frames per poll | 106.3 | 100.2 | 1.06 (1/31) |
-| UDP echo, 64 B | 210.0 | 194.0 | 1.08 (2/31) |
-| RPC add | 207.0 | 186.0 | 1.10 (1/31) |
-| ARP reply | 145.0 | 122.4 | 1.17 (0/31) |
-| `sched_tick` (7 runnable domains) | 72.9 | 71.5 | 1.01 (3/31) |
+| `sched_tick` (7 runnable domains) | **65.0** | 72.0 | 0.900 (31/31) |
+| UDP echo, 1472 B | **527.5** | 577.7 | 0.915 (31/31) |
+| HTTP/1.0 GET | **175.3** | 187.9 | 0.934 (31/31) |
+| UDP echo, 64 B | 160.5 | 155.0 | 1.030 (1/31) |
+| RPC add | 160.1 | 151.6 | 1.054 (1/31) |
+| ARP reply | 118.6 | 112.1 | 1.061 (1/31) |
+| UDP echo, 64 B, 32 frames per poll | 61.3 | 55.7 | 1.100 (0/31) |
 
-Alien-S wins the checksum-heavy paths and trails on the shortest frames. Four source-level changes brought it to this point, applied equally to both implementations:
+</details>
+
+Key optimizations (applied symmetrically to both Alien-S and C `-O3` at source level, plus W7-6c x86-64 leaf codegen):
 
 - Each per-frame leaf checks its buffer windows once against constants, so the S expander elides every header access check that follows.
 - The checksum loop takes 16 bytes per step, the common 20-byte IPv4 header checksum runs inline, and IPv4/UDP reply header checksums are accumulated in registers to eliminate store-to-load forwarding stalls.
 - `net_poll` reads both RX and TX used indices before a single acquire fence (eliminating per-frame `lfence` stalls inside the batch loop).
-- `tail-leaf` and `splice-into!` splice the per-frame leaves into `net_poll` (the S inliner leaves large leaves out of line, while GCC inlines the C twin's static functions).
-- The reply headers are built in the receive leaf.
-
-In pinned W8-2b spot measurements on CPUs 20-23 (separate from the committed 31-round `bench/alien_os/smp_net_results.json` baseline, which is unchanged), adding the 16-byte checksum step, in-register reply header checksums, and hoisted TX used acquire fence (applied equally to `net_emit.aln` and `net_c.c`) reduced direct-call leaf costs by 11% to 34% across all network workloads (for example `udp_echo_1472` to ~540 cyc Alien-S vs ~567 cyc C -O3, `http_get` to ~186 cyc vs ~188 cyc, `udp_echo_64` to ~171 cyc vs ~155 cyc, and `udp_echo_64_x32` to ~70 cyc/frame vs ~56 cyc/frame).
-
-The remaining gap on small frames is backend code generation, which this track does not change:
-
-- A checked slice load with no displacement becomes `lea` plus `mov` instead of one indexed `mov`.
-- `load-u16` becomes `movswq` plus `and` instead of `movzwl`.
-- The single large leaf saves and restores five callee-saved registers and spills where GCC keeps values in registers.
-
-In a separate `perf stat` run of the 32-frame workload, the Alien-S process retired the same number of instructions as the C one (4.86 billion each, harness included) and took 4% more cycles.
+- `tail-leaf` and `splice-into!` splice the per-frame leaves into `net_poll` (the S inliner leaves large leaves out of line, while GCC inlines the C twin's static functions), and reply headers are built in the receive leaf.
+- W7-6c leaf codegen adds shared base-pointer displacement emission, static narrow-store range proofs, literal MMIO alignment propagation, direct spill-load ALU folding, and unused callee-saved trimming. The residual small-frame gap (`1.03x-1.10x` on 64 B / ARP / RPC) is register pressure across the spliced mega-leaf (`net_poll` saves callee-saved registers where GCC keeps values in scratch registers).
 
 ### 8.4 SMP scheduling and shootdown
 
+- **Preemptive scheduling work (higher is better):**
+  - 1 vCPU: **370.9 M/s** vs C 373.5 M/s (`0.986x`, 13/31).
+  - 2 vCPU: **782.7 M/s** vs C 790.7 M/s (`1.000x`, 15/31).
+  - 4 vCPU: **1,620.1 M/s** vs C 1,612.4 M/s (**`1.002x`**, Alien-S wins **16/31**).
+- **Scaling:** Work grows **2.11x** from 1 to 2 vCPUs and **4.37x** from 1 to 4. The vCPU-0 spinner takes one seventh of the only CPU in the 1-vCPU run and a smaller share with more vCPUs; it is preempted every quantum (29, 36 and 50 times in 200 ms).
+- **Tick cost (1 vCPU):** 10,168 Alien-S vs 10,036 C cycles (`1.013x`), dominated by the nested exit of the xAPIC EOI write; `sched_tick` itself is **65.0 cycles** (10% faster than C's 72.0 cycles).
+- **TLB shootdown (lower is better):**
+  - 2 vCPU (1 target): **24.85 us** vs C 24.89 us (`1.000x`, 15/31).
+  - 4 vCPU (3 targets): **28.37 us** vs C 28.13 us (`1.004x`, 11/31). The all-excluding-self ICR shorthand makes three targets only 14% dearer than one.
+
+<details>
+<summary>Full SMP scheduling and shootdown matrix</summary>
+
 | Metric | Alien-S | C -O3 | Alien-S/C (Alien-S wins) |
 |---|---:|---:|---:|
-| Domain work, 1 vCPU (M increments/s) | 369.9 | 380.1 | 0.98 (14/31) |
-| Domain work, 2 vCPU | 819.0 | 792.6 | 1.00 (16/31) |
-| Domain work, 4 vCPU | 1,638.9 | 1,645.8 | 0.99 (14/31) |
-| Timer tick, 1 vCPU (cycles, glue + leaf + EOI) | 10,138 | 10,108 | 1.01 (12/31) |
-| TLB shootdown, 2 vCPU, 1 target (µs) | 24.42 | 24.72 | 0.99 (20/31) |
-| TLB shootdown, 4 vCPU, 3 targets (µs) | 27.91 | 27.88 | 1.00 (14/31) |
+| Domain work, 1 vCPU (M increments/s) | 370.9 | 373.5 | 0.986 (13/31) |
+| Domain work, 2 vCPU (M increments/s) | 782.7 | 790.7 | 1.000 (15/31) |
+| Domain work, 4 vCPU (M increments/s) | **1,620.1** | 1,612.4 | 1.002 (16/31) |
+| Timer tick, 1 vCPU (cycles, glue + leaf + EOI) | 10,168 | 10,036 | 1.013 (8/31) |
+| TLB shootdown, 2 vCPU, 1 target (us) | **24.85** | 24.89 | 1.000 (15/31) |
+| TLB shootdown, 4 vCPU, 3 targets (us) | 28.37 | 28.13 | 1.004 (11/31) |
 
-- **Scaling.** Work grows 2.21x from 1 to 2 vCPUs and 4.43x from 1 to 4. The vCPU-0 spinner takes one seventh of the only CPU in the 1-vCPU run and a smaller share of the total with more vCPUs; it is preempted every quantum (29, 36 and 50 times in 200 ms).
-- **Tick cost.** About 10k cycles (6.6 µs), dominated by the nested exit of the xAPIC EOI write; `sched_tick` itself is about 73 cycles.
-- **Shootdown.** Revoke-to-last-acknowledgement is about 24 µs with one target and 28 µs with three. The cost is nested IPI delivery. The all-excluding-self shorthand makes three targets only 14% dearer than one; per-CPU IPIs took 63 µs in an earlier run without it.
+</details>
 
 ## 9. Limits
 
 - The guest is a measurement and verification kernel, not a general OS. It has no interrupt-driven receive (the driver polls with `VIRTQ_AVAIL_F_NO_INTERRUPT`), no IOAPIC routing, a single 64-entry queue pair, no TCP and no IP fragmentation or reassembly. The HTTP/1.0 service runs over UDP datagrams, and the network service loop runs on the BSP in Ring 0 while the APs idle.
 - The VMM trusts its guest image and is meant for test and benchmark use. It validates every virtio ring and buffer address, but other guest state (for example COM1 output volume) is not rate limited.
 - Nested KVM hides some hardware behavior. The shootdown test checks the positive path: every remote probe faults on its next access after the acknowledgement. A negative control without `INVLPG` is not reported, because nested SVM flushes the L2 TLB on the transitions that deliver the IPI.
-- `alien-ir-verify` passes 41 of the 45 x86-64 leaves; the 4 rejections are the modeling gaps described in section 7.
+- `alien-ir-verify` passes 42 of the 45 x86-64 leaves; the 3 rejections (`vnet_init`, `sched_fault`, `tlb_wait`) are the modeling gaps described in section 7.
 - The shootdown's `cap_check` is the shared S1 leaf, which compares epochs but not the object's live state (`obj_revoke_all` clears that state only at epoch saturation). The C twin mirrors it exactly. The network path's `svc_cap_ok` checks both.

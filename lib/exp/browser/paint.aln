@@ -18,7 +18,7 @@
           compositor-build-tile-grid compositor-paint-dirty-tiles-indexed!
           build-display-list build-display-list-with-bitmaps compositor-validate-display-list compositor-hit-test
           compositor-register-bitmap compositor-tile-hashes compositor-count-dirty-tiles
-          compositor-paint-into-buf! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf!
+          compositor-paint-into-buf! compositor-paint-into-buf-ref! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf!
           compositor-paint-rgba compositor-paint-rgba-with-bitmaps
           compositor-paint-dirty-tiles!
           compositor-paint-png compositor-paint-png-with-bitmaps)
@@ -31,6 +31,7 @@
   (import exp.browser.aml_ast :as ast)
   (import exp.browser.layout :as lay)
   (import exp.browser.glyph_atlas :as ga)
+  (import exp.browser.paint_band :as pb)
 
   ;; HitRegion interactive kind codes.
   (def HIT-ACTION () -> i64 0)
@@ -534,10 +535,21 @@
             (cons sp pr))))))
 
   ;; Spatial 256x256 tile command index built once per ValidatedFrame for O(tile_cmds) dirty-tile repaint.
+  ;; Caches the 128-entry Glyph3x5 LUT and pre-warmed immutable scanline color spans (zero pixel caching)
+  ;; so incremental dirty-tile repaints allocate zero spans while re-rasterizing every dirty pixel & glyph.
   (struct TileGrid
     (nx i64)
     (ny i64)
-    (buckets (vec (list DisplayCmd))))
+    (buckets (vec (list DisplayCmd)))
+    (lut i64-vec)
+    (bg-rgba i64)
+    (tile-bg1 str)
+    (tpls (vec (? pb/BandTemplate)))
+    (p8-bg-fg i64)
+    (p8-bg-val (vec str))
+    (p8-card-fg i64)
+    (p8-card-bg i64)
+    (p8-card-val (vec str)))
 
   ;; Fast in-place clipped RGBA rectangle fill directly on affine !u8-vec (native memcpy for opaque spans!).
   (def- fill-row-px! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
@@ -1056,10 +1068,264 @@
               (fx>= (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4) h-px)))
         (_ nil))))
 
-  ;; Zero-allocation swapchain paint with optional pre-warmed TrueType GlyphAtlas.
-  (def compositor-paint-into-buf-atlas! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
-                                         (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas))
-                                         (bitmaps (map i64 BitmapAsset)) (limits lim/BrowserLimits)) -> !u8-vec
+  ;; Collected interior text command bound to a single card's solid interior inside a horizontal band.
+  (struct BandText
+    (x i64) (y i64) (fs i64) (rgba i64) (txt str)
+    (bx0 i64) (by0 i64) (bx1 i64) (by1 i64))
+
+  ;; Result of scanning one horizontal row of non-overlapping sibling cards starting at `(y0, y1)`.
+  (struct BandScan
+    (spans (list pb/BandSpan))
+    (texts (list BandText))
+    (has-bdr bool)
+    (bdr i64)
+    (rest (list DisplayCmd)))
+
+  ;; Scan immediately following interior DDrawText commands belonging strictly inside card `[x0..x1) x [y0..y1)`.
+  ;; Uses `inset = max(rad, has-bdr ? 1 : 0)` so `rad == 0` with 1px border never overwrites border pixels.
+  (def- collect-card-texts ((cmds (list DisplayCmd)) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (has-bdr bool)
+                             (acc (list BandText))) -> (pair (list BandText) (list DisplayCmd))
+    (if (null cmds)
+      (cons acc nil)
+      (match (car cmds)
+        ((DDrawText x y fs rgba txt)
+         (let* ((xp (fxshr (q4c x) 4)) (yp (fxshr (q4c y) 4))
+                (fsp (fxshr (fx+ (q4c fs) 15) 4))
+                (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+                (ty0 (fx- yp (fx* s1 5)))
+                (tw (fx* (len txt) (fx* s1 4)))
+                (inset (if (and has-bdr (fx< rad 1)) 1 rad))
+                (in-x0 (fx+ x0 inset)) (in-x1 (fx- x1 inset))
+                (in-y0 (fx+ y0 1)) (in-y1 (fx- y1 1)))
+           (if (and (fx>= xp x0) (fx<= (fx+ xp tw) x1) (fx>= ty0 y0) (fx<= yp y1))
+             (collect-card-texts (cdr cmds) x0 y0 x1 y1 rad has-bdr
+               (cons (make-bandtext x y fs rgba txt in-x0 in-y0 in-x1 in-y1) acc))
+             (cons acc cmds))))
+        (_ (cons acc cmds)))))
+
+  ;; Check whether `(car cmds)` is an exact 1px opaque DStrokeRect matching `(x0, y0, x1, y1)`.
+  (def- match-card-stroke ((cmds (list DisplayCmd)) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> (pair bool (pair i64 (list DisplayCmd)))
+    (if (null cmds)
+      (cons nil (cons 0 nil))
+      (match (car cmds)
+        ((DStrokeRect rc bw rgba)
+         (let* ((sx0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (sy0 (fxshr (q4c (lay/rectq4-y rc)) 4))
+                (sx1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+                (sy1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
+                (bwp (let ((v (fxshr (fx+ (q4c bw) 15) 4))) (if (fx< v 1) 1 v))))
+           (if (and (fx= bwp 1) (fx= (fxand rgba 255) 255)
+                    (fx= sx0 x0) (fx= sy0 y0) (fx= sx1 x1) (fx= sy1 y1))
+             (cons t (cons rgba (cdr cmds)))
+             (cons nil (cons 0 cmds)))))
+        (_ (cons nil (cons 0 cmds))))))
+
+  ;; Collect subsequent sibling cards on the exact same horizontal band `(y0, y1, rad, fill, has-bdr, bdr)`.
+  (def- scan-band-siblings ((cmds (list DisplayCmd)) (y0 i64) (y1 i64) (rad i64) (fill i64)
+                            (has-bdr bool) (bdr i64) (prev-x1 i64)
+                            (spans (list pb/BandSpan)) (texts (list BandText))) -> BandScan
+    (if (null cmds)
+      (make-bandscan (reverse spans) (reverse texts) has-bdr bdr nil)
+      (match (car cmds)
+        ((DFillRoundedRect rc rad0 rgba)
+         (let* ((ny0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (ny1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
+                (nx0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (nx1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+                (nw (fx- nx1 nx0)) (nh (fx- ny1 ny0))
+                (rp (fxshr (fx+ (q4c rad0) 8) 4))
+                (rcap (let ((hw (fxshr nw 1)) (hh (fxshr nh 1))) (if (fx< hw hh) hw hh)))
+                (nrad (cond ((fx> rp rcap) rcap) ((fx< rp 0) 0) (t rp))))
+           (if (and (fx= ny0 y0) (fx= ny1 y1) (fx= nrad rad) (fx= rgba fill) (fx>= nx0 prev-x1) (fx< nx0 nx1))
+             (let* ((st (match-card-stroke (cdr cmds) nx0 ny0 nx1 ny1))
+                    (shas (car st)) (sbdr (car (cdr st))) (after-st (cdr (cdr st))))
+               (if (and (equal shas has-bdr) (or (not has-bdr) (fx= sbdr bdr)))
+                 (let ((tp (collect-card-texts after-st nx0 ny0 nx1 ny1 rad has-bdr texts)))
+                   (scan-band-siblings (cdr tp) y0 y1 rad fill has-bdr bdr nx1
+                     (cons (pb/make-bandspan nx0 nx1) spans) (car tp)))
+                 (make-bandscan (reverse spans) (reverse texts) has-bdr bdr cmds)))
+             (make-bandscan (reverse spans) (reverse texts) has-bdr bdr cmds))))
+        (_ (make-bandscan (reverse spans) (reverse texts) has-bdr bdr cmds)))))
+
+  ;; Pre-warm PAT8 register for a band's text list (pure, zero `!u8-vec` inside pair).
+  (def- warm-band-text-pr ((ts (list BandText)) (fill i64) (pr PaintReg)) -> PaintReg
+    (if (null ts)
+      pr
+      (let* ((t0 (car ts))
+             (fsp (fxshr (fx+ (q4c (bandtext-fs t0)) 15) 4))
+             (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+             (rgba (bandtext-rgba t0)))
+        (cond
+          ((and (fx= s1 2) (fx= (fxand rgba 255) 255) (fx= (fxand fill 255) 255))
+           (if (and (fx= rgba (paintreg-p8fg pr)) (fx= fill (paintreg-p8bg pr)))
+             pr
+             (let ((p8 (ga/make-text-pat8-sc2 rgba fill)))
+               (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
+                 (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
+                 rgba fill p8 0 0 0 0 0))))
+          (t (warm-band-text-pr (cdr ts) fill pr))))))
+
+  ;; Blit all collected band interior text runs onto the L2-hot band (strict clip + per-card monotonic by0 guard).
+  (def- draw-band-texts! ((ts (list BandText)) (buf !u8-vec) (w i64) (h i64)
+                          (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (lut i64-vec) (fill i64)
+                          (p8fg i64) (p8bg i64) (pat8 (vec str)) (last-bx0 i64) (card-by0 i64)) -> !u8-vec
+    (if (null ts)
+      buf
+      (let* ((bt (car ts))
+             (txt (bandtext-txt bt)) (tlen (len txt))
+             (xp (fxshr (q4c (bandtext-x bt)) 4)) (yp (fxshr (q4c (bandtext-y bt)) 4))
+             (fsp (fxshr (fx+ (q4c (bandtext-fs bt)) 15) 4))
+             (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+             (y0 (fx- yp (fx* s1 5))) (tw (fx* tlen (fx* s1 4)))
+             (bx0 (bandtext-bx0 bt)) (bx1 (bandtext-bx1 bt))
+             (cby0 (if (fx= bx0 last-bx0) card-by0 (bandtext-by0 bt)))
+             (cby1 (bandtext-by1 bt))
+             (rgba (bandtext-rgba bt)))
+        (cond
+          ((or (fx= tlen 0) (fx>= xp cx1) (fx<= (fx+ xp tw) cx0) (fx>= y0 cy1) (fx<= yp cy0))
+           (draw-band-texts! (cdr ts) buf w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat8 bx0 cby0))
+          ((and (fx= s1 2) (fx= rgba p8fg) (fx= fill p8bg) (fx= (len pat8) 8)
+                (fx>= xp bx0) (fx<= (fx+ xp tw) bx1) (fx>= y0 cby0) (fx<= (fx+ y0 10) cby1)
+                (fx>= xp cx0) (fx<= (fx+ xp tw) cx1) (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1))
+           (let* (((b1 !u8-vec) (ga/draw-text-pat8-sc2! buf w lut pat8 txt xp y0))
+                  (nby0 (let ((v (fx+ y0 10))) (if (fx> v cby0) v cby0))))
+             (draw-band-texts! (cdr ts) b1 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat8 bx0 nby0)))
+          (t
+           (let* ((sps (if (fx= (fxand rgba 255) 255) (ga/make-text-spans s1 rgba) (vec "" "" "")))
+                  ((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h (r/clip-rect cx0 cy0 cx1 cy1) lut txt xp y0 s1 rgba
+                                  (at sps 0) (at sps 1) (at sps 2)))
+                  (nby0 (let ((v (fx+ y0 (fx* s1 5)))) (if (fx> v cby0) v cby0))))
+             (draw-band-texts! (cdr ts) b1 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat8 bx0 nby0)))))))
+
+  ;; Lazy RasterLimits builder (allocated only if a fallback path requires exp.ttf/raster).
+  (def- make-rlim ((w i64) (h i64) (max-px i64)) -> r/RasterLimits
+    (r/raster-limits w h max-px 65536 262144))
+
+  ;; Zero-overdraw horizontal scanline-band fast path for full-viewport opaque-bg frames & dirty tiles.
+  (def- paint-banded-loop! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
+                            (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
+                            (bg i64) (bg4 str) (bg1 str)
+                            (cleared-y i64) (bg-by0 i64) (tpl (? pb/BandTemplate))
+                            (lut i64-vec) (bitmaps (map i64 BitmapAsset))
+                            (bp8fg i64) (bp8 (vec str)) (pr PaintReg)) -> !u8-vec
+    (if (null cmds)
+      (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)
+      (match (car cmds)
+        ((DFillRoundedRect rc rad0 fill)
+         (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
+                (x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+                (rw (fx- x1 x0)) (rh (fx- y1 y0))
+                (rp (fxshr (fx+ (q4c rad0) 8) 4))
+                (rcap (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
+                (rad (cond ((fx> rp rcap) rcap) ((fx< rp 0) 0) (t rp))))
+           (cond
+             ((or (fx>= y0 cy1) (fx<= y1 cy0))
+              (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+                cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr))
+             ((and (fx>= y0 cleared-y) (fx= (fxand fill 255) 255) (fx> rw 0) (fx> rh 0) (fx<= rad 15))
+              (let* ((st (match-card-stroke (cdr cmds) x0 y0 x1 y1))
+                     (has-bdr (car st)) (bdr (car (cdr st))) (after-st (cdr (cdr st)))
+                     (tp0 (collect-card-texts after-st x0 y0 x1 y1 rad has-bdr nil))
+                     (scan (scan-band-siblings (cdr tp0) y0 y1 rad fill has-bdr bdr x1
+                             (list (pb/make-bandspan x0 x1)) (car tp0)))
+                     (spans (bandscan-spans scan))
+                     (texts (bandscan-texts scan))
+                     (gap-end (if (fx< y0 cy1) y0 cy1))
+                     ((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y gap-end bg4 bg1))
+                     (use-tpl (if (and (not (null tpl))
+                                       (pb/band-template-matches? tpl w cx0 cx1 rad bg fill has-bdr bdr spans))
+                                tpl
+                                (pb/build-band-template w cx0 cx1 rad bg fill has-bdr bdr spans)))
+                     ((b2 !u8-vec) (pb/blit-band-template! b1 w cy0 cy1 y0 y1 use-tpl))
+                     (pr1 (warm-band-text-pr texts fill pr))
+                     ((b3 !u8-vec) (draw-band-texts! texts b2 w h cx0 cy0 cx1 cy1 lut fill
+                                     (paintreg-p8fg pr1) (paintreg-p8bg pr1) (paintreg-pat8 pr1) -999999 0))
+                     (new-cy (if (fx< y1 cy1) y1 cy1)))
+                (paint-banded-loop! (bandscan-rest scan) b3 w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+                  new-cy new-cy use-tpl lut bitmaps bp8fg bp8 pr1)))
+             (t
+              (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
+                (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
+                  (list (r/clip-rect cx0 cy0 cx1 cy1)) (paintreg-empty)))))))
+        ((DDrawText x y fs rgba txt)
+         (let* ((xp (fxshr (q4c x) 4)) (yp (fxshr (q4c y) 4))
+                (fsp (fxshr (fx+ (q4c fs) 15) 4)) (tlen (len txt))
+                (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+                (y0 (fx- yp (fx* s1 5))) (tw (fx* tlen (fx* s1 4))))
+           (cond
+             ((or (fx= tlen 0) (fx>= xp cx1) (fx<= (fx+ xp tw) cx0) (fx>= y0 cy1) (fx<= yp cy0))
+              (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+                cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr))
+             ((fx>= y0 bg-by0)
+              (let* ((flush-to (let ((v (if (fx> yp cleared-y) yp cleared-y))) (if (fx< v cy1) v cy1)))
+                     ((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y flush-to bg4 bg1))
+                     (use-p8? (and (fx= s1 2) (fx= (fxand rgba 255) 255)
+                                   (fx>= xp cx0) (fx<= (fx+ xp tw) cx1)
+                                   (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1)))
+                     (bg-hit? (and use-p8? (fx= rgba bp8fg) (fx= (len bp8) 8)))
+                     (use-bp8 (if use-p8? (if bg-hit? bp8 (ga/make-text-pat8-sc2 rgba bg)) bp8))
+                     (use-bfg (if use-p8? rgba bp8fg))
+                     (pr1 (if use-p8? pr (prep-text-spans-reg pr s1 rgba yp)))
+                     ((b2 !u8-vec) (if use-p8?
+                                     (ga/draw-text-pat8-sc2! b1 w lut use-bp8 txt xp y0)
+                                     (ga/draw-text-fast-spans-buf! b1 w h (r/clip-rect cx0 cy0 cx1 cy1) lut txt xp y0 s1 rgba
+                                       (paintreg-tsp1 pr1) (paintreg-tsp2 pr1) (paintreg-tsp3 pr1)))))
+                (paint-banded-loop! (cdr cmds) b2 w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+                  flush-to yp tpl lut bitmaps use-bfg use-bp8 pr1)))
+             (t
+              (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
+                (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
+                  (list (r/clip-rect cx0 cy0 cx1 cy1)) (paintreg-empty)))))))
+        ((DStrokeRect rc _ _)
+         (let ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
+           (if (or (fx>= y0 cy1) (fx<= y1 cy0))
+             (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+               cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr)
+             (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
+               (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
+                 (list (r/clip-rect cx0 cy0 cx1 cy1)) (paintreg-empty))))))
+        (_
+         (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
+           (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
+             (list (r/clip-rect cx0 cy0 cx1 cy1)) (paintreg-empty)))))))
+
+  ;; Entry point for zero-overdraw banded rasterization over `[cx0..cx1) x [cy0..cy1)` with optional pre-warmed spans.
+  (def- paint-banded-fast-warm! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
+                                 (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (bg i64) (lut i64-vec)
+                                 (bitmaps (map i64 BitmapAsset))
+                                 (cached-bg1 str) (cached-tpl (? pb/BandTemplate))
+                                 (bp8fg i64) (bp8 (vec str)) (init-pr PaintReg)) -> !u8-vec
+    (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
+      buf
+      (let* ((cw (fx- cx1 cx0))
+             (bg1 (if (fx= (len cached-bg1) (fxshl cw 2)) cached-bg1 (pb/make-solid-span cw bg)))
+             (contig? (and (fx= cx0 0) (fx= cx1 w)))
+             (bg4 (if contig? (cat (cat bg1 bg1) (cat bg1 bg1)) "")))
+        (paint-banded-loop! cmds buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+          cy0 cy0 cached-tpl lut bitmaps bp8fg bp8 init-pr))))
+
+  ;; Entry point for zero-overdraw banded rasterization over `[cx0..cx1) x [cy0..cy1)`.
+  (def- paint-banded-fast! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
+                            (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (bg i64) (lut i64-vec)
+                            (bitmaps (map i64 BitmapAsset))) -> !u8-vec
+    (paint-banded-fast-warm! cmds buf w h max-px cx0 cy0 cx1 cy1 bg lut bitmaps "" nil -1 (vec) (paintreg-empty)))
+
+  ;; Extract background color from the first full-viewport opaque DFillRect if present.
+  (def- first-cmd-vp-bg ((cmds (list DisplayCmd)) (w-px i64) (h-px i64)) -> i64
+    (if (null cmds)
+      0
+      (match (car cmds)
+        ((DFillRect rc rgba)
+         (if (and (fx= (fxand rgba 255) 255)
+                  (fx<= (fxshr (q4c (lay/rectq4-x rc)) 4) 0)
+                  (fx<= (fxshr (q4c (lay/rectq4-y rc)) 4) 0)
+                  (fx>= (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4) w-px)
+                  (fx>= (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4) h-px))
+           rgba
+           0))
+        (_ 0))))
+
+  ;; Reference DisplayList rasterizer (bypasses zero-overdraw band coalescing, used for bit-exact differential oracle).
+  (def compositor-paint-into-buf-ref! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+                                       (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
+                                       (limits lim/BrowserLimits)) -> !u8-vec
     (let ((l (lim/browser-clamp-limits limits)))
       (if (or (fx<= w-px 0) (fx<= h-px 0)
               (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l)))
@@ -1075,7 +1341,32 @@
                ((b1 !u8-vec) (if (and root-is-full? (first-cmd-covers-vp? cmds w-px h-px))
                                buf
                                (clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
-          (paint-cmds-buf! cmds b1 w-px h-px font atlas lut rlim bitmaps (list root-clip) (paintreg-empty))))))
+          (paint-cmds-buf! cmds b1 w-px h-px font nil lut rlim bitmaps (list root-clip) (paintreg-empty))))))
+
+  ;; Zero-allocation swapchain paint with optional pre-warmed TrueType GlyphAtlas.
+  (def compositor-paint-into-buf-atlas! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+                                         (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas))
+                                         (bitmaps (map i64 BitmapAsset)) (limits lim/BrowserLimits)) -> !u8-vec
+    (let ((l (lim/browser-clamp-limits limits)))
+      (if (or (fx<= w-px 0) (fx<= h-px 0)
+              (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l)))
+              (fx< (u8-vec-len buf) (fxshl (fx* w-px h-px) 2)))
+        buf
+        (let* ((vp (validatedframe-viewport frame))
+               (cmds (validatedframe-cmds frame))
+               (root-clip (vp-root-clip vp w-px h-px))
+               (root-is-full? (and (fx= (r/cliprect-x0 root-clip) 0) (fx= (r/cliprect-y0 root-clip) 0)
+                                   (fx= (r/cliprect-x1 root-clip) w-px) (fx= (r/cliprect-y1 root-clip) h-px)))
+               (lut (ga/make-glyph3x5-lut))
+               (vp-bg (if root-is-full? (first-cmd-vp-bg cmds w-px h-px) 0)))
+          (if (and (null font) (null atlas) (not (fx= vp-bg 0)))
+            (paint-banded-fast! (cdr cmds) buf w-px h-px (lim/browserlimits-max-viewport-pixels l)
+              0 0 w-px h-px vp-bg lut bitmaps)
+            (let* ((rlim (r/raster-limits w-px h-px (lim/browserlimits-max-viewport-pixels l) 65536 262144))
+                   ((b1 !u8-vec) (if (not (fx= vp-bg 0))
+                                   buf
+                                   (clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
+              (paint-cmds-buf! cmds b1 w-px h-px font atlas lut rlim bitmaps (list root-clip) (paintreg-empty))))))))
 
   ;; Paint overlay DisplayCmds directly on top of an existing rendered `!u8-vec` WITHOUT clearing prior pixels
   ;; (used for widget overlays and translucent dirty-tile heatmap highlights -- Neon H5 fix!).
@@ -1220,81 +1511,167 @@
   (def- make-empty-buckets ((n i64) (acc (list (list DisplayCmd)))) -> (vec (list DisplayCmd))
     (if (fx<= n 0) (apply vec acc) (make-empty-buckets (fx- n 1) (cons nil acc))))
 
-  ;; Build a 256x256 spatial tile command index once per ValidatedFrame (exact command & clip-stack equivalence!).
+  ;; Pre-warm first BandTemplate for one tile bucket `[cx0..cx1) x [cy0..cy1)` (pure color-span table, zero pixels).
+  (def- prewarm-tile-tpl ((cmds (list DisplayCmd)) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
+                          (bg i64)) -> (? pb/BandTemplate)
+    (if (or (null cmds) (fx= bg 0))
+      nil
+      (match (car cmds)
+        ((DFillRoundedRect rc rad0 fill)
+         (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
+                (x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+                (rw (fx- x1 x0)) (rh (fx- y1 y0))
+                (rp (fxshr (fx+ (q4c rad0) 8) 4))
+                (rcap (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
+                (rad (cond ((fx> rp rcap) rcap) ((fx< rp 0) 0) (t rp))))
+           (if (and (fx< y0 cy1) (fx> y1 cy0) (fx= (fxand fill 255) 255) (fx> rw 0) (fx> rh 0) (fx<= rad 15))
+             (let* ((st (match-card-stroke (cdr cmds) x0 y0 x1 y1))
+                    (has-bdr (car st)) (bdr (car (cdr st))) (after-st (cdr (cdr st)))
+                    (tp0 (collect-card-texts after-st x0 y0 x1 y1 rad has-bdr nil))
+                    (scan (scan-band-siblings (cdr tp0) y0 y1 rad fill has-bdr bdr x1
+                            (list (pb/make-bandspan x0 x1)) (car tp0))))
+               (pb/build-band-template w cx0 cx1 rad bg fill has-bdr bdr (bandscan-spans scan)))
+             (prewarm-tile-tpl (cdr cmds) w cx0 cy0 cx1 cy1 bg))))
+        (_ (prewarm-tile-tpl (cdr cmds) w cx0 cy0 cx1 cy1 bg)))))
+
+  ;; Build pre-warmed BandTemplate vector across all tiles in a TileGrid.
+  (def- prewarm-tile-tpls-loop ((bks (vec (list DisplayCmd))) (w i64) (h i64) (nx i64) (ny i64)
+                                (bg i64) (idx i64) (tot i64) (acc (list (? pb/BandTemplate))))
+      -> (vec (? pb/BandTemplate))
+    (if (fx>= idx tot)
+      (apply vec (reverse acc))
+      (let* ((tx (fxmod idx nx)) (ty (fx/ idx nx))
+             (cx0 (fxshl tx 8)) (cy0 (fxshl ty 8))
+             (cx1 (if (fx< (fx+ cx0 256) w) (fx+ cx0 256) w))
+             (cy1 (if (fx< (fx+ cy0 256) h) (fx+ cy0 256) h))
+             (tcs (at bks idx))
+             (tpl (if (and (not (fx= bg 0)) (not (null tcs)))
+                    (prewarm-tile-tpl (cdr tcs) w cx0 cy0 cx1 cy1 bg)
+                    nil)))
+        (prewarm-tile-tpls-loop bks w h nx ny bg (fx+ idx 1) tot (cons tpl acc)))))
+
+  ;; Find first opaque sc=2 text foreground color and first opaque card fill color for TileGrid PAT8 pre-warming.
+  (def- find-pat8-colors ((cmds (list DisplayCmd)) (fg i64) (card-bg i64)) -> (pair i64 i64)
+    (if (or (null cmds) (and (not (fx= fg 0)) (not (fx= card-bg 0))))
+      (cons fg card-bg)
+      (match (car cmds)
+        ((DDrawText _ _ fs rgba _)
+         (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4)) (s0 (fx/ fsp 6))
+                (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
+                (nfg (if (and (fx= fg 0) (fx= s1 2) (fx= (fxand rgba 255) 255)) rgba fg)))
+           (find-pat8-colors (cdr cmds) nfg card-bg)))
+        ((DFillRoundedRect _ _ fill)
+         (let ((ncb (if (and (fx= card-bg 0) (fx= (fxand fill 255) 255)) fill card-bg)))
+           (find-pat8-colors (cdr cmds) fg ncb)))
+        (_ (find-pat8-colors (cdr cmds) fg card-bg)))))
+
+  ;; Build a 256x256 spatial tile command index once per ValidatedFrame (exact command & clip-stack equivalence)
+  ;; along with cached 128-entry Glyph3x5 LUT and pre-warmed scanline color spans for zero-alloc dirty-tile repaint.
   (def compositor-build-tile-grid ((frame ValidatedFrame) (w-px i64) (h-px i64)) -> TileGrid
     (let* ((nx (fx/ (fx+ w-px 255) 256))
            (ny (fx/ (fx+ h-px 255) 256))
-           (tot (fx* nx ny)))
+           (tot (fx* nx ny))
+           (lut (ga/make-glyph3x5-lut)))
       (if (fx<= tot 0)
-        (make-tilegrid 0 0 (vec))
-        (let ((bks (tile-bin-cmds (validatedframe-cmds frame) (make-empty-buckets tot nil) nx ny tot)))
-          (make-tilegrid nx ny (rev-buckets bks 0 tot))))))
+        (make-tilegrid 0 0 (vec) lut 0 "" (vec) -1 (vec) -1 -1 (vec))
+        (let* ((cmds (validatedframe-cmds frame))
+               (bks (rev-buckets (tile-bin-cmds cmds (make-empty-buckets tot nil) nx ny tot) 0 tot))
+               (bg (first-cmd-vp-bg cmds w-px h-px))
+               (tbg1 (if (not (fx= bg 0)) (pb/make-solid-span (if (fx< w-px 256) w-px 256) bg) ""))
+               (tpls (prewarm-tile-tpls-loop bks w-px h-px nx ny bg 0 tot nil))
+               (pc (find-pat8-colors cmds 0 0))
+               (pfg (car pc)) (pcb (cdr pc))
+               (p8bg (if (and (not (fx= bg 0)) (not (fx= pfg 0))) (ga/make-text-pat8-sc2 pfg bg) (vec)))
+               (p8card (if (and (not (fx= pcb 0)) (not (fx= pfg 0))) (ga/make-text-pat8-sc2 pfg pcb) (vec))))
+          (make-tilegrid nx ny bks lut bg tbg1 tpls
+            (if (fx= (len p8bg) 8) pfg -1) p8bg
+            (if (fx= (len p8card) 8) pfg -1) (if (fx= (len p8card) 8) pcb -1) p8card)))))
 
   ;; Incremental dirty-tile repaint over an existing affine !u8-vec backbuffer: skips every 256x256 tile
-  ;; whose FNV-1a tile hash matches prev-hashes, clearing and repainting ONLY dirty tiles!
+  ;; whose FNV-1a tile hash matches prev-hashes, painting ONLY dirty tiles via zero-overdraw banded blitting.
   (def- dirty-tile-loop! ((buf !u8-vec) (cmds (list DisplayCmd)) (tgrid (? TileGrid))
-                          (w i64) (h i64) (bg-rgba i64)
-                          (font (? ttf/TtfFont)) (lut i64-vec) (rlim r/RasterLimits) (bitmaps (map i64 BitmapAsset))
-                          (root-clip r/ClipRect) (prev (vec i64)) (next (vec i64)) (skip-clr? bool)
+                          (w i64) (h i64) (max-px i64) (bg-rgba i64) (vp-bg i64)
+                          (font (? ttf/TtfFont)) (lut i64-vec) (bitmaps (map i64 BitmapAsset))
+                          (rcx0 i64) (rcy0 i64) (rcx1 i64) (rcy1 i64) (prev (vec i64)) (next (vec i64))
                           (tx i64) (ty i64) (nx i64) (ny i64) (idx i64)) -> !u8-vec
     (cond
       ((fx>= ty ny) buf)
       ((fx>= tx nx)
-       (dirty-tile-loop! buf cmds tgrid w h bg-rgba font lut rlim bitmaps root-clip prev next
-                         skip-clr? 0 (fx+ ty 1) nx ny idx))
+       (dirty-tile-loop! buf cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
+                         0 (fx+ ty 1) nx ny idx))
       (t
        (let ((same? (and (fx< idx (len prev)) (fx< idx (len next)) (fx= (at prev idx) (at next idx)))))
          (if same?
-           (dirty-tile-loop! buf cmds tgrid w h bg-rgba font lut rlim bitmaps root-clip prev next
-                             skip-clr? (fx+ tx 1) ty nx ny (fx+ idx 1))
+           (dirty-tile-loop! buf cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
+                             (fx+ tx 1) ty nx ny (fx+ idx 1))
            (let* ((x0 (fxshl tx 8)) (y0 (fxshl ty 8))
                   (x1 (if (fx< (fx+ x0 256) w) (fx+ x0 256) w))
                   (y1 (if (fx< (fx+ y0 256) h) (fx+ y0 256) h))
-                  (tclip (cliprect-intersect root-clip (r/clip-rect x0 y0 x1 y1)))
+                  (tcx0 (if (fx> x0 rcx0) x0 rcx0)) (tcy0 (if (fx> y0 rcy0) y0 rcy0))
+                  (tcx1 (if (fx< x1 rcx1) x1 rcx1)) (tcy1 (if (fx< y1 rcy1) y1 rcy1))
                   (tile-cmds (if (and (not (null tgrid)) (fx< idx (len (tilegrid-buckets tgrid))))
                                (at (tilegrid-buckets tgrid) idx)
                                cmds))
-                  ((b1 !u8-vec) (if skip-clr?
-                                  buf
-                                  (clear-rect-buf! buf w h tclip x0 y0 x1 y1 bg-rgba)))
-                  ((b2 !u8-vec) (paint-cmds-buf! tile-cmds b1 w h font nil lut rlim bitmaps
-                                  (list tclip) (paintreg-empty))))
-             (dirty-tile-loop! b2 cmds tgrid w h bg-rgba font lut rlim bitmaps root-clip prev next
-                               skip-clr? (fx+ tx 1) ty nx ny (fx+ idx 1))))))))
+                  (tile-bg (if (and (null font) (not (fx= vp-bg 0)) (not (null tile-cmds)))
+                             (first-cmd-vp-bg tile-cmds w h)
+                             0))
+                  ((b2 !u8-vec) (if (not (fx= tile-bg 0))
+                                  (let* ((c-bg1 (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
+                                                  (tilegrid-tile-bg1 tgrid) ""))
+                                         (c-tpl (if (and (not (null tgrid)) (fx< idx (len (tilegrid-tpls tgrid))))
+                                                  (at (tilegrid-tpls tgrid) idx) nil))
+                                         (bp8fg (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
+                                                  (tilegrid-p8-bg-fg tgrid) -1))
+                                         (bp8 (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
+                                                (tilegrid-p8-bg-val tgrid) (vec)))
+                                         (init-pr (if (and (not (null tgrid)) (fx= (len (tilegrid-p8-card-val tgrid)) 8))
+                                                    (make-paintreg -1 "" -1 (vec) -1 "" "" ""
+                                                      (tilegrid-p8-card-fg tgrid) (tilegrid-p8-card-bg tgrid)
+                                                      (tilegrid-p8-card-val tgrid) 0 0 0 0 0)
+                                                    (paintreg-empty))))
+                                    (paint-banded-fast-warm! (cdr tile-cmds) buf w h max-px tcx0 tcy0 tcx1 tcy1
+                                      tile-bg lut bitmaps c-bg1 c-tpl bp8fg bp8 init-pr))
+                                  (let* ((tclip (r/clip-rect tcx0 tcy0 tcx1 tcy1))
+                                         ((b1 !u8-vec) (if (not (fx= vp-bg 0))
+                                                         buf
+                                                         (clear-rect-buf! buf w h tclip x0 y0 x1 y1 bg-rgba))))
+                                    (paint-cmds-buf! tile-cmds b1 w h font nil lut (make-rlim w h max-px) bitmaps
+                                      (list tclip) (paintreg-empty))))))
+             (dirty-tile-loop! b2 cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
+                               (fx+ tx 1) ty nx ny (fx+ idx 1))))))))
 
-  ;; Fast dirty-tile repaint using pre-built spatial TileGrid (O(tile_cmds) per dirty tile!).
+  ;; Fast dirty-tile repaint using pre-built spatial TileGrid (O(tile_cmds) per dirty tile, zero LUT/span alloc).
   (def compositor-paint-dirty-tiles-indexed! ((buf !u8-vec) (frame ValidatedFrame) (tgrid TileGrid)
                                               (prev-hashes (vec i64)) (next-hashes (vec i64))
                                               (w-px i64) (h-px i64) (bg-rgba i64)
                                               (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                               (limits lim/BrowserLimits)) -> !u8-vec
-    (let ((l (lim/browser-clamp-limits limits)))
+    (let* ((l (lim/browser-clamp-limits limits))
+           (max-px (lim/browserlimits-max-viewport-pixels l)))
       (if (or (fx<= w-px 0) (fx<= h-px 0)
-              (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l)))
+              (not (lim/budget-pixel-ok? w-px h-px max-px))
               (fx< (u8-vec-len buf) (fxshl (fx* w-px h-px) 2)))
         buf
-        (let ((ndirty (compositor-count-dirty-tiles prev-hashes next-hashes)))
-          (if (fx= ndirty 0)
-            buf
-            (let* ((rlim (r/raster-limits w-px h-px (lim/browserlimits-max-viewport-pixels l) 65536 262144))
-                   (vp (validatedframe-viewport frame))
-                   (cmds (validatedframe-cmds frame))
-                   (root-clip (vp-root-clip vp w-px h-px))
-                   (root-is-full? (and (fx= (r/cliprect-x0 root-clip) 0) (fx= (r/cliprect-y0 root-clip) 0)
-                                       (fx= (r/cliprect-x1 root-clip) w-px) (fx= (r/cliprect-y1 root-clip) h-px)))
-                   (skip-clr? (and root-is-full? (first-cmd-covers-vp? cmds w-px h-px)))
-                   (nx (fx/ (fx+ w-px 255) 256))
-                   (ny (fx/ (fx+ h-px 255) 256))
-                   (use-grid (if (and (fx= (tilegrid-nx tgrid) nx) (fx= (tilegrid-ny tgrid) ny)) tgrid nil))
-                   (lut (ga/make-glyph3x5-lut)))
-              (dirty-tile-loop! buf cmds use-grid w-px h-px bg-rgba font lut rlim bitmaps
-                                root-clip prev-hashes next-hashes skip-clr? 0 0 nx ny 0)))))))
+        (let* ((vp (validatedframe-viewport frame))
+               (cmds (validatedframe-cmds frame))
+               (root-clip (vp-root-clip vp w-px h-px))
+               (rcx0 (r/cliprect-x0 root-clip)) (rcy0 (r/cliprect-y0 root-clip))
+               (rcx1 (r/cliprect-x1 root-clip)) (rcy1 (r/cliprect-y1 root-clip))
+               (root-is-full? (and (fx= rcx0 0) (fx= rcy0 0) (fx= rcx1 w-px) (fx= rcy1 h-px)))
+               (vp-bg (if root-is-full? (first-cmd-vp-bg cmds w-px h-px) 0))
+               (nx (fx/ (fx+ w-px 255) 256))
+               (ny (fx/ (fx+ h-px 255) 256))
+               (use-grid (if (and (fx= (tilegrid-nx tgrid) nx) (fx= (tilegrid-ny tgrid) ny)) tgrid nil))
+               (gl (tilegrid-lut tgrid))
+               (lut (if (fx= (i64-vec-len gl) 128) gl (ga/make-glyph3x5-lut))))
+          (dirty-tile-loop! buf cmds use-grid w-px h-px max-px bg-rgba vp-bg font lut bitmaps
+                            rcx0 rcy0 rcx1 rcy1 prev-hashes next-hashes 0 0 nx ny 0)))))
 
   (def compositor-paint-dirty-tiles! ((buf !u8-vec) (frame ValidatedFrame) (prev-hashes (vec i64))
                                       (next-hashes (vec i64)) (w-px i64) (h-px i64) (bg-rgba i64)
                                       (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                       (limits lim/BrowserLimits)) -> !u8-vec
-    (compositor-paint-dirty-tiles-indexed! buf frame (make-tilegrid 0 0 (vec))
+    (compositor-paint-dirty-tiles-indexed! buf frame (make-tilegrid 0 0 (vec) (i64-vec-make 0 0) 0 "" (vec) -1 (vec) -1 -1 (vec))
       prev-hashes next-hashes w-px h-px bg-rgba font bitmaps limits))
 
   ;; Rasterize a ValidatedFrame with registered bitmaps directly to PNG bytes.

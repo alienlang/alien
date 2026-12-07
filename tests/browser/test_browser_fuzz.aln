@@ -1,10 +1,12 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 1,000,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 1,500,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, exp.html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
 ;;;   - 250,000 sec_url RFC 3986 / IPv6 / SSRF / Punycode differential trials (accepted URLs satisfy strict invariants)
 ;;;   - 250,000 CookieJar 3P/CRLF smuggling + HttpCache origin-partition + PDF-magic + SSE crash-freedom trials
 ;;;   - 100,000 js_compile (JBC) <-> js_vm (AST) differential equivalence trials
+;;;   - 500,000 V5 trials: .amlb v2 bit-flips, CSP3 monotonicity, download filename safety, A11y/WCAG/Find bounds,
+;;;     and paint_band vs reference pixel-exact differential fuzzing!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -23,6 +25,11 @@
 (import exp.browser.legacy_html :as lh)
 (import exp.browser.net_cache :as nc)
 (import exp.browser.pdf_view :as pv)
+(import exp.browser.csp :as csp)
+(import exp.browser.a11y :as a11y)
+(import exp.browser.reader :as rdr)
+(import exp.browser.layout :as lay)
+(import exp.browser.paint :as pt)
 
 ;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
 (def lcg-next ((st i64)) -> i64
@@ -288,6 +295,94 @@
         (cons (fx+ 600000 (fx+ i 1)) r1)
         (fuzz-v3-net-pdf-loop (fx+ i 1) total r1 orig-a orig-b su-a su-b pol lims)))))
 
+;; Helper: verify sanitized filename has zero '/', '\', NUL, and length in 1..128.
+(def- fname-clean-go ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (and (fx>= n 1) (fx<= n 128)))
+    ((let ((c (byte s i))) (or (fx= c 0) (fx= c 47) (fx= c 92))) nil)
+    (t (fname-clean-go s (fx+ i 1) n))))
+
+;; Helper: exact u8-vec comparison for paint_band vs reference differential fuzzing.
+(def- u8-eq-go ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-go a b (fx+ i 1) n))))
+
+;; Phase 7 (V5, 500,000 trials): .amlb v2 hostile bit-flips, CSP3 monotonicity + download filename safety,
+;; A11y keyboard focus & WCAG bounds + Find-in-Page bounds, and paint_band vs reference pixel-exact fuzz!
+(def- fuzz-v5-loop ((i i64) (total i64) (rng i64) (seed-v2 str) (orig-a u/Origin) (orig-b u/Origin)
+                    (atree a11y/A11yTree) (lbox lay/LayoutBox) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (k (fxmod i 10))
+           (ok
+             (cond
+               ;; 3/10 (150k): hostile .amlb v2 bit-flips/truncations never crash & reject corrupted CRC/varints
+               ((fx< k 3)
+                (let ((_ (ab/aml-decode-bin-opts (mutate-str seed-v2 r1) lims))) t))
+               ;; 3/10 (150k): CSP3 monotonic intersection + download filename traversal immunity
+               ((fx< k 6)
+                (let* ((h1 (mutate-str "default-src 'self' https://cdn.alien.dev; script-src 'unsafe-inline' 'nonce-k1'; frame-ancestors 'none'" r1))
+                       (pa (csp/csp-parse-header h1))
+                       (pb (csp/csp-default-strict))
+                       (pab (csp/csp-intersect pa pb))
+                       (u1 "https://evil.invalid/x.js")
+                       (mon-ok (or (not (csp/csp-allows-resource? pab (csp/RES-SCRIPT) orig-a u1 "" ""))
+                                   (and (csp/csp-allows-resource? pa (csp/RES-SCRIPT) orig-a u1 "" "")
+                                        (csp/csp-allows-resource? pb (csp/RES-SCRIPT) orig-a u1 "" ""))))
+                       (fn (csp/download-sanitize-filename (mutate-str "../../../etc/..\\..\\passwd\x00.sh" r1))))
+                  (and mon-ok (not (csp/csp-allows-framing? pab orig-a orig-b))
+                       (fname-clean-go fn 0 (len fn)))))
+               ;; 3/10 (150k): A11y keyboard stepper bounds + WCAG contrast bounds + Find-in-Page cap
+               ((fx< k 9)
+                (let* ((cur (fx- (fxmod r1 7) 1))
+                       (key (cond ((fx= (fxmod (fxshr r1 4) 4) 0) "Tab")
+                                  ((fx= (fxmod (fxshr r1 4) 4) 1) "Shift+Tab")
+                                  ((fx= (fxmod (fxshr r1 4) 4) 2) "Home")
+                                  (t "Escape")))
+                       (act (a11y/a11y-focus-step atree (a11y/make-focusstate 0 cur t) key))
+                       (foc-ok (match act
+                                 ((a11y/FocusMoved st)
+                                  (let ((fi (a11y/focusstate-focus-idx st)))
+                                    (or (fx= fi -1) (and (fx>= fi 0) (fx< fi (len (a11y/a11ytree-focus-order atree)))))))
+                                 (_ t)))
+                       (cr (a11y/a11y-contrast-ratio-x100 (fxor (fxshl (fxand r1 16777215) 8) 255)
+                             (fxor (fxshl (fxand (fxshr r1 3) 16777215) 8) 255)))
+                       (fr (rdr/find-in-page lbox (mutate-str "Hi" r1) nil nil 4)))
+                  (and foc-ok (fx>= cr 100) (fx<= cr 2100) (fx<= (len (rdr/findresult-matches fr)) 4))))
+               ;; 1/10 (50k): randomized multi-card paint_band vs reference pixel-exact differential check (64x48)
+               (t
+                (let* ((w 64) (h 48)
+                       (rad (fxmod r1 7))
+                       (has-b (fx= (fxmod (fxshr r1 3) 2) 1))
+                       (x0 (fx+ 2 (fxmod (fxshr r1 5) 10)))
+                       (cw (fx+ 14 (fxmod (fxshr r1 9) 12)))
+                       (x2 (fx+ x0 (fx+ cw 3)))
+                       (y0 (fx+ 4 (fxmod (fxshr r1 13) 12)))
+                       (ch (fx+ 16 (fxmod (fxshr r1 17) 16)))
+                       (bg 236000767) (fill 370877183) (bdr 808861183)
+                       (vp (lay/make-rectq4 0 0 (fxshl w 4) (fxshl h 4)))
+                       (rc1 (lay/make-rectq4 (fxshl x0 4) (fxshl y0 4) (fxshl cw 4) (fxshl ch 4)))
+                       (rc2 (lay/make-rectq4 (fxshl x2 4) (fxshl y0 4) (fxshl cw 4) (fxshl ch 4)))
+                       (cmds (if has-b
+                               (list (pt/DFillRect vp bg)
+                                     (pt/DFillRoundedRect rc1 (fxshl rad 4) fill) (pt/DStrokeRect rc1 16 bdr)
+                                     (pt/DDrawText (fxshl (fx+ x0 4) 4) (fxshl (fx+ y0 12) 4) 192 3874354175 "A")
+                                     (pt/DFillRoundedRect rc2 (fxshl rad 4) fill) (pt/DStrokeRect rc2 16 bdr)
+                                     (pt/DDrawText (fxshl (fx+ x2 4) 4) (fxshl (fx+ y0 12) 4) 192 3874354175 "B"))
+                               (list (pt/DFillRect vp bg)
+                                     (pt/DFillRoundedRect rc1 (fxshl rad 4) fill)
+                                     (pt/DFillRoundedRect rc2 (fxshl rad 4) fill))))
+                       (fr (pt/make-validatedframe "fz" 1 1 vp cmds nil))
+                       (bf (pt/compositor-paint-into-buf! (u8-vec-make (* w h 4) 0) fr w h bg nil (map) lims))
+                       (br (pt/compositor-paint-into-buf-ref! (u8-vec-make (* w h 4) 0) fr w h bg nil (map) lims)))
+                  (u8-eq-go bf br 0 (* w h 4)))))))
+      (if (not ok)
+        (cons (fx+ 1000000 (fx+ i 1)) r1)
+        (fuzz-v5-loop (fx+ i 1) total r1 seed-v2 orig-a orig-b atree lbox lims)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -304,6 +399,9 @@
                      ((res/Ok d) d)
                      ((res/Err _) (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest) (vec) (ast/make-amlnode 0 0 0 65535 "" 0 0 nil nil) nil 0))))
          (seed-bin (match (ab/aml-encode-bin seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
+         (seed-v2 (match (ab/aml-encode-bin-v2 seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
+         (seed-lbox (lay/layout-aml-doc seed-doc (lay/make-layoutenv (* 320 16) (* 240 16) t 0 nil nil lims)))
+         (seed-atree (a11y/a11y-build-tree seed-doc seed-lbox lims))
          (seed-bipc (match (bp/bipc-encode-stream 1 42 "hello-alien-bipc" 4096) ((res/Ok xs) (car xs)) ((res/Err _) "")))
          (seed-url "https://xn--80ak6aa92e.example.com:8443/docs/a/../b?q=1#h")
          (seed-css "@media (min-width: 640px) { .card { background: #161b22; padding: 12px; --v: 8px; margin: var(--v, 4px); } }")
@@ -315,11 +413,12 @@
          (p3 (if (= (car p2) 0) (fuzz-diff-vm-loop 0 100000 (cdr p2) lims) p2))
          (p4 (if (= (car p3) 0) (fuzz-diff-url-loop 0 250000 (cdr p3) pol) p3))
          (p5 (if (= (car p4) 0) (fuzz-v3-net-pdf-loop 0 250000 (cdr p4) orig orig-b su-a su-b pol lims) p4))
-         (p6 (if (= (car p5) 0) (fuzz-diff-jbc-loop 0 100000 (cdr p5) r0 lims) p5)))
-    (if (= (car p6) 0)
+         (p6 (if (= (car p5) 0) (fuzz-diff-jbc-loop 0 100000 (cdr p5) r0 lims) p5))
+         (p7 (if (= (car p6) 0) (fuzz-v5-loop 0 500000 (cdr p6) seed-v2 orig orig-b seed-atree seed-lbox lims) p6)))
+    (if (= (car p7) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 1000000/1000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k cookie/cache/pdf/sse + 100k jbc<->ast, seed="
+        (print (cat "[PASS] test_browser_fuzz: 1500000/1500000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 amlb2/csp/a11y/paint_band, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p6)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p7)) " (seed=" (str seed) ")")))))

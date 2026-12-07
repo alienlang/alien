@@ -20,8 +20,15 @@
  *   alien_tbe_bwd_long_v4 / _v8     hot rows (runs of >= 128 positions): a CTA per run stages dout rows in
  *                            shared memory, one group adds them in the same order, same update.
  *
+ * CR8-W3 adds the 16-bit (bf16 / f16) tables (RT_CUDA_TBE_HALF_PTX_SRC): alien_tbe_fwd_bf16 / _f16 (a lane owns
+ * 8 columns: one ld.global.nc.v4.u32 = 8 elements per 128-bit row load, 8 rows in flight, exact widening and
+ * the same f32 summation order, f32 output) and update / long-run kernels that keep the f32 lane geometry and
+ * arithmetic but load 8-byte weight chunks and narrow the updated row with round-to-nearest-even, exactly like
+ * alien_pr_tbe_adagrad. The owner, keys, sort and heads stages are shared. RT_CUDA_CR8_EW_PTX_SRC holds the
+ * in-place SiLU of the cuBLASLt silu_bias epilogue.
+ *
  * Gradients are never materialized and no float atomics are used, so the backward is
- * deterministic and bit-identical to the CPU reference for f32 tables with monotone offsets. With
+ * deterministic and bit-identical to the CPU reference for f32, bf16 and f16 tables with monotone offsets. With
  * malformed overlapping bag offsets (rejected by the CPU op) each index position counts once, for the
  * highest covering valid bag, where the scalar kernels count it once per covering bag.
  *
@@ -174,6 +181,204 @@
     "}\n\n"
 
 #define RT_TBF_FWD(NAME, X2) RT_TBF_FWD_HEAD(NAME) RT_TBF_FWD_CHUNK(X2) RT_TBF_FWD_TAIL(X2)
+
+/* CR8-W3: 16-bit (bf16 / f16) weight tables. C names a conversion family: C##_UNP(R, F0, F1) widens the two
+ * halves of the 32-bit word R (low half = lower column) exactly to f32, C##_PK(D, HI, LO) narrows two f32
+ * to one word with round-to-nearest-even (the scalar kernels' cvt.rn.bf16.f32 / cvt.rn.f16.f32). */
+#define RT_TBH_BF_UNP(R, F0, F1) \
+    "  shl.b32 %hw19, " R ", 16; mov.b32 " F0 ", %hw19; and.b32 %hw19, " R ", 0xffff0000; mov.b32 " F1 ", %hw19;\n"
+#define RT_TBH_HF_UNP(R, F0, F1) \
+    "  mov.b32 {%hh0, %hh1}, " R "; cvt.f32.f16 " F0 ", %hh0; cvt.f32.f16 " F1 ", %hh1;\n"
+#define RT_TBH_BF_PK(D, HI, LO) "  cvt.rn.bf16x2.f32 " D ", " HI ", " LO ";\n"
+#define RT_TBH_HF_PK(D, HI, LO) "  cvt.rn.f16x2.f32 " D ", " HI ", " LO ";\n"
+#define RT_TBH_UNP(C, R, F0, F1) C##_UNP(R, F0, F1)
+#define RT_TBH_PK(C, D, HI, LO) C##_PK(D, HI, LO)
+
+/* Widens one 128-bit row chunk (R0..R3 = 8 halves) into F + 0 .. F + 7 (register numbers %fN). */
+#define RT_TBH_UNP8(C, R0, R1, R2, R3, F0, F1, F2, F3, F4, F5, F6, F7) \
+    RT_TBH_UNP(C, R0, F0, F1) RT_TBH_UNP(C, R1, F2, F3) RT_TBH_UNP(C, R2, F4, F5) RT_TBH_UNP(C, R3, F6, F7)
+
+/* Predicated scaling / in-order accumulate of 8 lanes (two float4 halves). */
+#define RT_TBH_SCALE8(P, F0, F1, F2, F3, F4, F5, F6, F7, S) \
+    RT_TBF_SCALE4(P, F0, F1, F2, F3, S) RT_TBF_SCALE4(P, F4, F5, F6, F7, S)
+#define RT_TBH_ADD8(P, F0, F1, F2, F3, F4, F5, F6, F7) \
+    RT_TBF_ADD4(P, "%f0", "%f1", "%f2", "%f3", F0, F1, F2, F3) RT_TBF_ADD4(P, "%f4", "%f5", "%f6", "%f7", F4, F5, F6, F7)
+
+/* 1h. alien_tbe_fwd_bf16 / _f16: the f32 forward with 16-bit rows. G = nextpow2(D/8) lanes per bag; the lane owns
+ *    the 8 columns of 128-bit chunk glane (one ld.global.nc.v4.u32 per row: twice the columns per load of the
+ *    f32 kernel), widens them exactly and accumulates in f32 in index order, so the f32 output is bit-identical
+ *    to alien_pr_tbe_fwd. Needs D % 8 == 0 and D <= 256. */
+#define RT_TBH_FWD_HEAD(NAME) \
+    ".visible .entry " NAME "(\n" \
+    "  .param .u64 p_w, .param .u64 p_ro, .param .u64 p_idx, .param .u64 p_bo, .param .u64 p_psw, .param .u64 p_out,\n" \
+    "  .param .s64 p_B, .param .s64 p_T, .param .s64 p_D, .param .s64 p_L, .param .s64 p_R,\n" \
+    "  .param .s32 p_mode, .param .s32 p_idx64, .param .s32 p_ro64, .param .s32 p_bo64, .param .s32 p_lg\n" \
+    ") {\n" \
+    "  .reg .pred %p<32>; .reg .b32 %r<64>; .reg .b64 %rd<48>; .reg .f32 %f<48>; .reg .b32 %hw<40>; .reg .b16 %hh<2>;\n" \
+    "  ld.param.u64 %rd0, [p_w]; ld.param.u64 %rd1, [p_ro]; ld.param.u64 %rd2, [p_idx]; ld.param.u64 %rd3, [p_bo];\n" \
+    "  ld.param.u64 %rd4, [p_psw]; ld.param.u64 %rd5, [p_out]; ld.param.s64 %rd6, [p_B]; ld.param.s64 %rd7, [p_T];\n" \
+    "  ld.param.s64 %rd8, [p_D]; ld.param.s64 %rd9, [p_L]; ld.param.s64 %rd10, [p_R];\n" \
+    "  ld.param.s32 %r0, [p_mode]; ld.param.s32 %r2, [p_idx64]; ld.param.s32 %r3, [p_ro64]; ld.param.s32 %r4, [p_bo64];\n" \
+    "  ld.param.s32 %r1, [p_lg];\n" \
+    "  setp.ne.s32 %p1, %r2, 0; setp.ne.s32 %p2, %r3, 0; setp.ne.s32 %p3, %r4, 0; setp.ne.u64 %p4, %rd4, 0;\n" \
+    RT_TBF_GROUP_GEOM \
+    "  mov.u32 %r12, %ctaid.x; mov.u32 %r13, %ntid.x; mov.u32 %r14, %tid.x;\n" \
+    "  mul.wide.u32 %rd11, %r12, %r13; cvt.u64.u32 %rd12, %r14; add.s64 %rd11, %rd11, %rd12; shr.u64 %rd12, %rd11, %r1;\n" \
+    "  mul.lo.s64 %rd13, %rd6, %rd7; setp.ge.s64 %p0, %rd12, %rd13; @%p0 bra FH_END;\n" \
+    "  div.s64 %rd14, %rd12, %rd6; mul.lo.s64 %rd15, %rd14, %rd6; sub.s64 %rd15, %rd12, %rd15;\n" \
+    "  mad.lo.s64 %rd16, %rd15, %rd7, %rd14;\n" \
+    RT_TBF_LDI("%p3", "%rd17", "%rd3", "%rd12") \
+    "  add.s64 %rd41, %rd12, 1;\n" \
+    RT_TBF_LDI("%p3", "%rd18", "%rd3", "%rd41") \
+    RT_TBF_LDI("%p2", "%rd19", "%rd1", "%rd14") \
+    "  add.s64 %rd41, %rd14, 1;\n" \
+    RT_TBF_LDI("%p2", "%rd20", "%rd1", "%rd41") \
+    "  setp.lt.s64 %p8, %rd17, 0; setp.gt.s64 %p9, %rd18, %rd9; or.pred %p8, %p8, %p9;\n" \
+    "  setp.lt.s64 %p9, %rd18, %rd17; or.pred %p8, %p8, %p9; setp.lt.s64 %p9, %rd19, 0; or.pred %p8, %p8, %p9;\n" \
+    "  setp.gt.s64 %p9, %rd20, %rd10; or.pred %p8, %p8, %p9; setp.lt.s64 %p9, %rd20, %rd19; or.pred %p8, %p8, %p9;\n" \
+    "  shr.s64 %rd21, %rd8, 3; cvt.u64.u32 %rd22, %r8; setp.lt.s64 %p10, %rd22, %rd21; shl.b64 %rd22, %rd22, 4;\n" \
+    "  cvt.u32.u64 %r15, %rd8; shl.b32 %r15, %r15, 1;\n" \
+    "  mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;\n" \
+    "  mov.f32 %f4, 0f00000000; mov.f32 %f5, 0f00000000; mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;\n" \
+    "  @%p8 bra FH_STORE;\n" \
+    "  sub.s64 %rd24, %rd20, %rd19; mov.s64 %rd25, %rd17; cvt.u64.u32 %rd26, %r8; cvt.u64.u32 %rd27, %r5;\n"
+
+/* Row r of an 8-row step of the 16-bit forward: lane index source J (register), row predicate P (in-step), the
+ * broadcast row RI, its in-group validity PV, row address A, raw words W0..W3 (%hwN). */
+#define RT_TBH_ROWLD(J, RI, PV, PA, A, W0, W1, W2, W3) \
+    "  shfl.sync.idx.b32 " RI ", %r16, " J ", %r11, %r10; setp.ge.s32 " PV ", " RI ", 0;\n" \
+    "  setp.lt.u32 %p0, " J ", %r17; and.pred " PV ", " PV ", %p0; and.pred " PA ", " PV ", %p10;\n" \
+    "  mul.wide.u32 " A ", " RI ", %r15; add.s64 " A ", " A ", %rd0; add.s64 " A ", " A ", %rd22;\n" \
+    "  @" PA " ld.global.nc.v4.u32 {" W0 ", " W1 ", " W2 ", " W3 "}, [" A "];\n"
+
+/* Widens, scales (psw broadcast from lane J into %f40, when present) and adds one loaded row (raw W0..W3) under PA. */
+#define RT_TBH_ROWADD(C, J, PA, W0, W1, W2, W3) \
+    RT_TBH_UNP8(C, W0, W1, W2, W3, "%f8", "%f9", "%f10", "%f11", "%f12", "%f13", "%f14", "%f15") \
+    "  @%p4 shfl.sync.idx.b32 %f40, %f44, " J ", %r11, %r10; and.pred %p19, " PA ", %p4;\n" \
+    RT_TBH_SCALE8("%p19", "%f8", "%f9", "%f10", "%f11", "%f12", "%f13", "%f14", "%f15", "%f40") \
+    RT_TBH_ADD8(PA, "%f8", "%f9", "%f10", "%f11", "%f12", "%f13", "%f14", "%f15")
+
+/* Chunk loop of the 16-bit forward (same index / psw broadcast as RT_TBF_FWD_CHUNK): 8 rows per step, all 8
+ * 128-bit row loads issued before the first add (twice the f32 kernel's rows in flight, at the same register
+ * budget, since a 16-bit row chunk is half the bytes); rows are then added in index order. */
+#define RT_TBH_FWD_CHUNK(C) \
+    "FH_CHUNK:\n" \
+    "  setp.ge.s64 %p0, %rd25, %rd18; @%p0 bra FH_MEAN;\n" \
+    "  add.s64 %rd28, %rd25, %rd26; setp.lt.s64 %p12, %rd28, %rd18; mov.u32 %r16, -1; mov.f32 %f44, 0f3F800000;\n" \
+    "  @!%p12 bra FH_HAVE;\n" \
+    RT_TBF_LDI("%p1", "%rd29", "%rd2", "%rd28") \
+    "  setp.ge.s64 %p13, %rd29, 0; setp.lt.s64 %p14, %rd29, %rd24; and.pred %p13, %p13, %p14;\n" \
+    "  @%p13 add.s64 %rd29, %rd29, %rd19; @%p13 cvt.u32.u64 %r16, %rd29;\n" \
+    "  @%p4 shl.b64 %rd40, %rd28, 2; @%p4 add.s64 %rd40, %rd4, %rd40; @%p4 ld.global.nc.f32 %f44, [%rd40];\n" \
+    "FH_HAVE:\n" \
+    "  sub.s64 %rd29, %rd18, %rd25; min.s64 %rd29, %rd29, %rd27; cvt.u32.u64 %r17, %rd29; mov.u32 %r18, 0;\n" \
+    "FH_J:\n" \
+    "  setp.ge.u32 %p0, %r18, %r17; @%p0 bra FH_NEXT;\n" \
+    "  add.u32 %r19, %r18, 1; add.u32 %r20, %r18, 2; add.u32 %r21, %r18, 3; add.u32 %r26, %r18, 4;\n" \
+    "  add.u32 %r27, %r18, 5; add.u32 %r28, %r18, 6; add.u32 %r29, %r18, 7;\n" \
+    RT_TBH_ROWLD("%r18", "%r22", "%p15", "%p20", "%rd31", "%hw0", "%hw1", "%hw2", "%hw3") \
+    RT_TBH_ROWLD("%r19", "%r23", "%p16", "%p21", "%rd32", "%hw4", "%hw5", "%hw6", "%hw7") \
+    RT_TBH_ROWLD("%r20", "%r24", "%p17", "%p22", "%rd33", "%hw8", "%hw9", "%hw10", "%hw11") \
+    RT_TBH_ROWLD("%r21", "%r25", "%p18", "%p23", "%rd34", "%hw12", "%hw13", "%hw14", "%hw15") \
+    RT_TBH_ROWLD("%r26", "%r30", "%p24", "%p28", "%rd35", "%hw20", "%hw21", "%hw22", "%hw23") \
+    RT_TBH_ROWLD("%r27", "%r31", "%p25", "%p29", "%rd36", "%hw24", "%hw25", "%hw26", "%hw27") \
+    RT_TBH_ROWLD("%r28", "%r32", "%p26", "%p30", "%rd37", "%hw28", "%hw29", "%hw30", "%hw31") \
+    RT_TBH_ROWLD("%r29", "%r33", "%p27", "%p31", "%rd38", "%hw32", "%hw33", "%hw34", "%hw35") \
+    RT_TBH_ROWADD(C, "%r18", "%p20", "%hw0", "%hw1", "%hw2", "%hw3") \
+    RT_TBH_ROWADD(C, "%r19", "%p21", "%hw4", "%hw5", "%hw6", "%hw7") \
+    RT_TBH_ROWADD(C, "%r20", "%p22", "%hw8", "%hw9", "%hw10", "%hw11") \
+    RT_TBH_ROWADD(C, "%r21", "%p23", "%hw12", "%hw13", "%hw14", "%hw15") \
+    RT_TBH_ROWADD(C, "%r26", "%p28", "%hw20", "%hw21", "%hw22", "%hw23") \
+    RT_TBH_ROWADD(C, "%r27", "%p29", "%hw24", "%hw25", "%hw26", "%hw27") \
+    RT_TBH_ROWADD(C, "%r28", "%p30", "%hw28", "%hw29", "%hw30", "%hw31") \
+    RT_TBH_ROWADD(C, "%r29", "%p31", "%hw32", "%hw33", "%hw34", "%hw35") \
+    "  add.u32 %r18, %r18, 8; bra FH_J;\n" \
+    "FH_NEXT:\n" \
+    "  add.s64 %rd25, %rd25, %rd27; bra FH_CHUNK;\n"
+
+/* MEAN scaling and the two 128-bit f32 stores of the lane's 8 output columns. */
+#define RT_TBH_FWD_TAIL \
+    "FH_MEAN:\n" \
+    "  setp.ne.s32 %p0, %r0, 1; @%p0 bra FH_STORE;\n" \
+    "  sub.s64 %rd40, %rd18, %rd17; setp.le.s64 %p0, %rd40, 1; @%p0 bra FH_STORE;\n" \
+    "  cvt.rn.f32.s64 %f45, %rd40; div.rn.f32 %f45, 0f3F800000, %f45;\n" \
+    "  mul.rn.f32 %f0, %f0, %f45; mul.rn.f32 %f1, %f1, %f45; mul.rn.f32 %f2, %f2, %f45; mul.rn.f32 %f3, %f3, %f45;\n" \
+    "  mul.rn.f32 %f4, %f4, %f45; mul.rn.f32 %f5, %f5, %f45; mul.rn.f32 %f6, %f6, %f45; mul.rn.f32 %f7, %f7, %f45;\n" \
+    "FH_STORE:\n" \
+    "  mul.lo.s64 %rd40, %rd16, %rd8; shl.b64 %rd40, %rd40, 2; add.s64 %rd40, %rd5, %rd40; shl.b64 %rd41, %rd22, 1;\n" \
+    "  add.s64 %rd41, %rd40, %rd41; @%p10 st.global.v4.f32 [%rd41], {%f0, %f1, %f2, %f3};\n" \
+    "  @%p10 st.global.v4.f32 [%rd41+16], {%f4, %f5, %f6, %f7};\n" \
+    "FH_END: ret;\n" \
+    "}\n\n"
+
+#define RT_TBH_FWD(NAME, C) RT_TBH_FWD_HEAD(NAME) RT_TBH_FWD_CHUNK(C) RT_TBH_FWD_TAIL
+
+/* Weight-type hooks of the update / long-run kernels (RT_TBW(WT, hook)): RT_TBW_F32 reproduces the CR5 f32
+ * text exactly; the 16-bit families keep the f32 lane geometry (a lane owns float4 columns glane and glane + G)
+ * but address 8-byte weight chunks (%hw4 row bytes, %hd0 / %hd1 chunk offsets), prefetch the raw words into
+ * %hw0..3 (widened when the run becomes current, so the loads stay in flight) and narrow the updated row
+ * with round-to-nearest-even, exactly like alien_pr_tbe_adagrad. */
+#define RT_TBW(WT, N) WT##_##N
+#define RT_TBW_F32_REGS ""
+#define RT_TBW_F32_SETUP ""
+#define RT_TBW_F32_ISSUE_W(X2) \
+    "  mul.wide.u32 %rd24, %r50, %r18; add.s64 %rd24, %rd24, %rd0; add.s64 %rd25, %rd24, %rd10;\n" \
+    "  @%p1 ld.global.v4.f32 {%f80, %f81, %f82, %f83}, [%rd25];\n" \
+    X2("  add.s64 %rd26, %rd24, %rd11; @%p2 ld.global.v4.f32 {%f84, %f85, %f86, %f87}, [%rd26];\n")
+#define RT_TBW_F32_ROT_W(X2) \
+    "  mov.f32 %f48, %f80; mov.f32 %f49, %f81; mov.f32 %f50, %f82; mov.f32 %f51, %f83; mov.f32 %f72, %f88;\n" \
+    X2("  mov.f32 %f52, %f84; mov.f32 %f53, %f85; mov.f32 %f54, %f86; mov.f32 %f55, %f87;\n")
+#define RT_TBW_F32_WADDR \
+    "  mul.wide.u32 %rd19, %r22, %r18; add.s64 %rd19, %rd19, %rd0; add.s64 %rd20, %rd19, %rd10; add.s64 %rd21, %rd19, %rd11;\n"
+#define RT_TBW_F32_WST(X2) \
+    "  @%p1 st.global.v4.f32 [%rd20], {%f48, %f49, %f50, %f51};\n" \
+    X2("  @%p2 st.global.v4.f32 [%rd21], {%f52, %f53, %f54, %f55};\n")
+#define RT_TBW_F32_LWLD(X2) \
+    "  mov.f32 %f48, 0f00000000; mov.f32 %f49, 0f00000000; mov.f32 %f50, 0f00000000; mov.f32 %f51, 0f00000000;\n" \
+    X2("  mov.f32 %f52, 0f00000000; mov.f32 %f53, 0f00000000; mov.f32 %f54, 0f00000000; mov.f32 %f55, 0f00000000;\n") \
+    "  and.pred %p30, %p29, %p1; @%p30 ld.global.v4.f32 {%f48, %f49, %f50, %f51}, [%rd20];\n" \
+    X2("  and.pred %p31, %p29, %p2; @%p31 ld.global.v4.f32 {%f52, %f53, %f54, %f55}, [%rd21];\n")
+
+#define RT_TBH_REGS "  .reg .b32 %hw<20>; .reg .b64 %hd<2>; .reg .b16 %hh<2>;\n"
+#define RT_TBH_SETUP "  shl.b32 %hw4, %r3, 1; mul.wide.u32 %hd0, %r8, 8; mul.wide.u32 %hd1, %r17, 8;\n"
+#define RT_TBH_WZERO(X2) "  mov.u32 %hw0, 0; mov.u32 %hw1, 0;\n" X2("  mov.u32 %hw2, 0; mov.u32 %hw3, 0;\n")
+#define RT_TBH_ISSUE_W(X2) \
+    "  mul.wide.u32 %rd24, %r50, %hw4; add.s64 %rd24, %rd24, %rd0; add.s64 %rd25, %rd24, %hd0;\n" \
+    "  @%p1 ld.global.v2.u32 {%hw0, %hw1}, [%rd25];\n" \
+    X2("  add.s64 %rd26, %rd24, %hd1; @%p2 ld.global.v2.u32 {%hw2, %hw3}, [%rd26];\n")
+#define RT_TBH_ROT_W(C, X2) \
+    RT_TBH_UNP(C, "%hw0", "%f48", "%f49") RT_TBH_UNP(C, "%hw1", "%f50", "%f51") "  mov.f32 %f72, %f88;\n" \
+    X2(RT_TBH_UNP(C, "%hw2", "%f52", "%f53") RT_TBH_UNP(C, "%hw3", "%f54", "%f55"))
+#define RT_TBH_WADDR \
+    "  mul.wide.u32 %rd19, %r22, %hw4; add.s64 %rd19, %rd19, %rd0; add.s64 %rd20, %rd19, %hd0; add.s64 %rd21, %rd19, %hd1;\n"
+#define RT_TBH_WST(C, X2) \
+    RT_TBH_PK(C, "%hw5", "%f49", "%f48") RT_TBH_PK(C, "%hw6", "%f51", "%f50") \
+    "  @%p1 st.global.v2.u32 [%rd20], {%hw5, %hw6};\n" \
+    X2(RT_TBH_PK(C, "%hw7", "%f53", "%f52") RT_TBH_PK(C, "%hw8", "%f55", "%f54") \
+       "  @%p2 st.global.v2.u32 [%rd21], {%hw7, %hw8};\n")
+#define RT_TBH_LWLD(C, X2) \
+    RT_TBH_WZERO(X2) \
+    "  and.pred %p30, %p29, %p1; @%p30 ld.global.v2.u32 {%hw0, %hw1}, [%rd20];\n" \
+    X2("  and.pred %p31, %p29, %p2; @%p31 ld.global.v2.u32 {%hw2, %hw3}, [%rd21];\n") \
+    RT_TBH_UNP(C, "%hw0", "%f48", "%f49") RT_TBH_UNP(C, "%hw1", "%f50", "%f51") \
+    X2(RT_TBH_UNP(C, "%hw2", "%f52", "%f53") RT_TBH_UNP(C, "%hw3", "%f54", "%f55"))
+
+#define RT_TBW_BF16_REGS RT_TBH_REGS
+#define RT_TBW_BF16_SETUP RT_TBH_SETUP
+#define RT_TBW_BF16_WZERO(X2) RT_TBH_WZERO(X2)
+#define RT_TBW_BF16_ISSUE_W(X2) RT_TBH_ISSUE_W(X2)
+#define RT_TBW_BF16_ROT_W(X2) RT_TBH_ROT_W(RT_TBH_BF, X2)
+#define RT_TBW_BF16_WADDR RT_TBH_WADDR
+#define RT_TBW_BF16_WST(X2) RT_TBH_WST(RT_TBH_BF, X2)
+#define RT_TBW_BF16_LWLD(X2) RT_TBH_LWLD(RT_TBH_BF, X2)
+#define RT_TBW_F16_REGS RT_TBH_REGS
+#define RT_TBW_F16_SETUP RT_TBH_SETUP
+#define RT_TBW_F16_WZERO(X2) RT_TBH_WZERO(X2)
+#define RT_TBW_F16_ISSUE_W(X2) RT_TBH_ISSUE_W(X2)
+#define RT_TBW_F16_ROT_W(X2) RT_TBH_ROT_W(RT_TBH_HF, X2)
+#define RT_TBW_F16_WADDR RT_TBH_WADDR
+#define RT_TBW_F16_WST(X2) RT_TBH_WST(RT_TBH_HF, X2)
+#define RT_TBW_F16_LWLD(X2) RT_TBH_LWLD(RT_TBH_HF, X2)
 
 /* Warp-per-bag prologue shared by the owner and keys kernels (T * B <= UINT32_MAX, so 32-bit division): bag
  * tb = warp index (exit past T * B), t = tb / B,
@@ -524,20 +729,20 @@
  *    g (+ wd * w), 16-lane partials of g_eff^2 in lane order plus the sequential tail, acc' = acc + sum *
  *    (1/D) (copy when sum == 0), w -= g_eff * (lr / (sqrt(acc') + eps)) with the lr * (g_eff / denom)
  *    fallback. Launched as 128-thread CTAs. */
-#define RT_TBF_UPD_HEAD(NAME, X2) \
+#define RT_TBF_UPD_HEAD(NAME, X2, WT) \
     ".visible .entry " NAME "(\n" \
     "  .param .u64 p_w, .param .u64 p_acc, .param .u64 p_key, .param .u64 p_val, .param .u64 p_heads, .param .u64 p_cnt,\n" \
     "  .param .u64 p_dout, .param .u32 p_L, .param .u32 p_D,\n" \
     "  .param .f32 p_lr, .param .f32 p_eps, .param .f32 p_wd, .param .f32 p_inv_d, .param .s32 p_lg,\n" \
     "  .param .u64 p_long, .param .u64 p_nlong\n" \
     ") {\n" \
-    "  .reg .pred %p<32>; .reg .b32 %r<64>; .reg .b64 %rd<48>; .reg .f32 %f<96>;\n" \
+    "  .reg .pred %p<32>; .reg .b32 %r<64>; .reg .b64 %rd<48>; .reg .f32 %f<96>;\n" RT_TBW(WT, REGS) \
     "  ld.param.u64 %rd0, [p_w]; ld.param.u64 %rd1, [p_acc]; ld.param.u64 %rd2, [p_key]; ld.param.u64 %rd3, [p_val];\n" \
     "  ld.param.u64 %rd4, [p_heads]; ld.param.u64 %rd5, [p_cnt]; ld.param.u64 %rd6, [p_dout];\n" \
     "  ld.param.u32 %r2, [p_L]; ld.param.u32 %r3, [p_D];\n" \
     "  ld.param.f32 %f0, [p_lr]; ld.param.f32 %f1, [p_eps]; ld.param.f32 %f2, [p_wd]; ld.param.f32 %f3, [p_inv_d];\n" \
     "  ld.param.s32 %r1, [p_lg]; ld.param.u64 %rd30, [p_long]; ld.param.u64 %rd31, [p_nlong];\n" \
-    RT_TBF_UPD_SETUP \
+    RT_TBF_UPD_SETUP RT_TBW(WT, SETUP) \
     "  mov.u32 %r12, %ctaid.x; mov.u32 %r13, %ntid.x; mov.u32 %r14, %tid.x; mov.u32 %r15, %nctaid.x;\n" \
     "  mul.wide.u32 %rd7, %r12, %r13; cvt.u64.u32 %rd8, %r14; add.s64 %rd7, %rd7, %rd8; shr.u64 %rd7, %rd7, %r1;\n" \
     "  mul.wide.u32 %rd8, %r15, %r13; shr.u64 %rd8, %rd8, %r1;\n" \
@@ -545,9 +750,9 @@
     "  setp.ge.s64 %p0, %rd7, %rd9; @%p0 bra UR_END;\n" \
     "  shl.b64 %rd12, %rd7, 3; add.s64 %rd12, %rd4, %rd12; ld.global.v2.u32 {%r47, %r48}, [%rd12];\n" \
     "  mov.s64 %rd23, %rd7;\n" \
-    RT_TBF_UPD_WZERO(X2) \
-    RT_TBF_UPD_ISSUE(X2) \
-    RT_TBF_UPD_ROTATE(X2) \
+    RT_TBW(WT, WZERO)(X2) \
+    RT_TBF_UPD_ISSUE(X2, WT) \
+    RT_TBF_UPD_ROTATE(X2, WT) \
     "UR_LOOP:\n" \
     "  setp.ge.s64 %p0, %rd7, %rd9; @%p0 bra UR_END;\n" \
     "  setp.eq.u32 %p5, %r25, %r22; vote.sync.ballot.b32 %r28, %p5, %r10; shr.b32 %r28, %r28, %r9;\n" \
@@ -558,7 +763,7 @@
     "  setp.eq.u32 %p26, %r57, %r22;\n" \
     "UR_ISLONG:\n" \
     "  add.s64 %rd23, %rd7, %rd8; setp.lt.s64 %p28, %rd23, %rd9; @!%p28 bra UR_NOPF;\n" \
-    RT_TBF_UPD_ISSUE(X2) \
+    RT_TBF_UPD_ISSUE(X2, WT) \
     "UR_NOPF:\n" \
     "  @!%p26 bra UR_SHORT;\n" \
     "  setp.eq.u32 %p27, %r8, 0; @%p27 atom.global.add.u32 %r58, [%rd31], 1;\n" \
@@ -580,30 +785,27 @@
 
 /* Zeroes the prefetched weight registers once: a padding lane (!%p1 / !%p2, D / 4 not a power of 2) never
  * loads them, so its g_eff = g + wd * w on the wd != 0 path reads a defined 0 (results are masked anyway). */
-#define RT_TBF_UPD_WZERO(X2) \
+#define RT_TBW_F32_WZERO(X2) \
     "  mov.f32 %f80, 0f00000000; mov.f32 %f81, 0f00000000; mov.f32 %f82, 0f00000000; mov.f32 %f83, 0f00000000;\n" \
     X2("  mov.f32 %f84, 0f00000000; mov.f32 %f85, 0f00000000; mov.f32 %f86, 0f00000000; mov.f32 %f87, 0f00000000;\n")
 
 /* Issues the loads of run %rd23 (head {%r47 position, %r48 row} already loaded) into the "next" registers:
  * (key, val) of its first G positions (%r53, %r54 / %r55; key 0xFFFFFFFF past L), weight row (%f80..),
  * accumulator (%f88); then fetches the head of run %rd23 + stride into %r47 / %r48. */
-#define RT_TBF_UPD_ISSUE(X2) \
+#define RT_TBF_UPD_ISSUE(X2, WT) \
     "  mov.u32 %r49, %r47; mov.u32 %r50, %r48; add.u32 %r24, %r49, %r8; setp.lt.u32 %p30, %r24, %r2;\n" \
     "  mov.u32 %r53, -1; mul.wide.u32 %rd13, %r24, 4; add.s64 %rd13, %rd2, %rd13; @%p30 ld.global.u32 %r53, [%rd13];\n" \
     "  mul.wide.u32 %rd13, %r24, 8; add.s64 %rd13, %rd3, %rd13; @%p30 ld.global.v2.u32 {%r54, %r55}, [%rd13];\n" \
-    "  mul.wide.u32 %rd24, %r50, %r18; add.s64 %rd24, %rd24, %rd0; add.s64 %rd25, %rd24, %rd10;\n" \
-    "  @%p1 ld.global.v4.f32 {%f80, %f81, %f82, %f83}, [%rd25];\n" \
-    X2("  add.s64 %rd26, %rd24, %rd11; @%p2 ld.global.v4.f32 {%f84, %f85, %f86, %f87}, [%rd26];\n") \
+    RT_TBW(WT, ISSUE_W)(X2) \
     "  mul.wide.u32 %rd27, %r50, 4; add.s64 %rd27, %rd1, %rd27; ld.global.f32 %f88, [%rd27];\n" \
     "  add.s64 %rd28, %rd23, %rd8; setp.lt.s64 %p31, %rd28, %rd9; shl.b64 %rd12, %rd28, 3; add.s64 %rd12, %rd4, %rd12;\n" \
     "  @%p31 ld.global.v2.u32 {%r47, %r48}, [%rd12];\n"
 
 /* Makes the prefetched "next" run current: position %r21, row %r22, first-chunk key / val %r25..%r27,
  * weights %f48.. and accumulator %f72 (their addresses are recomputed from the row when stored). */
-#define RT_TBF_UPD_ROTATE(X2) \
+#define RT_TBF_UPD_ROTATE(X2, WT) \
     "  mov.u32 %r21, %r49; mov.u32 %r22, %r50; mov.u32 %r25, %r53; mov.u32 %r26, %r54; mov.u32 %r27, %r55;\n" \
-    "  mov.f32 %f48, %f80; mov.f32 %f49, %f81; mov.f32 %f50, %f82; mov.f32 %f51, %f83; mov.f32 %f72, %f88;\n" \
-    X2("  mov.f32 %f52, %f84; mov.f32 %f53, %f85; mov.f32 %f54, %f86; mov.f32 %f55, %f87;\n") \
+    RT_TBW(WT, ROT_W)(X2) \
     "  mov.s64 %rd7, %rd23;\n"
 
 /* Run walk: the group sums the dout rows of the m in-run lanes of the current chunk four at a time in index
@@ -717,8 +919,8 @@
 
 /* Accumulator store, then the CPU's update decision: sum != 0 or wd != 0, else (cold path) any nonzero or
  * NaN gradient in the group; the rare non-finite / underflowed step uses lr * (g_eff / denom). */
-#define RT_TBF_UPD_APPLY(X2) \
-    "  mul.wide.u32 %rd19, %r22, %r18; add.s64 %rd19, %rd19, %rd0; add.s64 %rd20, %rd19, %rd10; add.s64 %rd21, %rd19, %rd11;\n" \
+#define RT_TBF_UPD_APPLY(X2, WT) \
+    RT_TBW(WT, WADDR) \
     "  mul.wide.u32 %rd22, %r22, 4; add.s64 %rd22, %rd1, %rd22;\n" \
     "  setp.eq.f32 %p12, %f60, 0f00000000; mov.f32 %f74, %f72;\n" \
     "  @!%p12 mul.rn.f32 %f75, %f60, %f3; @!%p12 add.rn.f32 %f74, %f72, %f75;\n" \
@@ -745,14 +947,13 @@
     X2(RT_TBF_WFB("%f52", "%f20") RT_TBF_WFB("%f53", "%f21") RT_TBF_WFB("%f54", "%f22")) \
     X2(RT_TBF_WFB("%f55", "%f23")) \
     "UR_WST:\n" \
-    "  @%p1 st.global.v4.f32 [%rd20], {%f48, %f49, %f50, %f51};\n" \
-    X2("  @%p2 st.global.v4.f32 [%rd21], {%f52, %f53, %f54, %f55};\n") \
+    RT_TBW(WT, WST)(X2) \
     "UR_NEXT:\n"
 
 /* Update-kernel loop tail: make the prefetched run current and continue. */
-#define RT_TBF_UPD_TAIL(X2) \
+#define RT_TBF_UPD_TAIL(X2, WT) \
     "  @!%p28 bra UR_END;\n" \
-    RT_TBF_UPD_ROTATE(X2) \
+    RT_TBF_UPD_ROTATE(X2, WT) \
     "  bra UR_LOOP;\n" \
     "UR_END: ret;\n" \
     "}\n\n"
@@ -765,8 +966,10 @@
 #define RT_TBF_WFB(W, GE) \
     "  div.rn.f32 %f79, " GE ", %f76; mul.rn.f32 %f79, %f0, %f79; sub.rn.f32 " W ", " W ", %f79;\n"
 
-#define RT_TBF_UPD(NAME, X2, X1) \
-    RT_TBF_UPD_HEAD(NAME, X2) RT_TBF_UPD_RUN(X2) RT_TBF_UPD_ADA(X2, X1) RT_TBF_UPD_APPLY(X2) RT_TBF_UPD_TAIL(X2)
+#define RT_TBF_UPD_W(NAME, X2, X1, WT) \
+    RT_TBF_UPD_HEAD(NAME, X2, WT) RT_TBF_UPD_RUN(X2) RT_TBF_UPD_ADA(X2, X1) RT_TBF_UPD_APPLY(X2, WT) \
+    RT_TBF_UPD_TAIL(X2, WT)
+#define RT_TBF_UPD(NAME, X2, X1) RT_TBF_UPD_W(NAME, X2, X1, RT_TBW_F32)
 
 /* Runs with at least RT_TBF_LONG_MIN sorted positions go to the long-run kernel (string form: MIN - 1). */
 #define RT_TBF_LONG_MIN 128
@@ -777,13 +980,13 @@
  *    threads stage the m scaled dout rows (dout * scale, mul.rn) in shared memory, then group 0 (lanes 0..G-1
  *    of warp 0) adds them in index order. Same arithmetic and order as alien_tbe_bwd_update_*, so the row
  *    update is identical; group 0 then applies the shared RowWiseAdagrad code. S * D <= 4096, S <= 64. */
-#define RT_TBF_LONG_HEAD(NAME, X2) \
+#define RT_TBF_LONG_HEAD(NAME, X2, WT) \
     ".visible .entry " NAME "(\n" \
     "  .param .u64 p_w, .param .u64 p_acc, .param .u64 p_key, .param .u64 p_val, .param .u64 p_long, .param .u64 p_nlong,\n" \
     "  .param .u64 p_dout, .param .u32 p_L, .param .u32 p_D,\n" \
     "  .param .f32 p_lr, .param .f32 p_eps, .param .f32 p_wd, .param .f32 p_inv_d, .param .s32 p_lg, .param .u32 p_S\n" \
     ") {\n" \
-    "  .reg .pred %p<32>; .reg .b32 %r<64>; .reg .b64 %rd<48>; .reg .f32 %f<96>;\n" \
+    "  .reg .pred %p<32>; .reg .b32 %r<64>; .reg .b64 %rd<48>; .reg .f32 %f<96>;\n" RT_TBW(WT, REGS) \
     "  .shared .align 16 .b32 lr_buf[4096];\n" \
     "  .shared .align 16 .b64 lr_v[64];\n" \
     "  ld.param.u64 %rd0, [p_w]; ld.param.u64 %rd1, [p_acc]; ld.param.u64 %rd2, [p_key]; ld.param.u64 %rd3, [p_val];\n" \
@@ -791,18 +994,15 @@
     "  ld.param.u32 %r2, [p_L]; ld.param.u32 %r3, [p_D]; ld.param.u32 %r59, [p_S];\n" \
     "  ld.param.f32 %f0, [p_lr]; ld.param.f32 %f1, [p_eps]; ld.param.f32 %f2, [p_wd]; ld.param.f32 %f3, [p_inv_d];\n" \
     "  ld.param.s32 %r1, [p_lg];\n" \
-    RT_TBF_UPD_SETUP \
+    RT_TBF_UPD_SETUP RT_TBW(WT, SETUP) \
     "  mov.u32 %r12, %tid.x; mov.u32 %r13, %ntid.x; setp.lt.u32 %p29, %r12, %r5; mov.u32 %r50, lr_buf; mov.u32 %r51, lr_v;\n" \
     "  ld.global.u32 %r15, [%rd5]; mov.u32 %r14, %ctaid.x;\n" \
     "LR_LOOP:\n" \
     "  setp.ge.u32 %p0, %r14, %r15; @%p0 bra LR_END;\n" \
     "  mul.wide.u32 %rd12, %r14, 8; add.s64 %rd12, %rd4, %rd12; ld.global.v2.u32 {%r21, %r22}, [%rd12];\n" \
-    "  mul.wide.u32 %rd19, %r22, %r18; add.s64 %rd19, %rd19, %rd0; add.s64 %rd20, %rd19, %rd10; add.s64 %rd21, %rd19, %rd11;\n" \
+    RT_TBW(WT, WADDR) \
     "  mul.wide.u32 %rd22, %r22, 4; add.s64 %rd22, %rd1, %rd22;\n" \
-    "  mov.f32 %f48, 0f00000000; mov.f32 %f49, 0f00000000; mov.f32 %f50, 0f00000000; mov.f32 %f51, 0f00000000;\n" \
-    X2("  mov.f32 %f52, 0f00000000; mov.f32 %f53, 0f00000000; mov.f32 %f54, 0f00000000; mov.f32 %f55, 0f00000000;\n") \
-    "  and.pred %p30, %p29, %p1; @%p30 ld.global.v4.f32 {%f48, %f49, %f50, %f51}, [%rd20];\n" \
-    X2("  and.pred %p31, %p29, %p2; @%p31 ld.global.v4.f32 {%f52, %f53, %f54, %f55}, [%rd21];\n") \
+    RT_TBW(WT, LWLD)(X2) \
     "  @%p29 ld.global.f32 %f72, [%rd22];\n" \
     "  mov.f32 %f8, 0f00000000; mov.f32 %f9, 0f00000000; mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;\n" \
     "  mov.f32 %f12, 0f00000000; mov.f32 %f13, 0f00000000; mov.f32 %f14, 0f00000000; mov.f32 %f15, 0f00000000;\n" \
@@ -885,15 +1085,88 @@
     "LR_END: ret;\n" \
     "}\n\n"
 
-#define RT_TBF_LONG(NAME, X2, X1) \
-    RT_TBF_LONG_HEAD(NAME, X2) RT_TBF_LONG_BATCH(X2) RT_TBF_UPD_ADA(X2, X1) RT_TBF_UPD_APPLY(X2) RT_TBF_LONG_TAIL
+#define RT_TBF_LONG_W(NAME, X2, X1, WT) \
+    RT_TBF_LONG_HEAD(NAME, X2, WT) RT_TBF_LONG_BATCH(X2) RT_TBF_UPD_ADA(X2, X1) RT_TBF_UPD_APPLY(X2, WT) RT_TBF_LONG_TAIL
+#define RT_TBF_LONG(NAME, X2, X1) RT_TBF_LONG_W(NAME, X2, X1, RT_TBW_F32)
 
-#define RT_CUDA_TBE_FAST_PTX_SRC \
+/* The 12 CR5 f32 entries. */
+#define RT_CUDA_TBE_F32_PTX_SRC \
     RT_TBF_FWD("alien_tbe_fwd_v4", RT_TBF_DROP) RT_TBF_FWD("alien_tbe_fwd_v8", RT_TBF_KEEP) \
     RT_TBF_OWNER RT_TBF_KEYS RT_TBF_HIST RT_TBF_SCAN RT_TBF_SCATTER RT_TBF_HEADS \
     RT_TBF_UPD("alien_tbe_bwd_update_v4", RT_TBF_DROP, RT_TBF_KEEP) \
     RT_TBF_UPD("alien_tbe_bwd_update_v8", RT_TBF_KEEP, RT_TBF_DROP) \
     RT_TBF_LONG("alien_tbe_bwd_long_v4", RT_TBF_DROP, RT_TBF_KEEP) RT_TBF_LONG("alien_tbe_bwd_long_v8", RT_TBF_KEEP, RT_TBF_DROP)
+
+/* CR8-W3: the 10 bf16 / f16 table entries (forward and the update / long-run stages; the owner, keys, sort and
+ * heads stages are dtype independent and shared with f32). */
+#define RT_CUDA_TBE_HALF_PTX_SRC \
+    RT_TBH_FWD("alien_tbe_fwd_bf16", RT_TBH_BF) RT_TBH_FWD("alien_tbe_fwd_f16", RT_TBH_HF) \
+    RT_TBF_UPD_W("alien_tbe_bwd_update_v4_bf16", RT_TBF_DROP, RT_TBF_KEEP, RT_TBW_BF16) \
+    RT_TBF_UPD_W("alien_tbe_bwd_update_v8_bf16", RT_TBF_KEEP, RT_TBF_DROP, RT_TBW_BF16) \
+    RT_TBF_UPD_W("alien_tbe_bwd_update_v4_f16", RT_TBF_DROP, RT_TBF_KEEP, RT_TBW_F16) \
+    RT_TBF_UPD_W("alien_tbe_bwd_update_v8_f16", RT_TBF_KEEP, RT_TBF_DROP, RT_TBW_F16) \
+    RT_TBF_LONG_W("alien_tbe_bwd_long_v4_bf16", RT_TBF_DROP, RT_TBF_KEEP, RT_TBW_BF16) \
+    RT_TBF_LONG_W("alien_tbe_bwd_long_v8_bf16", RT_TBF_KEEP, RT_TBF_DROP, RT_TBW_BF16) \
+    RT_TBF_LONG_W("alien_tbe_bwd_long_v4_f16", RT_TBF_DROP, RT_TBF_KEEP, RT_TBW_F16) \
+    RT_TBF_LONG_W("alien_tbe_bwd_long_v8_f16", RT_TBF_KEEP, RT_TBF_DROP, RT_TBW_F16)
+
+/* CR8-W3: in-place SiLU over n elements of an f32 / bf16 / f16 buffer (p_dt 0 / 1 / 2), the activation half of the
+ * cuBLASLt "silu_bias" GEMM epilogue (rt_cublaslt.h). f32 math with the HSTU kernels' SiLU (2^x and reciprocal
+ * approximations, 0 below -87, NaN propagates), rounded to nearest even for 16-bit outputs. Grid-stride over 16-byte
+ * chunks (4 f32 or 8 16-bit elements, 128-bit loads and stores; the buffer is a 256-byte aligned slot), then the
+ * element tail. 256 threads. */
+#define RT_CR8_SILU1(X) \
+    "  mul.rn.f32 %f1, " X ", 0fBFB8AA3B; ex2.approx.ftz.f32 %f1, %f1; add.rn.f32 %f1, %f1, 0f3F800000;\n" \
+    "  rcp.approx.ftz.f32 %f2, %f1; setp.lt.f32 %p4, " X ", 0fC2AE0000; mul.rn.f32 " X ", " X ", %f2;\n" \
+    "  @%p4 mov.f32 " X ", 0f00000000;\n"
+/* One 32-bit word R of a chunk (label tag T): f32 (%p1) or two 16-bit halves (%p2 bf16, %p3 f16), SiLU in place. */
+#define RT_CR8_SILUW(R, T) \
+    "  @%p1 mov.b32 %f3, " R ";\n" \
+    "  @%p2 shl.b32 %r6, " R ", 16; @%p2 mov.b32 %f3, %r6; @%p2 and.b32 %r6, " R ", 0xffff0000; @%p2 mov.b32 %f4, %r6;\n" \
+    "  @%p3 mov.b32 {%h0, %h1}, " R "; @%p3 cvt.f32.f16 %f3, %h0; @%p3 cvt.f32.f16 %f4, %h1;\n" \
+    RT_CR8_SILU1("%f3") "  @%p1 mov.b32 " R ", %f3;\n" \
+    "  @!%p1 bra SV_D" T ";\n  bra SV_X" T ";\n" \
+    "SV_D" T ":\n" RT_CR8_SILU1("%f4") \
+    "  @%p2 cvt.rn.bf16x2.f32 " R ", %f4, %f3; @%p3 cvt.rn.f16x2.f32 " R ", %f4, %f3;\n" \
+    "SV_X" T ":\n"
+#define RT_CUDA_CR8_EW_PTX_SRC \
+    ".visible .entry alien_cr8_silu_ip(\n" \
+    "  .param .u64 p_x, .param .u64 p_n, .param .s32 p_dt\n" \
+    ") {\n" \
+    "  .reg .pred %p<8>; .reg .b32 %r<8>; .reg .b64 %rd<12>; .reg .f32 %f<8>; .reg .b16 %h<2>; .reg .b32 %w<4>;\n" \
+    "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_n]; ld.param.s32 %r0, [p_dt];\n" \
+    "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mul.wide.u32 %rd2, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n" \
+    "  add.s64 %rd2, %rd2, %rd3; mov.u32 %r4, %nctaid.x; mul.wide.u32 %rd4, %r4, %r2; mov.u64 %rd7, %rd2;\n" \
+    "  setp.eq.s32 %p1, %r0, 0; setp.eq.s32 %p2, %r0, 1; setp.eq.s32 %p3, %r0, 2;\n" \
+    "  @%p1 shr.u64 %rd6, %rd1, 2; @!%p1 shr.u64 %rd6, %rd1, 3;\n" \
+    "SV_L:\n" \
+    "  setp.ge.u64 %p0, %rd2, %rd6; @%p0 bra SL_T;\n" \
+    "  shl.b64 %rd5, %rd2, 4; add.s64 %rd5, %rd5, %rd0; ld.global.v4.b32 {%w0, %w1, %w2, %w3}, [%rd5];\n" \
+    RT_CR8_SILUW("%w0", "0") RT_CR8_SILUW("%w1", "1") RT_CR8_SILUW("%w2", "2") RT_CR8_SILUW("%w3", "3") \
+    "  st.global.v4.b32 [%rd5], {%w0, %w1, %w2, %w3};\n" \
+    "  add.s64 %rd2, %rd2, %rd4; bra SV_L;\n" \
+    "SL_T:\n" \
+    "  @%p1 shl.b64 %rd8, %rd6, 2; @!%p1 shl.b64 %rd8, %rd6, 3; add.s64 %rd2, %rd8, %rd7;\n" \
+    "SL_L:\n" \
+    "  setp.ge.u64 %p0, %rd2, %rd1; @%p0 bra SL_E;\n" \
+    "  @%p1 shl.b64 %rd5, %rd2, 2; @!%p1 shl.b64 %rd5, %rd2, 1; add.s64 %rd5, %rd5, %rd0;\n" \
+    "  @%p1 ld.global.f32 %f0, [%rd5]; @!%p1 ld.global.b16 %h0, [%rd5];\n" \
+    "  @%p2 cvt.u32.u16 %r5, %h0; @%p2 shl.b32 %r5, %r5, 16; @%p2 mov.b32 %f0, %r5; @%p3 cvt.f32.f16 %f0, %h0;\n" \
+    RT_CR8_SILU1("%f0") \
+    "  @%p1 st.global.f32 [%rd5], %f0; @%p2 cvt.rn.bf16.f32 %h1, %f0; @%p3 cvt.rn.f16.f32 %h1, %f0;\n" \
+    "  @!%p1 st.global.b16 [%rd5], %h1;\n" \
+    "  add.s64 %rd2, %rd2, %rd4; bra SL_L;\n" \
+    "SL_E: ret;\n" \
+    "}\n\n"
+
+/* The body appended to RT_CUDA_PLAN_RECSYS_PTX. Inside the runtime (rt_common.h included first) it carries both
+ * sets; a standalone include (the CR5 libc-only extractor) keeps exactly the 12 CR5 entries, and the CR8 test
+ * certifies RT_CUDA_TBE_HALF_PTX_SRC on its own. */
+#if defined(ALIEN_ML_RT_COMMON_H)
+#define RT_CUDA_TBE_FAST_PTX_SRC RT_CUDA_TBE_F32_PTX_SRC RT_CUDA_TBE_HALF_PTX_SRC RT_CUDA_CR8_EW_PTX_SRC
+#else
+#define RT_CUDA_TBE_FAST_PTX_SRC RT_CUDA_TBE_F32_PTX_SRC
+#endif
 
 #endif /* RT_CUDA_TBE_FAST_PTX_DONE */
 
@@ -905,6 +1178,10 @@
 
 typedef struct RtTbeFastFns {
     CUfunction fwd4, fwd8, owner, keys, hist, scan, scatter, heads, upd4, upd8, long4, long8;
+    /* CR8-W3 16-bit tables, [0] bf16 / [1] f16; half is set when all ten resolved. */
+    CUfunction fwdh[2], upd4h[2], upd8h[2], long4h[2], long8h[2];
+    bool half;
+    CUfunction silu; /* CR8-W3 in-place SiLU of the cuBLASLt silu_bias epilogue (optional) */
 } RtTbeFastFns;
 
 /* Per-session function cache. rt_tbe_fast_bind refreshes a session's entry on every load of the
@@ -947,9 +1224,21 @@ __attribute__((unused)) static bool rt_tbe_fast_bind(RtState *st, CUmodule mod, 
         { &fn.upd4, "alien_tbe_bwd_update_v4" }, { &fn.upd8, "alien_tbe_bwd_update_v8" },
         { &fn.long4, "alien_tbe_bwd_long_v4" }, { &fn.long8, "alien_tbe_bwd_long_v8" },
     };
+    struct { CUfunction *f; const char *name; } half[] = {
+        { &fn.fwdh[0], "alien_tbe_fwd_bf16" }, { &fn.fwdh[1], "alien_tbe_fwd_f16" },
+        { &fn.upd4h[0], "alien_tbe_bwd_update_v4_bf16" }, { &fn.upd8h[0], "alien_tbe_bwd_update_v8_bf16" },
+        { &fn.upd4h[1], "alien_tbe_bwd_update_v4_f16" }, { &fn.upd8h[1], "alien_tbe_bwd_update_v8_f16" },
+        { &fn.long4h[0], "alien_tbe_bwd_long_v4_bf16" }, { &fn.long8h[0], "alien_tbe_bwd_long_v8_bf16" },
+        { &fn.long4h[1], "alien_tbe_bwd_long_v4_f16" }, { &fn.long8h[1], "alien_tbe_bwd_long_v8_f16" },
+    };
     bool ok = mod != NULL && st->cu.cuModuleGetFunction != NULL;
     for (size_t i = 0; ok && i < sizeof(tab) / sizeof(tab[0]); ++i)
         ok = st->cu.cuModuleGetFunction(tab[i].f, mod, tab[i].name) == CUDA_SUCCESS && *tab[i].f;
+    /* The 16-bit entries are optional: a module without them keeps the f32 kernels (half stays false). */
+    fn.half = ok;
+    for (size_t i = 0; fn.half && i < sizeof(half) / sizeof(half[0]); ++i)
+        fn.half = st->cu.cuModuleGetFunction(half[i].f, mod, half[i].name) == CUDA_SUCCESS && *half[i].f;
+    if (ok && st->cu.cuModuleGetFunction(&fn.silu, mod, "alien_cr8_silu_ip") != CUDA_SUCCESS) fn.silu = NULL;
     pthread_mutex_lock(&g_rt_tbe_fast_mu);
     int hit = -1;
     for (int i = 0; i < RT_TBE_FAST_ENTS && hit < 0; ++i)
@@ -1009,22 +1298,27 @@ static inline int rt_tbe_fast_lg(int64_t D) {
 
 static inline bool rt_tbe_fast_al16(CUdeviceptr p) { return (p & (CUdeviceptr)15) == 0; }
 
-/* Shape and layout gate shared by both directions: real driver, f32 table with D % 4 == 0 and
- * 4 <= D <= 256, rows addressable as non-negative i32, 16-byte aligned table rows. */
+/* Shape and layout gate shared by both directions: real driver, f32 / bf16 / f16 table with D % 4 == 0 and
+ * 4 <= D <= 256, rows addressable as non-negative i32, 16-byte aligned table base. */
 static bool rt_tbe_fast_shape_ok(const RtState *st, const RtSlot *w, int64_t D, int64_t R) {
-    return !st->cu.is_mock && w->dtype == DT_F32 && D >= 4 && D <= 256 && (D & 3) == 0 &&
-           R >= 1 && R < (int64_t)INT32_MAX && rt_tbe_fast_al16(w->dev_ptr);
+    return !st->cu.is_mock && (w->dtype == DT_F32 || w->dtype == DT_BF16 || w->dtype == DT_F16) && D >= 4 &&
+           D <= 256 && (D & 3) == 0 && R >= 1 && R < (int64_t)INT32_MAX && rt_tbe_fast_al16(w->dev_ptr);
+}
+
+/* 16-bit table index (0 bf16, 1 f16) or -1 for f32. */
+static inline int rt_tbe_fast_hidx(const RtSlot *w) {
+    return w->dtype == DT_BF16 ? 0 : w->dtype == DT_F16 ? 1 : -1;
 }
 
 /* Resolves the fast functions for an eligible call. Returns 1 (use them), 0 (scalar path) or -1
  * (strict mode: eligible but unavailable, error set). */
-static int rt_tbe_fast_select(RtState *st, bool eligible, RtTbeFastFns *fn,
+static int rt_tbe_fast_select(RtState *st, bool eligible, bool half, RtTbeFastFns *fn,
                               char *errcode, char *errbuf, size_t errsz) {
     int mode = rt_tbe_fast_mode();
     if (mode == 0 || !eligible) return 0;
-    if (rt_tbe_fast_lookup(st, fn)) return 1;
+    if (rt_tbe_fast_lookup(st, fn) && (!half || fn->half)) return 1;
     /* Miss with a resident module (evicted or stale entry): resolve again, like g_rt_topk_fn / g_rt_bcopy. */
-    if (st->cu.plan_recsys_mod && rt_tbe_fast_bind(st, st->cu.plan_recsys_mod, fn)) return 1;
+    if (st->cu.plan_recsys_mod && rt_tbe_fast_bind(st, st->cu.plan_recsys_mod, fn) && (!half || fn->half)) return 1;
     if (mode == 2) {
         rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "ALIEN_ML_TBE_FAST=2: fast TBE kernels unavailable");
         return -1;
@@ -1039,17 +1333,25 @@ static int rt_tbe_fast_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, const
     int64_t R = D > 0 ? w->numel / D : 0, tb = B * T;
     int lg = rt_tbe_fast_lg(D);
     uint64_t gpb = 256u >> lg, ngx = ((uint64_t)tb + gpb - 1) / gpb;
-    bool eligible = rt_tbe_fast_shape_ok(st, w, D, R) && rt_tbe_fast_al16(pout) && ngx <= (uint64_t)INT32_MAX;
+    int hi = rt_tbe_fast_hidx(w);
+    /* 16-bit rows: one 128-bit load covers 8 columns, so the lane group is nextpow2(D / 8) wide. */
+    if (hi >= 0) {
+        lg = rt_tbe_fast_lg(D / 2);
+        gpb = 256u >> lg;
+        ngx = ((uint64_t)tb + gpb - 1) / gpb;
+    }
+    bool eligible = rt_tbe_fast_shape_ok(st, w, D, R) && rt_tbe_fast_al16(pout) && ngx <= (uint64_t)INT32_MAX &&
+                    (hi < 0 || (D & 7) == 0);
     RtTbeFastFns fn;
-    int sel = rt_tbe_fast_select(st, eligible, &fn, errcode, errbuf, errsz);
+    int sel = rt_tbe_fast_select(st, eligible, hi >= 0, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
     int64_t L = idx->numel;
     int32_t mi = mode, i64 = idx->dtype == DT_I64, ro64 = ro->dtype == DT_I64, bo64 = bo->dtype == DT_I64, lgi = lg;
     CUdeviceptr pw = w->dev_ptr, pro = ro->dev_ptr, pidx = idx->dev_ptr, pbo = bo->dev_ptr,
                 ppsw = psw ? psw->dev_ptr : (CUdeviceptr)0;
     void *params[16] = { &pw, &pro, &pidx, &pbo, &ppsw, &pout, &B, &T, &D, &L, &R, &mi, &i64, &ro64, &bo64, &lgi };
-    if (!rt_pr_launch(st, D <= 128 ? fn.fwd4 : fn.fwd8, (unsigned int)ngx, 1u, 1u, 256u, 1u, 0u, params, "TBE_FWD fast",
-                      errcode, errbuf, errsz))
+    CUfunction f = hi >= 0 ? fn.fwdh[hi] : D <= 128 ? fn.fwd4 : fn.fwd8;
+    if (!rt_pr_launch(st, f, (unsigned int)ngx, 1u, 1u, 256u, 1u, 0u, params, "TBE_FWD fast", errcode, errbuf, errsz))
         return -1;
     return 1;
 }
@@ -1136,8 +1438,10 @@ static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const Rt
     CUdeviceptr lng = base + lo->lng, nlong = base + lo->cnt + 8u;
     void *pu[16] = { &pw, &pacc, &kin, &vin, &heads, &p_cnt, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi,
                      &lng, &nlong };
-    if (!rt_pr_launch(st, a->D <= 128 ? fn->upd4 : fn->upd8, (unsigned int)ctas, 1u, 1u, 128u, 1u, 0u, pu,
-                      "TBE_BWD fast update", errcode, errbuf, errsz))
+    int hi = rt_tbe_fast_hidx(a->w);
+    CUfunction fu = hi >= 0 ? (a->D <= 128 ? fn->upd4h[hi] : fn->upd8h[hi]) : a->D <= 128 ? fn->upd4 : fn->upd8;
+    CUfunction fl = hi >= 0 ? (a->D <= 128 ? fn->long4h[hi] : fn->long8h[hi]) : a->D <= 128 ? fn->long4 : fn->long8;
+    if (!rt_pr_launch(st, fu, (unsigned int)ctas, 1u, 1u, 128u, 1u, 0u, pu, "TBE_BWD fast update", errcode, errbuf, errsz))
         return false;
     /* Deferred runs of >= RT_TBF_LONG_MIN positions: a CTA per run stages S dout rows at a time (S * D <= 4096). */
     uint32_t S = (uint32_t)(4096 / a->D);
@@ -1145,8 +1449,8 @@ static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const Rt
     uint64_t lctas = (uint64_t)L / RT_TBF_LONG_MIN;
     if (lctas > 216u) lctas = 216u;
     void *pl[15] = { &pw, &pacc, &kin, &vin, &lng, &nlong, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi, &S };
-    return lctas == 0 || rt_pr_launch(st, a->D <= 128 ? fn->long4 : fn->long8, (unsigned int)lctas, 1u, 1u, 256u, 1u,
-                                      0u, pl, "TBE_BWD fast long runs", errcode, errbuf, errsz);
+    return lctas == 0 || rt_pr_launch(st, fl, (unsigned int)lctas, 1u, 1u, 256u, 1u, 0u, pl, "TBE_BWD fast long runs",
+                                      errcode, errbuf, errsz);
 }
 
 /* Fast TBE_BWD_ADAGRAD (arguments already validated by rt_cuda_op_tbe_bwd_adagrad). Scratch comes from the
@@ -1160,7 +1464,7 @@ static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch
     if (!eligible || rt_tbe_fast_mode() == 0) return 0;
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return -1;
     RtTbeFastFns fn;
-    int sel = rt_tbe_fast_select(st, eligible, &fn, errcode, errbuf, errsz);
+    int sel = rt_tbe_fast_select(st, eligible, rt_tbe_fast_hidx(a->w) >= 0, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
     RtTbeFastLayout lo;
     rt_tbe_fast_layout(L, a->R, &lo);
@@ -1209,6 +1513,30 @@ static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch
         return -1;
     }
     return 1;
+}
+
+/* CR8-W3: in-place SiLU over n elements of x (dtype dt) on the session stream (capturable once the plan_recsys module
+ * is resident). Returns false with the error set when the kernel cannot run. */
+static bool rt_cr8_silu_inplace(RtState *st, CUdeviceptr x, int64_t n, RtDtype dt, char *errcode, char *errbuf,
+                                size_t errsz) {
+    if (n <= 0) return true;
+    if (dt != DT_F32 && dt != DT_BF16 && dt != DT_F16)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SiLU epilogue needs f32 / bf16 / f16");
+    if ((x & (CUdeviceptr)15) != 0) /* the kernel's 128-bit chunks */
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SiLU epilogue needs a 16-byte aligned buffer");
+    if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
+    RtTbeFastFns fn;
+    memset(&fn, 0, sizeof(fn));
+    bool have = rt_tbe_fast_lookup(st, &fn) || rt_tbe_fast_bind(st, st->cu.plan_recsys_mod, &fn);
+    if (!have || !fn.silu)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "SiLU epilogue kernel unavailable");
+    int32_t dti = dt == DT_F32 ? 0 : dt == DT_BF16 ? 1 : 2;
+    uint64_t nn = (uint64_t)n, chunks = nn / (dt == DT_F32 ? 4u : 8u) + 1u;
+    /* Grid-stride over 16-byte chunks: about one resident wave (1024 x 256 threads), not one thread per element. */
+    unsigned int gx = rt_cuda_grid_1d(chunks, 256u);
+    if (gx > 1024u) gx = 1024u;
+    void *params[3] = { &x, &nn, &dti };
+    return rt_pr_launch(st, fn.silu, gx, 1u, 1u, 256u, 1u, 0u, params, "SiLU epilogue", errcode, errbuf, errsz);
 }
 
 #endif /* RT_CUDA_TBE_FAST_HOST_DONE */

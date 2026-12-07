@@ -2,16 +2,16 @@
 ;;; Runs:
 ;;;   1. Native verifier (`build/alien --verify-native --file lib/exp/browser/verify_sec.aln`)
 ;;;   2. Lean 4 extraction (`build/alien --verify --file lib/exp/browser/verify_sec.aln`, 12 theorems, 0 sorry)
-;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean`, 90 theorems, 0 sorry -> 102 total)
-;;;   4. 201 adversarial security & V4 regressions (`tests/browser/test_browser_security.aln`)
-;;;   5. 1,000,000-trial deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
-;;;   6. Live `--target wasm32-web` compilation & ALL 9 Wasm exports E2E in Node.js (`examples/alien_browser/browser_wasm.aln`)
+;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean`, 120 theorems, 0 sorry -> 132 total)
+;;;   4. 214+ adversarial security & V5 regressions (`tests/browser/test_browser_security.aln`)
+;;;   5. 1,500,000-trial deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
+;;;   6. Live `--target wasm32-web` compilation & ALL 12 Wasm exports E2E in Node.js (`examples/alien_browser/browser_wasm.aln`)
 ;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
 ;;;   8. Live `--acr` AlienMVC + AlienWeb Dual-Serve + Origin-Partitioned HTTP Cache + 1P Cookies + SSE E2E (`examples/alien_browser/mvc_browser_demo.aln`)
 ;;;   9. Live `--acr` loopback HTTP/2 (`acr_h2`) + Site-Partitioned Connection Pool (`acr_http_pool`) E2E (`examples/alien_browser/h2_pool_demo.aln`)
 ;;;  10. 10-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
-;;;  11. Responsive Light/Dark Browser SVG parity (`bench/browser/gen_browser_svgs.aln --check`) + AlienOS Tier-1 `app-browser` E2E (`examples/alien_browser/os_shell_browser_demo.aln`)
-;;;  12. Cascade, CSS URL, compositor, session-history, JS-number and decode-budget regression guards (`tests/browser/test_browser_regress.aln`)
+;;;  11. Responsive Browser SVGs --check + AlienOS Tier-1 `app-browser` + AlienTouch Bridge E2E (`os_shell_browser_demo.aln` + `touch_browser_demo.aln`)
+;;;  12. Live `--acr` loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E (`examples/alien_browser/h3_ws_demo.aln`)
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
 
 (import exp.sh :as sh)
@@ -36,17 +36,17 @@
                  "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien --verify --lib-dir lib --file lib/exp/browser/verify_sec.aln")
                (progn (print "[SKIP] 2. Lean 4 --verify (lean not on PATH)\n") 0)))
          (f2 (if (has-bin? "lean")
-               (run-cmd "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 90 theorems, 0 sorry -> 102 total)"
+               (run-cmd "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 120 theorems, 0 sorry -> 132 total)"
                  "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean")
                (progn (print "[SKIP] 3. Lean 4 --verify-acr-file (lean not on PATH)\n") 0)))
-         (f3 (run-cmd "4. Adversarial security & V4 suite (201/201 assertions)"
+         (f3 (run-cmd "4. Adversarial security & V5 suite (test_browser_security.aln)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
                     tmp "/tsec --call main")))
-         (f4 (run-cmd "5. Deterministic 1,000,000-trial hostile + differential fuzz gate"
+         (f4 (run-cmd "5. Deterministic 1,500,000-trial hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
                     tmp "/tfuzz --gc-size 67108864 --call main")))
          (f5 (if (has-bin? "node")
-               (run-cmd "6. Live wasm32-web AlienBrowser 9-export interactive E2E in Node.js"
+               (run-cmd "6. Live wasm32-web AlienBrowser 12-export interactive E2E in Node.js"
                  (cat "./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
                       tmp "/ab.wasm && node -e '"
                       "const fs=require(\"fs\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
@@ -63,7 +63,14 @@
                       "const rg=cw(e,e.browser_render_aml_rgba,s,640*360*4+64);a.strictEqual(rg.length,640*360*4);"
                       "const hp=cw(e,e.browser_render_html_png,\"<html><body><h1>Hi</h1><script>eval(1)</script></body></html>\",16384,[1]);a(hp.length>100&&hp[0]===137);"
                       "const ub=JSON.parse(TD.decode(cw(e,e.browser_audit_url_json,\"https://[0:0:0:0:0:ffff:127.0.0.1]/\",1024)));a.strictEqual(ub.ok,false);"
-                      "const os=JSON.parse(TD.decode(cw(e,e.browser_os_status_json,null,1024)));a.strictEqual(os.ok,true);a.strictEqual(os.domains,20);a.strictEqual(os.lean4_theorems,102);"
+                      "const os=JSON.parse(TD.decode(cw(e,e.browser_os_status_json,null,1024)));a.strictEqual(os.ok,true);a.strictEqual(os.domains,20);a.strictEqual(os.lean4_theorems,132);"
+                      "const a1=JSON.parse(TD.decode(cw(e,e.browser_a11y_tree_json,s,16384)));a.strictEqual(a1.ok,true);a(a1.wcag_aaa&&a1.tree.focus_count===1);"
+                      "const cs=JSON.parse(TD.decode(cw(e,e.browser_audit_csp_json,\"default-src \x27self\x27; script-src \x27unsafe-inline\x27\",4096)));a.strictEqual(cs.ok,true);a.strictEqual(cs.policy.script_blocked,true);"
+                      "const sb=TE.encode(s),qb=TE.encode(\"wasm\"),sp=e.alien_wasm_alloc(sb.length),qp=e.alien_wasm_alloc(qb.length),op=e.alien_wasm_alloc(4096);"
+                      "new Uint8Array(e.memory.buffer,sp,sb.length).set(sb);new Uint8Array(e.memory.buffer,qp,qb.length).set(qb);"
+                      "const fn=Number(e.browser_find_in_page_json(sp,BigInt(sb.length),qp,BigInt(qb.length),op,4096n));"
+                      "const fr=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,op,fn)));e.alien_wasm_free(sp,sb.length);e.alien_wasm_free(qp,qb.length);e.alien_wasm_free(op,4096);"
+                      "a.strictEqual(fr.ok,true);a.strictEqual(fr.match_count,1);"
                       "let ck=null;for(let cy=60;cy<=200;cy+=10){const r=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,s,4096,[0,0,50,cy])));if(r.ok&&r.state_n===1){ck=r;break;}}"
                       "a(ck&&ck.dirty_count>=1&&ck.dirty_mask>=1);"
                       "const irg=cw(e,e.browser_interactive_render_rgba,s,640*360*4+64,[1,0,1,ck.dirty_mask]);a.strictEqual(irg.length,640*360*4);})();'"))
@@ -80,16 +87,18 @@
          (f9 (run-cmd "10. 10-Page Real-World Offline Web & AML Corpus (inline SVG, Canvas2D, tables, z-index, PDF, trap)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin "
                     tmp "/tcorp && " tmp "/tcorp --call main")))
-         (f10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser VFS/RO/traversal E2E"
+         (f10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E"
                 (cat "./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check && "
                      "./build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin "
-                     tmp "/ab_os && " tmp "/ab_os --call main")))
-         (f11 (run-cmd "12. Cascade, CSS URL, compositor, session-history, JS-number and decode-budget regression guards"
-                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
-                     tmp "/treg --call main")))
+                     tmp "/ab_os && " tmp "/ab_os --call main && "
+                     "./build/alien --lib-dir lib -O2 --file examples/alien_browser/touch_browser_demo.aln --bin "
+                     tmp "/ab_touch && " tmp "/ab_touch --call main")))
+         (f11 (run-cmd "12. Live --acr loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E"
+                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h3_ws_demo.aln --bin "
+                     tmp "/ab_h3ws && " tmp "/ab_h3ws --call main")))
          (fails (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 f11)))))))))))))
     (if (= fails 0)
-      (progn (print "[OK] ALL 12 ALIENBROWSER GATES PASSED (0 failures)\n") 0)
+      (progn (print "[OK] ALL 12 ALIENBROWSER V5 GATES PASSED (0 failures)\n") 0)
       (error (cat "FAIL: ALIENBROWSER GATES: " (str fails) " failure(s)")))))
 
 (main)

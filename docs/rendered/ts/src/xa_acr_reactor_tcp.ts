@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -419,6 +419,255 @@ export function xaAcrReactorTcpReadRoutines(): unknown {
                 [[sym("out"), sym("val"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("rc")]]],
                 [sym("if"), [sym(">"), sym("mcap"), 0n], [sym("sys-void"), sym("munmap"), sym("buf"), sym("mcap")]],
                 [sym("ret"), sym("out")]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Return Alien-S v2 routines for the owned-handle TCP peer address query. */
+export function xaAcrReactorTcpPeerRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_acr_tcp_peer_format",
+      [
+        [sym("ip"), sym("val")],
+        [sym("family"), sym("i64")],
+        [sym("port"), sym("i64")],
+        [sym("mapped"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("let*"),
+        [
+          [sym("buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 64n]]],
+          [sym("p"), sym("ptr"), [sym("i64->ptr"), sym("buf")]],
+          [sym("raw"), sym("i64"), [sym("-"), [sym("val->i64"), sym("ip")], 2n]],
+          [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("raw")], 8n]],
+          [sym("pos"), sym("i64"), 64n],
+          [sym("rem"), sym("i64"), sym("port")]
+        ],
+        [
+          sym("while"),
+          [sym("=="), 1n, 1n],
+          [sym("set!"), sym("pos"), [sym("-"), sym("pos"), 1n]],
+          [
+            sym("store"),
+            sym("i8"),
+            sym("p"),
+            sym("pos"),
+            [sym("trunc"), sym("i8"), [sym("+"), 48n, [sym("urem"), sym("rem"), 10n]]]
+          ],
+          [sym("set!"), sym("rem"), [sym("udiv"), sym("rem"), 10n]],
+          [sym("if"), [sym("=="), sym("rem"), 0n], [sym("break")]]
+        ],
+        [sym("set!"), sym("pos"), [sym("-"), sym("pos"), 1n]],
+        [sym("store"), sym("i8"), sym("p"), sym("pos"), [sym("trunc"), sym("i8"), 58n]],
+        [
+          sym("if"),
+          [sym("=="), sym("family"), 10n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("pos"), [sym("-"), sym("pos"), 1n]],
+            [sym("store"), sym("i8"), sym("p"), sym("pos"), [sym("trunc"), sym("i8"), 93n]]
+          ]
+        ],
+        [sym("set!"), sym("pos"), [sym("-"), sym("pos"), sym("n")]],
+        [
+          sym("memcpy"),
+          [sym("i64->ptr"), [sym("+"), sym("buf"), sym("pos")]],
+          [sym("i64->ptr"), [sym("+"), sym("raw"), 16n]],
+          sym("n")
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("mapped"), 0n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("pos"), [sym("-"), sym("pos"), 7n]],
+            [
+              sym("memcpy"),
+              [sym("i64->ptr"), [sym("+"), sym("buf"), sym("pos")]],
+              [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "acr_d_tcp_peer_mapped"]]],
+              7n
+            ]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("family"), 10n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("pos"), [sym("-"), sym("pos"), 1n]],
+            [sym("store"), sym("i8"), sym("p"), sym("pos"), [sym("trunc"), sym("i8"), 91n]]
+          ]
+        ],
+        [
+          sym("ret"),
+          [
+            sym("call"),
+            "rt_w1s_str_from_buf",
+            [sym("+"), sym("buf"), sym("pos")],
+            [sym("-"), 64n, sym("pos")]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_tcp_peer_addr",
+      [[sym("fd_val"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("call-void"), "rt_w1s_chk_cap", 8n],
+      [
+        sym("let"),
+        [[sym("fw"), sym("i64"), [sym("val->i64"), sym("fd_val")]]],
+        [sym("if"), [sym("!="), [sym("and"), sym("fw"), 7n], 0n], [sym("ret"), [null]]],
+        [
+          sym("let*"),
+          [
+            [sym("th"), sym("i64"), [sym("sar"), sym("fw"), 3n]],
+            [sym("fd"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_get", sym("th")]]
+          ],
+          [sym("if"), [sym("<"), sym("fd"), 0n], [sym("ret"), [null]]],
+          [
+            sym("let*"),
+            [
+              [
+                sym("tbl"),
+                sym("i64"),
+                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n]
+              ],
+              [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]]],
+              [
+                sym("kind"),
+                sym("i64"),
+                [
+                  sym("if"),
+                  [sym("=="), sym("tbl"), 0n],
+                  -1n,
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24n]
+                ]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("!="), sym("kind"), 1n],
+              [sym("progn"), [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")], [sym("ret"), [null]]]
+            ],
+            [
+              sym("let"),
+              [
+                [sym("sa_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32n]]],
+                [sym("alen_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8n]]],
+                [sym("rc"), sym("i64"), -1n]
+              ],
+              [sym("memset"), [sym("i64->ptr"), sym("sa_i")], 0n, 32n],
+              [sym("store"), sym("i32"), [sym("i64->ptr"), sym("alen_i")], 0n, [sym("trunc"), sym("i32"), 32n]],
+              [
+                sym("impl"),
+                [
+                  sym("windows"),
+                  [sym("set!"), sym("rc"), [sym("call"), "rt_pal_getpeername", sym("fd"), sym("sa_i"), sym("alen_i")]]
+                ],
+                [
+                  sym("apple"),
+                  [
+                    sym("set!"),
+                    sym("rc"),
+                    [sym("call"), "rt_acr_sys_getpeername", sym("fd"), sym("sa_i"), sym("alen_i")]
+                  ]
+                ],
+                [
+                  sym("portable"),
+                  [
+                    sym("set!"),
+                    sym("rc"),
+                    [sym("call"), "rt_acr_sys_getpeername", sym("fd"), sym("sa_i"), sym("alen_i")]
+                  ]
+                ]
+              ],
+              [sym("call-void"), "rt_acr_tcp_fd_put", sym("th")],
+              [sym("if"), [sym("<"), sym("rc"), 0n], [sym("ret"), [null]]],
+              [
+                sym("let*"),
+                [
+                  [
+                    sym("alen"),
+                    sym("i64"),
+                    [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("alen_i")], 0n]]
+                  ],
+                  [
+                    sym("fam"),
+                    sym("i64"),
+                    [sym("zext"), sym("i64"), [sym("load"), sym("i16"), [sym("i64->ptr"), sym("sa_i")], 0n]]
+                  ],
+                  [
+                    sym("port"),
+                    sym("i64"),
+                    [
+                      sym("or"),
+                      [
+                        sym("shl"),
+                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sa_i")], 2n]],
+                        8n
+                      ],
+                      [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sa_i")], 3n]]
+                    ]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("and"), [sym("=="), sym("fam"), 2n], [sym(">="), sym("alen"), 16n]],
+                  [
+                    sym("tailcall"),
+                    "rt_acr_tcp_peer_format",
+                    [sym("call"), "rt_acr_fmt_ipv4", [sym("+"), sym("sa_i"), 4n]],
+                    sym("fam"),
+                    sym("port"),
+                    0n
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("and"), [sym("=="), sym("fam"), 10n], [sym(">="), sym("alen"), 28n]],
+                  [
+                    sym("let"),
+                    [[sym("addr"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("sa_i"), 8n]]]],
+                    [
+                      sym("if"),
+                      [
+                        sym("and"),
+                        [sym("=="), [sym("load"), sym("i64"), sym("addr"), 0n], 0n],
+                        [sym("=="), [sym("load"), sym("i16"), sym("addr"), 8n], [sym("trunc"), sym("i16"), 0n]],
+                        [sym("=="), [sym("load"), sym("i16"), sym("addr"), 10n], [sym("trunc"), sym("i16"), 65535n]]
+                      ],
+                      [
+                        sym("tailcall"),
+                        "rt_acr_tcp_peer_format",
+                        [sym("call"), "rt_acr_fmt_ipv4", [sym("+"), sym("sa_i"), 20n]],
+                        sym("fam"),
+                        sym("port"),
+                        1n
+                      ],
+                      [
+                        sym("tailcall"),
+                        "rt_acr_tcp_peer_format",
+                        [sym("call"), "rt_acr_fmt_ipv6", [sym("+"), sym("sa_i"), 8n]],
+                        sym("fam"),
+                        sym("port"),
+                        0n
+                      ]
+                    ]
+                  ]
+                ],
+                [sym("ret"), [null]]
               ]
             ]
           ]

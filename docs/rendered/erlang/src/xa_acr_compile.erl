@@ -585,7 +585,7 @@ xa_acr_c_full_manifest_r15(R15P) ->
     AllRoots = xa_append_fast(
         xa_acr_rt_asm_roots(),
         xa_append_fast(
-            xa_acr_reactor_asm_roots(),
+            xa_acr_reactor_asm_roots(true),
             [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
         )
     ),

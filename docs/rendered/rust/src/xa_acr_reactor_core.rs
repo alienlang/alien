@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 16 fns, 0 structs | 0 effectful]
 
 /// Emit the monotonic clock, shard and per-fd record lookups, home locking and re-homing.
 // local
@@ -1569,6 +1569,7 @@ fn xa_acr_reactor_core_link_routines() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("if"), vec![sym("<"), sym("fd"), 0], vec![sym("ret")]],
             vec![
                 sym("let-mv"),
                 vec![vec![sym("c0"), sym("i64")], vec![sym("noff"), sym("i64")]],
@@ -4644,6 +4645,15 @@ fn xa_acr_reactor_core_publish_routines() -> Val {
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![sym("<"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 16], 0],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_acr_reactor_link_locked", vec![sym("+"), sym("sb"), 24], sym("w")],
+                    vec![sym("ret"), 0]
+                ]
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![sym("epfd"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 8]],
@@ -5603,6 +5613,274 @@ pub fn xa_acr_reactor_wait_routines() -> Val {
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![sym("tailcall"), "rt_acr_reactor_wait_fd", sym("fd"), sym("events"), sym("timeout_ms")]
+        ]
+    ]
+}
+
+/// Install opt-in shutdown signal handlers and consume their bits from a cooperative timer wait.
+pub fn xa_acr_reactor_signal_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_acr_signal_record",
+            vec![vec![sym("raw_sig"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("sig"),
+                        sym("i64"),
+                        vec![sym("zext"), sym("i64"), vec![sym("trunc"), sym("i32"), sym("raw_sig")]]
+                    ],
+                    vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_shutdown_pending"]]],
+                    vec![sym("bit"), sym("i64"), vec![sym("if"), vec![sym("=="), sym("sig"), 2], 1, 2]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("!="), sym("sig"), 2], vec![sym("!="), sym("sig"), 15]],
+                    vec![sym("ret")]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("=="), 1, 1],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("old"), sym("i64"), vec![sym("load-acq"), sym("i64"), sym("p"), 0]]],
+                        vec![
+                            sym("let-mv"),
+                            vec![vec![sym("_seen"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                            vec![sym("cas"), sym("i64"), sym("p"), 0, sym("old"), vec![sym("or"), sym("old"), sym("bit")]],
+                            vec![sym("if"), sym("ok"), vec![sym("ret")]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_signal_arm",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 1],
+            vec![
+                sym("impl"),
+                vec![sym("acr-lib"), vec![sym("ret"), vec![None]]],
+                vec![sym("portable"), vec![sym("progn")]]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("lk"), sym("i64"), vec![sym("sym-addr"), "acr_shutdown_lock"]],
+                    vec![sym("armed"), sym("i64"), vec![sym("sym-addr"), "acr_shutdown_armed"]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("armed")], 0], 0],
+                    vec![sym("ret"), vec![sym("true")]]
+                ],
+                vec![sym("call-void"), "rt_spin_lock", sym("lk")],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("armed")], 0], 0],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![sym("sa"), sym("ptr"), vec![sym("alloca"), 32]],
+                            vec![sym("old"), sym("ptr"), vec![sym("alloca"), 32]]
+                        ],
+                        vec![sym("store"), sym("i64"), sym("sa"), 0, vec![sym("sym-addr"), "rt_acr_signal_record"]],
+                        vec![sym("store"), sym("i64"), sym("sa"), 8, 268435456],
+                        vec![sym("store"), sym("i64"), sym("sa"), 16, 0],
+                        vec![sym("store"), sym("i64"), sym("sa"), 24, 16386],
+                        vec![
+                            sym("impl"),
+                            vec![sym("apple"), vec![sym("progn")]],
+                            vec![
+                                sym("x86-64"),
+                                vec![sym("store"), sym("i64"), sym("sa"), 8, 335544320],
+                                vec![sym("store"), sym("i64"), sym("sa"), 16, vec![sym("sym-addr"), "rt_acr_signal_return"]]
+                            ],
+                            vec![sym("portable"), vec![sym("progn")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym(">="),
+                                vec![
+                                    sym("sys"),
+                                    sym("rt_sigaction"),
+                                    15,
+                                    vec![sym("ptr->i64"), sym("sa")],
+                                    vec![sym("ptr->i64"), sym("old")],
+                                    8
+                                ],
+                                0
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym(">="), vec![sym("sys"), sym("rt_sigaction"), 2, vec![sym("ptr->i64"), sym("sa")], 0, 8], 0],
+                                vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("armed")], 0, 1],
+                                vec![sym("sys-void"), sym("rt_sigaction"), 15, vec![sym("ptr->i64"), sym("old")], 0, 8]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![sym("call-void"), "rt_spin_unlock", sym("lk")],
+                vec![
+                    sym("ret"),
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("armed")], 0], 0],
+                        vec![sym("true")],
+                        vec![None]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_signal_take",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_shutdown_pending"]]]],
+                vec![
+                    sym("while"),
+                    vec![sym("=="), 1, 1],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("old"), sym("i64"), vec![sym("load-acq"), sym("i64"), sym("p"), 0]],
+                            vec![
+                                sym("bit"),
+                                sym("i64"),
+                                vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("old"), 1], 0], 1, 2]
+                            ]
+                        ],
+                        vec![sym("if"), vec![sym("=="), sym("old"), 0], vec![sym("ret"), vec![None]]],
+                        vec![
+                            sym("let-mv"),
+                            vec![vec![sym("_seen"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                            vec![sym("cas"), sym("i64"), sym("p"), 0, sym("old"), vec![sym("xor"), sym("old"), sym("bit")]],
+                            vec![
+                                sym("if"),
+                                sym("ok"),
+                                vec![sym("ret"), vec![sym("fix-word"), vec![sym("if"), vec![sym("=="), sym("bit"), 1], 16, 120]]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_signal_wait",
+            vec![vec![sym("ms"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("let"),
+                vec![vec![sym("timeout"), sym("i64"), vec![sym("call"), "rt_val_to_raw_i64", sym("ms")]]],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("=="),
+                        vec![sym("val->i64"), vec![sym("call"), "rt_acr_signal_arm"]],
+                        vec![sym("val->i64"), vec![None]]
+                    ],
+                    vec![sym("ret"), vec![None]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("first"), sym("val"), vec![sym("call"), "rt_acr_signal_take"]]],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("or"),
+                            vec![sym("!="), vec![sym("val->i64"), sym("first")], vec![sym("val->i64"), vec![None]]],
+                            vec![sym("=="), sym("timeout"), 0]
+                        ],
+                        vec![sym("ret"), sym("first")]
+                    ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]],
+                        vec![sym("cap"), sym("i64"), 9223372036854775807]
+                    ],
+                    vec![sym("if"), vec![sym("<"), sym("now"), 0], vec![sym("ret"), vec![None]]],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("ns"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("or"), vec![sym("<"), sym("timeout"), 0], vec![sym(">"), sym("timeout"), 9223372036854]],
+                                    sym("cap"),
+                                    vec![sym("*"), sym("timeout"), 1000000]
+                                ]
+                            ],
+                            vec![
+                                sym("dl"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">"), sym("ns"), vec![sym("-"), sym("cap"), sym("now")]],
+                                    sym("cap"),
+                                    vec![sym("+"), sym("now"), sym("ns")]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("while"),
+                            vec![sym("and"), vec![sym(">="), sym("now"), 0], vec![sym("<"), sym("now"), sym("dl")]],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![sym("left"), sym("i64"), vec![sym("-"), sym("dl"), sym("now")]],
+                                    vec![
+                                        sym("slice"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("+"),
+                                            sym("now"),
+                                            vec![sym("if"), vec![sym("<"), sym("left"), 10000000], sym("left"), 10000000]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("rc"),
+                                        sym("i64"),
+                                        vec![sym("call"), "rt_acr_reactor_wait_park", -1, 0, sym("slice"), 0, 0, 0]
+                                    ]
+                                ],
+                                vec![sym("if"), vec![sym("=="), sym("rc"), -4], vec![sym("call-void"), "rt_acr_poll_slow"]],
+                                vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("ret"), vec![None]]]
+                            ],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("sig"), sym("val"), vec![sym("call"), "rt_acr_signal_take"]]],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("!="), vec![sym("val->i64"), sym("sig")], vec![sym("val->i64"), vec![None]]],
+                                    vec![sym("ret"), sym("sig")]
+                                ]
+                            ],
+                            vec![sym("set!"), sym("now"), vec![sym("call"), "rt_acr_now_ns"]]
+                        ],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ]
+            ]
         ]
     ]
 }

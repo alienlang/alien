@@ -1086,7 +1086,9 @@ xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
         true -> "xa-acr-compile-x64-obj-cli";
         false -> "xa-acr-compile-a64-obj-cli"
     end,
-    R0 = lists:reverse([Compiler, "--call", Entry, "--", "--target", xac_target_name(Opts), "--out-obj", ObjPath]),
+    RBase = lists:reverse([Compiler, "--call", Entry]),
+    RTc = xac_push_opt_flag(RBase, "--strict-types", maps:get("strict-types", Opts, nil)),
+    R0 = ([ObjPath, "--out-obj", xac_target_name(Opts), "--target", "--"] ++ RTc),
     R1 = xac_push_opt_flag(R0, "--lib", xac_effective_lib_p(Opts)),
     R2 = xac_push_opt_kv(R1, "--lib-prefix", maps:get("lib-prefix", Opts, nil)),
     R2a = xac_push_opt_kv(R2, "--gc-size", maps:get("gc-size", Opts, nil)),

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 15 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_acr_reactor_core_routines/0, xa_acr_reactor_wait_routines/0]).
+-export([xa_acr_reactor_core_routines/0, xa_acr_reactor_wait_routines/0, xa_acr_reactor_signal_routines/0]).
 
 %% Emit the monotonic clock, shard and per-fd record lookups, home locking and re-homing.
 % local
@@ -837,6 +837,7 @@ xa_acr_reactor_core_link_routines() ->
             '->',
             nil,
             [attrs, noguard],
+            ['if', ['<', fd, 0], [ret]],
             [
                 'let-mv',
                 [[c0, i64], [noff, i64]],
@@ -2686,6 +2687,11 @@ xa_acr_reactor_core_publish_routines() ->
             [i64],
             [attrs, noguard],
             [
+                'if',
+                ['<', [load, i64, ['i64->ptr', w], 16], 0],
+                [progn, ['call-void', "rt_acr_reactor_link_locked", ['+', sb, 24], w], [ret, 0]]
+            ],
+            [
                 'let*',
                 [
                     [epfd, i64, [load, i64, ['i64->ptr', sb], 8]],
@@ -3221,6 +3227,167 @@ xa_acr_reactor_wait_routines() ->
             [i64],
             [attrs, noguard],
             [tailcall, "rt_acr_reactor_wait_fd", fd, events, timeout_ms]
+        ]
+    ].
+
+%% Install opt-in shutdown signal handlers and consume their bits from a cooperative timer wait.
+xa_acr_reactor_signal_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_signal_record",
+            [[raw_sig, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let*',
+                [
+                    [sig, i64, [zext, i64, [trunc, i32, raw_sig]]],
+                    [p, ptr, ['i64->ptr', ['sym-addr', "acr_shutdown_pending"]]],
+                    [bit, i64, ['if', ['==', sig, 2], 1, 2]]
+                ],
+                ['if', ['and', ['!=', sig, 2], ['!=', sig, 15]], [ret]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let',
+                        [[old, i64, ['load-acq', i64, p, 0]]],
+                        ['let-mv', [['_seen', i64], [ok, b1]], [cas, i64, p, 0, old, ['or', old, bit]], ['if', ok, [ret]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_signal_arm",
+            nil,
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 1],
+            [impl, ['acr-lib', [ret, [nil]]], [portable, [progn]]],
+            [
+                'let*',
+                [[lk, i64, ['sym-addr', "acr_shutdown_lock"]], [armed, i64, ['sym-addr', "acr_shutdown_armed"]]],
+                ['if', ['!=', ['load-acq', i64, ['i64->ptr', armed], 0], 0], [ret, ['$alien:sym:true']]],
+                ['call-void', "rt_spin_lock", lk],
+                [
+                    'if',
+                    ['==', ['load-acq', i64, ['i64->ptr', armed], 0], 0],
+                    [
+                        'let',
+                        [[sa, ptr, [alloca, 32]], [old, ptr, [alloca, 32]]],
+                        [store, i64, sa, 0, ['sym-addr', "rt_acr_signal_record"]],
+                        [store, i64, sa, 8, 268435456],
+                        [store, i64, sa, 16, 0],
+                        [store, i64, sa, 24, 16386],
+                        [
+                            impl,
+                            [apple, [progn]],
+                            [
+                                'x86-64',
+                                [store, i64, sa, 8, 335544320],
+                                [store, i64, sa, 16, ['sym-addr', "rt_acr_signal_return"]]
+                            ],
+                            [portable, [progn]]
+                        ],
+                        [
+                            'if',
+                            ['>=', [sys, rt_sigaction, 15, ['ptr->i64', sa], ['ptr->i64', old], 8], 0],
+                            [
+                                'if',
+                                ['>=', [sys, rt_sigaction, 2, ['ptr->i64', sa], 0, 8], 0],
+                                ['store-rel', i64, ['i64->ptr', armed], 0, 1],
+                                ['sys-void', rt_sigaction, 15, ['ptr->i64', old], 0, 8]
+                            ]
+                        ]
+                    ]
+                ],
+                ['call-void', "rt_spin_unlock", lk],
+                [ret, ['if', ['!=', ['load-acq', i64, ['i64->ptr', armed], 0], 0], ['$alien:sym:true'], [nil]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_signal_take",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[p, ptr, ['i64->ptr', ['sym-addr', "acr_shutdown_pending"]]]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let*',
+                        [[old, i64, ['load-acq', i64, p, 0]], [bit, i64, ['if', ['!=', ['and', old, 1], 0], 1, 2]]],
+                        ['if', ['==', old, 0], [ret, [nil]]],
+                        [
+                            'let-mv',
+                            [['_seen', i64], [ok, b1]],
+                            [cas, i64, p, 0, old, ['xor', old, bit]],
+                            ['if', ok, [ret, ['fix-word', ['if', ['==', bit, 1], 16, 120]]]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_signal_wait",
+            [[ms, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[timeout, i64, [call, "rt_val_to_raw_i64", ms]]],
+                ['if', ['==', ['val->i64', [call, "rt_acr_signal_arm"]], ['val->i64', [nil]]], [ret, [nil]]],
+                [
+                    'let',
+                    [[first, val, [call, "rt_acr_signal_take"]]],
+                    ['if', ['or', ['!=', ['val->i64', first], ['val->i64', [nil]]], ['==', timeout, 0]], [ret, first]]
+                ],
+                [
+                    'let',
+                    [[now, i64, [call, "rt_acr_now_ns"]], [cap, i64, 9223372036854775807]],
+                    ['if', ['<', now, 0], [ret, [nil]]],
+                    [
+                        'let*',
+                        [
+                            [
+                                ns,
+                                i64,
+                                ['if', ['or', ['<', timeout, 0], ['>', timeout, 9223372036854]], cap, ['*', timeout, 1000000]]
+                            ],
+                            [dl, i64, ['if', ['>', ns, ['-', cap, now]], cap, ['+', now, ns]]]
+                        ],
+                        [
+                            while,
+                            ['and', ['>=', now, 0], ['<', now, dl]],
+                            [
+                                'let*',
+                                [
+                                    [left, i64, ['-', dl, now]],
+                                    [slice, i64, ['+', now, ['if', ['<', left, 10000000], left, 10000000]]],
+                                    [rc, i64, [call, "rt_acr_reactor_wait_park", -1, 0, slice, 0, 0, 0]]
+                                ],
+                                ['if', ['==', rc, -4], ['call-void', "rt_acr_poll_slow"]],
+                                ['if', ['<', rc, 0], [ret, [nil]]]
+                            ],
+                            [
+                                'let',
+                                [[sig, val, [call, "rt_acr_signal_take"]]],
+                                ['if', ['!=', ['val->i64', sig], ['val->i64', [nil]]], [ret, sig]]
+                            ],
+                            ['set!', now, [call, "rt_acr_now_ns"]]
+                        ],
+                        [ret, [nil]]
+                    ]
+                ]
+            ]
         ]
     ].
 

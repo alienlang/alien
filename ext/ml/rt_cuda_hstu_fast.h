@@ -40,7 +40,11 @@
  * caller CGRAPH capture or a plan's own capture) is exactly that of the tensor it belongs to.
  * ALIEN_ML_HSTU_FAST=0 disables the fast kernels (alien_pr_hstu_* path), 1 (default) picks per call
  * with the measured shape rule of rt_hstu_fast_prefer (CR7-W3), 2 always uses the fast kernels for an
- * eligible call and fails it when they are unavailable. */
+ * eligible call and fails it when they are unavailable.
+ *
+ * CR8-W3 (Part 1b, RT_CUDA_HSTU_TC_PTX_SRC): bf16 calls with D % 8 == 0 and D <= 64 run Tensor-Core kernels
+ * (mma.sync m16n8k16 bf16 -> f32) through the same parameters, workspace and reductions; ALIEN_ML_HSTU_TC=0
+ * keeps the CR6 kernels, 1 (default) takes them for every eligible call, 2 fails an eligible call without them. */
 
 #ifndef RT_CUDA_HSTU_FAST_PTX_DONE
 #define RT_CUDA_HSTU_FAST_PTX_DONE 1
@@ -121,7 +125,10 @@
  * %p6 dense bias, %p19 D % 4 == 0, %p38 not causal. */
 #define RT_HFF_HEAD(NAME, MINB) \
     ".visible .entry " NAME "(\n" RT_HFF_PARAMS ") .maxntid 256, 1, 1 .minnctapersm " MINB " {\n" \
-    RT_HFF_REGS \
+    RT_HFF_REGS RT_HFF_SEQ
+
+/* The parameter and sequence part of RT_HFF_HEAD (shared with the CR8 Tensor-Core kernels). */
+#define RT_HFF_SEQ \
     "  ld.param.u64 %rd0, [p_q]; ld.param.u64 %rd1, [p_k]; ld.param.u64 %rd2, [p_v]; ld.param.u64 %rd3, [p_off];\n" \
     "  ld.param.u64 %rd4, [p_bias]; ld.param.u64 %rd5, [p_out]; ld.param.u64 %rd6, [p_do]; ld.param.u64 %rd7, [p_aux];\n" \
     "  ld.param.s32 %r19, [p_totL]; ld.param.s32 %r0, [p_H]; ld.param.s32 %r1, [p_D]; ld.param.s32 %r2, [p_maxS];\n" \
@@ -1199,7 +1206,556 @@
     "PP_END: ret;\n" \
     "}\n\n"
 
-#define RT_CUDA_HSTU_FAST_PTX_SRC \
+/* -------------------------------------------------------------------------
+ * Part 1b (CR8-W3): Tensor-Core bf16 HSTU kernels, RT_CUDA_HSTU_TC_PTX_SRC.
+ *
+ *   alien_hstu_tc_fwd_tN    block = (64-query tile, h, b), 128 threads (4 warps x 16 query rows). Q, K and V
+ *                           tiles are staged in shared memory with cp.async (zero-filled past L and D; K / V
+ *                           double-buffered so the next key tile loads while this one is used). Each warp keeps
+ *                           its Q rows as ldmatrix A fragments and walks the key tile 16 keys at a time:
+ *                           S = Q K^T with mma.sync.m16n8k16.row.col.f32.bf16.bf16.f32 (f32 accumulate), the
+ *                           elementwise W = SiLU(scale s + bias) * norm in f32, rounded to bf16 exactly like
+ *                           the CR6 bf16 epilogue, then O += W V with W reused in registers as the next A
+ *                           fragment (the accumulator layout of two n8 tiles is the m16k16 A layout).
+ *   alien_hstu_tc_dq_tN     backward query pass: S, dW = dO V^T, dS = dW * norm * SiLU'(s) * scale (bf16) and
+ *                           dQ = dS K, all on Tensor Cores; a rel bias stages dS_raw and sums its diagonals
+ *                           per tile in a fixed order into the block's shared diagonal array (flushed to the
+ *                           same per-block partial rows as the CR6 kernels, reduced by alien_hstu_ff_dbrel).
+ *   alien_hstu_tc_dkv_tN    backward key pass: 64 stationary keys (K, V as A fragments), 64-query tiles;
+ *                           S^T = K Q^T, dW^T = V dO^T, dV = W^T dO and dK = dS^T Q.
+ *
+ * tN is the padded head width: t2 (D <= 32) or t4 (D <= 64), D % 8 == 0 (16-byte rows chunks). Causal key
+ * blocks entirely above the diagonal are skipped. The one 16 x 16 block of a warp that straddles the causal
+ * diagonal is multiplied on Tensor Cores with its masked weights zero, which is exact unless the B operand
+ * rows of that block hold a NaN / Inf (0 * Inf would leak into a masked pair): the warp checks the staged
+ * rows and then takes a scalar path that skips the masked pairs, exactly like the CR6 kernels. No float
+ * atomics: every output element and every bias-gradient diagonal is summed in a fixed order.
+ * ------------------------------------------------------------------------- */
+
+/* Per-variant constants: padded width DP, shared row stride RS = 2 DP + 16 bytes (odd 16-byte count: the 8
+ * rows of an ldmatrix 8 x 8 read hit distinct banks), the 64-row tile size, 16 RS, and the cp.async geometry
+ * (16-byte chunks per row = DP / 8, rows per thread step RSTEP = 128 / chunks). */
+#define RT_HTC_C(V, N) RT_HTC_##N##_##V
+#define RT_HTC_RS_t2 "80"
+#define RT_HTC_TILE_t2 "5120"
+#define RT_HTC_KB_t2 "1280"
+#define RT_HTC_CM1_t2 "3"
+#define RT_HTC_LGC_t2 "2"
+#define RT_HTC_RST2_t2 "64"
+#define RT_HTC_HALF_t2 "32"
+#define RT_HTC_X4_t2 RT_HFF_DROP
+#define RT_HTC_RS_t4 "144"
+#define RT_HTC_TILE_t4 "9216"
+#define RT_HTC_KB_t4 "2304"
+#define RT_HTC_CM1_t4 "7"
+#define RT_HTC_LGC_t4 "3"
+#define RT_HTC_RST2_t4 "32"
+#define RT_HTC_HALF_t4 "64"
+#define RT_HTC_X4_t4 RT_HFF_KEEP
+/* A thread's cp.async row steps: (rows ahead of its first row, shared offset), 2 (t2) or 4 (t4) of them. */
+#define RT_HTC_ROWS_t2(P) P("0", "0") P("32", "2560")
+#define RT_HTC_ROWS_t4(P) P("0", "0") P("16", "2304") P("32", "4608") P("48", "6912")
+
+#define RT_HTC_REGS \
+    "  .reg .b32 %qa<32>; .reg .b32 %kb<8>; .reg .f32 %sc<8>; .reg .f32 %dw<8>; .reg .b32 %wa<4>; .reg .b32 %wb<4>;\n" \
+    "  .reg .f32 %oa<32>; .reg .f32 %ob<32>; .reg .b32 %tc<72>; .reg .b64 %tl<8>; .reg .pred %tp<16>;\n" \
+    "  .reg .pred %te<16>; .reg .f32 %tf<24>;\n"
+
+#define RT_HTC_HEAD(NAME, MINB) \
+    ".visible .entry " NAME "(\n" RT_HFF_PARAMS ") .maxntid 128, 1, 1 .minnctapersm " MINB " {\n" RT_HFF_REGS RT_HTC_REGS \
+    RT_HFF_SEQ
+
+/* Thread geometry: %tc0 warp, %tc1 lane, %tc2 g = lane / 4, %tc3 t = lane % 4, %tc4 shared base; ldmatrix lane
+ * offsets %tc5 (A: row 16w + lane % 16, column chunk lane / 16), %tc6 (non-transposed B: row lane % 8 + 8 (lane / 16),
+ * chunk (lane / 8) % 2), %tc7 (transposed B: row lane % 8 + 8 ((lane / 8) % 2), chunk lane / 16). cp.async: %tc8 chunk
+ * c = tid % (DP / 8), %tc9 row = tid / (DP / 8), %tp1 = 8c < D, %tc11 its shared offset, %tl1 the 2-row-step global
+ * stride, %tl2 = (hD + 8c) * 2. */
+#define RT_HTC_GEOM(V) \
+    "  shr.u32 %tc0, %r12, 5; and.b32 %tc1, %r12, 31; shr.u32 %tc2, %tc1, 2; and.b32 %tc3, %tc1, 3; mov.u32 %tc4, smem_htc;\n" \
+    "  shl.b32 %tc5, %tc0, 4; and.b32 %tc10, %tc1, 15; add.u32 %tc5, %tc5, %tc10; mul.lo.u32 %tc5, %tc5, " RT_HTC_C(V, RS) ";\n" \
+    "  shr.u32 %tc10, %tc1, 4; shl.b32 %tc10, %tc10, 4; add.u32 %tc5, %tc5, %tc10;\n" \
+    "  and.b32 %tc6, %tc1, 7; shr.u32 %tc10, %tc1, 4; shl.b32 %tc10, %tc10, 3; add.u32 %tc6, %tc6, %tc10;\n" \
+    "  mul.lo.u32 %tc6, %tc6, " RT_HTC_C(V, RS) "; shr.u32 %tc10, %tc1, 3; and.b32 %tc10, %tc10, 1; shl.b32 %tc10, %tc10, 4;\n" \
+    "  add.u32 %tc6, %tc6, %tc10;\n" \
+    "  and.b32 %tc7, %tc1, 7; shr.u32 %tc10, %tc1, 3; and.b32 %tc10, %tc10, 1; shl.b32 %tc10, %tc10, 3; add.u32 %tc7, %tc7, %tc10;\n" \
+    "  mul.lo.u32 %tc7, %tc7, " RT_HTC_C(V, RS) "; shr.u32 %tc10, %tc1, 4; shl.b32 %tc10, %tc10, 4; add.u32 %tc7, %tc7, %tc10;\n" \
+    "  and.b32 %tc8, %r12, " RT_HTC_C(V, CM1) "; shr.u32 %tc9, %r12, " RT_HTC_C(V, LGC) "; shl.b32 %tc10, %tc8, 3;\n" \
+    "  setp.lt.s32 %tp1, %tc10, %r1; mul.lo.u32 %tc11, %tc9, " RT_HTC_C(V, RS) "; shl.b32 %tc12, %tc8, 4; add.u32 %tc11, %tc11, %tc12;\n" \
+    "  mul.wide.s32 %tl1, %r18, " RT_HTC_C(V, RST2) "; cvt.u64.u32 %tl2, %tc10; add.s64 %tl2, %tl2, %rd14; shl.b64 %tl2, %tl2, 1;\n"
+
+/* One cp.async of a thread's row step (rows ahead RI of its first row, shared offset SO): 16 bytes, or a zero fill
+ * past L / D (then the source is the tensor base, never read). */
+#define RT_HTC_CPA(RI, SO) \
+    "  setp.gt.s32 %tp2, %tc15, " RI "; and.pred %tp2, %tp2, %tp1; selp.u32 %tc17, 16, 0, %tp2; selp.b64 %tl4, %tl3, %tl0, %tp2;\n" \
+    "  cp.async.cg.shared.global [%tc16+" SO "], [%tl4], 16, %tc17; add.s64 %tl3, %tl3, %tl1;\n"
+
+/* Issues the cp.async loads of sequence rows [R0, R0 + 64) of the tensor at SRC into the tile at DST. */
+#define RT_HTC_LDT(V, R0, SRC, DST) \
+    "  mov.u64 %tl0, " SRC "; add.s32 %tc13, " R0 ", %tc9; add.s32 %tc14, %r16, %tc13; mul.wide.s32 %tl3, %tc14, %r18;\n" \
+    "  shl.b64 %tl3, %tl3, 1; add.s64 %tl3, %tl3, %tl2; add.s64 %tl3, %tl3, %tl0; sub.s32 %tc15, %r17, %tc13;\n" \
+    "  add.u32 %tc16, " DST ", %tc11;\n" RT_HTC_C(V, ROWS)(RT_HTC_CPA)
+
+/* ldmatrix A fragments of the warp's 16 rows of the tile at BASE (+ %tc5) into %qa R.. (4 registers per 16 columns). */
+#define RT_HTC_LDA1(R0, R1, R2, R3, OFF) \
+    "  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%qa" R0 ", %qa" R1 ", %qa" R2 ", %qa" R3 "}, [%tc10+" OFF "];\n"
+#define RT_HTC_LDA(V, BASE, R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15) \
+    "  add.u32 %tc10, " BASE ", %tc5;\n" RT_HTC_LDA1(R0, R1, R2, R3, "0") RT_HTC_LDA1(R4, R5, R6, R7, "32") \
+    RT_HTC_C(V, X4)(RT_HTC_LDA1(R8, R9, R10, R11, "64") RT_HTC_LDA1(R12, R13, R14, R15, "96"))
+#define RT_HTC_LDA_LO(V, BASE) RT_HTC_LDA(V, BASE, "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", \
+                                           "12", "13", "14", "15")
+#define RT_HTC_LDA_HI(V, BASE) RT_HTC_LDA(V, BASE, "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", \
+                                           "27", "28", "29", "30", "31")
+
+/* One m16n8k16 bf16 MMA: D (= C) += A B. */
+#define RT_HTC_MMA(D0, D1, D2, D3, A0, A1, A2, A3, B0, B1) \
+    "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {" D0 ", " D1 ", " D2 ", " D3 "}, {" A0 ", " A1 ", " A2 ", " A3 "}, " \
+    "{" B0 ", " B1 "}, {" D0 ", " D1 ", " D2 ", " D3 "};\n"
+
+/* One 16-column step of a two-n-tile product ACC0..7 += A(%qa R..R+3) B, B from the non-transposed tile rows at
+ * [%tc10 + OFF] (ldmatrix x4: n-tile 0 b0, b1, n-tile 1 b0, b1). */
+#define RT_HTC_MS1(ACC, R0, R1, R2, R3, OFF) \
+    "  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%kb0, %kb1, %kb2, %kb3}, [%tc10+" OFF "];\n" \
+    RT_HTC_MMA(ACC "0", ACC "1", ACC "2", ACC "3", "%qa" R0, "%qa" R1, "%qa" R2, "%qa" R3, "%kb0", "%kb1") \
+    RT_HTC_MMA(ACC "4", ACC "5", ACC "6", ACC "7", "%qa" R0, "%qa" R1, "%qa" R2, "%qa" R3, "%kb2", "%kb3")
+
+/* Zeroes 8 accumulators. */
+#define RT_HTC_Z8(A) \
+    "  mov.f32 " A "0, 0f00000000; mov.f32 " A "1, 0f00000000; mov.f32 " A "2, 0f00000000; mov.f32 " A "3, 0f00000000;\n" \
+    "  mov.f32 " A "4, 0f00000000; mov.f32 " A "5, 0f00000000; mov.f32 " A "6, 0f00000000; mov.f32 " A "7, 0f00000000;\n"
+
+/* ACC0..7 = (16 rows of the A set LO / HI) x (16 rows at BASE)^T over the padded width. */
+#define RT_HTC_MMS_LO(V, ACC, BASE) \
+    RT_HTC_Z8(ACC) "  mov.u32 %tc10, " BASE ";\n" RT_HTC_MS1(ACC, "0", "1", "2", "3", "0") \
+    RT_HTC_MS1(ACC, "4", "5", "6", "7", "32") \
+    RT_HTC_C(V, X4)(RT_HTC_MS1(ACC, "8", "9", "10", "11", "64") RT_HTC_MS1(ACC, "12", "13", "14", "15", "96"))
+#define RT_HTC_MMS_HI(V, ACC, BASE) \
+    RT_HTC_Z8(ACC) "  mov.u32 %tc10, " BASE ";\n" RT_HTC_MS1(ACC, "16", "17", "18", "19", "0") \
+    RT_HTC_MS1(ACC, "20", "21", "22", "23", "32") \
+    RT_HTC_C(V, X4)(RT_HTC_MS1(ACC, "24", "25", "26", "27", "64") RT_HTC_MS1(ACC, "28", "29", "30", "31", "96"))
+
+/* ACC (n-tiles 2p, 2p + 1 at ACC 8p .. 8p + 7) += A(W .. W3 packed) B, B from the transposed tile at [%tc10 + 32p]. */
+#define RT_HTC_MP1(ACC, A, I0, I1, I2, I3, I4, I5, I6, I7, OFF) \
+    "  ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%kb4, %kb5, %kb6, %kb7}, [%tc10+" OFF "];\n" \
+    RT_HTC_MMA(ACC I0, ACC I1, ACC I2, ACC I3, A "0", A "1", A "2", A "3", "%kb4", "%kb5") \
+    RT_HTC_MMA(ACC I4, ACC I5, ACC I6, ACC I7, A "0", A "1", A "2", A "3", "%kb6", "%kb7")
+#define RT_HTC_MMP(V, ACC, A, BASE) \
+    "  mov.u32 %tc10, " BASE ";\n" \
+    RT_HTC_MP1(ACC, A, "0", "1", "2", "3", "4", "5", "6", "7", "0") \
+    RT_HTC_MP1(ACC, A, "8", "9", "10", "11", "12", "13", "14", "15", "32") \
+    RT_HTC_C(V, X4)(RT_HTC_MP1(ACC, A, "16", "17", "18", "19", "20", "21", "22", "23", "64") \
+                    RT_HTC_MP1(ACC, A, "24", "25", "26", "27", "28", "29", "30", "31", "96"))
+
+/* Packs the 8 f32 of a two-n-tile accumulator into the m16k16 bf16 A fragment A0..A3 (cvt.rn: round to nearest even). */
+#define RT_HTC_PACK(A, S) \
+    "  cvt.rn.bf16x2.f32 " A "0, " S "1, " S "0; cvt.rn.bf16x2.f32 " A "1, " S "3, " S "2;\n" \
+    "  cvt.rn.bf16x2.f32 " A "2, " S "5, " S "4; cvt.rn.bf16x2.f32 " A "3, " S "7, " S "6;\n"
+
+/* Zeroes the 4 * DP / 8 accumulators of an output fragment set. */
+#define RT_HTC_Z4(A, I0, I1, I2, I3) \
+    "  mov.f32 " A I0 ", 0f00000000; mov.f32 " A I1 ", 0f00000000; mov.f32 " A I2 ", 0f00000000; mov.f32 " A I3 ", 0f00000000;\n"
+#define RT_HTC_ZACC(V, A) \
+    RT_HTC_Z4(A, "0", "1", "2", "3") RT_HTC_Z4(A, "4", "5", "6", "7") RT_HTC_Z4(A, "8", "9", "10", "11") \
+    RT_HTC_Z4(A, "12", "13", "14", "15") \
+    RT_HTC_C(V, X4)(RT_HTC_Z4(A, "16", "17", "18", "19") RT_HTC_Z4(A, "20", "21", "22", "23") \
+                    RT_HTC_Z4(A, "24", "25", "26", "27") RT_HTC_Z4(A, "28", "29", "30", "31"))
+
+/* Elementwise epilogues. Element I = 0..7 of a two-n-tile block: row g + 8 (I / 2 % 2), column 2t + I % 2 + 8 (I / 4).
+ * Thread values per 16-column step: %tc20 rows left past the thread's first row, %tc21 columns left past its first
+ * column, %tc22 the causal distance, %tl5 the rel-bias pointer of the thread's first element. XE keeps the
+ * bounds / causal tests (edge blocks), XR the rel-bias add. Phase 1 sets %te I (valid) and prefetches the bias. */
+#define RT_HTC_P1(I, KOE, T, BO, RO, CMP, XE, XR) \
+    XE("  setp.gt.s32 %te" I ", %tc20, " RO "; setp.gt.s32 %te15, %tc21, " KOE "; and.pred %te" I ", %te" I ", %te15;\n" \
+       "  setp." CMP ".s32 %te15, %tc22, " T "; or.pred %te15, %te15, %p38; and.pred %te" I ", %te" I ", %te15;\n") \
+    XR(XE("  mov.f32 %tf" I ", 0f00000000; @%te" I " ld.global.nc.f32 %tf" I ", [%tl5" BO "];\n") \
+       RT_HFF_NOT(XE)("  ld.global.nc.f32 %tf" I ", [%tl5" BO "];\n"))
+
+/* Phase 1 with rows = queries (forward, dQ): causal when %tc22 = row - column >= T, bias at -4 T. */
+#define RT_HTC_P1Q(XE, XR) \
+    RT_HTC_P1("0", "0", "0", "+0", "0", "ge", XE, XR) RT_HTC_P1("1", "1", "1", "+-4", "0", "ge", XE, XR) \
+    RT_HTC_P1("2", "0", "-8", "+32", "8", "ge", XE, XR) RT_HTC_P1("3", "1", "-7", "+28", "8", "ge", XE, XR) \
+    RT_HTC_P1("4", "8", "8", "+-32", "0", "ge", XE, XR) RT_HTC_P1("5", "9", "9", "+-36", "0", "ge", XE, XR) \
+    RT_HTC_P1("6", "8", "0", "+0", "8", "ge", XE, XR) RT_HTC_P1("7", "9", "1", "+-4", "8", "ge", XE, XR)
+
+/* Phase 1 with rows = keys (dK / dV): causal when %tc22 = key - query <= T, bias at +4 T. */
+#define RT_HTC_P1K(XE, XR) \
+    RT_HTC_P1("0", "0", "0", "+0", "0", "le", XE, XR) RT_HTC_P1("1", "1", "1", "+4", "0", "le", XE, XR) \
+    RT_HTC_P1("2", "0", "-8", "+-32", "8", "le", XE, XR) RT_HTC_P1("3", "1", "-7", "+-28", "8", "le", XE, XR) \
+    RT_HTC_P1("4", "8", "8", "+32", "0", "le", XE, XR) RT_HTC_P1("5", "9", "9", "+36", "0", "le", XE, XR) \
+    RT_HTC_P1("6", "8", "0", "+0", "8", "le", XE, XR) RT_HTC_P1("7", "9", "1", "+4", "8", "le", XE, XR)
+
+/* s = scale * acc (+ bias) into %f24. */
+#define RT_HTC_SV(I, XR) "  mul.rn.f32 %f24, %sc" I ", %f0;\n" XR("  add.rn.f32 %f24, %f24, %tf" I ";\n")
+
+/* Forward element: W = SiLU(s) * norm in %sc I (0 when masked; bf16 rounding happens in RT_HTC_PACK). */
+#define RT_HTC_F2(I, XE, XR) \
+    RT_HTC_SV(I, XR) RT_HFF_SILU("%f24", "%f26") "  mul.rn.f32 %sc" I ", %f26, %f1;\n" \
+    XE("  selp.f32 %sc" I ", %sc" I ", 0f00000000, %te" I ";\n")
+
+/* dQ-pass element: dS_raw = dW * norm * SiLU'(s), dS = dS_raw * scale into %dw I (both 0 when masked); XR stages
+ * dS_raw at [%tc57 + SO] for the diagonal sums. */
+#define RT_HTC_Q2(I, SO, XE, XR) \
+    RT_HTC_SV(I, XR) RT_HFF_SILUD("%f24", "%f28") \
+    "  mul.rn.f32 %f29, %dw" I ", %f1; mul.rn.f32 %f29, %f29, %f28; mul.rn.f32 %dw" I ", %f29, %f0;\n" \
+    XE("  selp.f32 %dw" I ", %dw" I ", 0f00000000, %te" I "; selp.f32 %f29, %f29, 0f00000000, %te" I ";\n") \
+    XR("  st.shared.f32 [%tc57+" SO "], %f29;\n")
+
+/* dK / dV-pass element: W^T = SiLU(s) * norm into %sc I and dS^T = dW * norm * SiLU'(s) * scale into %dw I. */
+#define RT_HTC_K2(I, XE, XR) \
+    RT_HTC_SV(I, XR) RT_HFF_SILU2("%f24", "%f26", "%f28") "  mul.rn.f32 %sc" I ", %f26, %f1;\n" \
+    "  mul.rn.f32 %f29, %dw" I ", %f1; mul.rn.f32 %f29, %f29, %f28; mul.rn.f32 %dw" I ", %f29, %f0;\n" \
+    XE("  selp.f32 %sc" I ", %sc" I ", 0f00000000, %te" I "; selp.f32 %dw" I ", %dw" I ", 0f00000000, %te" I ";\n")
+
+/* Mode bodies (label LBL, exit XL) for RT_HTC_DISP. */
+#define RT_HTC_FEM(LBL, XL, XE, XR) \
+    LBL ":\n" RT_HTC_P1Q(XE, XR) RT_HTC_F2("0", XE, XR) RT_HTC_F2("1", XE, XR) RT_HTC_F2("2", XE, XR) \
+    RT_HTC_F2("3", XE, XR) RT_HTC_F2("4", XE, XR) RT_HTC_F2("5", XE, XR) RT_HTC_F2("6", XE, XR) RT_HTC_F2("7", XE, XR) \
+    "  bra " XL ";\n"
+#define RT_HTC_QEM(LBL, XL, XE, XR) \
+    LBL ":\n" RT_HTC_P1Q(XE, XR) RT_HTC_Q2("0", "0", XE, XR) RT_HTC_Q2("1", "4", XE, XR) RT_HTC_Q2("2", "2176", XE, XR) \
+    RT_HTC_Q2("3", "2180", XE, XR) RT_HTC_Q2("4", "32", XE, XR) RT_HTC_Q2("5", "36", XE, XR) \
+    RT_HTC_Q2("6", "2208", XE, XR) RT_HTC_Q2("7", "2212", XE, XR) "  bra " XL ";\n"
+#define RT_HTC_KEM(LBL, XL, XE, XR) \
+    LBL ":\n" RT_HTC_P1K(XE, XR) RT_HTC_K2("0", XE, XR) RT_HTC_K2("1", XE, XR) RT_HTC_K2("2", XE, XR) \
+    RT_HTC_K2("3", XE, XR) RT_HTC_K2("4", XE, XR) RT_HTC_K2("5", XE, XR) RT_HTC_K2("6", XE, XR) RT_HTC_K2("7", XE, XR) \
+    "  bra " XL ";\n"
+
+/* Mode dispatch: interior blocks (%tp7: no bounds or causal test) or edge blocks, each with or without a rel bias. */
+#define RT_HTC_DISP(P, MAC) \
+    "  @!%tp7 bra " P "E;\n  @%p5 bra " P "IR;\n" \
+    MAC(P "IN", P "X", RT_HFF_DROP, RT_HFF_DROP) MAC(P "IR", P "X", RT_HFF_DROP, RT_HFF_KEEP) \
+    P "E:\n  @%p5 bra " P "ER;\n" \
+    MAC(P "EN", P "X", RT_HFF_KEEP, RT_HFF_DROP) MAC(P "ER", P "X", RT_HFF_KEEP, RT_HFF_KEEP) \
+    P "X:\n"
+
+/* Non-finite check of the 16 staged rows at BB (a warp's diagonal block): FLAG = some bf16 has an all-ones exponent
+ * (NaN / Inf). Lane l reads half (l % 2) of row l / 2. */
+#define RT_HTC_NFW(R) \
+    "  and.b32 %tc31, " R ", 0x7f80; setp.eq.u32 %tp11, %tc31, 0x7f80; or.pred %tp10, %tp10, %tp11;\n" \
+    "  and.b32 %tc31, " R ", 0x7f800000; setp.eq.u32 %tp11, %tc31, 0x7f800000; or.pred %tp10, %tp10, %tp11;\n"
+#define RT_HTC_NFL(OFF) \
+    "  ld.shared.v4.b32 {%tc32, %tc33, %tc34, %tc35}, [%tc30+" OFF "];\n" \
+    RT_HTC_NFW("%tc32") RT_HTC_NFW("%tc33") RT_HTC_NFW("%tc34") RT_HTC_NFW("%tc35")
+#define RT_HTC_NF(V, BB, FLAG) \
+    "  shr.u32 %tc30, %tc1, 1; mul.lo.u32 %tc30, %tc30, " RT_HTC_C(V, RS) "; and.b32 %tc31, %tc1, 1;\n" \
+    "  mul.lo.u32 %tc31, %tc31, " RT_HTC_C(V, HALF) "; add.u32 %tc30, %tc30, %tc31; add.u32 %tc30, %tc30, " BB ";\n" \
+    "  mov.pred %tp10, 0;\n" RT_HTC_NFL("0") RT_HTC_NFL("16") RT_HTC_C(V, X4)(RT_HTC_NFL("32") RT_HTC_NFL("48")) \
+    "  vote.sync.any.pred " FLAG ", %tp10, 0xffffffff;\n"
+
+/* Scalar path of a diagonal block: ACC += A B over the 16 columns k of A (packed bf16 fragments A0..A3), B row k at
+ * BROW + k RS, skipping the masked pairs (CMP "le": k <= row, forward and dQ; "ge": k >= row, dK / dV). Element A[r][k]
+ * comes from lane 4 (r % 8) + (k % 8) / 2 of fragment A0 / A1 (k < 8) or A2 / A3. */
+#define RT_HTC_DS1(ACC, I0, I1, I2, I3, OFF) \
+    "  ld.shared.b32 %tc51, [%tc49+" OFF "]; shl.b32 %tc52, %tc51, 16; mov.b32 %tf22, %tc52;\n" \
+    "  and.b32 %tc52, %tc51, 0xffff0000; mov.b32 %tf23, %tc52;\n" \
+    "  @%tp13 fma.rn.f32 " ACC I0 ", %tf20, %tf22, " ACC I0 "; @%tp13 fma.rn.f32 " ACC I1 ", %tf20, %tf23, " ACC I1 ";\n" \
+    "  @%tp14 fma.rn.f32 " ACC I2 ", %tf21, %tf22, " ACC I2 "; @%tp14 fma.rn.f32 " ACC I3 ", %tf21, %tf23, " ACC I3 ";\n"
+#define RT_HTC_DSC(V, P, ACC, A, BROW, CMP) \
+    "  mov.u32 %tc40, 0;\n" \
+    P "_L:\n" \
+    "  setp.ge.u32 %tp12, %tc40, 16; @%tp12 bra " P "_E;\n" \
+    "  and.b32 %tc41, %tc40, 7; shr.u32 %tc41, %tc41, 1; shl.b32 %tc42, %tc2, 2; add.u32 %tc41, %tc41, %tc42;\n" \
+    "  shfl.sync.idx.b32 %tc43, " A "0, %tc41, 31, 0xffffffff; shfl.sync.idx.b32 %tc44, " A "2, %tc41, 31, 0xffffffff;\n" \
+    "  shfl.sync.idx.b32 %tc45, " A "1, %tc41, 31, 0xffffffff; shfl.sync.idx.b32 %tc46, " A "3, %tc41, 31, 0xffffffff;\n" \
+    "  setp.ge.u32 %tp12, %tc40, 8; selp.b32 %tc43, %tc44, %tc43, %tp12; selp.b32 %tc45, %tc46, %tc45, %tp12;\n" \
+    "  and.b32 %tc47, %tc40, 1; setp.ne.u32 %tp12, %tc47, 0;\n" \
+    "  shl.b32 %tc44, %tc43, 16; and.b32 %tc46, %tc43, 0xffff0000; selp.b32 %tc43, %tc46, %tc44, %tp12; mov.b32 %tf20, %tc43;\n" \
+    "  shl.b32 %tc44, %tc45, 16; and.b32 %tc46, %tc45, 0xffff0000; selp.b32 %tc45, %tc46, %tc44, %tp12; mov.b32 %tf21, %tc45;\n" \
+    "  add.u32 %tc48, %tc2, 8; setp." CMP ".u32 %tp13, %tc40, %tc2; setp." CMP ".u32 %tp14, %tc40, %tc48;\n" \
+    "  mad.lo.u32 %tc49, %tc40, " RT_HTC_C(V, RS) ", " BROW "; shl.b32 %tc50, %tc3, 2; add.u32 %tc49, %tc49, %tc50;\n" \
+    RT_HTC_DS1(ACC, "0", "1", "2", "3", "0") RT_HTC_DS1(ACC, "4", "5", "6", "7", "16") \
+    RT_HTC_DS1(ACC, "8", "9", "10", "11", "32") RT_HTC_DS1(ACC, "12", "13", "14", "15", "48") \
+    RT_HTC_C(V, X4)(RT_HTC_DS1(ACC, "16", "17", "18", "19", "64") RT_HTC_DS1(ACC, "20", "21", "22", "23", "80") \
+                    RT_HTC_DS1(ACC, "24", "25", "26", "27", "96") RT_HTC_DS1(ACC, "28", "29", "30", "31", "112")) \
+    "  add.u32 %tc40, %tc40, 1; bra " P "_L;\n" \
+    P "_E:\n"
+
+/* Output rows of the thread (sequence row %tc53 and %tc53 + 8, %tc20 rows left): %tl6 / %tl7 point at their column 2t
+ * in BASE (element size 1 << LG), %tp12 / %tp13 = row in range. */
+#define RT_HTC_SROW(BASE, LG) \
+    "  add.s32 %tc39, %r16, %tc53; mul.wide.s32 %tl6, %tc39, %r18; add.s64 %tl6, %tl6, %rd14; shl.b32 %tc39, %tc3, 1;\n" \
+    "  cvt.u64.u32 %tl7, %tc39; add.s64 %tl6, %tl6, %tl7; shl.b64 %tl6, %tl6, " LG "; add.s64 %tl6, %tl6, " BASE ";\n" \
+    "  mul.wide.s32 %tl7, %r18, 8; shl.b64 %tl7, %tl7, " LG "; add.s64 %tl7, %tl7, %tl6;\n" \
+    "  setp.gt.s32 %tp12, %tc20, 0; setp.gt.s32 %tp13, %tc20, 8;\n"
+/* f32 (SF1) / bf16 (SB1) stores of n-tile n (columns 8n + 2t, + 1 < D, N8 = 8n, OFF its byte offset). */
+#define RT_HTC_SF1(ACC, I0, I1, I2, I3, N8, OFF) \
+    "  setp.gt.s32 %tp14, %r1, " N8 "; and.pred %tp15, %tp12, %tp14; and.pred %tp14, %tp13, %tp14;\n" \
+    "  @%tp15 st.global.v2.f32 [%tl6+" OFF "], {" ACC I0 ", " ACC I1 "};\n" \
+    "  @%tp14 st.global.v2.f32 [%tl7+" OFF "], {" ACC I2 ", " ACC I3 "};\n"
+#define RT_HTC_SB1(ACC, I0, I1, I2, I3, N8, OFF) \
+    "  setp.gt.s32 %tp14, %r1, " N8 "; and.pred %tp15, %tp12, %tp14; and.pred %tp14, %tp13, %tp14;\n" \
+    "  cvt.rn.bf16x2.f32 %tc40, " ACC I1 ", " ACC I0 "; cvt.rn.bf16x2.f32 %tc41, " ACC I3 ", " ACC I2 ";\n" \
+    "  @%tp15 st.global.b32 [%tl6+" OFF "], %tc40; @%tp14 st.global.b32 [%tl7+" OFF "], %tc41;\n"
+#define RT_HTC_STF(V, BASE, ACC) \
+    RT_HTC_SROW(BASE, "2") RT_HTC_SF1(ACC, "0", "1", "2", "3", "0", "0") RT_HTC_SF1(ACC, "4", "5", "6", "7", "8", "32") \
+    RT_HTC_SF1(ACC, "8", "9", "10", "11", "16", "64") RT_HTC_SF1(ACC, "12", "13", "14", "15", "24", "96") \
+    RT_HTC_C(V, X4)(RT_HTC_SF1(ACC, "16", "17", "18", "19", "32", "128") RT_HTC_SF1(ACC, "20", "21", "22", "23", "40", "160") \
+                    RT_HTC_SF1(ACC, "24", "25", "26", "27", "48", "192") RT_HTC_SF1(ACC, "28", "29", "30", "31", "56", "224"))
+#define RT_HTC_STB(V, BASE, ACC) \
+    RT_HTC_SROW(BASE, "1") RT_HTC_SB1(ACC, "0", "1", "2", "3", "0", "0") RT_HTC_SB1(ACC, "4", "5", "6", "7", "8", "16") \
+    RT_HTC_SB1(ACC, "8", "9", "10", "11", "16", "32") RT_HTC_SB1(ACC, "12", "13", "14", "15", "24", "48") \
+    RT_HTC_C(V, X4)(RT_HTC_SB1(ACC, "16", "17", "18", "19", "32", "64") RT_HTC_SB1(ACC, "20", "21", "22", "23", "40", "80") \
+                    RT_HTC_SB1(ACC, "24", "25", "26", "27", "48", "96") RT_HTC_SB1(ACC, "28", "29", "30", "31", "56", "112"))
+
+/* Per 16-column step %tc25 with rows = queries (rows start %tc37, thread row %tc53, thread column base %tc54 =
+ * k0 + 2t): %tc55 = 16 kk, %tc21 columns left, %tc22 = row - column, %tl5 rel-bias pointer, %tc58 = kk * 16 RS;
+ * %tp7 = interior block (all 16 rows < L, all 16 keys < L and, for causal, below the diagonal). */
+#define RT_HTC_KKQ(V) \
+    "  shl.b32 %tc55, %tc25, 4; add.s32 %tc56, %tc54, %tc55; sub.s32 %tc21, %r17, %tc56; sub.s32 %tc22, %tc53, %tc56;\n" \
+    "  add.s32 %tc57, %tc22, %r2; sub.s32 %tc57, %tc57, 1; mul.wide.s32 %tl5, %tc57, 4; add.s64 %tl5, %tl5, %rd15;\n" \
+    "  mul.lo.u32 %tc58, %tc25, " RT_HTC_C(V, KB) ";\n" \
+    "  add.s32 %tc61, %tc37, 16; setp.le.s32 %tp7, %tc61, %r17; add.s32 %tc61, %r32, %tc55; add.s32 %tc62, %tc61, 16;\n" \
+    "  setp.le.s32 %tp8, %tc62, %r17; and.pred %tp7, %tp7, %tp8; add.s32 %tc62, %tc61, 15; setp.le.s32 %tp8, %tc62, %tc37;\n" \
+    "  or.pred %tp8, %tp8, %p38; and.pred %tp7, %tp7, %tp8;\n"
+
+/* Same with rows = keys (rows start %tc37 = k0 + 16w, thread key %tc53, thread query base %tc54 = q0 + 2t):
+ * %tc22 = key - query, %tl5 = bias + 4 (max_S - 1 - %tc22); interior when the 16 queries are at or past the
+ * warp's last key. */
+#define RT_HTC_KKK(V) \
+    "  shl.b32 %tc55, %tc25, 4; add.s32 %tc56, %tc54, %tc55; sub.s32 %tc21, %r17, %tc56; sub.s32 %tc22, %tc53, %tc56;\n" \
+    "  sub.s32 %tc57, %r2, %tc22; sub.s32 %tc57, %tc57, 1; mul.wide.s32 %tl5, %tc57, 4; add.s64 %tl5, %tl5, %rd15;\n" \
+    "  mul.lo.u32 %tc58, %tc25, " RT_HTC_C(V, KB) ";\n" \
+    "  add.s32 %tc61, %tc37, 16; setp.le.s32 %tp7, %tc61, %r17; add.s32 %tc61, %r30, %tc55; add.s32 %tc62, %tc61, 16;\n" \
+    "  setp.le.s32 %tp8, %tc62, %r17; and.pred %tp7, %tp7, %tp8; add.s32 %tc62, %tc37, 15; setp.ge.s32 %tp8, %tc61, %tc62;\n" \
+    "  or.pred %tp8, %tp8, %p38; and.pred %tp7, %tp7, %tp8;\n"
+
+/* 1. alien_hstu_tc_fwd_tN. Shared: Q at 0, K / V double buffers at TILE .. 5 TILE (%tc64 / %tc65 current,
+ *    %tc66 / %tc67 next). One warp's work on the current key tile k0 = %r32: nks 16-key steps (keys < L; for the
+ *    diagonal tile only the steps at or below the warp's rows). */
+#define RT_HTC_FWD_TILE(V) \
+    "  setp.ge.s32 %tp4, %tc37, %r17; @%tp4 bra FT_KN;\n" \
+    "  sub.s32 %tc38, %r17, %r32; min.s32 %tc38, %tc38, 64; add.s32 %tc38, %tc38, 15; shr.s32 %tc38, %tc38, 4;\n" \
+    "  setp.eq.s32 %tp5, %r32, %r30; and.pred %tp5, %tp5, %p3; add.u32 %tc39, %tc0, 1; @%tp5 min.s32 %tc38, %tc38, %tc39;\n" \
+    "  mov.pred %tp6, 0; @!%tp5 bra FT_NF;\n" \
+    "  mul.lo.u32 %tc39, %tc0, " RT_HTC_C(V, KB) "; add.u32 %tc39, %tc39, %tc65;\n" RT_HTC_NF(V, "%tc39", "%tp6") \
+    "FT_NF:\n" \
+    "  shl.b32 %tc54, %tc3, 1; add.s32 %tc54, %tc54, %r32; mov.u32 %tc25, 0;\n" \
+    "FT_KK:\n" \
+    "  .pragma \"nounroll\";\n" \
+    "  setp.ge.s32 %tp4, %tc25, %tc38; @%tp4 bra FT_KN;\n" \
+    RT_HTC_KKQ(V) \
+    "  add.u32 %tc59, %tc64, %tc6; add.u32 %tc59, %tc59, %tc58;\n" RT_HTC_MMS_LO(V, "%sc", "%tc59") \
+    RT_HTC_DISP("FTE", RT_HTC_FEM) RT_HTC_PACK("%wa", "%sc") \
+    "  setp.eq.u32 %tp9, %tc25, %tc0; and.pred %tp9, %tp9, %tp6; @!%tp9 bra FT_MM;\n" \
+    "  add.u32 %tc39, %tc65, %tc58;\n" RT_HTC_DSC(V, "FTD", "%oa", "%wa", "%tc39", "le") \
+    "  bra FT_KX;\n" \
+    "FT_MM:\n" \
+    "  add.u32 %tc60, %tc65, %tc7; add.u32 %tc60, %tc60, %tc58;\n" RT_HTC_MMP(V, "%oa", "%wa", "%tc60") \
+    "FT_KX:\n" \
+    "  add.s32 %tc25, %tc25, 1; bra FT_KK;\n"
+
+#define RT_HTC_FWD(NAME, V) \
+    RT_HTC_HEAD(NAME, "4") \
+    "  @%p7 bra FT_END;\n" \
+    RT_HFF_NORM_BIAS RT_HTC_GEOM(V) \
+    "  add.u32 %tc26, %tc4, " RT_HTC_C(V, TILE) "; add.u32 %tc27, %tc26, " RT_HTC_C(V, TILE) ";\n" \
+    "  add.u32 %tc28, %tc27, " RT_HTC_C(V, TILE) "; add.u32 %tc29, %tc28, " RT_HTC_C(V, TILE) ";\n" \
+    "  mov.u32 %r30, %ctaid.x; shl.b32 %r30, %r30, 6; mov.u32 %r34, %nctaid.x; shl.b32 %r34, %r34, 6;\n" \
+    "FT_QT:\n" \
+    "  setp.ge.s32 %p8, %r30, %r17; @%p8 bra FT_END;\n" \
+    "  bar.sync 0;\n" \
+    "  add.s32 %r33, %r30, 64; min.s32 %r33, %r33, %r17; selp.b32 %r33, %r33, %r17, %p3; mov.u32 %r32, 0;\n" \
+    RT_HTC_LDT(V, "%r30", "%rd0", "%tc4") RT_HTC_LDT(V, "%r32", "%rd1", "%tc26") RT_HTC_LDT(V, "%r32", "%rd2", "%tc27") \
+    "  cp.async.commit_group;\n" \
+    RT_HTC_ZACC(V, "%oa") \
+    "  mov.u32 %tc64, %tc26; mov.u32 %tc65, %tc27; mov.u32 %tc66, %tc28; mov.u32 %tc67, %tc29;\n" \
+    "  shl.b32 %tc37, %tc0, 4; add.s32 %tc37, %tc37, %r30; add.s32 %tc53, %tc37, %tc2; sub.s32 %tc20, %r17, %tc53;\n" \
+    "FT_KT:\n" \
+    "  setp.ge.s32 %p8, %r32, %r33; @%p8 bra FT_ST;\n" \
+    "  add.s32 %tc36, %r32, 64; setp.lt.s32 %tp3, %tc36, %r33; @!%tp3 bra FT_W0;\n" \
+    RT_HTC_LDT(V, "%tc36", "%rd1", "%tc66") RT_HTC_LDT(V, "%tc36", "%rd2", "%tc67") \
+    "  cp.async.commit_group; cp.async.wait_group 1; bra FT_W1;\n" \
+    "FT_W0:\n" \
+    "  cp.async.wait_group 0;\n" \
+    "FT_W1:\n" \
+    "  bar.sync 0;\n" \
+    "  setp.ne.s32 %tp4, %r32, 0; @%tp4 bra FT_QD;\n" RT_HTC_LDA_LO(V, "%tc4") \
+    "FT_QD:\n" \
+    RT_HTC_FWD_TILE(V) \
+    "FT_KN:\n" \
+    "  bar.sync 0;\n" \
+    "  mov.u32 %tc39, %tc64; mov.u32 %tc64, %tc66; mov.u32 %tc66, %tc39;\n" \
+    "  mov.u32 %tc39, %tc65; mov.u32 %tc65, %tc67; mov.u32 %tc67, %tc39;\n" \
+    "  add.s32 %r32, %r32, 64; bra FT_KT;\n" \
+    "FT_ST:\n" \
+    RT_HTC_STB(V, "%rd5", "%oa") \
+    "  add.s32 %r30, %r30, %r34; bra FT_QT;\n" \
+    "FT_END: ret;\n" \
+    "}\n\n"
+
+/* Rel-bias diagonal pass of the dQ kernel over the staged dS_raw tile (stride 68 floats): thread d < 127 sums
+ * diagonal r - c = d - 63 over its valid rows in row order (rows < L - q0, columns < L - k0, causal columns at
+ * or below the row) and adds the sum into the block's diagonal array at (q0 - k0) + (r - c) + max_S - 1. */
+#define RT_HTC_DIAG \
+    "  setp.lt.u32 %tp12, %r12, 127; sub.s32 %tc40, %r12, 63; max.s32 %tc41, %tc40, 0; add.s32 %tc42, %tc40, 64;\n" \
+    "  min.s32 %tc42, %tc42, 64; sub.s32 %tc43, %r17, %r30; min.s32 %tc42, %tc42, %tc43; sub.s32 %tc43, %r17, %r32;\n" \
+    "  add.s32 %tc43, %tc43, %tc40; min.s32 %tc42, %tc42, %tc43; sub.s32 %tc43, %r32, %r30; setp.lt.s32 %tp13, %tc40, %tc43;\n" \
+    "  and.pred %tp13, %tp13, %p3; @%tp13 mov.u32 %tc42, 0; @!%tp12 mov.u32 %tc42, 0;\n" \
+    "  mov.f32 %tf20, 0f00000000; mad.lo.u32 %tc44, %tc41, 272, %tc29; sub.s32 %tc45, %tc41, %tc40; shl.b32 %tc45, %tc45, 2;\n" \
+    "  add.u32 %tc44, %tc44, %tc45;\n" \
+    "DG_L:\n" \
+    "  .pragma \"nounroll\";\n" \
+    "  setp.ge.s32 %tp14, %tc41, %tc42; @%tp14 bra DG_E;\n" \
+    "  ld.shared.f32 %tf21, [%tc44]; add.rn.f32 %tf20, %tf20, %tf21; add.u32 %tc44, %tc44, 276; add.s32 %tc41, %tc41, 1;\n" \
+    "  bra DG_L;\n" \
+    "DG_E:\n" \
+    "  sub.s32 %tc46, %r30, %r32; add.s32 %tc46, %tc46, %tc40; add.s32 %tc46, %tc46, %r2; sub.s32 %tc46, %tc46, 1;\n" \
+    "  setp.ge.s32 %tp14, %tc46, 0; and.pred %tp14, %tp14, %tp12; setp.lt.s32 %tp15, %tc46, %r22; and.pred %tp14, %tp14, %tp15;\n" \
+    "  shl.b32 %tc46, %tc46, 2; add.u32 %tc46, %tc46, %tc68;\n" \
+    "  @%tp14 ld.shared.f32 %tf21, [%tc46]; @%tp14 add.rn.f32 %tf21, %tf21, %tf20; @%tp14 st.shared.f32 [%tc46], %tf21;\n"
+
+/* One warp's dQ work on key tile k0 = %r32 (Q at %tc4, dO at %tc26, K at %tc27, V at %tc28, staging at %tc29). */
+#define RT_HTC_DQ_TILE(V) \
+    "  setp.ge.s32 %tp4, %tc37, %r17; @%tp4 bra DT_KD;\n" \
+    "  sub.s32 %tc38, %r17, %r32; min.s32 %tc38, %tc38, 64; add.s32 %tc38, %tc38, 15; shr.s32 %tc38, %tc38, 4;\n" \
+    "  setp.eq.s32 %tp5, %r32, %r30; and.pred %tp5, %tp5, %p3; add.u32 %tc39, %tc0, 1; @%tp5 min.s32 %tc38, %tc38, %tc39;\n" \
+    "  mov.pred %tp6, 0; @!%tp5 bra DT_NF;\n" \
+    "  mul.lo.u32 %tc39, %tc0, " RT_HTC_C(V, KB) "; add.u32 %tc39, %tc39, %tc27;\n" RT_HTC_NF(V, "%tc39", "%tp6") \
+    "DT_NF:\n" \
+    "  shl.b32 %tc54, %tc3, 1; add.s32 %tc54, %tc54, %r32; mov.u32 %tc25, 0;\n" \
+    "DT_KK:\n" \
+    "  .pragma \"nounroll\";\n" \
+    "  setp.ge.s32 %tp4, %tc25, %tc38; @%tp4 bra DT_KD;\n" \
+    RT_HTC_KKQ(V) \
+    "  add.u32 %tc59, %tc27, %tc6; add.u32 %tc59, %tc59, %tc58;\n" RT_HTC_MMS_LO(V, "%sc", "%tc59") \
+    "  add.u32 %tc59, %tc28, %tc6; add.u32 %tc59, %tc59, %tc58;\n" RT_HTC_MMS_HI(V, "%dw", "%tc59") \
+    "  shl.b32 %tc57, %tc55, 2; add.u32 %tc57, %tc57, %tc23;\n" \
+    RT_HTC_DISP("DTE", RT_HTC_QEM) RT_HTC_PACK("%wa", "%dw") \
+    "  setp.eq.u32 %tp9, %tc25, %tc0; and.pred %tp9, %tp9, %tp6; @!%tp9 bra DT_MM;\n" \
+    "  add.u32 %tc39, %tc27, %tc58;\n" RT_HTC_DSC(V, "DTD", "%oa", "%wa", "%tc39", "le") \
+    "  bra DT_KX;\n" \
+    "DT_MM:\n" \
+    "  add.u32 %tc60, %tc27, %tc7; add.u32 %tc60, %tc60, %tc58;\n" RT_HTC_MMP(V, "%oa", "%wa", "%tc60") \
+    "DT_KX:\n" \
+    "  add.s32 %tc25, %tc25, 1; bra DT_KK;\n" \
+    "DT_KD:\n"
+
+/* 2. alien_hstu_tc_dq_tN: dQ (f32) and the rel-bias partial rows. Shared: Q, dO, K, V tiles, the dS_raw staging
+ *    tile (64 x 68 floats) and the diagonal array (2 max_S - 1 floats). */
+#define RT_HTC_DQ(NAME, V) \
+    RT_HTC_HEAD(NAME, "3") \
+    RT_HFF_NORM_BIAS RT_HTC_GEOM(V) \
+    "  add.u32 %tc26, %tc4, " RT_HTC_C(V, TILE) "; add.u32 %tc27, %tc26, " RT_HTC_C(V, TILE) ";\n" \
+    "  add.u32 %tc28, %tc27, " RT_HTC_C(V, TILE) "; add.u32 %tc29, %tc28, " RT_HTC_C(V, TILE) "; add.u32 %tc68, %tc29, 17408;\n" \
+    "  @!%p5 bra DT_Z1; mov.u32 %tc40, %r12;\n" \
+    "DT_Z0:\n" \
+    "  setp.ge.s32 %p8, %tc40, %r22; @%p8 bra DT_Z1; shl.b32 %tc41, %tc40, 2; add.u32 %tc41, %tc41, %tc68;\n" \
+    "  st.shared.f32 [%tc41], 0f00000000; add.u32 %tc40, %tc40, 128; bra DT_Z0;\n" \
+    "DT_Z1:\n" \
+    "  @%p7 bra DT_FL;\n" \
+    "  shl.b32 %tc23, %tc0, 4; add.u32 %tc23, %tc23, %tc2; mul.lo.u32 %tc23, %tc23, 272; shl.b32 %tc39, %tc3, 3;\n" \
+    "  add.u32 %tc23, %tc23, %tc39; add.u32 %tc23, %tc23, %tc29;\n" \
+    "  mov.u32 %r30, %ctaid.x; shl.b32 %r30, %r30, 6; mov.u32 %r34, %nctaid.x; shl.b32 %r34, %r34, 6;\n" \
+    "DT_QT:\n" \
+    "  setp.ge.s32 %p8, %r30, %r17; @%p8 bra DT_FL;\n" \
+    "  bar.sync 0;\n" \
+    "  add.s32 %r33, %r30, 64; min.s32 %r33, %r33, %r17; selp.b32 %r33, %r33, %r17, %p3; mov.u32 %r32, 0;\n" \
+    RT_HTC_LDT(V, "%r30", "%rd0", "%tc4") RT_HTC_LDT(V, "%r30", "%rd6", "%tc26") \
+    RT_HTC_LDT(V, "%r32", "%rd1", "%tc27") RT_HTC_LDT(V, "%r32", "%rd2", "%tc28") \
+    "  cp.async.commit_group; cp.async.wait_group 0; bar.sync 0;\n" \
+    RT_HTC_LDA_LO(V, "%tc4") RT_HTC_LDA_HI(V, "%tc26") RT_HTC_ZACC(V, "%oa") \
+    "  shl.b32 %tc37, %tc0, 4; add.s32 %tc37, %tc37, %r30; add.s32 %tc53, %tc37, %tc2; sub.s32 %tc20, %r17, %tc53;\n" \
+    "  bra DT_K0;\n" \
+    "DT_KT:\n" \
+    "  setp.ge.s32 %p8, %r32, %r33; @%p8 bra DT_ST;\n" \
+    "  bar.sync 0;\n" \
+    RT_HTC_LDT(V, "%r32", "%rd1", "%tc27") RT_HTC_LDT(V, "%r32", "%rd2", "%tc28") \
+    "  cp.async.commit_group; cp.async.wait_group 0; bar.sync 0;\n" \
+    "DT_K0:\n" \
+    RT_HTC_DQ_TILE(V) \
+    "  @!%p5 bra DT_KN;\n" \
+    "  bar.sync 0;\n" RT_HTC_DIAG \
+    "DT_KN:\n" \
+    "  add.s32 %r32, %r32, 64; bra DT_KT;\n" \
+    "DT_ST:\n" \
+    RT_HTC_STF(V, "%rd5", "%oa") \
+    "  add.s32 %r30, %r30, %r34; bra DT_QT;\n" \
+    "DT_FL:\n" \
+    "  @!%p5 bra DT_END;\n" \
+    "  bar.sync 0;\n" \
+    "  mov.u32 %tc40, %nctaid.z; mul.lo.s32 %tc40, %tc40, %r13; add.s32 %tc40, %tc40, %r14; mov.u32 %tc41, %nctaid.x;\n" \
+    "  mov.u32 %tc42, %ctaid.x; mul.wide.s32 %tl6, %tc40, %tc41; cvt.u64.u32 %tl7, %tc42; add.s64 %tl6, %tl6, %tl7;\n" \
+    "  cvt.s64.s32 %tl7, %r22; mul.lo.s64 %tl6, %tl6, %tl7; shl.b64 %tl6, %tl6, 2; add.s64 %tl6, %tl6, %rd7;\n" \
+    "  mov.u32 %tc40, %r12;\n" \
+    "DT_F0:\n" \
+    "  setp.ge.s32 %p8, %tc40, %r22; @%p8 bra DT_END; shl.b32 %tc41, %tc40, 2; add.u32 %tc42, %tc41, %tc68;\n" \
+    "  ld.shared.f32 %tf20, [%tc42]; cvt.u64.u32 %tl7, %tc41; add.s64 %tl7, %tl7, %tl6; st.global.f32 [%tl7], %tf20;\n" \
+    "  add.u32 %tc40, %tc40, 128; bra DT_F0;\n" \
+    "DT_END: ret;\n" \
+    "}\n\n"
+
+/* One warp's dK / dV work on query tile q0 = %r30 (K at %tc4, V at %tc26, Q at %tc27, dO at %tc28): query steps
+ * from the warp's diagonal block (diagonal tile) or 0 up to the live 16-query steps. */
+#define RT_HTC_DKV_TILE(V) \
+    "  setp.ge.s32 %tp4, %tc37, %r17; @%tp4 bra DV_QN;\n" \
+    "  sub.s32 %tc38, %r17, %r30; min.s32 %tc38, %tc38, 64; add.s32 %tc38, %tc38, 15; shr.s32 %tc38, %tc38, 4;\n" \
+    "  setp.eq.s32 %tp5, %r30, %r32; and.pred %tp5, %tp5, %p3; mov.u32 %tc25, 0; @%tp5 mov.u32 %tc25, %tc0;\n" \
+    "  mov.pred %tp6, 0; @!%tp5 bra DV_NF;\n" \
+    "  mul.lo.u32 %tc39, %tc0, " RT_HTC_C(V, KB) "; add.u32 %tc63, %tc39, %tc27;\n" RT_HTC_NF(V, "%tc63", "%tp6") \
+    "  add.u32 %tc63, %tc39, %tc28;\n" RT_HTC_NF(V, "%tc63", "%tp8") "  or.pred %tp6, %tp6, %tp8;\n" \
+    "DV_NF:\n" \
+    "  shl.b32 %tc54, %tc3, 1; add.s32 %tc54, %tc54, %r30;\n" \
+    "DV_KK:\n" \
+    "  .pragma \"nounroll\";\n" \
+    "  setp.ge.s32 %tp4, %tc25, %tc38; @%tp4 bra DV_QN;\n" \
+    RT_HTC_KKK(V) \
+    "  add.u32 %tc59, %tc27, %tc6; add.u32 %tc59, %tc59, %tc58;\n" RT_HTC_MMS_LO(V, "%sc", "%tc59") \
+    "  add.u32 %tc59, %tc28, %tc6; add.u32 %tc59, %tc59, %tc58;\n" RT_HTC_MMS_HI(V, "%dw", "%tc59") \
+    RT_HTC_DISP("DVE", RT_HTC_KEM) RT_HTC_PACK("%wa", "%sc") RT_HTC_PACK("%wb", "%dw") \
+    "  setp.eq.u32 %tp9, %tc25, %tc0; and.pred %tp9, %tp9, %tp6; @!%tp9 bra DV_MM;\n" \
+    "  add.u32 %tc39, %tc28, %tc58;\n" RT_HTC_DSC(V, "DVA", "%oa", "%wa", "%tc39", "ge") \
+    "  add.u32 %tc39, %tc27, %tc58;\n" RT_HTC_DSC(V, "DVB", "%ob", "%wb", "%tc39", "ge") \
+    "  bra DV_KX;\n" \
+    "DV_MM:\n" \
+    "  add.u32 %tc60, %tc28, %tc7; add.u32 %tc60, %tc60, %tc58;\n" RT_HTC_MMP(V, "%oa", "%wa", "%tc60") \
+    "  add.u32 %tc60, %tc27, %tc7; add.u32 %tc60, %tc60, %tc58;\n" RT_HTC_MMP(V, "%ob", "%wb", "%tc60") \
+    "DV_KX:\n" \
+    "  add.s32 %tc25, %tc25, 1; bra DV_KK;\n"
+
+/* 3. alien_hstu_tc_dkv_tN: dK = dS^T Q and dV = W^T dO (f32) for 64 stationary keys over 64-query tiles. Shared: K,
+ *    V, Q, dO tiles. */
+#define RT_HTC_DKV(NAME, V) \
+    RT_HTC_HEAD(NAME, "2") \
+    "  @%p7 bra DV_END;\n" \
+    RT_HFF_NORM_BIAS RT_HTC_GEOM(V) \
+    "  add.u32 %tc26, %tc4, " RT_HTC_C(V, TILE) "; add.u32 %tc27, %tc26, " RT_HTC_C(V, TILE) ";\n" \
+    "  add.u32 %tc28, %tc27, " RT_HTC_C(V, TILE) ";\n" \
+    "  mul.wide.s32 %rd56, %r19, %r18; shl.b64 %rd56, %rd56, 2; add.s64 %rd57, %rd56, %rd56; add.s64 %rd56, %rd56, %rd5;\n" \
+    "  add.s64 %rd57, %rd57, %rd5;\n" \
+    "  mov.u32 %r32, %ctaid.x; shl.b32 %r32, %r32, 6; mov.u32 %r34, %nctaid.x; shl.b32 %r34, %r34, 6;\n" \
+    "DV_KT:\n" \
+    "  setp.ge.s32 %p8, %r32, %r17; @%p8 bra DV_END;\n" \
+    "  bar.sync 0;\n" \
+    "  selp.b32 %r30, %r32, 0, %p3;\n" \
+    RT_HTC_LDT(V, "%r32", "%rd1", "%tc4") RT_HTC_LDT(V, "%r32", "%rd2", "%tc26") \
+    RT_HTC_LDT(V, "%r30", "%rd0", "%tc27") RT_HTC_LDT(V, "%r30", "%rd6", "%tc28") \
+    "  cp.async.commit_group; cp.async.wait_group 0; bar.sync 0;\n" \
+    RT_HTC_LDA_LO(V, "%tc4") RT_HTC_LDA_HI(V, "%tc26") RT_HTC_ZACC(V, "%oa") RT_HTC_ZACC(V, "%ob") \
+    "  shl.b32 %tc37, %tc0, 4; add.s32 %tc37, %tc37, %r32; add.s32 %tc53, %tc37, %tc2; sub.s32 %tc20, %r17, %tc53;\n" \
+    "  bra DV_Q0;\n" \
+    "DV_QT:\n" \
+    "  setp.ge.s32 %p8, %r30, %r17; @%p8 bra DV_ST;\n" \
+    "  bar.sync 0;\n" \
+    RT_HTC_LDT(V, "%r30", "%rd0", "%tc27") RT_HTC_LDT(V, "%r30", "%rd6", "%tc28") \
+    "  cp.async.commit_group; cp.async.wait_group 0; bar.sync 0;\n" \
+    "DV_Q0:\n" \
+    RT_HTC_DKV_TILE(V) \
+    "DV_QN:\n" \
+    "  add.s32 %r30, %r30, 64; bra DV_QT;\n" \
+    "DV_ST:\n" \
+    RT_HTC_STF(V, "%rd56", "%ob") RT_HTC_STF(V, "%rd57", "%oa") \
+    "  add.s32 %r32, %r32, %r34; bra DV_KT;\n" \
+    "DV_END: ret;\n" \
+    "}\n\n"
+
+/* The 6 CR8 Tensor-Core entries (their own .extern alias of the dynamic shared window). */
+#define RT_CUDA_HSTU_TC_PTX_SRC \
+    ".extern .shared .align 16 .b8 smem_htc[];\n\n" \
+    RT_HTC_FWD("alien_hstu_tc_fwd_t2", t2) RT_HTC_FWD("alien_hstu_tc_fwd_t4", t4) \
+    RT_HTC_DQ("alien_hstu_tc_dq_t2", t2) RT_HTC_DQ("alien_hstu_tc_dq_t4", t4) \
+    RT_HTC_DKV("alien_hstu_tc_dkv_t2", t2) RT_HTC_DKV("alien_hstu_tc_dkv_t4", t4)
+
+/* The 12 CR6 entries. */
+#define RT_CUDA_HSTU_FF_PTX_SRC \
     ".extern .shared .align 16 .b8 smem_hff[];\n\n" \
     RT_HFF_FWD("alien_hstu_ff_fwd_r2", r2, RT_HFF_DROP, RT_HFF_DROP, "2") \
     RT_HFF_FWD("alien_hstu_ff_fwd_r4", r4, RT_HFF_KEEP, RT_HFF_DROP, "2") \
@@ -1212,6 +1768,15 @@
     RT_HFF_DKV("alien_hstu_ff_dkv_r8", r8, RT_HFF_KEEP, RT_HFF_KEEP, "1") \
     RT_HFF_DBREL RT_HFF_DBDENSE RT_HFF_PREP
 
+/* The body appended to RT_CUDA_PLAN_RECSYS_PTX: inside the runtime (rt_common.h included first) the CR6 and CR8
+ * entries; a standalone include (the CR6 libc-only extractor) keeps exactly the 12 CR6 entries, and the CR8 test
+ * certifies RT_CUDA_HSTU_TC_PTX_SRC on its own. */
+#if defined(ALIEN_ML_RT_COMMON_H)
+#define RT_CUDA_HSTU_FAST_PTX_SRC RT_CUDA_HSTU_FF_PTX_SRC RT_CUDA_HSTU_TC_PTX_SRC
+#else
+#define RT_CUDA_HSTU_FAST_PTX_SRC RT_CUDA_HSTU_FF_PTX_SRC
+#endif
+
 #endif /* RT_CUDA_HSTU_FAST_PTX_DONE */
 
 /* -------------------------------------------------------------------------
@@ -1223,9 +1788,14 @@
 /* Column variants: r2 (D <= 32), r4 (D <= 64), r8 (D <= 128). */
 #define RT_HSTU_FAST_NV 3
 
+/* CR8-W3 Tensor-Core variants: t2 (D <= 32), t4 (D <= 64). */
+#define RT_HSTU_TC_NV 2
+
 typedef struct RtHstuFastFns {
     CUfunction fwd[RT_HSTU_FAST_NV], dq[RT_HSTU_FAST_NV], dkv[RT_HSTU_FAST_NV], dbrel, dbdense, prep;
     unsigned vmask; /* bit v: variant v got its dynamic shared-memory opt-in on this device */
+    CUfunction tfwd[RT_HSTU_TC_NV], tdq[RT_HSTU_TC_NV], tdkv[RT_HSTU_TC_NV]; /* CR8-W3 */
+    unsigned tmask; /* bit t: Tensor-Core variant t resolved and got its shared-memory opt-in */
     int sms, smem_sm; /* SM count and shared memory per SM (bytes); 0 when the driver cannot say */
 } RtHstuFastFns;
 
@@ -1256,6 +1826,26 @@ static inline unsigned rt_hstu_fast_smem_dq(int v, unsigned nbl) {
 static inline unsigned rt_hstu_fast_smem_dkv(int v) { return 3u * rt_hstu_fast_tile(v) + 18432u; }
 #define RT_HSTU_FAST_MAX_NBL 4095u
 
+/* Tensor-Core tiles (64 rows of 2 DP + 16 bytes) and the dynamic shared memory of each kernel: forward Q + two K / V
+ * buffers; dQ Q, dO, K, V plus, for a rel bias, the 64 x 68 dS_raw staging tile and the diagonal array; dK / dV K,
+ * V, Q, dO. */
+static inline unsigned rt_hstu_tc_tile(int t) { return 64u * (t ? 144u : 80u); }
+static inline unsigned rt_hstu_tc_smem_fwd(int t) { return 5u * rt_hstu_tc_tile(t); }
+static inline unsigned rt_hstu_tc_smem_dq(int t, unsigned nbl) {
+    return 4u * rt_hstu_tc_tile(t) + (nbl ? 17408u + ((nbl * 4u + 15u) & ~15u) : 0u);
+}
+static inline unsigned rt_hstu_tc_smem_dkv(int t) { return 4u * rt_hstu_tc_tile(t); }
+
+/* ALIEN_ML_HSTU_TC: 0 = never the Tensor-Core kernels, 1 (default) = for every eligible bf16 call, 2 = like 1 but an
+ * eligible call fails when they are unavailable. Applies only when the fast path itself runs (ALIEN_ML_HSTU_FAST). */
+__attribute__((unused)) static int rt_hstu_tc_mode(void) {
+    const char *e = getenv("ALIEN_ML_HSTU_TC");
+    if (!e || !e[0]) return 1;
+    if (e[0] == '0' && !e[1]) return 0;
+    if (e[0] == '2' && !e[1]) return 2;
+    return 1;
+}
+
 /* ALIEN_ML_HSTU_FAST: 0 = alien_pr_hstu_* kernels only, 1 (default) = fast kernels when eligible and
  * rt_hstu_fast_prefer expects them to win, 2 = fast kernels for every eligible call (an eligible call
  * fails instead of silently using the alien_pr_hstu_* kernels). */
@@ -1278,6 +1868,26 @@ __attribute__((unused)) static bool rt_hstu_fast_optin(RtState *st, const RtHstu
     return set_attr(fn->fwd[v], 8, (int)rt_hstu_fast_smem_fwd(v)) == CUDA_SUCCESS &&
            set_attr(fn->dq[v], 8, (int)rt_hstu_fast_smem_dq(v, RT_HSTU_FAST_MAX_NBL)) == CUDA_SUCCESS &&
            set_attr(fn->dkv[v], 8, (int)rt_hstu_fast_smem_dkv(v)) == CUDA_SUCCESS;
+}
+
+/* Resolves Tensor-Core variant t (optional entries: a module without them keeps the CR6 kernels) and opts it into its
+ * largest shared memory (dQ with the largest rel-bias diagonal array). */
+__attribute__((unused)) static bool rt_hstu_tc_resolve(RtState *st, RtHstuFastFns *fn, CUmodule mod, int t) {
+    static const char *const tn[RT_HSTU_TC_NV] = { "t2", "t4" };
+    char name[64];
+    snprintf(name, sizeof(name), "alien_hstu_tc_fwd_%s", tn[t]);
+    bool ok = st->cu.cuModuleGetFunction(&fn->tfwd[t], mod, name) == CUDA_SUCCESS && fn->tfwd[t];
+    snprintf(name, sizeof(name), "alien_hstu_tc_dq_%s", tn[t]);
+    ok = ok && st->cu.cuModuleGetFunction(&fn->tdq[t], mod, name) == CUDA_SUCCESS && fn->tdq[t];
+    snprintf(name, sizeof(name), "alien_hstu_tc_dkv_%s", tn[t]);
+    ok = ok && st->cu.cuModuleGetFunction(&fn->tdkv[t], mod, name) == CUDA_SUCCESS && fn->tdkv[t];
+    CUresult (*set_attr)(CUfunction, int, int) = NULL;
+    void *sym = ok && st->cu.dl_handle ? dlsym(st->cu.dl_handle, "cuFuncSetAttribute") : NULL;
+    memcpy(&set_attr, &sym, sizeof(set_attr));
+    /* 8 == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES. */
+    return ok && set_attr && set_attr(fn->tfwd[t], 8, (int)rt_hstu_tc_smem_fwd(t)) == CUDA_SUCCESS &&
+           set_attr(fn->tdq[t], 8, (int)rt_hstu_tc_smem_dq(t, RT_HSTU_FAST_MAX_NBL)) == CUDA_SUCCESS &&
+           set_attr(fn->tdkv[t], 8, (int)rt_hstu_tc_smem_dkv(t)) == CUDA_SUCCESS;
 }
 
 /* Resolves the fast entries of a freshly loaded plan_recsys module for st (called by
@@ -1303,6 +1913,8 @@ __attribute__((unused)) static bool rt_hstu_fast_bind(RtState *st, CUmodule mod,
     ok = ok && st->cu.cuModuleGetFunction(&fn.prep, mod, "alien_hstu_ff_prep") == CUDA_SUCCESS && fn.prep;
     for (int v = 0; ok && v < RT_HSTU_FAST_NV; ++v)
         if (rt_hstu_fast_optin(st, &fn, v)) fn.vmask |= 1u << v;
+    for (int t = 0; ok && t < RT_HSTU_TC_NV; ++t)
+        if (rt_hstu_tc_resolve(st, &fn, mod, t)) fn.tmask |= 1u << t;
     /* 16 == MULTIPROCESSOR_COUNT, 81 == MAX_SHARED_MEMORY_PER_MULTIPROCESSOR (for the dispatch rule). */
     if (ok && st->cu.cuDeviceGetAttribute &&
         (st->cu.cuDeviceGetAttribute(&fn.sms, 16, st->cu.dev) != CUDA_SUCCESS ||
@@ -1461,6 +2073,31 @@ static bool rt_hstu_fast_prefer(const RtHstuFastArgs *a, const RtHstuFastPlan *p
     return !(bwd && p->bm != 0 && seq <= RT_HSTU_AUTO_BIAS_SEQ && !big && bh < RT_HSTU_AUTO_BIAS_BH);
 }
 
+/* CR8-W3: Tensor-Core variant of an eligible call (bf16, D % 8 == 0, D <= 64, no dense bias, 16-byte aligned Q / K /
+ * V / dO), or -1. */
+static int rt_hstu_tc_variant(const RtHstuFastArgs *a) {
+    if (a->Q->dtype != DT_BF16 || (a->D & 7) != 0 || a->D > 64 || a->g->bmode == 2 ||
+        !rt_hstu_fast_al(a->Q->dev_ptr, 16u) || !rt_hstu_fast_al(a->K->dev_ptr, 16u) ||
+        !rt_hstu_fast_al(a->V->dev_ptr, 16u) || (a->dO && !rt_hstu_fast_al(a->dO->dev_ptr, 16u)))
+        return -1;
+    return a->D <= 32 ? 0 : 1;
+}
+
+/* Decides the Tensor-Core path after a successful rt_hstu_fast_select: 1 = use variant *tv, 0 = the CR6 kernels,
+ * -1 = ALIEN_ML_HSTU_TC=2 and an eligible call cannot get them (error set). */
+static int rt_hstu_tc_pick(const RtHstuFastArgs *a, const RtHstuFastFns *fn, int *tv,
+                           char *errcode, char *errbuf, size_t errsz) {
+    int mode = rt_hstu_tc_mode();
+    *tv = mode ? rt_hstu_tc_variant(a) : -1;
+    if (*tv < 0) return 0;
+    if (fn->tmask & (1u << *tv)) return 1;
+    if (mode == 2) {
+        rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "ALIEN_ML_HSTU_TC=2: Tensor-Core HSTU kernels unavailable");
+        return -1;
+    }
+    return 0;
+}
+
 /* Zeroes n32 words at out unless the offsets are well formed (then the fast kernels write every row). */
 static bool rt_hstu_fast_prep(RtState *st, const RtHstuFastFns *fn, RtHstuFastPlan *p, CUdeviceptr out, uint64_t n32,
                               char *errcode, char *errbuf, size_t errsz) {
@@ -1481,16 +2118,19 @@ static int rt_hstu_fast_fwd(RtState *st, const RtHstuFastArgs *a, CUdeviceptr ou
     RtHstuFastFns fn;
     int sel = rt_hstu_fast_select(st, eligible, p.v, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
-    if (rt_hstu_fast_mode() == 1 && !rt_hstu_fast_prefer(a, &p, &fn, false)) return 0; /* CR7-W3 */
+    int tv = -1, tc = rt_hstu_tc_pick(a, &fn, &tv, errcode, errbuf, errsz); /* CR8-W3 */
+    if (tc < 0) return -1;
+    if (!tc && rt_hstu_fast_mode() == 1 && !rt_hstu_fast_prefer(a, &p, &fn, false)) return 0; /* CR7-W3 */
     p.Bi = (int32_t)a->B;
     p.pout = out;
     /* An odd bf16 element count ends mid-word: zero it with the byte-exact memset instead of the prep kernel. */
     uint64_t nbytes = (uint64_t)a->g->n_qkv * (a->Q->dtype == DT_BF16 ? 2u : 4u);
     bool zeroed = (nbytes & 3u) == 0 ? rt_hstu_fast_prep(st, &fn, &p, out, nbytes / 4u, errcode, errbuf, errsz)
                                      : rt_pr_zero_bytes(st, out, (size_t)nbytes, errcode, errbuf, errsz);
-    if (!zeroed ||
-        !rt_pr_launch(st, fn.fwd[p.v], p.gx, (unsigned int)a->H, (unsigned int)a->B, 256u, 1u, rt_hstu_fast_smem_fwd(p.v),
-                      p.params, "HSTU_ATTN_FWD fast", errcode, errbuf, errsz))
+    CUfunction f = tc ? fn.tfwd[tv] : fn.fwd[p.v];
+    unsigned threads = tc ? 128u : 256u, smem = tc ? rt_hstu_tc_smem_fwd(tv) : rt_hstu_fast_smem_fwd(p.v);
+    if (!zeroed || !rt_pr_launch(st, f, p.gx, (unsigned int)a->H, (unsigned int)a->B, threads, 1u, smem, p.params,
+                                 tc ? "HSTU_ATTN_FWD tensor-core" : "HSTU_ATTN_FWD fast", errcode, errbuf, errsz))
         return -1;
     return 1;
 }
@@ -1538,7 +2178,7 @@ static int rt_hstu_fast_alloc_out(RtState *st, int64_t total, int64_t scratch, u
 
 /* The two backward passes and the bias-gradient reduction (stream-ordered, capture-safe). */
 static bool rt_hstu_fast_bwd_launch(RtState *st, const RtHstuFastFns *fn, RtHstuFastPlan *p, const RtHstuFastArgs *a,
-                                    CUdeviceptr base, int64_t tail_off, char *errcode, char *errbuf, size_t errsz) {
+                                    int tv, CUdeviceptr base, int64_t tail_off, char *errcode, char *errbuf, size_t errsz) {
     int64_t n = a->g->n_qkv;
     CUdeviceptr dbias = base + (CUdeviceptr)((size_t)n * 12u), tail = base + (CUdeviceptr)((size_t)tail_off * 4u);
     p->pout = base;
@@ -1549,10 +2189,14 @@ static bool rt_hstu_fast_bwd_launch(RtState *st, const RtHstuFastFns *fn, RtHstu
     if (p->bm == 2 && p->scratch == 0 &&
         !rt_pr_zero_bytes(st, dbias, (size_t)a->g->bias_numel * 4u, errcode, errbuf, errsz))
         return false;
-    if (!rt_pr_launch(st, fn->dq[p->v], p->gx, gy, gz, 256u, 1u, rt_hstu_fast_smem_dq(p->v, p->nbl), p->params,
-                      "HSTU_ATTN_BWD fast dq", errcode, errbuf, errsz) ||
-        !rt_pr_launch(st, fn->dkv[p->v], p->gx, gy, gz, 256u, 1u, rt_hstu_fast_smem_dkv(p->v), p->params,
-                      "HSTU_ATTN_BWD fast dkv", errcode, errbuf, errsz))
+    /* tv >= 0: the CR8-W3 Tensor-Core passes (128 threads), same parameters and bias-gradient workspace. */
+    bool tc = tv >= 0;
+    CUfunction fq = tc ? fn->tdq[tv] : fn->dq[p->v], fk = tc ? fn->tdkv[tv] : fn->dkv[p->v];
+    unsigned threads = tc ? 128u : 256u;
+    unsigned sq = tc ? rt_hstu_tc_smem_dq(tv, p->nbl) : rt_hstu_fast_smem_dq(p->v, p->nbl);
+    unsigned sk = tc ? rt_hstu_tc_smem_dkv(tv) : rt_hstu_fast_smem_dkv(p->v);
+    if (!rt_pr_launch(st, fq, p->gx, gy, gz, threads, 1u, sq, p->params, "HSTU_ATTN_BWD fast dq", errcode, errbuf, errsz) ||
+        !rt_pr_launch(st, fk, p->gx, gy, gz, threads, 1u, sk, p->params, "HSTU_ATTN_BWD fast dkv", errcode, errbuf, errsz))
         return false;
     int32_t Bi = p->Bi, gxi = (int32_t)p->gx, nbi = (int32_t)p->nbl, nel = (int32_t)a->g->bias_numel;
     unsigned nblk = (unsigned)((a->g->bias_numel + 31) / 32);
@@ -1579,12 +2223,15 @@ static int rt_hstu_fast_bwd(RtState *st, const RtHstuFastArgs *a, int64_t total,
     RtHstuFastFns fn;
     int sel = rt_hstu_fast_select(st, eligible, p.v, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
-    if (rt_hstu_fast_mode() == 1 && !rt_hstu_fast_prefer(a, &p, &fn, true)) return 0; /* CR7-W3 */
+    int tv = -1, tc = rt_hstu_tc_pick(a, &fn, &tv, errcode, errbuf, errsz); /* CR8-W3 */
+    if (tc < 0) return -1;
+    if (!tc) tv = -1;
+    if (!tc && rt_hstu_fast_mode() == 1 && !rt_hstu_fast_prefer(a, &p, &fn, true)) return 0; /* CR7-W3 */
     p.Bi = (int32_t)a->B;
     int64_t tail_off = 0;
     int slot = rt_hstu_fast_alloc_out(st, total, p.scratch, out_h, &tail_off, errcode, errbuf, errsz);
     if (slot < 0) return -1;
-    if (!rt_hstu_fast_bwd_launch(st, &fn, &p, a, st->slots[slot].dev_ptr, tail_off, errcode, errbuf, errsz)) {
+    if (!rt_hstu_fast_bwd_launch(st, &fn, &p, a, tv, st->slots[slot].dev_ptr, tail_off, errcode, errbuf, errsz)) {
         rt_free_slot_idx(st, slot);
         *out_h = 0;
         return -1;

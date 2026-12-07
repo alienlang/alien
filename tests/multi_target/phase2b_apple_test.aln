@@ -909,6 +909,24 @@
                             "(idle slab-slot trim and linear-send lane drop are 4 KiB-granular ranges)")
           mv-ok)))))
 
+;; Check strict typing is enforced through the public ACR object route, then audit the signal and peer imports.
+(def- p2b-w65-strict-object ((tmp str) (st (list i64)) (alien str) (nm str)) -> (list i64) (!io !fs !exec)
+  (let* ((base (list alien "--target" "arm64-apple-macos" "--acr" "--strict-types" "--lib-dir" "lib"))
+         (src (cat tmp "/acr_untyped.aln"))
+         (obj (cat tmp "/w65.o"))
+         (_w (write-file src "(def f (x) x)\n"))
+         (bad (p2b-run (append base (list "--file" src "--out-obj" (cat tmp "/acr_untyped.o")))))
+         (good (p2b-build (append base (list "--file" "tests/acr/t_w65_peer_signal.aln" "--out-obj" obj)) obj))
+         (s1 (p2b-check st "strict ACR Mach-O rejects missing annotations"
+               (and (not (fx= (nth 0 bad) 0)) (p2b-has-p (nth 2 bad) "missing type annotation"))))
+         (s2 (p2b-check s1 "strict ACR Mach-O builds the Wave 6.5 fixture" good)))
+    (if (not (p2b-file-p nm))
+      (p2b-skip s2 "Wave 6.5 Mach-O symbol audit" "llvm-nm")
+      (let ((imports (nth 1 (p2b-run (list nm "-u" obj)))))
+        (p2b-check s2 "Wave 6.5 Mach-O imports getpeername and sigaction, no undefined runtime names"
+          (and good (p2b-all-p imports (list "_getpeername" "_sigaction" "_kqueue"))
+               (null (p2b-undef-bad nm (list obj) nil))))))))
+
 ;; Build the Apple objects and run every structural, layout and live check in tmp.
 (def p2b-suite ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((alien "build/alien")
@@ -1158,7 +1176,8 @@
                   (if (not (fx= (nth 0 r) 0)) (print-err (nth 2 r)) nil)
                   (p2b-check j4 "clang -isysroot $SDKROOT real Apple SDK layout + constant static_asserts (C2)"
                     (fx= (nth 0 r) 0)))))
-         (sta (p2b-audit tmp stc alien comp od nm)))
+         (stw (p2b-w65-strict-object tmp stc alien nm))
+         (sta (p2b-audit tmp stw alien comp od nm)))
     (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
                 " SKIP=" (str (nth 2 sta)) " ==="))
     (cond

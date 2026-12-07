@@ -2692,7 +2692,8 @@
                  a1)))
       (xa-be-a64-sha256-rounds-ir (fx+ g 1) a2))))
 
-;; Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`.
+;; Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`;
+;; the state, message and scratch vector registers are zeroed before return.
 (def- xa-be-a64-tramp-sha256-hw-ir ()
   (xa-append-fast
     (list
@@ -2723,6 +2724,8 @@
         (list 'bcond "ne" ".La_sha256_blk")
         (list 'str-q 0 0 0)
         (list 'str-q 1 0 16)
+        (list 'v-movi0 0) (list 'v-movi0 1) (list 'v-movi0 2) (list 'v-movi0 3) (list 'v-movi0 4) (list 'v-movi0 5)
+        (list 'v-movi0 6) (list 'v-movi0 7) (list 'v-movi0 16) (list 'v-movi0 17) (list 'v-movi0 18)
         (list 'lbl ".La_sha256_done")
         (list 'ret)))))
 

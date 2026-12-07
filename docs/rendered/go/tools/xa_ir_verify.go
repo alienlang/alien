@@ -176,7 +176,7 @@ func alNarrow[T any](x any) T {
 // the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, plus reg_gql and reg_tailfall air/m4b), AIR
 // negatives (including the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
 func xavSelfTestUsage() string {
-	return alCat("  --self-test         Run AIR/MIR (", alStr(xavListLen(xavAirSelfTestTargets())), "x2+", alStr(xavListLen(xavAirO2SelfTestTargets())), "xO2 + ", alStr(alWrap((alWrap((3 * xavListLen(xavAirReg3Tags()))) + 4))), " regress + ", alStr(alWrap((xavListLen(xavAirNegativeTests()) + 2))), " neg), ", alStr(xavListLen(xavGcdUnitCases())), " gcd + ", alStr(xavListLen(xavShUnitCases())), " stub-hoist units & encoder cross-check")
+	return alCat("  --self-test         Run AIR/MIR (", alStr(xavListLen(xavAirSelfTestTargets())), "x2+", alStr(xavListLen(xavAirO2SelfTestTargets())), "xO2 + ", alStr(alWrap((alWrap((3 * xavListLen(xavAirReg3Tags()))) + 4))), " regress + ", alStr(alWrap((xavListLen(xavAirNegativeTests()) + 2))), " neg), ", alStr(xavListLen(xavGcdUnitCases())), " gcd + ", alStr(xavListLen(xavShUnitCases())), " stub-hoist + ", alStr(xavListLen(xclUnitCases())), " ct-leaf units & encoder cross-check")
 }
 
 // Print CLI usage and option descriptions for alien-ir-verify.
@@ -197,6 +197,12 @@ func xavPrintHelp() any {
 	print("                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)")
 	print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
 	print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
+	print("  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g")
+	print("                      x86-64 or AArch64 ELF: allowlisted opcodes, no secret branches or addresses, wiped")
+	print("                      vector registers and stack frame at every ret")
+	print("  --ct-leaf-hex <hex> Audit a raw instruction stream for --arch (default x86-64)")
+	print("  --leaf <sym>        With --ct-leaf: audit exactly these symbols (repeatable, each must exist); with")
+	print("                      --ct-leaf-hex: use the policy of this known leaf")
 	print(xavSelfTestUsage())
 	print("  --selftest          Alias for --self-test")
 	print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
@@ -277,7 +283,10 @@ func xavDefaultCfg() XaiCfgMap {
 	m_12 := alPut(m_11, "ct-specs", nil)
 	m_13 := alPut(m_12, "ct-declass", nil)
 	m_14 := alPut(m_13, "ct-level", "both")
-	return m_14
+	m_15 := alPut(m_14, "ct-leaf", nil)
+	m_16 := alPut(m_15, "ct-leaf-hex", nil)
+	m_17 := alPut(m_16, "leaves", nil)
+	return m_17
 }
 
 // Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -375,6 +384,27 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 				return struct{ Head bool; Tail any }{Head: nil, Tail: "invalid --ct-level value (expected a, b or both)"}
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "ct-level", alHead(rem)))
+			}
+		} else if alEqual(a, "--ct-leaf") {
+			if (rem == nil) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --ct-leaf"}
+			} else {
+				return xavParseArgsLoop(alTail(rem), alPut(cfg, "ct-leaf", alHead(rem)))
+			}
+		} else if alEqual(a, "--ct-leaf-hex") {
+			if (rem == nil) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --ct-leaf-hex"}
+			} else {
+				return xavParseArgsLoop(alTail(rem), alPut(cfg, "ct-leaf-hex", alHead(rem)))
+			}
+		} else if alEqual(a, "--leaf") {
+			if (rem == nil) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --leaf"}
+			} else {
+				return xavParseArgsLoop(
+					alTail(rem),
+					alPut(cfg, "leaves", xavAppendFast(alGet(cfg, "leaves"), []any{alHead(rem)})),
+				)
 			}
 		} else if alEqual(a, "--compiler") {
 			if (rem == nil) {
@@ -489,6 +519,28 @@ func xaCliMain() any {
 		cfg := xavFillDefaults(alTail(pres))
 		if alTruthy(alGet(cfg, "help")) {
 			return xavPrintHelp()
+		} else if (!(alGet(cfg, "ct-leaf") == nil)) {
+			if (!(alTruthy(xavFileExistsP(alGet(cfg, "ct-leaf"))))) {
+				return xavErr(alCat("ELF file not found: ", alGet(cfg, "ct-leaf")))
+			} else {
+				return xavFinish(
+					nil,
+					t0,
+					xclRunElf(alGet(cfg, "ct-leaf"), alGet(cfg, "leaves")),
+					alCat("ct-leaf ", alGet(cfg, "ct-leaf")),
+				)
+			}
+		} else if (!(alGet(cfg, "ct-leaf-hex") == nil)) {
+			return xavFinish(
+				nil,
+				t0,
+				xclRunHex(
+					alGet(cfg, "ct-leaf-hex"),
+					alGet(cfg, "arch"),
+					func() any { if (alGet(cfg, "leaves") == nil) { return nil }; return alHead(alGet(cfg, "leaves")) }(),
+				),
+				"ct-leaf-hex",
+			)
 		} else if (!(alGet(cfg, "ct-specs") == nil)) {
 			return xavRunCtMode(cfg, t0)
 		} else if (!(alGet(cfg, "air-file") == nil)) {

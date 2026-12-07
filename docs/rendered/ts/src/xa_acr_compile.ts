@@ -599,7 +599,7 @@ function xaAcrCFullManifestR15(r15P: unknown): unknown {
   const allRoots = xaAppendFast(
     xaAcrRtAsmRoots(),
     xaAppendFast(
-      xaAcrReactorAsmRoots(),
+      xaAcrReactorAsmRoots(true),
       [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
     )
   );
