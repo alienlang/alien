@@ -2,8 +2,8 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves core database invariants in sections 1-13 and 16-23 (172 sealed public theorems in this
-  file, plus 10 `--verify` contract proofs = 182 total, 0 `sorry`) using only Lean 4
+  Proves core database invariants in sections 1-13 and 16-28 (212 sealed public theorems in this
+  file, plus 10 `--verify` contract proofs = 222 total, 0 `sorry`) using only Lean 4
   core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -88,6 +88,31 @@
        cascading neighbor redistribution preserving well-formedness, total entry count, and
        sorted parent separators, variable-schema heap page insert/delete/compaction accounting,
        and distinct heap+index `.update` (delete old key + insert new key) coherence.
+   24. Coalesced `ALNR` v1 Group-Commit & `OP_PIPELINE` Fencing (`acr_alnr_srv.aln`):
+       `stage-group` -> `write-group` -> `publish-group` linearizability, strict-mode durable
+       prefix safety, fail-closed fencing on `-2` with zero partial batch publication, encode
+       error isolation on `-1`, sticky fence rejection of subsequent writes, and `OP_PIPELINE`
+       per-entry 6-byte reply budget reservation preventing post-commit 1 MiB frame overflow.
+   25. Generation-Tagged `WalWriter` Token Fencing & O(N) Bulk `OrdTree` Ingest (`wal.aln` &
+       `store.aln`): one-shot `wal-writer-close-fd-once` invalidation of all handle copies,
+       stale-token rejection across slot reuse, 3-tier `WalSyncMode` durability hierarchy,
+       positional offset conservation, `build-ord-pk-range` exact inorder/BST/logarithmic-height
+       soundness, and `db-snap-bulk-put-rows` duplicate-PK rejection & metadata invariance.
+   26. Multi-Process Distributed `ALNR` 2PC Recovery & Quorum Safety (`acr_dist_alnr.aln` &
+       `acr_dist_alnr_node.aln`): 2PC `resolve` atomicity (unreachable/uncertain primary never
+       aborts a secondary), strict-majority quorum intersection via pigeonhole, isolated-primary
+       `PlanReply 0` fencing, online split/merge row-count and balance-sum conservation, and
+       `dist-alnr-hybrid` RRF preservation when one modality returns zero hits.
+   27. Cost-Based AQL Optimizer Plan Equivalence (`aql_opt.aln`): top-level `AqlAnd` bound
+       extraction soundness, residual filter equivalence over any sound superset access path,
+       `pk-aligned` seek exactness, `HashJoin` build-side swap + `FROM` projection restoration,
+       `SortMergeJoin` == nested-loop join equivalence, and equi-depth histogram bucket count
+       conservation.
+   28. O(1) CoW DB Branching, 3-Way Merge & Reactive Stream Delta Soundness (`branch.aln` &
+       `acr_aql_stream.aln`): O(1) persistent fork isolation, monotonic LSN commits, exact
+       `branch-as-of` maximal-LSN lookup, 3-way `branch-merge` commutativity on disjoint writes,
+       convergent-edit idempotence, zero partial mutation on conflict, reactive `COUNT`/`SUM`
+       incremental delta conservation, and `UNSUBSCRIBE` LSN barrier ordering.
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
@@ -4754,6 +4779,1740 @@ theorem pager_secidx_batch_put_update_del_coherent (ops : List PagerIdxOp)
       exact ih (tblDel tbl pk) (idxDel tbl idx pk)
         (del_wellKeyed tbl pk hwk) (index_coherent_del tbl idx pk hwk hcoh)
 
+/-! ## 24. Coalesced ALNR v1 Group-Commit & OP_PIPELINE Fencing (`acr_alnr_srv.aln`) -/
+
+inductive AlnrMut where
+  | upsert (r : Row)
+  | delete (pk : Nat)
+  deriving DecidableEq, Repr
+
+def applyAlnrMut (tbl : Table) : AlnrMut → Table
+  | .upsert r => tblPut tbl r
+  | .delete pk => tblDel tbl pk
+
+/-- One ALNR transaction: a sequence of mutations plus a schema/constraint validity predicate
+    (modeling `apply-write` / `apply-mutations` / `add-balance` / `insert-history`). -/
+structure AlnrTxn where
+  valid : Table → Bool
+  ops : List AlnrMut
+
+def execAlnrTxn (tbl : Table) (tx : AlnrTxn) : Option Table :=
+  if tx.valid tbl then some (tx.ops.foldl applyAlnrMut tbl) else none
+
+def execAlnrTxns (tbl : Table) : List AlnrTxn → Option Table
+  | [] => some tbl
+  | tx :: rest =>
+    match execAlnrTxn tbl tx with
+    | none => none
+    | some tbl' => execAlnrTxns tbl' rest
+
+/-- Mirrors `stage-group` in `lib/exp/db/acr_alnr_srv.aln`: stages transactions in FIFO order
+    without mutating the published snapshot; aborts the group on the first validation error. -/
+def alnrStageGroup (snap : Table) (txns : List AlnrTxn)
+    (recs : List (Table × AlnrTxn)) : Option (Table × List (Table × AlnrTxn)) :=
+  match txns with
+  | [] => some (snap, recs)
+  | tx :: rest =>
+    match execAlnrTxn snap tx with
+    | none => none
+    | some snap' => alnrStageGroup snap' rest ((snap, tx) :: recs)
+
+/-- Outcome of `write-group` in `acr_alnr_srv.aln`:
+    - `encodeErr` (`rc = -1`): encoding/size limit rejected before pwrite (status 3, not fenced)
+    - `ioErr` (`rc = -2`): short pwrite or fdatasync failure (status 4, fences owner)
+    - `written bytes`: full pwrite (+ fdatasync when `mode = 0`) succeeded (status 0). -/
+inductive AlnrWriteRc where
+  | encodeErr
+  | ioErr
+  | written (bytes : Nat)
+  deriving DecidableEq, Repr
+
+/-- Coordinator state matching `CommitState` in `lib/exp/db/acr_alnr_srv.aln`. -/
+structure AlnrCommitState where
+  snap : Table
+  fenced : Bool
+  walBytes : Nat
+  syncedBytes : Nat
+  mode : Nat       -- 0 = strict fdatasync, 1 = buffered, 2 = periodic sync
+  txns : Nat
+  batches : Nat
+
+/-- Mirrors `commit-bodies` in `lib/exp/db/acr_alnr_srv.aln`. -/
+def alnrCommitBodies (s : AlnrCommitState) (bs : List AlnrTxn)
+    (writeGroup : List (Table × AlnrTxn) → Bool → AlnrWriteRc) : AlnrCommitState × Nat :=
+  if s.fenced then
+    (s, 4)
+  else
+    match alnrStageGroup s.snap bs [] with
+    | none => (s, 3)
+    | some (stagedSnap, recs) =>
+      match writeGroup recs (s.mode == 0) with
+      | .encodeErr => (s, 3)
+      | .ioErr => ({ s with fenced := true }, 4)
+      | .written n =>
+        let newBytes := s.walBytes + n
+        let newSynced := if s.mode == 0 then newBytes else s.syncedBytes
+        ({ s with
+            snap := stagedSnap
+            walBytes := newBytes
+            syncedBytes := newSynced
+            txns := s.txns + bs.length
+            batches := s.batches + 1 }, 0)
+
+/-- 24.1 `alnrStageGroup` is linearizable: the final staged snapshot equals sequential
+    execution of the batch in submission order. -/
+theorem alnr_stage_group_linearizable (snap : Table) (bs : List AlnrTxn)
+    (recs : List (Table × AlnrTxn)) (finalSnap : Table) (finalRecs : List (Table × AlnrTxn))
+    (h : alnrStageGroup snap bs recs = some (finalSnap, finalRecs)) :
+    execAlnrTxns snap bs = some finalSnap := by
+  induction bs generalizing snap recs with
+  | nil =>
+    simp [alnrStageGroup] at h
+    simp [execAlnrTxns, h.1]
+  | cons tx rest ih =>
+    simp only [alnrStageGroup] at h
+    cases htx : execAlnrTxn snap tx with
+    | none => rw [htx] at h; cases h
+    | some snap' =>
+      rw [htx] at h
+      simp only [execAlnrTxns, htx]
+      exact ih snap' ((snap, tx) :: recs) h
+
+/-- 24.2 Coalesced WAL group publish linearizability: whenever `alnrCommitBodies` returns
+    status `0`, the newly published snapshot equals sequential execution of the batch on the
+    prior snapshot, and the coordinator remains unfenced. -/
+theorem alnr_commit_group_publish_linearizable (s : AlnrCommitState) (bs : List AlnrTxn)
+    (wg : List (Table × AlnrTxn) → Bool → AlnrWriteRc)
+    (s' : AlnrCommitState)
+    (h : alnrCommitBodies s bs wg = (s', 0)) :
+    execAlnrTxns s.snap bs = some s'.snap ∧ s'.fenced = false := by
+  unfold alnrCommitBodies at h
+  cases hf : s.fenced with
+  | true => simp [hf] at h
+  | false =>
+    simp only [hf, Bool.false_eq_true, ↓reduceIte] at h
+    cases hst : alnrStageGroup s.snap bs [] with
+    | none => simp [hst] at h
+    | some pair =>
+      rcases pair with ⟨stagedSnap, recs⟩
+      simp only [hst] at h
+      cases hwg : wg recs (s.mode == 0) with
+      | encodeErr => simp [hwg] at h
+      | ioErr => simp [hwg] at h
+      | written n =>
+        simp only [hwg, Prod.mk.injEq, and_true] at h
+        subst h
+        exact ⟨alnr_stage_group_linearizable s.snap bs [] stagedSnap recs hst, by simp⟩
+
+/-- 24.3 Strict-mode durable prefix safety: in tier 0 (`mode = 0`), a status `0` reply implies
+    the entire group's WAL bytes were written and fdatasynced before snapshot publication. -/
+theorem alnr_commit_strict_durable_prefix (s : AlnrCommitState) (bs : List AlnrTxn)
+    (wg : List (Table × AlnrTxn) → Bool → AlnrWriteRc) (s' : AlnrCommitState)
+    (hmode : s.mode = 0)
+    (h : alnrCommitBodies s bs wg = (s', 0)) :
+    s'.syncedBytes = s'.walBytes ∧ s.walBytes ≤ s'.walBytes := by
+  unfold alnrCommitBodies at h
+  cases hf : s.fenced with
+  | true => simp [hf] at h
+  | false =>
+    simp only [hf, Bool.false_eq_true, ↓reduceIte] at h
+    cases hst : alnrStageGroup s.snap bs [] with
+    | none => simp [hst] at h
+    | some pair =>
+      rcases pair with ⟨stagedSnap, recs⟩
+      simp only [hst] at h
+      cases hwg : wg recs (s.mode == 0) with
+      | encodeErr => simp [hwg] at h
+      | ioErr => simp [hwg] at h
+      | written n =>
+        simp only [hwg, Prod.mk.injEq, and_true] at h
+        subst h
+        simp [hmode]
+
+/-- 24.4 Fail-closed fencing on `rc = -2` (`ioErr`): sets `fenced = true`, returns status `4`,
+    retains the exact pre-batch snapshot (zero partial publication), and never advances `walBytes`. -/
+theorem alnr_commit_io_err_fences_no_publish (s : AlnrCommitState) (bs : List AlnrTxn)
+    (wg : List (Table × AlnrTxn) → Bool → AlnrWriteRc)
+    (huf : s.fenced = false)
+    (stagedSnap : Table) (recs : List (Table × AlnrTxn))
+    (hst : alnrStageGroup s.snap bs [] = some (stagedSnap, recs))
+    (hio : wg recs (s.mode == 0) = .ioErr) :
+    let res := alnrCommitBodies s bs wg
+    res.2 = 4 ∧ res.1.fenced = true ∧ res.1.snap = s.snap ∧ res.1.walBytes = s.walBytes := by
+  simp [alnrCommitBodies, huf, hst, hio]
+
+/-- 24.5 Encode/size-cap rejection on `rc = -1` (`encodeErr`): returns status `3`, leaves
+    snapshot and `walBytes` untouched, and does NOT fence the coordinator. -/
+theorem alnr_commit_encode_err_no_publish_no_fence (s : AlnrCommitState) (bs : List AlnrTxn)
+    (wg : List (Table × AlnrTxn) → Bool → AlnrWriteRc)
+    (huf : s.fenced = false)
+    (stagedSnap : Table) (recs : List (Table × AlnrTxn))
+    (hst : alnrStageGroup s.snap bs [] = some (stagedSnap, recs))
+    (henc : wg recs (s.mode == 0) = .encodeErr) :
+    let res := alnrCommitBodies s bs wg
+    res.2 = 3 ∧ res.1.fenced = false ∧ res.1.snap = s.snap ∧ res.1.walBytes = s.walBytes := by
+  simp [alnrCommitBodies, huf, hst, henc]
+
+/-- 24.6 Sticky fence safety: once `s.fenced = true`, every subsequent `alnrCommitBodies`
+    immediately returns status `4` without touching snapshot or `walBytes`. -/
+theorem alnr_fenced_rejects_all_subsequent_writes (s : AlnrCommitState) (bs : List AlnrTxn)
+    (wg : List (Table × AlnrTxn) → Bool → AlnrWriteRc)
+    (hf : s.fenced = true) :
+    alnrCommitBodies s bs wg = (s, 4) := by
+  simp [alnrCommitBodies, hf]
+
+/-- `alnr-frame-limit` in `lib/exp/db/acr_alnr_srv.aln` (1 MiB). -/
+def alnrFrameLimit : Nat := 1048576
+
+/-- Mirrors `pipe-reply` in `lib/exp/db/acr_alnr_srv.aln`: reserves 6 bytes for every remaining
+    entry and degrades any oversized sub-reply to status `5` with empty body. -/
+def alnrPipeReplySize (curSize bodyLen left : Nat) : Nat × Nat :=
+  let fits := curSize + 7 + bodyLen + left * 6 ≤ alnrFrameLimit
+  let usedBody := if fits then bodyLen else 0
+  let usedStatus := if fits then 0 else 5
+  (curSize + 6 + usedBody, usedStatus)
+
+def alnrRunPipeSizes (curSize : Nat) : List Nat → Nat
+  | [] => curSize
+  | bodyLen :: rest =>
+    let (nextSize, _) := alnrPipeReplySize curSize bodyLen rest.length
+    alnrRunPipeSizes nextSize rest
+
+/-- 24.7 Single-step `OP_PIPELINE` budget invariant: if the remaining reservation fits in
+    `alnrFrameLimit`, emitting one entry preserves the reservation for all remaining entries. -/
+theorem alnr_pipe_reply_preserves_budget (curSize bodyLen left : Nat)
+    (hinv : curSize + 1 + (left + 1) * 6 ≤ alnrFrameLimit) :
+    (alnrPipeReplySize curSize bodyLen left).1 + 1 + left * 6 ≤ alnrFrameLimit := by
+  unfold alnrPipeReplySize
+  by_cases hfits : curSize + 7 + bodyLen + left * 6 ≤ alnrFrameLimit
+  · simp only [hfits, ↓reduceIte]
+    omega
+  · simp only [hfits, ↓reduceIte]
+    omega
+
+/-- 24.8 Whole-pipeline frame-limit safety: starting from the 4-byte `u32 count` header with
+    at most 64 sub-requests (matching `dispatch-pipe`), the assembled `OP_PIPELINE` reply
+    plus its 1-byte outer status ALWAYS fits within `alnrFrameLimit` (1 MiB). -/
+theorem alnr_pipeline_never_overflows_frame_limit (bodyLens : List Nat)
+    (hlen : bodyLens.length ≤ 64) :
+    alnrRunPipeSizes 4 bodyLens + 1 ≤ alnrFrameLimit := by
+  suffices hgen : ∀ (sz : Nat) (xs : List Nat),
+      sz + 1 + xs.length * 6 ≤ alnrFrameLimit → alnrRunPipeSizes sz xs + 1 ≤ alnrFrameLimit by
+    apply hgen 4 bodyLens
+    unfold alnrFrameLimit
+    omega
+  intro sz xs
+  induction xs generalizing sz with
+  | nil =>
+    intro h
+    simp [alnrRunPipeSizes] at *
+    omega
+  | cons b rest ih =>
+    intro h
+    simp only [alnrRunPipeSizes]
+    apply ih
+    have hstep := alnr_pipe_reply_preserves_budget sz b rest.length (by simp at h; omega)
+    exact hstep
+
+/-! ## 25. Generation-Tagged WalWriter Token Fencing & O(N) Bulk OrdTree Ingest (`wal.aln` & `store.aln`) -/
+
+inductive WalSyncMode where
+  | unbuffered
+  | buffered
+  | always
+  deriving DecidableEq, Repr
+
+/-- Shared lifecycle token slot table modeling `fd-mmap-ro` / `fd-munmap` / `fd-mmap-len`
+    generation-tagged slot fencing in `lib/exp/db/wal.aln`. -/
+structure WalTokSlot where
+  alive : Bool
+  gen : Nat
+  deriving DecidableEq, Repr
+
+abbrev WalTokTable := Nat → WalTokSlot
+
+structure WalToken where
+  slot : Nat
+  gen : Nat
+  deriving DecidableEq, Repr
+
+/-- Mirrors `WalWriter` in `lib/exp/db/wal.aln`. -/
+structure WalWriterSt where
+  fd : Nat
+  fileOff : Nat
+  bufLen : Nat
+  bufCap : Nat
+  syncMode : WalSyncMode
+  fenced : Bool
+  tok : WalToken
+  syncedOff : Nat
+  deriving DecidableEq, Repr
+
+/-- Mirrors `wal-writer-alive-p` in `lib/exp/db/wal.aln`. -/
+def walWriterAlive (tt : WalTokTable) (w : WalWriterSt) : Bool :=
+  !w.fenced && (tt w.tok.slot).alive && (tt w.tok.slot).gen == w.tok.gen
+
+/-- Mirrors `wal-writer-close-fd-once` in `lib/exp/db/wal.aln`: atomically claims the shared
+    token (marking slot dead and bumping generation) and returns `true` iff this call performed
+    the unique `fd-close`. -/
+def walWriterCloseFdOnce (tt : WalTokTable) (w : WalWriterSt) : WalTokTable × Bool :=
+  if (tt w.tok.slot).alive && (tt w.tok.slot).gen == w.tok.gen then
+    (fun s => if s == w.tok.slot then { alive := false, gen := (tt s).gen + 1 } else tt s, true)
+  else
+    (tt, false)
+
+/-- Reallocating a closed token slot for a new WAL fd reuses the generation already bumped
+    on close (`munmap`), matching `rt_w1u` / `rt_mmap_tab` slot reuse identically. -/
+def walTokReuseSlot (tt : WalTokTable) (slot : Nat) : WalTokTable :=
+  fun s => if s == slot then { alive := true, gen := (tt s).gen } else tt s
+
+/-- Mirrors `wal-writer-append-checked` (success path) in `lib/exp/db/wal.aln`. -/
+def walWriterAppend (tt : WalTokTable) (w : WalWriterSt) (frameLen : Nat)
+    (syncOverride : Bool) : Option WalWriterSt :=
+  if !walWriterAlive tt w then none
+  else
+    let doSync := syncOverride || (w.syncMode == .always)
+    let useBuf := !doSync && (w.syncMode == .buffered)
+    let nextLen := w.bufLen + frameLen
+    if doSync || !useBuf || nextLen ≥ w.bufCap then
+      let newOff := w.fileOff + nextLen
+      let newSynced := if doSync then newOff else w.syncedOff
+      some { w with fileOff := newOff, bufLen := 0, syncedOff := newSynced }
+    else
+      some { w with bufLen := nextLen }
+
+/-- Mirrors `wal-writer-flush-checked` (success path) in `lib/exp/db/wal.aln`. -/
+def walWriterFlush (tt : WalTokTable) (w : WalWriterSt) (doSync : Bool) : Option WalWriterSt :=
+  if !walWriterAlive tt w then none
+  else
+    let newOff := w.fileOff + w.bufLen
+    let newSynced := if doSync then newOff else w.syncedOff
+    some { w with fileOff := newOff, bufLen := 0, syncedOff := newSynced }
+
+/-- 25.1 One-shot fd close soundness: closing/fencing via `walWriterCloseFdOnce` invalidates
+    ALL stale handle copies sharing `(slot, gen)`, and any second close on a stale copy
+    returns `false` (never double-closes the fd). -/
+theorem wal_writer_close_once_invalidates_all_copies (tt : WalTokTable) (w1 w2 : WalWriterSt)
+    (hsame : w2.tok = w1.tok) :
+    let (tt', _) := walWriterCloseFdOnce tt w1
+    walWriterAlive tt' w2 = false ∧ (walWriterCloseFdOnce tt' w2).2 = false := by
+  unfold walWriterCloseFdOnce
+  by_cases hlive : (tt w1.tok.slot).alive && (tt w1.tok.slot).gen == w1.tok.gen
+  · simp only [hlive, ↓reduceIte, walWriterAlive, hsame, beq_self_eq_true, Bool.false_eq_true,
+               Bool.and_false, Bool.false_and, and_self]
+  · simp only [hlive, walWriterAlive, hsame]
+    have hnot : ((tt w1.tok.slot).alive && (tt w1.tok.slot).gen == w1.tok.gen) = false := by
+      cases h : ((tt w1.tok.slot).alive && (tt w1.tok.slot).gen == w1.tok.gen)
+      · rfl
+      · exact absurd h hlive
+    constructor
+    · cases w2.fenced <;> simp [hnot]
+    · simp [hnot]
+
+/-- 25.2 Generation-tagged ABA immunity: after `walWriterCloseFdOnce` and slot reuse via
+    `walTokReuseSlot`, any stale copy `w2` holding the old `(slot, gen)` is rejected by
+    `walWriterAlive`, `walWriterAppend`, and `walWriterCloseFdOnce`. -/
+theorem wal_writer_stale_token_rejected_on_reuse (tt : WalTokTable) (w1 w2 : WalWriterSt)
+    (hsame : w2.tok = w1.tok)
+    (hlive : (tt w1.tok.slot).alive = true ∧ (tt w1.tok.slot).gen = w1.tok.gen)
+    (frameLen : Nat) (syncOv : Bool) :
+    let tt1 := (walWriterCloseFdOnce tt w1).1
+    let tt2 := walTokReuseSlot tt1 w1.tok.slot
+    walWriterAlive tt2 w2 = false ∧
+    walWriterAppend tt2 w2 frameLen syncOv = none ∧
+    (walWriterCloseFdOnce tt2 w2).2 = false := by
+  let tt2 := walTokReuseSlot (walWriterCloseFdOnce tt w1).1 w1.tok.slot
+  have hslot : tt2 w1.tok.slot = { alive := true, gen := w1.tok.gen + 1 } := by
+    simp [tt2, walTokReuseSlot, walWriterCloseFdOnce, hlive.1, hlive.2]
+  have hgenNe : (w1.tok.gen + 1 == w1.tok.gen) = false := by
+    rw [beq_eq_false_iff_ne]; omega
+  have halive : walWriterAlive tt2 w2 = false := by
+    unfold walWriterAlive
+    rw [hsame, hslot]
+    cases w2.fenced <;> simp [hgenNe]
+  refine ⟨halive, ?_, ?_⟩
+  · change walWriterAppend tt2 w2 frameLen syncOv = none
+    simp [walWriterAppend, halive]
+  · change (walWriterCloseFdOnce tt2 w2).2 = false
+    unfold walWriterCloseFdOnce
+    rw [hsame, hslot]
+    simp [hgenNe]
+
+/-- 25.3 `WalSyncAlways` durability invariant: every successful append leaves `bufLen = 0`
+    and `syncedOff = fileOff` (zero un-synced buffered bytes). -/
+theorem wal_sync_always_zero_buffered_and_synced (tt : WalTokTable) (w w' : WalWriterSt)
+    (frameLen : Nat) (syncOv : Bool)
+    (hmode : w.syncMode = .always)
+    (h : walWriterAppend tt w frameLen syncOv = some w') :
+    w'.bufLen = 0 ∧ w'.syncedOff = w'.fileOff := by
+  unfold walWriterAppend at h
+  cases ha : walWriterAlive tt w with
+  | false => rw [ha] at h; simp at h
+  | true =>
+    rw [ha] at h
+    simp [hmode] at h
+    subst h
+    exact ⟨rfl, rfl⟩
+
+/-- 25.4 `WalSyncBuffered` flush invariant: `walWriterFlush tt w true` drains all buffered
+    bytes positionally (`fileOff' = fileOff + bufLen`), resets `bufLen = 0`, and syncs up to
+    `fileOff'`. -/
+theorem wal_sync_buffered_flush_drains_all (tt : WalTokTable) (w w' : WalWriterSt)
+    (h : walWriterFlush tt w true = some w') :
+    w'.bufLen = 0 ∧ w'.fileOff = w.fileOff + w.bufLen ∧ w'.syncedOff = w'.fileOff := by
+  unfold walWriterFlush at h
+  cases ha : walWriterAlive tt w with
+  | false => rw [ha] at h; simp at h
+  | true =>
+    rw [ha] at h
+    simp at h
+    subst h
+    exact ⟨rfl, rfl, rfl⟩
+
+/-- 25.5 Positional WAL offset monotonicity & byte conservation (no `O_APPEND` duplication):
+    every successful append preserves `w'.fileOff + w'.bufLen = w.fileOff + w.bufLen + frameLen`
+    and `w.fileOff ≤ w'.fileOff`. -/
+theorem wal_writer_offset_monotone (tt : WalTokTable) (w w' : WalWriterSt)
+    (frameLen : Nat) (syncOv : Bool)
+    (h : walWriterAppend tt w frameLen syncOv = some w') :
+    w'.fileOff + w'.bufLen = w.fileOff + w.bufLen + frameLen ∧ w.fileOff ≤ w'.fileOff := by
+  unfold walWriterAppend at h
+  cases ha : walWriterAlive tt w with
+  | false => simp [ha] at h
+  | true =>
+    simp only [ha, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+    split at h
+    · simp only [Option.some.injEq] at h
+      subst h
+      simp only [Nat.add_zero]
+      omega
+    · simp only [Option.some.injEq] at h
+      subst h
+      simp only
+      omega
+
+/-- Balanced `OrdTree` modeling `build-ord-pk-range` in `lib/exp/db/store.aln`. -/
+inductive BulkOrdTree where
+  | empty
+  | node (h : Nat) (sz : Nat) (key : Int) (l r : BulkOrdTree)
+  deriving DecidableEq, Repr
+
+def bulkOrdHeight : BulkOrdTree → Nat
+  | .empty => 0
+  | .node h _ _ _ _ => h
+
+def bulkOrdSize : BulkOrdTree → Nat
+  | .empty => 0
+  | .node _ sz _ _ _ => sz
+
+def bulkOrdInorder : BulkOrdTree → List Int
+  | .empty => []
+  | .node _ _ k l r => bulkOrdInorder l ++ [k] ++ bulkOrdInorder r
+
+/-- Mirrors `build-ord-pk-range` in `lib/exp/db/store.aln`: splits sorted slice at `mid = n / 2`
+    in O(N) with zero rotations. -/
+def buildOrdPkRange (pks : List Int) : BulkOrdTree :=
+  match hlen : pks.length with
+  | 0 => .empty
+  | n + 1 =>
+    let mid := (n + 1) / 2
+    let left := pks.take mid
+    let pivot := pks[mid]'(by omega)
+    let right := pks.drop (mid + 1)
+    let l := buildOrdPkRange left
+    let r := buildOrdPkRange right
+    let hl := bulkOrdHeight l
+    let hr := bulkOrdHeight r
+    .node (1 + max hl hr) (n + 1) pivot l r
+termination_by pks.length
+decreasing_by
+  · simp [List.length_take]; omega
+  · simp [List.length_drop]; omega
+
+def bulkOrdIsBst : BulkOrdTree → Prop
+  | .empty => True
+  | .node _ _ k l r =>
+    bulkOrdIsBst l ∧ bulkOrdIsBst r ∧
+    (∀ x ∈ bulkOrdInorder l, x < k) ∧
+    (∀ y ∈ bulkOrdInorder r, k < y)
+
+private theorem list_split_at_mid (xs : List Int) (mid : Nat) (hmid : mid < xs.length) :
+    xs.take mid ++ [xs[mid]] ++ xs.drop (mid + 1) = xs := by
+  have h1 : xs.take mid ++ xs.drop mid = xs := List.take_append_drop mid xs
+  have h2 : xs.drop mid = xs[mid] :: xs.drop (mid + 1) := List.drop_eq_getElem_cons hmid
+  rw [h2] at h1
+  simp
+
+/-- 25.6 `buildOrdPkRange` exact inorder preservation: the inorder traversal of the constructed
+    `OrdTree` equals the input key list `pks` identically. -/
+theorem build_ord_pk_inorder_exact (pks : List Int) :
+    bulkOrdInorder (buildOrdPkRange pks) = pks := by
+  unfold buildOrdPkRange
+  split
+  · rename_i hlen
+    exact (List.eq_nil_of_length_eq_zero hlen).symm
+  · rename_i n hlen
+    simp only [bulkOrdInorder]
+    have hlt1 : (pks.take ((n + 1) / 2)).length < pks.length := by
+      simp [List.length_take]; omega
+    have hlt2 : (pks.drop ((n + 1) / 2 + 1)).length < pks.length := by
+      simp [List.length_drop]; omega
+    rw [build_ord_pk_inorder_exact (pks.take ((n + 1) / 2))]
+    rw [build_ord_pk_inorder_exact (pks.drop ((n + 1) / 2 + 1))]
+    exact list_split_at_mid pks ((n + 1) / 2) (by omega)
+termination_by pks.length
+
+private theorem pairwise_split_mid {xs : List Int} {mid : Nat} (hmid : mid < xs.length)
+    (hp : List.Pairwise (· < ·) xs) :
+    List.Pairwise (· < ·) (xs.take mid) ∧
+    List.Pairwise (· < ·) (xs.drop (mid + 1)) ∧
+    (∀ x ∈ xs.take mid, x < xs[mid]) ∧
+    (∀ y ∈ xs.drop (mid + 1), xs[mid] < y) := by
+  have hsplit := list_split_at_mid xs mid hmid
+  rw [← hsplit] at hp
+  rw [List.append_assoc, List.pairwise_append] at hp
+  rcases hp with ⟨hpl, hpr_cons, hcross⟩
+  simp only [List.cons_append, List.nil_append, List.pairwise_cons] at hpr_cons
+  rcases hpr_cons with ⟨hmid_lt_r, hpr⟩
+  refine ⟨hpl, hpr, ?_, hmid_lt_r⟩
+  intro x hx
+  exact hcross x hx xs[mid] (List.Mem.head _)
+
+/-- 25.7 `buildOrdPkRange` BST ordering, exact size, and logarithmic height bound:
+    for any strictly sorted input `pks`, `buildOrdPkRange pks` satisfies `bulkOrdIsBst`,
+    `bulkOrdSize = pks.length`, and `2 ^ (bulkOrdHeight - 1) ≤ pks.length` (for `pks ≠ []`). -/
+theorem build_ord_pk_bst_and_log_height (pks : List Int) (hp : List.Pairwise (· < ·) pks) :
+    bulkOrdIsBst (buildOrdPkRange pks) ∧
+    bulkOrdSize (buildOrdPkRange pks) = pks.length ∧
+    (pks.length > 0 → 2 ^ (bulkOrdHeight (buildOrdPkRange pks) - 1) ≤ pks.length) := by
+  unfold buildOrdPkRange
+  split
+  · rename_i hlen
+    simp [hlen, bulkOrdIsBst, bulkOrdSize]
+  · rename_i n hlen
+    simp only [bulkOrdIsBst, bulkOrdSize, bulkOrdHeight]
+    have hmid : (n + 1) / 2 < pks.length := by omega
+    have hsp := pairwise_split_mid hmid hp
+    have hlt1 : (pks.take ((n + 1) / 2)).length < pks.length := by
+      simp [List.length_take]; omega
+    have hlt2 : (pks.drop ((n + 1) / 2 + 1)).length < pks.length := by
+      simp [List.length_drop]; omega
+    have ihL := build_ord_pk_bst_and_log_height (pks.take ((n + 1) / 2)) hsp.1
+    have ihR := build_ord_pk_bst_and_log_height (pks.drop ((n + 1) / 2 + 1)) hsp.2.1
+    refine ⟨⟨ihL.1, ihR.1, ?_, ?_⟩, hlen.symm, ?_⟩
+    · intro x hx
+      rw [build_ord_pk_inorder_exact] at hx
+      exact hsp.2.2.1 x hx
+    · intro y hy
+      rw [build_ord_pk_inorder_exact] at hy
+      exact hsp.2.2.2 y hy
+    · intro _
+      simp only [Nat.add_sub_cancel_left]
+      have hlenL : (pks.take ((n + 1) / 2)).length = (n + 1) / 2 := by
+        simp [List.length_take]; omega
+      have hlenR : (pks.drop ((n + 1) / 2 + 1)).length = n - (n + 1) / 2 := by
+        simp [List.length_drop]; omega
+      have hboundL : 2 ^ bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))) ≤ n + 1 := by
+        cases hhl : bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))) with
+        | zero => simp
+        | succ k =>
+          have hposL : (pks.take ((n + 1) / 2)).length > 0 := by
+            apply Classical.byContradiction
+            intro h0
+            have hz : (pks.take ((n + 1) / 2)).length = 0 := by omega
+            have hnil : pks.take ((n + 1) / 2) = [] := List.eq_nil_of_length_eq_zero hz
+            have hhe : bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))) = 0 := by
+              rw [hnil]; unfold buildOrdPkRange; simp [bulkOrdHeight]
+            omega
+          have h2 := ihL.2.2 hposL
+          rw [hhl, Nat.add_sub_cancel] at h2
+          rw [Nat.pow_succ]
+          omega
+      have hboundR : 2 ^ bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1))) ≤ n + 1 := by
+        cases hhr : bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1))) with
+        | zero => simp
+        | succ k =>
+          have hposR : (pks.drop ((n + 1) / 2 + 1)).length > 0 := by
+            apply Classical.byContradiction
+            intro h0
+            have hz : (pks.drop ((n + 1) / 2 + 1)).length = 0 := by omega
+            have hnil : pks.drop ((n + 1) / 2 + 1) = [] := List.eq_nil_of_length_eq_zero hz
+            have hhe : bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1))) = 0 := by
+              rw [hnil]; unfold buildOrdPkRange; simp [bulkOrdHeight]
+            omega
+          have h2 := ihR.2.2 hposR
+          rw [hhr, Nat.add_sub_cancel] at h2
+          rw [Nat.pow_succ]
+          omega
+      rw [hlen]
+      change 2 ^ max (bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))))
+                     (bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1)))) ≤ n + 1
+      by_cases hle : bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))) ≤
+                     bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1)))
+      · simp [hle, hboundR]
+      · simp [Nat.max_def, hle, hboundL]
+termination_by pks.length
+
+/-- Snapshot with `(txId, lsn)` metadata modeling `db-snap-bulk-put-rows` in `store.aln`. -/
+structure BulkSnap where
+  txId : Nat
+  lsn : Nat
+  tbl : Table
+
+/-- Mirrors `db-snap-bulk-put-rows`: rejects duplicate PKs (pre-existing or within-batch)
+    consistently on empty and non-empty tables, and preserves `(txId, lsn)`. -/
+def bulkPutRows (s : BulkSnap) : List Row → Option BulkSnap
+  | [] => some s
+  | r :: rest =>
+    match s.tbl r.pk with
+    | some _ => none
+    | none => bulkPutRows { s with tbl := tblPut s.tbl r } rest
+
+/-- 25.8 `db-snap-bulk-put-rows` duplicate-PK rejection & metadata invariance:
+    (a) inserting any row whose PK already exists in `s.tbl` fails with `none`;
+    (b) any successful bulk put preserves `txId` and `lsn` and yields the exact same table
+        as sequential `tblPut`. -/
+theorem bulk_put_rows_rejects_dup_and_preserves_meta (s : BulkSnap) (rows : List Row) :
+    (∀ r ∈ rows, (s.tbl r.pk).isSome → bulkPutRows s rows = none) ∧
+    (∀ s', bulkPutRows s rows = some s' →
+      s'.txId = s.txId ∧ s'.lsn = s.lsn ∧ s'.tbl = rows.foldl tblPut s.tbl) := by
+  induction rows generalizing s with
+  | nil =>
+    refine ⟨(fun _ h => by cases h), (fun s' h => ?_)⟩
+    simp [bulkPutRows] at h
+    subst h
+    exact ⟨rfl, rfl, rfl⟩
+  | cons r rest ih =>
+    constructor
+    · intro x hx hsome
+      simp only [bulkPutRows]
+      cases hpk : s.tbl r.pk with
+      | some _ => rfl
+      | none =>
+        rcases List.mem_cons.mp hx with rfl | hmem
+        · rw [hpk] at hsome; simp at hsome
+        · apply (ih { s with tbl := tblPut s.tbl r }).1 x hmem
+          by_cases heq : x.pk = r.pk
+          · rw [heq, hpk] at hsome; simp at hsome
+          · simp [tblPut, heq]; exact hsome
+    · intro s' h
+      simp only [bulkPutRows] at h
+      cases hpk : s.tbl r.pk with
+      | some _ => rw [hpk] at h; cases h
+      | none =>
+        rw [hpk] at h
+        have hrec := (ih { s with tbl := tblPut s.tbl r }).2 s' h
+        exact ⟨hrec.1, hrec.2.1, hrec.2.2⟩
+
+/-! ## 26. Multi-Process Distributed ALNR 2PC Recovery & Quorum Safety (`acr_dist_alnr*.aln`) -/
+
+/-- Mirrors `dist-alnr-txstatus` return values in `lib/exp/db/acr_dist_alnr.aln`:
+    0 committed, 1 still prepared, 2 unknown (aborted), -1 unavailable. -/
+inductive DanTxStatus where
+  | committed
+  | prepared
+  | unknown
+  | unavail
+  deriving DecidableEq, Repr
+
+/-- Mirrors the primary's `ABORT_2PC` (opcode 34) wire status in `acr_dist_alnr.aln`:
+    0 confirmed abort, 3 already committed, or unreachable/uncertain (4/8/254/255). -/
+inductive DanAbortReply where
+  | confirmedAbort
+  | alreadyCommitted
+  | uncertain (code : Nat)
+  deriving DecidableEq, Repr
+
+/-- Mirrors `resolve` return values in `acr_dist_alnr.aln`: 1 commit, 0 abort, -1 in doubt. -/
+inductive DanResolveOut where
+  | commit
+  | abort
+  | inDoubt
+  deriving DecidableEq, Repr
+
+/-- Exact model of `resolve` in `lib/exp/db/acr_dist_alnr.aln`. -/
+def danResolve (st : DanTxStatus) (primKnown : Bool) (abReply : DanAbortReply) : DanResolveOut :=
+  match st with
+  | .committed => .commit
+  | _ =>
+    if !primKnown then .inDoubt
+    else
+      match abReply with
+      | .alreadyCommitted => .commit
+      | .confirmedAbort => .abort
+      | .uncertain _ => .inDoubt
+
+/-- 26.1 2PC `resolve` atomicity: when the primary is unreachable or its abort reply is
+    uncertain (`4`/`8`/`254`/`255`), `resolve` NEVER aborts a secondary (leaves it in doubt). -/
+theorem dan_resolve_unreachable_never_aborts (st : DanTxStatus) (primKnown : Bool)
+    (abReply : DanAbortReply)
+    (hunreach : primKnown = false ∨ ∃ c, abReply = .uncertain c) :
+    danResolve st primKnown abReply ≠ .abort := by
+  rcases hunreach with hfk | ⟨c, hab⟩
+  · cases st <;> simp [danResolve, hfk]
+  · cases st <;> cases primKnown <;> simp [danResolve, hab]
+
+/-- 26.2 Committed-primary safety: if the primary committed (`st = .committed` or
+    `abReply = .alreadyCommitted`), `resolve` NEVER aborts the secondary. -/
+theorem dan_resolve_committed_primary_never_aborts (st : DanTxStatus) (primKnown : Bool)
+    (abReply : DanAbortReply)
+    (hcomm : st = .committed ∨ abReply = .alreadyCommitted) :
+    danResolve st primKnown abReply ≠ .abort := by
+  rcases hcomm with rfl | rfl
+  · simp [danResolve]
+  · cases st <;> cases primKnown <;> simp [danResolve]
+
+/-- 26.3 Presumed-abort confirmation gate: `resolve` returns `.abort` ONLY when the primary
+    was not reported committed, its route was known, AND the primary explicitly confirmed
+    `ABORT_2PC` with status `0`. -/
+theorem dan_resolve_abort_requires_primary_confirmation (st : DanTxStatus) (primKnown : Bool)
+    (abReply : DanAbortReply)
+    (h : danResolve st primKnown abReply = .abort) :
+    st ≠ .committed ∧ primKnown = true ∧ abReply = .confirmedAbort := by
+  cases st <;> cases primKnown <;> cases abReply <;> simp [danResolve] at h ⊢
+
+/-- Count of `true` elements in a boolean indicator over `{0, ..., n-1}`. -/
+def countTrue (n : Nat) (f : Nat → Bool) : Nat :=
+  match n with
+  | 0 => 0
+  | k + 1 => countTrue k f + (if f k then 1 else 0)
+
+private theorem countTrue_sum_le (n : Nat) (q1 q2 : Nat → Bool)
+    (hdisj : ∀ i < n, !(q1 i && q2 i)) :
+    countTrue n q1 + countTrue n q2 ≤ n := by
+  induction n with
+  | zero => simp [countTrue]
+  | succ k ih =>
+    have ih' := ih (fun i hi => hdisj i (Nat.lt_succ_of_lt hi))
+    have hk := hdisj k (Nat.lt_succ_self k)
+    simp only [countTrue]
+    cases h1 : q1 k <;> cases h2 : q2 k <;> simp [h1, h2] at hk ⊢ <;> omega
+
+/-- 26.4 Strict-majority quorum intersection: any two strict-majority quorums `q1`, `q2`
+    in an `rf`-node replica group share at least one common replica `i < rf`. -/
+theorem dan_quorum_strict_majority_intersection (rf : Nat) (q1 q2 : Nat → Bool)
+    (hq1 : 2 * countTrue rf q1 > rf) (hq2 : 2 * countTrue rf q2 > rf) :
+    ∃ i < rf, q1 i = true ∧ q2 i = true := by
+  apply Classical.byContradiction
+  intro hnone
+  have hdisj : ∀ i < rf, !(q1 i && q2 i) := by
+    intro i hi
+    cases h1 : q1 i <;> cases h2 : q2 i <;> simp
+    exact hnone ⟨i, hi, h1, h2⟩
+  have hle := countTrue_sum_le rf q1 q2 hdisj
+  omega
+
+/-- Mirrors `quorum-p` and `do-write` (`PlanReply` branch) in `lib/exp/db/acr_dist_alnr_node.aln`. -/
+def danQuorumP (attachedFols rf : Nat) : Bool :=
+  2 * (1 + attachedFols) > rf
+
+def danDoWritePlanReply (status rf attachedFols : Nat) : Nat :=
+  if status == 0 && rf > 1 && !danQuorumP attachedFols rf then 4 else status
+
+/-- 26.5 Isolated primary fencing: when `rf > 1` and `!(danQuorumP attachedFols rf)`,
+    `do-write` NEVER acknowledges `PlanReply 0` (always returns status `4`). -/
+theorem dan_isolated_primary_never_acks_ok (rf attachedFols : Nat)
+    (hrf : rf > 1) (hnoq : danQuorumP attachedFols rf = false) :
+    danDoWritePlanReply 0 rf attachedFols = 4 := by
+  simp [danDoWritePlanReply, hrf, hnoq]
+
+/-- Online shard split/merge interval transfer (models `dist-alnr-move` / `split` / `merge`). -/
+def danMoveInterval (src dst : List (Nat × Int)) (lo hi : Nat) :
+    List (Nat × Int) × List (Nat × Int) :=
+  let moved := src.filter (fun p => lo ≤ p.1 && p.1 ≤ hi)
+  let kept := src.filter (fun p => !(lo ≤ p.1 && p.1 ≤ hi))
+  (kept, dst ++ moved)
+
+def danSumBalances : List (Nat × Int) → Int
+  | [] => 0
+  | (_, v) :: rest => v + danSumBalances rest
+
+private theorem danSumBalances_append (a b : List (Nat × Int)) :
+    danSumBalances (a ++ b) = danSumBalances a + danSumBalances b := by
+  induction a with
+  | nil => simp [danSumBalances]
+  | cons p rest ih =>
+    rcases p with ⟨k, v⟩
+    simp [danSumBalances, ih, Int.add_assoc]
+
+private theorem filter_len_partition {α : Type} (xs : List α) (p : α → Bool) :
+    (xs.filter p).length + (xs.filter (fun x => !p x)).length = xs.length := by
+  induction xs with
+  | nil => simp
+  | cons x rest ih =>
+    cases hx : p x <;> simp [List.filter, hx] <;> omega
+
+private theorem filter_sum_partition (xs : List (Nat × Int)) (p : Nat × Int → Bool) :
+    danSumBalances (xs.filter p) + danSumBalances (xs.filter (fun x => !p x)) = danSumBalances xs := by
+  induction xs with
+  | nil => simp [danSumBalances]
+  | cons x rest ih =>
+    rcases x with ⟨k, v⟩
+    cases hx : p (k, v) <;> simp [List.filter, hx, danSumBalances] <;> omega
+
+/-- 26.6 Online split/merge row-count conservation across source and destination shards. -/
+theorem dan_move_conserves_row_count (src dst : List (Nat × Int)) (lo hi : Nat) :
+    let (src', dst') := danMoveInterval src dst lo hi
+    src'.length + dst'.length = src.length + dst.length := by
+  simp only [danMoveInterval, List.length_append]
+  have hpart := filter_len_partition src (fun p => lo ≤ p.1 && p.1 ≤ hi)
+  omega
+
+/-- 26.7 Online split/merge balance-sum conservation across source and destination shards. -/
+theorem dan_move_conserves_balance_sum (src dst : List (Nat × Int)) (lo hi : Nat) :
+    let (src', dst') := danMoveInterval src dst lo hi
+    danSumBalances src' + danSumBalances dst' = danSumBalances src + danSumBalances dst := by
+  simp only [danMoveInterval, danSumBalances_append]
+  have hpart := filter_sum_partition src (fun p => lo ≤ p.1 && p.1 ≤ hi)
+  omega
+
+/-- Mirrors `dist-alnr-hybrid` -> `aq/aql-rrf ... k` in `lib/exp/db/acr_dist_alnr.aln`:
+    `none` models a shard failure (fails closed), `some []` models zero hits on one modality.
+    When both modalities succeed, RRF fuses both candidate lists and returns the top-`k` prefix;
+    when lexical hits are empty (`fh = []`), strictly decreasing reciprocal rank `1/(60+i)`
+    preserves the vector hit order truncated to `k` (`vh.take k`). -/
+def danHybridMerge (vecRaw ftsRaw : Option (List Nat)) (k : Nat) : Option (List Nat) :=
+  match vecRaw, ftsRaw with
+  | some vh, some fh => some ((vh ++ fh.filter (fun pk => !vh.contains pk)).take k)
+  | _, _ => none
+
+/-- 26.8 `dist-alnr-hybrid` RRF modality preservation: when BM25 returns zero lexical hits
+    (`some []`), for any `k > 0` and non-empty vector hits `vs`, RRF preserves the top-`k`
+    vector prefix `vs.take k` with length `min vs.length k > 0` (and a shard failure `none`
+    on either side fails closed with `none`). -/
+theorem dan_hybrid_empty_fts_preserves_vec_hits (vs : List Nat) (k : Nat)
+    (hvs : vs ≠ []) (hk : 0 < k) :
+    danHybridMerge (some vs) (some []) k = some (vs.take k) ∧
+    (vs.take k).length = min vs.length k ∧
+    0 < (vs.take k).length ∧
+    danHybridMerge (some vs) none k = none ∧
+    danHybridMerge none (some vs) k = none := by
+  have hlen : 0 < vs.length := by
+    cases vs with
+    | nil => exact absurd rfl hvs
+    | cons _ _ => simp
+  refine ⟨?_, ?_, ?_, rfl, rfl⟩
+  · simp [danHybridMerge]
+  · rw [List.length_take]; omega
+  · rw [List.length_take]; omega
+
+/-! ## 27. Cost-Based AQL Optimizer Plan Equivalence (`aql_opt.aln`) -/
+
+/-- Predicate AST matching `AqlPred` handled by `bounds` in `lib/exp/db/aql_opt.aln`. -/
+inductive OptPred where
+  | trueP
+  | eqP (col : Nat) (v : Int)
+  | betweenP (col : Nat) (lo hi : Int)
+  | gtP (col : Nat) (v : Int)
+  | geP (col : Nat) (v : Int)
+  | ltP (col : Nat) (v : Int)
+  | leP (col : Nat) (v : Int)
+  | andP (a b : OptPred)
+  | orP (a b : OptPred)
+  | notP (a : OptPred)
+  deriving DecidableEq, Repr
+
+def evalOptPred (row : Nat → Int) : OptPred → Bool
+  | .trueP => true
+  | .eqP c v => row c == v
+  | .betweenP c lo hi => decide (lo ≤ row c) && decide (row c ≤ hi)
+  | .gtP c v => decide (v < row c)
+  | .geP c v => decide (v ≤ row c)
+  | .ltP c v => decide (row c < v)
+  | .leP c v => decide (row c ≤ v)
+  | .andP a b => evalOptPred row a && evalOptPred row b
+  | .orP a b => evalOptPred row a || evalOptPred row b
+  | .notP a => !evalOptPred row a
+
+structure OptBound where
+  col : Nat
+  lo : Option Int
+  hi : Option Int
+  deriving DecidableEq, Repr
+
+def optSingleBound : OptPred → Option OptBound
+  | .eqP c x => some { col := c, lo := some x, hi := some x }
+  | .betweenP c x y => some { col := c, lo := some x, hi := some y }
+  | .gtP c x => some { col := c, lo := some x, hi := none }
+  | .geP c x => some { col := c, lo := some x, hi := none }
+  | .ltP c x => some { col := c, lo := none, hi := some x }
+  | .leP c x => some { col := c, lo := none, hi := some x }
+  | _ => none
+
+/-- Mirrors `bounds` in `lib/exp/db/aql_opt.aln`: descends ONLY into top-level `andP`,
+    never `orP` or `notP`. -/
+def optExtractBounds (p : OptPred) (acc : List OptBound) : List OptBound :=
+  match p with
+  | .andP a b => optExtractBounds a (optExtractBounds b acc)
+  | _ =>
+    match optSingleBound p with
+    | none => acc
+    | some b => b :: acc
+
+def optSatBound (row : Nat → Int) (b : OptBound) : Bool :=
+  (match b.lo with | none => true | some lo => decide (lo ≤ row b.col)) &&
+  (match b.hi with | none => true | some hi => decide (row b.col ≤ hi))
+
+/-- 27.1 `bounds` extraction soundness: every bound extracted from `p` (even when `p`
+    contains `orP`/`notP`) is a necessary condition satisfied by every row matching `p`. -/
+theorem opt_bounds_sound_for_pred (row : Nat → Int) (p : OptPred) (acc : List OptBound)
+    (hp : evalOptPred row p = true)
+    (hacc : ∀ b ∈ acc, optSatBound row b = true) :
+    ∀ b ∈ optExtractBounds p acc, optSatBound row b = true := by
+  induction p generalizing acc with
+  | andP a b iha ihb =>
+    simp only [evalOptPred, Bool.and_eq_true] at hp
+    simp only [optExtractBounds]
+    exact iha (optExtractBounds b acc) hp.1 (ihb acc hp.2 hacc)
+  | trueP | orP _ _ | notP _ =>
+    simp only [optExtractBounds, optSingleBound]
+    exact hacc
+  | eqP c v =>
+    simp only [evalOptPred, beq_iff_eq] at hp
+    intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
+    rcases hb with rfl | hmem
+    · simp [optSatBound, hp]
+    · exact hacc b hmem
+  | betweenP c lo hi =>
+    simp only [evalOptPred, Bool.and_eq_true, decide_eq_true_eq] at hp
+    intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
+    rcases hb with rfl | hmem
+    · simp [optSatBound, hp.1, hp.2]
+    · exact hacc b hmem
+  | gtP c v =>
+    simp only [evalOptPred, decide_eq_true_eq] at hp
+    intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
+    rcases hb with rfl | hmem
+    · simp [optSatBound]; omega
+    · exact hacc b hmem
+  | geP c v =>
+    simp only [evalOptPred, decide_eq_true_eq] at hp
+    intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
+    rcases hb with rfl | hmem
+    · simp [optSatBound, hp]
+    · exact hacc b hmem
+  | ltP c v =>
+    simp only [evalOptPred, decide_eq_true_eq] at hp
+    intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
+    rcases hb with rfl | hmem
+    · simp [optSatBound]; omega
+    · exact hacc b hmem
+  | leP c v =>
+    simp only [evalOptPred, decide_eq_true_eq] at hp
+    intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
+    rcases hb with rfl | hmem
+    · simp [optSatBound, hp]
+    · exact hacc b hmem
+
+/-- 27.2 Filter pushdown + residual filter exactness: for any sound superset index predicate
+    `idxCond` implied by `p`, running `aql-filter` as a residual check over the index output
+    produces the exact same rows as a full scan filter. -/
+theorem opt_access_residual_filter_exact {α : Type} (rows : List α) (idxCond pred : α → Bool)
+    (hsound : ∀ r, pred r = true → idxCond r = true) :
+    (rows.filter idxCond).filter pred = rows.filter pred := by
+  induction rows with
+  | nil => rfl
+  | cons r rest ih =>
+    cases hp : pred r with
+    | true =>
+      have hi := hsound r hp
+      simp [List.filter, hi, hp, ih]
+    | false =>
+      cases hi : idxCond r <;> simp [List.filter, hi, hp, ih]
+
+/-- Mirrors `pk-aligned` in `lib/exp/db/aql_opt.aln`. -/
+def optPkAligned (rows : List (Int × (Nat → Int))) (pkCol : Nat) : Bool :=
+  rows.all (fun r => r.2 pkCol == r.1)
+
+/-- 27.3 `pk-aligned` seek soundness: when every row's logical PK column agrees with its
+    storage key (`optPkAligned = true`), a storage-key range probe `[lo, hi]` followed by
+    residual `p` (whose bounds imply `lo ≤ row pkCol ≤ hi`) equals full-scan filtering. -/
+theorem opt_pk_aligned_seek_exact (rows : List (Int × (Nat → Int))) (pkCol : Nat)
+    (lo hi : Int) (p : OptPred)
+    (halign : optPkAligned rows pkCol = true)
+    (himp : ∀ row, evalOptPred row p = true → lo ≤ row pkCol ∧ row pkCol ≤ hi) :
+    (rows.filter (fun r => decide (lo ≤ r.1) && decide (r.1 ≤ hi))).filter
+      (fun r => evalOptPred r.2 p) =
+    rows.filter (fun r => evalOptPred r.2 p) := by
+  induction rows with
+  | nil => rfl
+  | cons r rest ih =>
+    simp only [optPkAligned, List.all_cons, Bool.and_eq_true, beq_iff_eq] at halign
+    have ih' := ih halign.2
+    cases hp : evalOptPred r.2 p with
+    | true =>
+      have hb := himp r.2 hp
+      rw [halign.1] at hb
+      simp [List.filter, hp, hb.1, hb.2, ih']
+    | false =>
+      cases hrg : (decide (lo ≤ r.1) && decide (r.1 ≤ hi)) <;> simp [List.filter, hp, hrg, ih']
+
+/-- Nested-loop inner equi-join emitting `(l, r)` pairs where `lk l = rk r`. -/
+def optNlJoin {α β : Type} (ls : List α) (rs : List β) (lk : α → Int) (rk : β → Int) :
+    List (α × β) :=
+  ls.flatMap (fun l => (rs.filter (fun r => lk l == rk r)).map (fun r => (l, r)))
+
+/-- Mirrors `join-rows` `swap = true` arm in `lib/exp/db/aql_opt.aln`: swaps build/probe
+    sides and projects `(r, l) ↦ (l, r)` to restore `FROM` column order. -/
+def optSwapJoin {α β : Type} (ls : List α) (rs : List β) (lk : α → Int) (rk : β → Int) :
+    List (α × β) :=
+  (optNlJoin rs ls rk lk).map (fun p => (p.2, p.1))
+
+/-- 27.4 Join commutativity & `FROM` projection restoration: swapping build/probe sides and
+    reordering output columns preserves exact row membership (for every pair `(l, r)`). -/
+theorem opt_hash_join_swap_preserves_rows {α β : Type} (ls : List α) (rs : List β)
+    (lk : α → Int) (rk : β → Int) (l : α) (r : β) :
+    (l, r) ∈ optSwapJoin ls rs lk rk ↔ (l, r) ∈ optNlJoin ls rs lk rk := by
+  simp only [optSwapJoin, optNlJoin, List.mem_map, List.mem_flatMap, List.mem_filter, beq_iff_eq]
+  constructor
+  · rintro ⟨⟨r', l'⟩, ⟨r0, hr0, l0, ⟨hl0, hkey⟩, hpair⟩, hswap⟩
+    simp only [Prod.mk.injEq] at hpair hswap
+    rcases hpair with ⟨rfl, rfl⟩
+    rcases hswap with ⟨rfl, rfl⟩
+    exact ⟨l0, hl0, r0, ⟨hr0, hkey.symm⟩, rfl⟩
+  · rintro ⟨l0, hl0, r0, ⟨hr0, hkey⟩, hpair⟩
+    simp only [Prod.mk.injEq] at hpair
+    rcases hpair with ⟨rfl, rfl⟩
+    exact ⟨(r0, l0), ⟨r0, hr0, l0, ⟨hl0, hkey.symm⟩, rfl⟩, rfl⟩
+
+/-- 27.5 `source-order` / `project-order` layout restoration: concatenating shifted column
+    tuples in physical join order and indexing via `layout` recovers the exact logical column. -/
+theorem opt_source_order_restores_projection {α : Type} (a b : List α) (i : Nat)
+    (ha : i < a.length) (j : Nat) (hb : j < b.length) :
+    (a ++ b)[i]'(by simp; omega) = a[i]'ha ∧
+    (a ++ b)[a.length + j]'(by simp; omega) = b[j]'hb := by
+  exact ⟨List.getElem_append_left ha, by simp [List.getElem_append_right]⟩
+
+private theorem length_dropWhile_le {α : Type} (p : α → Bool) (xs : List α) :
+    (xs.dropWhile p).length ≤ xs.length := by
+  induction xs with
+  | nil => simp
+  | cons a rest ih =>
+    simp only [List.dropWhile_cons]
+    cases p a <;> simp <;> omega
+
+private theorem mem_takeWhile_imp {α : Type} {p : α → Bool} {xs : List α} {x : α}
+    (h : x ∈ xs.takeWhile p) : p x = true := by
+  induction xs with
+  | nil => cases h
+  | cons a rest ih =>
+    simp only [List.takeWhile_cons] at h
+    cases ha : p a with
+    | false => simp [ha] at h
+    | true =>
+      simp only [ha, ↓reduceIte, List.mem_cons] at h
+      rcases h with rfl | hmem
+      · exact ha
+      · exact ih hmem
+
+/-- Sorted merge join matching `merge-sorted` in `lib/exp/db/aql_opt.aln`. -/
+def optMergeSorted {α β : Type} (ls : List α) (rs : List β) (lk : α → Int) (rk : β → Int) :
+    List (α × β) :=
+  match ls, rs with
+  | [], _ => []
+  | _, [] => []
+  | l :: ls', r :: rs' =>
+    if lk l < rk r then optMergeSorted ls' (r :: rs') lk rk
+    else if rk r < lk l then optMergeSorted (l :: ls') rs' lk rk
+    else
+      let lSame := l :: ls'.takeWhile (fun x => lk x == lk l)
+      let lRest := ls'.dropWhile (fun x => lk x == lk l)
+      let rSame := r :: rs'.takeWhile (fun y => rk y == rk r)
+      let rRest := rs'.dropWhile (fun y => rk y == rk r)
+      lSame.flatMap (fun x => rSame.map (fun y => (x, y))) ++ optMergeSorted lRest rRest lk rk
+termination_by ls.length + rs.length
+decreasing_by
+  · simp_wf
+  · simp_wf
+  · simp_wf
+    have h1 := length_dropWhile_le (fun x => lk x == lk l) ls'
+    have h2 := length_dropWhile_le (fun y => rk y == rk r) rs'
+    omega
+
+private theorem list_flatMap_congr {α β : Type} (xs : List α) (f g : α → List β)
+    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
+  induction xs with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.flatMap_cons]
+    rw [h a (List.Mem.head _), ih (fun x hx => h x (List.mem_cons_of_mem a hx))]
+
+private theorem sorted_dropWhile_gt {α : Type} (xs : List α) (k : α → Int) (v : Int)
+    (hsort : List.Pairwise (fun a b => k a ≤ k b) xs)
+    (hge : ∀ x ∈ xs, v ≤ k x) :
+    ∀ x ∈ xs.dropWhile (fun x => k x == v), v < k x := by
+  induction xs with
+  | nil => intro x hx; cases hx
+  | cons a rest ih =>
+    simp only [List.dropWhile_cons]
+    cases heq : (k a == v) with
+    | true =>
+      apply ih (List.pairwise_cons.mp hsort).2
+      intro x hx; exact hge x (List.mem_cons_of_mem a hx)
+    | false =>
+      intro x hx
+      have hv := hge x hx
+      rcases List.mem_cons.mp hx with rfl | hmem
+      · rw [beq_eq_false_iff_ne] at heq; omega
+      · have hale := (List.pairwise_cons.mp hsort).1 x hmem
+        have ha_ge := hge a (List.Mem.head _)
+        rw [beq_eq_false_iff_ne] at heq
+        omega
+
+private theorem takeWhile_eq_filter_sorted {α : Type} (xs : List α) (k : α → Int) (v : Int)
+    (hsort : List.Pairwise (fun a b => k a ≤ k b) xs)
+    (hge : ∀ x ∈ xs, v ≤ k x) :
+    xs.takeWhile (fun x => k x == v) = xs.filter (fun x => k x == v) := by
+  induction xs with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.takeWhile_cons, List.filter_cons]
+    cases heq : (k a == v) with
+    | true =>
+      simp only [↓reduceIte, List.cons.injEq, true_and]
+      exact ih (List.pairwise_cons.mp hsort).2 (fun x hx => hge x (List.mem_cons_of_mem a hx))
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      symm
+      rw [List.filter_eq_nil_iff]
+      intro x hx
+      have hale := (List.pairwise_cons.mp hsort).1 x hx
+      have ha_ge := hge a (List.Mem.head _)
+      rw [beq_eq_false_iff_ne] at heq
+      intro hkv
+      rw [beq_iff_eq] at hkv
+      omega
+
+private theorem filter_empty_of_lt {α : Type} (xs : List α) (k : α → Int) (v : Int)
+    (hgt : ∀ x ∈ xs, v < k x) :
+    xs.filter (fun x => v == k x) = [] := by
+  rw [List.filter_eq_nil_iff]
+  intro x hx
+  have := hgt x hx
+  simp [beq_iff_eq]; omega
+
+/-- 27.6 `SortMergeJoin` == `NestedLoopJoin` exact list equality on sorted inputs. -/
+theorem opt_sort_merge_join_eq_nl_join {α β : Type} (ls : List α) (rs : List β)
+    (lk : α → Int) (rk : β → Int)
+    (hls : List.Pairwise (fun a b => lk a ≤ lk b) ls)
+    (hrs : List.Pairwise (fun a b => rk a ≤ rk b) rs) :
+    optMergeSorted ls rs lk rk = optNlJoin ls rs lk rk := by
+  match ls, rs with
+  | [], _ => simp [optMergeSorted, optNlJoin]
+  | l :: ls', [] =>
+    simp [optMergeSorted, optNlJoin]
+  | l :: ls', r :: rs' =>
+    unfold optMergeSorted
+    have hls' := List.pairwise_cons.mp hls
+    have hrs' := List.pairwise_cons.mp hrs
+    by_cases hlt : lk l < rk r
+    · simp only [hlt, ↓reduceIte]
+      rw [opt_sort_merge_join_eq_nl_join ls' (r :: rs') lk rk hls'.2 hrs]
+      simp only [optNlJoin, List.flatMap_cons]
+      have hempty : ((r :: rs').filter (fun y => lk l == rk y)) = [] := by
+        apply filter_empty_of_lt
+        intro y hy
+        rcases List.mem_cons.mp hy with rfl | hmem
+        · exact hlt
+        · have := hrs'.1 y hmem; omega
+      simp [hempty]
+    · simp only [hlt, ↓reduceIte]
+      by_cases hgt : rk r < lk l
+      · simp only [hgt, ↓reduceIte]
+        rw [opt_sort_merge_join_eq_nl_join (l :: ls') rs' lk rk hls hrs'.2]
+        simp only [optNlJoin]
+        apply list_flatMap_congr
+        intro x hx
+        have hge : lk l ≤ lk x := by
+          rcases List.mem_cons.mp hx with rfl | hmem
+          · exact Int.le_refl _
+          · exact hls'.1 x hmem
+        have hne : (lk x == rk r) = false := by rw [beq_eq_false_iff_ne]; omega
+        simp [hne]
+      · simp only [hgt, ↓reduceIte]
+        have heq : lk l = rk r := by omega
+        let lSame := l :: ls'.takeWhile (fun x => lk x == lk l)
+        let lRest := ls'.dropWhile (fun x => lk x == lk l)
+        let rSame := r :: rs'.takeWhile (fun y => rk y == rk r)
+        let rRest := rs'.dropWhile (fun y => rk y == rk r)
+        have hlRest_sort : List.Pairwise (fun a b => lk a ≤ lk b) lRest := by
+          have hsp := List.takeWhile_append_dropWhile (p := fun x => lk x == lk l) (l := ls')
+          rw [← hsp] at hls'
+          exact (List.pairwise_append.mp hls'.2).2.1
+        have hrRest_sort : List.Pairwise (fun a b => rk a ≤ rk b) rRest := by
+          have hsp := List.takeWhile_append_dropWhile (p := fun y => rk y == rk r) (l := rs')
+          rw [← hsp] at hrs'
+          exact (List.pairwise_append.mp hrs'.2).2.1
+        change lSame.flatMap (fun x => rSame.map (fun y => (x, y))) ++
+               optMergeSorted lRest rRest lk rk = optNlJoin (l :: ls') (r :: rs') lk rk
+        rw [opt_sort_merge_join_eq_nl_join lRest rRest lk rk hlRest_sort hrRest_sort]
+        have hlSplit : l :: ls' = lSame ++ lRest := by
+          simp only [lSame, lRest, List.cons_append, List.takeWhile_append_dropWhile]
+        have hrSplit : r :: rs' = rSame ++ rRest := by
+          simp only [rSame, rRest, List.cons_append, List.takeWhile_append_dropWhile]
+        have hrhs : optNlJoin (l :: ls') (r :: rs') lk rk =
+            optNlJoin (lSame ++ lRest) (r :: rs') lk rk := by
+          rw [← hlSplit]
+        rw [hrhs]
+        simp only [optNlJoin, List.flatMap_append]
+        congr 1
+        · apply list_flatMap_congr
+          intro x hx
+          have hkx : lk x = rk r := by
+            rcases List.mem_cons.mp hx with rfl | hmem
+            · exact heq
+            · have htw := mem_takeWhile_imp hmem
+              simp [beq_iff_eq] at htw; omega
+          have hrFilt : (r :: rs').filter (fun y => lk x == rk y) = rSame := by
+            simp only [List.filter_cons, hkx, beq_self_eq_true, ↓reduceIte, rSame, List.cons.injEq, true_and]
+            have htw := takeWhile_eq_filter_sorted rs' rk (rk r) hrs'.2 hrs'.1
+            rw [htw]
+            congr 1; funext y
+            by_cases hy : rk y = rk r
+            · simp [hy]
+            · have h1 : (rk r == rk y) = false := by rw [beq_eq_false_iff_ne]; exact Ne.symm hy
+              have h2 : (rk y == rk r) = false := by rw [beq_eq_false_iff_ne]; exact hy
+              rw [h1, h2]
+          rw [hrFilt]
+        · apply list_flatMap_congr
+          intro x hx
+          have hkx : rk r < lk x := by
+            have := sorted_dropWhile_gt ls' lk (lk l) hls'.2 hls'.1 x hx
+            omega
+          rw [hrSplit, List.filter_append]
+          have hzero : rSame.filter (fun y => lk x == rk y) = [] := by
+            rw [List.filter_eq_nil_iff]
+            intro y hy
+            have hky : rk y = rk r := by
+              rcases List.mem_cons.mp hy with rfl | hmem
+              · rfl
+              · have htw := mem_takeWhile_imp hmem
+                exact beq_iff_eq.mp htw
+            intro heq'
+            rw [beq_iff_eq] at heq'
+            omega
+          rw [hzero, List.nil_append]
+termination_by ls.length + rs.length
+decreasing_by
+  · simp_wf
+  · simp_wf
+  · simp_wf
+    have h1 := length_dropWhile_le (fun x => lk x == lk l) ls'
+    have h2 := length_dropWhile_le (fun y => rk y == rk r) rs'
+    omega
+
+/-- Equi-depth histogram bucket matching `Bucket` / `histogram` / `bucket-tail` in `aql_opt.aln`. -/
+structure OptBucket where
+  low : Int
+  high : Int
+  rows : Nat
+  deriving DecidableEq, Repr
+
+def optBuildHistogram (xs : List Int) (depth : Nat) : List OptBucket :=
+  if h0 : depth = 0 then []
+  else
+    match xs with
+    | [] => []
+    | x :: restXs =>
+      let chunk := (x :: restXs).take depth
+      let rest := (x :: restXs).drop depth
+      let hi := chunk.getLast (by
+        intro hnil
+        have hlen : chunk.length = 0 := by rw [hnil]; rfl
+        have hpos : depth > 0 := Nat.pos_of_ne_zero h0
+        have hmin : chunk.length = min depth (restXs.length + 1) := by
+          simp [chunk, List.length_take]
+        omega)
+      { low := x, high := hi, rows := chunk.length } :: optBuildHistogram rest depth
+termination_by xs.length
+decreasing_by
+  have hpos : depth > 0 := Nat.pos_of_ne_zero h0
+  simp [List.length_drop]
+  omega
+
+private theorem optHistogram_foldl_aux (depth : Nat) (hd : depth > 0) (acc : Nat) (ys : List Int) :
+    (optBuildHistogram ys depth).foldl (fun a b => a + b.rows) acc = acc + ys.length := by
+  have hne : depth ≠ 0 := by omega
+  unfold optBuildHistogram
+  simp only [hne, ↓reduceDIte]
+  match ys with
+  | [] => simp
+  | x :: rest =>
+    simp only [List.foldl_cons]
+    have hlt : ((x :: rest).drop depth).length < (x :: rest).length := by
+      simp [List.length_drop]; omega
+    rw [optHistogram_foldl_aux depth hd (acc + ((x :: rest).take depth).length) ((x :: rest).drop depth)]
+    have hsum : ((x :: rest).take depth).length + ((x :: rest).drop depth).length = (x :: rest).length := by
+      rw [← List.length_append, List.take_append_drop]
+    omega
+termination_by ys.length
+
+/-- 27.7 Equi-depth histogram bucket count conservation: for any `depth > 0`, the sum of
+    bucket row counts equals the exact number of non-null input observations. -/
+theorem opt_histogram_bucket_count_conservation (xs : List Int) (depth : Nat)
+    (hd : depth > 0) :
+    (optBuildHistogram xs depth).foldl (fun acc b => acc + b.rows) 0 = xs.length := by
+  simpa using optHistogram_foldl_aux depth hd 0 xs
+
+/-! ## 28. O(1) CoW DB Branching, 3-Way Merge & Reactive Stream Delta Soundness (`branch.aln` & `acr_aql_stream.aln`) -/
+
+/-- Revision entry matching `Revision` in `lib/exp/db/branch.aln`. -/
+structure BranchRev where
+  lsn : Nat
+  ts : Nat
+  snap : Table
+
+/-- Persistent branch handle matching `Branch` in `lib/exp/db/branch.aln`. -/
+structure DbBranch where
+  name : String
+  headLsn : Nat
+  headTs : Nat
+  headSnap : Table
+  history : List BranchRev  -- stored in strictly ascending LSN order
+
+/-- Mirrors `branch-fork` in `lib/exp/db/branch.aln`: O(1) persistent sharing of head and history. -/
+def dbBranchFork (parent : DbBranch) (newName : String) : DbBranch :=
+  { parent with name := newName }
+
+/-- Mirrors `branch-commit` in `lib/exp/db/branch.aln`: enforces strictly increasing LSN and
+    non-decreasing timestamp. -/
+def dbBranchCommit (b : DbBranch) (snap : Table) (lsn ts : Nat) : Option DbBranch :=
+  if lsn ≤ b.headLsn || ts < b.headTs then none
+  else
+    some { name := b.name
+           headLsn := lsn
+           headTs := ts
+           headSnap := snap
+           history := b.history ++ [{ lsn := lsn, ts := ts, snap := snap }] }
+
+/-- Mirrors `branch-revision-as-of` in `lib/exp/db/branch.aln`: returns the latest revision
+    with `r.lsn ≤ queryLsn`, or `none` if all revisions are newer. -/
+def dbBranchAsOf : List BranchRev → Nat → Option BranchRev
+  | [], _ => none
+  | r :: rest, q =>
+    if r.lsn ≤ q then
+      match dbBranchAsOf rest q with
+      | some r' => some r'
+      | none => some r
+    else
+      none
+
+/-- Well-formed branch history: strictly ascending LSNs, with `headLsn` matching the last entry. -/
+def branchHistorySorted (h : List BranchRev) : Prop :=
+  List.Pairwise (fun a b => a.lsn < b.lsn) h
+
+/-- 28.1 O(1) CoW branch isolation: forking `parent` into `child` and committing to `child`
+    NEVER mutates `parent`'s head snapshot, head LSN, or any historical revision in `parent`. -/
+theorem branch_fork_commit_isolates_parent (parent child : DbBranch) (newName : String)
+    (snap' : Table) (lsn' ts' : Nat)
+    (hfork : child = dbBranchFork parent newName)
+    (hcomm : dbBranchCommit child snap' lsn' ts' = some child') :
+    parent.headSnap = (dbBranchFork parent newName).headSnap ∧
+    ∀ q ≤ parent.headLsn,
+      (∀ r ∈ parent.history, r.lsn ≤ parent.headLsn) →
+      dbBranchAsOf child'.history q = dbBranchAsOf parent.history q := by
+  subst hfork
+  unfold dbBranchCommit at hcomm
+  cases hbad : (decide (lsn' ≤ (dbBranchFork parent newName).headLsn) ||
+                decide (ts' < (dbBranchFork parent newName).headTs)) with
+  | true => simp [hbad] at hcomm
+  | false =>
+    simp only [hbad, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomm
+    subst hcomm
+    have hlt : parent.headLsn < lsn' := by
+      simp only [dbBranchFork, Bool.or_eq_false_iff] at hbad
+      exact Nat.lt_of_not_le (of_decide_eq_false hbad.1)
+    refine ⟨rfl, ?_⟩
+    intro q hq hle
+    simp only [dbBranchFork]
+    have hgt : q < lsn' := by omega
+    have hstep : ∀ (h : List BranchRev),
+        (∀ r ∈ h, r.lsn ≤ parent.headLsn) →
+        dbBranchAsOf (h ++ [{ lsn := lsn', ts := ts', snap := snap' }]) q = dbBranchAsOf h q := by
+      intro h
+      induction h with
+      | nil =>
+        intro _
+        simp [dbBranchAsOf, Nat.not_le.mpr hgt]
+      | cons r rest ih =>
+        intro hall
+        simp only [List.cons_append, dbBranchAsOf]
+        split
+        · rw [ih (fun x hx => hall x (List.mem_cons_of_mem r hx))]
+        · rfl
+    exact hstep parent.history hle
+
+/-- 28.2 Monotonic LSN commits: every successful `dbBranchCommit` strictly increases `headLsn`
+    and preserves strictly ascending LSN ordering in `history`. -/
+theorem branch_commit_strictly_monotone_lsn (b b' : DbBranch) (snap' : Table) (lsn' ts' : Nat)
+    (hsort : branchHistorySorted b.history)
+    (hmax : ∀ r ∈ b.history, r.lsn ≤ b.headLsn)
+    (hcomm : dbBranchCommit b snap' lsn' ts' = some b') :
+    b.headLsn < b'.headLsn ∧ branchHistorySorted b'.history := by
+  unfold dbBranchCommit at hcomm
+  cases hbad : (decide (lsn' ≤ b.headLsn) || decide (ts' < b.headTs)) with
+  | true => simp [hbad] at hcomm
+  | false =>
+    simp only [hbad, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomm
+    subst hcomm
+    have hlt : b.headLsn < lsn' := by
+      simp only [Bool.or_eq_false_iff] at hbad
+      exact Nat.lt_of_not_le (of_decide_eq_false hbad.1)
+    refine ⟨hlt, ?_⟩
+    unfold branchHistorySorted
+    rw [List.pairwise_append]
+    refine ⟨hsort, List.pairwise_singleton _ _, ?_⟩
+    intro a ha c hc
+    simp only [List.mem_singleton] at hc
+    subst hc
+    have := hmax a ha
+    dsimp only
+    omega
+
+/-- 28.3 `branch-as-of` exactness: on any strictly LSN-sorted history `h`, querying at `q`
+    returns the exact revision with maximal LSN `≤ q` (or `none` iff every revision has `lsn > q`). -/
+theorem branch_as_of_exact (h : List BranchRev) (q : Nat) (hsort : branchHistorySorted h) :
+    (∀ r, dbBranchAsOf h q = some r →
+      r ∈ h ∧ r.lsn ≤ q ∧ ∀ r' ∈ h, r'.lsn ≤ q → r'.lsn ≤ r.lsn) ∧
+    (dbBranchAsOf h q = none → ∀ r' ∈ h, q < r'.lsn) := by
+  induction h with
+  | nil =>
+    refine ⟨(fun _ h => by cases h), (fun _ _ hm => by cases hm)⟩
+  | cons a rest ih =>
+    have hs := List.pairwise_cons.mp hsort
+    have ih' := ih hs.2
+    constructor
+    · intro r hr
+      simp only [dbBranchAsOf] at hr
+      split at hr
+      · rename_i hale
+        cases hrest : dbBranchAsOf rest q with
+        | some r2 =>
+          rw [hrest] at hr
+          simp only [Option.some.injEq] at hr
+          subst hr
+          have h2 := ih'.1 r2 hrest
+          refine ⟨List.mem_cons_of_mem a h2.1, h2.2.1, ?_⟩
+          intro r' hr' hle'
+          rcases List.mem_cons.mp hr' with rfl | hmem
+          · have := hs.1 r2 h2.1; omega
+          · exact h2.2.2 r' hmem hle'
+        | none =>
+          rw [hrest] at hr
+          simp only [Option.some.injEq] at hr
+          subst hr
+          refine ⟨List.Mem.head _, hale, ?_⟩
+          intro r' hr' hle'
+          rcases List.mem_cons.mp hr' with rfl | hmem
+          · exact Nat.le_refl _
+          · have hgt := ih'.2 hrest r' hmem
+            omega
+      · cases hr
+    · intro hnone r' hr'
+      simp only [dbBranchAsOf] at hnone
+      split at hnone
+      · cases hrest : dbBranchAsOf rest q <;> rw [hrest] at hnone <;> cases hnone
+      · rename_i hgt
+        rcases List.mem_cons.mp hr' with rfl | hmem
+        · omega
+        · have := hs.1 r' hmem; omega
+
+/-- Per-key 3-way merge rule matching `check-change` + `apply-changes` in `lib/exp/db/branch.aln`:
+    returns `none` on write-write conflict, or `some mergedRow`. -/
+def dbBranchMergeKey (base ours theirs : Option Row) : Option (Option Row) :=
+  if base == theirs then some ours
+  else if base == ours then some theirs
+  else if ours == theirs then some ours
+  else none
+
+/-- Whole-table 3-way merge over a finite key set `keys`: detects ALL conflicts before
+    producing a merged snapshot (returns `none` on any conflict, zero partial mutation). -/
+def dbBranchMerge (base ours theirs : Table) (keys : List Nat) : Option Table :=
+  if keys.any (fun k => (dbBranchMergeKey (base k) (ours k) (theirs k)).isNone) then
+    none
+  else
+    some (fun k =>
+      match dbBranchMergeKey (base k) (ours k) (theirs k) with
+      | some v => v
+      | none => ours k)
+
+/-- 28.4 3-way `branch-merge` commutativity on disjoint write sets: whenever at most one
+    side modifies a key relative to `base`, merging `(ours, theirs)` equals merging
+    `(theirs, ours)` with zero conflicts. -/
+theorem branch_merge_disjoint_commutes (base ours theirs : Option Row)
+    (hdisj : base = ours ∨ base = theirs) :
+    dbBranchMergeKey base ours theirs = dbBranchMergeKey base theirs ours ∧
+    (dbBranchMergeKey base ours theirs).isSome = true := by
+  rcases hdisj with h1 | h2
+  · subst h1
+    by_cases hbt : base = theirs
+    · subst hbt; simp [dbBranchMergeKey]
+    · simp [dbBranchMergeKey, hbt]
+  · subst h2
+    by_cases hbo : base = ours
+    · subst hbo; simp [dbBranchMergeKey]
+    · simp [dbBranchMergeKey, hbo]
+
+/-- 28.5 Convergent-write idempotence: identical edits on both branches deduplicate cleanly
+    with zero conflict. -/
+theorem branch_merge_convergent_idempotent (base ours theirs : Option Row)
+    (hconv : ours = theirs) :
+    dbBranchMergeKey base ours theirs = some ours := by
+  subst hconv
+  by_cases hbo : base = ours <;> simp [dbBranchMergeKey, hbo]
+
+/-- 28.6 Zero partial mutation on conflict: if any key in `keys` has a true write-write
+    conflict (`base k ≠ ours k ∧ base k ≠ theirs k ∧ ours k ≠ theirs k`), `dbBranchMerge`
+    returns `none` (never exposing a partially merged snapshot). -/
+theorem branch_merge_conflict_zero_partial_mutation (base ours theirs : Table)
+    (keys : List Nat) (k : Nat) (hk : k ∈ keys)
+    (h1 : base k ≠ ours k) (h2 : base k ≠ theirs k) (h3 : ours k ≠ theirs k) :
+    dbBranchMerge base ours theirs keys = none := by
+  have hnone : dbBranchMergeKey (base k) (ours k) (theirs k) = none := by
+    simp [dbBranchMergeKey, h1, h2, h3]
+  have hany : keys.any (fun j => (dbBranchMergeKey (base j) (ours j) (theirs j)).isNone) = true := by
+    rw [List.any_eq_true]
+    exact ⟨k, hk, by simp [hnone]⟩
+  simp [dbBranchMerge, hany]
+
+/-- Reactive stream helpers matching `member-row`, `contribution`, and `delta` in
+    `lib/exp/db/acr_aql_stream.aln`. -/
+def streamTblSet (tbl : Table) (k : Nat) (v : Option Row) : Table :=
+  fun j => if j == k then v else tbl j
+
+def streamMember (p : Row → Bool) (r : Option Row) : Nat :=
+  match r with
+  | some row => if p row then 1 else 0
+  | none => 0
+
+def streamContrib (p : Row → Bool) (val : Row → Int) (r : Option Row) : Int :=
+  match r with
+  | some row => if p row then val row else 0
+  | none => 0
+
+/-- Mirrors `delta` for `COUNT` (mode 1): returns `(removed, added)` in `{0, 1} × {0, 1}`. -/
+def streamCountDelta (p : Row → Bool) (oldRow newRow : Option Row) : Nat × Nat :=
+  (streamMember p oldRow, streamMember p newRow)
+
+/-- Mirrors `delta` for `SUM` (mode 2): returns `(oldContrib, newContrib)` separately so
+    `(new - old)` cannot overflow signed `i61` on the wire. -/
+def streamSumDelta (p : Row → Bool) (val : Row → Int) (oldRow newRow : Option Row) : Int × Int :=
+  (streamContrib p val oldRow, streamContrib p val newRow)
+
+def streamCountAgg (p : Row → Bool) (ks : List Nat) (tbl : Table) : Nat :=
+  ks.foldl (fun acc k => acc + streamMember p (tbl k)) 0
+
+def streamSumAgg (p : Row → Bool) (val : Row → Int) (ks : List Nat) (tbl : Table) : Int :=
+  ks.foldl (fun acc k => acc + streamContrib p val (tbl k)) 0
+
+private theorem streamCountAgg_cons (p : Row → Bool) (a : Nat) (rest : List Nat) (tbl : Table) :
+    streamCountAgg p (a :: rest) tbl = streamMember p (tbl a) + streamCountAgg p rest tbl := by
+  suffices h : ∀ (init : Nat) (xs : List Nat),
+      xs.foldl (fun acc k => acc + streamMember p (tbl k)) init =
+      init + xs.foldl (fun acc k => acc + streamMember p (tbl k)) 0 by
+    simpa [streamCountAgg] using h (streamMember p (tbl a)) rest
+  intro init xs
+  induction xs generalizing init with
+  | nil => simp
+  | cons x xs' ih =>
+    simp only [List.foldl_cons, Nat.zero_add]
+    rw [ih (init + streamMember p (tbl x)), ih (streamMember p (tbl x))]
+    omega
+
+private theorem streamSumAgg_cons (p : Row → Bool) (val : Row → Int) (a : Nat) (rest : List Nat)
+    (tbl : Table) :
+    streamSumAgg p val (a :: rest) tbl =
+    streamContrib p val (tbl a) + streamSumAgg p val rest tbl := by
+  suffices h : ∀ (init : Int) (xs : List Nat),
+      xs.foldl (fun acc k => acc + streamContrib p val (tbl k)) init =
+      init + xs.foldl (fun acc k => acc + streamContrib p val (tbl k)) 0 by
+    simpa [streamSumAgg] using h (streamContrib p val (tbl a)) rest
+  intro init xs
+  induction xs generalizing init with
+  | nil => simp
+  | cons x xs' ih =>
+    simp only [List.foldl_cons, Int.zero_add]
+    rw [ih (init + streamContrib p val (tbl x)), ih (streamContrib p val (tbl x))]
+    omega
+
+private theorem streamCountAgg_not_mem (p : Row → Bool) (ks : List Nat) (tbl : Table)
+    (k : Nat) (v : Option Row) (hnot : k ∉ ks) :
+    streamCountAgg p ks (streamTblSet tbl k v) = streamCountAgg p ks tbl := by
+  induction ks with
+  | nil => rfl
+  | cons a rest ih =>
+    have hne : a ≠ k := fun h => hnot (h ▸ List.Mem.head _)
+    have hnot' : k ∉ rest := fun h => hnot (List.mem_cons_of_mem a h)
+    rw [streamCountAgg_cons, streamCountAgg_cons, ih hnot']
+    simp [streamTblSet, hne]
+
+private theorem streamSumAgg_not_mem (p : Row → Bool) (val : Row → Int) (ks : List Nat)
+    (tbl : Table) (k : Nat) (v : Option Row) (hnot : k ∉ ks) :
+    streamSumAgg p val ks (streamTblSet tbl k v) = streamSumAgg p val ks tbl := by
+  induction ks with
+  | nil => rfl
+  | cons a rest ih =>
+    have hne : a ≠ k := fun h => hnot (h ▸ List.Mem.head _)
+    have hnot' : k ∉ rest := fun h => hnot (List.mem_cons_of_mem a h)
+    rw [streamSumAgg_cons, streamSumAgg_cons, ih hnot']
+    simp [streamTblSet, hne]
+
+/-- 28.7 Reactive `COUNT` incremental delta conservation: updating key `k ∈ ks` (with distinct
+    keys `ks`) satisfies `count(tbl') + removed = count(tbl) + added`. -/
+theorem stream_count_delta_conservation (p : Row → Bool) (ks : List Nat) (tbl : Table)
+    (k : Nat) (newRow : Option Row)
+    (hnodup : ks.Nodup) (hk : k ∈ ks) :
+    let (removed, added) := streamCountDelta p (tbl k) newRow
+    streamCountAgg p ks (streamTblSet tbl k newRow) + removed =
+    streamCountAgg p ks tbl + added := by
+  induction ks with
+  | nil => cases hk
+  | cons a rest ih =>
+    have hnd := List.nodup_cons.mp hnodup
+    rcases List.mem_cons.mp hk with rfl | hmem
+    · simp only [streamCountDelta]
+      rw [streamCountAgg_cons, streamCountAgg_cons, streamCountAgg_not_mem p rest tbl k newRow hnd.1]
+      simp [streamTblSet]
+      omega
+    · have hne : a ≠ k := fun h => hnd.1 (h ▸ hmem)
+      have ih' := ih hnd.2 hmem
+      simp only [streamCountDelta] at ih' ⊢
+      rw [streamCountAgg_cons, streamCountAgg_cons]
+      simp only [streamTblSet, beq_iff_eq, hne, ↓reduceIte]
+      omega
+
+/-- 28.8 Reactive `SUM` incremental delta conservation: updating key `k ∈ ks` (with distinct
+    keys `ks`) satisfies `sum(tbl') = sum(tbl) + newContrib - oldContrib` (exact integer
+    conservation using wide accumulator over `(old, new)` pair). -/
+theorem stream_sum_delta_conservation (p : Row → Bool) (val : Row → Int) (ks : List Nat)
+    (tbl : Table) (k : Nat) (newRow : Option Row)
+    (hnodup : ks.Nodup) (hk : k ∈ ks) :
+    let (oldC, newC) := streamSumDelta p val (tbl k) newRow
+    streamSumAgg p val ks (streamTblSet tbl k newRow) =
+    streamSumAgg p val ks tbl + newC - oldC := by
+  induction ks with
+  | nil => cases hk
+  | cons a rest ih =>
+    have hnd := List.nodup_cons.mp hnodup
+    rcases List.mem_cons.mp hk with rfl | hmem
+    · simp only [streamSumDelta]
+      rw [streamSumAgg_cons, streamSumAgg_cons, streamSumAgg_not_mem p val rest tbl k newRow hnd.1]
+      simp [streamTblSet]
+      omega
+    · have hne : a ≠ k := fun h => hnd.1 (h ▸ hmem)
+      have ih' := ih hnd.2 hmem
+      simp only [streamSumDelta] at ih' ⊢
+      rw [streamSumAgg_cons, streamSumAgg_cons]
+      simp only [streamTblSet, beq_iff_eq, hne, ↓reduceIte]
+      omega
+
+/-- Mirrors `State` (`subs` active session list + current `lsn`) and serialized `owner-loop`
+    mailbox messages in `lib/exp/db/acr_aql_stream.aln`. -/
+structure StreamSrvSt where
+  lsn : Nat
+  subs : List Nat
+
+inductive OwnerMsg where
+  | Subscribe (sid : Nat)
+  | Unsubscribe (sid : Nat)
+  | Commit (commitLsn : Nat)
+  deriving DecidableEq, Repr
+
+/-- One serialized `owner-loop` step returning `(nextState, emittedPushes)` where each push
+    is `(sessionId, commitLsn)`. -/
+def streamStep (s : StreamSrvSt) : OwnerMsg → StreamSrvSt × List (Nat × Nat)
+  | .Subscribe sid =>
+    let subs' := if sid ∈ s.subs then s.subs else sid :: s.subs
+    ({ s with subs := subs' }, [])
+  | .Unsubscribe sid =>
+    ({ s with subs := s.subs.filter (fun i => i != sid) }, [])
+  | .Commit commitLsn =>
+    let s' := { s with lsn := max s.lsn commitLsn }
+    (s', s.subs.map (fun i => (i, commitLsn)))
+
+/-- Process a serialized `owner-loop` mailbox, accumulating all emitted `(sid, commitLsn)` pushes. -/
+def streamRunMailbox (s : StreamSrvSt) : List OwnerMsg → StreamSrvSt × List (Nat × Nat)
+  | [] => (s, [])
+  | m :: ms =>
+    let (s1, p1) := streamStep s m
+    let (s2, p2) := streamRunMailbox s1 ms
+    (s2, p1 ++ p2)
+
+private theorem streamRunMailbox_append (s : StreamSrvSt) (m1 m2 : List OwnerMsg) :
+    let (s1, p1) := streamRunMailbox s m1
+    let (s2, p2) := streamRunMailbox s1 m2
+    streamRunMailbox s (m1 ++ m2) = (s2, p1 ++ p2) := by
+  induction m1 generalizing s with
+  | nil => simp [streamRunMailbox]
+  | cons m ms ih =>
+    simp only [List.cons_append, streamRunMailbox]
+    have h := ih (streamStep s m).1
+    simp only [h, List.append_assoc]
+
+private theorem streamRunMailbox_no_push_after_unsub (s : StreamSrvSt) (sid : Nat)
+    (after : List OwnerMsg) (habsent : sid ∉ s.subs)
+    (hnoResub : ∀ m ∈ after, m ≠ OwnerMsg.Subscribe sid) :
+    ∀ p ∈ (streamRunMailbox s after).2, p.1 ≠ sid := by
+  induction after generalizing s with
+  | nil => intro p hp; simp [streamRunMailbox] at hp
+  | cons m ms ih =>
+    have hm : m ≠ OwnerMsg.Subscribe sid := hnoResub m (List.mem_cons_self ..)
+    have hms : ∀ x ∈ ms, x ≠ OwnerMsg.Subscribe sid :=
+      fun x hx => hnoResub x (List.mem_cons_of_mem m hx)
+    simp only [streamRunMailbox, List.mem_append]
+    cases m with
+    | Subscribe sid' =>
+      have hne : sid' ≠ sid := fun h => hm (h ▸ rfl)
+      have habs' : sid ∉ (streamStep s (.Subscribe sid')).1.subs := by
+        simp only [streamStep]
+        split
+        · exact habsent
+        · simp [List.mem_cons, Ne.symm hne, habsent]
+      intro p hp
+      rcases hp with hp1 | hp2
+      · simp [streamStep] at hp1
+      · exact ih (streamStep s (.Subscribe sid')).1 habs' hms p hp2
+    | Unsubscribe sid' =>
+      have habs' : sid ∉ (streamStep s (.Unsubscribe sid')).1.subs := by
+        simp only [streamStep, List.mem_filter]
+        intro h; exact habsent h.1
+      intro p hp
+      rcases hp with hp1 | hp2
+      · simp [streamStep] at hp1
+      · exact ih (streamStep s (.Unsubscribe sid')).1 habs' hms p hp2
+    | Commit lsn =>
+      have habs' : sid ∉ (streamStep s (.Commit lsn)).1.subs := habsent
+      intro p hp
+      rcases hp with hp1 | hp2
+      · simp only [streamStep, List.mem_map] at hp1
+        rcases hp1 with ⟨i, hi, rfl⟩
+        intro heq; exact habsent (heq ▸ hi)
+      · exact ih (streamStep s (.Commit lsn)).1 habs' hms p hp2
+
+/-- 28.9 `UNSUBSCRIBE` serialized mailbox barrier: in `owner-loop`, processing
+    `before ++ [Unsubscribe sid] ++ after` (where `after` does not re-subscribe `sid`)
+    removes `sid` from the active subscriber list at the barrier so every commit in `after`
+    emits ZERO pushes to `sid` (and `before` + `Unsubscribe sid` leaves `sid` absent). -/
+theorem stream_unsubscribe_lsn_barrier (s : StreamSrvSt) (sid : Nat)
+    (before after : List OwnerMsg)
+    (hnoResub : ∀ m ∈ after, m ≠ OwnerMsg.Subscribe sid) :
+    let (s1, pBefore) := streamRunMailbox s (before ++ [OwnerMsg.Unsubscribe sid])
+    let (s2, pAfter) := streamRunMailbox s1 after
+    streamRunMailbox s (before ++ [OwnerMsg.Unsubscribe sid] ++ after) = (s2, pBefore ++ pAfter) ∧
+    sid ∉ s1.subs ∧
+    ∀ p ∈ pAfter, p.1 ≠ sid := by
+  have happ := streamRunMailbox_append s (before ++ [OwnerMsg.Unsubscribe sid]) after
+  have hbar : sid ∉ (streamRunMailbox s (before ++ [OwnerMsg.Unsubscribe sid])).1.subs := by
+    have h1 := streamRunMailbox_append s before [OwnerMsg.Unsubscribe sid]
+    simp [h1, streamRunMailbox, streamStep]
+  refine ⟨happ, hbar, streamRunMailbox_no_push_after_unsub _ sid after hbar hnoResub⟩
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -4926,5 +6685,45 @@ theorem pager_secidx_batch_put_update_del_coherent (ops : List PagerIdxOp)
 #print axioms pager_secidx_update_removes_old_key
 #print axioms pager_secidx_update_coherent
 #print axioms pager_secidx_batch_put_update_del_coherent
+#print axioms alnr_stage_group_linearizable
+#print axioms alnr_commit_group_publish_linearizable
+#print axioms alnr_commit_strict_durable_prefix
+#print axioms alnr_commit_io_err_fences_no_publish
+#print axioms alnr_commit_encode_err_no_publish_no_fence
+#print axioms alnr_fenced_rejects_all_subsequent_writes
+#print axioms alnr_pipe_reply_preserves_budget
+#print axioms alnr_pipeline_never_overflows_frame_limit
+#print axioms wal_writer_close_once_invalidates_all_copies
+#print axioms wal_writer_stale_token_rejected_on_reuse
+#print axioms wal_sync_always_zero_buffered_and_synced
+#print axioms wal_sync_buffered_flush_drains_all
+#print axioms wal_writer_offset_monotone
+#print axioms build_ord_pk_inorder_exact
+#print axioms build_ord_pk_bst_and_log_height
+#print axioms bulk_put_rows_rejects_dup_and_preserves_meta
+#print axioms dan_resolve_unreachable_never_aborts
+#print axioms dan_resolve_committed_primary_never_aborts
+#print axioms dan_resolve_abort_requires_primary_confirmation
+#print axioms dan_quorum_strict_majority_intersection
+#print axioms dan_isolated_primary_never_acks_ok
+#print axioms dan_move_conserves_row_count
+#print axioms dan_move_conserves_balance_sum
+#print axioms dan_hybrid_empty_fts_preserves_vec_hits
+#print axioms opt_bounds_sound_for_pred
+#print axioms opt_access_residual_filter_exact
+#print axioms opt_pk_aligned_seek_exact
+#print axioms opt_hash_join_swap_preserves_rows
+#print axioms opt_source_order_restores_projection
+#print axioms opt_sort_merge_join_eq_nl_join
+#print axioms opt_histogram_bucket_count_conservation
+#print axioms branch_fork_commit_isolates_parent
+#print axioms branch_commit_strictly_monotone_lsn
+#print axioms branch_as_of_exact
+#print axioms branch_merge_disjoint_commutes
+#print axioms branch_merge_convergent_idempotent
+#print axioms branch_merge_conflict_zero_partial_mutation
+#print axioms stream_count_delta_conservation
+#print axioms stream_sum_delta_conservation
+#print axioms stream_unsubscribe_lsn_barrier
 
 end AlienDbSafety
