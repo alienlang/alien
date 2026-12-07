@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 72 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 68 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_dual_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_push_all/2, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_thin/1, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_live/8, xa_air_l_dual_ret_f64_p/2, xa_air_l_dual_proven_p/2, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs/2, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_items/3, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2]).
+-export([xa_air_l_dual_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_push_all/2, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs/2, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_items/3, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2]).
 
 %% True when dual entries may be built: not for an `.xao` unit (other units call its names directly), the sandbox (its
 %% step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
@@ -243,16 +243,6 @@ xa_air_l_dual_cands(Defs, Locals, Exports, FnSigs, Cmod, Tfn, Cands, Acc) ->
             )
     end.
 
-%% The functions the M4b inliner may inline into their callers (xa-air-m4b-inline-plan) when this compile runs it, at
-%% -O2 on x86-64 without `--caps`; else an empty map (an AArch64 build names its target, xa-be-a64-cmod-with-tgt).
-xa_air_l_dual_thin(Cmod) ->
-    case (al_truthy(xa_cmod_o2_p(Cmod)) andalso
-        al_null(xa_cmod_caps(Cmod)) andalso
-        al_truthy(xa_tgt_x64_p(xa_cmod_target_desc(Cmod)))) of
-        true -> xa_air_m4b_inline_plan(Cmod);
-        false -> #{}
-    end.
-
 %% Map `m` with the entries of `src` named by `ks` added.
 xa_air_l_dual_merge(Ks, Src, M) ->
     case (Ks =:= nil orelse Ks =:= []) of
@@ -321,16 +311,7 @@ xa_air_l_dual_finish(Defs, Sqs, Sr, Dset, FnSigs, Cmod, Tfn) ->
     Sh = xa_air_l_dual_shared_set(Rel),
     Tr = xa_air_l_dual_tail_reach(maps:keys(Dset), xa_air_l_dual_tail_callees(Rel, FnSigs, #{}), #{}),
     Eu = xa_air_l_dual_filter(maps:keys(Dset), Esc, nil, Esc),
-    Live = xa_air_l_dual_live(
-        maps:keys(Dset),
-        al_at(Ctx, 12),
-        xa_air_l_dual_thin(Cmod),
-        al_at(Ctx, 2),
-        Dset,
-        xa_air_l_dual_merge(maps:keys(Esc), Esc, Sh),
-        Defs,
-        #{}
-    ),
+    Live = xa_air_l_dual_filter(maps:keys(Dset), al_at(Ctx, 12), true, #{}),
     Outer = xa_air_l_dual_filter(
         maps:keys(xa_air_l_dual_filter(maps:keys(Dset), al_at(Ctx, 12), nil, #{})),
         Esc,
@@ -407,65 +388,6 @@ xa_air_l_dual_tail_reach(Ks, Tm, Seen) ->
                 end,
                 Tm,
                 xa_sb_put(al_car(Ks), true, Seen)
-            )
-        end
-    end.
-
-%% The candidates among `ks` with a recorded direct call (set `called`), as a set. One the thin inliner takes (`thin`,
-%% xa-air-l-dual-thin) is left to it unless its worker would take every `f64` argument raw (each guard proven at every
-%% direct call, per `proofs`) and return a raw `f64` (a single `f64` return guard, not in `boxed`, the escaped or
-%% possibly shared ones): inlining removes the boxes its worker would keep, and a call costs more than an inlined body.
-xa_air_l_dual_live(Ks, Called, Thin, Proofs, Dset, Boxed, Defs, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            Nm = al_car(Ks),
-            xa_air_l_dual_live(
-                al_cdr(Ks),
-                Called,
-                Thin,
-                Proofs,
-                Dset,
-                Boxed,
-                Defs,
-                case (al_truthy(xa_sb_has_p(Nm, Called)) andalso
-                    ((not al_truthy(xa_sb_has_p(Nm, Thin))) orelse
-                        (al_truthy(xa_air_l_dual_proven_p(xa_sb_get_val(Nm, Dset), xa_sb_get_val(Nm, Proofs))) andalso
-                            (not al_truthy(xa_sb_has_p(Nm, Boxed))) andalso
-                            al_truthy(xa_air_l_dual_ret_f64_p(Nm, Defs))))) of
-                    true -> xa_sb_put(Nm, true, Acc);
-                    false -> Acc
-                end
-            )
-    end.
-
-%% True when the definition named `nm` in `defs` has a single `f64` return guard.
-xa_air_l_dual_ret_f64_p(Nm, Defs) ->
-    case (Defs =:= nil orelse Defs =:= []) of
-        true -> nil;
-        false -> case (al_nth(0, al_car(Defs)) =:= Nm) of
-            true -> Rg = al_nth(7, al_car(Defs)),
-            ((al_nth(2, al_car(Defs)) =:= 1) andalso
-                (is_list(Rg) andalso Rg =/= []) andalso
-                al_null(al_cdr(Rg)) andalso
-                (al_car(Rg) =:= "f64"));
-            false -> xa_air_l_dual_ret_f64_p(Nm, al_cdr(Defs))
-        end
-    end.
-
-%% True when every `f64` guard of `gs` has a `t` proof in the aligned list `pf`.
-xa_air_l_dual_proven_p(Gs, Pf) ->
-    case (not (is_list(Gs) andalso Gs =/= [])) of
-        true -> true;
-        false -> case ((al_car(Gs) =:= "f64") andalso
-            (not ((is_list(Pf) andalso Pf =/= []) andalso al_truthy(al_car(Pf))))) of
-            true -> nil;
-            false -> xa_air_l_dual_proven_p(
-                al_cdr(Gs),
-                case (is_list(Pf) andalso Pf =/= []) of
-                    true -> al_cdr(Pf);
-                    false -> nil
-                end
             )
         end
     end.

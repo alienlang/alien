@@ -4109,7 +4109,7 @@ function xaAirLRccParamFix(defs, pm, rset, fpars, fnSigs, iters) {
 
 /**
  * Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
- * xa-air-l-rcc-let-fpar finds.
+ * xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
  */
 function xaAirLRccFpars(defs, pm, fnSigs, acc) {
   if ((defs === null)) {
@@ -4123,7 +4123,7 @@ function xaAirLRccFpars(defs, pm, fnSigs, acc) {
         ? acc
         : xaSbPut(
           nm,
-          xaAirLRccLetFpar(nth(4n, d), xaAirLRccFpar(nth(9n, d), ptys, new Map()), fnSigs, 4n),
+          xaAirLRccLetFpar(nth(4n, d), xaAirLRccFpar(nth(9n, d), ptys, new Map()), fnSigs, 32n),
           acc
         )
     ));
@@ -4133,8 +4133,8 @@ function xaAirLRccFpars(defs, pm, fnSigs, acc) {
 /**
  * `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
  * name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
- * such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
- * something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+ * such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
+ * a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
  */
 /** @param {bigint} iters */
 function xaAirLRccLetFpar(body, fpar, fnSigs, iters) {

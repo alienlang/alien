@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 177 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1432,8 +1432,9 @@ func xaAirM4bInlineCalleeBlocks(blocks any, i any, n any, vt any, kinds any, sig
 	}
 }
 
-// Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
-func xaAirM4bInlineAirCandidates(fns any, plan any, sigs any, kinds any, acc any) any {
+// Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. A callee
+// must also pass xa-air-m4b-inline-capfree-p (`fmap` maps names to functions), so a clone never moves a capability.
+func xaAirM4bInlineAirCandidates(fns any, plan any, sigs any, kinds any, fmap any, acc any) any {
 	if (fns == nil) {
 		return acc
 	} else {
@@ -1452,7 +1453,8 @@ func xaAirM4bInlineAirCandidates(fns any, plan any, sigs any, kinds any, acc any
 				(nb <= 16) &&
 				(xaAirFnCaps(fn) == 0) &&
 				(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
-				alTruthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn)))) {
+				alTruthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))) &&
+				alTruthy(xaAirM4bInlineCapfreeP(fn, fmap))) {
 				return xaAirM4bInlineCalleeBlocks(blocks, 0, nb, xaAirFnValtbl(fn), kinds, sigs, nrets, rets, 0, nil)
 			} else {
 				return nil
@@ -1463,7 +1465,35 @@ func xaAirM4bInlineAirCandidates(fns any, plan any, sigs any, kinds any, acc any
 			plan,
 			sigs,
 			kinds,
+			fmap,
 			func() any { if alTruthy(new_2) { return alPut(acc, name, xaAirOptRebuildFn(fn, xaAirListToVec(new_2))) }; return acc }(),
+		)
+	}
+}
+
+// True when `fn` is pure under an empty capability grant: the AIR verifier's capability walk (xa-air-v-caps-eff-blks,
+// zero caps, unprivileged) finds no `(cap ...)` / `(caps ...)` attribute, privileged op, unproven-pure dynamic call or
+// call of a function holding a capability (`fmap` maps names to functions). Inlining such a body into any caller,
+// under any `--caps` grant, adds no capability use to it.
+// local
+func xaAirM4bInlineCapfreeP(fn any, fmap any) any {
+	bs := xaAirFnBlocks(fn)
+	return (alTail(xaAirVCapsEffBlks(bs, 0, alLen(bs), nil, 0, fmap, xaAirFnName(fn), 0, nil)) == nil)
+}
+
+// The inline plan `acc` with the raw worker of each dual-entry function among `names` (the xa-air-l-dual-target of its
+// signature in `sigs`) given its wrapper's plan entry: every direct call of the function enters the worker, so the
+// inliner takes the worker there, and a call site it skips still passes `f64` arguments unboxed.
+// local
+func xaAirM4bInlinePlanDuals(names any, sigs any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		w := xaAirLDualTarget(xaSbGetVal(alHead(names), sigs))
+		return xaAirM4bInlinePlanDuals(
+			alTail(names),
+			sigs,
+			func() any { if stringp(w) { return alPut(acc, w, alGet(acc, alHead(names))) }; return acc }(),
 		)
 	}
 }
@@ -4084,11 +4114,13 @@ func xaAirM4bInlinePhases(cmod any, fns any, ct any, plan any, kinds any) any {
 }
 
 // Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
-func xaAirM4bO2InlineSinglePass(cmod any, plan any, chk any) any {
+// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
+// gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+func xaAirM4bO2InlineSinglePass(cmod any, plan0 any, chk any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
 	sr := xaAirLScanCmod(cmod, topFn, nil)
 	sigs := func() any { if alTruthy(xaAirErrP(sr)) { return func() any { panic(alTail(sr)) }() }; return nth(0, alTail(sr)) }()
+	plan := xaAirM4bInlinePlanDuals(mapKeys(plan0), sigs, plan0)
 	defs := nth(1, alTail(sr))
 	pureClo := xaAirLCmodPureCloP(cmod, true)
 	hd := xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo)
@@ -4096,7 +4128,14 @@ func xaAirM4bO2InlineSinglePass(cmod any, plan any, chk any) any {
 	data := alTail(hd)
 	kinds := xaAirOptHInlineBuildDataKinds(data, map[any]any{})
 	ct := xaAirM4bInlineFinalCands(
-		xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, map[any]any{}),
+		xaAirM4bInlineAirCandidates(
+			fns,
+			plan,
+			sigs,
+			kinds,
+			xaAirLBuildFnMap(fns, map[any]any{}),
+			map[any]any{},
+		),
 		plan,
 	)
 	picked := func() any { if (alLen(alHead(ct)) == 0) { return alCons(cmod, xaAirOptHInlineM4bFns(fns, kinds)) }; return xaAirM4bInlinePhases(cmod, fns, ct, plan, kinds) }()
@@ -4126,14 +4165,15 @@ func xaCompileAirM4bCmodElf(cmod any, prof any) any {
 }
 
 // `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
-// the parallel codegen wave, or before codegen on the sequential paths.
+// the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
+// frontend has already checked the whole program against its grant, and every inlinee is capability-free
+// (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 // !caps: (!jit !try)
 func xaCompileAirM4bCmodElfChk(cmod any, prof any, chk any) any {
-	verifyP := alOr(xaCmodSandboxP(cmod), func() any { return (!(xaCmodCaps(cmod) == nil)) })
 	enabled := alAnd(
 		xaCmodO2P(cmod),
 		func() any {
-			return ((!alTruthy(verifyP)) && (!(alTruthy(xaAirM4bNoInlineP(cmod, prof)))))
+			return ((!alTruthy(xaCmodSandboxP(cmod))) && (!(alTruthy(xaAirM4bNoInlineP(cmod, prof)))))
 		},
 	)
 	plan := func() any { if alTruthy(enabled) { return xaAirM4bInlinePlan(cmod) }; return map[any]any{} }()
@@ -4145,16 +4185,16 @@ func xaCompileAirM4bCmodElfChk(cmod any, prof any, chk any) any {
 }
 
 // Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
-// pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+// pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
+// selects the sequential uninlined path; a `--caps` grant changes no code generation.
 // !caps: (!jit !try)
 func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	sb := xaCmodSandboxP(cmod0)
-	verifyP := alOr(sb, func() any { return (!(xaCmodCaps(cmod0) == nil)) })
 	noInl := xaAirM4bNoInlineP(cmod0, prof)
-	inlineP := alAnd(xaCmodO2P(cmod0), func() any { return ((noInl == nil) && (verifyP == nil)) })
-	parFusedP := ((sb == nil) && (verifyP == nil) && (nF0 >= 64))
+	inlineP := alAnd(xaCmodO2P(cmod0), func() any { return ((noInl == nil) && (sb == nil)) })
+	parFusedP := ((sb == nil) && (nF0 >= 64))
 	if alTruthy(parFusedP) {
 		sr := xaAirLScanCmod(cmod0, topFn, nil)
 		fnLblMap0 := xaAirAddScanDefLbls(sr, xaAirBuildFnLblMap(cmod0, topFn))

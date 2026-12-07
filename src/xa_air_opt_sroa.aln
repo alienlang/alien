@@ -2378,7 +2378,7 @@
       (equal rtn "rt_b_f64_to_bits") (equal rtn "rt_b_f64_to_int") (equal rtn "rt_b_f64_to_str")))
 ;; Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
 ;; 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
-;; offset 3, or nil when an operand may escape or be compared by identity.
+;; offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
 (def xa-air-sroa-bx-use-class (opstr args)
   (cond
     ((or (equal opstr "h.f64.unbox") (equal opstr "h.is") (equal opstr "h.null?")
@@ -2388,6 +2388,9 @@
     ((and (equal opstr "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
           (xa-air-sroa-bx-rt-p (str (xa-air-v-op-arg1 (car args)))))
      'value)
+    ((and (equal opstr "call.rt") (fx= (xa-list-len args) 4) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+          (xa-air-opt-fset-rt-p (str (xa-air-v-op-arg1 (car args)))))
+     'lane)
     ((or (equal opstr "h.check") (equal opstr "h.refine")) 'alias)
     ((and (equal opstr "l.load") (fx= (xa-list-len args) 3) (equal (xa-air-sroa-imm-type (nth 0 args)) "f64")
           (equal (xa-air-sroa-imm-int (nth 2 args)) 3))
@@ -2506,6 +2509,7 @@
                 (t (xa-air-sroa-vname (nth 1 args)))))
            (st1 (cond
                   ((or (eq cls 'value) (eq cls 'load)) st)
+                  ((eq cls 'lane) (cons (xa-air-sroa-bx-bad-ops (list (nth 1 args) (nth 2 args)) (car st)) (cdr st)))
                   ((and (eq cls 'alias) (not (null d0)) (not (null w))) (cons (car st) (xa-air-sroa-bx-dep (cdr st) d0 w)))
                   (t (cons (xa-air-sroa-bx-bad-ops args (car st)) (cdr st))))))
       (xa-air-sroa-bx-use-insts insts (fx+ i 1) n
@@ -2724,13 +2728,15 @@
                 (xa-air-sroa-bx-rw-insts insts 0 (vec-len insts) ctx tb dd nil) nterm (xa-air-blk-attrs blk))
               acc)))))
 ;; Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
-;; `(bx ub al fs bps uop ra)`. Returns `fn` itself when nothing changes.
+;; `(bx ub al fs bps uop ra)`, `fs` also holding each join or loop parameter every edge feeds a proven `f64`
+;; (xa-air-opt-edge-fed-params). Returns `fn` itself when nothing changes.
 (def xa-air-sroa-bx-apply (fn blocks nb sc)
   (let* ((us (xa-air-sroa-bx-uses blocks 0 nb (nth 5 sc) (cons (map) (map))))
          (bad (xa-air-sroa-bx-close (xa-air-sroa-bx-seeds (map-keys (cdr us)) (car us) nil) nil (car us) (cdr us)))
-         (ctx0 (list (nth 0 sc) (nth 1 sc) (nth 2 sc) (nth 3 sc) (nth 5 sc) (map) (nth 6 sc)))
+         (fs (xa-air-opt-edge-fed-params blocks nb (nth 5 sc) (nth 3 sc)))
+         (ctx0 (list (nth 0 sc) (nth 1 sc) (nth 2 sc) fs (nth 5 sc) (map) (nth 6 sc)))
          (pu (xa-air-sroa-bx-plan-ub (map-keys (nth 1 sc)) ctx0 (map) (map)))
-         (ctx (list (nth 0 sc) (nth 1 sc) (nth 2 sc) (nth 3 sc) (nth 5 sc) (cdr pu) (nth 6 sc)))
+         (ctx (list (nth 0 sc) (nth 1 sc) (nth 2 sc) fs (nth 5 sc) (cdr pu) (nth 6 sc)))
          (subst0 (xa-air-sroa-bx-plan-bx (map-keys (nth 0 sc)) ctx bad (car pu)))
          (subst (xa-air-sroa-bx-flatten (map-keys subst0) subst0 (map)))
          (dd (xa-air-sroa-bx-dels blocks nb ctx subst)))

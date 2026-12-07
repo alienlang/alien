@@ -4840,7 +4840,7 @@ func xaAirSroaBxRtP(rtn any) any {
 
 // Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
 // 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
-// offset 3, or nil when an operand may escape or be compared by identity.
+// offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
 func xaAirSroaBxUseClass(opstr any, args any) any {
 	if (alEqual(opstr, "h.f64.unbox") ||
 		alEqual(opstr, "h.is") ||
@@ -4859,6 +4859,11 @@ func xaAirSroaBxUseClass(opstr any, args any) any {
 		alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
 		alTruthy(xaAirSroaBxRtP(alStr(xaAirVOpArg1(alHead(args)))))) {
 		return alSym("value")
+	} else if (alEqual(opstr, "call.rt") &&
+		(xaListLen(args) == 4) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+		alTruthy(xaAirOptFsetRtP(alStr(xaAirVOpArg1(alHead(args)))))) {
+		return alSym("lane")
 	} else if (alEqual(opstr, "h.check") || alEqual(opstr, "h.refine")) {
 		return alSym("alias")
 	} else if (alEqual(opstr, "l.load") &&
@@ -5108,6 +5113,8 @@ func xaAirSroaBxUseInsts(insts any, i any, n any, st any) any {
 		st1 := func() any {
 			if (alEq(cls, alSym("value")) || alEq(cls, alSym("load"))) {
 				return st
+			} else if alEq(cls, alSym("lane")) {
+				return alCons(xaAirSroaBxBadOps([]any{nth(1, args), nth(2, args)}, alHead(st)), alTail(st))
 			} else if (alEq(cls, alSym("alias")) && (!(d0 == nil)) && (!(w == nil))) {
 				return alCons(alHead(st), xaAirSroaBxDep(alTail(st), d0, w))
 			} else {
@@ -5573,7 +5580,8 @@ func xaAirSroaBxRwBlocks(blocks any, b any, nb any, ctx any, tb any, dd any, acc
 }
 
 // Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
-// `(bx ub al fs bps uop ra)`. Returns `fn` itself when nothing changes.
+// `(bx ub al fs bps uop ra)`, `fs` also holding each join or loop parameter every edge feeds a proven `f64`
+// (xa-air-opt-edge-fed-params). Returns `fn` itself when nothing changes.
 func xaAirSroaBxApply(fn any, blocks any, nb any, sc any) any {
 	us := xaAirSroaBxUses(blocks, 0, nb, nth(5, sc), alCons(map[any]any{}, map[any]any{}))
 	bad := xaAirSroaBxClose(
@@ -5582,9 +5590,10 @@ func xaAirSroaBxApply(fn any, blocks any, nb any, sc any) any {
 		alHead(us),
 		alTail(us),
 	)
-	ctx0 := []any{nth(0, sc), nth(1, sc), nth(2, sc), nth(3, sc), nth(5, sc), map[any]any{}, nth(6, sc)}
+	fs := xaAirOptEdgeFedParams(blocks, nb, nth(5, sc), nth(3, sc))
+	ctx0 := []any{nth(0, sc), nth(1, sc), nth(2, sc), fs, nth(5, sc), map[any]any{}, nth(6, sc)}
 	pu := xaAirSroaBxPlanUb(mapKeys(nth(1, sc)), ctx0, map[any]any{}, map[any]any{})
-	ctx := []any{nth(0, sc), nth(1, sc), nth(2, sc), nth(3, sc), nth(5, sc), alTail(pu), nth(6, sc)}
+	ctx := []any{nth(0, sc), nth(1, sc), nth(2, sc), fs, nth(5, sc), alTail(pu), nth(6, sc)}
 	subst0 := xaAirSroaBxPlanBx(mapKeys(nth(0, sc)), ctx, bad, alHead(pu))
 	subst := xaAirSroaBxFlatten(mapKeys(subst0), subst0, map[any]any{})
 	dd := xaAirSroaBxDels(blocks, nb, ctx, subst)

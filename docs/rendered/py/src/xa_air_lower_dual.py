@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 72 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 68 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -241,16 +241,6 @@ def xa_air_l_dual_cands(defs, locals, exports, fn_sigs, cmod, tfn, cands, acc):
             else acc
         ))
 
-# The functions the M4b inliner may inline into their callers (xa-air-m4b-inline-plan) when this compile runs it, at
-# -O2 on x86-64 without `--caps`; else an empty map (an AArch64 build names its target, xa-be-a64-cmod-with-tgt).
-def xa_air_l_dual_thin(cmod):
-    if (al_truthy(xa_cmod_o2_p(cmod)) and
-        (xa_cmod_caps(cmod) is None) and
-        al_truthy(xa_tgt_x64_p(xa_cmod_target_desc(cmod)))):
-        return xa_air_m4b_inline_plan(cmod)
-    else:
-        return {}
-
 # Map `m` with the entries of `src` named by `ks` added.
 def xa_air_l_dual_merge(ks, src, m):
     if (ks is None):
@@ -314,7 +304,7 @@ def xa_air_l_dual_finish(defs, sqs, sr, dset, fn_sigs, cmod, tfn):
     sh = xa_air_l_dual_shared_set(rel)
     tr = xa_air_l_dual_tail_reach(map_keys(dset), xa_air_l_dual_tail_callees(rel, fn_sigs, {}), {})
     eu = xa_air_l_dual_filter(map_keys(dset), esc, None, esc)
-    live = xa_air_l_dual_live(map_keys(dset), ctx[12], xa_air_l_dual_thin(cmod), ctx[2], dset, xa_air_l_dual_merge(map_keys(esc), esc, sh), defs, {})
+    live = xa_air_l_dual_filter(map_keys(dset), ctx[12], True, {})
     outer = xa_air_l_dual_filter(map_keys(xa_air_l_dual_filter(map_keys(dset), ctx[12], None, {})), esc, None, {})
     fs = xa_air_l_rcc_apply(
         defs,
@@ -361,47 +351,6 @@ def xa_air_l_dual_tail_reach(ks, tm, seen):
     else:
         cs = xa_sb_get_val(head(ks), tm)
         return xa_air_l_dual_tail_reach((tail(ks) if (cs is None) else xa_append_fast(map_keys(cs), tail(ks))), tm, xa_sb_put(head(ks), True, seen))
-
-# The candidates among `ks` with a recorded direct call (set `called`), as a set. One the thin inliner takes (`thin`,
-# xa-air-l-dual-thin) is left to it unless its worker would take every `f64` argument raw (each guard proven at every
-# direct call, per `proofs`) and return a raw `f64` (a single `f64` return guard, not in `boxed`, the escaped or
-# possibly shared ones): inlining removes the boxes its worker would keep, and a call costs more than an inlined body.
-def xa_air_l_dual_live(ks, called, thin, proofs, dset, boxed, defs, acc):
-    if (ks is None):
-        return acc
-    else:
-        nm = head(ks)
-        return xa_air_l_dual_live(tail(ks), called, thin, proofs, dset, boxed, defs, (
-            xa_sb_put(nm, True, acc)
-            if (al_truthy(xa_sb_has_p(nm, called)) and
-                ((not al_truthy(xa_sb_has_p(nm, thin))) or
-                    (al_truthy(xa_air_l_dual_proven_p(xa_sb_get_val(nm, dset), xa_sb_get_val(nm, proofs))) and
-                        (not al_truthy(xa_sb_has_p(nm, boxed))) and
-                        al_truthy(xa_air_l_dual_ret_f64_p(nm, defs)))))
-            else acc
-        ))
-
-# True when the definition named `nm` in `defs` has a single `f64` return guard.
-def xa_air_l_dual_ret_f64_p(nm, defs):
-    if (defs is None):
-        return None
-    elif al_equal(nth(0, head(defs)), nm):
-        rg = nth(7, head(defs))
-        return (
-            al_equal(nth(2, head(defs)), 1) and
-            (pairp(rg) and (al_bool((tail(rg) is None)) and al_equal(head(rg), "f64")))
-        )
-    else:
-        return xa_air_l_dual_ret_f64_p(nm, tail(defs))
-
-# True when every `f64` guard of `gs` has a `t` proof in the aligned list `pf`.
-def xa_air_l_dual_proven_p(gs, pf):
-    if (not pairp(gs)):
-        return True
-    elif (al_equal(head(gs), "f64") and (not (pairp(pf) and al_truthy(head(pf))))):
-        return None
-    else:
-        return xa_air_l_dual_proven_p(tail(gs), (tail(pf) if pairp(pf) else None))
 
 # The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
 def xa_air_l_dual_chosen(ks, fs, acc):

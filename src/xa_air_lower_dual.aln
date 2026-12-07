@@ -20,9 +20,9 @@
 ;;; The worker follows its wrapper and is named like a lambda lifted from it, so it gets a lambda label whose
 ;;; backtrace entry names the wrapper (xa-air-add-def-lbls-loop for the parallel lowering). A candidate with no direct
 ;;; call that is never a value is only entered from outside: it stays boxed, and when its results are fresh its own tail
-;;; calls do not keep a callee from returning raw. A thin one the x86-64 -O2 inliner takes stays boxed unless its
-;;; worker would take every `f64` argument and return its `f64` result raw, as inlining removes any box the worker would
-;;; still need and saves the call.
+;;; calls do not keep a callee from returning raw. At -O2 on x86-64 the AIR-level inliner takes a thin function's worker
+;;; at its direct calls (xa-air-m4b-inline-plan-duals), so a call site it skips still enters the worker, never the boxed
+;;; wrapper.
 
 ;; True when dual entries may be built: not for an `.xao` unit (other units call its names directly), the sandbox (its
 ;; step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
@@ -149,13 +149,6 @@
           (xa-sb-put (nth 0 d) (xa-air-l-cw-guards d) acc)
           acc)))))
 
-;; The functions the M4b inliner may inline into their callers (xa-air-m4b-inline-plan) when this compile runs it, at
-;; -O2 on x86-64 without `--caps`; else an empty map (an AArch64 build names its target, xa-be-a64-cmod-with-tgt).
-(def xa-air-l-dual-thin (cmod)
-  (if (and (xa-cmod-o2-p cmod) (null (xa-cmod-caps cmod)) (xa-tgt-x64-p (xa-cmod-target-desc cmod)))
-    (xa-air-m4b-inline-plan cmod)
-    (map)))
-
 ;; Map `m` with the entries of `src` named by `ks` added.
 (def xa-air-l-dual-merge (ks src m)
   (if (null ks) m (xa-air-l-dual-merge (cdr ks) src (xa-sb-put (car ks) (xa-sb-get-val (car ks) src) m))))
@@ -194,8 +187,7 @@
          (sh (xa-air-l-dual-shared-set rel))
          (tr (xa-air-l-dual-tail-reach (map-keys dset) (xa-air-l-dual-tail-callees rel fn-sigs (map)) (map)))
          (eu (xa-air-l-dual-filter (map-keys dset) esc nil esc))
-         (live (xa-air-l-dual-live (map-keys dset) (vec-ref ctx 12) (xa-air-l-dual-thin cmod) (vec-ref ctx 2) dset
-                 (xa-air-l-dual-merge (map-keys esc) esc sh) defs (map)))
+         (live (xa-air-l-dual-filter (map-keys dset) (vec-ref ctx 12) t (map)))
          (outer (xa-air-l-dual-filter (map-keys (xa-air-l-dual-filter (map-keys dset) (vec-ref ctx 12) nil (map))) esc nil
                   (map)))
          (fs (xa-air-l-rcc-apply defs
@@ -231,37 +223,6 @@
      (let ((cs (xa-sb-get-val (car ks) tm)))
        (xa-air-l-dual-tail-reach (if (null cs) (cdr ks) (xa-append-fast (map-keys cs) (cdr ks))) tm
          (xa-sb-put (car ks) t seen))))))
-
-;; The candidates among `ks` with a recorded direct call (set `called`), as a set. One the thin inliner takes (`thin`,
-;; xa-air-l-dual-thin) is left to it unless its worker would take every `f64` argument raw (each guard proven at every
-;; direct call, per `proofs`) and return a raw `f64` (a single `f64` return guard, not in `boxed`, the escaped or
-;; possibly shared ones): inlining removes the boxes its worker would keep, and a call costs more than an inlined body.
-(def xa-air-l-dual-live (ks called thin proofs dset boxed defs acc)
-  (if (null ks)
-    acc
-    (let ((nm (car ks)))
-      (xa-air-l-dual-live (cdr ks) called thin proofs dset boxed defs
-        (if (and (xa-sb-has-p nm called)
-                 (or (not (xa-sb-has-p nm thin))
-                     (and (xa-air-l-dual-proven-p (xa-sb-get-val nm dset) (xa-sb-get-val nm proofs))
-                          (not (xa-sb-has-p nm boxed)) (xa-air-l-dual-ret-f64-p nm defs))))
-          (xa-sb-put nm t acc)
-          acc)))))
-
-;; True when the definition named `nm` in `defs` has a single `f64` return guard.
-(def xa-air-l-dual-ret-f64-p (nm defs)
-  (cond
-    ((null defs) nil)
-    ((equal (nth 0 (car defs)) nm)
-     (let ((rg (nth 7 (car defs)))) (and (equal (nth 2 (car defs)) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
-    (t (xa-air-l-dual-ret-f64-p nm (cdr defs)))))
-
-;; True when every `f64` guard of `gs` has a `t` proof in the aligned list `pf`.
-(def xa-air-l-dual-proven-p (gs pf)
-  (cond
-    ((not (pairp gs)) t)
-    ((and (equal (car gs) "f64") (not (and (pairp pf) (car pf)))) nil)
-    (t (xa-air-l-dual-proven-p (cdr gs) (if (pairp pf) (cdr pf) nil)))))
 
 ;; The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
 (def xa-air-l-dual-chosen (ks fs acc)

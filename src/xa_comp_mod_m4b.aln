@@ -818,8 +818,9 @@
           (if r (xa-air-m4b-inline-callee-blocks blocks (fx+ i 1) n vt kinds sigs nrets rets (cdr r) (cons (car r) acc)) nil))
         nil))))
 
-;; Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
-(def xa-air-m4b-inline-air-candidates (fns plan sigs kinds acc)
+;; Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. A callee
+;; must also pass xa-air-m4b-inline-capfree-p (`fmap` maps names to functions), so a clone never moves a capability.
+(def xa-air-m4b-inline-air-candidates (fns plan sigs kinds fmap acc)
   (if (null fns) acc
     (let* ((fn (car fns))
            (name (xa-air-fn-name fn))
@@ -831,10 +832,28 @@
            (new (if (and sig (fx> nrets 0) (fx= (xa-list-len rets) nrets) (or (fx= nrets 1) (nth 4 sig))
                          (fx<= nb 16) (fx= (xa-air-fn-caps fn) 0)
                          (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
-                         (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn)))
+                         (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn))
+                         (xa-air-m4b-inline-capfree-p fn fmap))
                   (xa-air-m4b-inline-callee-blocks blocks 0 nb (xa-air-fn-valtbl fn) kinds sigs nrets rets 0 nil) nil)))
-      (xa-air-m4b-inline-air-candidates (cdr fns) plan sigs kinds
+      (xa-air-m4b-inline-air-candidates (cdr fns) plan sigs kinds fmap
         (if new (put acc name (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec new))) acc)))))
+
+;; True when `fn` is pure under an empty capability grant: the AIR verifier's capability walk (xa-air-v-caps-eff-blks,
+;; zero caps, unprivileged) finds no `(cap ...)` / `(caps ...)` attribute, privileged op, unproven-pure dynamic call or
+;; call of a function holding a capability (`fmap` maps names to functions). Inlining such a body into any caller,
+;; under any `--caps` grant, adds no capability use to it.
+(def- xa-air-m4b-inline-capfree-p (fn fmap)
+  (let ((bs (xa-air-fn-blocks fn)))
+    (null (cdr (xa-air-v-caps-eff-blks bs 0 (len bs) nil 0 fmap (xa-air-fn-name fn) 0 nil)))))
+
+;; The inline plan `acc` with the raw worker of each dual-entry function among `names` (the xa-air-l-dual-target of its
+;; signature in `sigs`) given its wrapper's plan entry: every direct call of the function enters the worker, so the
+;; inliner takes the worker there, and a call site it skips still passes `f64` arguments unboxed.
+(def- xa-air-m4b-inline-plan-duals (names sigs acc)
+  (if (null names)
+    acc
+    (let ((w (xa-air-l-dual-target (xa-sb-get-val (car names) sigs))))
+      (xa-air-m4b-inline-plan-duals (cdr names) sigs (if (stringp w) (put acc w (get acc (car names))) acc)))))
 
 ;; Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
 ;; or a wrapper forwarding to its module's private kernel).
@@ -2270,18 +2289,21 @@
       (t (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))))))
 
 ;; Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-;; (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
-(def xa-air-m4b-o2-inline-single-pass (cmod plan chk)
+;; (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
+;; gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+(def xa-air-m4b-o2-inline-single-pass (cmod plan0 chk)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
+         (plan (xa-air-m4b-inline-plan-duals (map-keys plan0) sigs plan0))
          (defs (nth 1 (cdr sr)))
          (pure-clo (xa-air-l-cmod-pure-clo-p cmod t))
          (hd (xa-air-m4b-lower-defs-par defs sigs top-fn pure-clo))
          (fns (car hd))
          (data (cdr hd))
          (kinds (xa-air-opt-h-inline-build-data-kinds data (map)))
-         (ct (xa-air-m4b-inline-final-cands (xa-air-m4b-inline-air-candidates fns plan sigs kinds (map)) plan))
+         (ct (xa-air-m4b-inline-final-cands
+               (xa-air-m4b-inline-air-candidates fns plan sigs kinds (xa-air-l-build-fn-map fns (map)) (map)) plan))
          (picked (if (fx= (map-len (car ct)) 0)
                    (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))
                    (xa-air-m4b-inline-phases cmod fns ct plan kinds)))
@@ -2300,25 +2322,26 @@
   (xa-compile-air-m4b-cmod-elf-chk cmod prof nil))
 
 ;; `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
-;; the parallel codegen wave, or before codegen on the sequential paths.
+;; the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
+;; frontend has already checked the whole program against its grant, and every inlinee is capability-free
+;; (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 (def xa-compile-air-m4b-cmod-elf-chk (cmod prof chk) (!jit !try)
-  (let* ((verify-p (or (xa-cmod-sandbox-p cmod) (not (null (xa-cmod-caps cmod)))))
-         (enabled (and (xa-cmod-o2-p cmod) (not verify-p) (not (xa-air-m4b-no-inline-p cmod prof))))
+  (let* ((enabled (and (xa-cmod-o2-p cmod) (not (xa-cmod-sandbox-p cmod)) (not (xa-air-m4b-no-inline-p cmod prof))))
          (plan (if enabled (xa-air-m4b-inline-plan cmod) (map))))
     (if (fx> (map-len plan) 0)
       (xa-air-m4b-o2-inline-single-pass cmod plan chk)
       (xa-compile-air-m4b-cmod-elf-plan cmod prof chk))))
 
 ;; Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
-;; pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+;; pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
+;; selects the sequential uninlined path; a `--caps` grant changes no code generation.
 (def xa-compile-air-m4b-cmod-elf-plan (cmod0 prof chk) (!jit !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (sb (xa-cmod-sandbox-p cmod0))
-         (verify-p (or sb (not (null (xa-cmod-caps cmod0)))))
          (no-inl (xa-air-m4b-no-inline-p cmod0 prof))
-         (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null verify-p)))
-         (par-fused-p (and (null sb) (null verify-p) (fx>= n-f0 64))))
+         (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null sb)))
+         (par-fused-p (and (null sb) (fx>= n-f0 64))))
     (if par-fused-p
       (let* ((sr (xa-air-l-scan-cmod cmod0 top-fn nil))
              (fn-lbl-map0 (xa-air-add-scan-def-lbls sr (xa-air-build-fn-lbl-map cmod0 top-fn))))

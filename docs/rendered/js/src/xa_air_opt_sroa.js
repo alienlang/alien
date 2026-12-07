@@ -4028,7 +4028,7 @@ function xaAirSroaBxRtP(rtn) {
 /**
  * Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
  * 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
- * offset 3, or nil when an operand may escape or be compared by identity.
+ * offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
  */
 function xaAirSroaBxUseClass(opstr, args) {
   if ((al_equal(opstr, "h.f64.unbox") ||
@@ -4048,6 +4048,11 @@ function xaAirSroaBxUseClass(opstr, args) {
     al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
     al_truthy(xaAirSroaBxRtP(al_str(xaAirVOpArg1(head(args))))))) {
     return sym("value");
+  } else if ((al_equal(opstr, "call.rt") &&
+    (xaListLen(args) === 4n) &&
+    al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+    al_truthy(xaAirOptFsetRtP(al_str(xaAirVOpArg1(head(args))))))) {
+    return sym("lane");
   } else if ((al_equal(opstr, "h.check") || al_equal(opstr, "h.refine"))) {
     return sym("alias");
   } else if ((al_equal(opstr, "l.load") &&
@@ -4280,7 +4285,7 @@ function xaAirSroaBxUseInsts(insts, i, n, st) {
     const cls = xaAirSroaBxUseClass(opstr, args);
     const d0 = xaAirSroaDst1(ins);
     const w = ((!(al_eq(cls, sym("alias")))) ? null : (al_equal(opstr, "h.refine") ? xaAirSroaVname(head(args)) : xaAirSroaVname(nth(1n, args))));
-    const st1 = ((al_eq(cls, sym("value")) || al_eq(cls, sym("load"))) ? st : ((al_eq(cls, sym("alias")) && (!(d0 === null)) && (!(w === null))) ? cons(head(st), xaAirSroaBxDep(tail(st), d0, w)) : cons(xaAirSroaBxBadOps(args, head(st)), tail(st))));
+    const st1 = ((al_eq(cls, sym("value")) || al_eq(cls, sym("load"))) ? st : (al_eq(cls, sym("lane")) ? cons(xaAirSroaBxBadOps([nth(1n, args), nth(2n, args)], head(st)), tail(st)) : ((al_eq(cls, sym("alias")) && (!(d0 === null)) && (!(w === null))) ? cons(head(st), xaAirSroaBxDep(tail(st), d0, w)) : cons(xaAirSroaBxBadOps(args, head(st)), tail(st)))));
     return xaAirSroaBxUseInsts(insts, al_wrap((i + 1n)), n, (
       ((!(d0 === null)) && al_truthy(xaAirSroaBxPinnedP(xaAirInstFacts(ins))))
         ? cons(mapPut(head(st1), d0, true), tail(st1))
@@ -4702,14 +4707,16 @@ function xaAirSroaBxRwBlocks(blocks, b, nb, ctx, tb, dd, acc) {
 
 /**
  * Plans and applies the forwarding to a function whose scan `sc` found boxes and no region; `ctx` is
- * `(bx ub al fs bps uop ra)`. Returns `fn` itself when nothing changes.
+ * `(bx ub al fs bps uop ra)`, `fs` also holding each join or loop parameter every edge feeds a proven `f64`
+ * (xa-air-opt-edge-fed-params). Returns `fn` itself when nothing changes.
  */
 function xaAirSroaBxApply(fn, blocks, nb, sc) {
   const us = xaAirSroaBxUses(blocks, 0n, nb, nth(5n, sc), cons(new Map(), new Map()));
   const bad = xaAirSroaBxClose(xaAirSroaBxSeeds(mapKeys(tail(us)), head(us), null), null, head(us), tail(us));
-  const ctx0 = [nth(0n, sc), nth(1n, sc), nth(2n, sc), nth(3n, sc), nth(5n, sc), new Map(), nth(6n, sc)];
+  const fs = xaAirOptEdgeFedParams(blocks, nb, nth(5n, sc), nth(3n, sc));
+  const ctx0 = [nth(0n, sc), nth(1n, sc), nth(2n, sc), fs, nth(5n, sc), new Map(), nth(6n, sc)];
   const pu = xaAirSroaBxPlanUb(mapKeys(nth(1n, sc)), ctx0, new Map(), new Map());
-  const ctx = [nth(0n, sc), nth(1n, sc), nth(2n, sc), nth(3n, sc), nth(5n, sc), tail(pu), nth(6n, sc)];
+  const ctx = [nth(0n, sc), nth(1n, sc), nth(2n, sc), fs, nth(5n, sc), tail(pu), nth(6n, sc)];
   const subst0 = xaAirSroaBxPlanBx(mapKeys(nth(0n, sc)), ctx, bad, head(pu));
   const subst = xaAirSroaBxFlatten(mapKeys(subst0), subst0, new Map());
   const dd = xaAirSroaBxDels(blocks, nb, ctx, subst);

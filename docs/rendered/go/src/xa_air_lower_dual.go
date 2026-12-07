@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -392,18 +392,6 @@ func xaAirLDualCands(defs any, locals any, exports any, fnSigs any, cmod any, tf
 	}
 }
 
-// The functions the M4b inliner may inline into their callers (xa-air-m4b-inline-plan) when this compile runs it, at
-// -O2 on x86-64 without `--caps`; else an empty map (an AArch64 build names its target, xa-be-a64-cmod-with-tgt).
-func xaAirLDualThin(cmod any) any {
-	if (alTruthy(xaCmodO2P(cmod)) &&
-		(xaCmodCaps(cmod) == nil) &&
-		alTruthy(xaTgtX64P(xaCmodTargetDesc(cmod)))) {
-		return xaAirM4bInlinePlan(cmod)
-	} else {
-		return map[any]any{}
-	}
-}
-
 // Map `m` with the entries of `src` named by `ks` added.
 func xaAirLDualMerge(ks any, src any, m any) any {
 	if (ks == nil) {
@@ -480,16 +468,7 @@ func xaAirLDualFinish(defs any, sqs any, sr any, dset any, fnSigs any, cmod any,
 		map[any]any{},
 	)
 	eu := xaAirLDualFilter(mapKeys(dset), esc, nil, esc)
-	live := xaAirLDualLive(
-		mapKeys(dset),
-		alVecRef(ctx, 12),
-		xaAirLDualThin(cmod),
-		alVecRef(ctx, 2),
-		dset,
-		xaAirLDualMerge(mapKeys(esc), esc, sh),
-		defs,
-		map[any]any{},
-	)
+	live := xaAirLDualFilter(mapKeys(dset), alVecRef(ctx, 12), true, map[any]any{})
 	outer := xaAirLDualFilter(
 		mapKeys(xaAirLDualFilter(mapKeys(dset), alVecRef(ctx, 12), nil, map[any]any{})),
 		esc,
@@ -575,64 +554,6 @@ func xaAirLDualTailReach(ks any, tm any, seen any) any {
 			tm,
 			xaSbPut(alHead(ks), true, seen),
 		)
-	}
-}
-
-// The candidates among `ks` with a recorded direct call (set `called`), as a set. One the thin inliner takes (`thin`,
-// xa-air-l-dual-thin) is left to it unless its worker would take every `f64` argument raw (each guard proven at every
-// direct call, per `proofs`) and return a raw `f64` (a single `f64` return guard, not in `boxed`, the escaped or
-// possibly shared ones): inlining removes the boxes its worker would keep, and a call costs more than an inlined body.
-func xaAirLDualLive(ks any, called any, thin any, proofs any, dset any, boxed any, defs any, acc any) any {
-	if (ks == nil) {
-		return acc
-	} else {
-		nm := alHead(ks)
-		return xaAirLDualLive(
-			alTail(ks),
-			called,
-			thin,
-			proofs,
-			dset,
-			boxed,
-			defs,
-			func() any {
-				if (alTruthy(xaSbHasP(nm, called)) &&
-					((!(alTruthy(xaSbHasP(nm, thin)))) ||
-						(alTruthy(xaAirLDualProvenP(xaSbGetVal(nm, dset), xaSbGetVal(nm, proofs))) &&
-							(!(alTruthy(xaSbHasP(nm, boxed)))) &&
-							alTruthy(xaAirLDualRetF64P(nm, defs))))) {
-					return xaSbPut(nm, true, acc)
-				} else {
-					return acc
-				}
-			}(),
-		)
-	}
-}
-
-// True when the definition named `nm` in `defs` has a single `f64` return guard.
-func xaAirLDualRetF64P(nm any, defs any) any {
-	if (defs == nil) {
-		return nil
-	} else if alEqual(nth(0, alHead(defs)), nm) {
-		rg := nth(7, alHead(defs))
-		return (alEqual(nth(2, alHead(defs)), 1) &&
-			pairp(rg) &&
-			(alTail(rg) == nil) &&
-			alEqual(alHead(rg), "f64"))
-	} else {
-		return xaAirLDualRetF64P(nm, alTail(defs))
-	}
-}
-
-// True when every `f64` guard of `gs` has a `t` proof in the aligned list `pf`.
-func xaAirLDualProvenP(gs any, pf any) any {
-	if (!pairp(gs)) {
-		return true
-	} else if (alEqual(alHead(gs), "f64") && (!(pairp(pf) && alTruthy(alHead(pf))))) {
-		return nil
-	} else {
-		return xaAirLDualProvenP(alTail(gs), func() any { if pairp(pf) { return alTail(pf) }; return nil }())
 	}
 }
 
