@@ -330,8 +330,14 @@
     (chk "loopback empty fail-closed" (not (tc/mvc-peer-is-loopback-p (mk-req "GET" "/" "" nil ""))))
     (chk "non-loopback 10.0.0.1" (not (tc/mvc-peer-is-loopback-p (mk-req "GET" "/" "" nil "10.0.0.1:80"))))
     (chk "origin http 127.0.0.1" (tc/mvc-origin-is-loopback-http-p "http://127.0.0.1:3000"))
-    (chk "origin http localhost" (tc/mvc-origin-is-loopback-http-p "http://LOCALHOST:8080"))
+    (chk "origin http localhost" (tc/mvc-origin-is-loopback-http-p "http://localhost:8080"))
+    (chk "origin http LOCALHOST rejected" (not (tc/mvc-origin-is-loopback-http-p "http://LOCALHOST:8080")))
+    (chk "origin HTTP scheme rejected" (not (tc/mvc-origin-is-loopback-http-p "HTTP://localhost:3000")))
     (chk "origin http [::1]" (tc/mvc-origin-is-loopback-http-p "http://[::1]:3000"))
+    (chk "origin http [::ffff:127.0.0.1]" (tc/mvc-origin-is-loopback-http-p "http://[::ffff:127.0.0.1]:3000"))
+    (chk "origin dev-host-ok empty runtime-host fail-closed"
+      (not (tc/telemetry-dev-host-ok-p ""
+             (mk-req "GET" "/mvc/_dev" "127.0.0.1:3000" (list (cons "Host" "127.0.0.1:3000")) "127.0.0.1:4444"))))
     (chk "origin https rejected" (not (tc/mvc-origin-is-loopback-http-p "https://127.0.0.1:3000")))
     (chk "origin path rejected" (not (tc/mvc-origin-is-loopback-http-p "http://127.0.0.1:3000/a")))
     (chk "origin userinfo rejected" (not (tc/mvc-origin-is-loopback-http-p "http://u@127.0.0.1:3000")))

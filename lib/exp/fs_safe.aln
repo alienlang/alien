@@ -41,7 +41,7 @@
   (type PathResult (pair bool str))
 
   ;; Tagged directory-walk result: `(t . file-list)` or `(nil . err-msg)`; callers interpret the payload by tag.
-  (type WalkResult (pair bool any))
+  (type WalkResult (pair bool (or PathList str)))
 
   ;; Resolution state 4-tuple carrying ok flag, canonical stack or error message, pending segments or error
   ;; locus (a directory path, 'loop, or nil), and the resolved kind.

@@ -2636,6 +2636,8 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
         "bench/pgm/run.aln",
+        "bench/interp_rbf/alien_arm.aln",
+        "bench/interp_rbf/run.aln",
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
         "bench/ecc/alien_arm.aln",
@@ -2786,7 +2788,9 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/quantum/alien_arm.aln",
         "bench/quantum/run.aln",
         "bench/netflow/alien_arm.aln",
-        "bench/netflow/run.aln"
+        "bench/netflow/run.aln",
+        "bench/textidx/alien_arm.aln",
+        "bench/textidx/run.aln"
     ]
 }
 
@@ -2799,6 +2803,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_pcloud_scaling_test.aln",
         "tests/exp_pgm_hmm_crf_test.aln",
         "tests/exp_pgm_hmm_crf_edge_test.aln",
+        "tests/exp_interp_rbf_test.aln",
+        "tests/exp_interp_rbf_edge_test.aln",
+        "tests/exp_interp_rbf_scale_test.aln",
         "tests/exp_ssm_kalman_test.aln",
         "tests/exp_ssm_kalman_edge_test.aln",
         "tests/exp_ssm_kalman_review_test.aln",
@@ -3144,7 +3151,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_nurbs_edge_test.aln",
         "tests/exp_nurbs_review_test.aln",
         "tests/exp_netflow_test.aln",
-        "tests/exp_netflow_edge_test.aln"
+        "tests/exp_netflow_edge_test.aln",
+        "tests/exp_textidx_test.aln",
+        "tests/exp_textidx_edge_test.aln"
     ]
 }
 
@@ -3331,6 +3340,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 // local
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
+        xrt_cmd_job("exp-interp-rbf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["interp_rbf"]), env_s, wd, None),
         xrt_cmd_job("exp-ssm-kalman-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ssm"]), env_s, wd, None),
         xrt_cmd_job("exp-ecc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ecc"]), env_s, wd, None),
         xrt_cmd_job("exp-geodesy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geodesy"]), env_s, wd, None),
@@ -3411,7 +3421,8 @@ fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-wavelet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["wavelet"]), env_s, wd, None),
         xrt_cmd_job("exp-stoch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["stoch"]), env_s, wd, None),
         xrt_cmd_job("exp-quantum-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quantum"]), env_s, wd, None),
-        xrt_cmd_job("exp-netflow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["netflow"]), env_s, wd, None)
+        xrt_cmd_job("exp-netflow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["netflow"]), env_s, wd, None),
+        xrt_cmd_job("exp-textidx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["textidx"]), env_s, wd, None)
     ]
 }
 
