@@ -58,8 +58,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Replaces:** SQLite, LMDB, RocksDB, Valkey, `hnswlib`, FTS5 ([Details, code & benchmarks](#2-database-aliendb) · [Guide](docs/ALIEN-DB-GUIDE.md))
 - **Highlights:**
   - AlienQL-only embedded & distributed engine; **1.6x-1.7x** PostgreSQL 17.2 TPCB throughput (**14,323 TPS** with `fsync`).
-  - **2.5x-17x** faster embedded lookups & scans than RocksDB/SQLite3/LMDB (**7.7x** DuckDB on 1M agg, **48x-55x** `sql.js` in Wasm).
-  - **115.4 KiB** gzip lite Wasm and **266** public Lean proofs.
+  - **2.5x-17x** faster embedded lookups & scans than RocksDB/SQLite3/LMDB (**7.7x** DuckDB on 1M agg, **48x-66x** `sql.js` in Wasm).
+  - **99.1 KiB** gzip lite Wasm and **316** public proofs (**306** Lean 4.36.0).
 
 <p>
   <a href="#3-web-alienweb">
@@ -309,21 +309,21 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/exp/db/`, 67 modules)** scales from a zero-runtime embedded library (**115.4 KiB** gzip lite `wasm32` with zero JS glue, or a **198.8 KiB** gzip arm64 lite C-ABI object) to multi-process `ALNR` TCP clusters with 2PC, quorum replication and HA Raft.
+**AlienDB (`lib/exp/db/`, 67 modules, 44,136 LOC)** scales from a zero-runtime embedded library (**99.1 KiB** gzip lite `wasm32` with zero JS glue, under a 100 KiB cap, or a **205.8 KiB** gzip arm64 lite C-ABI object) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Machine-checked safety & crash resilience:**
-  - **266 public proofs** (**10** extracted + **256** sealed Lean 4.36.0 theorems, **0 `sorry`**; [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean)).
-  - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer plans, and branch merges.
-  - Stress-tested across **4,500** chaos trials, **4,700+** fuzz seeds, and live `kill -9` Raft/2PC/Jepsen runs.
+  - **316 public proofs** (**10** extracted + **306** sealed Lean 4.36.0 theorems, **0 `sorry`**; [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean)).
+  - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer plans, branch merges, the pager write buffer, the Wasm WAL, rolling membership, distributed AQL merges, and live HTAP deltas.
+  - Stress-tested across **9,100** trials in four chaos swarms (the latest: **3,000/3,000**, zero lingering processes), **4,700+** fuzz seeds, and live `kill -9` Raft/2PC/Jepsen runs.
 - **Engine capabilities:**
-  - Cost-based `aql_opt` optimizer (**515.6x** over a bad join order) and Zero-ETL AlienDW HTAP.
+  - Cost-based `aql_opt` optimizer (**515.6x** over a bad join order) and live Zero-ETL HTAP into AlienDW (**38.8x** faster than a full rebuild for 100 mutations).
   - **7.36 ns** O(1) copy-on-write `branch` forks (at **100k** rows) with time travel and 3-way merge.
   - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN, and live push streams (**1.53x-2.40x** PostgreSQL `LISTEN/NOTIFY`).
 - **Built for anything from mobile apps to web-scale services:**
-  - **Mobile & browser core:** **25-module** lite profile (**115.4 KiB** gzip `wasm32`, **38.2%** smaller than full; **198.8 KiB** gzip arm64 C-ABI).
-  - **Opt-in extensions:** **42** modular extensions (`ai_memory`, `jsonb_gin`, `dw_live_bridge`, `acr_dist_aql_alnr`).
-  - **Web-scale clusters:** Sharded multi-process `ALNR` TCP/mTLS clusters with 2PC, Raft, online split/merge, and cross-shard Cahill SSI.
+  - **Mobile & browser core:** **25-module** lite profile (**99.1 KiB** gzip `wasm32`; **205.8 KiB** gzip arm64 C-ABI).
+  - **Opt-in extensions:** **42** modular extensions (`embed_wasm_wal`, `dw_htap_delta`, `acr_dist_aql_alnr`, `ai_memory`, `jsonb_gin`, `aql_multi`).
+  - **Web-scale clusters:** Sharded multi-process `ALNR` TCP/mTLS clusters with 2PC, Raft, online split/merge, snapshot-stream rejoin, and distributed AQL pushdown (**10.2x-15.2x** on 8 shards).
 
 **Start here:** **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)**
 
@@ -393,11 +393,12 @@ $$;
 
 - **Embedded OLTP, pager & WAL:**
   - **8.3x-17.2x** faster 500k PK lookups (**17.48 ms**) and **7.7x** faster 1M columnar agg than DuckDB (**1.03 ms**).
-  - **2.5x** faster 10M load than RocksDB (**4,132 ms**; LMDB whole-file mmap without WAL leads at `2,666 ms`).
+  - **3.5x** faster 10M WAL-logged load than RocksDB (**3,119** vs `10,908 ms`) and **1.26x** faster 1M single-row puts (**721.8** vs `906.5 ms`).
+  - Opt-in no-WAL bulk ingest edges LMDB on 10M loads (**2,616** vs `2,709 ms` pooled; LMDB leads the full run `2,780` vs `2,798 ms`).
   - **1.11x-1.27x** faster durable WAL commits than LevelDB.
 - **Search, JSONB, RPC & Wasm ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
   - **2.23x-2.34x** faster JSONB `@>` than SQLite (**734 ns**), **55x** faster BM25 than FTS5, and **1.39x** faster vector search than `hnswlib`.
-  - **1.59x-1.71x** PostgreSQL 17.2 TPCB (**14,323 TPS** with `fsync`) and **48x-55x** faster Wasm PK lookups than `sql.js`.
+  - **1.59x-1.71x** PostgreSQL 17.2 TPCB (**14,323 TPS** with `fsync`) and **48x-66x** faster Wasm PK lookups than `sql.js` (5/5 sweep on Node and Bun).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-1-light.svg"><img src="docs/assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
@@ -414,9 +415,10 @@ $$;
   - **W2 (50k secondary lookups):** AlienDB **5.55 ms** vs LMDB `31.86 ms`, SQLite3 `43.18 ms`, LevelDB `55.59 ms`, RocksDB `70.88 ms`
   - **W3 (1M-row filtered aggregation):** AlienDB **1.03 ms** vs LMDB `5.53 ms`, DuckDB `7.96 ms`, SQLite3 `32.07 ms`, RocksDB `54.78 ms`
 - **Bounded 16 MiB Pager (1M & 10M Rows)**
-  - **Pager 1M rows / 16 MiB (1M gets):** AlienDB **428.3 ms** vs LMDB `699.1 ms`, SQLite3 `1,435.0 ms`, RocksDB `3,346.1 ms`
-  - **Pager 1M (200k random updates):** AlienDB **127.3 ms** vs RocksDB `164.8 ms`, LMDB `536.9 ms`, SQLite3 `1,062.8 ms`
-  - **Pager 10M rows / 16 MiB (load):** AlienDB `4,132 ms` vs LMDB **2,666 ms** (whole-file mmap, no WAL), RocksDB `10,323 ms`
+  - **Pager 1M rows / 16 MiB (single-row load):** AlienDB **721.8 ms** (write buffer) vs RocksDB `906.5 ms`, LMDB `1,823.5 ms`, SQLite3 `2,173.5 ms`
+  - **Pager 1M rows / 16 MiB (1M gets):** AlienDB **441.5 ms** (batch path) vs LMDB `825.5 ms`, SQLite3 `1,679.3 ms`, RocksDB `3,977.1 ms`
+  - **Pager 1M (200k random updates):** AlienDB **131.0 ms** vs RocksDB `193.1 ms`, LMDB `579.0 ms`, SQLite3 `1,295.6 ms`
+  - **Pager 10M rows / 16 MiB (load):** AlienDB **3,119 ms** WAL-logged pool vs RocksDB `10,908 ms`; opt-in no-WAL **2,616 ms** vs LMDB `2,709 ms` (24 pooled rounds)
 - **Vector, Full-Text & JSONB**
   - **HNSW (10k x 128-d top-10):** AlienDB **23,528 QPS** vs `hnswlib` `16,866 QPS`
   - **BM25 (1-term top-10, 20k docs):** AlienDB **312,379 QPS** vs SQLite3 FTS5 `5,682 QPS`
@@ -424,9 +426,9 @@ $$;
   - **JSONB path-expression equality (10k docs):** AlienDB **317 ns** vs SQLite3 3.54.1 `705 ns`
 - **Distributed RPC & Edge `wasm32`**
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
-  - **`wasm32` 50k PK lookups (Node 24):** AlienDB **9.87 ms** vs `sql.js` `473.24 ms`
+  - **`wasm32` 50k PK lookups (Node 24, 16 MiB nursery):** AlienDB **10.00 ms** vs `sql.js` `481.48 ms`
 
-*Identical datasets, 3- or 5-run medians. Other honest tradeoffs: a single-row 1M `pager-put` load trails RocksDB (`991` vs `808 ms`), LMDB leads the 10M whole-file mmap load (`2,666` vs `4,132 ms` batched / `5,839 ms` unbatched), and per-row `wasm32` staging trails `sql.js` on Node (`13.51` vs `12.82 ms`) while leading on Bun (see the User Guide).*
+*Identical datasets, 3- to 7-run medians. Other honest tradeoffs: LMDB leads the opt-in no-WAL 10M load in the full 7-arm run (`2,780` vs `2,798 ms`), the inline mmap modes use `620-622 MiB` VmHWM vs `170 MiB` for the pool, and with the default Wasm nursery the Node packed build trails `sql.js` (`20.4` vs `12.2 ms`) (see the User Guide).*
 
 </details>
 
