@@ -1,0 +1,174 @@
+/* AlienOS unified x86-64 kernel: internal interfaces between the platform core (kernel.c), domains and
+ * syscalls (kdomain.c), devices and IRQs (kdev.c), the shell tests (kshell.c) and the Alien-S leaves. */
+#ifndef ALIENOS_UNIFIED_KERNEL_H
+#define ALIENOS_UNIFIED_KERNEL_H
+#include <stddef.h>
+#include <stdint.h>
+
+#include "unified.h"
+#include "unified_abi.h"
+
+typedef int64_t i64;
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef uint16_t u16;
+typedef uint8_t u8;
+
+/* ---- Typed Alien-S leaves (kernel_emit.aln): slices are (pointer, byte length) pairs ---- */
+extern i64 pte_encode(i64 phys, i64 flags, i64 nx);
+extern i64 phys_alloc_frame(void *bm, i64 bn);
+extern i64 phys_free_frame(void *bm, i64 bn, i64 fid);
+extern i64 obj_get_epoch(const void *objs, i64 on, i64 id);
+extern i64 obj_init(void *objs, i64 on, i64 id, i64 owner, i64 kind);
+extern i64 obj_revoke_all(void *objs, i64 on, i64 id);
+extern i64 cap_mint(void *caps, i64 cn, const void *objs, i64 on, i64 slot_obj, i64 rights);
+extern i64 cap_check(const void *caps, i64 cn, const void *objs, i64 on, i64 slot, i64 req);
+extern i64 cap_derive(void *caps, i64 cn, const void *objs, i64 on, i64 slots, i64 mask);
+extern i64 cap_revoke_slot(void *caps, i64 cn, i64 slot);
+extern i64 cap_grant(void *caps, i64 cn, const void *objs, i64 on, i64 route, i64 mask);
+extern i64 ipc_ring_push(void *ring, i64 rn, i64 msg, i64 src, i64 dst, i64 blen);
+extern i64 ipc_take(void *ring, i64 rn, void *out, i64 outn);
+extern i64 sched_tick(void *st, i64 sn, void *f, i64 fn, i64 cpu);
+extern i64 sched_fault(void *st, i64 sn, void *f, i64 fn, i64 cpu, i64 vec);
+extern i64 sched_wake(void *st, i64 sn, i64 d);
+extern i64 sched_set(void *st, i64 sn, i64 d, i64 state);
+extern i64 lapic_eoi(void *l, i64 ln);
+extern i64 lapic_timer(void *l, i64 ln, i64 lvt, i64 count);
+extern i64 ipi_send(void *l, i64 ln, i64 apic, i64 icr);
+extern i64 tlb_unmap(void *pt, i64 pn, i64 va);
+extern i64 tlb_shoot(void *mb, i64 mn, void *l, i64 ln, i64 mask, i64 va);
+extern i64 tlb_wait(const void *mb, i64 mn, i64 mask, i64 seq, i64 limit);
+extern i64 tlb_ack(void *mb, i64 mn, void *l, i64 ln, i64 cpu, i64 seq);
+extern i64 upt_map(void *pt, i64 pn, i64 va, i64 phys, i64 flags);
+extern i64 upt_lookup(const void *pt, i64 pn, i64 va, i64 need_w);
+extern i64 upt_tomb(void *pt, i64 pn, i64 va);
+extern i64 elf_hdr_check(const void *img, i64 n);
+extern i64 elf_phdr_check(const void *img, i64 n, i64 i);
+extern i64 vq_reset(void *q, i64 qn);
+extern i64 vdev_init(void *mmio, i64 mn, i64 dev, i64 qpa, i64 nq);
+extern i64 vdev_isr(void *mmio, i64 mn);
+extern i64 vdev_notify(void *mmio, i64 mn, i64 q);
+extern i64 blk_submit(void *q, i64 qn, i64 qpa, i64 sector, i64 data_op, i64 n);
+extern i64 blk_done(void *q, i64 qn);
+extern i64 net_post(void *q, i64 qn, i64 addr, i64 len, i64 rx);
+extern i64 net_done(void *q, i64 qn);
+extern i64 ioapic_route(void *io, i64 ion, i64 pin, i64 lo, i64 dest);
+extern i64 ioapic_mask(void *io, i64 ion, i64 pin, i64 masked);
+
+#define LAPIC ((void *)(uintptr_t)G_LAPIC)
+#define LAPIC_LEN 4096
+#define PG 4096ull
+#define NX_BIT (1ull << 63)
+#define OBJS_LEN 1024       /* 64 x 16-byte ObjEntry */
+#define CAPS_DOM 512        /* 16 x 32-byte CapSlot per domain */
+#define OBJ_DOM(d) (16 + (d))
+#define IPC_RING_LEN 208    /* 16-byte header + 8 x 24-byte descriptors */
+#define OBJ_CONSOLE 0
+#define OBJ_SPAWN 1
+#define OBJ_BLK 2
+#define OBJ_NET 3
+#define OBJ_IRQ_BLK 4
+#define OBJ_IRQ_NET 5
+#define OBJ_DMA 6
+#define OBJ_SHARED 7
+
+/* GS_BASE points here: gs:0 self, gs:8 CPU index, gs:16 SYSCALL stack top, gs:24 user RSP scratch. */
+struct percpu {
+    struct percpu *self;
+    u64 cpu, kstack, uscratch;
+    u64 apic, cr3;
+    volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd, prot_gen;
+    volatile u64 cr0, cr4, efer, xcr0, lstar, star, fmask;
+    u64 tick_cycles, ticks, shoot_ipis, faults, kicks, syscalls, sysret_fast, sysret_slow;
+} __attribute__((aligned(64)));
+
+enum dom_end { END_NONE, END_EXIT, END_FAULT, END_KILLED, END_GUARD };
+struct dom {
+    u64 pml4, pdpt, pd, pt, cr3, entry, arg[3];
+    int used, parent, end, exit_code, irq_wait, ipc_wait, moved;
+    u32 cpu_mask, move_slots, move_pending, caps_granted;
+    u64 fvec, ferr, fcr2, frip, pages;
+    u8 ring[IPC_RING_LEN];
+};
+
+/* ---- kernel.c ---- */
+extern struct percpu percpu[MAX_CPUS];
+extern u8 st[ST_LEN];
+extern u8 mbox[MBOX_LEN];
+extern volatile u32 sched_lock, print_lock;
+extern u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits;
+extern u64 kernel_pml4[512], kernel_pdpt[512];
+void *memset(void *dst, int byte, size_t len);
+void *memcpy(void *dst, const void *src, size_t len);
+void spin_lock(volatile u32 *l);
+void spin_unlock(volatile u32 *l);
+u64 rdtsc(void);
+unsigned cpu_id(void);
+void invlpg(u64 va);
+u64 g64(const u8 *p, u64 off);
+u32 g32(const u8 *p, u64 off);
+void p64(u8 *p, u64 off, u64 v);
+void p32(u8 *p, u64 off, u32 v);
+void uart_write(const char *s, size_t n);
+void print(const char *s);
+void num(u64 v);
+void snum(i64 v);
+void hex(u64 v);
+void kv(const char *k, u64 v);
+_Noreturn void panic(const char *why);
+void delay_us(u64 us);
+void fpu_switch(i64 prev, i64 next);
+void fpu_scrub(unsigned d);
+void resched_locked(u64 *f, unsigned c);
+void st_reset(void);
+int run_domains(u64 ms, u64 quantum_us, u64 *elapsed_us);
+void fault_resched_locked(u64 *f, unsigned c, u64 vec);
+int stop_if_idle_now(unsigned c);
+int uart_readline(char *line, size_t cap);
+_Noreturn void poweroff(int failure);
+void kick_cpu(unsigned c);
+void sched_start_aps(u32 mask, u64 count);
+int sched_stop_aps(u32 mask);
+u64 clock_ns(void);
+int sysret_ok(const u64 *f);
+void cmd_smp(void);
+void cmd_prot(void);
+
+/* ---- kdomain.c ---- */
+extern struct dom doms[ST_ND];
+extern u8 objs[OBJS_LEN];
+extern u8 caps_all[ST_ND * CAPS_DOM];
+void dom_boot(void);
+i64 dom_spawn(const u8 *img, u64 len, int parent, u32 capmask, u32 aff, const u64 arg[3], int peer);
+const char *spawn_reason(i64 rc);
+i64 stage_spawn(u64 sector, u64 len, int parent, u32 capmask, u32 aff, const u64 arg[3], int peer);
+void dom_reap_all(void);
+void dom_ctx_reset(unsigned d);
+void dom_report(unsigned d);
+u64 *dom_user_word(unsigned d, u64 va);
+u8 *dom_pt(unsigned d);
+void domain_fault(u64 *f, u64 vec);
+int syscall_dispatch(u64 *f);
+int dom_map_shared(unsigned d, u64 phys);
+void dom_irq_wake(int owner, unsigned which);
+u64 frame_alloc(u8 owner);
+void frame_free(u64 pa);
+extern const u8 img_bench[], img_bench_end[];
+
+/* ---- kdev.c ---- */
+extern volatile u64 irq_count[2], irq_spurious;
+void dev_boot(void);
+void dev_irq(unsigned which);
+int dev_blk_ok(void);
+int dev_net_ok(void);
+i64 blk_kernel_read(u64 sector, u64 bytes);
+i64 dev_io(unsigned d, u64 obj, u64 op, u64 arg, u64 phys);
+i64 irq_register(unsigned which, unsigned d);
+i64 irq_ack(unsigned which, unsigned d);
+i64 irq_take(unsigned which, unsigned d);
+void dev_release(unsigned d);
+void cmd_irqs(void);
+
+/* ---- kshell.c ---- */
+_Noreturn void shell_loop(void);
+#endif
