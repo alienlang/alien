@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2035,7 +2035,10 @@ pub fn xa_air_opt_selftest() -> Val {
                 xa_air_opt_kb_selftest(),
                 append(
                     xa_air_opt_loop_selftest(),
-                    append(xa_air_opt_lv_selftest(), append(xa_air_sroa_selftest(), xa_air_ipa_selftest()))
+                    append(
+                        xa_air_opt_lv_selftest(),
+                        append(xa_air_sroa_selftest(), append(xa_air_ipa_selftest(), xa_air_opt_st_scan_iv_selftest()))
+                    )
                 )
             )
         )
@@ -2610,6 +2613,185 @@ pub fn xa_air_sroa_bx_selftest() -> Val {
                 )
             ],
             None
+        )
+    }
+}
+
+/// Fixtures for l.i64.to.ptr CSE, GVN l.le threading, loop-IV Tarski interval prover, and 4x scan-loop unrolling.
+// local
+fn xa_air_opt_st_scan_iv_src() -> Val {
+    concat("(air-module st_scan_iv (attrs privileged)\n", "  (func si_i2p_cse ((b i64)) -> (i64) (attrs (effects read write) noguard no-tc)\n", "    (block entry ((b i64)) (= (p1 ptr) (l.i64.to.ptr b)) (l.store (type i64) p1 (i 0) (i 7))\n", "      (= (p2 ptr) (l.i64.to.ptr b)) (= (v i64) (l.load (type i64) p2 (i 8))) (ret v)))\n", "  (func si_i2p_sp ((b i64) (x val)) -> (i64) (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((b i64) (x val)) (= (p1 ptr) (l.i64.to.ptr b)) (= (v1 i64) (l.load (type i64) p1 (i 0)))\n", "      (= (r val) (call.rt (sym rt_b_cons) x x)) (= (p2 ptr) (l.i64.to.ptr b))\n", "      (= (v2 i64) (l.load (type i64) p2 (i 8))) (= (s i64) (l.add v1 v2)) (ret s)))\n", "  (func si_iv_bce ((b i64) (n i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n", "    (block entry ((b i64) (n i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 4168)))\n", "      (br bad er ok))\n", "    (block er () (ret (i -1)))\n", "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (lp (i 0) (i 0))))\n", "    (block lp ((i i64) (acc i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp rd))\n", "    (block trp () (attrs cold) (trap (sym bounds)))\n", "    (block rd () (= (w i64) (l.load (type i64) p i)) (= (a2 i64) (l.add acc w))\n", "      (= (i2 i64) (l.add i (i 8))) (= (go b1) (l.le i2 (i 4088))) (br go (lp i2 a2) (dn a2)))\n", "    (block dn ((res i64)) (ret res)))\n", "  (func si_iv_neg_keep ((b i64) (n i64) (i0 i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n", "    (block entry ((b i64) (n i64) (i0 i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 4168)))\n", "      (br bad er ok))\n", "    (block er () (ret (i -1)))\n", "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (lp i0 (i 0))))\n", "    (block lp ((i i64) (acc i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp rd))\n", "    (block trp () (attrs cold) (trap (sym bounds)))\n", "    (block rd () (= (w i64) (l.load (type i64) p i)) (= (a2 i64) (l.add acc w))\n", "      (= (i2 i64) (l.add i (i 8))) (= (go b1) (l.le i2 (i 4088))) (br go (lp i2 a2) (dn a2)))\n", "    (block dn ((res i64)) (ret res)))\n", "  (func si_ctz_nn ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n", "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (lp (i 0))))\n", "    (block lp ((off i64)) (attrs loop-header) (= (w i64) (l.load (type i64) p off))\n", "      (= (ne b1) (l.ne w (i -1))) (br ne hit nxt))\n", "    (block hit () (= (sh i64) (l.shl off (i 3))) (= (nw i64) (l.xor w (i -1)))\n", "      (= (tz i64) (l.ctz nw)) (= (r i64) (l.add sh tz)) (jump (chk r)))\n", "    (block nxt () (= (o2 i64) (l.add off (i 8))) (= (go b1) (l.le o2 (i 1016))) (br go (lp o2) miss))\n", "    (block miss () (ret (i -3)))\n", "    (block chk ((v i64)) (= (neg b1) (l.lt v (i 0))) (br neg miss (ok v)))\n", "    (block ok ((v2 i64)) (ret v2)))\n", "  (func si_gvn_le_jt ((x i64) (y i64)) -> (i64) (attrs (effects) noguard no-tc)\n", "    (block entry ((x i64) (y i64)) (= (c0 b1) (l.le x (i 4064))) (br c0 b1 jn))\n", "    (block b1 () (= (c1 b1) (l.eq y (i 0))) (br c1 ret0 jn))\n", "    (block ret0 () (ret (i 0)))\n", "    (block jn () (= (c2 b1) (l.le x (i 4064))) (br c2 t2 f2))\n", "    (block t2 () (ret (i 1)))\n", "    (block f2 () (ret (i 2))))\n", "  (func si_scan_u4 ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n", "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (hdr (i 0))))\n", "    (block hdr ((g i64)) (attrs loop-header) (= (c b1) (l.le g (i 4064))) (br c body (dn (i -1))))\n", "    (block body () (= (w0 i64) (l.load (type i64) p g)) (= (g1 i64) (l.add g (i 8)))\n", "      (= (w1 i64) (l.load (type i64) p g1)) (= (o0 i64) (l.or w0 w1))\n", "      (= (z b1) (l.eq o0 (i 0))) (br z lat hit))\n", "    (block lat () (= (g2 i64) (l.add g (i 32))) (jump (hdr g2)))\n", "    (block hit () (= (r1 i64) (l.add g (i 1))) (jump (dn r1)))\n", "    (block dn ((r i64)) (ret r)))\n", "  (func si_scan_vol_keep ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n", "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (hdr (i 0))))\n", "    (block hdr ((g i64)) (attrs loop-header) (= (c b1) (l.le g (i 4064))) (br c body (dn (i -1))))\n", "    (block body () (= (w0 i64) (l.load (type i64) p g) (attr volatile t))\n", "      (= (z b1) (l.eq w0 (i 0))) (br z lat hit))\n", "    (block lat () (= (g2 i64) (l.add g (i 32))) (jump (hdr g2)))\n", "    (block hit () (= (r1 i64) (l.add g (i 1))) (jump (dn r1)))\n", "    (block dn ((r i64)) (ret r)))\n", "  (func si_irred_keep ((b i64) (n i64) (f i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n", "    (block entry ((b i64) (n i64) (f i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 100)))\n", "      (br bad er ok))\n", "    (block er () (ret (i -1)))\n", "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp disp))\n", "    (block trp () (attrs cold) (trap (sym bounds)))\n", "    (block disp () (= (cf b1) (l.eq f (i 0))) (br cf (ba i) (bb (i 200))))\n", "    (block ba ((x i64)) (= (lt10 b1) (l.lt x (i 10))) (br lt10 (bb (i 500)) (hdr x)))\n", "    (block bb ((y i64)) (= (gt300 b1) (l.gt y (i 300))) (br gt300 (ba y) (dn y)))\n", "    (block dn ((r i64)) (ret r)))\n", "  (func si_same_tgt_keep ((c i64)) -> (i64) (attrs (effects) noguard no-tc)\n", "    (block entry ((c i64)) (= (b b1) (l.eq c (i 0))) (br b (jn (i 0)) (jn (i 100))))\n", "    (block jn ((x i64)) (= (lt b1) (l.lt x (i 10))) (br lt t1 f1))\n", "    (block t1 () (ret (i 1)))\n", "    (block f1 () (ret (i 2))))\n", "  (func si_gvn_attr_keep ((x i64)) -> (i64) (attrs (effects) noguard no-tc)\n", "    (block entry ((x i64)) (= (c1 b1) (l.le x (i 10)) (attr ct secret))\n", "      (= (c2 b1) (l.le x (i 10)) (attr ct secret)) (br c1 b1 b2))\n", "    (block b1 () (br c2 t1 f1))\n", "    (block b2 () (ret (i 0)))\n", "    (block t1 () (ret (i 1)))\n", "    (block f1 () (ret (i 2)))))\n")
+}
+
+/// Unit checks for signed 64-bit interval arithmetic overflow guards at +-2^62 and INT64_MIN/MAX.
+// local
+fn xa_air_opt_st_srng_binop_checks() -> Val {
+    let p62 = 4611686018427387904;
+    let n62 = -4611686018427387904;
+    let imax = 9223372036854775807;
+    let imin = -9223372036854775808;
+    vec![
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(None, cons(0, p62), cons(0, (p62 - 1))) == cons(0, imax)),
+            "srng-add-2p62-ok"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(None, cons(0, p62), cons(0, p62))).is_none(),
+            "srng-add-2p62-ovf"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(None, cons(n62, 0), cons(n62, 0)) == cons(imin, 0)),
+            "srng-add-n2p62-ok"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(None, cons(imin, 0), cons(-1, 0))).is_none(),
+            "srng-add-imin-ovf"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(true, cons(-1, -1), cons(imin, imin)) == cons(imax, imax)),
+            "srng-sub-imin-ok"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(true, cons(0, 0), cons(imin, imin))).is_none(),
+            "srng-sub-imin-ovf"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(true, cons(-2, 0), cons(0, imax))).is_none(),
+            "srng-sub-imax-ovf"
+        ),
+        xa_air_opt_licm_st_check(
+            (xa_air_opt_l_dp_srng_binop(None, cons(10, 5), cons(0, 1))).is_none(),
+            "srng-inv-lo-hi-reject"
+        )
+    ]
+}
+
+/// Regression checks for l.i64.to.ptr CSE, GVN l.le threading, loop-IV BCE/ctz proofs, and 4x scan unrolling.
+pub fn xa_air_opt_st_scan_iv_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_air_opt_st_scan_iv_src());
+    if al_truthy(&(xa_air_err_p(pr))) {
+        vec![concat("scan-iv-parse: ", tail(pr).to_string())]
+    } else {
+        let m0 = tail(pr);
+        let v0 = xa_air_verify_mod_opts(m0, true);
+        let lo = xa_air_opt_l_mod(m0);
+        let m = (if al_truthy(&(xa_air_err_p(lo))) { None } else { tail(lo) });
+        let v1 = (if m.is_none() { vec![None, None] } else { xa_air_verify_mod_opts(m, true) });
+        let f_cse = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_i2p_cse") });
+        let f_sp = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_i2p_sp") });
+        let f_bce = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_iv_bce") });
+        let f_neg = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_iv_neg_keep") });
+        let f_ctz = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_ctz_nn") });
+        let f_gjt = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_gvn_le_jt") });
+        let f_u4 = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_scan_u4") });
+        let f_vol = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_scan_vol_keep") });
+        let f_irr = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_irred_keep") });
+        let f_same = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_same_tgt_keep") });
+        let f_attr = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "si_gvn_attr_keep") });
+        xa_air_opt_licm_st_fails(
+            append(
+                vec![
+                    xa_air_opt_licm_st_check((!head(v0).is_none()), "scan-iv-in-verify"),
+                    xa_air_opt_licm_st_check((!head(v1).is_none()), "scan-iv-out-verify"),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_cse)) { (xa_air_opt_st_count_op(f_cse, "l.i64.to.ptr") == 1) } else { None }),
+                        "scan-iv-i2p-cse"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_sp)) { (xa_air_opt_st_count_op(f_sp, "l.i64.to.ptr") == 2) } else { None }),
+                        "scan-iv-i2p-sp-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_bce)) { (xa_air_opt_st_count_op(f_bce, "l.ugt") == 0) } else { None }),
+                        "scan-iv-bce-folded"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_neg)) { (xa_air_opt_st_count_op(f_neg, "l.ugt") == 1) } else { None }),
+                        "scan-iv-neg-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_ctz)) { (xa_air_opt_st_count_op(f_ctz, "l.lt") == 0) } else { None }),
+                        "scan-iv-ctz-nn-folded"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_gjt)) { (xa_air_opt_st_count_op(f_gjt, "l.le") == 1) } else { None }),
+                        "scan-iv-gvn-le-jt"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_u4)) { (xa_air_opt_st_count_op(f_u4, "l.load") == 10) } else { None }),
+                        "scan-iv-unroll4"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_vol)) { (xa_air_opt_st_count_op(f_vol, "l.load") == 1) } else { None }),
+                        "scan-iv-vol-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_irr)) { (xa_air_opt_st_count_op(f_irr, "l.ugt") == 1) } else { None }),
+                        "scan-iv-irred-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_same)) { (xa_air_opt_st_count_op(f_same, "l.lt") == 1) } else { None }),
+                        "scan-iv-same-tgt-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (if al_truthy(&(f_attr)) { (xa_air_opt_st_count_op(f_attr, "l.le") == 2) } else { None }),
+                        "scan-iv-gvn-attr-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (xa_be_x64_drop_dead_blks(
+                            vec![
+                                vec![0, "fn"],
+                                vec![5, "e", 10],
+                                vec![4, 0, 1],
+                                vec![21],
+                                vec![4, 0, 99],
+                                vec![21],
+                                vec![0, 10],
+                                vec![4, 0, 2],
+                                vec![21]
+                            ],
+                            None
+                        ) == vec![vec![0, "fn"], vec![5, "e", 10], vec![4, 0, 1], vec![21], vec![0, 10], vec![4, 0, 2], vec![21]]),
+                        "x64-ddb-unlabeled-bs"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (xa_be_x64_drop_dead_blks(
+                            vec![
+                                vec![0, "fn"],
+                                vec![5, "e", 100000],
+                                vec![0, 1],
+                                vec![4, 0, 1],
+                                vec![21],
+                                vec![4, 0, 99],
+                                vec![21],
+                                vec![0, 100000],
+                                vec![4, 0, 2],
+                                vec![21]
+                            ],
+                            None
+                        ) == vec![
+                            vec![0, "fn"],
+                            vec![5, "e", 100000],
+                            vec![0, 1],
+                            vec![4, 0, 1],
+                            vec![21],
+                            vec![0, 100000],
+                            vec![4, 0, 2],
+                            vec![21]
+                        ]),
+                        "x64-ddb-unlabeled-map"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        (xa_be_x64_drop_dead_blks(
+                            vec![vec![0, "fn"], vec![4, 0, 1], vec![21], vec![0, 70000], vec![4, 0, 7], vec![21]],
+                            map_put(HashMap::new(), 70000, true)
+                        ) == vec![vec![0, "fn"], vec![4, 0, 1], vec![21], vec![0, 70000], vec![4, 0, 7], vec![21]]),
+                        "x64-ddb-ref0-kept"
+                    )
+                ],
+                xa_air_opt_st_srng_binop_checks()
+            ),
+            xa_air_opt_su_selftest()
         )
     }
 }
