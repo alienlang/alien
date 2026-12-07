@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 2 structs | 22 effectful]
+// [Alien pure view (go) | 110 fns, 2 structs | 22 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -260,25 +260,19 @@ type TlsBufErr struct {
 
 func (TlsBufErr) isTlsBufRes() {}
 
-// Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
-// local
-func owsByteP(b int64) bool {
-	return ((b == 32) || (b == 9) || (b == 13) || (b == 10))
-}
-
 // Lowercase field bytes without building and concatenating intermediate lists of chunks.
 // local
 func asciiLower(s string) string {
 	return bytesAsciiDowncase(s)
 }
 
-// Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops).
+// Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
 // local
 func trimLeftIdx(s string, i int64, n int64) int64 {
 	if ((i >= n) ||
 		alTruthy(func() any {
 			b := alAt(s, i)
-			return ((b > 32) || (!alTruthy(owsByteP(b))))
+			return ((b > 32) || (!((b == 32) || (b == 9) || (b == 13) || (b == 10))))
 		}())) {
 		return i
 	} else {
@@ -286,13 +280,13 @@ func trimLeftIdx(s string, i int64, n int64) int64 {
 	}
 }
 
-// Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx).
+// Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
 // local
 func trimRightIdx(s string, lo int64, hi int64) int64 {
 	if ((hi <= lo) ||
 		alTruthy(func() any {
 			b := alAt(s, alWrap((hi - 1)))
-			return ((b > 32) || (!alTruthy(owsByteP(b))))
+			return ((b > 32) || (!((b == 32) || (b == 9) || (b == 13) || (b == 10))))
 		}())) {
 		return hi
 	} else {
