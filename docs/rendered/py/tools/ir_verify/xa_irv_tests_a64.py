@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 54 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5931,6 +5931,305 @@ def xav_a64_w93_pos_cases() -> list[Any]:
         ]
     ]
 
+# Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
+# x9 closure-environment read.
+# local
+def xav_a64_isr_x9_pos_cases() -> list[Any]:
+    return [
+        [
+            "a64-pos-isr-x9-save-reload",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64p1a",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64p1a"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("movz"), 9, 4096, 0],
+                            [sym("bl"), "xfn_isr_a64p1b"],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_isr_a64p1b",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64p1b"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stur-x"), 9, 29, -16],
+                            [sym("movz"), 9, 0, 0],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("ldur-x"), 9, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
+# and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+# local
+def xav_a64_isr_x9_neg_cases() -> list[Any]:
+    return [
+        [
+            "a64-neg-isr-x9-mid-reload",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64n1a",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n1a"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("movz"), 9, 4096, 0],
+                            [sym("bl"), "xfn_isr_a64n1b"],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_isr_a64n1b",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n1b"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stur-x"), 9, 29, -16],
+                            [sym("ldur-x"), 0, 29, -16],
+                            [sym("ldur-x"), 9, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-x9-sp-ldpoff",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64n2a",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n2a"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("movz"), 9, 4096, 0],
+                            [sym("bl"), "xfn_isr_a64n2b"],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_isr_a64n2b",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n2b"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stur-x"), 9, 29, -16],
+                            [sym("ldp-off"), 0, 1, 31, 0],
+                            [sym("ldur-x"), 2, 0, 36],
+                            [sym("ldur-x"), 9, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-x9-sp-ldrw",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64n3a",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n3a"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("movz"), 9, 4096, 0],
+                            [sym("bl"), "xfn_isr_a64n3b"],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_isr_a64n3b",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n3b"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stur-x"), 9, 29, -16],
+                            [sym("ldr-w"), 0, 31, 0],
+                            [sym("ldur-x"), 9, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-x9-add-ext-sp",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64n4a",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n4a"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("movz"), 9, 4096, 0],
+                            [sym("bl"), "xfn_isr_a64n4b"],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_isr_a64n4b",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n4b"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stur-x"), 9, 29, -16],
+                            [sym("movz"), 1, 0, 0],
+                            [sym("add-ext"), 0, 31, 1],
+                            [sym("ldur-x"), 2, 0, 0],
+                            [sym("ldur-x"), 9, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-x9-ldp-post-sp",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_isr_a64n5a",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n5a"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("movz"), 9, 4096, 0],
+                            [sym("bl"), "xfn_isr_a64n5b"],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_isr_a64n5b",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_isr_a64n5b"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stur-x"), 9, 29, -16],
+                            [sym("ldp-post"), 0, 1, 31, 2],
+                            [sym("ldur-x"), 9, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ]
+    ]
+
 # Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 # local
 def xav_a64_run_pos_loop(cases: list[Any], rt_a: list[Any], rt_b: list[Any], cnt: int) -> tuple[bool, int, str | None]:
@@ -6292,7 +6591,10 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                                 xav_a64_neg_w87_cases(),
                                                                                 append(
                                                                                     xav_a64_neg_r85b_cases(),
-                                                                                    append(xav_a64_neg_w93_entry_cases(), xav_a64_neg_w93_alloc_cases())
+                                                                                    append(
+                                                                                        xav_a64_neg_w93_entry_cases(),
+                                                                                        append(xav_a64_neg_w93_alloc_cases(), xav_a64_isr_x9_neg_cases())
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )
@@ -6321,7 +6623,10 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                 xav_a64_w6_pos_cases(),
                 append(
                     xav_a64_w7_fuel_pos_cases(),
-                    append(xav_a64_w8_pos_cases(), append(xav_a64_w87_pos_cases(), xav_a64_w93_pos_cases()))
+                    append(
+                        xav_a64_w8_pos_cases(),
+                        append(xav_a64_w87_pos_cases(), append(xav_a64_w93_pos_cases(), xav_a64_isr_x9_pos_cases()))
+                    )
                 )
             )
         )

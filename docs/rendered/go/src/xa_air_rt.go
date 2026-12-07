@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1599,6 +1599,70 @@ func xaAirRtFreshMvDsts(bs any, pfx any, st any, dstsRev any, varsRev any) any {
 	}
 }
 
+// Emits branchless 64-bit SWAR Hamming weight using pure integer ALU ops (ISR-safe, zero CPUID/FP/SIMD).
+func xaAirRtEmitPopcntSwar(op any, st any) any {
+	s1 := xaAirRtEmit1("ps_", "i64", "l.shr", []any{op, []any{alSym("imm-i"), 1}}, st)
+	m1 := xaAirRtEmit1(
+		"ps_",
+		"i64",
+		"l.and",
+		[]any{alHead(alHead(s1)), []any{alSym("imm-i"), 6148914691236517205}},
+		alTail(s1),
+	)
+	x1 := xaAirRtEmit1("ps_", "i64", "l.sub", []any{op, alHead(alHead(m1))}, alTail(m1))
+	a2 := xaAirRtEmit1(
+		"ps_",
+		"i64",
+		"l.and",
+		[]any{alHead(alHead(x1)), []any{alSym("imm-i"), 3689348814741910323}},
+		alTail(x1),
+	)
+	s2 := xaAirRtEmit1(
+		"ps_",
+		"i64",
+		"l.shr",
+		[]any{alHead(alHead(x1)), []any{alSym("imm-i"), 2}},
+		alTail(a2),
+	)
+	b2 := xaAirRtEmit1(
+		"ps_",
+		"i64",
+		"l.and",
+		[]any{alHead(alHead(s2)), []any{alSym("imm-i"), 3689348814741910323}},
+		alTail(s2),
+	)
+	x2 := xaAirRtEmit1("ps_", "i64", "l.add", []any{alHead(alHead(a2)), alHead(alHead(b2))}, alTail(b2))
+	s3 := xaAirRtEmit1(
+		"ps_",
+		"i64",
+		"l.shr",
+		[]any{alHead(alHead(x2)), []any{alSym("imm-i"), 4}},
+		alTail(x2),
+	)
+	a3 := xaAirRtEmit1("ps_", "i64", "l.add", []any{alHead(alHead(x2)), alHead(alHead(s3))}, alTail(s3))
+	x3 := xaAirRtEmit1(
+		"ps_",
+		"i64",
+		"l.and",
+		[]any{alHead(alHead(a3)), []any{alSym("imm-i"), 1085102592571150095}},
+		alTail(a3),
+	)
+	p4 := xaAirRtEmit1(
+		"ps_",
+		"i64",
+		"l.mul",
+		[]any{alHead(alHead(x3)), []any{alSym("imm-i"), 72340172838076673}},
+		alTail(x3),
+	)
+	return xaAirRtEmit1(
+		"ps_",
+		"i64",
+		"l.shr",
+		[]any{alHead(alHead(p4)), []any{alSym("imm-i"), 56}},
+		alTail(p4),
+	)
+}
+
 // Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not).
 func xaAirRtApplyUnop(hd any, pairOp any, st any) any {
 	op := alHead(pairOp)
@@ -1626,6 +1690,8 @@ func xaAirRtApplyUnop(hd any, pairOp any, st any) any {
 		return xaAirRtEmit1("cf_", "f32", "l.cvt.f32.f64", []any{op}, st)
 	} else if alEqual(hd, "popcnt") {
 		return xaAirRtEmit1("pc_", "i64", "l.popcnt", []any{op}, st)
+	} else if alEqual(hd, "popcnt-swar") {
+		return xaAirRtEmitPopcntSwar(op, st)
 	} else if alEqual(hd, "clz") {
 		return xaAirRtEmit1("lz_", "i64", "l.clz", []any{op}, st)
 	} else if alEqual(hd, "ctz") {
@@ -1976,6 +2042,103 @@ func xaAirRtSMmioPut(extra any, vals any, st any) any {
 	return xaAirRtEmit0("l.store.vol", []any{[]any{alSym("imm-type"), ty}, ptr, idx, alHead(v)}, alTail(v))
 }
 
+// Checks 8-byte alignment (unless already proven) and bounds for a 64-bit atomic slice operation.
+func xaAirRtSAtomicChecked(extra any, len_2 any, base any, idx any, st any) any {
+	alP := alHead(extra)
+	mode := xaAirRtKwStr(alTail(extra))
+	_chk := func() any { if alTruthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) { return func() any { panic("Alien-S: atomic slice ops are not supported on wasm32") }() }; return true }()
+	bchecks := xaAirRtSIdxSpecs(mode, len_2, idx, 8)
+	if alTruthy(alP) {
+		if (bchecks == nil) {
+			return st
+		} else {
+			return xaAirRtSGuarded(bchecks, st)
+		}
+	} else {
+		idxAl := (alEq(xaAirVOpTag(idx), alSym("imm-i")) && (alMod(xaAirVOpArg1(idx), 8) == 0))
+		low := func() any {
+			if alTruthy(idxAl) {
+				return xaAirRtEmit1("aa_", "i64", "l.and", []any{base, []any{alSym("imm-i"), 7}}, st)
+			} else {
+				bits := xaAirRtEmit1("ao_", "i64", "l.or", []any{base, idx}, st)
+				return xaAirRtEmit1(
+					"aa_",
+					"i64",
+					"l.and",
+					[]any{alHead(alHead(bits)), []any{alSym("imm-i"), 7}},
+					alTail(bits),
+				)
+			}
+		}()
+		return xaAirRtSGuarded(
+			alCons([]any{"l.ne", alHead(alHead(low)), []any{alSym("imm-i"), 0}}, bchecks),
+			alTail(low),
+		)
+	}
+}
+
+// Issues a checked 64-bit acquire atomic load from a byte slice.
+func xaAirRtSAtomicLoad(extra any, vals any, st any) any {
+	ptr := alHead(nth(0, vals))
+	idx := alHead(nth(3, vals))
+	st1 := xaAirRtSAtomicChecked(extra, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, st)
+	return xaAirRtEmit1Attrs(
+		"la_",
+		"i64",
+		"l.load.acq",
+		[]any{[]any{alSym("imm-type"), "i64"}, ptr, idx},
+		[]any{[]any{"ord", "acq"}},
+		st1,
+	)
+}
+
+// Issues a checked 64-bit release atomic store to a mutable byte slice.
+func xaAirRtSAtomicStore(extra any, vals any, st any) any {
+	ptr := alHead(nth(0, vals))
+	idx := alHead(nth(3, vals))
+	val := alHead(nth(4, vals))
+	st1 := xaAirRtSAtomicChecked(extra, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, st)
+	return xaAirRtEmit0Attrs(
+		"l.store.rel",
+		[]any{[]any{alSym("imm-type"), "i64"}, ptr, idx, val},
+		[]any{[]any{"ord", "rel"}},
+		st1,
+	)
+}
+
+// Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
+func xaAirRtSAtomicCas(extra any, vals any, st any) any {
+	ptr := alHead(nth(0, vals))
+	idx := alHead(nth(3, vals))
+	exp := alHead(nth(4, vals))
+	des := alHead(nth(5, vals))
+	st1 := xaAirRtSAtomicChecked(extra, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, st)
+	return xaAirRtEmit1Attrs(
+		"ac_",
+		"i64",
+		"l.cas",
+		[]any{[]any{alSym("imm-type"), "i64"}, ptr, idx, exp, des},
+		[]any{[]any{"ord", "sc"}},
+		st1,
+	)
+}
+
+// Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
+func xaAirRtSAtomicXadd(extra any, vals any, st any) any {
+	ptr := alHead(nth(0, vals))
+	idx := alHead(nth(3, vals))
+	delta := alHead(nth(4, vals))
+	st1 := xaAirRtSAtomicChecked(extra, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, st)
+	return xaAirRtEmit1Attrs(
+		"ax_",
+		"i64",
+		"l.xadd",
+		[]any{[]any{alSym("imm-type"), "i64"}, ptr, idx, delta},
+		[]any{[]any{"ord", "sc"}},
+		st1,
+	)
+}
+
 // Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
 func xaAirRtSCallLeaf(callee any, vals any, st any) any {
 	ops := xaAirRtCollectOps(vals, nil)
@@ -2061,6 +2224,12 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 		)
 	} else if alEqual(kind, alSym("s-mmio-load")) {
 		return xaAirRtSMmioLoad(extra, vals, st)
+	} else if alEqual(kind, alSym("s-atomic-load")) {
+		return xaAirRtSAtomicLoad(extra, vals, st)
+	} else if alEqual(kind, alSym("s-atomic-cas")) {
+		return xaAirRtSAtomicCas(extra, vals, st)
+	} else if alEqual(kind, alSym("s-atomic-xadd")) {
+		return xaAirRtSAtomicXadd(extra, vals, st)
 	} else if alEqual(kind, alSym("s-call-leaf")) {
 		return xaAirRtSCallLeaf(extra, vals, st)
 	} else if alEqual(kind, alSym("load")) {
@@ -2312,6 +2481,12 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 		)
 	} else if alEqual(kind, alSym("s-mmio-put")) {
 		return xaAirRtSMmioPut(extra, vals, st)
+	} else if alEqual(kind, alSym("s-atomic-store")) {
+		return xaAirRtSAtomicStore(extra, vals, st)
+	} else if alEqual(kind, alSym("s-atomic-cas-void")) {
+		return alTail(xaAirRtSAtomicCas(extra, vals, st))
+	} else if alEqual(kind, alSym("s-atomic-xadd-void")) {
+		return alTail(xaAirRtSAtomicXadd(extra, vals, st))
 	} else if alEqual(kind, alSym("store")) {
 		return xaAirRtEmit0(
 			"l.store",
@@ -3118,6 +3293,7 @@ func xaAirRtStepExprAlu(hd any, form any, kstk any, st any) any {
 		alEqual(hd, "f32->f64") ||
 		alEqual(hd, "f64->f32") ||
 		alEqual(hd, "popcnt") ||
+		alEqual(hd, "popcnt-swar") ||
 		alEqual(hd, "clz") ||
 		alEqual(hd, "ctz") ||
 		alEqual(hd, "bswap32") ||
@@ -3377,6 +3553,12 @@ func xaAirRtStepExprMem(hd any, form any, kstk any, st any) any {
 		)
 	} else if alEqual(hd, "xa-s-mmio-load") {
 		return xaAirRtEvalArgs(alSym("s-mmio-load"), nth(1, form), alTail(alTail(form)), nil, kstk, st)
+	} else if alEqual(hd, "xa-s-atomic-load") {
+		return xaAirRtEvalArgs(alSym("s-atomic-load"), nth(1, form), alTail(alTail(form)), nil, kstk, st)
+	} else if alEqual(hd, "xa-s-atomic-cas") {
+		return xaAirRtEvalArgs(alSym("s-atomic-cas"), nth(1, form), alTail(alTail(form)), nil, kstk, st)
+	} else if alEqual(hd, "xa-s-atomic-xadd") {
+		return xaAirRtEvalArgs(alSym("s-atomic-xadd"), nth(1, form), alTail(alTail(form)), nil, kstk, st)
 	} else if (alEqual(hd, "xa-s-call-leaf") || alEqual(hd, "xa-s-call-leaf-sync")) {
 		return xaAirRtEvalArgs(
 			alSym("s-call-leaf"),
@@ -3898,6 +4080,12 @@ func xaAirRtStepStmtCtl(hd any, form any, kstk any, st any) any {
 		)
 	} else if alEqual(hd, "xa-s-mmio-put") {
 		return xaAirRtEvalArgs(alSym("s-mmio-put"), nth(1, form), alTail(alTail(form)), true, kstk, st)
+	} else if alEqual(hd, "xa-s-atomic-store") {
+		return xaAirRtEvalArgs(alSym("s-atomic-store"), nth(1, form), alTail(alTail(form)), true, kstk, st)
+	} else if alEqual(hd, "xa-s-atomic-cas") {
+		return xaAirRtEvalArgs(alSym("s-atomic-cas-void"), nth(1, form), alTail(alTail(form)), true, kstk, st)
+	} else if alEqual(hd, "xa-s-atomic-xadd") {
+		return xaAirRtEvalArgs(alSym("s-atomic-xadd-void"), nth(1, form), alTail(alTail(form)), true, kstk, st)
 	} else {
 		return xaAirRtStepStmtMem(hd, form, kstk, st)
 	}
