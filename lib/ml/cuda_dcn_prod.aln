@@ -90,7 +90,7 @@
     (rpc! sess (cmd "SEQ_ATTN_POOL_FWD" (list q q-ld q-off k v cu out out-ld out-off lse b d scale))))
 
   ;; DIN attention backward; dk == dv writes the fused key/value gradient, accum adds into dq.
-;; cu must be non-decreasing; dk/dv rows outside [cu[0], cu[B]) are left unwritten.
+  ;; cu must be non-decreasing; dk/dv rows outside [cu[0], cu[B]) are left unwritten.
   (def dp-seq-attn-bwd! ((sess rt/RtSession) (q i64) (q-ld i64) (q-off i64) (k i64) (v i64) (cu i64)
                          (out i64) (out-ld i64) (out-off i64) (dout i64) (dout-ld i64) (dout-off i64)
                          (lse i64) (dq i64) (dq-ld i64) (dq-off i64) (dk i64) (dv i64)
