@@ -1553,7 +1553,15 @@
         (let* ((v (cdr res)) (outs (at v 0)) (eng1 (at v 1)) (tot (at v 2)) (bs (at v 3))
                (lat (fx/ (fx- (sys-time-ns) t0) 1000)))
           (send from (list 'pred-batch-ok ref outs tot bs lat))
-          (cons (telem-batch eng1 (len reqs) tot (list lat)) "")))))
+          (cons (telem-errors-vec (telem-batch eng1 (len reqs) tot (list lat)) outs 0 (len outs)) "")))))
+
+  ;; Records one telemetry error per request answered 'non-finite in a wave output vector.
+  (def- telem-errors-vec ((eng GpuEngine) (outs (vec any)) (i i64) (n i64)) -> GpuEngine
+    (cond
+      ((fx>= i n) eng)
+      ((eq (at outs i) 'non-finite)
+       (telem-errors-vec (gpuengine-with-telem eng (rs/telemetry-record-error (gpuengine-telem eng))) outs (fx+ i 1) n))
+      (t (telem-errors-vec eng outs (fx+ i 1) n))))
 
   ;; Records one telemetry error per request answered 'non-finite.
   (def- telem-errors ((eng GpuEngine) (outs (list any))) -> GpuEngine
