@@ -51,6 +51,13 @@ function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
+}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -698,15 +705,20 @@ function xavSplitLines(s) {
   return xavSplitLinesLoop(s, 0n, al_len(s), null);
 }
 
-/** Insert keys from a source map into a destination map when not already present. */
-/** @template K, V @param {readonly K[]} ks @param {ReadonlyMap<K, V>} src @param {ReadonlyMap<K, V>} dst @returns {ReadonlyMap<K, V>} */
-function xavMapUnionKeys(ks, src, dst) {
-  if ((ks === null)) {
-    return dst;
-  } else {
-    const key = head(ks);
-    return xavMapUnionKeys(tail(ks), src, (dst.has(key) ? dst : mapPut(dst, key, (src.get(key) ?? null))));
-  }
+/**
+ * Insert the entries of set `src` missing from set `dst` into `dst` (an unordered zero-allocation map-fold: the
+ * union does not depend on the visiting order, so no sorted key list is built).
+ */
+// local
+/** @param {XaiStrSet} src @param {XaiStrSet} dst @returns {XaiStrSet} */
+function xavMapUnionInto(src, dst) {
+  return al_map_fold(((acc, k, v) => {
+    if (acc.has(k)) {
+      return acc;
+    } else {
+      return mapPut(acc, k, v);
+    }
+  }), dst, src);
 }
 
 /** Union the P1 sets, retaining either input unchanged when they already agree. */
@@ -719,9 +731,9 @@ function xavMapUnion(a, b) {
   } else if ((al_len(b) === 0n)) {
     return a;
   } else if ((al_len(a) < al_len(b))) {
-    return xavMapUnionKeys(mapKeys(a), a, b);
+    return xavMapUnionInto(a, b);
   } else {
-    return xavMapUnionKeys(mapKeys(b), b, a);
+    return xavMapUnionInto(b, a);
   }
 }
 
@@ -2039,7 +2051,7 @@ function xavMakeRtTables() {
 
 /**
  * Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
- * MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+ * MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
  * list on every call or jump the step verifies.
  */
 /** @param {readonly unknown[]} rtTbls @param {bigint} k */
