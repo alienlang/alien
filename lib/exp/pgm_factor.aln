@@ -21,8 +21,11 @@
   ;; Validated internal dense factor, with arcs in scope order when used for BP.
   (struct Tab (scope (list i64)) (data f64-vec) (arcs (list Arc)))
   ;; Private packed topology and work accounting shared by inference modes.
-  (struct Net (cards i64-vec) (tabs (list Tab)) (faces (pvec Tab)) (adj (pvec (list Arc)))
+  (struct Net (cards i64-vec) (tabs (list Tab)) (faces (vec Tab)) (adj (vec (list Arc)))
     (arcs (list Arc)) (cost i64))
+  ;; Pre-unpacked linear-domain arc metadata for zero-alloc loopy sum-product sweeps.
+  (struct LinArc (id i64) (var i64) (width i64) (offset i64) (kind i64)
+    (other-off i64) (other-w i64) (sa i64) (so i64) (tab f64-vec) (fac-arcs (list Arc)))
   ;; An intermediate VE projection into a particular factor's layout.
   (struct Digit (source i64) (radix i64) (target i64))
   ;; Lists the projections required to evaluate one potential in a joined bucket.
@@ -123,28 +126,32 @@
                        (fx- work (fx* (fx+ 1 (fx* width width)) size))
                        (cons (make-Tab vs pot (make-arcs cs vs i id 1 (fx/ (fx- cap bank) 2) nil)) out))))))))))))
 
-  ;; Allocates persistent adjacency slots, at most one per variable.
-  (def- blank-adj ((i i64) (n i64) (out (pvec (list Arc)))) -> (pvec (list Arc))
-    (if (fx= i n) out (blank-adj (fx+ i 1) n (pvec-push out nil))))
-
-  ;; Adds reversed adjacency arcs and keeps an all-arcs traversal in dense ID order.
-  (def- index-arcs ((xs (list Arc)) (a (pvec (list Arc))) (out (list Arc))) -> (values (pvec (list Arc)) (list Arc))
-    (if (null xs) (values a out)
+  ;; Adds reversed adjacency arcs in place on a unique vector while collecting dense arc IDs.
+  (def- index-arcs-adj ((xs (list Arc)) (a (!vec (list Arc)))) -> (!vec (list Arc))
+    (if (null xs) a
       (let* ((x (car xs)) (v (arc-var x)))
-        (index-arcs (cdr xs) (pvec-set a v (cons x (pvec-ref a v))) (cons x out)))))
+        (index-arcs-adj (cdr xs) (put a v (cons x (at a v)))))))
 
-  ;; Indexes all factor and variable neighborhoods for message passing.
-  (def- index-tabs ((xs (list Tab)) (a (pvec (list Arc))) (f (pvec Tab)) (out (list Arc)))
-    -> (values (pvec (list Arc)) (pvec Tab) (list Arc))
-    (if (null xs) (values a f (reverse out))
-      (let ((q (car xs)))
-        (bind (aa tail) (index-arcs (tab-arcs q) a out)
-          (index-tabs (cdr xs) aa (pvec-push f q) tail)))))
+  ;; Appends factor arcs in reverse onto out to preserve dense ID order.
+  (def- push-arcs ((xs (list Arc)) (out (list Arc))) -> (list Arc)
+    (if (null xs) out (push-arcs (cdr xs) (cons (car xs) out))))
+
+  ;; Indexes all variable neighborhoods in place without persistent trie allocations.
+  (def- index-tabs-adj ((xs (list Tab)) (a (!vec (list Arc)))) -> (vec (list Arc))
+    (if (null xs) a (index-tabs-adj (cdr xs) (index-arcs-adj (tab-arcs (car xs)) a))))
+
+  ;; Indexes all factor tables into a flat vector in factor-ID order.
+  (def- index-tabs-faces ((xs (list Tab)) (i i64) (f (!vec Tab))) -> (vec Tab)
+    (if (null xs) f (index-tabs-faces (cdr xs) (fx+ i 1) (put f i (car xs)))))
+
+  ;; Collects all arcs across factors in dense ID order.
+  (def- index-tabs-arcs ((xs (list Tab)) (out (list Arc))) -> (list Arc)
+    (if (null xs) (reverse out) (index-tabs-arcs (cdr xs) (push-arcs (tab-arcs (car xs)) out))))
 
   ;; Bounds the per-sweep variable reductions, including high-degree hubs.
-  (def- adjacency-cost ((cs i64-vec) (a (pvec (list Arc))) (i i64) (end i64) (left i64)) -> i64
+  (def- adjacency-cost ((cs i64-vec) (a (vec (list Arc))) (i i64) (end i64) (left i64)) -> i64
     (if (or (fx= i end) (fx< left 0)) left
-      (let* ((d (len (pvec-ref a i))) (c (card cs i)))
+      (let* ((d (len (at a i))) (c (card cs i)))
         (if (and (lim/fits? d d left) (lim/fits? (fx+ (fx* d d) 1) c left))
           (adjacency-cost cs a (fx+ i 1) end (fx- left (fx* (fx+ (fx* d d) 1) c))) -1))))
 
@@ -159,11 +166,14 @@
             (match (tabs cs fs 0 nf cap cap cap 0 work nil)
               ((r/Err why) (r/Err why))
               ((r/Ok x)
-               (let ((ts (car x)))
-                 (bind (a face e) (index-tabs ts (blank-adj 0 nv (pvec-empty)) (pvec-empty) nil)
-                   (let ((remaining (adjacency-cost cs a 0 nv (cdr x))))
-                     (if (fx< remaining 0) (r/Err "pgm: variable incidence work exceeds limit")
-                       (r/Ok (make-Net cs ts face a e (fx- work remaining))))))))))))))
+               (let* ((ts (car x))
+                      (a (index-tabs-adj ts (vec-make nv nil)))
+                      (face (if (fx= nf 0) (vec-make 0 (make-Tab nil (f64-vec-make 0 0.0) nil))
+                              (index-tabs-faces ts 0 (vec-make nf (car ts)))))
+                      (e (index-tabs-arcs ts nil))
+                      (remaining (adjacency-cost cs a 0 nv (cdr x))))
+                 (if (fx< remaining 0) (r/Err "pgm: variable incidence work exceeds limit")
+                   (r/Ok (make-Net cs ts face a e (fx- work remaining))))))))))))
 
   ;; Builds a validated immutable graph with arbitrary positive cardinalities.
   (def (pgm-factor-graph a b) ((cs i64-vec) (fs (vec a)) (l b)) -> (r/Result PgmGraph str)
@@ -316,8 +326,8 @@
             (cons (make-Visit (if variable (fx+ nv (arc-fac e)) (arc-var e)) id (r/Some e)) out))))))
 
   ;; Scans for the next component root after finishing the current iterative DFS.
-  (def- next-root ((seen (pvec bool)) (i i64) (n i64)) -> i64
-    (if (or (fx= i n) (not (pvec-ref seen i))) i (next-root seen (fx+ i 1) n)))
+  (def- next-root ((seen &i64-vec) (i i64) (n i64)) -> i64
+    (if (or (fx= i n) (fx= (i64-vec-ref seen i) 0)) i (next-root seen (fx+ i 1) n)))
 
   ;; Reverses message directions while reversing the inward order.
   (def- reverse-sends ((xs (list Send)) (out (list Send))) -> (list Send)
@@ -325,23 +335,19 @@
       (let ((s (car xs))) (reverse-sends (cdr xs) (cons (make-Send (send-arc s) (not (send-variable s))) out)))))
 
   ;; Records each forest incidence once; a second visit by a non-parent edge proves a cycle.
-  (def- dfs ((g Net) (nv i64) (n i64) (root i64) (todo (list Visit)) (seen (pvec bool)) (in (list Send)))
+  (def- dfs ((g Net) (nv i64) (n i64) (root i64) (todo (list Visit)) (seen !i64-vec) (in (list Send)))
     -> Schedule
     (if (null todo)
       (let ((i (next-root seen root n)))
         (if (fx= i n) (make-Schedule in (reverse-sends in nil) t)
           (dfs g nv n (fx+ i 1) (list (make-Visit i -1 (r/None))) seen in)))
       (let* ((v (car todo)) (i (visit-vertex v)))
-        (if (pvec-ref seen i) (make-Schedule nil nil nil)
-          (let* ((variable (fx< i nv)) (ns (if variable (pvec-ref (net-adj g) i)
-                                            (tab-arcs (pvec-ref (net-faces g) (fx- i nv)))))
+        (if (not (fx= (i64-vec-ref seen i) 0)) (make-Schedule nil nil nil)
+          (let* ((variable (fx< i nv)) (ns (if variable (at (net-adj g) i)
+                                            (tab-arcs (at (net-faces g) (fx- i nv)))))
                  (next (visit-neighbors ns (visit-parent v) variable nv (cdr todo)))
                  (acc (match (visit-via v) ((r/None) in) ((r/Some e) (cons (make-Send e variable) in)))))
-            (dfs g nv n root next (pvec-set seen i t) acc))))))
-
-  ;; Gives DFS one checked visited slot per variable and factor vertex.
-  (def- unseen ((i i64) (n i64) (out (pvec bool))) -> (pvec bool)
-    (if (fx= i n) out (unseen (fx+ i 1) n (pvec-push out nil))))
+            (dfs g nv n root next (i64-vec-set seen i 1) acc))))))
 
   ;; Seeds every message in its normalized gauge, with dense arc IDs.
   (def- blank-messages ((xs (list Arc)) (max0 bool) (out (pvec f64-vec))) -> (pvec f64-vec)
@@ -436,8 +442,8 @@
   ;; Reads only the opposite bank when forming an outgoing message.
   (def- message ((g Net) (src Store) (e Arc) (variable bool) (max0 bool)) -> f64-vec
     (let* ((d (arc-width e)) (row (if variable
-                 (variable-msg (pvec-ref (net-adj g) (arc-var e)) src (arc-id e) 0 d (f64-vec-make d 0.0))
-                 (factor-row (pvec-ref (net-faces g) (arc-fac e)) e src max0 d))))
+                 (variable-msg (at (net-adj g) (arc-var e)) src (arc-id e) 0 d (f64-vec-make d 0.0))
+                 (factor-row (at (net-faces g) (arc-fac e)) e src max0 d))))
       (normalize-msg row max0 nil)))
 
   ;; Executes one tree direction without damping or an iteration limit.
@@ -503,7 +509,7 @@
   (def- beliefs ((g Net) (fv Store) (i i64) (n i64) (max0 bool) (out (!vec f64-vec)))
     -> (r/Result (vec f64-vec) str)
     (if (fx= i n) (r/Ok out)
-      (let* ((d (card (net-cards g) i)) (v (variable-msg (pvec-ref (net-adj g) i) fv -1 0 d (f64-vec-make d 0.0)))
+      (let* ((d (card (net-cards g) i)) (v (variable-msg (at (net-adj g) i) fv -1 0 d (f64-vec-make d 0.0)))
              (row (normalize-msg v max0 (not max0))))
         (if (fx= (f64-vec-len row) 0) (r/Err "pgm: inconsistent factor graph")
           (beliefs g fv (fx+ i 1) n max0 (put out i row))))))
@@ -548,13 +554,274 @@
         (and (or (not (null (tab-scope f))) (not (f64= (f64-vec-ref (tab-data f) 0) (p/log-zero))))
              (constants-ok? (cdr xs))))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-alloc linear-domain loopy sum-product BP fast path (with log fallback)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scans finite min and max over v[i..end), skipping exact log-zero entries.
+  (def- lin-bounds ((v &f64-vec) (i i64) (end i64) (lz f64) (lo f64) (hi f64)) -> (values f64 f64)
+    (if (fx= i end) (values lo hi)
+      (let ((x (f64-vec-ref v i)))
+        (if (f64= x lz) (lin-bounds v (fx+ i 1) end lz lo hi)
+          (lin-bounds v (fx+ i 1) end lz (if (f64< x lo) x lo) (if (f64> x hi) x hi))))))
+
+  ;; Exponentiates a shifted potential table into linear domain, mapping log-zero to 0.0.
+  (def- lin-exp-tab ((v &f64-vec) (i i64) (n i64) (mx f64) (lz f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (let* ((x (f64-vec-ref v i)) (y (if (f64= x lz) 0.0 (m/exp (f64- x mx)))))
+        (lin-exp-tab v (fx+ i 1) n mx lz (f64-vec-set out i y)))))
+
+  ;; Sums a linear slice v[i..end).
+  (def- lin-sum ((v &f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx= i end) acc (lin-sum v (fx+ i 1) end (f64+ acc (f64-vec-ref v i)))))
+
+  ;; Scales v[i..end) in place by s.
+  (def- lin-scale ((v !f64-vec) (i i64) (end i64) (s f64)) -> !f64-vec
+    (if (fx= i end) v (lin-scale (f64-vec-set v i (f64* (f64-vec-ref v i) s)) (fx+ i 1) end s)))
+
+  ;; Builds linear-domain factor tables; returns None if any table has wide span (> 50 nats) or zero mass.
+  (def- build-lin-tabs ((faces (vec Tab)) (i i64) (nf i64) (lz f64) (out (!vec f64-vec))) -> (r/Option (vec f64-vec))
+    (if (fx= i nf) (r/Some out)
+      (let* ((f (at faces i)) (data (tab-data f)) (n (f64-vec-len data)))
+        (bind (lo hi) (lin-bounds data 0 n lz 1.0e308 lz)
+          (if (or (f64= hi lz) (f64> (f64- hi lo) 50.0)) (r/None)
+            (let* (((lt !f64-vec) (lin-exp-tab data 0 n hi lz (f64-vec-make n 0.0)))
+                   (as0 (tab-arcs f)))
+              (if (and (not (null as0)) (null (cdr as0)))
+                (let ((z (lin-sum lt 0 n 0.0)))
+                  (if (not (f64> z 1.0e-100)) (r/None)
+                    (build-lin-tabs faces (fx+ i 1) nf lz (put out i (lin-scale lt 0 n (f64/ 1.0 z))))))
+                (build-lin-tabs faces (fx+ i 1) nf lz (put out i lt)))))))))
+
+  ;; Pre-orients a 2x2 pairwise linear potential table into [w00, w01, w10, w11] for branchless f->v contraction.
+  (def- orient-2x2 ((lt f64-vec) (sa i64)) -> f64-vec
+    (if (fx= sa 1)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0)
+        0 (f64-vec-ref lt 0)) 1 (f64-vec-ref lt 2)) 2 (f64-vec-ref lt 1)) 3 (f64-vec-ref lt 3))
+      lt))
+
+  ;; Builds pre-unpacked LinArc vector for O(1) indexed linear-domain sweeps.
+  (def- build-lin-arcs ((xs (list Arc)) (faces (vec Tab)) (ltabs (vec f64-vec)) (i i64)
+                        (out (!vec LinArc))) -> (vec LinArc)
+    (if (null xs) out
+      (let* ((e (car xs)) (f (at faces (arc-fac e))) (lt (at ltabs (arc-fac e)))
+             (all (tab-arcs f)) (rest (cdr all)) (d (arc-width e)) (sa (arc-stride e))
+             (la (cond
+                   ((null rest)
+                    (make-LinArc (arc-id e) (arc-var e) d (arc-offset e) 0 0 0 sa 0 lt nil))
+                   ((null (cdr rest))
+                    (let* ((o (if (fx= (arc-id (car all)) (arc-id e)) (car rest) (car all)))
+                           (ow (arc-width o)))
+                      (if (and (fx= d 2) (fx= ow 2))
+                        (make-LinArc (arc-id e) (arc-var e) 2 (arc-offset e) 1 (arc-offset o) 2 sa (arc-stride o)
+                          (orient-2x2 lt sa) nil)
+                        (make-LinArc (arc-id e) (arc-var e) d (arc-offset e) 2 (arc-offset o) ow sa (arc-stride o)
+                          lt nil))))
+                   (t (make-LinArc (arc-id e) (arc-var e) d (arc-offset e) 3 0 0 sa 0 lt all)))))
+        (build-lin-arcs (cdr xs) faces ltabs (fx+ i 1) (put out i la)))))
+
+  ;; Seeds uniform linear probabilities 1/width into flat bank dst[0..size).
+  (def- seed-lin-bank ((xs (list Arc)) (j i64) (dst !f64-vec)) -> !f64-vec
+    (if (null xs) dst
+      (let* ((e (car xs)) (d (arc-width e)))
+        (if (fx= j d) (seed-lin-bank (cdr xs) 0 dst)
+          (seed-lin-bank xs (fx+ j 1) (f64-vec-set dst (fx+ (arc-offset e) j) (f64/ 1.0 (f64 d))))))))
+
+  ;; Multiplies incoming binary messages at a variable excluding skip, returning unnormalized (p0, p1).
+  (def- lin-vf-bin ((adj (list Arc)) (fv &f64-vec) (skip i64) (p0 f64) (p1 f64)) -> (values f64 f64)
+    (if (null adj) (values p0 p1)
+      (let ((e (car adj)))
+        (if (fx= (arc-id e) skip) (lin-vf-bin (cdr adj) fv skip p0 p1)
+          (let ((o (arc-offset e)))
+            (lin-vf-bin (cdr adj) fv skip
+              (f64* p0 (f64-vec-ref fv o)) (f64* p1 (f64-vec-ref fv (fx+ o 1)))))))))
+
+  ;; Multiplies one incoming general message into scratch[0..d).
+  (def- lin-mul-row ((fv &f64-vec) (fo i64) (j i64) (d i64) (sc !f64-vec)) -> !f64-vec
+    (if (fx= j d) sc
+      (lin-mul-row fv fo (fx+ j 1) d (f64-vec-set sc j (f64* (f64-vec-ref sc j) (f64-vec-ref fv (fx+ fo j)))))))
+
+  ;; Multiplies all incoming messages at a general-cardinality variable excluding skip into sc[0..d).
+  (def- lin-vf-gen ((adj (list Arc)) (fv &f64-vec) (skip i64) (d i64) (sc !f64-vec)) -> !f64-vec
+    (if (null adj) sc
+      (let ((e (car adj)))
+        (if (fx= (arc-id e) skip) (lin-vf-gen (cdr adj) fv skip d sc)
+          (lin-vf-gen (cdr adj) fv skip d (lin-mul-row fv (arc-offset e) 0 d sc))))))
+
+  ;; Normalizes sc[0..d), applies linear damping against prev[off..off+d), writes dst[off..off+d), and updates gap in dst[size].
+  (def- lin-damp-store ((sc &f64-vec) (prev &f64-vec) (off i64) (j i64) (d i64) (inv-z f64)
+                        (damp f64) (alpha f64) (check bool) (gap f64) (size i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx= j d) (if check (f64-vec-set dst size gap) dst)
+      (let* ((idx (fx+ off j)) (old (f64-vec-ref prev idx))
+             (raw (f64* (f64-vec-ref sc j) inv-z))
+             (nv (if (f64= damp 0.0) raw (f64+ (f64* damp old) (f64* alpha raw))))
+             (dg (if check (let* ((q (f64- old nv)) (aq (if (f64< q 0.0) (f64- 0.0 q) q)))
+                             (if (f64> aq gap) aq gap)) gap)))
+        (lin-damp-store sc prev off (fx+ j 1) d inv-z damp alpha check dg size (f64-vec-set dst idx nv)))))
+
+  ;; Performs one zero-alloc linear variable-to-factor half-sweep, writing gap at dst[size] and ok-flag at dst[size+1].
+  (def- lin-vf-sweep ((arcs (vec LinArc)) (adj-v (vec (list Arc))) (fv &f64-vec) (prev &f64-vec)
+                      (i i64) (na i64) (damp f64) (alpha f64) (check bool) (size i64)
+                      (dst !f64-vec)) -> !f64-vec
+    (if (fx= i na) dst
+      (let* ((a (at arcs i)) (d (linarc-width a)) (off (linarc-offset a)) (adj (at adj-v (linarc-var a))))
+        (if (fx= d 2)
+          (bind (p0 p1) (lin-vf-bin adj fv (linarc-id a) 1.0 1.0)
+            (let ((z (f64+ p0 p1)))
+              (if (not (f64> z 1.0e-100)) (f64-vec-set dst (fx+ size 1) 0.0)
+                (let* ((inv-z (f64/ 1.0 z)) (o0 (f64-vec-ref prev off)) (o1 (f64-vec-ref prev (fx+ off 1)))
+                       (r0 (f64* p0 inv-z)) (r1 (f64* p1 inv-z))
+                       (n0 (if (f64= damp 0.0) r0 (f64+ (f64* damp o0) (f64* alpha r0))))
+                       (n1 (if (f64= damp 0.0) r1 (f64+ (f64* damp o1) (f64* alpha r1))))
+                       ((d1 !f64-vec) (f64-vec-set (f64-vec-set dst off n0) (fx+ off 1) n1))
+                       ((d2 !f64-vec)
+                        (if (not check) d1
+                          (let* ((g0 (f64-vec-ref d1 size))
+                                 (q0 (f64- o0 n0)) (a0 (if (f64< q0 0.0) (f64- 0.0 q0) q0))
+                                 (g1 (if (f64> a0 g0) a0 g0))
+                                 (q1 (f64- o1 n1)) (a1 (if (f64< q1 0.0) (f64- 0.0 q1) q1))
+                                 (g2 (if (f64> a1 g1) a1 g1)))
+                            (f64-vec-set d1 size g2)))))
+                  (lin-vf-sweep arcs adj-v fv prev (fx+ i 1) na damp alpha check size d2)))))
+          (let* (((sc1 !f64-vec) (lin-vf-gen adj fv (linarc-id a) d (f64-vec-make d 1.0)))
+                 (z (lin-sum sc1 0 d 0.0)))
+            (if (not (f64> z 1.0e-100)) (f64-vec-set dst (fx+ size 1) 0.0)
+              (let* ((g0 (if check (f64-vec-ref dst size) 0.0))
+                     ((d1 !f64-vec) (lin-damp-store sc1 prev off 0 d (f64/ 1.0 z) damp alpha check g0 size dst)))
+                (lin-vf-sweep arcs adj-v fv prev (fx+ i 1) na damp alpha check size d1))))))))
+
+  ;; Contracts one general pairwise factor row into linear scalar sum.
+  (def- lin-pair-lane ((tab &f64-vec) (vf &f64-vec) (oo i64) (q i64) (j i64) (ow i64) (so i64) (acc f64)) -> f64
+    (if (fx= j ow) acc
+      (lin-pair-lane tab vf oo (fx+ q so) (fx+ j 1) ow so
+        (f64+ acc (f64* (f64-vec-ref tab q) (f64-vec-ref vf (fx+ oo j)))))))
+
+  ;; Writes one general pairwise linear factor message into sc[0..d).
+  (def- lin-pair-gen ((tab &f64-vec) (vf &f64-vec) (oo i64) (ow i64) (sa i64) (so i64)
+                      (i i64) (d i64) (sc !f64-vec)) -> !f64-vec
+    (if (fx= i d) sc
+      (lin-pair-gen tab vf oo ow sa so (fx+ i 1) d
+        (f64-vec-set sc i (lin-pair-lane tab vf oo (fx* i sa) 0 ow so 0.0)))))
+
+  ;; Computes linear product of incoming messages at assignment q excluding skip.
+  (def- lin-weighted ((as0 (list Arc)) (vf &f64-vec) (skip i64) (q i64) (acc f64)) -> f64
+    (if (null as0) acc
+      (let ((a (car as0)))
+        (if (fx= (arc-id a) skip) (lin-weighted (cdr as0) vf skip q acc)
+          (lin-weighted (cdr as0) vf skip q
+            (f64* acc (f64-vec-ref vf (fx+ (arc-offset a) (state q a)))))))))
+
+  ;; Contracts a higher-order (>= 3 variables) linear factor into sc[0..d).
+  (def- lin-fac-gen ((tab &f64-vec) (as0 (list Arc)) (vf &f64-vec) (skip i64) (sa i64) (d i64)
+                     (q i64) (n i64) (sc !f64-vec)) -> !f64-vec
+    (if (fx= q n) sc
+      (let* ((j (fxmod (fx/ q sa) d))
+             (w (lin-weighted as0 vf skip q (f64-vec-ref tab q))))
+        (lin-fac-gen tab as0 vf skip sa d (fx+ q 1) n (f64-vec-set sc j (f64+ (f64-vec-ref sc j) w))))))
+
+  ;; Performs one zero-alloc linear factor-to-variable half-sweep, writing gap at dst[size] and ok-flag at dst[size+1].
+  (def- lin-fv-sweep ((arcs (vec LinArc)) (vf &f64-vec) (prev &f64-vec) (i i64) (na i64)
+                      (damp f64) (alpha f64) (check bool) (size i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx= i na) dst
+      (let* ((a (at arcs i)) (knd (linarc-kind a)) (off (linarc-offset a)) (tab (linarc-tab a)))
+        (cond
+          ((fx= knd 1)
+           (let* ((oo (linarc-other-off a)) (m0 (f64-vec-ref vf oo)) (m1 (f64-vec-ref vf (fx+ oo 1)))
+                  (r0 (f64+ (f64* (f64-vec-ref tab 0) m0) (f64* (f64-vec-ref tab 1) m1)))
+                  (r1 (f64+ (f64* (f64-vec-ref tab 2) m0) (f64* (f64-vec-ref tab 3) m1)))
+                  (z (f64+ r0 r1)))
+             (if (not (f64> z 1.0e-100)) (f64-vec-set dst (fx+ size 1) 0.0)
+               (let* ((inv-z (f64/ 1.0 z)) (o0 (f64-vec-ref prev off)) (o1 (f64-vec-ref prev (fx+ off 1)))
+                      (p0 (f64* r0 inv-z)) (p1 (f64* r1 inv-z))
+                      (n0 (if (f64= damp 0.0) p0 (f64+ (f64* damp o0) (f64* alpha p0))))
+                      (n1 (if (f64= damp 0.0) p1 (f64+ (f64* damp o1) (f64* alpha p1))))
+                      ((d1 !f64-vec) (f64-vec-set (f64-vec-set dst off n0) (fx+ off 1) n1))
+                      ((d2 !f64-vec)
+                       (if (not check) d1
+                         (let* ((g0 (f64-vec-ref d1 size))
+                                (q0 (f64- o0 n0)) (a0 (if (f64< q0 0.0) (f64- 0.0 q0) q0))
+                                (g1 (if (f64> a0 g0) a0 g0))
+                                (q1 (f64- o1 n1)) (a1 (if (f64< q1 0.0) (f64- 0.0 q1) q1))
+                                (g2 (if (f64> a1 g1) a1 g1)))
+                           (f64-vec-set d1 size g2)))))
+                 (lin-fv-sweep arcs vf prev (fx+ i 1) na damp alpha check size d2)))))
+          ((fx= knd 0)
+           (let* ((d (linarc-width a)) (g0 (if check (f64-vec-ref dst size) 0.0))
+                  ((d1 !f64-vec) (lin-damp-store tab prev off 0 d 1.0 damp alpha check g0 size dst)))
+             (lin-fv-sweep arcs vf prev (fx+ i 1) na damp alpha check size d1)))
+          (t
+           (let* ((d (linarc-width a))
+                  ((sc1 !f64-vec)
+                   (if (fx= knd 2)
+                     (lin-pair-gen tab vf (linarc-other-off a) (linarc-other-w a) (linarc-sa a) (linarc-so a)
+                       0 d (f64-vec-make d 0.0))
+                     (lin-fac-gen tab (linarc-fac-arcs a) vf (linarc-id a) (linarc-sa a) d 0 (f64-vec-len tab)
+                       (f64-vec-make d 0.0))))
+                  (z (lin-sum sc1 0 d 0.0)))
+             (if (not (f64> z 1.0e-100)) (f64-vec-set dst (fx+ size 1) 0.0)
+               (let* ((g0 (if check (f64-vec-ref dst size) 0.0))
+                      ((d1 !f64-vec) (lin-damp-store sc1 prev off 0 d (f64/ 1.0 z) damp alpha check g0 size dst)))
+                 (lin-fv-sweep arcs vf prev (fx+ i 1) na damp alpha check size d1)))))))))
+
+  ;; Extracts final normalized variable beliefs from linear fv bank; returns None if underflowed.
+  (def- lin-beliefs ((cards i64-vec) (adj-v (vec (list Arc))) (fv &f64-vec) (i i64) (nv i64)
+                     (out (!vec f64-vec))) -> (r/Option (vec f64-vec))
+    (if (fx= i nv) (r/Some out)
+      (let ((d (card cards i)) (adj (at adj-v i)))
+        (if (fx= d 2)
+          (bind (p0 p1) (lin-vf-bin adj fv -1 1.0 1.0)
+            (let ((z (f64+ p0 p1)))
+              (if (not (f64> z 1.0e-100)) (r/None)
+                (let* ((inv-z (f64/ 1.0 z))
+                       (row (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64* p0 inv-z)) 1 (f64* p1 inv-z))))
+                  (lin-beliefs cards adj-v fv (fx+ i 1) nv (put out i row))))))
+          (let* (((row !f64-vec) (lin-vf-gen adj fv -1 d (f64-vec-make d 1.0)))
+                 (z (lin-sum row 0 d 0.0)))
+            (if (not (f64> z 1.0e-100)) (r/None)
+              (lin-beliefs cards adj-v fv (fx+ i 1) nv (put out i (lin-scale row 0 d (f64/ 1.0 z))))))))))
+
+  ;; Double-buffered zero-alloc linear loopy sum-product sweep driver; returns None on underflow for log fallback.
+  (def- lin-sweeps ((g Net) (arcs (vec LinArc)) (na i64) (damp f64) (alpha f64) (tol f64) (check bool)
+                    (i i64) (end i64) (size i64) (vf !f64-vec) (vfn !f64-vec)
+                    (fv !f64-vec) (fvn !f64-vec)) -> (r/Option PgmBeliefs)
+    (let* ((adj-v (net-adj g))
+           ((vfn0 !f64-vec) (f64-vec-set (f64-vec-set vfn size 0.0) (fx+ size 1) 1.0))
+           ((vfn1 !f64-vec) (lin-vf-sweep arcs adj-v fv vf 0 na damp alpha check size vfn0)))
+      (if (f64= (f64-vec-ref vfn1 (fx+ size 1)) 0.0) (r/None)
+        (let* ((gap0 (if check (f64-vec-ref vfn1 size) 0.0))
+               ((fvn0 !f64-vec) (f64-vec-set (f64-vec-set fvn size gap0) (fx+ size 1) 1.0))
+               ((fvn1 !f64-vec) (lin-fv-sweep arcs vfn1 fv 0 na damp alpha check size fvn0)))
+          (if (f64= (f64-vec-ref fvn1 (fx+ size 1)) 0.0) (r/None)
+            (let ((conv (and check (not (f64> (f64-vec-ref fvn1 size) tol)))))
+              (if (or conv (fx= i end))
+                (let ((nv (i64-vec-len (net-cards g))))
+                  (match (lin-beliefs (net-cards g) adj-v fvn1 0 nv (vec-make nv (f64-vec-make 0 0.0)))
+                    ((r/None) (r/None))
+                    ((r/Some bs) (r/Some (make-PgmBeliefs bs i conv nil)))))
+                (lin-sweeps g arcs na damp alpha tol check (fx+ i 1) end size vfn1 vf fvn1 fv))))))))
+
+  ;; Attempts zero-alloc linear loopy sum-product BP; returns None if exact log-domain BP is required.
+  (def- try-lin-loopy ((g Net) (xs (list Arc)) (d f64) (tol f64) (n i64) (size i64)) -> (r/Option PgmBeliefs)
+    (let* ((faces (net-faces g)) (nf (len faces)) (lz (p/log-zero)))
+      (match (build-lin-tabs faces 0 nf lz (vec-make nf (f64-vec-make 0 0.0)))
+        ((r/None) (r/None))
+        ((r/Some ltabs)
+         (let* ((na (len xs))
+                (dummy (make-LinArc 0 0 0 0 0 0 0 0 0 (f64-vec-make 0 0.0) nil))
+                (arcs (build-lin-arcs xs faces ltabs 0 (vec-make na dummy)))
+                (bsize (fx+ size 2))
+                ((vf0 !f64-vec) (seed-lin-bank xs 0 (f64-vec-make bsize 0.0)))
+                ((fv0 !f64-vec) (seed-lin-bank xs 0 (f64-vec-make bsize 0.0))))
+           (lin-sweeps g arcs na d (f64- 1.0 d) tol (f64> tol 0.0) 1 n size
+             vf0 (f64-vec-make bsize 0.0) fv0 (f64-vec-make bsize 0.0)))))))
+
   ;; Selects a guaranteed two-pass forest schedule or damped iterative loopy inference.
   (def- bp-start ((g Net) (max0 bool) (d f64) (tol f64) (n i64) (work i64)) -> (r/Result PgmBeliefs str)
     (if (not (constants-ok? (net-tabs g)))
       (r/Err "pgm: inconsistent constant factor")
       (let* ((nv (i64-vec-len (net-cards g)))
-             (vertices (fx+ nv (pvec-len (net-faces g))))
-             (s (dfs g nv vertices 0 nil (unseen 0 vertices (pvec-empty)) nil))
+             (vertices (fx+ nv (len (net-faces g))))
+             (s (dfs g nv vertices 0 nil (i64-vec-make vertices 0) nil))
              (xs (net-arcs g)))
         (cond
           ((not (or (schedule-tree s) (lim/fits? n (net-cost g) work)))
@@ -568,9 +835,17 @@
                 (match (send-all g (schedule-outward s) inward max0)
                   ((r/Err why) (r/Err why)) ((r/Ok outward) (finish g outward max0 2 t t)))))))
           (t
-           (let* ((size (bank-size xs 0)) (buf (blank-flat xs 0 max0 (f64-vec-make size 0.0)))
-                  (blank (make-Store buf (pvec-empty))))
-             (sweeps g xs (make-Bank blank blank) max0 d (p/log-prob d) (m/log (f64- 1.0 d)) tol 1 n size)))))))
+           (let ((size (bank-size xs 0)))
+             (if (not max0)
+               (match (try-lin-loopy g xs d tol n size)
+                 ((r/Some res) (r/Ok res))
+                 ((r/None)
+                  (let* ((buf (blank-flat xs 0 nil (f64-vec-make size 0.0)))
+                         (blank (make-Store buf (pvec-empty))))
+                    (sweeps g xs (make-Bank blank blank) nil d (p/log-prob d) (m/log (f64- 1.0 d)) tol 1 n size))))
+               (let* ((buf (blank-flat xs 0 t (f64-vec-make size 0.0)))
+                      (blank (make-Store buf (pvec-empty))))
+                 (sweeps g xs (make-Bank blank blank) t d (p/log-prob d) (m/log (f64- 1.0 d)) tol 1 n size)))))))))
 
   ;; Validates the iteration policy and graph before any message bank is allocated.
   (def- (bp a b) ((raw a) (n int) (d f64) (tol f64) (max0 bool) (l b)) -> (r/Result PgmBeliefs str)
