@@ -91,11 +91,99 @@
          (r/err-p (s/turbo-axial-stage 250.0 170.0 70.0 180.0 300.0 1.4 287.05 1.0e-20 1.2 'isentropic))
          (r/err-p (s/turbo-stage-stack 1 lim 250.0 170.0 70.0 180.0 300.0 1.4 287.05 1.0e-20 1.2 'polytropic)))))
 
-;; Evaluate the five groups independently so a baseline failure cannot hide a later regression.
+;; Small-loading stacks must keep overall isentropic efficiency <= 1 and accurate, and tiny phi/psi stages
+;; must avoid hypot underflow and Lieblein diffusion cancellation.
+(def- stage-extremes? () -> bool
+  (let ((lim (s/turbo-default-limits)))
+    (and (match (s/turbo-stage-stack 1 lim 300.0 150.0 100.0 100.00000000001 300.0 1.4 287.0 1.0 1.0 'isentropic)
+           ((r/Err _) nil)
+           ((r/Ok st)
+            (let ((eta (s/turbostack-isentropic-efficiency st)))
+              (and (not (f64> eta 1.0)) (close? eta 1.0 1.0e-14)))))
+         (match (s/turbo-stage-stack 1 lim 300.0 150.0 100.0 100.102856 300.0 1.4 287.0 1.0 1.0 'isentropic)
+           ((r/Err _) nil)
+           ((r/Ok st)
+            (let ((eta (s/turbostack-isentropic-efficiency st)))
+              (and (not (f64> eta 1.0)) (close? eta 1.0 1.0e-14)))))
+         (match (s/turbo-stage-stack 12 lim 320.6056923377172 160.3028461688586 143.91210611080137
+                  143.92832664280647 535.5848593292139 1.33 287.0 1.0 1.0 'polytropic)
+           ((r/Err _) nil)
+           ((r/Ok st)
+            (let ((eta (s/turbostack-isentropic-efficiency st)))
+              (and (not (f64> eta 1.0)) (close? eta 1.0 1.0e-14)))))
+         (match (s/turbo-stage-stack 2 lim 300.0 150.0 100.0 110.08576305943546 300.0 1.4 287.0 1.0 1.0 'polytropic)
+           ((r/Err _) nil)
+           ((r/Ok st)
+            (let ((eta (s/turbostack-isentropic-efficiency st)))
+              (and (not (f64> eta 1.0)) (close? eta 1.0 1.0e-14)))))
+         (match (s/turbo-stage-stack 1 lim 300.0 150.0 100.0 100.00000000001 300.0 1.4 287.0 0.85 1.0 'isentropic)
+           ((r/Err _) nil)
+           ((r/Ok st) (close? (s/turbostack-isentropic-efficiency st) 0.85 1.0e-14)))
+         (r/ok-p (s/turbo-axial-stage 1.0 1.0e-170 1.0 1.1 300.0 1.4 287.0 0.9 1.0 'isentropic))
+         (match (s/turbo-axial-stage 300.0 150.0 100.0 100.0000000003 300.0 1.4 287.0 0.9 1.0 'isentropic)
+           ((r/Err _) nil)
+           ((r/Ok st) (close? (f64/ (s/turbostage-diffusion st) 1.5600278402414142e-12) 1.0 1.0e-11)))
+         (match (s/turbo-axial-stage 445.68880449969697 370.55531760418324 16.363517054626783
+                  10.687195705564 839.7885195635469 1.4 287.0 0.9 0.5807237379220691 'isentropic)
+           ((r/Err _) nil)
+           ((r/Ok st) (close? (f64/ (s/turbostage-diffusion st) 0.001019453815947844) 1.0 1.0e-13))))))
+
+;; Verify exact reversible Brayton entropy generation across all four intercool/reheat configurations.
+(def- brayton-rev-sgen? ((pr f64) (ic bool) (rh bool) (expected f64)) -> bool
+  (match (c/turbo-brayton-cycle 300.0 1500.0 pr 1.4 287.0 1.0 1.0 1.0 'isentropic ic rh)
+    ((r/Err _) nil)
+    ((r/Ok br) (close? (f64/ (c/turbobrayton-entropy-generated br) expected) 1.0 1.0e-12))))
+
+;; Near-unity pressure ratios in Brayton and turbofan cycles must preserve small work and entropy increments.
+(def- near-unity-cycles? () -> bool
+  (and (brayton-rev-sgen? 1.0000000000000011 nil nil 1.01072803481442e-28)
+       (brayton-rev-sgen? 1.0000000000000011 t nil 7.5804602611081502e-29)
+       (brayton-rev-sgen? 1.0000000000000011 nil t 7.5804602611081513e-29)
+       (brayton-rev-sgen? 1.0000000000000011 t t 5.0536401740721002e-29)
+       (brayton-rev-sgen? 1.000000000001 t nil 6.1510935257617275e-23)
+       (brayton-rev-sgen? 1.000000000001 nil t 6.1510935257623129e-23)
+       (brayton-rev-sgen? 1.000000000001 t t 4.1007290171746799e-23)
+       (match (c/turbo-turbofan-cycle 288.15 101325.0 0.0 1.000000000001 1.0 0.0 1600.0 1.4 287.0 43000000.0
+                1.0 1.0 1.0 1.0 1.0 'isentropic)
+         ((r/Err _) nil)
+         ((r/Ok fan)
+          (let ((p (c/turbofan-performance fan)))
+            (and (close? (f64/ (c/turboperformance-compressor-work p) 8.2706401993674506e-8) 1.0 1.0e-11)
+                 (close? (f64/ (c/turboperformance-thrust p) 0.0008984509273976649) 1.0 1.0e-11)))))
+       (match (c/turbo-turbofan-cycle 288.15 101325.0 0.0 1.0005 1.0 0.0 1600.0 1.4 287.0 43000000.0
+                1.0 1.0 1.0 1.0 1.0 'isentropic)
+         ((r/Err _) nil)
+         ((r/Ok fan)
+          (let ((p (c/turbofan-performance fan)))
+            (and (close? (f64/ (c/turboperformance-compressor-work p) 41.342143265199574) 1.0 1.0e-14)
+                 (close? (f64/ (c/turboperformance-thrust p) 20.085528101129512) 1.0 1.0e-14)))))))
+
+;; Strong high-Mach shocks and weak near-throat shocks must preserve full Rankine-Hugoniot precision.
+(def- shock-extremes? () -> bool
+  (and (match (n/turbo-nozzle-solve 100000.0 300.0 0.01 1000000.0 0.1026400241688208 2.0 287.0)
+         ((r/Err _) nil)
+         ((r/Ok z)
+          (and (eq (n/turbonozzle-regime z) 'internal-shock)
+               (close? (f64/ (n/turbonozzle-total-pressure-ratio z) 1.2990379258026577e-6) 1.0 1.0e-13)
+               (close? (f64/ (n/turbonozzle-exit-pressure z) 0.1026400241688208) 1.0 1.0e-13))))
+       (match (n/turbo-nozzle-solve 100000.0 300.0 0.01 100.0 99997.655 1.4 287.0)
+         ((r/Err _) nil)
+         ((r/Ok z)
+          (and (eq (n/turbonozzle-regime z) 'internal-shock)
+               (close? (n/turbonozzle-shock-mach z) 1.0017181748416379 1.0e-11))))
+       (match (n/turbo-nozzle-solve 100000.0 300.0 0.01 100.0 99997.65565517804 1.4 287.0)
+         ((r/Err _) nil)
+         ((r/Ok z)
+          (and (eq (n/turbonozzle-regime z) 'internal-shock)
+               (close? (n/turbonozzle-shock-mach z) 1.0000917174088286 5.0e-9))))))
+
+;; Evaluate all groups independently so a baseline failure cannot hide a later regression.
 (def main () -> str
   (let* ((mach (mach-bracket?)) (fan (fan-frame?)) (rankine (rankine-exchangers?))
          (brayton (brayton-limit?)) (stage (stage-pressure?))
+         (stx (stage-extremes?)) (near1 (near-unity-cycles?)) (shk (shock-extremes?))
          (status (cat " mach=" (str mach) " fan=" (str fan) " rankine=" (str rankine)
-                      " brayton=" (str brayton) " stage=" (str stage))))
-    (if (and mach fan rankine brayton stage) (cat "TURBO_REVIEW_OK ALL_TESTS_PASSED" status)
+                      " brayton=" (str brayton) " stage=" (str stage)
+                      " stage-ext=" (str stx) " near1=" (str near1) " shock-ext=" (str shk))))
+    (if (and mach fan rankine brayton stage stx near1 shk) (cat "TURBO_REVIEW_OK ALL_TESTS_PASSED" status)
       (error (cat "TURBO_REVIEW_FAILED" status)))))
