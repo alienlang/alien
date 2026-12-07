@@ -432,7 +432,7 @@ xca_step_alu(C, St, Ins, Idx) ->
     xcb_cmp_src(A, B, Same),
     case (Va =:= nil orelse Va =:= []) of
         true -> nil;
-        false -> al_cons(Va, xct_nn(B))
+        false -> al_cons(Va, xcb_bnd(B))
     end,
     xcb_small_k(B)
 ), 0, nil};
@@ -472,7 +472,15 @@ xca_step_addi(C, St, Ins, Idx) ->
         true -> xca_wz(St, D, R, xcb_fresh(Idx));
         false -> case (D =:= 31) of
             true -> xcb_set(St, 31, R);
-            false -> xcb_set_vn(St, D, R, xcb_fresh(Idx))
+            false -> xcb_off_vn(
+                xcb_set_vn(St, D, R, xcb_fresh(Idx)),
+                case (al_nth(2, Ins) =:= 31) of
+                    true -> nil;
+                    false -> xcb_vn(St, al_nth(2, Ins))
+                end,
+                K,
+                Idx
+            )
         end
     end,
     case al_truthy(Fl) of
@@ -500,7 +508,7 @@ xca_step_addi(C, St, Ins, Idx) ->
         false -> xcb_arith_src(R)
     end,
     case (al_truthy(SubP) andalso (not (Va =:= nil orelse Va =:= []))) of
-        true -> al_cons(Va, true);
+        true -> al_cons(Va, xcb_bnd(B));
         false -> nil
     end,
     case al_truthy(SubP) of
@@ -877,7 +885,7 @@ xca_step_cmp(C, St, Ins, Idx) ->
     xcb_cmp_src(A, B, Same),
     case (Va1 =:= nil orelse Va1 =:= []) of
         true -> nil;
-        false -> al_cons(Va1, xct_nn(B))
+        false -> al_cons(Va1, xcb_bnd(B))
     end,
     xcb_small_k(B)
 ), 0, nil}
@@ -1600,9 +1608,20 @@ end, Ins),
             )
         end
     end,
+    Sg = case al_truthy(Tb) of
+        true ->
+            ((al_nth(2, Ins) =:= 63) andalso (not al_null(xcb_vn(St, al_nth(1, Ins)))));
+        false -> nil
+    end,
     Sts = case al_truthy(Bc) of
         true -> xcb_edge_states(St, xca_cc(al_nth(1, Ins)), Fl);
-        false -> al_cons(St, St)
+        false -> case (al_truthy(Sg) andalso (Op =:= tbnz)) of
+            true -> al_cons(xcb_sgn_refine(St, xcb_vn(St, al_nth(1, Ins))), St);
+            false -> case al_truthy(Sg) of
+                true -> al_cons(St, xcb_sgn_refine(St, xcb_vn(St, al_nth(1, Ins))));
+                false -> al_cons(St, St)
+            end
+        end
     end,
     xca_cond_out(C1, Sts, Idx, Dec, Tgt).
 
