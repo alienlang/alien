@@ -1498,7 +1498,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_i64_vec_radix_part8") ||
         al_equal(nm, "rt_b_i64_vec_hash_sum") ||
         al_equal(nm, "rt_b_i64_vec_ntt") ||
-        al_equal(nm, "rt_b_i64_vec_pqmul"))) {
+        al_equal(nm, "rt_b_i64_vec_pqmul") ||
+        al_equal(nm, "rt_b_i64_vec_ecc"))) {
         return 4n;
       } else if ((al_equal(nm, "rt_b_i32_vec_mask_range") || al_equal(nm, "rt_b_i32_vec_filter_range"))) {
         return 5n;

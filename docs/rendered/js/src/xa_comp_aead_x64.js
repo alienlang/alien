@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 248 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3252,5 +3252,303 @@ function xaRtAeadX64Ir() {
       return xaRtPqmulAvx2Onto(__th_12);
     })()
   );
+}
+
+/** Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`. */
+// local
+function xaEccAdx(acc, pfx, dst, src) {
+  return xaAeadEmitBytes(acc, [
+    pfx,
+    (72n + ((dst >= 8n) ? 4n : 0n) + ((src >= 8n) ? 1n : 0n)),
+    15n,
+    56n,
+    246n,
+    xaAeadModrm(dst, src)
+  ]);
+}
+
+/** Emit a REX.W group-1 `op r64, imm8` (ext 5 = sub, 3 = sbb; imm sign-extended). */
+// local
+function xaEccGrp1I8(acc, ext, r, imm) {
+  return xaAeadEmitBytes(acc, [(72n + ((r >= 8n) ? 1n : 0n)), 131n, (192n + (ext * 8n) + al_mod(r, 8n)), (imm & 255n)]);
+}
+
+/** Emit `cmovc r64 dst, r64 src`. */
+// local
+function xaEccCmovc(acc, dst, src) {
+  return xaAeadEmitBytes(acc, [(72n + ((dst >= 8n) ? 4n : 0n) + ((src >= 8n) ? 1n : 0n)), 15n, 66n, xaAeadModrm(dst, src)]);
+}
+
+/** One product row i >= 1: t[i..i+4) += a * b_i with t[i+4] fresh (rcx, rbp scratch, rax zeroed with the flags). */
+// local
+function xaEccRow(acc, i, bb) {
+  const t = (8n + i);
+  const a0 = xaAsm(xaAeadLdq(acc, 2n, bb, (8n * i)), xorRr(0n, 0n));
+  const a1 = xaEccAdx(xaEccAdx(xaAeadMulxM(a0, 5n, 1n, 6n, 0n), 102n, t, 1n), 243n, (t + 1n), 5n);
+  const a2 = xaEccAdx(xaEccAdx(xaAeadMulxM(a1, 5n, 1n, 6n, 8n), 102n, (t + 1n), 1n), 243n, (t + 2n), 5n);
+  const a3 = xaEccAdx(xaEccAdx(xaAeadMulxM(a2, 5n, 1n, 6n, 16n), 102n, (t + 2n), 1n), 243n, (t + 3n), 5n);
+  return xaEccAdx(xaEccAdx(xaEccAdx(xaAeadMulxM(a3, (t + 4n), 1n, 6n, 24n), 102n, (t + 3n), 1n), 243n, (t + 4n), 0n), 102n, (t + 4n), 0n);
+}
+
+/** t[0..8) in r8..r15 = [rsi] * [bb] (bb = rbx for a product, rsi for a square). */
+// local
+function xaEccProd(acc, bb) {
+  const a0 = xaAeadMulxM(xaAeadLdq(acc, 2n, bb, 0n), 9n, 8n, 6n, 0n);
+  const a1 = xaAsm(xaAeadMulxM(a0, 10n, 1n, 6n, 8n), addRr(9n, 1n));
+  const a2 = xaAsm(xaAeadMulxM(a1, 11n, 1n, 6n, 16n), adcRr(10n, 1n));
+  const a3 = xaAeadAdcRi8(xaAsm(xaAeadMulxM(a2, 12n, 1n, 6n, 24n), adcRr(11n, 1n)), 12n, 0n);
+  return xaEccRow(xaEccRow(xaEccRow(a3, 1n, bb), 2n, bb), 3n, bb);
+}
+
+/**
+ * t[0..8) in r8..r15 = [rsi]^2: the six cross products on the adcx / adox chains, doubled, plus the four squares
+ * (rcx, rbp, rbx scratch).
+ */
+// local
+function xaEccSqr(acc) {
+  const a0 = xaAeadMulxM(xaAeadMulxM(xaAeadLdq(acc, 2n, 6n, 0n), 10n, 9n, 6n, 8n), 11n, 1n, 6n, 16n);
+  const a1 = xaAsm(
+    xaAeadMulxM(xaAsm(a0, xorRr(0n, 0n), adcRr(10n, 1n)), 12n, 5n, 6n, 24n),
+    movRm(2n, 6n, 8n),
+    adcRr(11n, 5n)
+  );
+  const a2 = xaEccAdx(xaEccAdx(xaAeadMulxM(xaAsm(xaAeadAdcRi8(a1, 12n, 0n), xorRr(13n, 13n)), 5n, 1n, 6n, 16n), 102n, 11n, 1n), 243n, 12n, 5n);
+  const a3 = xaEccAdx(xaEccAdx(xaAsm(xaAeadMulxM(a2, 5n, 1n, 6n, 24n), movRm(2n, 6n, 16n)), 102n, 12n, 1n), 243n, 13n, 5n);
+  const a4 = xaAsm(xaAeadMulxM(xaAeadAdcRi8(a3, 13n, 0n), 14n, 1n, 6n, 24n), movRm(2n, 6n, 0n), xorRr(15n, 15n));
+  const a5 = xaEccAdx(xaEccAdx(xaEccAdx(xaEccAdx(a4, 102n, 9n, 9n), 243n, 13n, 1n), 102n, 10n, 10n), 243n, 14n, 15n);
+  const a6 = xaEccAdx(xaEccAdx(xaEccAdx(xaAsm(xaAeadMulx(a5, 5n, 8n, 2n), movRm(2n, 6n, 8n)), 102n, 11n, 11n), 243n, 9n, 5n), 102n, 12n, 12n);
+  const a7 = xaEccAdx(xaEccAdx(xaEccAdx(xaAsm(xaAeadMulx(a6, 3n, 1n, 2n), movRm(2n, 6n, 16n)), 102n, 13n, 13n), 243n, 10n, 1n), 102n, 14n, 14n);
+  const a8 = xaEccAdx(xaEccAdx(xaEccAdx(xaEccAdx(xaAsm(xaAeadMulx(a7, 5n, 1n, 2n), movRm(2n, 6n, 24n)), 243n, 11n, 3n), 102n, 15n, 15n), 243n, 12n, 1n), 243n, 13n, 5n);
+  return xaEccAdx(xaEccAdx(xaAeadMulx(a8, 3n, 1n, 2n), 243n, 14n, 1n), 243n, 15n, 3n);
+}
+
+/** Store r(base)..r(base + 3) to [rdi]. */
+// local
+function xaEccStore4(acc, base) {
+  return xaAeadStq(xaAeadStq(xaAeadStq(xaAeadStq(acc, 7n, 0n, base), 7n, 8n, (base + 1n)), 7n, 16n, (base + 2n)), 7n, 24n, (base + 3n));
+}
+
+/** [rdi] = r8..r11 + 38 r12..r15, folded below 2^256. */
+// local
+function xaEccRed25519(acc) {
+  const a0 = xaAsm(acc, movRi(2n, 38n), xorRr(0n, 0n));
+  const a1 = xaEccAdx(xaEccAdx(xaAeadMulx(a0, 5n, 1n, 12n), 102n, 8n, 1n), 243n, 9n, 5n);
+  const a2 = xaEccAdx(xaEccAdx(xaAeadMulx(a1, 5n, 1n, 13n), 102n, 9n, 1n), 243n, 10n, 5n);
+  const a3 = xaEccAdx(xaEccAdx(xaAeadMulx(a2, 5n, 1n, 14n), 102n, 10n, 1n), 243n, 11n, 5n);
+  const a4 = xaEccAdx(xaEccAdx(xaEccAdx(xaAeadMulx(a3, 12n, 1n, 15n), 102n, 11n, 1n), 243n, 12n, 0n), 102n, 12n, 0n);
+  const a5 = xaAsm(
+    xaAeadMulx(a4, 5n, 1n, 12n),
+    addRr(8n, 1n),
+    adcRr(9n, 0n),
+    adcRr(10n, 0n),
+    adcRr(11n, 0n),
+    sbbRr(1n, 1n),
+    andRi(1n, 38n),
+    addRr(8n, 1n)
+  );
+  return xaEccStore4(a5, 8n);
+}
+
+/**
+ * One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]), carries into
+ * rbx.
+ */
+// local
+function xaEccPstep(acc, i) {
+  const t = (8n + i);
+  const a0 = xaAsm(
+    xaAeadMulx(xaAsm(acc, movRr(2n, t)), 5n, 1n, 6n),
+    movRr(0n, t),
+    shlRi(0n, 32n),
+    shrRi(2n, 32n),
+    addRr((t + 1n), 0n),
+    adcRr((t + 2n), 2n),
+    adcRr((t + 3n), 1n),
+    adcRr((t + 4n), 5n)
+  );
+  return xaEccAdc0(a0, (t + 5n));
+}
+
+/** Propagate the carry through r(k)..r15 into rbx. */
+// local
+function xaEccAdc0(acc, k) {
+  if ((k > 15n)) {
+    return xaAeadAdcRi8(acc, 3n, 0n);
+  } else {
+    return xaEccAdc0(xaAeadAdcRi8(acc, k, 0n), (k + 1n));
+  }
+}
+
+/** [rdi] = r8..r15 * 2^-256 mod p, canonical (four steps, then subtract p unless it borrows: cmovc keeps the sum). */
+// local
+function xaEccRedp256(acc) {
+  const a0 = xaAsm(acc, movRi(6n, -4294967295n), xorRr(3n, 3n));
+  const a1 = xaEccPstep(xaEccPstep(xaEccPstep(xaEccPstep(a0, 0n), 1n), 2n), 3n);
+  const a2 = xaAsm(a1, movRr(8n, 12n), movRr(9n, 13n), movRr(10n, 14n), movRr(11n, 15n), movRi(0n, 4294967295n));
+  const a3 = xaEccGrp1I8(xaAsm(xaEccGrp1I8(a2, 5n, 12n, -1n), sbbRr(13n, 0n)), 3n, 14n, 0n);
+  const a4 = xaEccGrp1I8(xaAsm(a3, sbbRr(15n, 6n)), 3n, 3n, 0n);
+  const a5 = xaEccCmovc(xaEccCmovc(xaEccCmovc(xaEccCmovc(a4, 12n, 8n), 13n, 9n), 14n, 10n), 15n, 11n);
+  return xaEccStore4(a5, 12n);
+}
+
+/** Reduction for field f (0 = 2^255 - 19, 1 = P-256). */
+// local
+function xaEccRed(acc, f) {
+  if ((f === 0n)) {
+    return xaEccRed25519(acc);
+  } else {
+    return xaEccRedp256(acc);
+  }
+}
+
+/** Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1. */
+// local
+function xaEccExit(acc) {
+  return xaAsm(
+    acc,
+    xorRr(1n, 1n),
+    xorRr(2n, 2n),
+    xorRr(6n, 6n),
+    xorRr(8n, 8n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    xorRr(11n, 11n),
+    pop(15n),
+    pop(14n),
+    pop(13n),
+    pop(12n),
+    pop(5n),
+    pop(3n),
+    movRi(0n, 1n),
+    ret()
+  );
+}
+
+/** Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a * b in field f. */
+// local
+function xaRtEccMulOnto(acc, lbl, f) {
+  const a0 = xaAsm(
+    acc,
+    label(lbl),
+    push(3n),
+    push(5n),
+    push(12n),
+    push(13n),
+    push(14n),
+    push(15n),
+    movRr(3n, 2n)
+  );
+  return xaEccExit(xaEccRed(xaEccProd(a0, 3n), f));
+}
+
+/** Emit `lbl(rdi = d, rsi = a, rdx = n)`: d = a^(2^n) in field f (n >= 1 squarings; the public count lives at [rsp]). */
+// local
+function xaRtEccSqOnto(acc, lbl, f) {
+  const lp = (".L" + lbl + "_lp");
+  const a0 = xaAsm(
+    acc,
+    label(lbl),
+    push(3n),
+    push(5n),
+    push(12n),
+    push(13n),
+    push(14n),
+    push(15n),
+    push(2n),
+    label(lp)
+  );
+  const a1 = xaEccRed(xaEccSqr(a0), f);
+  return xaEccExit(xaAsm(
+    a1,
+    movRr(6n, 7n),
+    movRm(0n, 4n, 0n),
+    subRi(0n, 1n),
+    movMr(4n, 0n, 0n),
+    jcc("ne", lp),
+    pop(0n),
+    xorRr(0n, 0n)
+  ));
+}
+
+/** Load [rsi] into r8..r11 and add (sub-p nil) or subtract [rdx] with the carry chain. */
+// local
+function xaEccLoadOp(acc, subP) {
+  const a0 = xaAeadLdq(xaAeadLdq(xaAeadLdq(xaAeadLdq(acc, 8n, 6n, 0n), 9n, 6n, 8n), 10n, 6n, 16n), 11n, 6n, 24n);
+  return xaAeadGm(xaAeadGm(xaAeadGm(xaAeadGm(a0, (al_truthy(subP) ? [43n] : [3n]), 8n, 2n, 0n, null), (al_truthy(subP) ? [27n] : [19n]), 9n, 2n, 8n, null), (al_truthy(subP) ? [27n] : [19n]), 10n, 2n, 16n, null), (al_truthy(subP) ? [27n] : [19n]), 11n, 2n, 24n, null);
+}
+
+/** Fold the carry (add) or borrow (sub) of r8..r11 twice as +-38 (GF(2^255 - 19), result below 2^256). */
+// local
+function xaEccFold38(acc, subP) {
+  const e = (al_truthy(subP) ? 3n : 2n);
+  const a0 = xaAsm(acc, sbbRr(0n, 0n), andRi(0n, 38n));
+  const a1 = (al_truthy(subP) ? xaAsm(a0, subRr(8n, 0n)) : xaAsm(a0, addRr(8n, 0n)));
+  const a2 = xaEccGrp1I8(xaEccGrp1I8(xaEccGrp1I8(a1, e, 9n, 0n), e, 10n, 0n), e, 11n, 0n);
+  const a3 = xaAsm(a2, sbbRr(0n, 0n), andRi(0n, 38n));
+  if (al_truthy(subP)) {
+    return xaAsm(a3, subRr(8n, 0n));
+  } else {
+    return xaAsm(a3, addRr(8n, 0n));
+  }
+}
+
+/** With rax = 0 (keep) or -1 (add p): r8..r11 += p & rax (rcx, rdx clobbered). */
+// local
+function xaEccAddpMask(acc) {
+  return xaAsm(
+    acc,
+    movRi(1n, 4294967295n),
+    movRi(2n, -4294967295n),
+    andRr(1n, 0n),
+    andRr(2n, 0n),
+    addRr(8n, 0n),
+    adcRr(9n, 1n),
+    adcRr(10n, 6n),
+    adcRr(11n, 2n)
+  );
+}
+
+/** Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a + b (sub-p nil) or a - b in field f; caller-saved registers only. */
+// local
+function xaRtEccAddsubOnto(acc, lbl, f, subP) {
+  const a0 = xaAsm(acc, label(lbl), xorRr(0n, 0n));
+  const a1 = xaEccLoadOp(a0, subP);
+  const a2 = ((f === 0n) ? xaEccFold38(a1, subP) : (al_truthy(subP) ? xaEccAddpMask(xaAsm(a1, sbbRr(0n, 0n), xorRr(6n, 6n))) : xaEccAddpMask(xaEccGrp1I8(xaAsm(
+    xaEccGrp1I8(xaAsm(a1, adcRr(0n, 0n), movRi(1n, 4294967295n), movRi(2n, -4294967295n), xorRr(6n, 6n)), 5n, 8n, -1n),
+    sbbRr(9n, 1n),
+    sbbRr(10n, 6n),
+    sbbRr(11n, 2n)
+  ), 3n, 0n, 0n))));
+  return xaAsm(
+    xaEccStore4(a2, 8n),
+    xorRr(1n, 1n),
+    xorRr(2n, 2n),
+    xorRr(6n, 6n),
+    xorRr(8n, 8n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    xorRr(11n, 11n),
+    movRi(0n, 1n),
+    ret()
+  );
+}
+
+/**
+ * Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when BMI2 (CPUID.7.0:EBX bit 8)
+ * and ADX (bit 19) are present (with OSXSAVE + AVX state), else 1.
+ */
+// local
+function xaRtEccProbeOnto(acc) {
+  return xaRtEnvCpuidProbeOnto(acc, "rt_ecc_hw_probe", ".Lecp_", [1162431553n, 1330536270n, 1599555679n, 1027818309n], 524544n, 1n, 3n);
+}
+
+/** True when the field VM is present in the shaken runtime routine set `rt-names`. */
+function xaRtEccNeededP(rtNames) {
+  return al_bool((!(xaSbHasP("rt_w1d_ecc_hw_flags", rtNames) === null)));
+}
+
+/** Emit the ECC probe and the eight field multiply / add / subtract leaves as an xa-asm IR list. */
+function xaRtEccX64Ir() {
+  return reverse(xaRtEccAddsubOnto(xaRtEccAddsubOnto(xaRtEccAddsubOnto(xaRtEccAddsubOnto(xaRtEccSqOnto(xaRtEccMulOnto(xaRtEccSqOnto(xaRtEccMulOnto(xaRtEccProbeOnto(null), "rt_fe25519_mul_hw", 0n), "rt_fe25519_sq_hw", 0n), "rt_p256_mont_mul_hw", 1n), "rt_p256_mont_sq_hw", 1n), "rt_fe25519_add_hw", 0n, null), "rt_fe25519_sub_hw", 0n, true), "rt_p256_add_hw", 1n, null), "rt_p256_sub_hw", 1n, true));
 }
 

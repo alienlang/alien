@@ -11,7 +11,7 @@
 ;;;      branches: an OR fold or vptest of a whole accumulated difference directly followed by the branch);
 ;;;   3. every load/store base and index is public (stack offsets, public pointers, bounded public counters);
 ;;;   4. at every `ret` no vector register (xmm/ymm halves, v0..v31) and no stack cell of the frame holds secret data.
-;;;      General-purpose registers are out of scope for this zeroization check (GPR residue at `ret` is not checked).
+;;;      The ECC arithmetic policy also requires all general-purpose registers and flags to be free of secret data.
 ;;; Abstract values (i64, kind = v & 7): 1 P(ub) public with unsigned bound ub (v = 1 + 8 (ub + 1), 0 = unbounded),
 ;;; 6 NZ public and known nonzero (from a cbz/cbnz edge; dropped by moves and memory),
 ;;; 2 S secret, 3 C pointer to a public context struct (its fields load as P), 4 X stack pointer at an unknown
@@ -493,12 +493,21 @@
 (def xcl-sec-keys (st ks acc)
   (if (null ks) (reverse acc) (xcl-sec-keys st (cdr ks) (if (fx= (xcl-rv st (car ks)) 2) (cons (car ks) acc) acc))))
 
+;; ECC arithmetic leaves must clear scratch registers and flags, or restore their public entry values.
+(def xcl-ret-ecc (cx (i i64) st)
+  (if (not (fx= (at (get cx "pol") 0) 3)) cx
+    (let* ((lim (if (equal (get cx "arch") "aarch64") 31 16))
+           (ks (xcl-sec-keys st (xcl-range 0 lim (list 80)) nil)))
+      (if (null ks) cx
+        (xcl-err-k cx i "gpr" "missing zeroization: secret left in ECC registers or flags at ret")))))
+
 ;; Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 (def xcl-ret (cx (i i64) st)
   (let* ((av (get cx "av")) (sp (xcl-rv st (at av 0)))
          (cx0 (if (fx= sp (xcl-spv 0 0)) cx (xcl-err cx i "unbalanced stack pointer at ret")))
          (cx1 (if (and (equal (get cx "arch") "aarch64") (fx= (xcl-rv st 30) 2))
                 (xcl-err cx0 i "secret link register x30 at ret") cx0))
+         (cx1 (xcl-ret-ecc cx1 i st))
          (vs (xcl-sec-keys st (append (get cx "wipe-gprs") (at av 2)) nil))
          (cx2 (if (null vs) cx1
                 (xcl-err-k cx1 i "vec" (cat "missing zeroization: secret left in "
@@ -579,8 +588,14 @@
                      (cons (cat "+0x" (xcl-hex (at ins 11)) " " (at ins 6) ": branch target outside the leaf or inside an instruction") errs)))
         (t (xcl-resolve (put im i (vec-set ins 5 ti)) om n addr (fx+ i 1) (put lead1 ti t) errs))))))
 
+;; The x86-64 ECC arithmetic leaves share the stricter register scrub policy and allow no verdict branches.
+(def xcl-x64-ecc-leaves ()
+  '("rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
+    "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"))
+
 ;; Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-;; probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
+;; probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+;; pointer arguments with the ECC register and flag scrub.
 (def xcl-policy ((arch str) (name str))
   (let ((tbl (if (equal arch "aarch64")
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0)
@@ -592,7 +607,10 @@
                  ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1)
                  ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4)
                  ("rt_pqmul_avx2" 2 2) ("rt_sha256_blocks_shani" 2 0)))))
-    (xcl-policy-find tbl name)))
+    (cond
+      ((and (equal arch "x86-64") (equal name "rt_ecc_hw_probe")) (vec 0 0))
+      ((and (equal arch "x86-64") (member name (xcl-x64-ecc-leaves))) (vec 3 0))
+      (t (xcl-policy-find tbl name)))))
 
 ;; Linear lookup in a policy table.
 (def xcl-policy-find (tbl (name str))
@@ -609,9 +627,11 @@
     '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw"
       "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_sha256_blocks_shani"
       "rt_ntt_a64" "rt_pqmul_a64")
-    '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw"
-      "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_keccak4x_hw"
-      "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani")))
+    (xav-append-fast
+      '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw"
+        "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_keccak4x_hw"
+        "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_ecc_hw_probe")
+      (xcl-x64-ecc-leaves))))
 
 ;; Arch info (vec sp-key flags-key vector-keys pubm) for policy kind pk.
 (def xcl-av ((arch str) (pk i64))
@@ -1011,11 +1031,21 @@
       ((and (fx= pf 0) (or (fx= b 17) (fx= b 41))) (xcl-xop code p0 q end rex 2 16 0 "movups" nil nil nil))
       (t (xcl-bad (fx+ (fx- q p0) 1) (cat "unknown opcode 0x0f 0x" (xcl-hex b)))))))
 
-;; Three-byte map 0F 38 (pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+;; ADX preserves every flag except its own carry bit. The shared flags key joins all flags, so it is both read
+;; and written, even when the two explicit operands are public.
+(def xcl-x86-adx ((code str) (p0 i64) (q i64) (end i64) (pf i64) (rex i64))
+  (let ((mr (xcl-modrm code (fx+ q 1) end rex)))
+    (if (null mr) (xcl-bad 0 "truncated ADX operand")
+      (let ((g (at mr 2)) (n (fx+ (fx+ (fx- q p0) 1) (at mr 0))))
+        (xcl-eop n 0 mr (list (at mr 3)) (if (fx= (fxand rex 8) 0) 4 8) t nil
+          (list g 80) (list g 80) (if (fx= pf 1) "adcx" "adox"))))))
+
+;; Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
 (def xcl-x86-0f38 ((code str) (p0 i64) (q i64) (end i64) (pf i64) (rex i64))
   (if (fx>= q end) (xcl-bad 0 "truncated")
     (let ((b (at code q)))
       (cond
+        ((and (fx= b 246) (or (fx= pf 1) (fx= pf 4))) (xcl-x86-adx code p0 q end pf rex))
         ((and (fx= pf 1) (member b '(0 220 221 222 223 4 11 28 29 30))) (xcl-xop code p0 q end rex 0 16 0 "sse38" nil nil nil))
         ((and (fx= pf 1) (fx= b 219)) (xcl-xop code p0 q end rex 1 16 0 "aesimc" nil nil nil))
         ((and (fx= pf 1) (fx= b 23)) (xcl-xop code p0 q end rex 3 16 0 "ptest" nil nil nil))
@@ -1071,7 +1101,8 @@
     (if (and (fx= mm 1) (fx= o 119))
       (xcl-pub n1 (if (fx= l 1) (xcl-range 16 32 (reverse (xcl-range 48 64 nil))) (xcl-range 48 64 nil)) 0 (if (fx= l 1) "vzeroall" "vzeroupper"))
       (let ((f (xcl-vex-form mm pp o)) (mr (xcl-modrm code (fx+ q 1) end rx)))
-        (if (or (fx= f 0) (null mr)) (xcl-bad n1 (cat "unmodeled VEX opcode map " (str mm) " 0x" (xcl-hex o)))
+        (if (or (fx= f 0) (null mr) (and (fx= f 8) (not (fx= l 0))))
+          (xcl-bad n1 (cat "unmodeled VEX opcode map " (str mm) " 0x" (xcl-hex o)))
           (let* ((isz (if (or (fx= mm 3) (and (fx= mm 1) (fx>= o 112) (fx<= o 115))) 1 0))
                  (n (fx+ n1 (fx+ (at mr 0) isz))))
             (if (fx> (fx+ p0 n) end) (xcl-bad 0 "truncated")

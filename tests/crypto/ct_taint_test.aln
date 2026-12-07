@@ -539,9 +539,9 @@
 ;; P-256 audit fixture: x509_crypto with its import closure (including crypto_p256) and a driver reaching
 ;; the CT field/scalar code.
 (def- x509-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
-                          "lib/crypto_scalar25519.aln" "lib/crypto.aln" "lib/crypto_p256.aln"
-                          "lib/x509_crypto.aln"))
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                          "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
+                          "lib/crypto_p256.aln" "lib/x509_crypto.aln"))
        "(import x509_crypto :as xc)\n"
        "(def xa-cli-main () !io (progn (print (xc/p256-public-key \"01234567890123456789012345678901\")) 0))\n"))
 
@@ -574,21 +574,21 @@
 ;; their i64-vec state) and the whole fixed-base comb scalar multiplication.
 (def- x509-pass-specs () -> (list str)
   (list "crypto_p256/ct-sel:0x,1x,2x" "crypto_p256/borrow52:0x" "crypto_p256/ct-eq-mask:0x,1x"
-        "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/comb-sel1:2x" "crypto_p256/limb-at:1x,2x,3x,4x,5x"
-        "crypto_p256/odd-digit:0x,1x,2x,3x,4x" "crypto_p256/even-mask:0s"
+        "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/vm-load-digits:3x,4x,5x,6x,7x"
+        "crypto_p256/limb-at:1x,2x,3x,4x,5x" "crypto_p256/odd-digit:0x,1x,2x,3x,4x" "crypto_p256/even-mask:0s"
         "crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
-        "crypto_p256/fe-wide:0x,1x,2x,3x,4x" "crypto_p256/comb-sel5:2x" "crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
+        "crypto_p256/fe-wide:0x,1x,2x,3x,4x" "crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
         "crypto_p256/be32-limbs:0s" "crypto_p256/sn-neg:0x,1x,2x,3x,4x" "crypto_p256/comb-odd:0s"
         "crypto_p256/fe-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sqr:0x,1x,2x,3x,4x"
         "crypto_p256/fe-add:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sub:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
         "crypto_p256/fe-inv:0x,1x,2x,3x,4x" "crypto_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "crypto_p256/comb-mul:0s"))
+        "crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "crypto_p256/comb-mul-vm:0s"))
 
 ;; Classical and post-quantum audit fixture: the crypto / crypto_hpke / crypto_mldsa stacks with test-only probes
 ;; injected into module scope (so private kernels stay compiled and reachable on every target) and a driver.
 (def- cov-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
-                          "lib/crypto_scalar25519.aln"))
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                          "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"))
        (inject (read-file (cat repo "/lib/crypto.aln")) "chacha-qr-probe" (cov-crypto-probe)) "\n"
        (bundle repo (list "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
                           "lib/crypto_aes_ct.aln"))
@@ -602,8 +602,8 @@
        "  (kem/ct-select-bytes (kem/ct-diff-mask ct ct2) kbar kprime))\n"
        "(def xa-cli-main () !io\n"
        "  (let ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\"))\n"
-       "    (progn (print (f/ed-comb-entry 3 5)) (print (f/x25519-base-raw k)) (print (f/ed-base-encode5 (f/x25519-clamp-scalar k)))
-           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal k n k k))\n"
+       "    (progn (print (f/x25519-base-raw k)) (print (f/ed-base-encode5 (f/x25519-clamp-scalar k)))\n"
+       "           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal k n k k))\n"
        "           (print (c/poly1305-mac k k)) (print (c/chacha-qr-probe 1 2 3 4)) (print (hp/ghash-mul-probe 1 2 3 4 5 6 7 8))\n"
        "           (print (kem-fo-probe k k k k)) (print (dn/make-hint 1 2 95232)) (print (dsa/dsa-reject-probe k))\n"
        "           (print (dsa/dsa-fused-probe k)) (print (dsa/dsa-w-high-probe k))\n"
@@ -657,12 +657,10 @@
 ;; limb update, full-block loop, freeze and finish, the GHASH GF(2^128) multiply, ML-KEM FO implicit rejection,
 ;; and the ML-DSA signing kernels.
 (def- cov-pass-specs () -> (list str)
-  (list "crypto_field25519/ed-comb-entry:1x" "crypto_field25519/scalar-bit:0s"
+  (list "crypto_field25519/ed-comb-mul:0s" "crypto_field25519/scalar-bit:0s"
         "crypto_field25519/x25519-clamp-scalar:0s" "crypto_field25519/x25519-raw:0s"
         "crypto_field25519/x25519-raw:0s,1s" "crypto_field25519/x25519-base-raw:0s"
         "crypto_field25519/ed-base-encode5:0s"
-        "crypto_field25519/fp5-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "crypto_field25519/fp5-sqr:0x,1x,2x,3x,4x" "crypto_field25519/fp5-inv:0x,1x,2x,3x,4x"
         "crypto/chacha20-qr-word:1x,2x,3x,4x" "chacha-qr-probe:0x,1x,2x,3x" "crypto/chacha20-block-raw:0s"
         "crypto/poly1305-clamp-limb:0x" "crypto/poly1305-mulred-limb:1x,2x,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x"
         "crypto/poly1305-freeze-limb:1x,2x,3x,4x,5x" "crypto/poly1305-finish:0s,1x,2x,3x,4x,5x"
@@ -677,13 +675,15 @@
   (let ((p256 (read-file (cat repo "/lib/crypto_p256.aln")))
         (aes (read-file (cat repo "/lib/crypto_aes_ct.aln")))
         (dsa (read-file (cat repo "/lib/crypto_mldsa_ntt.aln"))))
-    (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
-                            "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
+    (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                            "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
          (mutate (mutate p256 "(module crypto_p256" "(module mut1_p256")
-                 "(ct-sel (ct-eq-mask m a) l (at tbl (fx+ base (fx* m 10))))" "(if (fx= m a) (at tbl (fx+ base (fx* m 10))) l)")
+                 "(put (put st (fx+ 220 jj) a) (fx+ 236 jj) (fxand s 1))"
+                 "(if (fx< d 0) (put (put st (fx+ 220 jj) a) (fx+ 236 jj) 1) (put (put st (fx+ 220 jj) a) (fx+ 236 jj) 0))")
          "\n"
          (mutate (mutate p256 "(module crypto_p256" "(module mut2_p256")
-                 "(at tbl (fx+ base (fx* m 10)))" "(at tbl (fx+ base (fx* a 10)))")
+                 "(put (put st (fx+ 220 jj) a) (fx+ 236 jj) (fxand s 1))"
+                 "(put (put st (fx+ 220 a) a) (fx+ 236 jj) (fxand s 1))")
          "\n"
          (mutate (mutate aes "(module crypto_aes_ct" "(module mut_aes_ct")
                  "(fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk))" "(if (fx= rk 0) xt (fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk)))")
@@ -709,7 +709,8 @@
 ;; Mutants that must FAIL: a secret branch and a secret index in the P-256 comb scan, a secret branch in the AES
 ;; MixColumns output plane and a secret-length allocation in ML-DSA decompose-ct.
 (def- mut-findings () -> (list (list str))
-  (list (list "mut1_p256/comb-sel1:2x" "secret branch") (list "mut2_p256/comb-sel1:2x" "secret index")
+  (list (list "mut1_p256/vm-load-digits:3x,4x,5x,6x,7x" "secret branch")
+        (list "mut2_p256/vm-load-digits:3x,4x,5x,6x,7x" "secret index")
         (list "mut_aes_ct/mix-out:0x,1x,2x,3x" "secret branch")
         (list "mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")))
 
@@ -717,7 +718,7 @@
 ;; DecapsKey and ML-DSA over SignState, with test-only probes (decapsulation core, signing-kernel paths, one secret
 ;; branch, one secret index and one public-field branch per struct) injected into module scope.
 (def- st-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln"
                           "lib/crypto_scalar25519.aln"))
        (inject (read-file (cat repo "/lib/crypto.aln")) "ed-add-probe ed-double-probe ed-branch-probe ed-index-probe ed-pub-probe" (st-ed-probe)) "\n"
        (bundle repo (list "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln"))

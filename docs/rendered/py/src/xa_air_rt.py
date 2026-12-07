@@ -508,8 +508,35 @@ def xa_air_rt_nogc_ext_p(fnm):
                                                         (
                                                             al_equal(fnm, "rt_ntt_avx2") or
                                                             (
-                                                                al_equal(fnm, "rt_ffi_bmi2_probe") or
-                                                                (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") or al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                                al_equal(fnm, "rt_ecc_hw_probe") or
+                                                                (
+                                                                    al_equal(fnm, "rt_fe25519_mul_hw") or
+                                                                    (
+                                                                        al_equal(fnm, "rt_fe25519_sq_hw") or
+                                                                        (
+                                                                            al_equal(fnm, "rt_p256_mont_mul_hw") or
+                                                                            (
+                                                                                al_equal(fnm, "rt_p256_mont_sq_hw") or
+                                                                                (
+                                                                                    al_equal(fnm, "rt_fe25519_add_hw") or
+                                                                                    (
+                                                                                        al_equal(fnm, "rt_fe25519_sub_hw") or
+                                                                                        (
+                                                                                            al_equal(fnm, "rt_p256_add_hw") or
+                                                                                            (
+                                                                                                al_equal(fnm, "rt_p256_sub_hw") or
+                                                                                                (
+                                                                                                    al_equal(fnm, "rt_ffi_bmi2_probe") or
+                                                                                                    (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") or al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -551,15 +578,24 @@ def xa_air_rt_default_sigs():
     m_21 = xa_sb_put("rt_keccak1x_hw", ["i64"], m_20)
     m_22 = xa_sb_put("rt_pqmul_avx2", ["i64"], m_21)
     m_23 = xa_sb_put("rt_ntt_avx2", ["i64"], m_22)
-    m_24 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], m_23)
-    m_25 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], m_24)
-    m_26 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], m_25)
-    m_27 = xa_sb_put("rt_b_xa_try", ["val"], m_26)
-    m_28 = xa_sb_put("rt_unwind_return", None, m_27)
-    m_29 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_28)
-    m_30 = xa_sb_put("rt_restore_heap_regs", None, m_29)
-    m_31 = xa_sb_put("xa_init_program", None, m_30)
-    return m_31
+    m_24 = xa_sb_put("rt_ecc_hw_probe", ["i64"], m_23)
+    m_25 = xa_sb_put("rt_fe25519_mul_hw", ["i64"], m_24)
+    m_26 = xa_sb_put("rt_fe25519_sq_hw", ["i64"], m_25)
+    m_27 = xa_sb_put("rt_p256_mont_mul_hw", ["i64"], m_26)
+    m_28 = xa_sb_put("rt_p256_mont_sq_hw", ["i64"], m_27)
+    m_29 = xa_sb_put("rt_fe25519_add_hw", ["i64"], m_28)
+    m_30 = xa_sb_put("rt_fe25519_sub_hw", ["i64"], m_29)
+    m_31 = xa_sb_put("rt_p256_add_hw", ["i64"], m_30)
+    m_32 = xa_sb_put("rt_p256_sub_hw", ["i64"], m_31)
+    m_33 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], m_32)
+    m_34 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], m_33)
+    m_35 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], m_34)
+    m_36 = xa_sb_put("rt_b_xa_try", ["val"], m_35)
+    m_37 = xa_sb_put("rt_unwind_return", None, m_36)
+    m_38 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_37)
+    m_39 = xa_sb_put("rt_restore_heap_regs", None, m_38)
+    m_40 = xa_sb_put("xa_init_program", None, m_39)
+    return m_40
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):

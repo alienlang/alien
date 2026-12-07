@@ -214,9 +214,18 @@ function xaAirRtAddTrampLbls(m) {
   const __th_23 = xaSbPut("rt_keccak1x_hw", ["rt_keccak1x_hw", null, 2n], __th_22);
   const __th_24 = xaSbPut("rt_pqmul_avx2", ["rt_pqmul_avx2", null, 6n], __th_23);
   const __th_25 = xaSbPut("rt_ntt_avx2", ["rt_ntt_avx2", null, 4n], __th_24);
-  const __th_26 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_25);
-  const __th_27 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_26);
-  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_27);
+  const __th_26 = xaSbPut("rt_ecc_hw_probe", ["rt_ecc_hw_probe", null, 1n], __th_25);
+  const __th_27 = xaSbPut("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", null, 3n], __th_26);
+  const __th_28 = xaSbPut("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", null, 3n], __th_27);
+  const __th_29 = xaSbPut("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", null, 3n], __th_28);
+  const __th_30 = xaSbPut("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", null, 3n], __th_29);
+  const __th_31 = xaSbPut("rt_fe25519_add_hw", ["rt_fe25519_add_hw", null, 3n], __th_30);
+  const __th_32 = xaSbPut("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", null, 3n], __th_31);
+  const __th_33 = xaSbPut("rt_p256_add_hw", ["rt_p256_add_hw", null, 3n], __th_32);
+  const __th_34 = xaSbPut("rt_p256_sub_hw", ["rt_p256_sub_hw", null, 3n], __th_33);
+  const __th_35 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_34);
+  const __th_36 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_35);
+  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_36);
 }
 
 /** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
@@ -776,6 +785,7 @@ function xaAirRtBcloTableB(m1) {
     ["bytes_keccak_f1600_4x", 1n],
     ["bytes_keccak_xof4x", 4n],
     ["i64_vec_pqmul", 4n],
+    ["i64_vec_ecc", 4n],
     ["strbuf_push_f64", 2n],
     ["strbuf_push_f32", 2n],
     ["f64_to_bits", 1n],
@@ -2331,6 +2341,15 @@ function xaAirRtJitSymsFrom(lmap) {
     "rt_keccak1x_hw",
     "rt_ntt_avx2",
     "rt_pqmul_avx2",
+    "rt_ecc_hw_probe",
+    "rt_fe25519_mul_hw",
+    "rt_fe25519_sq_hw",
+    "rt_p256_mont_mul_hw",
+    "rt_p256_mont_sq_hw",
+    "rt_fe25519_add_hw",
+    "rt_fe25519_sub_hw",
+    "rt_p256_add_hw",
+    "rt_p256_sub_hw",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
     "rt_bytes_notstr",

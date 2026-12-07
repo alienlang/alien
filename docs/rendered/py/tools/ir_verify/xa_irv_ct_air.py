@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -994,6 +994,8 @@ def xct_rt_kind(name: str):
         return "vntt"
     elif (al_equal(name, "rt_b_i64_vec_pqmul") or al_equal(name, "rt_fbip_i64_vec_pqmul")):
         return "vpqmul"
+    elif (al_equal(name, "rt_b_i64_vec_ecc") or al_equal(name, "rt_fbip_i64_vec_ecc")):
+        return "vecc"
     elif (al_equal(name, "rt_b_bytes_keccak_f1600") or
         al_equal(name, "rt_b_bytes_keccak_absorb") or
         al_equal(name, "rt_b_bytes_keccak_sponge") or
@@ -1089,6 +1091,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_ntt(c, name, args, site, where)
     elif al_equal(kind, "vpqmul"):
         return xct_rt_pqmul(c, name, args, site, where)
+    elif al_equal(kind, "vecc"):
+        return xct_rt_ecc(c, name, args, site, where)
     elif al_equal(kind, "keccak"):
         return xct_rt_keccak(c, name, args, site, where)
     elif al_equal(kind, "hmac"):
@@ -1229,6 +1233,32 @@ def xct_rt_pqmul(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str
         return (xct_rg_write_loop(c3, xct_base_ids(a0), 16, taint, fx), a0)
     else:
         return (xct_rg_put(c3, site, None, taint, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
+
+# CT summary of `i64-vec-ecc` (`rt_b_` copy, `rt_fbip_` in place): the state pointer and length, the program
+# string (pointer, length and content: it fixes every lane and code address) and lo / hi must be public; the field
+# VM touches lanes at program-fixed addresses only, so the state content taint carries over. Lanes are provably in
+# fixnum range afterwards only when hi carries the statically known sanitize bit (4096 -> tagged bit 32768), which
+# makes the runtime mask every lane to 52 bits ([0, 2^52)) before returning.
+def xct_rt_ecc(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a3 = xct_arg(args, 3)
+    san = (al_bool((not al_num_eq((xct_ko(a3) & 32768), 0))) if al_truthy(xct_known_p(a3)) else None)
+    c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), a1, ("program pointer passed to " + name), where)
+    c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), ("range passed to " + name), where), a3, ("range passed to " + name), where)
+    ms, mfx = xct_rg_read_loop(c2, append(xct_base_ids(a0), xct_base_ids(a1)), 8, None, True)
+    ps, pfx = xct_rg_read_loop(c2, xct_base_ids(a1), 16, None, True)
+    s, fx = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, True)
+    c3 = (
+        xct_viol(c2, (where + ": secret vector or program length passed to " + name))
+        if al_truthy(ms)
+        else c2
+    )
+    c4 = (xct_viol(c3, (where + ": secret program passed to " + name)) if al_truthy(ps) else c3)
+    if ((san is None) and al_equal(name, "rt_fbip_i64_vec_ecc")):
+        return (xct_rg_write_loop(c4, xct_base_ids(a0), 16, s, None), a0)
+    else:
+        return (xct_rg_put(c4, site, None, s, san, "i64vec"), xct_ptr_av(site, "i64vec"))
 
 # CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
 # and `bytes-keccak-xof4x`) and the SHA-2 builtins
