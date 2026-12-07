@@ -613,7 +613,7 @@ func xatTdOf(path any) any {
 // !caps: (!io !fs)
 func xatSkip(tool any, label any, refPath any) any {
 	td := xatTdOf(refPath)
-	print(alCat("  [SKIP] ", label, ": ", tool, " not found"))
+	print(alCat("  [SKIP] ", label, func() any { if alEqual(tool, "=") { return "" }; return alCat(": ", tool, " not found") }()))
 	if alEqual(td, "") {
 		_ = nil
 	} else {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 51 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 53 fns, 0 structs | 24 effectful]
 // effects: sys-exec=7, spawn=1
 package alien
 
@@ -209,17 +209,17 @@ func xatParseOnly(cfg any, v any) any {
 	}
 }
 
-// Validate and store `--jobs N` (strictly 1..16).
+// Validate and store `--jobs N` (strictly 1..64).
 func xatParseJobs(cfg any, v any) any {
 	if ((alLen(v) > 0) && (alLen(v) <= 2) && alTruthy(xatAllDigits(v, 0, alLen(v)))) {
 		n := alInt(v)
-		if ((n >= 1) && (n <= 16)) {
+		if ((n >= 1) && (n <= 64)) {
 			return alPut(cfg, "jobs", n)
 		} else {
-			return alPut(cfg, "bad-arg", alCat("--jobs expects an integer 1..16, got '", xatTrunc(v, 40), "'"))
+			return alPut(cfg, "bad-arg", alCat("--jobs expects an integer 1..64, got '", xatTrunc(v, 40), "'"))
 		}
 	} else {
-		return alPut(cfg, "bad-arg", alCat("--jobs expects an integer 1..16, got '", xatTrunc(v, 40), "'"))
+		return alPut(cfg, "bad-arg", alCat("--jobs expects an integer 1..64, got '", xatTrunc(v, 40), "'"))
 	}
 }
 
@@ -312,6 +312,8 @@ func xatParseArgsLoop(args any, cfg any) any {
 			return xatParseArgsLoop(alTail(rem), xatParsePhases(cfg, alHead(rem)))
 		} else if alEqual(a, "--worker") {
 			return xatParseArgsLoop(rem, alPut(cfg, "worker", true))
+		} else if alEqual(a, "--skip-bootstrap") {
+			return xatParseArgsLoop(rem, alPut(cfg, "skip-bootstrap", true))
 		} else if (alEqual(a, "--skip-out") && pairp(rem)) {
 			return xatParseArgsLoop(alTail(rem), alPut(cfg, "skip-out", alHead(rem)))
 		} else if (alEqual(a, "--summary-out") && pairp(rem)) {
@@ -337,10 +339,12 @@ func xatParseArgsLoop(args any, cfg any) any {
 // Parse CLI arguments into a config map and reject mutually exclusive `--only` + `--phases`.
 func xatParseArgs(args any) any {
 	cfg := xatParseArgsLoop(args, xatDefaultCfg())
-	if ((alGet(cfg, "bad-arg") == nil) &&
-		(alGet(cfg, "only") >= 0) &&
-		(!(alGet(cfg, "phases") == nil))) {
+	if (!(alGet(cfg, "bad-arg") == nil)) {
+		return cfg
+	} else if ((alGet(cfg, "only") >= 0) && (!(alGet(cfg, "phases") == nil))) {
 		return alPut(cfg, "bad-arg", "--only and --phases cannot be combined")
+	} else if ((!(alGet(cfg, "skip-bootstrap") == nil)) && (alGet(cfg, "only") == 2)) {
+		return alPut(cfg, "bad-arg", "--skip-bootstrap cannot be combined with --only 2")
 	} else {
 		return cfg
 	}
@@ -564,7 +568,14 @@ func xatRunPhaseList(phases any, cfg any, td any, pexp any, npass any, fails any
 	} else {
 		n := alHead(phases)
 		sk0 := xatSkipCount(td)
-		e, pe2 := xatRunPhaseN(n, cfg, td, pexp)
+		e, pe2 := func() any {
+	if ((n == 2) && (!(alGet(cfg, "skip-bootstrap") == nil))) {
+		xatSkip("=", "Phase 2: omitted via --skip-bootstrap", td)
+		return alValues(alSym("xat-skipped"), pexp)
+	} else {
+		return xatRunPhaseN(n, cfg, td, pexp)
+	}
+}()
 		pexp2 := func() any { if (n == 1) { return pe2 }; return pexp }()
 		if (e == nil) {
 			return xatRunPhaseList(
@@ -742,28 +753,39 @@ func xatBuildWorkerBaseArgs(cfg any) any {
 // Dispatch queue is ordered LPT (longest-processing-time-first) to minimize tail latency.
 func xatLptPhaseBuckets() any {
 	return []any{
-		[]any{alSym("phase"), 2, "2"},
+		[]any{alSym("phase"), 5, "6"},
 		[]any{alSym("phase"), 16, "17"},
 		[]any{alSym("phase"), 17, "18"},
-		[]any{alSym("phase"), 4, "5"},
 		[]any{alSym("phase"), 20, "21"},
+		[]any{alSym("phase"), 2, "2"},
 		[]any{alSym("phase"), 21, "22"},
-		[]any{alSym("phase"), 13, "14"},
 		[]any{alSym("phase"), 14, "15"},
-		[]any{alSym("phase"), 5, "6"},
-		[]any{alSym("phase"), 9, "10"},
-		[]any{alSym("phase"), 8, "9"},
-		[]any{alSym("phase"), 11, "12"},
-		[]any{alSym("phase"), 18, "19"},
-		[]any{alSym("phase"), 15, "16"},
-		[]any{alSym("phase"), 10, "11"},
-		[]any{alSym("phase"), 0, "0"},
 		[]any{alSym("phase"), 12, "13"},
+		[]any{alSym("phase"), 4, "5"},
+		[]any{alSym("phase"), 10, "11"},
+		[]any{alSym("phase"), 11, "12"},
+		[]any{alSym("phase"), 8, "9"},
+		[]any{alSym("phase"), 18, "19"},
+		[]any{alSym("phase"), 9, "10"},
+		[]any{alSym("phase"), 13, "14"},
+		[]any{alSym("phase"), 0, "0"},
+		[]any{alSym("phase"), 15, "16"},
+		[]any{alSym("phase"), 19, "20"},
 		[]any{alSym("phase"), 3, "4"},
 		[]any{alSym("phase"), 1, "1,3"},
-		[]any{alSym("phase"), 19, "20"},
-		[]any{alSym("phase"), 7, "8"},
 		[]any{alSym("phase"), 6, "7"},
+		[]any{alSym("phase"), 7, "8"},
+	}
+}
+
+// Filter Phase 2 bucket out of LPT list when --skip-bootstrap is set.
+func xatFilterLptBuckets(buckets any, skipBoot any) any {
+	if (buckets == nil) {
+		return nil
+	} else if (alTruthy(skipBoot) && alEqual(alAt(alHead(buckets), 2), "2")) {
+		return xatFilterLptBuckets(alTail(buckets), skipBoot)
+	} else {
+		return alCons(alHead(buckets), xatFilterLptBuckets(alTail(buckets), skipBoot))
 	}
 }
 
@@ -1096,6 +1118,41 @@ func xatParseSummaryFile(sumP any) any {
 	}
 }
 
+// Replay worker logs in canonical 0..23 order (honoring skip-boot for bucket 2), merge skip logs, and sum pass/skip/fail counts.
+// !caps: (!io !fs)
+func xatAggregateBucketsSb(idx any, specs any, td any, resMap any, skipBoot any, npass any, failsRev any, nws any, nps any) any {
+	if (pairp(specs) && alTruthy(skipBoot) && alEqual(alHead(specs), "2")) {
+		print("  [SKIP] Phase 2 omitted via --skip-bootstrap")
+		xatSkip("=", "Phase 2: omitted via --skip-bootstrap", td)
+		return xatAggregateBucketsSb(
+			alWrap((idx + 1)),
+			alTail(specs),
+			td,
+			resMap,
+			skipBoot,
+			npass,
+			failsRev,
+			nws,
+			alWrap((nps + 1)),
+		)
+	} else if (specs == nil) {
+		return []any{npass, reverse(failsRev), nws, nps}
+	} else {
+		one := xatAggregateBuckets(idx, []any{alHead(specs)}, td, resMap, npass, failsRev, nws, nps)
+		return xatAggregateBucketsSb(
+			alWrap((idx + 1)),
+			alTail(specs),
+			td,
+			resMap,
+			skipBoot,
+			alHead(one),
+			reverse(alHead(alTail(one))),
+			nth(2, one),
+			nth(3, one),
+		)
+	}
+}
+
 // Replay worker logs in canonical 0..23 order, merge skip logs, and sum pass/skip/fail counts across all buckets.
 // !caps: (!io !fs)
 func xatAggregateBuckets(idx any, specs any, td any, resMap any, npass any, failsRev any, nws any, nps any) any {
@@ -1179,13 +1236,14 @@ func xatRunParallelPhases(cfg any, td any) any {
 	rgOk := alEq(alAt(prep, 0), alSym("ok"))
 	rgUnits := func() any { if alTruthy(rgOk) { return alAt(prep, 2) }; return nil }()
 	rgQemu := func() any { if alTruthy(rgOk) { return alAt(prep, 3) }; return "" }()
-	allJobs := xatAppendList(xatLptPhaseBuckets(), rgUnits)
+	skipBoot := (!(alGet(cfg, "skip-bootstrap") == nil))
+	allJobs := xatAppendList(xatFilterLptBuckets(xatLptPhaseBuckets(), skipBoot), rgUnits)
 	nj := xatListLen(allJobs)
 	nw := func() any { if (jobs < nj) { return jobs }; return nj }()
 	pids := xatUnifiedSpawnWorkers(self(), selfExe, baseArgs, comp, evalBin, rgQemu, td, nw, nil)
 	rem, pend, active := xatRgDispatchInit(pids, allJobs, 0, map[any]any{})
 	phMap, rgMap := xatUnifiedPoolLoop(rem, pend, nw, map[any]any{}, map[any]any{}, active)
-	baseRes := xatAggregateBuckets(0, xatCanonicalSpecs22(), td, phMap, 0, nil, 0, 0)
+	baseRes := xatAggregateBucketsSb(0, xatCanonicalSpecs22(), td, phMap, skipBoot, 0, nil, 0, 0)
 	npass0 := alHead(baseRes)
 	fails0 := alHead(alTail(baseRes))
 	nws0 := nth(2, baseRes)
@@ -1207,7 +1265,7 @@ func xatRunParallelPhases(cfg any, td any) any {
 
 // Return the CLI usage and environment help text for `alien-test`.
 func xatUsageLine() any {
-	return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test"
+	return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test"
 }
 
 // Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish.

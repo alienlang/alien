@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 51 fns, 0 structs | 23 effectful]
+// [Alien pure view (ts) | 53 fns, 0 structs | 24 effectful]
 // effects: sys-exec=7, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -80,17 +80,17 @@ export function xatParseOnly(cfg: unknown, v: unknown): unknown {
   }
 }
 
-/** Validate and store `--jobs N` (strictly 1..16). */
+/** Validate and store `--jobs N` (strictly 1..64). */
 export function xatParseJobs(cfg: unknown, v: unknown): unknown {
   if (((al_len(v) > 0n) && (al_len(v) <= 2n) && al_truthy(xatAllDigits(v, 0n, al_len(v))))) {
     const n = al_int(v);
-    if (((n >= 1n) && (n <= 16n))) {
+    if (((n >= 1n) && (n <= 64n))) {
       return mapPut(cfg, "jobs", n);
     } else {
-      return mapPut(cfg, "bad-arg", ("--jobs expects an integer 1..16, got '" + xatTrunc(v, 40n) + "'"));
+      return mapPut(cfg, "bad-arg", ("--jobs expects an integer 1..64, got '" + xatTrunc(v, 40n) + "'"));
     }
   } else {
-    return mapPut(cfg, "bad-arg", ("--jobs expects an integer 1..16, got '" + xatTrunc(v, 40n) + "'"));
+    return mapPut(cfg, "bad-arg", ("--jobs expects an integer 1..64, got '" + xatTrunc(v, 40n) + "'"));
   }
 }
 
@@ -183,6 +183,8 @@ export function xatParseArgsLoop(args: unknown, cfg: unknown): unknown {
       return xatParseArgsLoop(tail(rem), xatParsePhases(cfg, head(rem)));
     } else if (al_equal(a, "--worker")) {
       return xatParseArgsLoop(rem, mapPut(cfg, "worker", true));
+    } else if (al_equal(a, "--skip-bootstrap")) {
+      return xatParseArgsLoop(rem, mapPut(cfg, "skip-bootstrap", true));
     } else if ((al_equal(a, "--skip-out") && pairp(rem))) {
       return xatParseArgsLoop(tail(rem), mapPut(cfg, "skip-out", head(rem)));
     } else if ((al_equal(a, "--summary-out") && pairp(rem))) {
@@ -206,10 +208,12 @@ export function xatParseArgsLoop(args: unknown, cfg: unknown): unknown {
 /** Parse CLI arguments into a config map and reject mutually exclusive `--only` + `--phases`. */
 export function xatParseArgs(args: unknown): unknown {
   const cfg = xatParseArgsLoop(args, xatDefaultCfg());
-  if ((((cfg.get("bad-arg") ?? null) === null) &&
-    ((cfg.get("only") ?? null) >= 0n) &&
-    (!((cfg.get("phases") ?? null) === null)))) {
+  if ((!((cfg.get("bad-arg") ?? null) === null))) {
+    return cfg;
+  } else if ((((cfg.get("only") ?? null) >= 0n) && (!((cfg.get("phases") ?? null) === null)))) {
     return mapPut(cfg, "bad-arg", "--only and --phases cannot be combined");
+  } else if (((!((cfg.get("skip-bootstrap") ?? null) === null)) && ((cfg.get("only") ?? null) === 2n))) {
+    return mapPut(cfg, "bad-arg", "--skip-bootstrap cannot be combined with --only 2");
   } else {
     return cfg;
   }
@@ -452,7 +456,14 @@ export function xatRunPhaseList(phases: unknown, cfg: unknown, td: unknown, pexp
   } else {
     const n = head(phases);
     const sk0 = xatSkipCount(td);
-    const [e, pe2] = xatRunPhaseN(n, cfg, td, pexp);
+    const [e, pe2] = (
+  ((n === 2n) && (!((cfg.get("skip-bootstrap") ?? null) === null)))
+    ? (() => {
+      xatSkip("=", "Phase 2: omitted via --skip-bootstrap", td);
+      return [sym("xat-skipped"), pexp];
+    })()
+    : xatRunPhaseN(n, cfg, td, pexp)
+);
     const pexp2 = ((n === 1n) ? pe2 : pexp);
     if ((e === null)) {
       return xatRunPhaseList(tail(phases), cfg, td, pexp2, al_wrap((npass + 1n)), fails, ((xatSkipCount(td) > sk0) ? al_wrap((nws + 1n)) : nws), nps);
@@ -629,29 +640,40 @@ export function xatBuildWorkerBaseArgs(cfg: unknown): unknown {
  */
 export function xatLptPhaseBuckets(): unknown {
   return [
-    [sym("phase"), 2n, "2"],
+    [sym("phase"), 5n, "6"],
     [sym("phase"), 16n, "17"],
     [sym("phase"), 17n, "18"],
-    [sym("phase"), 4n, "5"],
     [sym("phase"), 20n, "21"],
+    [sym("phase"), 2n, "2"],
     [sym("phase"), 21n, "22"],
-    [sym("phase"), 13n, "14"],
     [sym("phase"), 14n, "15"],
-    [sym("phase"), 5n, "6"],
-    [sym("phase"), 9n, "10"],
-    [sym("phase"), 8n, "9"],
-    [sym("phase"), 11n, "12"],
-    [sym("phase"), 18n, "19"],
-    [sym("phase"), 15n, "16"],
-    [sym("phase"), 10n, "11"],
-    [sym("phase"), 0n, "0"],
     [sym("phase"), 12n, "13"],
+    [sym("phase"), 4n, "5"],
+    [sym("phase"), 10n, "11"],
+    [sym("phase"), 11n, "12"],
+    [sym("phase"), 8n, "9"],
+    [sym("phase"), 18n, "19"],
+    [sym("phase"), 9n, "10"],
+    [sym("phase"), 13n, "14"],
+    [sym("phase"), 0n, "0"],
+    [sym("phase"), 15n, "16"],
+    [sym("phase"), 19n, "20"],
     [sym("phase"), 3n, "4"],
     [sym("phase"), 1n, "1,3"],
-    [sym("phase"), 19n, "20"],
-    [sym("phase"), 7n, "8"],
-    [sym("phase"), 6n, "7"]
+    [sym("phase"), 6n, "7"],
+    [sym("phase"), 7n, "8"]
   ];
+}
+
+/** Filter Phase 2 bucket out of LPT list when --skip-bootstrap is set. */
+export function xatFilterLptBuckets(buckets: unknown, skipBoot: unknown): unknown {
+  if ((buckets === null)) {
+    return null;
+  } else if ((al_truthy(skipBoot) && al_equal(al_at(head(buckets), 2n), "2"))) {
+    return xatFilterLptBuckets(tail(buckets), skipBoot);
+  } else {
+    return cons(head(buckets), xatFilterLptBuckets(tail(buckets), skipBoot));
+  }
 }
 
 /** Return the canonical ordered list of all 22 self-test phase specs (`"0"` through `"22"`, with `"1,3"` paired) for ordered output aggregation. */
@@ -948,6 +970,21 @@ export function xatParseSummaryFile(sumP: unknown): unknown {
   }
 }
 
+/** Replay worker logs in canonical 0..23 order (honoring skip-boot for bucket 2), merge skip logs, and sum pass/skip/fail counts. */
+/** @caps (!io !fs) */
+export function xatAggregateBucketsSb(idx: unknown, specs: unknown, td: unknown, resMap: unknown, skipBoot: unknown, npass: unknown, failsRev: unknown, nws: unknown, nps: unknown): unknown {
+  if ((pairp(specs) && al_truthy(skipBoot) && al_equal(head(specs), "2"))) {
+    print("  [SKIP] Phase 2 omitted via --skip-bootstrap");
+    xatSkip("=", "Phase 2: omitted via --skip-bootstrap", td);
+    return xatAggregateBucketsSb(al_wrap((idx + 1n)), tail(specs), td, resMap, skipBoot, npass, failsRev, nws, al_wrap((nps + 1n)));
+  } else if ((specs === null)) {
+    return [npass, reverse(failsRev), nws, nps];
+  } else {
+    const one = xatAggregateBuckets(idx, [head(specs)], td, resMap, npass, failsRev, nws, nps);
+    return xatAggregateBucketsSb(al_wrap((idx + 1n)), tail(specs), td, resMap, skipBoot, head(one), reverse(head(tail(one))), nth(2n, one), nth(3n, one));
+  }
+}
+
 /** Replay worker logs in canonical 0..23 order, merge skip logs, and sum pass/skip/fail counts across all buckets. */
 /** @caps (!io !fs) */
 export function xatAggregateBuckets(idx: unknown, specs: unknown, td: unknown, resMap: unknown, npass: unknown, failsRev: unknown, nws: unknown, nps: unknown): unknown {
@@ -1012,13 +1049,14 @@ export function xatRunParallelPhases(cfg: unknown, td: unknown): unknown {
   const rgOk = al_eq(al_at(prep, 0n), sym("ok"));
   const rgUnits = (al_truthy(rgOk) ? al_at(prep, 2n) : null);
   const rgQemu = (al_truthy(rgOk) ? al_at(prep, 3n) : "");
-  const allJobs = xatAppendList(xatLptPhaseBuckets(), rgUnits);
+  const skipBoot = al_bool((!((cfg.get("skip-bootstrap") ?? null) === null)));
+  const allJobs = xatAppendList(xatFilterLptBuckets(xatLptPhaseBuckets(), skipBoot), rgUnits);
   const nj = xatListLen(allJobs);
   const nw = ((jobs < nj) ? jobs : nj);
   const pids = xatUnifiedSpawnWorkers(self(), selfExe, baseArgs, comp, evalBin, rgQemu, td, nw, null);
   const [rem, pend, active] = xatRgDispatchInit(pids, allJobs, 0n, new Map());
   const [phMap, rgMap] = xatUnifiedPoolLoop(rem, pend, nw, new Map(), new Map(), active);
-  const baseRes = xatAggregateBuckets(0n, xatCanonicalSpecs22(), td, phMap, 0n, null, 0n, 0n);
+  const baseRes = xatAggregateBucketsSb(0n, xatCanonicalSpecs22(), td, phMap, skipBoot, 0n, null, 0n, 0n);
   const npass0 = head(baseRes);
   const fails0 = head(tail(baseRes));
   const nws0 = nth(2n, baseRes);
@@ -1035,7 +1073,7 @@ export function xatRunParallelPhases(cfg: unknown, td: unknown): unknown {
 
 /** Return the CLI usage and environment help text for `alien-test`. */
 export function xatUsageLine(): unknown {
-  return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test";
+  return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test";
 }
 
 /** Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish. */

@@ -492,7 +492,7 @@ export function xatTdOf(path: unknown): unknown {
 /** @caps (!io !fs) */
 export function xatSkip(tool: unknown, label: unknown, refPath: unknown): unknown {
   const td = xatTdOf(refPath);
-  print(("  [SKIP] " + label + ": " + tool + " not found"));
+  print(("  [SKIP] " + label + (al_equal(tool, "=") ? "" : (": " + tool + " not found"))));
   if (al_equal(td, "")) {
     null;
   } else {

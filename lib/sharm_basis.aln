@@ -149,37 +149,47 @@
       (let* ((k (if (fx< m 0) (fx- 0 m) m)) (p (polar l k theta)) (a (phase k phi)))
         (r/Ok (if (fx= k 0) p (f64* (f64* 1.4142135623730951 p) (if (fx< m 0) (math/sin a) (math/cos a))))))))
 
-  ;; Computes P_n and P_{n-1} near the pole without subtracting rounded cosines.
-  (def- gauss-near ((n i64) (k i64) (dx f64) (p f64) (q f64) (dp f64)) -> (values f64 f64)
-    (if (fx> k n) (values p q)
+  ;; Computes P_n and P_{n-1} near the pole without subtracting rounded cosines, staging (p, q) in out[a..a+1].
+  (def- gauss-near ((n i64) (k i64) (dx f64) (p f64) (q f64) (dp f64) (a i64) (out !f64-vec)) -> !f64-vec
+    (if (fx> k n) (f64-vec-set (f64-vec-set out a p) (fx+ a 1) q)
       (let ((inc (f64/ (f64+ (f64* (f64 (fx- k 1)) dp) (f64* (f64 (fx- (fx* 2 k) 1)) (f64* dx p))) (f64 k))))
-        (gauss-near n (fx+ k 1) dx (f64+ p inc) p inc))))
+        (gauss-near n (fx+ k 1) dx (f64+ p inc) p inc a out))))
 
-  ;; Uses ordinary Legendre recurrence away from the endpoints to avoid cumulative differences.
-  (def- gauss-mid ((n i64) (k i64) (x f64) (p f64) (q f64)) -> (values f64 f64)
-    (if (fx> k n) (values p q)
+  ;; Uses ordinary Legendre recurrence away from the endpoints, staging (p, q) in out[a..a+1].
+  (def- gauss-mid ((n i64) (k i64) (x f64) (p f64) (q f64) (a i64) (out !f64-vec)) -> !f64-vec
+    (if (fx> k n) (f64-vec-set (f64-vec-set out a p) (fx+ a 1) q)
       (gauss-mid n (fx+ k 1) x
-        (f64/ (f64- (f64* (f64 (fx- (fx* 2 k) 1)) (f64* x p)) (f64* (f64 (fx- k 1)) q)) (f64 k)) p)))
+        (f64/ (f64- (f64* (f64 (fx- (fx* 2 k) 1)) (f64* x p)) (f64* (f64 (fx- k 1)) q)) (f64 k)) p a out)))
 
-  ;; Newton in colatitude also gives the weight, 2/(dP_n/dtheta)^2, without a polar subtraction.
-  (def- gauss-root ((n i64) (theta f64) (left i64) (center bool)) -> (values f64 f64 f64)
-    (let* ((x (if center 0.0 (math/cos theta))) (s (if center 1.0 (math/sin theta)))
-           (dx (f64/ (f64* -1.0 (f64* s s)) (f64+ 1.0 x))))
-      (bind (p q) (if (f64> x 0.75) (gauss-near n 1 dx 1.0 0.0 0.0) (gauss-mid n 1 x 1.0 0.0))
-        (let* ((d (f64/ (f64* (f64 n) (f64- (f64* x p) q)) s)) (next (f64- theta (f64/ p d))))
-          (if (or center (fx= left 0) (f64= next theta)) (values x s (f64/ 2.0 (f64* d d)))
-            (gauss-root n next (fx- left 1) nil))))))
+  ;; Writes the central equator node (x = 0, s = 1, w) for an odd Gauss-Legendre rule without boxing.
+  (def- gauss-center ((n i64) (a i64) (out !f64-vec)) -> !f64-vec
+    (let* (((v !f64-vec) (gauss-mid n 1 0.0 1.0 0.0 a out))
+           (p (f64-vec-ref v a)) (q (f64-vec-ref v (fx+ a 1)))
+           (d (f64/ (f64* (f64 n) (f64- (f64* 0.0 p) q)) 1.0))
+           (w (f64/ 2.0 (f64* d d))))
+      (f64-vec-set (f64-vec-set (f64-vec-set v a 0.0) (fx+ a 1) 1.0) (fx+ a 2) w)))
+
+  ;; Newton in colatitude also gives the weight, 2/(dP_n/dtheta)^2, writing the north/south pair in place.
+  (def- gauss-root ((n i64) (theta f64) (left i64) (a i64) (b i64) (out !f64-vec)) -> !f64-vec
+    (let* ((x (math/cos theta)) (s (math/sin theta))
+           (dx (f64/ (f64* -1.0 (f64* s s)) (f64+ 1.0 x)))
+           ((v !f64-vec) (if (f64> x 0.75) (gauss-near n 1 dx 1.0 0.0 0.0 a out) (gauss-mid n 1 x 1.0 0.0 a out)))
+           (p (f64-vec-ref v a)) (q (f64-vec-ref v (fx+ a 1)))
+           (d (f64/ (f64* (f64 n) (f64- (f64* x p) q)) s)) (next (f64- theta (f64/ p d))))
+      (if (or (fx= left 0) (f64= next theta))
+        (let* ((w (f64/ 2.0 (f64* d d)))
+               ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v a x) (fx+ a 1) s) (fx+ a 2) w)))
+          (f64-vec-set (f64-vec-set (f64-vec-set v1 b (f64* -1.0 x)) (fx+ b 1) s) (fx+ b 2) w))
+        (gauss-root n next (fx- left 1) a b v))))
 
   ;; Reflects each computed root exactly, with a single central node for odd rules.
   (def- gauss-fill ((n i64) (i i64) (out !f64-vec)) -> f64-vec
     (let ((j (fx- (fx- n 1) i)))
       (if (fx> i j) out
-        (let* ((a (fx* 3 i)) (b (fx* 3 j)) (center (fx= i j))
-               (guess (f64* 3.141592653589793 (f64/ (f64+ (f64 i) 0.75) (f64+ (f64 n) 0.5)))))
-          (bind (x s w) (gauss-root n guess 12 center)
-            (let (((v !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out a x) (fx+ a 1) s) (fx+ a 2) w)))
-              (gauss-fill n (fx+ i 1) (if center v
-                (f64-vec-set (f64-vec-set (f64-vec-set v b (f64* -1.0 x)) (fx+ b 1) s) (fx+ b 2) w)))))))))
+        (let ((a (fx* 3 i)) (b (fx* 3 j)))
+          (if (fx= i j) (gauss-center n a out)
+            (let ((guess (f64* 3.141592653589793 (f64/ (f64+ (f64 i) 0.75) (f64+ (f64 n) 0.5)))))
+              (gauss-fill n (fx+ i 1) (gauss-root n guess 12 a b out))))))))
 
   ;; Returns interleaved (cos theta, sin theta, weight) in north-to-south order on [-1,1].
   (def sharm-gauss-legendre ((n int)) -> (r/Result f64-vec str)
@@ -246,32 +256,32 @@
       (num/finite-result (z-value n m rho theta)) (r/Err "sharm: invalid Zernike mode or disk point")))
 
   ;; Evaluates one indexed series in fixed order; the caller checks the final dynamic range.
-  (def- z-series ((a f64-vec) (rho f64) (theta f64) (noll bool) (i i64) (acc f64)) -> f64
-    (if (fx= i (len a)) acc
+  (def- z-series ((a f64-vec) (rho f64) (theta f64) (noll bool) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
       (let ((mode (index-mode (if noll (fx+ i 1) i) noll)))
-        (z-series a rho theta noll (fx+ i 1)
+        (z-series a rho theta noll (fx+ i 1) n
           (f64+ acc (f64* (f64-vec-ref a i) (z-value (car mode) (cdr mode) rho theta)))))))
 
   ;; Evaluates a Noll- or OSA-ordered coefficient vector, including the zero series.
   (def sharm-zernike-eval ((a f64-vec) (rho f64) (theta f64) (convention sym)) -> (r/Result f64 str)
     (if (and (fx<= (len a) 1891) (disk? rho theta) (num/finite-vector? a) (or (eq convention 'noll) (eq convention 'osa)))
-      (num/finite-result (z-series a rho theta (eq convention 'noll) 0 0.0)) (r/Err "sharm: invalid wavefront series")))
+      (num/finite-result (z-series a rho theta (eq convention 'noll) 0 (len a) 0.0)) (r/Err "sharm: invalid wavefront series")))
 
   ;; Checks all sample points before allocating the design matrix.
-  (def- disk-samples? ((rho f64-vec) (theta f64-vec) (i i64)) -> bool
-    (or (fx= i (len rho)) (and (disk? (f64-vec-ref rho i) (f64-vec-ref theta i)) (disk-samples? rho theta (fx+ i 1)))))
+  (def- disk-samples? ((rho f64-vec) (theta f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (disk? (f64-vec-ref rho i) (f64-vec-ref theta i)) (disk-samples? rho theta (fx+ i 1) n))))
 
   ;; Fills one design-matrix row in index order.
   (def- z-row ((rho f64) (theta f64) (k i64) (noll bool) (i i64) (off i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i k) out
+    (if (fx>= i k) out
       (let ((mode (index-mode (if noll (fx+ i 1) i) noll)))
         (z-row rho theta k noll (fx+ i 1) off
           (f64-vec-set out (fx+ off i) (z-value (car mode) (cdr mode) rho theta))))))
 
   ;; Packs the checked design matrix for a Householder solve rather than forming normal equations.
-  (def- z-design ((rho f64-vec) (theta f64-vec) (k i64) (noll bool) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (len rho)) out
-      (z-design rho theta k noll (fx+ i 1) (z-row (f64-vec-ref rho i) (f64-vec-ref theta i) k noll 0 (fx* i k) out))))
+  (def- z-design ((rho f64-vec) (theta f64-vec) (k i64) (noll bool) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (z-design rho theta k noll (fx+ i 1) n (z-row (f64-vec-ref rho i) (f64-vec-ref theta i) k noll 0 (fx* i k) out))))
 
   ;; Fits 1..464 modes by unweighted least squares. The cap follows rows*k*k <= 100,000,000 and rows >= k.
   (def (sharm-zernike-fit a) ((rho f64-vec) (theta f64-vec) (height f64-vec) (k int) (convention sym) (lim a))
@@ -284,6 +294,6 @@
          (let ((n (len rho)))
            (if (and (fx>= n k) (fx= n (len theta)) (fx= n (len height)) (fx<= n (fx/ (car cap) k))
                     (fx<= n (fx/ 100000000 (fx* k k))) (or (eq convention 'noll) (eq convention 'osa))
-                    (disk-samples? rho theta 0) (num/finite-vector? height))
-             (la/qr-solve (la/make-matrix n k (z-design rho theta k (eq convention 'noll) 0 (f64-vec-make (fx* n k) 0.0))) height)
+                    (disk-samples? rho theta 0 n) (num/finite-vector? height))
+             (la/qr-solve (la/make-matrix n k (z-design rho theta k (eq convention 'noll) 0 n (f64-vec-make (fx* n k) 0.0))) height)
              (r/Err "sharm: invalid wavefront samples or fit budget"))))))))

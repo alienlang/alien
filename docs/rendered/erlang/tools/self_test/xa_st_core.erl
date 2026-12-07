@@ -364,7 +364,12 @@ xat_td_of(Path) ->
 % !caps: (!io !fs)
 xat_skip(Tool, Label, RefPath) ->
     Td = xat_td_of(RefPath),
-    print(("  [SKIP] " ++ Label ++ ": " ++ Tool ++ " not found")),
+    print(
+        ("  [SKIP] " ++ Label ++ case (Tool =:= "=") of
+            true -> "";
+            false -> (": " ++ Tool ++ " not found")
+        end)
+    ),
     case (Td =:= "") of
         true -> nil;
         false ->

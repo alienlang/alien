@@ -5021,7 +5021,7 @@ xat_run_regress(Cfg, Td) ->
             xat_rg_aggregate(Prep, ResMap, Td, T0)
     end.
 
-%% Construct the default test-runner configuration map (paths, jobs=6, all 24 phases).
+%% Construct the default test-runner configuration map (paths, jobs=16, all 24 phases).
 xat_default_cfg() ->
     M = #{},
     M_1 = al_put(M, "dir", "src"),
@@ -5031,13 +5031,14 @@ xat_default_cfg() ->
     M_5 = al_put(M_4, "cli", "build/alien"),
     M_6 = al_put(M_5, "regress-dir", "tests/regress"),
     M_7 = al_put(M_6, "only", -1),
-    M_8 = al_put(M_7, "jobs", 6),
-    M_9 = al_put(M_8, "phases", nil),
-    M_10 = al_put(M_9, "worker", nil),
-    M_11 = al_put(M_10, "skip-out", ""),
-    M_12 = al_put(M_11, "summary-out", ""),
-    M_13 = al_put(M_12, "work-dir", ""),
-    M_13.
+    M_8 = al_put(M_7, "jobs", 16),
+    M_9 = al_put(M_8, "skip-bootstrap", nil),
+    M_10 = al_put(M_9, "phases", nil),
+    M_11 = al_put(M_10, "worker", nil),
+    M_12 = al_put(M_11, "skip-out", ""),
+    M_13 = al_put(M_12, "summary-out", ""),
+    M_14 = al_put(M_13, "work-dir", ""),
+    M_14.
 
 %% Alien semantics helpers
 

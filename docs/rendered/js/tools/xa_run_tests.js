@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 171 fns, 0 structs | 90 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -760,6 +760,17 @@ function xrtDetectJobs() {
 function xrtCap16(n) {
   if ((n > 16n)) {
     return 16n;
+  } else if ((n < 1n)) {
+    return 1n;
+  } else {
+    return n;
+  }
+}
+
+/** Clamp a parallel worker count to the 1..64 range accepted by alien-test --jobs. */
+function xrtCap64(n) {
+  if ((n > 64n)) {
+    return 64n;
   } else if ((n < 1n)) {
     return 1n;
   } else {
@@ -2870,7 +2881,14 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
     ]),
     xrtMkJob(sym("temp-cmd"), "t21c-bce-airl", "", [repo, needCd, "t21cbce", xrtAlnScript(repo, "tests/compiler/t21c_bce_airl_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p8-loop-opt", "", [repo, needCd, "p8lo", xrtAlnScript(repo, "tests/compiler/p8_loop_opt_test.aln", null), envS]),
-    xrtMkJob(sym("temp-cmd"), "p9-loop-v2", "", [repo, needCd, "p9lv2", xrtAlnScript(repo, "tests/compiler/p9_loop_v2_test.aln", null), envS])
+    xrtMkJob(sym("temp-cmd"), "p9-loop-v2", "", [repo, needCd, "p9lv2", xrtAlnScript(repo, "tests/compiler/p9_loop_v2_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "r16-bce-window-airl", "", [
+      repo,
+      needCd,
+      "r16bw",
+      xrtAlnScript(repo, "tests/compiler/r16_bce_window_airl_test.aln", null),
+      envS
+    ])
   ];
 }
 
@@ -2937,7 +2955,7 @@ function xrtWave2Jobs(cfg, testConfig, testJobs, leanJobs, fuzzJobs, leanLog) {
   const repo = (cfg.get("repo") ?? null);
   const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
   const scriptPath = (cfg.get("script-path") ?? null);
-  const tjStr = al_str(xrtCap16(testJobs));
+  const tjStr = al_str(xrtCap64(testJobs));
   const ljStr = al_str(xrtCap16(leanJobs));
   const fjStr = al_str(xrtCap16(fuzzJobs));
   const envS = [cons("PATH", scriptPath)];
