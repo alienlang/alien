@@ -35,7 +35,31 @@
 (def- free-all! ((sess rt/RtSession) (handles (list i64))) -> bool (!io !net !try)
   (if (null handles) t (progn (ok! (mtl/mtl-free sess (car handles))) (free-all! sess (cdr handles)))))
 
-;; Tests all eight kernels with the same FP64 expectations on CPU and Vulkan, plus a host fallback.
+;; Q4_G32 GEMV, causal SDPA and i32 EMBED (the on-device LLM verbs Vulkan runs on the GPU) plus a rejected token id.
+(def- llm-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (up sess (list 1.0 2.0 3.0 4.0)))
+         (w (ok! (mtl/mtl-upload-u8 sess (u8-vec-from-list (list 154 127)) 2)))
+         (sc (up sess (list 0.5)))
+         (y (up sess (list 0.0 7.0)))
+         (q (up sess (list 1.0 0.0)))
+         (k (up sess (list 1.0 0.0 0.0 1.0)))
+         (v (up sess (list 2.0 4.0 6.0 8.0)))
+         (o (up sess (list 0.0 0.0)))
+         (tab (up sess (list 0.0 1.0 2.0 3.0 4.0 5.0)))
+         (ids (ok! (mtl/mtl-upload-i32 sess (i32-vec-from-list (list 2 0)))))
+         (bad (ok! (mtl/mtl-upload-i32 sess (i32-vec-from-list (list 3 0)))))
+         (e (up sess (list 0.0 0.0 0.0 0.0 9.0))))
+    (ok! (mtl/mtl-q4-gemv! sess a w sc y 1 4 4))
+    (expect-values! sess "Q4_G32 nibbles + untouched tail" y (list 10.5 7.0))
+    (ok! (mtl/mtl-sdpa! sess q k v o 1 1 1 1 2 2 2 1.0 t))
+    (expect-values! sess "causal SDPA" o (list 3.0757656855 5.0757656855))
+    (ok! (mtl/mtl-embed! sess tab ids e 2 2 3))
+    (expect-values! sess "i32 EMBED + untouched tail" e (list 4.0 5.0 0.0 1.0 9.0))
+    (check! "reject out-of-range token id" (eq (car (mtl/mtl-embed! sess tab bad e 2 2 3)) 'err))
+    (expect-values! sess "rejected EMBED leaves output" e (list 4.0 5.0 0.0 1.0 9.0))
+    (free-all! sess (list a w sc y q k v o tab ids bad e))))
+
+;; Tests all eleven kernels with the same FP64 expectations on CPU and Vulkan, plus a host fallback.
 (def- parity! ((sess rt/RtSession) (backend str)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((a (up sess (list 1.0 2.0 3.0 4.0 5.0 6.0)))
          (b (up sess (list 1.0 0.0 0.0 1.0 1.0 1.0)))
@@ -71,13 +95,14 @@
     (ok! (mtl/mtl-cast! sess h y 3))
     (expect-values! sess "CPU CAST consumes latest output" y (list 6.0 8.0 2.0))
     (check! "reject aliased GEMV destination" (eq (car (mtl/mtl-gemv! sess "f32" x a x 2 3 t)) 'err))
+    (llm-parity! sess)
     (free-all! sess (list a b x cosine sine w sc y c h))
     (let ((info (ok! (mtl/mtl-info sess))))
       (check! "INFO backend" (equal (get-or info "backend" "") backend))
       (check! "no active slots" (equal (get-or info "active_handles" "") "0"))
       (if (equal backend "vulkan")
-        (check! "nine dispatches with no active Vulkan buffers"
-          (and (equal (get-or info "vulkan_dispatches" "") "9")
+        (check! "twelve dispatches with no active Vulkan buffers"
+          (and (equal (get-or info "vulkan_dispatches" "") "12")
                (equal (get-or info "vulkan_active_handles" "") "0")
                (equal (get-or info "vulkan_live_bytes" "") "0")))
         t))))
@@ -101,7 +126,7 @@
             nil))
         (ok! (rt/rt-stop sess))
         (check! "daemon and FFI agreement on availability" expect-live)
-        (print "[PASS] CPU and Vulkan daemon parity: eight kernels, generic GEMM, host fallback, zero handles"))
+        (print "[PASS] CPU and Vulkan daemon parity: eleven kernels, generic GEMM, host fallback, zero handles"))
       (progn
         (check! (str (cdr r)) (and (not expect-live) (s/contains (str (cdr r)) "ERR_NO_VULKAN UNAVAILABLE:")))
         (print "[SKIP] Live Vulkan daemon parity: no usable Vulkan device; CPU parity passed"))))

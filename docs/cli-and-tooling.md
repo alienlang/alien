@@ -246,6 +246,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | `--sdk-version <ver>` | Apple `LC_BUILD_VERSION.sdk` (`major.minor[.patch]`, Apple targets only). |
 | `--link-exe <path>` | Emit a temp `.o` and link a native executable via host `cc`. |
 | `--link-shared <path>` | Emit a temp `.o` (`--lib`) and link a shared library (`.so`/`.dylib`/`.dll`) via host `cc` (NDK clang on Android; `lld-link`/`link.exe` on Windows; unsupported on `wasm32`). |
+| `--soname <name>` | ELF `DT_SONAME` for `--link-shared` (Linux and Android only; `1..255` bytes of `[A-Za-z0-9._+-]`, passed as `-Xlinker -soname -Xlinker <name>`). Android links default the soname to the `--link-shared` file name and always add `-Wl,-z,noexecstack` (non-executable `PT_GNU_STACK`) and `-Wl,-z,text` (a link error instead of `DF_TEXTREL`); only `(export-c ...)` and the 5 lifecycle symbols are `GLOBAL`, every `rt_*` / `xa_*` runtime symbol stays `LOCAL`. |
 | `--link-staticlib <path>` | Emit a temp `.o` (`--lib`) and archive a static library (`.a`/`.lib`) via host `ar` (`llvm-ar rcsD --format=darwin` on non-macOS Apple cross-builds). |
 | `--link-lib <name>` | Repeatable library name (`-l<name>`) forwarded to `--link-exe`/`--link-shared`. |
 | `--link-dir <dir>` | Repeatable library search directory (`-L<dir>`) forwarded to `--link-exe`/`--link-shared`. |
