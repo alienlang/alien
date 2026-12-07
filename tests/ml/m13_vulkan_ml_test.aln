@@ -184,13 +184,15 @@
              (spv-dir (sh/path-join dir "spv")))
          (sh/mkdir-p spv-dir)
          (checked! timer "180" (append (list (str cc)) (strict-flags) (driver-srcs) (list "-o" exe "-ldl" "-lm")))
-         (expect-contains! "SPIR-V dump" (checked! timer "600" (list exe "--dump-spv" spv-dir)) "SPV_DUMPED 11")
+         (expect-contains! "SPIR-V dump" (checked! timer "600" (list exe "--dump-spv" spv-dir)) "SPV_DUMPED 15")
          (spirv-val-all! (str val) spv-dir
            (list "alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32"
              "alien_vk_rope_f32" "alien_vk_gemm_f32" "alien_vk_gemv_f32" "alien_vk_q8_0_gemv"
-             "alien_vk_embed_f32" "alien_vk_q4_g32_gemv" "alien_vk_sdpa_f32")
+             "alien_vk_embed_f32" "alien_vk_q4_g32_gemv" "alien_vk_sdpa_f32"
+             "alien_vk_cast_f32_to_f16" "alien_vk_cast_f16_to_f32" "alien_vk_copy_strided_f32"
+             "alien_vk_q4_g32_gemm")
            timer)
-         (print "[PASS] spirv-val --target-env vulkan1.1: all 11 emitted SPIR-V modules valid")))))
+         (print "[PASS] spirv-val --target-env vulkan1.1: all 15 emitted SPIR-V modules valid")))))
   t)
 
 ;; Entrypoint: static audit, strict native/UBSan builds, cross builds and spirv-val, then the pass marker.

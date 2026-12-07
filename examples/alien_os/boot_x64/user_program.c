@@ -65,7 +65,11 @@ static int check_caps(void) {
 static _Noreturn void demo(uint64_t role) {
     if (role == DEMO_SEND || role == DEMO_SEND_WRITE) {
         if (!check_caps() || !user_pattern((void *)(uintptr_t)USER_MOVE, 4096, USER_TOKEN, 1) ||
+            call(SYS_MOVE_PAGE, 1, USER_STACK, USER_MOVE, 0) != -22 ||
+            call(SYS_MOVE_PAGE, 1, USER_MOVE, USER_STACK, 0) != -22 ||
+            call(SYS_MOVE_PAGE, 0, USER_MOVE, USER_MOVE, 0) != -13 ||
             move() != 0 ||
+            move() != -116 ||
             call(SYS_CAP_SEND, 1, USER_TOKEN, 0, 0) != 0 ||
             call(SYS_CAP_RECV, 0, 0, 0, 0) != (int64_t)USER_TOKEN) exit_user(1);
         /* Both ordinary loads and stores must fault, even with a hot sender TLB entry. */
@@ -117,15 +121,29 @@ static _Noreturn void syscall_pointer_checks(void) {
         {0x100000, 1},                          /* Supervisor-only. */
         {UINT64_C(0x800000000000), 1},          /* Noncanonical. */
         {UINT64_C(0x7ffffffff000), 0x2000},     /* Span crosses the canonical boundary. */
+        {UINT64_C(0xfffffffffffff000), 1},      /* High canonical supervisor address. */
         {UINT64_MAX - 15, 32},                  /* Unsigned span would wrap. */
+        {USER_BASE - 1, 2},                     /* Straddles below user window. */
+        {USER_BASE + 4095, 2},                  /* Straddles end of mapped code page. */
         {USER_PRIVATE, 1},                      /* Mapped in a sibling, not here. */
+        {USER_MOVE, 1},                         /* Unmapped in this process. */
         {USER_TOP - 1, 2},                      /* Begins in a local page, ends outside it. */
+        {USER_STACK, USER_VALUE_BYTES + 1},     /* Exceeds max console write length. */
+    };
+    static const uint64_t bad_fs[] = {
+        USER_BASE,                              /* Read-only RX page lacks WRITE right. */
+        USER_TOP - sizeof(struct kv_request) + 1, /* Valid start, straddles past USER_TOP. */
     };
     static const unsigned fs_ops[] = {SYS_FS_PUT, SYS_FS_GET, SYS_FS_LIST, SYS_FS_DEL};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         if (call(SYS_CONSOLE_WRITE, 0, bad[i].addr, bad[i].len, 0) != -14) exit_user(13);
+        if (bad[i].addr == USER_STACK) continue;
         for (size_t j = 0; j < sizeof(fs_ops) / sizeof(fs_ops[0]); ++j)
             if (call(fs_ops[j], 0, bad[i].addr, 0, 0) != -14) exit_user(14);
+    }
+    for (size_t i = 0; i < sizeof(bad_fs) / sizeof(bad_fs[0]); ++i) {
+        for (size_t j = 0; j < sizeof(fs_ops) / sizeof(fs_ops[0]); ++j)
+            if (call(fs_ops[j], 0, bad_fs[i], 0, 0) != -14) exit_user(15);
     }
     exit_user(0);
 }

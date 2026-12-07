@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T20 Track 3 (WAVE-T18 Section 13.1 follow-up 3): outside a constrained template, `pack-dyn` accepts a
+;; receiver that mentions type variables of an unconstrained generic when the trait and every supertrait resolve
+;; through a blanket impl of its constructor with no element constraint: the pack goes through that impl's one
+;; generic instance. Covers a one- and a two-parameter struct, a nested application and a supertrait slot.
+(trait (Base c) (bid ((x c)) -> i64))
+(trait (Candidate c) :super (Base c) (score ((x c)) -> i64))
+(struct (Box a) (v a))
+(struct (Two a b) (x a) (y b))
+(impl (a) (Base (Box a)) (def bid ((x (Box a))) -> i64 1))
+(impl (a) (Candidate (Box a)) (def score ((x (Box a))) -> i64 2))
+(impl (a b) (Base (Two a b)) (def bid ((x (Two a b))) -> i64 10))
+(impl (a b) (Candidate (Two a b)) (def score ((x (Two a b))) -> i64 20))
+(def (mk a) ((v a)) -> (dyn Candidate) (pack-dyn Candidate (make-Box v)))
+(def (mk2 a b) ((v a) (w b)) -> (list (dyn Candidate))
+  (list (pack-dyn Candidate (make-Two v w)) (pack-dyn Candidate (make-Box (make-Box w)))))
+(def- tot ((xs (list (dyn Candidate))) (acc i64)) -> i64
+  (if (null xs) acc (tot (cdr xs) (+ acc (+ (score (car xs)) (bid (car xs)))))))
+(def main () -> i64 (tot (cons (mk 3) (cons (mk "s") (mk2 "a" 1.5))) 0))

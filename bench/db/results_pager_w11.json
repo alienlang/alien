@@ -1651,5 +1651,939 @@
    "update_vs_best_oss": "win",
    "single_load_under_850ms": true
   }
+ },
+ "wave_12_2": {
+  "title": "Wave 12-2: inline small-row leaves (opt-in inline tables), frame-local gap leaves with an insert cursor, bulk-logged appends, sorted-batch fast path, sequential append splits, opt-in pager_schema_jsonb",
+  "methodology": {
+   "statistic": "median of 5 runs per arm; the 1M pager rounds alternate the order of the before, after and OSS processes (odd rounds before first, even rounds OSS first); the 10M rounds run before, after, OSS in a fixed order",
+   "host": "x86-64 Linux VM (192 vCPU, shared, load average 25 to 50 during the runs), btrfs /tmp, page cache warm",
+   "alien_build": "build/alien -O2 --strict-types --lib-dir lib (bench_10m_pager.aln), build/alien -O2 --lib-dir lib (bench_pager_alndb.aln)",
+   "oss_build": "g++ -O3 -std=c++17 (bench/db/bench_pager_oss.cpp, bench/db/bench_10m_oss.cpp) against RocksDB 9.7.3, LMDB 0.9.33 and the system libsqlite3",
+   "before": "the branch base tree built with the same flags (Wave 11-2 code: heap.dat rows, entry-insert leaves)",
+   "after": "this tree; schema_10m main = heap.dat layout in the 16 MiB pool (pairs with RocksDB), mmap = inline table with pager.db and heap.dat mapped (pairs with LMDB), heapmmap = heap.dat layout mapped",
+   "ground_truth": "every 10M run compares all four read checksums with their closed forms (truth_ok_runs); OSS checksums are identical"
+  },
+  "pager_1m": {
+   "bench": "bench/db/bench_pager_alndb.aln vs bench/db/bench_pager_oss.cpp (1M scattered keys, 16 MiB pool)",
+   "before": {
+    "single_load1M": {
+     "median": 955.76,
+     "runs": [
+      820.68,
+      862.99,
+      1125.91,
+      955.76,
+      976.03
+     ]
+    },
+    "single_get1M": {
+     "median": 445.14,
+     "runs": [
+      435.34,
+      419.99,
+      475.94,
+      503.33,
+      445.14
+     ]
+    },
+    "single_scan10kx100": {
+     "median": 10.85,
+     "runs": [
+      10.96,
+      10.46,
+      10.85,
+      13.33,
+      10.37
+     ]
+    },
+    "single_update200k": {
+     "median": 132.6,
+     "runs": [
+      148.44,
+      132.6,
+      128.6,
+      167.22,
+      131.59
+     ]
+    },
+    "batch_load1M": {
+     "median": 795.35,
+     "runs": [
+      795.35,
+      749.42,
+      819.07,
+      838.44,
+      753.39
+     ]
+    },
+    "batch_get1M": {
+     "median": 457.79,
+     "runs": [
+      474.53,
+      457.79,
+      416.21,
+      490.64,
+      407.13
+     ]
+    },
+    "batch_scan10kx100": {
+     "median": 13.48,
+     "runs": [
+      13.48,
+      13.74,
+      11.26,
+      17.5,
+      10.14
+     ]
+    },
+    "batch_update200k": {
+     "median": 141.48,
+     "runs": [
+      141.48,
+      165.1,
+      127.14,
+      158.54,
+      118.4
+     ]
+    },
+    "mmap_load1M": {
+     "median": 813.52,
+     "runs": [
+      805.66,
+      830.49,
+      750.55,
+      813.52,
+      828.58
+     ]
+    },
+    "mmap_get1M": {
+     "median": 370.57,
+     "runs": [
+      380.93,
+      336.68,
+      355.69,
+      375.79,
+      370.57
+     ]
+    },
+    "mmap_scan10kx100": {
+     "median": 9.53,
+     "runs": [
+      9.53,
+      8.61,
+      9.3,
+      9.73,
+      10.16
+     ]
+    },
+    "mmap_update200k": {
+     "median": 151.36,
+     "runs": [
+      151.36,
+      137.87,
+      150.37,
+      151.79,
+      166.19
+     ]
+    }
+   },
+   "after": {
+    "single_load1M": {
+     "median": 991.25,
+     "runs": [
+      901.33,
+      1033.1,
+      1082.81,
+      864.01,
+      991.25
+     ]
+    },
+    "single_get1M": {
+     "median": 444.99,
+     "runs": [
+      424.08,
+      449.65,
+      454.07,
+      430.87,
+      444.99
+     ]
+    },
+    "single_scan10kx100": {
+     "median": 11.46,
+     "runs": [
+      10.52,
+      10.47,
+      12.95,
+      11.46,
+      11.8
+     ]
+    },
+    "single_update200k": {
+     "median": 136.13,
+     "runs": [
+      131.75,
+      124.94,
+      136.13,
+      141.43,
+      143.65
+     ]
+    },
+    "batch_load1M": {
+     "median": 800.09,
+     "runs": [
+      800.09,
+      801.51,
+      761.67,
+      756.13,
+      808.02
+     ]
+    },
+    "batch_get1M": {
+     "median": 428.33,
+     "runs": [
+      432.26,
+      505.78,
+      428.33,
+      426.79,
+      373.17
+     ]
+    },
+    "batch_scan10kx100": {
+     "median": 10.4,
+     "runs": [
+      11.39,
+      13.09,
+      10.09,
+      10.4,
+      9.44
+     ]
+    },
+    "batch_update200k": {
+     "median": 127.27,
+     "runs": [
+      127.27,
+      145.95,
+      119.21,
+      136.04,
+      113.19
+     ]
+    },
+    "mmap_load1M": {
+     "median": 748.02,
+     "runs": [
+      815.98,
+      800.99,
+      724.52,
+      748.02,
+      741.01
+     ]
+    },
+    "mmap_get1M": {
+     "median": 375.45,
+     "runs": [
+      376.71,
+      335.78,
+      375.45,
+      407.18,
+      346.99
+     ]
+    },
+    "mmap_scan10kx100": {
+     "median": 9.58,
+     "runs": [
+      9.06,
+      9.01,
+      15.1,
+      12.22,
+      9.58
+     ]
+    },
+    "mmap_update200k": {
+     "median": 158.77,
+     "runs": [
+      158.77,
+      139.62,
+      169.05,
+      197.59,
+      148.54
+     ]
+    }
+   },
+   "oss": {
+    "sqlite3_load1M": {
+     "median": 1946.89,
+     "runs": [
+      2155.12,
+      1946.89,
+      1619.2,
+      1840.82,
+      2078.87
+     ]
+    },
+    "sqlite3_get1M": {
+     "median": 1435.02,
+     "runs": [
+      1700.13,
+      1432.36,
+      1302.98,
+      1435.02,
+      1602.05
+     ]
+    },
+    "sqlite3_scan10kx100": {
+     "median": 88.08,
+     "runs": [
+      121.01,
+      81.91,
+      78.12,
+      88.08,
+      89.08
+     ]
+    },
+    "sqlite3_update200k": {
+     "median": 1062.83,
+     "runs": [
+      1093.92,
+      1047.37,
+      1060.72,
+      1062.83,
+      1179.58
+     ]
+    },
+    "lmdb_load1M": {
+     "median": 1611.02,
+     "runs": [
+      1543.66,
+      1657.04,
+      1489.57,
+      1611.02,
+      1809.24
+     ]
+    },
+    "lmdb_get1M": {
+     "median": 699.12,
+     "runs": [
+      556.78,
+      699.12,
+      545.25,
+      813.08,
+      766.87
+     ]
+    },
+    "lmdb_scan10kx100": {
+     "median": 23.2,
+     "runs": [
+      19.08,
+      23.2,
+      18.39,
+      26.29,
+      25.82
+     ]
+    },
+    "lmdb_update200k": {
+     "median": 536.92,
+     "runs": [
+      569.53,
+      526.72,
+      507.65,
+      565.39,
+      536.92
+     ]
+    },
+    "rocksdb_load1M": {
+     "median": 807.86,
+     "runs": [
+      807.86,
+      854.28,
+      641.6,
+      762.54,
+      878.53
+     ]
+    },
+    "rocksdb_get1M": {
+     "median": 3346.05,
+     "runs": [
+      3346.05,
+      4159.35,
+      2698.63,
+      3075.02,
+      3750.62
+     ]
+    },
+    "rocksdb_scan10kx100": {
+     "median": 177.84,
+     "runs": [
+      177.84,
+      186.72,
+      150.29,
+      153.02,
+      184.59
+     ]
+    },
+    "rocksdb_update200k": {
+     "median": 164.83,
+     "runs": [
+      164.83,
+      194.16,
+      149.03,
+      150.17,
+      214.36
+     ]
+    }
+   }
+  },
+  "schema_10m": {
+   "bench": "bench/db/bench_10m_pager.aln vs bench/db/bench_10m_oss.cpp (10M rows, 16 MiB pool)",
+   "before_pool_covering": {
+    "load": {
+     "median": 6079.75,
+     "runs": [
+      6079.15,
+      6177.58,
+      6244.15,
+      6079.75,
+      6072.11
+     ]
+    },
+    "ckpt": {
+     "median": 206.45,
+     "runs": [
+      206.45,
+      167.0,
+      211.08,
+      210.46,
+      203.08
+     ]
+    },
+    "get1M": {
+     "median": 3719.71,
+     "runs": [
+      3753.87,
+      3719.71,
+      3754.02,
+      3513.77,
+      3648.97
+     ]
+    },
+    "idxeq100k": {
+     "median": 303.04,
+     "runs": [
+      308.21,
+      303.04,
+      344.93,
+      292.27,
+      292.84
+     ]
+    },
+    "idxrng10kx25": {
+     "median": 46.08,
+     "runs": [
+      46.64,
+      45.76,
+      47.93,
+      44.57,
+      46.08
+     ]
+    },
+    "scan10kx100": {
+     "median": 42.44,
+     "runs": [
+      42.44,
+      41.75,
+      43.97,
+      40.97,
+      42.94
+     ]
+    },
+    "VmHWM": {
+     "median": 165.0,
+     "runs": [
+      165.0,
+      165.0,
+      165.0,
+      165.0,
+      165.0
+     ]
+    },
+    "truth_ok_runs": 5,
+    "runs": 5
+   },
+   "after_pool_covering_heap_layout": {
+    "load": {
+     "median": 4131.61,
+     "runs": [
+      4244.06,
+      4131.61,
+      4061.51,
+      4242.66,
+      4081.37
+     ]
+    },
+    "ckpt": {
+     "median": 186.53,
+     "runs": [
+      186.53,
+      41.4,
+      181.9,
+      191.13,
+      189.16
+     ]
+    },
+    "get1M": {
+     "median": 3916.68,
+     "runs": [
+      3941.19,
+      3916.68,
+      3658.46,
+      3529.71,
+      3995.08
+     ]
+    },
+    "idxeq100k": {
+     "median": 320.21,
+     "runs": [
+      320.21,
+      332.49,
+      319.97,
+      299.48,
+      348.94
+     ]
+    },
+    "idxrng10kx25": {
+     "median": 49.25,
+     "runs": [
+      50.15,
+      49.25,
+      48.24,
+      45.49,
+      51.99
+     ]
+    },
+    "scan10kx100": {
+     "median": 45.95,
+     "runs": [
+      47.25,
+      44.49,
+      45.95,
+      41.59,
+      56.13
+     ]
+    },
+    "VmHWM": {
+     "median": 171.0,
+     "runs": [
+      174.0,
+      174.0,
+      171.0,
+      171.0,
+      171.0
+     ]
+    },
+    "truth_ok_runs": 5,
+    "runs": 5
+   },
+   "before_mmap_covering_heap_layout": {
+    "load": {
+     "median": 6292.61,
+     "runs": [
+      6135.14,
+      6912.05,
+      6292.61,
+      6021.11,
+      6545.03
+     ]
+    },
+    "ckpt": {
+     "median": 212.86,
+     "runs": [
+      227.55,
+      220.8,
+      95.04,
+      203.38,
+      212.86
+     ]
+    },
+    "get1M": {
+     "median": 1245.01,
+     "runs": [
+      1200.45,
+      1350.75,
+      1245.01,
+      1131.48,
+      1344.59
+     ]
+    },
+    "idxeq100k": {
+     "median": 114.2,
+     "runs": [
+      108.9,
+      116.96,
+      114.2,
+      100.61,
+      121.06
+     ]
+    },
+    "idxrng10kx25": {
+     "median": 21.71,
+     "runs": [
+      21.71,
+      23.68,
+      20.94,
+      20.02,
+      21.89
+     ]
+    },
+    "scan10kx100": {
+     "median": 19.17,
+     "runs": [
+      18.75,
+      20.54,
+      21.11,
+      18.22,
+      19.17
+     ]
+    },
+    "VmHWM": {
+     "median": 902.0,
+     "runs": [
+      903.0,
+      902.0,
+      901.0,
+      902.0,
+      902.0
+     ]
+    },
+    "truth_ok_runs": 5,
+    "runs": 5
+   },
+   "after_mmap_covering_inline": {
+    "load": {
+     "median": 5839.02,
+     "runs": [
+      5750.67,
+      5839.02,
+      6149.67,
+      5442.74,
+      6183.38
+     ]
+    },
+    "ckpt": {
+     "median": 54.15,
+     "runs": [
+      51.48,
+      54.15,
+      60.52,
+      46.58,
+      57.37
+     ]
+    },
+    "get1M": {
+     "median": 1111.42,
+     "runs": [
+      1111.42,
+      1087.32,
+      1108.99,
+      1117.25,
+      1331.82
+     ]
+    },
+    "idxeq100k": {
+     "median": 106.44,
+     "runs": [
+      106.44,
+      102.24,
+      110.13,
+      95.36,
+      138.23
+     ]
+    },
+    "idxrng10kx25": {
+     "median": 20.45,
+     "runs": [
+      20.45,
+      20.14,
+      20.97,
+      19.17,
+      24.31
+     ]
+    },
+    "scan10kx100": {
+     "median": 27.41,
+     "runs": [
+      26.72,
+      27.41,
+      28.28,
+      25.8,
+      28.49
+     ]
+    },
+    "VmHWM": {
+     "median": 626.0,
+     "runs": [
+      625.0,
+      624.0,
+      626.0,
+      628.0,
+      626.0
+     ]
+    },
+    "truth_ok_runs": 5,
+    "runs": 5
+   },
+   "after_mmap_covering_heap_layout": {
+    "load": {
+     "median": 4436.85,
+     "runs": [
+      4436.85,
+      3952.37,
+      4444.32,
+      4039.06,
+      4816.04
+     ]
+    },
+    "ckpt": {
+     "median": 180.91,
+     "runs": [
+      132.41,
+      180.91,
+      189.1,
+      74.83,
+      215.26
+     ]
+    },
+    "get1M": {
+     "median": 1232.16,
+     "runs": [
+      1232.16,
+      1250.07,
+      1231.59,
+      1205.13,
+      1390.14
+     ]
+    },
+    "idxeq100k": {
+     "median": 104.91,
+     "runs": [
+      108.77,
+      104.91,
+      94.87,
+      102.41,
+      116.82
+     ]
+    },
+    "idxrng10kx25": {
+     "median": 20.59,
+     "runs": [
+      25.52,
+      20.59,
+      19.09,
+      20.06,
+      34.44
+     ]
+    },
+    "scan10kx100": {
+     "median": 18.31,
+     "runs": [
+      20.61,
+      18.31,
+      17.82,
+      18.03,
+      25.06
+     ]
+    },
+    "VmHWM": {
+     "median": 906.0,
+     "runs": [
+      905.0,
+      908.0,
+      906.0,
+      906.0,
+      903.0
+     ]
+    },
+    "truth_ok_runs": 5,
+    "runs": 5
+   },
+   "rocksdb": {
+    "load": {
+     "median": 10322.91,
+     "runs": [
+      10283.42,
+      10692.2,
+      10408.02,
+      10138.49,
+      10322.91
+     ]
+    },
+    "ckpt": {
+     "median": 46.51,
+     "runs": [
+      46.51,
+      45.09,
+      44.99,
+      53.09,
+      50.07
+     ]
+    },
+    "get1M": {
+     "median": 5796.1,
+     "runs": [
+      6242.9,
+      6254.04,
+      5796.1,
+      4986.45,
+      4840.21
+     ]
+    },
+    "idxeq100k": {
+     "median": 502.66,
+     "runs": [
+      1099.01,
+      869.04,
+      502.66,
+      458.49,
+      500.32
+     ]
+    },
+    "idxrng10kx25": {
+     "median": 139.81,
+     "runs": [
+      138.24,
+      159.72,
+      139.81,
+      132.5,
+      146.39
+     ]
+    },
+    "scan10kx100": {
+     "median": 155.23,
+     "runs": [
+      155.23,
+      178.34,
+      163.88,
+      148.1,
+      133.23
+     ]
+    },
+    "VmHWM": {
+     "median": 48.0,
+     "runs": [
+      50.0,
+      51.0,
+      48.0,
+      47.0,
+      48.0
+     ]
+    }
+   },
+   "lmdb": {
+    "load": {
+     "median": 2665.71,
+     "runs": [
+      2921.72,
+      2583.78,
+      2665.71,
+      2512.48,
+      3261.7
+     ]
+    },
+    "ckpt": {
+     "median": 240.57,
+     "runs": [
+      191.26,
+      241.21,
+      240.57,
+      229.47,
+      275.15
+     ]
+    },
+    "get1M": {
+     "median": 1125.77,
+     "runs": [
+      1256.01,
+      1125.77,
+      1112.34,
+      1118.65,
+      1351.39
+     ]
+    },
+    "idxeq100k": {
+     "median": 140.43,
+     "runs": [
+      145.41,
+      137.76,
+      136.4,
+      140.43,
+      164.22
+     ]
+    },
+    "idxrng10kx25": {
+     "median": 26.67,
+     "runs": [
+      28.33,
+      26.21,
+      26.03,
+      26.67,
+      37.33
+     ]
+    },
+    "scan10kx100": {
+     "median": 29.73,
+     "runs": [
+      31.64,
+      28.18,
+      29.22,
+      29.73,
+      41.17
+     ]
+    },
+    "VmHWM": {
+     "median": 647.0,
+     "runs": [
+      647.0,
+      647.0,
+      647.0,
+      647.0,
+      647.0
+     ]
+    }
+   }
+  },
+  "clustered_single_put_1m": {
+   "bench": "200,000 sequential preload keys, then 1,000,000 single pager-put calls from 64 interleaved ascending streams landing inside existing leaves (4,096-frame pool); perf stat user-mode counters, 5 runs",
+   "before": {
+    "instructions_G": 7.39,
+    "cycles_G_median": 1.48
+   },
+   "after": {
+    "instructions_G": 6.68,
+    "cycles_G_median": 1.29
+   }
+  },
+  "verdicts": {
+   "schema_10m_pool_vs_rocksdb": {
+    "load": "win",
+    "get1M": "win",
+    "idxeq100k": "win",
+    "idxrng10kx25": "win",
+    "scan10kx100": "win"
+   },
+   "schema_10m_mmap_inline_vs_lmdb": {
+    "load": "loss",
+    "get1M": "win",
+    "idxeq100k": "win",
+    "idxrng10kx25": "win",
+    "scan10kx100": "win"
+   },
+   "schema_10m_mmap_get1M_under_950ms": false,
+   "pager_1m": {
+    "single_load_vs_rocksdb": "loss",
+    "single_load_under_760ms": false,
+    "batch_load_vs_best_oss": "win",
+    "batch_get_vs_best_oss": "win",
+    "batch_scan_vs_best_oss": "win",
+    "batch_update_vs_best_oss": "win"
+   }
+  }
  }
 }

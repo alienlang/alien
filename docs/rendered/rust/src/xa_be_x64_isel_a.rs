@@ -654,6 +654,11 @@ pub fn xa_be_x64_emit_alu_gpr(rr_op: Val, ri_op: Val, dst_xloc: Val, op_a0: Val,
             let __th_1 = st1;
             let __th_2 = xa_be_x64_emit(vec![rr_op, dg, (if (ag >= 0) { ag } else { 11 })], __th_1);
             xa_be_x64_wrap_reg_width(dg, dty, true, __th_2)
+        } else if (al_truthy(&(comm_p)) && (ag >= 0) && (bg < 0) && (!(ag == dg))) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_gpr(op_b, dg, loc_map, vmap, fr, None, data_map, __th_1);
+            let __th_3 = xa_be_x64_emit(vec![rr_op, dg, ag], __th_2);
+            xa_be_x64_wrap_reg_width(dg, dty, true, __th_3)
         } else if ((bg == dg) && (!(a_xloc == b_xloc))) {
             let __th_1 = st;
             let __th_2 = xa_be_x64_emit(vec![1, 11, bg], __th_1);
@@ -1179,6 +1184,10 @@ pub fn xa_be_x64_emit_addr_add(addr_reg: Val, op_base: Val, op_off: Val, loc_map
             let __th_1 = st;
             let __th_2 = xa_be_x64_load_op_gpr(op_base, addr_reg, loc_map, vmap, fr, None, data_map, __th_1);
             xa_be_x64_emit(vec![23, addr_reg, og], __th_2)
+        } else if (al_truthy(&(b_var_p)) && (bg >= 0) && (!(bg == addr_reg))) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_gpr(op_off, addr_reg, loc_map, vmap, fr, None, data_map, __th_1);
+            xa_be_x64_emit(vec![23, addr_reg, bg], __th_2)
         } else {
             let t0 = xa_be_x64_pick_gpr_temp((if (bg >= 0) { vec![addr_reg, bg] } else { vec![addr_reg] }));
             let tmp2 = xa_be_x64_fr_tmp2(fr);

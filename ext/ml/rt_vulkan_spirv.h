@@ -34,6 +34,12 @@
  *                Q/O [B, H, Sq, D], K/V [B, H_kv, Sk_cap, D] (first Sk rows live), head h reads kv
  *                head h / gqa; bottom-right causal mask (query i sees keys [0, i + Sk - Sq + 1));
  *                no visible key -> 0, a NaN / +Inf score or only -Inf scores -> NaN (Metal parity)
+ *  11 cast_f16 : x (f32), y (u32 packed 2xf16) / {n}   IEEE-754 binary16 RNE via PackHalf2x16
+ *  12 cast_f32 : x (u32 packed 2xf16), y (f32) / {n}   exact IEEE-754 binary16 -> f32 via UnpackHalf2x16
+ *  13 copy3d   : src, dst / {n0, n1, n2, src_off, src_s0, src_s1, dst_off, dst_s0, dst_s1}
+ *                3D strided f32 copy (KV-cache append / head permute, exact rt_metal_copy_strided_f32 parity)
+ *  14 q4_gemm  : A, W(u32 words), scales, C / {M, N, K, group_size}
+ *                C[m, n] = sum_g scales[n, g] * sum_{k in g} A[m, k] * (nib(W[n, k/2]) - 8)
  * ------------------------------------------------------------------------- */
 
 #include <stdarg.h>
@@ -49,7 +55,7 @@
 #define RT_SPV_WG      64u
 #define RT_SPV_TILE    16u
 #define RT_SPV_MAX_ELEMS 0x7FFFFFFFu
-#define RT_SPV_KERNEL_COUNT 11
+#define RT_SPV_KERNEL_COUNT 15
 #define RT_SPV_MAX_PC_WORDS 10u /* largest push constant block (sdpa) */
 
 /* SPIR-V opcodes used by the emitter, verifier and reference interpreter. */
@@ -63,7 +69,8 @@ enum {
     SpvOpConstantTrue = 41, SpvOpConstantFalse = 42, SpvOpConstant = 43,
     SpvOpFunction = 54, SpvOpFunctionParameter = 55, SpvOpFunctionEnd = 56,
     SpvOpVariable = 59, SpvOpLoad = 61, SpvOpStore = 62, SpvOpAccessChain = 65,
-    SpvOpDecorate = 71, SpvOpMemberDecorate = 72, SpvOpCompositeExtract = 81,
+    SpvOpDecorate = 71, SpvOpMemberDecorate = 72,
+    SpvOpCompositeConstruct = 80, SpvOpCompositeExtract = 81,
     SpvOpConvertSToF = 111, SpvOpConvertUToF = 112,
     SpvOpFNegate = 127, SpvOpIAdd = 128, SpvOpFAdd = 129, SpvOpISub = 130,
     SpvOpFSub = 131, SpvOpIMul = 132, SpvOpFMul = 133, SpvOpUDiv = 134,
@@ -73,7 +80,7 @@ enum {
     SpvOpUGreaterThanEqual = 174, SpvOpULessThan = 176,
     SpvOpFOrdEqual = 180, SpvOpFOrdLessThan = 184, SpvOpFOrdGreaterThan = 186,
     SpvOpShiftRightLogical = 194, SpvOpShiftRightArithmetic = 195,
-    SpvOpShiftLeftLogical = 196, SpvOpBitwiseAnd = 199,
+    SpvOpShiftLeftLogical = 196, SpvOpBitwiseOr = 197, SpvOpBitwiseAnd = 199,
     SpvOpControlBarrier = 224, SpvOpLoopMerge = 246, SpvOpSelectionMerge = 247,
     SpvOpLabel = 248, SpvOpBranch = 249, SpvOpBranchConditional = 250,
     SpvOpReturn = 253, SpvOpUnreachable = 255
@@ -90,13 +97,16 @@ enum {
     SpvExecModelGLCompute = 5, SpvExecModeLocalSize = 17,
     SpvScopeWorkgroup = 2, SpvSemAcqRelWorkgroup = 0x108,
     SpvGlslFAbs = 4, SpvGlslExp = 27, SpvGlslSqrt = 31, SpvGlslInverseSqrt = 32,
-    SpvGlslFMax = 40, SpvGlslFma = 50
+    SpvGlslFMax = 40, SpvGlslFma = 50,
+    SpvGlslPackHalf2x16 = 58, SpvGlslUnpackHalf2x16 = 62
 };
 
 enum {
     RT_SPV_K_ADD = 0, RT_SPV_K_SWIGLU = 1, RT_SPV_K_RMSNORM = 2, RT_SPV_K_SOFTMAX = 3,
     RT_SPV_K_ROPE = 4, RT_SPV_K_GEMM = 5, RT_SPV_K_GEMV = 6, RT_SPV_K_Q8_0_GEMV = 7,
-    RT_SPV_K_EMBED = 8, RT_SPV_K_Q4_G32_GEMV = 9, RT_SPV_K_SDPA = 10
+    RT_SPV_K_EMBED = 8, RT_SPV_K_Q4_G32_GEMV = 9, RT_SPV_K_SDPA = 10,
+    RT_SPV_K_CAST_F32_F16 = 11, RT_SPV_K_CAST_F16_F32 = 12,
+    RT_SPV_K_COPY_STRIDED = 13, RT_SPV_K_Q4_G32_GEMM = 14
 };
 
 typedef struct {
@@ -110,17 +120,21 @@ typedef struct {
 
 static inline const RtSpvKernelInfo *rt_spv_kernel_info(int k) {
     static const RtSpvKernelInfo tab[RT_SPV_KERNEL_COUNT] = {
-        { "alien_vk_add_f32",     3, UINT32_MAX, 1, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_swiglu_f32",  3, UINT32_MAX, 1, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_rmsnorm_f32", 3, UINT32_MAX, 4, 4u, RT_SPV_WG, 1 },
-        { "alien_vk_softmax_f32", 2, UINT32_MAX, 2, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_rope_f32",    4, UINT32_MAX, 4, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_gemm_f32",    3, UINT32_MAX, 5, 0u, RT_SPV_TILE, RT_SPV_TILE },
-        { "alien_vk_gemv_f32",    3, UINT32_MAX, 3, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_q8_0_gemv",   4, 1u,         2, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_embed_f32",   3, 1u,         4, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_q4_g32_gemv", 4, 1u,         3, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_sdpa_f32",    4, UINT32_MAX, 10, 0x100u, RT_SPV_WG, 1 }
+        { "alien_vk_add_f32",          3, UINT32_MAX, 1, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_swiglu_f32",       3, UINT32_MAX, 1, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_rmsnorm_f32",      3, UINT32_MAX, 4, 4u, RT_SPV_WG, 1 },
+        { "alien_vk_softmax_f32",      2, UINT32_MAX, 2, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_rope_f32",         4, UINT32_MAX, 4, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_gemm_f32",         3, UINT32_MAX, 5, 0u, RT_SPV_TILE, RT_SPV_TILE },
+        { "alien_vk_gemv_f32",         3, UINT32_MAX, 3, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_q8_0_gemv",        4, 1u,         2, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_embed_f32",        3, 1u,         4, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_q4_g32_gemv",      4, 1u,         3, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_sdpa_f32",         4, UINT32_MAX, 10, 0x100u, RT_SPV_WG, 1 },
+        { "alien_vk_cast_f32_to_f16",  2, 1u,         1, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_cast_f16_to_f32",  2, 0u,         1, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_copy_strided_f32", 2, UINT32_MAX, 9, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_q4_g32_gemm",      4, 1u,         4, 0u, RT_SPV_WG, 1 }
     };
     if (k < 0 || k >= RT_SPV_KERNEL_COUNT) return NULL;
     return &tab[k];
@@ -145,7 +159,7 @@ typedef struct {
     RtSpvSec sec[RT_SPV_SEC_COUNT];
     uint32_t next_id;
     bool oom;
-    uint32_t t_void, t_bool, t_u32, t_f32, t_v3u32, t_fn;
+    uint32_t t_void, t_bool, t_u32, t_f32, t_v3u32, t_v2f32, t_fn;
     uint32_t glsl, fn_id;
     uint32_t ptr_key[32], ptr_id[32], n_ptr;
     uint32_t c_type[128], c_bits[128], c_id[128], n_const;
@@ -941,6 +955,20 @@ static inline uint32_t rt_spv_ldu(RtSpvB *b, uint32_t var, uint32_t idx) {
     return rt_spv_ld(b, b->t_u32, rt_spv_sb_ptr(b, var, b->t_u32, idx));
 }
 
+/* Stores u32 word `val` into storage buffer variable `var` at `idx`. */
+static inline void rt_spv_stu(RtSpvB *b, uint32_t var, uint32_t idx, uint32_t val) {
+    rt_spv_st(b, rt_spv_sb_ptr(b, var, b->t_u32, idx), val);
+}
+
+/* Lazily declares vec2<f32> (only emitted for FP16 pack/unpack kernels). */
+static inline uint32_t rt_spv_v2f32(RtSpvB *b) {
+    if (b->t_v2f32 == 0u) {
+        b->t_v2f32 = rt_spv_id(b);
+        rt_spv_ins(b, RT_SPV_SEC_GLOBAL, SpvOpTypeVector, 3, b->t_v2f32, b->t_f32, 2u);
+    }
+    return b->t_v2f32;
+}
+
 /* embed: grid-stride over T * D outputs; the id (lo word, plus hi word for i64) is range-checked
  * in the shader too, so an out-of-range id takes the zero-row branch and never indexes the table. */
 static inline void rt_spv_body_embed(RtSpvB *b) {
@@ -1159,6 +1187,136 @@ static inline void rt_spv_body_sdpa(RtSpvB *b) {
     rt_spv_for_end(b, &R);
 }
 
+/* cast_f32_to_f16: pairs (2p, 2p+1) packed via GLSL.std.450 PackHalf2x16 into u32 words.
+ * Odd n preserves the upper 16 bits of the final u32 word without racing any other invocation. */
+static inline void rt_spv_body_cast_f32_f16(RtSpvB *b) {
+    uint32_t vx = rt_spv_ssbo(b, 0, 0), vy = rt_spv_ssbo(b, 1, 1);
+    uint32_t u = b->t_u32, f = b->t_f32, bo = b->t_bool;
+    uint32_t v2f = rt_spv_v2f32(b);
+    rt_spv_push_block(b, 1u, 0u);
+    rt_spv_fn_begin(b);
+    uint32_t n = rt_spv_pc(b, 0);
+    uint32_t npairs = rt_spv_op2(b, SpvOpShiftRightLogical, u, rt_spv_op2(b, SpvOpIAdd, u, n, rt_spv_cu(b, 1u)),
+                                 rt_spv_cu(b, 1u));
+    uint32_t f1_v = rt_spv_local(b, f);
+    RtSpvFor L;
+    uint32_t p = rt_spv_grid_loop(b, &L, npairs);
+    uint32_t i0 = rt_spv_op2(b, SpvOpShiftLeftLogical, u, p, rt_spv_cu(b, 1u));
+    uint32_t i1 = rt_spv_op2(b, SpvOpIAdd, u, i0, rt_spv_cu(b, 1u));
+    uint32_t has1 = rt_spv_op2(b, SpvOpULessThan, bo, i1, n);
+    uint32_t f0 = rt_spv_ldf(b, vx, i0);
+    rt_spv_st(b, f1_v, rt_spv_cf(b, 0.0f));
+    RtSpvIf H;
+    rt_spv_if(b, &H, has1, false);
+    rt_spv_st(b, f1_v, rt_spv_ldf(b, vx, i1));
+    rt_spv_endif(b, &H);
+    uint32_t vec = rt_spv_id(b);
+    rt_spv_ins(b, RT_SPV_SEC_FBODY, SpvOpCompositeConstruct, 4, v2f, vec, f0, rt_spv_ld(b, f, f1_v));
+    uint32_t packed = rt_spv_id(b);
+    rt_spv_ins(b, RT_SPV_SEC_FBODY, SpvOpExtInst, 5, u, packed, b->glsl, (uint32_t)SpvGlslPackHalf2x16, vec);
+    RtSpvIf W;
+    rt_spv_if(b, &W, has1, true);
+    rt_spv_stu(b, vy, p, packed);
+    rt_spv_else(b, &W);
+    uint32_t old_w = rt_spv_ldu(b, vy, p);
+    uint32_t hi = rt_spv_op2(b, SpvOpBitwiseAnd, u, old_w, rt_spv_cu(b, 0xFFFF0000u));
+    uint32_t lo = rt_spv_op2(b, SpvOpBitwiseAnd, u, packed, rt_spv_cu(b, 0x0000FFFFu));
+    rt_spv_stu(b, vy, p, rt_spv_op2(b, SpvOpBitwiseOr, u, hi, lo));
+    rt_spv_endif(b, &W);
+    rt_spv_for_end(b, &L);
+}
+
+/* cast_f16_to_f32: unpacks u32 words (2xf16) via GLSL.std.450 UnpackHalf2x16; guards odd trailing lane. */
+static inline void rt_spv_body_cast_f16_f32(RtSpvB *b) {
+    uint32_t vx = rt_spv_ssbo(b, 0, 1), vy = rt_spv_ssbo(b, 1, 0);
+    uint32_t u = b->t_u32, f = b->t_f32, bo = b->t_bool;
+    uint32_t v2f = rt_spv_v2f32(b);
+    rt_spv_push_block(b, 1u, 0u);
+    rt_spv_fn_begin(b);
+    uint32_t n = rt_spv_pc(b, 0);
+    uint32_t npairs = rt_spv_op2(b, SpvOpShiftRightLogical, u, rt_spv_op2(b, SpvOpIAdd, u, n, rt_spv_cu(b, 1u)),
+                                 rt_spv_cu(b, 1u));
+    RtSpvFor L;
+    uint32_t p = rt_spv_grid_loop(b, &L, npairs);
+    uint32_t w = rt_spv_ldu(b, vx, p);
+    uint32_t vec = rt_spv_id(b);
+    rt_spv_ins(b, RT_SPV_SEC_FBODY, SpvOpExtInst, 5, v2f, vec, b->glsl, (uint32_t)SpvGlslUnpackHalf2x16, w);
+    uint32_t f0 = rt_spv_id(b);
+    rt_spv_ins(b, RT_SPV_SEC_FBODY, SpvOpCompositeExtract, 4, f, f0, vec, 0u);
+    uint32_t f1 = rt_spv_id(b);
+    rt_spv_ins(b, RT_SPV_SEC_FBODY, SpvOpCompositeExtract, 4, f, f1, vec, 1u);
+    uint32_t i0 = rt_spv_op2(b, SpvOpShiftLeftLogical, u, p, rt_spv_cu(b, 1u));
+    uint32_t i1 = rt_spv_op2(b, SpvOpIAdd, u, i0, rt_spv_cu(b, 1u));
+    rt_spv_stf(b, vy, i0, f0);
+    RtSpvIf H;
+    rt_spv_if(b, &H, rt_spv_op2(b, SpvOpULessThan, bo, i1, n), false);
+    rt_spv_stf(b, vy, i1, f1);
+    rt_spv_endif(b, &H);
+    rt_spv_for_end(b, &L);
+}
+
+/* copy_strided_f32: 3D strided f32 copy matching rt_metal_copy_strided_f32 (KV-cache append / permute). */
+static inline void rt_spv_body_copy_strided(RtSpvB *b) {
+    uint32_t vsrc = rt_spv_ssbo(b, 0, 0), vdst = rt_spv_ssbo(b, 1, 0);
+    uint32_t u = b->t_u32;
+    rt_spv_push_block(b, 9u, 0u);
+    rt_spv_fn_begin(b);
+    uint32_t n0 = rt_spv_pc(b, 0), n1 = rt_spv_pc(b, 1), n2 = rt_spv_pc(b, 2);
+    uint32_t soff = rt_spv_pc(b, 3), ss0 = rt_spv_pc(b, 4), ss1 = rt_spv_pc(b, 5);
+    uint32_t doff = rt_spv_pc(b, 6), ds0 = rt_spv_pc(b, 7), ds1 = rt_spv_pc(b, 8);
+    uint32_t n12 = rt_spv_op2(b, SpvOpIMul, u, n1, n2);
+    uint32_t total = rt_spv_op2(b, SpvOpIMul, u, n0, n12);
+    RtSpvFor L;
+    uint32_t idx = rt_spv_grid_loop(b, &L, total);
+    uint32_t i0 = rt_spv_op2(b, SpvOpUDiv, u, idx, n12);
+    uint32_t rem = rt_spv_op2(b, SpvOpISub, u, idx, rt_spv_op2(b, SpvOpIMul, u, i0, n12));
+    uint32_t i1 = rt_spv_op2(b, SpvOpUDiv, u, rem, n2);
+    uint32_t i2 = rt_spv_op2(b, SpvOpISub, u, rem, rt_spv_op2(b, SpvOpIMul, u, i1, n2));
+    uint32_t si = rt_spv_op2(b, SpvOpIAdd, u,
+                             rt_spv_op2(b, SpvOpIAdd, u, soff, rt_spv_op2(b, SpvOpIMul, u, i0, ss0)),
+                             rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, i1, ss1), i2));
+    uint32_t di = rt_spv_op2(b, SpvOpIAdd, u,
+                             rt_spv_op2(b, SpvOpIAdd, u, doff, rt_spv_op2(b, SpvOpIMul, u, i0, ds0)),
+                             rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, i1, ds1), i2));
+    rt_spv_stf(b, vdst, di, rt_spv_ldf(b, vsrc, si));
+    rt_spv_for_end(b, &L);
+}
+
+/* q4_g32_gemm: batched M-row Q4_G32 GEMM; bit-for-bit identical to q4_g32_gemv at M == 1. */
+static inline void rt_spv_body_q4_gemm(RtSpvB *b) {
+    uint32_t va = rt_spv_ssbo(b, 0, 0), vw = rt_spv_ssbo(b, 1, 1);
+    uint32_t vs = rt_spv_ssbo(b, 2, 0), vc = rt_spv_ssbo(b, 3, 0);
+    uint32_t arr = rt_spv_wg_array(b, RT_SPV_WG);
+    uint32_t f = b->t_f32, u = b->t_u32, bo = b->t_bool;
+    rt_spv_push_block(b, 4u, 0u);
+    rt_spv_fn_begin(b);
+    uint32_t M = rt_spv_pc(b, 0), N = rt_spv_pc(b, 1), K = rt_spv_pc(b, 2), G = rt_spv_pc(b, 3);
+    uint32_t tid = rt_spv_bi(b, 3, SpvBILocalInvocationId, 0u);
+    uint32_t ng = rt_spv_op2(b, SpvOpUDiv, u, K, G);
+    uint32_t half_k = rt_spv_op2(b, SpvOpShiftRightLogical, u, K, rt_spv_cu(b, 1u));
+    uint32_t half_g = rt_spv_op2(b, SpvOpShiftRightLogical, u, G, rt_spv_cu(b, 1u));
+    uint32_t total = rt_spv_op2(b, SpvOpIMul, u, M, N);
+    RtSpvFor R, L;
+    uint32_t r = rt_spv_group_loop(b, &R, total);
+    uint32_t m = rt_spv_op2(b, SpvOpUDiv, u, r, N);
+    uint32_t n = rt_spv_op2(b, SpvOpISub, u, r, rt_spv_op2(b, SpvOpIMul, u, m, N));
+    uint32_t a_row = rt_spv_op2(b, SpvOpIMul, u, m, K);
+    uint32_t acc = rt_spv_facc(b, rt_spv_cf(b, 0.0f));
+    uint32_t g = rt_spv_lane_loop(b, &L, rt_spv_local(b, u), tid, ng);
+    uint32_t wbase = rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, n, half_k), rt_spv_op2(b, SpvOpIMul, u, g, half_g));
+    uint32_t abase = rt_spv_op2(b, SpvOpIAdd, u, a_row, rt_spv_op2(b, SpvOpIMul, u, g, G));
+    uint32_t gd = rt_spv_q4_group(b, va, vw, wbase, abase, half_g);
+    uint32_t sc = rt_spv_ldf(b, vs, rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, n, ng), g));
+    rt_spv_st(b, acc, rt_spv_fma(b, gd, sc, rt_spv_ld(b, f, acc)));
+    rt_spv_for_end(b, &L);
+    uint32_t tot = rt_spv_wg_reduce(b, tid, arr, rt_spv_ld(b, f, acc), RT_SPV_RED_SUM);
+    RtSpvIf I;
+    rt_spv_if(b, &I, rt_spv_op2(b, SpvOpIEqual, bo, tid, rt_spv_cu(b, 0u)), false);
+    rt_spv_stf(b, vc, r, tot);
+    rt_spv_endif(b, &I);
+    rt_spv_for_end(b, &R);
+}
+
 /* Emits kernel `k` as a complete SPIR-V 1.0 module (caller frees with rt_spv_module_free). */
 static inline bool rt_spv_emit_kernel(int k, RtSpvModule *out) {
     const RtSpvKernelInfo *ki = rt_spv_kernel_info(k);
@@ -1170,17 +1328,21 @@ static inline bool rt_spv_emit_kernel(int k, RtSpvModule *out) {
     if (!b) return false;
     rt_spv_begin(b);
     switch (k) {
-    case RT_SPV_K_ADD:       rt_spv_body_elementwise(b, false); break;
-    case RT_SPV_K_SWIGLU:    rt_spv_body_elementwise(b, true); break;
-    case RT_SPV_K_RMSNORM:   rt_spv_body_rmsnorm(b); break;
-    case RT_SPV_K_SOFTMAX:   rt_spv_body_softmax(b); break;
-    case RT_SPV_K_ROPE:      rt_spv_body_rope(b); break;
-    case RT_SPV_K_GEMM:      rt_spv_body_gemm(b); break;
-    case RT_SPV_K_GEMV:      rt_spv_body_gemv(b, false); break;
-    case RT_SPV_K_Q8_0_GEMV: rt_spv_body_gemv(b, true); break;
-    case RT_SPV_K_EMBED:     rt_spv_body_embed(b); break;
-    case RT_SPV_K_Q4_G32_GEMV: rt_spv_body_q4(b); break;
-    default:                 rt_spv_body_sdpa(b); break;
+    case RT_SPV_K_ADD:          rt_spv_body_elementwise(b, false); break;
+    case RT_SPV_K_SWIGLU:       rt_spv_body_elementwise(b, true); break;
+    case RT_SPV_K_RMSNORM:      rt_spv_body_rmsnorm(b); break;
+    case RT_SPV_K_SOFTMAX:      rt_spv_body_softmax(b); break;
+    case RT_SPV_K_ROPE:         rt_spv_body_rope(b); break;
+    case RT_SPV_K_GEMM:         rt_spv_body_gemm(b); break;
+    case RT_SPV_K_GEMV:         rt_spv_body_gemv(b, false); break;
+    case RT_SPV_K_Q8_0_GEMV:    rt_spv_body_gemv(b, true); break;
+    case RT_SPV_K_EMBED:        rt_spv_body_embed(b); break;
+    case RT_SPV_K_Q4_G32_GEMV:  rt_spv_body_q4(b); break;
+    case RT_SPV_K_SDPA:         rt_spv_body_sdpa(b); break;
+    case RT_SPV_K_CAST_F32_F16: rt_spv_body_cast_f32_f16(b); break;
+    case RT_SPV_K_CAST_F16_F32: rt_spv_body_cast_f16_f32(b); break;
+    case RT_SPV_K_COPY_STRIDED: rt_spv_body_copy_strided(b); break;
+    default:                    rt_spv_body_q4_gemm(b); break;
     }
     bool ok = rt_spv_finish(b, ki->lx, ki->ly, out);
     free(b);
@@ -1208,7 +1370,8 @@ static inline int rt_spv_op_section(uint32_t op) {
     case SpvOpConstant: return 8;
     case SpvOpVariable: return 8; /* global, or first block of a function */
     case SpvOpFunction: case SpvOpFunctionParameter: case SpvOpFunctionEnd: return 9;
-    case SpvOpLoad: case SpvOpStore: case SpvOpAccessChain: case SpvOpCompositeExtract:
+    case SpvOpLoad: case SpvOpStore: case SpvOpAccessChain:
+    case SpvOpCompositeConstruct: case SpvOpCompositeExtract:
     case SpvOpExtInst: case SpvOpConvertSToF: case SpvOpConvertUToF: case SpvOpFNegate:
     case SpvOpIAdd: case SpvOpFAdd: case SpvOpISub: case SpvOpFSub: case SpvOpIMul: case SpvOpFMul:
     case SpvOpUDiv: case SpvOpFDiv: case SpvOpUMod: case SpvOpIsNan: case SpvOpIsInf:
@@ -1216,7 +1379,7 @@ static inline int rt_spv_op_section(uint32_t op) {
     case SpvOpIEqual: case SpvOpINotEqual: case SpvOpUGreaterThanEqual: case SpvOpULessThan:
     case SpvOpFOrdEqual: case SpvOpFOrdLessThan: case SpvOpFOrdGreaterThan:
     case SpvOpShiftRightLogical: case SpvOpShiftRightArithmetic: case SpvOpShiftLeftLogical:
-    case SpvOpBitwiseAnd: case SpvOpControlBarrier: case SpvOpLoopMerge: case SpvOpSelectionMerge:
+    case SpvOpBitwiseOr: case SpvOpBitwiseAnd: case SpvOpControlBarrier: case SpvOpLoopMerge: case SpvOpSelectionMerge:
     case SpvOpLabel: case SpvOpBranch: case SpvOpBranchConditional: case SpvOpReturn:
     case SpvOpUnreachable: return 10;
     default: return -1;

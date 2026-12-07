@@ -2633,8 +2633,14 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
 // local
 fn xrt_fmt_check_bench_files() -> Val {
     vec![
+        "bench/pcloud/alien_arm.aln",
+        "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
         "bench/pgm/run.aln",
+        "bench/interp_rbf/alien_arm.aln",
+        "bench/interp_rbf/run.aln",
+        "bench/tsa/alien_arm.aln",
+        "bench/tsa/run.aln",
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
         "bench/ecc/alien_arm.aln",
@@ -2716,6 +2722,8 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/multigrid/alien_arm.aln",
         "bench/stiff_ode/run.aln",
         "bench/stiff_ode/alien_arm.aln",
+        "bench/nlp_opt/run.aln",
+        "bench/nlp_opt/alien_arm.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
         "bench/cfd/run.aln",
@@ -2770,6 +2778,8 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/ann/run.aln",
         "bench/cone/alien_arm.aln",
         "bench/cone/run.aln",
+        "bench/sdp/alien_arm.aln",
+        "bench/sdp/run.aln",
         "bench/ddg/alien_arm.aln",
         "bench/ddg/run.aln",
         "bench/slam/alien_arm.aln",
@@ -2783,7 +2793,11 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/stoch/alien_arm.aln",
         "bench/stoch/run.aln",
         "bench/quantum/alien_arm.aln",
-        "bench/quantum/run.aln"
+        "bench/quantum/run.aln",
+        "bench/netflow/alien_arm.aln",
+        "bench/netflow/run.aln",
+        "bench/textidx/alien_arm.aln",
+        "bench/textidx/run.aln"
     ]
 }
 
@@ -2791,8 +2805,17 @@ fn xrt_fmt_check_bench_files() -> Val {
 // local
 fn xrt_fmt_check_test_files() -> Val {
     vec![
+        "tests/exp_pcloud_icp_test.aln",
+        "tests/exp_pcloud_icp_edge_test.aln",
+        "tests/exp_pcloud_scaling_test.aln",
         "tests/exp_pgm_hmm_crf_test.aln",
         "tests/exp_pgm_hmm_crf_edge_test.aln",
+        "tests/exp_interp_rbf_test.aln",
+        "tests/exp_interp_rbf_edge_test.aln",
+        "tests/exp_interp_rbf_scale_test.aln",
+        "tests/exp_tsa_arima_garch_test.aln",
+        "tests/exp_tsa_arima_garch_edge_test.aln",
+        "tests/exp_tsa_scaling_test.aln",
         "tests/exp_ssm_kalman_test.aln",
         "tests/exp_ssm_kalman_edge_test.aln",
         "tests/exp_ssm_kalman_review_test.aln",
@@ -2810,6 +2833,7 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/compiler/p11_ipa_ret_sroa_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
+        "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -2839,6 +2863,8 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_cone_test.aln",
         "tests/exp_cone_edge_test.aln",
         "tests/exp_cone_review_test.aln",
+        "tests/exp_sdp_solver_test.aln",
+        "tests/exp_sdp_solver_edge_test.aln",
         "tests/exp_smt_test.aln",
         "tests/exp_smt_edge_test.aln",
         "tests/exp_cfd_test.aln",
@@ -2861,6 +2887,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_stiff_dae_test.aln",
         "tests/exp_stiff_dae_edge_test.aln",
         "tests/exp_stiff_dae_review_test.aln",
+        "tests/exp_nlp_opt_test.aln",
+        "tests/exp_nlp_opt_edge_test.aln",
+        "tests/exp_nlp_opt_review_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -3024,8 +3053,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_geom3d_edge_test.aln",
         "tests/exp_geom3d_review_test.aln",
         "tests/exp_delaunay_test.aln",
-        "tests/exp_delaunay_edge_test.aln",
         "tests/exp_delaunay_review_test.aln",
+        "tests/exp_delaunay_voronoi_test.aln",
+        "tests/exp_delaunay_voronoi_edge_test.aln",
         "tests/exp_spatial_test.aln",
         "tests/exp_spatial_edge_test.aln",
         "tests/exp_spatial_review_test.aln",
@@ -3136,7 +3166,11 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_ecc_coding_edge_test.aln",
         "tests/exp_nurbs_test.aln",
         "tests/exp_nurbs_edge_test.aln",
-        "tests/exp_nurbs_review_test.aln"
+        "tests/exp_nurbs_review_test.aln",
+        "tests/exp_netflow_test.aln",
+        "tests/exp_netflow_edge_test.aln",
+        "tests/exp_textidx_test.aln",
+        "tests/exp_textidx_edge_test.aln"
     ]
 }
 
@@ -3179,12 +3213,15 @@ pub fn xrt_compression_jobs(cfg: Val) -> Val {
     ]
 }
 
-/// Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+/// Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
 pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
     let repo = cfg.get("repo");
     let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
     let env = vec![cons("PATH", cfg.get("script-path"))];
-    vec![xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300)]
+    vec![
+        xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300),
+        xrt_cmd_job("p11-mt-gpu-fp16-wasm", "", xrt_aln_script(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", None), env, wd, 300)
+    ]
 }
 
 /// Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
@@ -3330,6 +3367,8 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 // local
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
+        xrt_cmd_job("exp-interp-rbf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["interp_rbf"]), env_s, wd, None),
+        xrt_cmd_job("exp-tsa-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["tsa"]), env_s, wd, None),
         xrt_cmd_job("exp-ssm-kalman-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ssm"]), env_s, wd, None),
         xrt_cmd_job("exp-ecc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ecc"]), env_s, wd, None),
         xrt_cmd_job("exp-geodesy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geodesy"]), env_s, wd, None),
@@ -3355,11 +3394,13 @@ fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-autodiff-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["autodiff"]), env_s, wd, None),
         xrt_cmd_job("exp-geom3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geom3d"]), env_s, wd, None),
         xrt_cmd_job("exp-delaunay-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["delaunay"]), env_s, wd, None),
+        xrt_cmd_job("exp-pcloud-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pcloud"]), env_s, wd, None),
         xrt_cmd_job("exp-orbital-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["orbital"]), env_s, wd, None),
         xrt_cmd_job("exp-pgm-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pgm"]), env_s, wd, None),
         xrt_cmd_job("exp-spatial-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["spatial"]), env_s, wd, None),
         xrt_cmd_job("exp-nbody-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["nbody"]), env_s, wd, None),
         xrt_cmd_job("exp-cone-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cone"]), env_s, wd, None),
+        xrt_cmd_job("exp-sdp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sdp"]), env_s, wd, None),
         xrt_cmd_job("exp-ann-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ann"]), env_s, wd, None),
         xrt_cmd_job("exp-ddg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ddg"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["binfmt"]), env_s, wd, None),
@@ -3390,6 +3431,7 @@ fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-sparse-direct-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sparse_direct"]), env_s, wd, None),
         xrt_cmd_job("exp-multigrid-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["multigrid"]), env_s, wd, None),
         xrt_cmd_job("exp-stiff-dae-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["stiff_dae"]), env_s, wd, None),
+        xrt_cmd_job("exp-nlp-opt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["nlp_opt"]), env_s, wd, None),
         xrt_cmd_job("exp-fem-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["fem"]), env_s, wd, None),
         xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raytrace"]), env_s, wd, None),
         xrt_cmd_job("exp-vision-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["vision"]), env_s, wd, None),
@@ -3408,7 +3450,9 @@ fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["control"]), env_s, wd, None),
         xrt_cmd_job("exp-wavelet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["wavelet"]), env_s, wd, None),
         xrt_cmd_job("exp-stoch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["stoch"]), env_s, wd, None),
-        xrt_cmd_job("exp-quantum-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quantum"]), env_s, wd, None)
+        xrt_cmd_job("exp-quantum-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quantum"]), env_s, wd, None),
+        xrt_cmd_job("exp-netflow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["netflow"]), env_s, wd, None),
+        xrt_cmd_job("exp-textidx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["textidx"]), env_s, wd, None)
     ]
 }
 

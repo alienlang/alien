@@ -146,13 +146,13 @@
          (st (enqueue-unseen direct (put (map) mod-name t) nil)))
     (bfs-reachable g (cdr st) (car st) nil)))
 
-;; Full module names of the 20 core/lite modules allowed inside the zero-bloat core.
+;; Full module names of the core/lite modules allowed inside the zero-bloat core.
 (def- core-lite-modules () -> (list str)
   (list "exp.db.types" "exp.db.btree" "exp.db.cidx" "exp.db.store" "exp.db.dense"
         "exp.db.dsl" "exp.db.ssi" "exp.db.wal" "exp.db.storage" "exp.db.pager"
-        "exp.db.pager_wb" "exp.db.pager_mmap" "exp.db.aql" "exp.db.aql_opt"
+        "exp.db.pager_wb" "exp.db.pager_gap" "exp.db.pager_inline" "exp.db.pager_mmap" "exp.db.pager_schema" "exp.db.wal_fast" "exp.db.aql" "exp.db.aql_opt"
         "exp.db.pitr" "exp.db.embed_c" "exp.db.embed_reactive"
-        "exp.db.embed_lite_wasm" "exp.db.embed_lite_c" "exp.db.acr_alnr_srv"))
+        "exp.db.embed_wasm_accounts" "exp.db.embed_lite_wasm" "exp.db.embed_lite_c" "exp.db.acr_alnr_srv"))
 
 ;; True when string list xs contains target.
 (def- list-contains-p ((xs (list str)) (target str)) -> bool
@@ -162,7 +162,7 @@
     (t (list-contains-p (cdr xs) target))))
 
 ;; Strict fail-closed allowlist for any transitive import m of core/lite module root.
-;; Permits only result, std/*, math, acr_net (for exp.db.acr_alnr_srv only), and the 20 core modules.
+;; Permits only result, std/*, math, acr_net (for exp.db.acr_alnr_srv only), and the core modules.
 (def- allowed-import-p ((root str) (m str) (cores (list str))) -> bool
   (or (equal m "result")
       (starts-with-p m "std/")
@@ -238,7 +238,7 @@
          (r (sys-exec (list "sh" "-c" cmd) "")))
     (rtrim (at r 1))))
 
-;; Inline JS verification harness for all 9 embed_lite_wasm.aln exports + fail-closed bounds checks.
+;; Inline JS verification harness for all 10 embed_lite_wasm.aln database exports and bounds checks.
 (def- wasm-lite-verify-js () -> str
   (cat
     "const fs = require('fs');\n"
@@ -284,6 +284,7 @@
     "  chk('ping', e.alndb_wasm_ping(42n), BigInt(genBal(42)));\n"
     "  chk('build_10k', e.alndb_wasm_build_10k(BigInt(N)), BigInt(N));\n"
     "  chk('build_10k_single', e.alndb_wasm_build_10k_single(BigInt(N)), BigInt(N));\n"
+    "  chk('build_staged', e.alndb_wasm_build_staged(BigInt(N)), BigInt(N));\n"
     "  const sz = N * 16 + 1;\n"
     "  const ptr = e.alien_wasm_alloc(sz);\n"
     "  if (!ptr) { console.error('FAIL alien_wasm_alloc'); process.exit(1); }\n"
@@ -310,6 +311,7 @@
     "  chk('bounds_react', e.alndb_wasm_reactive_delta_count(0n, 10n, 0n), -1n);\n"
     "  if (e.alndb_wasm_hnsw_query !== undefined) { console.error('FAIL unexpected HNSW export in lite wasm'); process.exit(1); }\n"
     "  if (e.alndb_wasm_fts_bench !== undefined) { console.error('FAIL unexpected FTS export in lite wasm'); process.exit(1); }\n"
+    "  chk('database_export_count', Object.keys(e).filter(name => name.startsWith('alndb_')).length, 10);\n"
     "  console.log('EMBED_LITE_WASM_E2E_OK');\n"
     "}).catch((err) => { console.error(err); process.exit(1); });\n"))
 
@@ -391,13 +393,13 @@
                    (progn (print "  [SKIP] embed_lite_wasm Node.js E2E: node not found") f0)
                    (let ((rn (sys-exec (list node-bin js-path wasm-path) "")))
                      (if (and (fx= (at rn 0) 0) (contains-p (at rn 1) "EMBED_LITE_WASM_E2E_OK"))
-                       (progn (print "  [PASS] embed_lite_wasm Node.js E2E (all 9 exports + zero heavy exports)") f0)
+                       (progn (print "  [PASS] embed_lite_wasm Node.js E2E (all 10 exports + zero heavy exports)") f0)
                        (progn (print (cat "  [FAIL] embed_lite_wasm Node.js: " (at rn 2))) (fx+ f0 1))))))
              (f2 (if (equal bun-bin "")
                    (progn (print "  [SKIP] embed_lite_wasm Bun E2E: bun not found") f1)
                    (let ((rb (sys-exec (list bun-bin js-path wasm-path) "")))
                      (if (and (fx= (at rb 0) 0) (contains-p (at rb 1) "EMBED_LITE_WASM_E2E_OK"))
-                       (progn (print "  [PASS] embed_lite_wasm Bun E2E (all 9 exports + zero heavy exports)") f1)
+                       (progn (print "  [PASS] embed_lite_wasm Bun E2E (all 10 exports + zero heavy exports)") f1)
                        (progn (print (cat "  [FAIL] embed_lite_wasm Bun: " (at rb 2))) (fx+ f1 1)))))))
         f2))))
 

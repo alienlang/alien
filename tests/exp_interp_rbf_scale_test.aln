@@ -1,0 +1,110 @@
+;;; Scale regressions for the fitted saddle-point system, shape slopes and far-field kernels.
+(import result :as r)
+(import exp.interp_spline :as s)
+(import exp.interp_rbf :as b)
+
+;; Records both the result of a check and the exact binary64 value being checked.
+(struct Probe (pass bool) (value f64))
+
+;; Compares normalized quantities and rejects nonfinite values through ordered comparisons.
+(def- near? ((x f64) (y f64) (tol f64)) -> bool
+  (let ((e (f64- x y))) (and (f64< e tol) (f64> e (f64- 0.0 tol)))))
+
+;; Preserves the underlying binary64 result rather than hashing only a status marker.
+(def- probe ((got (r/Result f64 str)) (want f64) (tol f64)) -> Probe
+  (match got
+    ((r/Ok v) (make-probe (near? v want tol) v))
+    ((r/Err _) (make-probe nil 0.0))))
+
+;; Applies a uniform binary64 scale to a contiguous coordinate or sample buffer.
+(def- scaled ((x f64-vec) (a f64)) -> f64-vec (f64-vec-scale x a))
+
+;; Evaluates one affine-augmented or quadratic-augmented RBF from a nonpolynomial response.
+(def- radial ((kernel sym) (scale f64) (ridge f64) (degree int)) -> (r/Result f64 str)
+  (let* ((x (f64-vec-from-list '(0.0 0.0 -0.8 -0.9 0.75 -0.6 -0.4 0.7 0.9 0.85 -0.8 0.25 0.2 0.5 0.6 -0.1)))
+         (y (f64-vec-from-list '(0.2 -0.6 1.15 -0.3 0.9 -1.0 0.15 0.5)))
+         (q (f64-vec-from-list '(0.45 0.2)))
+         (l (s/interp-default-limits)))
+    (match (b/interp-rbf (scaled x scale) y 2 kernel 1.0 ridge degree l)
+      ((r/Ok fit) (b/interp-rbf-at fit (scaled q scale)))
+      ((r/Err e) (r/Err e)))))
+
+;; Uniformly rescaling radii leaves these interpolants unchanged after transforming the ridge.
+(def- radial-check ((kernel sym) (scale f64) (ridge f64) (ref-ridge f64) (degree int)) -> Probe
+  (match (radial kernel 1.0 ref-ridge degree)
+    ((r/Ok ref) (probe (radial kernel scale ridge degree) ref 2.0e-11))
+    ((r/Err _) (make-probe nil 0.0))))
+
+;; Normalizing the kernel block must not change the fitted function or mishandle small nonzero ridges.
+(def- radial-checks () -> (list Probe)
+  (list (radial-check 'quintic 500.0 0.0 0.0 2)
+        (radial-check 'quintic 500.0 0.001 3.2e-17 2)
+        (radial-check 'cubic 1.0e5 0.0 0.0 1) (radial-check 'cubic 1.0e-5 0.0 0.0 1)
+        (radial-check 'thin-plate-spline 1.0e7 0.0 0.0 1)
+        (radial-check 'thin-plate-spline 1.0e-7 0.0 0.0 1)
+        (radial-check 'thin-plate-spline 1.0e-100 0.0 0.0 1)))
+
+;; Evaluates a scale-normalized first derivative at a weighted Akima knot.
+(def- akima-slope ((method sym) (scale f64)) -> (r/Result f64 str)
+  (let* ((x (f64-vec-from-list '(0.0 0.5 1.5 2.0 3.0 4.5)))
+         (y (scaled (f64-vec-from-list '(0.0 0.75 1.25 0.875 2.625 3.125)) scale)))
+    (match (s/interp-akima x y method (s/interp-default-limits))
+      ((r/Err e) (r/Err e))
+      ((r/Ok fit) (match (s/interp-spline-at fit 1.5 1)
+                    ((r/Ok v) (r/Ok (f64/ v scale)))
+                    ((r/Err e) (r/Err e)))))))
+
+;; Exercises both underflow and overflow of the old weighted products.
+(def- akima-check ((method sym) (scale f64)) -> Probe
+  (match (akima-slope method 1.0)
+    ((r/Ok ref) (probe (akima-slope method scale) ref 1.0e-14))
+    ((r/Err _) (make-probe nil 0.0))))
+
+;; Covers both distinct weighting rules at tiny and large amplitudes.
+(def- akima-checks () -> (list Probe)
+  (list (akima-check 'akima 1.0e-170) (akima-check 'akima 1.0e160)
+        (akima-check 'makima 1.0e-170) (akima-check 'makima 1.0e160)))
+
+;; A one-center, unit-weight model exposes the kernel value directly.
+(def- far-decay ((kernel sym)) -> Probe
+  (let* ((l (s/interp-default-limits))
+         (fit (b/interp-rbf (f64-vec-make 2 0.0) (f64-vec-make 1 1.0) 2 kernel 1.0 0.0 -1 l))
+         (q (f64-vec-from-list '(3.0e199 4.0e199))))
+    (match fit
+      ((r/Err _) (make-probe nil 0.0))
+      ((r/Ok m) (match (b/interp-rbf-at m q)
+                  ((r/Err _) (make-probe nil 0.0))
+                  ((r/Ok v) (make-probe (if (eq kernel 'inverse-multiquadric)
+                                         (near? (f64* v 5.0e199) 1.0 2.0e-15) (f64= v 0.0)) v)))))))
+
+;; A constant response tests large negative radial values without ill-conditioned cancellation.
+(def- far-linear ((kernel sym)) -> Probe
+  (let* ((x (f64-vec-from-list '(0.0 0.0 1.0 0.0))) (q (f64-vec-from-list '(3.0e199 4.0e199)))
+         (fit (b/interp-rbf x (f64-vec-make 2 3.0) 2 kernel 1.0 0.0 0 (s/interp-default-limits))))
+    (match fit ((r/Ok m) (probe (b/interp-rbf-at m q) 3.0 1.0e-14)) ((r/Err _) (make-probe nil 0.0)))))
+
+;; An unrepresentable norm or a superlinear kernel result still fails closed.
+(def- far-overflow () -> Probe
+  (let* ((x (f64-vec-from-list '(0.0 0.0 1.0 0.0 0.0 1.0))) (l (s/interp-default-limits))
+         (a (b/interp-rbf x (f64-vec-make 3 1.0) 2 'cubic 1.0 0.0 1 l))
+         (c (b/interp-rbf (f64-vec-make 2 0.0) (f64-vec-make 1 1.0) 2 'inverse-multiquadric 1.0 0.0 -1 l)))
+    (make-probe (and (match a ((r/Ok m) (r/err-p (b/interp-rbf-at m (f64-vec-make 2 1.0e200)))) (_ nil))
+                     (match c ((r/Ok m) (r/err-p (b/interp-rbf-at m (f64-vec-make 2 1.7e308)))) (_ nil))) 0.0)))
+
+;; Captures multiple radius families independently so a bad fit cannot mask another defect.
+(def- far-checks () -> (list Probe)
+  (list (far-decay 'gaussian) (far-decay 'wendland-c2) (far-decay 'inverse-quadratic) (far-decay 'inverse-multiquadric)
+        (far-linear 'linear) (far-linear 'multiquadric) (far-overflow)))
+
+;; Counts failed checks and writes every computed value to the raw transcript.
+(def- collect ((xs (list Probe)) (fails i64) (raw str)) -> (pair i64 str)
+  (if (null xs) (cons fails raw)
+    (let ((p (car xs)))
+      (collect (cdr xs) (if (probe-pass p) fails (fx+ fails 1)) (cat raw (bytes-u64 (f64->bits (probe-value p))))))))
+
+;; Reports each regression family without short-circuiting on the first failure.
+(def main () -> str
+  (let* ((a (collect (radial-checks) 0 "")) (b0 (collect (akima-checks) 0 "")) (c (collect (far-checks) 0 "")))
+    (cat (if (and (fx= (car a) 0) (fx= (car b0) 0) (fx= (car c) 0)) "ALL_TESTS_PASSED" "INTERP_SCALE_FAIL")
+         " radial=" (str (car a)) " akima=" (str (car b0)) " far=" (str (car c))
+         " raw=" (cat (cdr a) (cdr b0) (cdr c)))))

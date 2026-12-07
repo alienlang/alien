@@ -17,6 +17,10 @@ static RtVulkanStatus run(RtVulkanCtx *ctx, const RtVulkanJob *j, const uint64_t
         case RT_VK_SDPA:
             return rt_vulkan_sdpa_f32(ctx, h[0], h[1], h[2], dst, j->b, j->h, j->h_kv, j->m, j->n, j->kv_cap, j->k,
                                       j->scale, j->tb);
+        case RT_VK_CAST_F32_F16: return rt_vulkan_cast_f32_to_f16(ctx, h[0], dst, j->n);
+        case RT_VK_CAST_F16_F32: return rt_vulkan_cast_f16_to_f32(ctx, h[0], dst, j->n);
+        case RT_VK_COPY_STRIDED: return rt_vulkan_copy_strided_f32(ctx, h[0], dst, &j->copy);
+        case RT_VK_Q4_GEMM: return rt_vulkan_q4_g32_gemm(ctx, h[0], h[1], h[2], dst, j->m, j->n, j->k, j->g);
     }
     return RT_VULKAN_ERR_INVALID_ARG;
 }
@@ -32,6 +36,13 @@ RtVulkanStatus rt_vulkan_run_job(RtVulkanCtx *ctx, const RtVulkanJob *j) {
         if (status == RT_VULKAN_OK) status = rt_vulkan_upload(ctx, h[i], j->in[i].data, j->in[i].bytes);
     }
     if (status == RT_VULKAN_OK) status = rt_vulkan_alloc(ctx, j->out_bytes, &dst);
+    /* Strided copy (and odd-n FP16 cast with trailing bytes) only overwrites a subset of dst;
+     * seed dst with the caller's existing output buffer so untouched elements stay intact. */
+    if (status == RT_VULKAN_OK &&
+        (j->op == RT_VK_COPY_STRIDED ||
+         (j->op == RT_VK_CAST_F32_F16 && (j->n & 1u) != 0u && j->out_bytes > (size_t)j->n * 2u))) {
+        status = rt_vulkan_upload(ctx, dst, j->out, j->out_bytes);
+    }
     if (status == RT_VULKAN_OK) status = run(ctx, j, h, dst);
     if (status == RT_VULKAN_OK) status = rt_vulkan_download(ctx, dst, j->out, j->out_bytes);
     if (dst) (void)rt_vulkan_free(ctx, dst);

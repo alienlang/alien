@@ -1620,7 +1620,7 @@ function acr_h3_qpack__qpackApplyDecoderStream(tbl, buf) {
   return acr_h3_qpack__decStreamLoop(tbl, buf, 0n);
 }
 
-/** Fast-path static QPACK encoding for common HTTP/3 headers (zero vector allocation). */
+/** Fast-path static QPACK encoding for common HTTP/3 headers (zero static-table linear scan). */
 // local
 /** @param {string} name @param {string} value @returns {string} */
 function acr_h3_qpack__encFieldFast(name, value) {
@@ -1643,6 +1643,21 @@ function acr_h3_qpack__encFieldFast(name, value) {
       return bytesByte(196n);
     } else {
       return (bytesByte(84n) + acr_h3_qpack__qpackEncodeStr(0n, 7n, value, null, null));
+    }
+  } else if ((al_equal(name, "x-content-type-options") && al_equal(value, "nosniff"))) {
+    return bytesByte(253n);
+  } else if (al_equal(name, "content-type")) {
+    if (al_equal(value, "application/json")) {
+      return bytesByte(238n);
+    } else if (al_equal(value, "text/html; charset=utf-8")) {
+      return bytesByte(244n);
+    } else if (al_equal(value, "text/plain")) {
+      return bytesByte(245n);
+    } else if ((al_equal(value, "application/json; charset=utf-8") ||
+      al_equal(value, "text/plain; charset=utf-8"))) {
+      return (bytesByte(95n) + bytesByte(29n) + acr_h3_qpack__qpackEncodeStr(0n, 7n, value, null, null));
+    } else {
+      return "";
     }
   } else {
     return "";

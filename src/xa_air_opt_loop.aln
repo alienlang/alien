@@ -2759,7 +2759,8 @@
   (let* ((src (cat "(air-module loop_st (attrs privileged)\n"
                 (cat (xa-air-opt-loop-st-bce-src)
                   (cat (xa-air-opt-loop-st-sr-src)
-                    (cat (xa-air-opt-loop-st-v2-src) (cat (xa-air-opt-loop-st-wf-src) ")\n"))))))
+                    (cat (xa-air-opt-loop-st-v2-src)
+                      (cat (xa-air-opt-loop-st-wf-src) (cat (xa-air-opt-lv-st-src) ")\n")))))))
          (pr (xa-air-parse-str src)))
     (if (xa-air-err-p pr)
       (cdr pr)
@@ -2831,7 +2832,8 @@
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_bce" "no-loop-vec" "v.add") "loop-novec-red")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "no-loop-vec" "v.sub") "loop-novec-map")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "acr-preempt" "v.sub") "loop-acr-nomap")
-            (xa-air-opt-loop-st-wf-checks m))
+            (xa-air-opt-loop-st-wf-checks m)
+            (xa-air-opt-lv-st-checks m))
           nil)))))
 
 ;; Writable-versioning, offset-index and BigInt-immediate checks over the transformed fixtures, plus the ACR

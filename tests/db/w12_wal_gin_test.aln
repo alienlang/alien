@@ -184,10 +184,176 @@
                 (cat "GIN oracle mismatch at edit " (str i)))))
       (mutate edited after (fx+ i 1)))))
 
+;; Check one containment result against its expected ordered ID list.
+(def- expect-gin ((idx gin/JsonbGinIdx) (needle jb/Jsonb) (expected (list i64))) -> i64
+  (check (equal (gin/jsonb-gin-contains idx needle) expected) "GIN edge-case mismatch"))
+
+;; True when doc and needle agree exactly at every composite path, in both @> directions.
+(def- test-paths-eq? ((doc jb/Jsonb) (needle jb/Jsonb) (paths (list (list str)))) -> bool
+  (or (null paths)
+      (let ((dv (jb/jsonb-get-path doc (car paths))) (nv (jb/jsonb-get-path needle (car paths))))
+        (and dv nv (jb/jsonb-contains? dv nv) (jb/jsonb-contains? nv dv)
+             (test-paths-eq? doc needle (cdr paths))))))
+
+;; Scan a document map with the composite oracle, returning ascending matches.
+(def- comp-scan ((docs (map i64 jb/Jsonb)) (ids (list i64)) (q jb/Jsonb) (paths (list (list str))) (acc (list i64))) -> (list i64)
+  (if (null ids) (reverse acc)
+    (let ((doc (get docs (car ids))))
+      (comp-scan docs (cdr ids) q paths
+        (if (and doc (test-paths-eq? doc q paths)) (cons (car ids) acc) acc)))))
+
+;; Check one composite lookup against the independent path-equality oracle.
+(def- expect-comp ((idx gin/JsonbMultiExprIdx) (docs (map i64 jb/Jsonb)) (needle jb/Jsonb) (paths (list (list str)))) -> i64
+  (check (equal (gin/jsonb-multi-expr-idx-lookup idx needle)
+                (comp-scan docs (map-keys docs) needle paths nil))
+         "composite lookup oracle mismatch"))
+
+;; Exercise escaped keys, BigInt and float numeric equivalence, null/bool and empty containers.
+(def- gin-edge-tests () -> i64
+  (let* ((docs (apply vec (list (json "{\"a.b\":{\"x\\\"y\":1}}") (json "{\"a\":{\"b\":1}}")
+                               (json "{\"n\":4611686018427387904}") (json "{\"n\":4611686018427387904.0}")
+                               (json "{\"n\":1}") (json "{\"n\":1.0}") (json "{\"n\":-0.0}") (json "{\"n\":0}")
+                               (json "{\"n\":1.5}") (json "{\"a\":null}") (json "{\"a\":false}") (json "{\"a\":true}")
+                               (json "{\"a\":[1,2]}") (json "{\"a\":[{\"k\":1},{\"v\":2}]}")
+                               (json "{\"a\":[{\"k\":1,\"v\":2}]}") (json "{}") (json "[]")
+                               (json "{\"a\":{}}") (json "{\"a\":[]}")
+                               (json "{\"n\":9007199254740993}") (json "{\"n\":9007199254740992.0}")
+                               (json "{\"big\":9223372036854775807}") (json "{\"big\":-9223372036854775808}")
+                               (json "{\"s\":\"a\\\"b\"}") (json "{\"n\":72057594037927937}")
+                               (json "{\"big\":1152921504606846976}"))))
+         (idx (gin/jsonb-gin-build docs))
+         (_1 (expect-gin idx (json "{\"a.b\":{\"x\\\"y\":1}}") (list 0)))
+         (_2 (expect-gin idx (json "{\"a.b\":1}") nil))
+         (_3 (expect-gin idx (json "{\"a\":{\"b\":1}}") (list 1)))
+         (_4 (expect-gin idx (json "{\"n\":4611686018427387904.0}") (list 2 3)))
+         (_5 (expect-gin idx (json "{\"n\":1.0}") (list 4 5)))
+         (_6 (expect-gin idx (json "{\"n\":-0.0}") (list 6 7)))
+         (_7 (expect-gin idx (json "{\"n\":1.5}") (list 8)))
+         (_8 (expect-gin idx (json "{\"a\":null}") (list 9)))
+         (_9 (expect-gin idx (json "{\"a\":false}") (list 10)))
+         (_10 (expect-gin idx (json "{\"a\":true}") (list 11)))
+         (_11 (expect-gin idx (json "{\"a\":[{\"k\":1,\"v\":2}]}") (list 14)))
+         (_12 (expect-gin idx (json "{}") (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18 19 20 21 22 23 24 25)))
+         (_13 (expect-gin idx (json "[]") (list 16)))
+         (_14 (expect-gin idx (json "{\"a\":{}}") (list 1 17)))
+         (_15 (expect-gin idx (json "{\"a\":[]}") (list 12 13 14 18)))
+         (_16 (expect-gin idx (json "{\"n\":9007199254740993}") (list 19)))
+         (_17 (expect-gin idx (json "{\"big\":9223372036854775807}") (list 21)))
+         (_18 (expect-gin idx (json "{\"big\":-9223372036854775808}") (list 22)))
+         (_19 (expect-gin idx (json "{\"s\":\"a\\\"b\"}") (list 23)))
+         (_20 (expect-gin idx (json "{\"n\":72057594037927937}") (list 24)))
+         (_21 (expect-gin idx (json "{\"big\":1152921504606846976.0}") (list 25))))
+    0))
+
+;; Match a deep conjunction only when all exact, escaped leaves occur in the same document.
+(def- gin-deep-tests () -> i64
+  (let* ((want (json "{\"\":true,\"deep\":{\"é\":{\"a.b\":\"é\\u0000abcdef\",\"z\":7},\"other\":0}}"))
+         (split (json "{\"\":true,\"deep\":{\"é\":{\"a.b\":\"é\\u0000abcdef\",\"z\":8}}}"))
+         (prefix (json "{\"\":true,\"deep\":{\"é\":{\"a.b\":\"é\",\"z\":7}}}"))
+         (alias (json "{\"\":true,\"deep\":{\"é\":{\"a\":{\"b\":\"é\\u0000abcdef\"},\"z\":7}}}"))
+         (needle (json "{\"deep\":{\"\\u00e9\":{\"z\":7.0,\"a.b\":\"\\u00e9\\u0000abcdef\"}},\"\":true}")))
+    (expect-gin (gin/jsonb-gin-build (vec want split prefix alias)) needle (list 0))))
+
+;; Append enough unrelated keys to force the sparse wide-object fallback inside a nested lookup.
+(def- wide-fields ((i i64) (acc str)) -> str
+  (if (fx= i 24) acc (wide-fields (fx+ i 1) (cat acc ",\"d" (str i) "\":0"))))
+
+;; Confirm prefix ordering under fallback and a narrow override driver after a common posting.
+(def- gin-driver-tests () -> i64
+  (let* ((wide (json (cat "{\"obj\":{\"a\":0,\"ab\":1" (wide-fields 0 "") "}}")))
+         (_wide (expect-gin (gin/jsonb-gin-build (vec wide)) (json "{\"obj\":{\"ab\":1}}") (list 0)))
+         (common (json "{\"zz\":true}"))
+         (needle (json "{\"aa\":7,\"zz\":true}"))
+         (base (gin/jsonb-gin-build (vec-make 64 common)))
+         (with-rare (gin/jsonb-gin-put base 90 needle))
+         (_match (expect-gin with-rare needle (list 90)))
+         (_old (expect-gin base needle nil)))
+    (expect-gin (gin/jsonb-gin-del with-rare 90) needle nil)))
+
+;; Verify tuple framing, literal path segments and scalar-only indexing with embedded NUL bytes.
+(def- gin-composite-key-tests () -> i64
+  (let* ((a (json "{\"p.q\":{\"0\":\"a\\u0000bcdefgh\"},\"\":\"c\"}"))
+         (b (json "{\"p.q\":{\"0\":\"a\\u0000\"},\"\":\"bcdefghc\"}"))
+         (c (json "{\"p\":{\"q\":{\"0\":\"a\\u0000b\"}},\"\":\"c\"}"))
+         (d (json "{\"p.q\":[\"a\\u0000b\"],\"\":\"c\"}"))
+         (e (json "{\"p.q\":{\"0\":[]},\"\":\"c\"}"))
+         (idx (gin/jsonb-multi-expr-idx-build (vec a b c d e) (list (list "p.q" "0") (list "")))))
+    (check (and (equal (gin/jsonb-multi-expr-idx-lookup idx a) (list 0))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx b) (list 1))
+                (null (gin/jsonb-multi-expr-idx-lookup idx c))
+                (null (gin/jsonb-multi-expr-idx-lookup idx d))
+                (null (gin/jsonb-multi-expr-idx-lookup idx e)))
+      "composite tuple framing or literal path mismatch")))
+
+;; Verify that the covering key has the same numeric equality as scalar containment.
+(def- gin-composite-number-tests () -> i64
+  (let* ((zero (json "{\"n\":0}")) (minus (json "{\"n\":-0.0}"))
+         (big (json "{\"n\":1152921504606846976}"))
+         (near (json "{\"n\":9007199254740993}"))
+         (lo (json "{\"n\":-9223372036854775808}")) (hi (json "{\"n\":9223372036854775807}"))
+         (f (json "{\"n\":1.5}")) (n (json "{\"n\":null}")) (b (json "{\"n\":false}"))
+         (idx (gin/jsonb-multi-expr-idx-build (vec zero minus big near lo hi f n b) (list (list "n")))))
+    (check (and (equal (gin/jsonb-multi-expr-idx-lookup idx minus) (list 0 1))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx (json "{\"n\":1152921504606846976.0}")) (list 2))
+                (null (gin/jsonb-multi-expr-idx-lookup idx (json "{\"n\":9007199254740993.0}")))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx (json "{\"n\":-9223372036854775808.0}")) (list 4))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx hi) (list 5))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx f) (list 6))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx n) (list 7))
+                (equal (gin/jsonb-multi-expr-idx-lookup idx b) (list 8)))
+      "composite numeric canonicalization mismatch")))
+
+;; Exercise exact scalar tuples, missing operands and visibility across persistent edits.
+(def- gin-composite-tests () -> i64
+  (let* ((paths (list (list "user" "city") (list "user" "role") (list "active")))
+         (d0 (json "{\"user\":{\"city\":\"10000\",\"role\":\"admin\"},\"active\":true}"))
+         (d1 (json "{\"user\":{\"city\":\"10000\",\"role\":\"visitor\"},\"active\":false}"))
+         (d2 (json "{\"user\":{\"city\":\"10001\",\"role\":\"admin\"},\"active\":true}"))
+         (d3 (json "{\"user\":{\"city\":\"10000\",\"role\":\"admin\"},\"active\":false}"))
+         (d4 (json "{\"user\":{\"city\":\"10000\"}}"))
+         (d5 (json "{\"user\":{\"city\":10000,\"role\":\"admin\"},\"active\":true}"))
+         (d6 (json "{\"user\":{\"city\":\"10000\",\"role\":\"admin\"},\"active\":true,\"extra\":1}"))
+         (docs (apply vec (list d0 d1 d2 d3 d4 d5 d6)))
+         (idx (gin/jsonb-multi-expr-idx-build docs paths))
+         (dmap (put (put (put (put (put (put (put (map) 0 d0) 1 d1) 2 d2) 3 d3) 4 d4) 5 d5) 6 d6))
+         (_1 (expect-comp idx dmap d0 paths))
+         (_2 (expect-comp idx dmap (json "{\"user\":{\"city\":10000.0,\"role\":\"admin\"},\"active\":true}") paths))
+         (_3 (expect-comp idx dmap (json "{\"user\":{\"city\":\"10000\",\"role\":\"admin\"}}") paths))
+         (_4 (expect-comp idx dmap (json "{\"user\":{\"city\":{\"c\":\"10000\"},\"role\":\"admin\"},\"active\":true}") paths))
+         (_5 (check (equal (gin/jsonb-multi-expr-idx-lookup idx d0) (list 0 6)) "composite lookup mismatch"))
+         (put8 (gin/jsonb-multi-expr-idx-put idx 8 d0))
+         (_6 (check (equal (gin/jsonb-multi-expr-idx-lookup put8 d0) (list 0 6 8)) "composite put mismatch"))
+         (del0 (gin/jsonb-multi-expr-idx-del put8 0))
+         (_7 (check (equal (gin/jsonb-multi-expr-idx-lookup del0 d0) (list 6 8)) "composite del mismatch"))
+         (rep1 (gin/jsonb-multi-expr-idx-put del0 1 d0))
+         (_8 (check (equal (gin/jsonb-multi-expr-idx-lookup rep1 d0) (list 1 6 8)) "composite replace mismatch"))
+         (gin-idx (gin/jsonb-gin-build docs))
+         (from-gin (gin/jsonb-gin-add-composite-path gin-idx paths))
+         (key (gin/jsonb-multi-expr-idx-key from-gin d0))
+         (_9 (check (and key (equal (gin/jsonb-multi-expr-idx-lookup-key from-gin key) (list 0 6))) "GIN composite mismatch"))
+         (edited-gin (gin/jsonb-gin-put (gin/jsonb-gin-put (gin/jsonb-gin-del gin-idx 0) 1 d0) 9 d0))
+         (from-edited (gin/jsonb-gin-add-composite-path edited-gin paths))
+         (_10 (check (and (equal (gin/jsonb-multi-expr-idx-lookup from-edited d0) (list 1 6 9))
+                          (null (gin/jsonb-multi-expr-idx-lookup from-edited d1))
+                          (equal (gin/jsonb-multi-expr-idx-lookup from-gin d0) (list 0 6)))
+                "edited GIN composite mismatch"))
+         (missing (gin/jsonb-multi-expr-idx-put from-edited 1 d4))
+         (_11 (check (and (equal (gin/jsonb-multi-expr-idx-lookup missing d0) (list 6 9))
+                          (equal (gin/jsonb-multi-expr-idx-lookup from-edited d0) (list 1 6 9)))
+                "missing value retained stale posting or changed an older snapshot"))
+         (no-base (gin/jsonb-gin-put edited-gin 1 d4))
+         (no-sparse (gin/jsonb-gin-put (gin/jsonb-gin-put no-base 10 d0) 9 d4))
+         (removed (gin/jsonb-gin-add-composite-path (gin/jsonb-gin-del no-sparse 10) paths))
+         (_12 (check (equal (gin/jsonb-multi-expr-idx-lookup removed d0) (list 6))
+                "composite build retained a deleted or no-longer-indexable GIN entry")))
+    0))
+
 ;; Regression entrypoint that checks the opt-in index without performing disk I/O.
 (def gin-only () -> i64
   (let* ((a (doc 3)) (b (doc 7)) (c (doc 10)) (idx (gin/jsonb-gin-build (vec a b c)))
-         (docs (put (put (put (map) 0 a) 1 b) 2 c)))
+         (docs (put (put (put (map) 0 a) 1 b) 2 c))
+         (_e (gin-edge-tests)) (_d (gin-deep-tests)) (_c (gin-composite-tests))
+         (_k (gin-composite-key-tests)) (_n (gin-composite-number-tests)) (_dr (gin-driver-tests)))
     (mutate idx docs 0)))
 
 ;; Use a private directory and clean it even when the disk suite fails an assertion.

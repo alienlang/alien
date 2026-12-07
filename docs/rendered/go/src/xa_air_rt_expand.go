@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 198 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -510,11 +510,19 @@ func xaAirRtSElimOnes(fs any, xs any) any {
 	}
 }
 
-// Forgets atom x (and any derived `xa-s-sar-*-<x>` atoms when x is a slice length), keeping implied facts.
+// Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`.
+func xaAirRtSElimMmioAlign(fs any, lenNm any) any {
+	return xaAirRtSElimOnes(fs, []any{alCat("xa-s-al4-", lenNm), alCat("xa-s-al8-", lenNm)})
+}
+
+// Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts.
 func xaAirRtSElim(fs any, x any) any {
 	fs1 := xaAirRtSElimOne(fs, x)
 	if ((alLen(x) >= 9) && alEqual(alSub(x, 0, 9), "xa-s-len-")) {
-		return xaAirRtSElimOnes(fs1, xaAirRtSSarAtomsFor(xaAirRtSAtoms(fs1, nil), x, nil))
+		return xaAirRtSElimMmioAlign(
+			xaAirRtSElimOnes(fs1, xaAirRtSSarAtomsFor(xaAirRtSAtoms(fs1, nil), x, nil)),
+			x,
+		)
 	} else {
 		return fs1
 	}
@@ -1736,7 +1744,7 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 			sl := xaAirRtSSlice(nth(1, x), env)
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(2, x), sl, 1, env, fs)
-			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alHead(sl), idx}} }; return []any{alSym("xa-s-byte-at"), mode, alHead(sl), nth(1, sl), idx} }())
+			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return xaAirRtSEmitElidedLoad(1, 0, sl, nth(2, x), idx, env, fs) }; return []any{alSym("xa-s-byte-at"), mode, alHead(sl), nth(1, sl), idx} }())
 		} else if (alEq(op, alSym("at-unchecked")) && alTruthy(xaAirRtSFormP(x, 3))) {
 			sl := xaAirRtSSlice(nth(1, x), env)
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
@@ -1745,13 +1753,13 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 			sl := xaAirRtSSlice(nth(1, x), env)
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(2, x), sl, 8, env, fs)
-			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return []any{alSym("load"), alSym("i64"), alHead(sl), idx} }; return []any{alSym("xa-s-load-u64"), mode, alHead(sl), nth(1, sl), idx} }())
+			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return xaAirRtSEmitElidedLoad(8, 0, sl, nth(2, x), idx, env, fs) }; return []any{alSym("xa-s-load-u64"), mode, alHead(sl), nth(1, sl), idx} }())
 		} else if ((alEq(op, alSym("load-u16")) || alEq(op, alSym("load-u32"))) && alTruthy(xaAirRtSFormP(x, 3))) {
 			w := func() any { if alEq(op, alSym("load-u16")) { return 2 }; return 4 }()
 			sl := xaAirRtSSlice(nth(1, x), env)
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(2, x), sl, w, env, fs)
-			return alCons(alSym("i64"), []any{alSym("xa-s-load-w"), w, 0, mode, alHead(sl), nth(1, sl), idx})
+			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return xaAirRtSEmitElidedLoad(w, 0, sl, nth(2, x), idx, env, fs) }; return []any{alSym("xa-s-load-w"), w, 0, mode, alHead(sl), nth(1, sl), idx} }())
 		} else if ((alEq(op, alSym("mmio-load-u32")) || alEq(op, alSym("mmio-load-u64"))) &&
 			alTruthy(xaAirRtSFormP(x, 3))) {
 			return alCons(alSym("i64"), xaAirRtSMmioForm(x, env, fs, nil))
@@ -1766,7 +1774,7 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 			sl := xaAirRtSSlice(nth(3, x), env)
 			idx := xaAirRtSExpr(nth(4, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(4, x), sl, (off + w), env, fs)
-			return alCons(alSym("i64"), []any{alSym("xa-s-load-w"), w, off, mode, alHead(sl), nth(1, sl), idx})
+			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return xaAirRtSEmitElidedLoad(w, off, sl, nth(4, x), idx, env, fs) }; return []any{alSym("xa-s-load-w"), w, off, mode, alHead(sl), nth(1, sl), idx} }())
 		} else if (alEq(op, alSym("call-leaf")) && (xaListLen(x) >= 2)) {
 			return alCons(alSym("i64"), xaAirRtSExpandCallLeaf(nth(1, x), alTail(alTail(x)), env, fs))
 		} else if (alTruthy(xaAirRtSUnopP(op)) && alTruthy(xaAirRtSFormP(x, 2))) {
@@ -1918,6 +1926,287 @@ func xaAirRtSIfValue(c any, a any, b any) any {
 	}
 }
 
+// Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
+// such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
+func xaAirRtSEqRoot(fs any, cur any, atom any, baseK any, maxOff any, env any, bestR any, bestD any) any {
+	if (cur == nil) {
+		if (bestR == nil) {
+			return alCons(atom, baseK)
+		} else {
+			return alCons(bestR, (baseK + bestD))
+		}
+	} else {
+		f := alHead(cur)
+		a := nth(0, f)
+		b := nth(1, f)
+		d := nth(2, f)
+		if (alEqual(a, atom) &&
+			(!(alEqual(b, atom))) &&
+			(d > bestD) &&
+			alEq(xaSbGetVal(b, env), alSym("i64")) &&
+			((baseK + d) >= 0) &&
+			((baseK + d) <= maxOff) &&
+			alTruthy(xaAirRtSDirectP(fs, b, atom, (0 - d)))) {
+			return xaAirRtSEqRoot(fs, alTail(cur), atom, baseK, maxOff, env, b, d)
+		} else {
+			return xaAirRtSEqRoot(fs, alTail(cur), atom, baseK, maxOff, env, bestR, bestD)
+		}
+	}
+}
+
+// Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
+// canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
+func xaAirRtSSplitBaseOff(idxSrc any, extraOff any, w any, env any, fs any) any {
+	l := xaAirRtSLin(idxSrc, env, fs)
+	if (l == nil) {
+		return nil
+	} else {
+		atom := alHead(l)
+		k := (alTail(l) + extraOff)
+		maxOff := (65544 - w)
+		if alEqual(atom, xaAirRtSZero()) {
+			if ((k >= 0) && ((k + w) <= 2147483647)) {
+				return alCons(alSym("const"), k)
+			} else {
+				return nil
+			}
+		} else if alEq(xaSbGetVal(atom, env), alSym("i64")) {
+			rr := xaAirRtSEqRoot(fs, fs, atom, k, maxOff, env, nil, 0)
+			if ((alTail(rr) >= 0) && (alTail(rr) <= maxOff)) {
+				return alCons(alSym(alHead(rr)), alTail(rr))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`).
+func xaAirRtSMemSym(w any) any {
+	if (w == 1) {
+		return alSym("i8")
+	} else if (w == 2) {
+		return alSym("i16")
+	} else if (w == 4) {
+		return alSym("i32")
+	} else {
+		return alSym("i64")
+	}
+}
+
+// Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64.
+func xaAirRtSVmax(w any) any {
+	if (w == 1) {
+		return 255
+	} else if (w == 2) {
+		return 65535
+	} else if (w == 4) {
+		return 4294967295
+	} else {
+		return -1
+	}
+}
+
+// Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds).
+func xaAirRtSValAtomInRangeP(e any, vmax any, env any, fs any) any {
+	if (numberp(e) && (!f64p(e))) {
+		return ((e >= 0) && (e <= vmax))
+	} else if (!(xaAirRtSReadSpan(e, env) == nil)) {
+		rw := nth(3, xaAirRtSReadSpan(e, env))
+		return ((rw < 8) && ((xaAirOptPow2Val((8 * rw), 1) - 1) <= vmax))
+	} else {
+		l := xaAirRtSLin(e, env, fs)
+		hi := func() any { if alTruthy(xaAirRtSNonnegP(fs, l)) { return xaAirRtSUpper(e, env, fs) }; return nil }()
+		return ((!(hi == nil)) && (hi <= vmax))
+	}
+}
+
+// Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`).
+func xaAirRtSValRangeLoop(stk any, env any, fuel any) any {
+	if (stk == nil) {
+		return true
+	} else if (fuel <= 0) {
+		return nil
+	} else {
+		it := alHead(stk)
+		rest := alTail(stk)
+		e := nth(0, it)
+		vmax := nth(1, it)
+		fs := nth(2, it)
+		if (vmax < 0) {
+			return nil
+		} else if alTruthy(xaAirRtSValAtomInRangeP(e, vmax, env, fs)) {
+			return xaAirRtSValRangeLoop(rest, env, alWrap((fuel - 1)))
+		} else if (alTruthy(xaAirRtSFormP(e, 3)) && alEq(alHead(e), alSym("bit-and"))) {
+			if (alTruthy(xaAirRtSValAtomInRangeP(nth(1, e), vmax, env, fs)) ||
+				alTruthy(xaAirRtSValAtomInRangeP(nth(2, e), vmax, env, fs))) {
+				return xaAirRtSValRangeLoop(rest, env, alWrap((fuel - 1)))
+			} else {
+				return xaAirRtSValRangeLoop(alCons([]any{nth(2, e), vmax, fs}, rest), env, alWrap((fuel - 1)))
+			}
+		} else if (alTruthy(xaAirRtSFormP(e, 3)) &&
+			(alEq(alHead(e), alSym("bit-or")) || alEq(alHead(e), alSym("bit-xor")))) {
+			return xaAirRtSValRangeLoop(
+				alCons([]any{nth(1, e), vmax, fs}, alCons([]any{nth(2, e), vmax, fs}, rest)),
+				env,
+				alWrap((fuel - 1)),
+			)
+		} else if (alTruthy(xaAirRtSFormP(e, 3)) &&
+			alEq(alHead(e), alSym("shr")) &&
+			numberp(nth(2, e)) &&
+			(!(f64p(nth(2, e))))) {
+			n := alMod((alMod(nth(2, e), 64) + 64), 64)
+			if ((n > 0) && ((xaAirOptPow2Val((64 - n), 1) - 1) <= vmax)) {
+				return xaAirRtSValRangeLoop(rest, env, alWrap((fuel - 1)))
+			} else if ((n > 0) && (n <= 30)) {
+				hi := (((vmax + 1) * xaAirOptPow2Val(n, 1)) - 1)
+				return xaAirRtSValRangeLoop(
+					alCons([]any{
+						nth(1, e),
+						func() any { if (hi > 9223372036854775807) { return 9223372036854775807 }; return hi }(),
+						fs,
+					}, rest),
+					env,
+					alWrap((fuel - 1)),
+				)
+			} else {
+				return nil
+			}
+		} else if (alTruthy(xaAirRtSFormP(e, 4)) && alEq(alHead(e), alSym("if"))) {
+			return xaAirRtSValRangeLoop(
+				alCons([]any{nth(2, e), vmax, xaAirRtSCondFacts(nth(1, e), true, env, fs)}, alCons([]any{nth(3, e), vmax, xaAirRtSCondFacts(nth(1, e), nil, env, fs)}, rest)),
+				env,
+				alWrap((fuel - 1)),
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`.
+func xaAirRtSValInRangeP(e any, vmax any, env any, fs any, fuel any) any {
+	return xaAirRtSValRangeLoop([]any{[]any{e, vmax, fs}}, env, alWrap((fuel * 4)))
+}
+
+// Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants.
+func xaAirRtSEmitElidedLoad(w any, extraOff any, sl any, idxSrc any, idx any, env any, fs any) any {
+	ptr := alHead(sl)
+	slen := nth(1, sl)
+	ms := xaAirRtSMemSym(w)
+	sp := xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs)
+	if ((!(sp == nil)) && alEq(alHead(sp), alSym("const"))) {
+		ld := []any{alSym("load"), ms, ptr, alTail(sp)}
+		if (w == 8) {
+			return ld
+		} else {
+			return []any{alSym("zext"), alSym("i64"), ld}
+		}
+	} else if ((w == 8) && (extraOff == 0)) {
+		return []any{alSym("load"), alSym("i64"), ptr, idx}
+	} else if ((!(sp == nil)) && (alTail(sp) > 0)) {
+		return []any{alSym("xa-s-load-w"), w, alTail(sp), alSym("none"), ptr, slen, alHead(sp)}
+	} else if ((!(sp == nil)) && ((w == 2) || (w == 4))) {
+		return []any{
+			alSym("zext"),
+			alSym("i64"),
+			[]any{alSym("load"), ms, []any{alSym("ptr+"), ptr, alHead(sp)}, 0},
+		}
+	} else if (extraOff == 0) {
+		if (w == 8) {
+			return []any{alSym("load"), alSym("i64"), ptr, idx}
+		} else if (w == 1) {
+			return []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), ptr, idx}}
+		} else {
+			return []any{alSym("xa-s-load-w"), w, 0, alSym("none"), ptr, slen, idx}
+		}
+	} else {
+		return []any{alSym("xa-s-load-w"), w, extraOff, alSym("none"), ptr, slen, idx}
+	}
+}
+
+// Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven.
+func xaAirRtSEmitElidedStore(w any, extraOff any, sl any, idxSrc any, idx any, valSrc any, val any, env any, fs any) any {
+	ptr := alHead(sl)
+	slen := nth(1, sl)
+	ms := xaAirRtSMemSym(w)
+	vmax := xaAirRtSVmax(w)
+	litOk := ((vmax >= 0) && numberp(val) && (!f64p(val)) && (val >= 0) && (val <= vmax))
+	valOk := alOr(
+		(w == 8),
+		func() any {
+			return alOr(litOk, func() any { return xaAirRtSValInRangeP(valSrc, vmax, env, fs, 8) })
+		},
+	)
+	sp := xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs)
+	vform := func() any { if (w == 8) { return val }; return []any{alSym("trunc"), ms, val} }()
+	if (alTruthy(valOk) && (!(sp == nil)) && alEq(alHead(sp), alSym("const"))) {
+		return []any{alSym("store"), ms, ptr, alTail(sp), vform}
+	} else if ((!(sp == nil)) && alEq(alHead(sp), alSym("const"))) {
+		if (w == 1) {
+			return []any{alSym("xa-s-byte-put"), alSym("none"), ptr, slen, alTail(sp), val}
+		} else {
+			return []any{alSym("xa-s-put-w"), w, 0, alSym("none"), ptr, slen, alTail(sp), val}
+		}
+	} else if (((w == 8) || alTruthy(litOk)) && (!(sp == nil)) && (alTail(sp) > 0)) {
+		return []any{alSym("xa-s-put-w"), w, alTail(sp), alSym("none"), ptr, slen, alHead(sp), val}
+	} else if (alTruthy(valOk) && (!(sp == nil)) && ((alTail(sp) > 0) || (w == 2) || (w == 4))) {
+		return []any{alSym("store"), ms, []any{alSym("ptr+"), ptr, alHead(sp)}, alTail(sp), vform}
+	} else if (alTruthy(valOk) && (extraOff == 0) && ((w == 1) || (w == 8))) {
+		return []any{alSym("store"), ms, ptr, idx, vform}
+	} else if ((!(sp == nil)) && (alTail(sp) > 0)) {
+		return []any{alSym("xa-s-put-w"), w, alTail(sp), alSym("none"), ptr, slen, alHead(sp), val}
+	} else if ((w == 1) && (extraOff == 0)) {
+		return []any{alSym("xa-s-byte-put"), alSym("none"), ptr, slen, idx, val}
+	} else {
+		return []any{alSym("xa-s-put-w"), w, extraOff, alSym("none"), ptr, slen, idx, val}
+	}
+}
+
+// Records proven natural base alignment (`4` or `8` bytes) for slice `sl` only when `idx` is an integer literal
+// divisible by `w` (`idx mod w == 0`, so `(base | idx) & (w-1) == 0` / `(base + idx) & (w-1) == 0` strictly implies `base mod w == 0`).
+func xaAirRtSAddMmioAlign(sl any, idx any, w any, fs any) any {
+	if (numberp(idx) && (!f64p(idx)) && (alMod(idx, w) == 0)) {
+		n := alStr(nth(1, sl))
+		z := xaAirRtSZero()
+		fs1 := xaAirRtSFactAdd(fs, alCat("xa-s-al4-", n), z, 0)
+		if (w == 8) {
+			return xaAirRtSFactAdd(fs1, alCat("xa-s-al8-", n), z, 0)
+		} else {
+			return fs1
+		}
+	} else {
+		return fs
+	}
+}
+
+// True when `fs` already proves slice `sl` is naturally `w`-byte aligned and `idx` is an aligned constant offset.
+func xaAirRtSMmioAlignedP(sl any, idx any, w any, fs any) any {
+	return alAnd(
+		numberp(idx),
+		func() any {
+			return alAnd(
+				(!f64p(idx)),
+				func() any {
+					return alAnd(
+						(alMod(idx, w) == 0),
+						func() any {
+							return xaAirRtSDirectP(
+								fs,
+								alCat(func() any { if (w == 8) { return "xa-s-al8-" }; return "xa-s-al4-" }(), alStr(nth(1, sl))),
+								xaAirRtSZero(),
+								0,
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Describes a checked read as (slice index span width), or nil for a different expression.
 func xaAirRtSReadSpan(e any, env any) any {
 	if (!pairp(e)) {
@@ -1966,21 +2255,47 @@ func xaAirRtSAfterAccess(sl any, index any, span any, env any, entry any, fs any
 	}
 }
 
-// Learn only from a directly evaluated checked read, never from an unchecked or conditional subexpression.
-func xaAirRtSAfterRead(e any, env any, entry any, fs any) any {
-	span := xaAirRtSReadSpan(e, env)
-	if (span == nil) {
+// Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or).
+func xaAirRtSAfterReadLoop(stk any, env any, entry any, fs any) any {
+	if (stk == nil) {
 		return fs
 	} else {
-		return xaAirRtSAfterAccess(
-			xaAirRtSSlice(alHead(span), env),
-			nth(1, span),
-			nth(2, span),
-			env,
-			entry,
-			fs,
-		)
+		e := alHead(stk)
+		rest := alTail(stk)
+		span := xaAirRtSReadSpan(e, env)
+		if (!(span == nil)) {
+			sl := xaAirRtSSlice(alHead(span), env)
+			op := alHead(e)
+			fs1 := xaAirRtSAfterAccess(sl, nth(1, span), nth(2, span), env, entry, fs)
+			fs2 := func() any {
+				if alEq(op, alSym("mmio-load-u32")) {
+					return xaAirRtSAddMmioAlign(sl, nth(1, span), 4, fs1)
+				} else if alEq(op, alSym("mmio-load-u64")) {
+					return xaAirRtSAddMmioAlign(sl, nth(1, span), 8, fs1)
+				} else {
+					return fs1
+				}
+			}()
+			return xaAirRtSAfterReadLoop(alCons(nth(1, span), rest), env, entry, fs2)
+		} else if (pairp(e) && alTruthy(xaAirProperListP(e))) {
+			op := alHead(e)
+			n := xaListLen(e)
+			if ((n == 2) && alTruthy(xaAirRtSUnopP(op))) {
+				return xaAirRtSAfterReadLoop(alCons(nth(1, e), rest), env, entry, fs)
+			} else if ((n == 3) && (alTruthy(xaAirRtSBinopP(op)) || alTruthy(xaAirRtSShiftP(op)))) {
+				return xaAirRtSAfterReadLoop(alCons(nth(1, e), alCons(nth(2, e), rest)), env, entry, fs)
+			} else {
+				return xaAirRtSAfterReadLoop(rest, env, entry, fs)
+			}
+		} else {
+			return xaAirRtSAfterReadLoop(rest, env, entry, fs)
+		}
 	}
+}
+
+// Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions.
+func xaAirRtSAfterRead(e any, env any, entry any, fs any) any {
+	return xaAirRtSAfterReadLoop([]any{e}, env, entry, fs)
 }
 
 // Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
@@ -2102,6 +2417,7 @@ func xaAirRtSWhileFix(x any, env any, base any, cands any, brk any) any {
 }
 
 // Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
+// Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 func xaAirRtSMmioForm(x any, env any, fs any, writeP any) any {
 	op := alHead(x)
 	w := func() any { if (alEq(op, alSym("mmio-load-u32")) || alEq(op, alSym("mmio-put-u32!"))) { return 4 }; return 8 }()
@@ -2111,6 +2427,12 @@ func xaAirRtSMmioForm(x any, env any, fs any, writeP any) any {
 	args := []any{alCons(w, mode), alHead(sl), nth(1, sl), nth(3, sl), idx}
 	if alTruthy(writeP) {
 		return alCons(alSym("xa-s-mmio-put"), append(args, []any{xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)}))
+	} else if (alEq(mode, alSym("none")) && alTruthy(xaAirRtSMmioAlignedP(sl, idx, w, fs))) {
+		if (w == 8) {
+			return []any{alSym("load-vol"), alSym("i64"), alHead(sl), idx}
+		} else {
+			return []any{alSym("zext"), alSym("i64"), []any{alSym("load-vol"), alSym("i32"), alHead(sl), idx}}
+		}
 	} else {
 		return alCons(alSym("xa-s-mmio-load"), args)
 	}
@@ -2131,7 +2453,7 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			if alEq(xaAirRtSBinding(v, env), alSym("i64")) {
 				return []any{
 					[]any{alSym("set!"), v, xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)},
-					xaAirRtSAssign(fs, alStr(v), nth(2, x), env),
+					xaAirRtSAssign(xaAirRtSAfterRead(nth(2, x), env, fs, fs), alStr(v), nth(2, x), env),
 					nil,
 					brk,
 				}
@@ -2141,11 +2463,13 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 		} else if (alEq(op, alSym("put!")) && (n == 4)) {
 			sl := xaAirRtSMutSlice(nth(1, x), env)
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
-			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
-			mode := xaAirRtSCheckMode(nth(2, x), sl, 1, env, fs)
+			fs1 := xaAirRtSAfterRead(nth(2, x), env, fs, fs)
+			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs1)
+			fs2 := xaAirRtSAfterRead(nth(3, x), env, fs1, fs1)
+			mode := xaAirRtSCheckMode(nth(2, x), sl, 1, env, fs1)
 			return []any{
-				[]any{alSym("xa-s-byte-put"), mode, alHead(sl), nth(1, sl), idx, val},
-				xaAirRtSAfterAccess(sl, nth(2, x), 1, env, fs, fs),
+				func() any { if alEq(mode, alSym("none")) { return xaAirRtSEmitElidedStore(1, 0, sl, nth(2, x), idx, nth(3, x), val, env, fs1) }; return []any{alSym("xa-s-byte-put"), mode, alHead(sl), nth(1, sl), idx, val} }(),
+				xaAirRtSAfterAccess(sl, nth(2, x), 1, env, fs2, fs2),
 				nil,
 				brk,
 			}
@@ -2162,11 +2486,13 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			}()
 			sl := xaAirRtSMutSlice(nth(1, x), env)
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
-			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
-			mode := xaAirRtSCheckMode(nth(2, x), sl, w, env, fs)
+			fs1 := xaAirRtSAfterRead(nth(2, x), env, fs, fs)
+			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs1)
+			fs2 := xaAirRtSAfterRead(nth(3, x), env, fs1, fs1)
+			mode := xaAirRtSCheckMode(nth(2, x), sl, w, env, fs1)
 			return []any{
-				[]any{alSym("xa-s-put-w"), w, 0, mode, alHead(sl), nth(1, sl), idx, val},
-				xaAirRtSAfterAccess(sl, nth(2, x), w, env, fs, fs),
+				func() any { if alEq(mode, alSym("none")) { return xaAirRtSEmitElidedStore(w, 0, sl, nth(2, x), idx, nth(3, x), val, env, fs1) }; return []any{alSym("xa-s-put-w"), w, 0, mode, alHead(sl), nth(1, sl), idx, val} }(),
+				xaAirRtSAfterAccess(sl, nth(2, x), w, env, fs2, fs2),
 				nil,
 				brk,
 			}
@@ -2175,7 +2501,7 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			sl := xaAirRtSMutSlice(nth(1, x), env)
 			return []any{
 				xaAirRtSMmioForm(x, env, fs, true),
-				xaAirRtSAfterAccess(sl, nth(2, x), w, env, fs, fs),
+				xaAirRtSAddMmioAlign(sl, nth(2, x), w, xaAirRtSAfterAccess(sl, nth(2, x), w, env, fs, fs)),
 				nil,
 				brk,
 			}
@@ -2204,11 +2530,13 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			w := nth(1, fld)
 			sl := xaAirRtSMutSlice(nth(3, x), env)
 			idx := xaAirRtSExpr(nth(4, x), alSym("i64"), env, fs)
-			val := xaAirRtSExpr(nth(5, x), alSym("i64"), env, fs)
-			mode := xaAirRtSCheckMode(nth(4, x), sl, (off + w), env, fs)
+			fs1 := xaAirRtSAfterRead(nth(4, x), env, fs, fs)
+			val := xaAirRtSExpr(nth(5, x), alSym("i64"), env, fs1)
+			fs2 := xaAirRtSAfterRead(nth(5, x), env, fs1, fs1)
+			mode := xaAirRtSCheckMode(nth(4, x), sl, (off + w), env, fs1)
 			return []any{
-				[]any{alSym("xa-s-put-w"), w, off, mode, alHead(sl), nth(1, sl), idx, val},
-				xaAirRtSAfterAccess(sl, nth(4, x), (off + w), env, fs, fs),
+				func() any { if alEq(mode, alSym("none")) { return xaAirRtSEmitElidedStore(w, off, sl, nth(4, x), idx, nth(5, x), val, env, fs1) }; return []any{alSym("xa-s-put-w"), w, off, mode, alHead(sl), nth(1, sl), idx, val} }(),
+				xaAirRtSAfterAccess(sl, nth(4, x), (off + w), env, fs2, fs2),
 				nil,
 				brk,
 			}

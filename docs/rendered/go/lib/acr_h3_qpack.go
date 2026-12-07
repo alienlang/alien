@@ -1364,7 +1364,7 @@ func qpackApplyDecoderStream(tbl QpackTable, buf string) QpackStreamRes {
 	return decStreamLoop(tbl, buf, 0)
 }
 
-// Fast-path static QPACK encoding for common HTTP/3 headers (zero vector allocation).
+// Fast-path static QPACK encoding for common HTTP/3 headers (zero static-table linear scan).
 // local
 func encFieldFast(name string, value string) string {
 	if (alEqual(name, ":method") && alEqual(value, "GET")) {
@@ -1386,6 +1386,21 @@ func encFieldFast(name string, value string) string {
 			return bytesByte(196)
 		} else {
 			return alCat(bytesByte(84), qpackEncodeStr(0, 7, value, nil, nil))
+		}
+	} else if (alEqual(name, "x-content-type-options") && alEqual(value, "nosniff")) {
+		return bytesByte(253)
+	} else if alEqual(name, "content-type") {
+		if alEqual(value, "application/json") {
+			return bytesByte(238)
+		} else if alEqual(value, "text/html; charset=utf-8") {
+			return bytesByte(244)
+		} else if alEqual(value, "text/plain") {
+			return bytesByte(245)
+		} else if (alEqual(value, "application/json; charset=utf-8") ||
+			alEqual(value, "text/plain; charset=utf-8")) {
+			return alCat(bytesByte(95), bytesByte(29), qpackEncodeStr(0, 7, value, nil, nil))
+		} else {
+			return ""
 		}
 	} else {
 		return ""

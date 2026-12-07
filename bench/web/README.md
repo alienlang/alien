@@ -2,11 +2,16 @@
 
 Reproducible head-to-head server benchmarks comparing **AlienWeb (`exp.web`, pure `.aln` on ACR, `--acr --strict-types -O2`)** against hand-written C and Rust baselines and the most popular web stacks in Go, Bun, Node.js, Python and Ruby on matched workloads. Every arm uses `W=4` workers (`ALIEN_ACR_WORKERS=4`, `GOMAXPROCS=4`, 4 cluster, Gunicorn, Uvicorn or Puma workers, 4 C or Rust threads). Response checksums are verified on every run, and a run whose checksum differs from the others fails the suite.
 
-All numbers below come from verified runs on commit `944d1f30` (Wave 4) on a Linux x86-64, AMD EPYC Genoa 192-vCPU shared host, except the two Ruby stack rows (commit `57b7f135`, see below). The core suite reports the median of 5 runs; the 14-stack suite and the extended suite report the median of 3 runs. The suites are separate runs under different host load, so the shared arms differ by run-to-run noise (for example AlienWeb W1 is 475k req/s in the core run and 571k req/s in the stacks run).
+The Core, 14-stack, and prior quiet-host Extended tables below come from verified runs on commit `944d1f30` (Wave 4) on a Linux x86-64, AMD EPYC Genoa 192-vCPU shared host, except the two Ruby stack rows (commit `57b7f135`, see below); the pinned `RUNS=5` Extended Protocol & Core Sweep section and [`results_protocols.json`](results_protocols.json) come from the `feat/web-ext-perf-sweep` optimization branch based on `85f89a34f`. The core suite reports the median of 5 runs; the 14-stack suite and the prior extended suite report the median of 3 runs. The suites are separate runs under different host load, so the shared arms differ by run-to-run noise (for example AlienWeb W1 is 475k req/s in the core run and 571k req/s in the stacks run).
 
 See also:
+- **Protocol & Core Sweep Chart (`RUNS=5` pinned)**: [`docs/assets/alienweb-protocols.svg`](../../docs/assets/alienweb-protocols.svg) (auto-generated from [`results_protocols.json`](results_protocols.json) via [`render_svg.aln`](render_svg.aln)).
 - **TechEmpower-style 5-endpoint HTTP + AlienDB suite**: [`bench/web/techempower/README.md`](techempower/README.md) (`/json`, `/db`, `/queries?queries=20`, `/fortunes`, `/updates?queries=20`), visualized in [`docs/assets/alienweb-benchmarks.svg`](../../docs/assets/alienweb-benchmarks.svg), with the companion strict-typed starter service [`examples/web/starter_api.aln`](../../examples/web/starter_api.aln).
 - **Consolidated AlienWeb test gate**: `make test-web` or `build/alien-runner web` ([`tests/web/run_web_tests.aln`](../../tests/web/run_web_tests.aln): 25 fast / 28 `--full` suites).
+
+<p align="center">
+  <img src="../../docs/assets/alienweb-protocols.svg" alt="AlienWeb Extended Protocol and Core HTTP/1.1 Benchmark Results (640px mobile-friendly)" width="640">
+</p>
 
 ## Workloads
 
@@ -163,7 +168,30 @@ GO_BIN=/usr/bin/go RUSTC_BIN=$HOME/.cargo/bin/rustc BUN_BIN=$HOME/.bun/bin/bun \
 
 Go is required for the shared load generator (the runner prints `[SKIP] loadgen: go not found` and exits otherwise). Every other stack is optional: a missing compiler, runtime, npm package (`fastify`, `express`; `NODE_PATH` is honored), Python package (`fastapi`, `uvicorn`, `aiohttp`, `flask`, `gunicorn`, `django`, `jinja2`) or Ruby gem (`puma`, `rack`, `sinatra`) prints `[SKIP] <stack>: <tool> not found` and that arm is left out of the results instead of being reported as a pass. The runner prints the detected versions first and kills every server's whole process tree after each sample.
 
-## Extended Results (median of 3 runs)
+## Extended Protocol & Core Sweep (`RUNS=5`, pinned `W=4`)
+
+Measured on a Linux x86-64 host (`192` logical CPUs, background 1-minute load `180.04` to `175.38`, pinned `server=166,138,120,182`, `client=86,181,31,58,62,98,9,119`, `W=4` workers, `RUNS=5`, alternating arm order) with exact per-round samples recorded in [`results_protocols.json`](results_protocols.json) and rendered into [`docs/assets/alienweb-protocols.svg`](../../docs/assets/alienweb-protocols.svg) via `./bench/web/render_svg.aln`. Because this sweep ran under ~180 background host load on 192 vCPUs, several min/max ranges overlap (`W2`, `W5`, `W6`, and `W3` vs. C), so ratios reflect in-sweep medians rather than noise-free statistical significance. Checksums are byte-identical across arms on W1, W2, W2b, W3, W5, W6, W7, and W8a; on W4, Go `html/template` emits equivalent HTML entities (`&#34;`/`&#39;`, checksum `3f4ec3b52cc7f440` vs. `7eb03ff397c1fd40`), checked for run-to-run determinism:
+
+- **Extended Protocols (higher in-sweep median across all 5 head-to-head arms + pure-Alien HTTP/3; min/max ranges overlap on W2, W5, and W6 under ~180 host load)**:
+  - **W2 (TLS 1.3 + HTTP/2 JSON)**: AlienWeb **22,288 req/s** (`p50` `399 us`, `7.05 MB` RSS) vs. Go 1.27.3 `14,864 req/s` (`p50` `558 us`, `14.60 MB` RSS) -> **1.50x** Go median at **2.07x** less memory.
+  - **W2b (HTTP/3 + QUIC JSON)**: AlienWeb `h3_server` **11,333 req/s** (peak `14,350`, `p50` `1,035 us`, `7.44 MB` server RSS; uses pooled H3 request workers and static QPACK fast paths).
+  - **W5 (Live CDC, 1,000 subs)**: AlienWeb **542,918 deliv/s** (`p50` `632 us`, `p99` `2,767 us`, `48.7 MB`) vs. Go 1.27.3 `441,858 deliv/s` (`p50` `671 us`, `p99` `6,623 us`, `21.1 MB`) -> **1.23x** Go median with 58% lower `p99`.
+  - **W5 (Live CDC, 5,000 subs)**: AlienWeb **591,250 deliv/s** (`p99` `24,373 us`, `160.4 MB`) vs. Go 1.27.3 `534,399 deliv/s` (`p99` `25,264 us`, `83.2 MB`) -> **1.11x** Go median (Go keeps lower RSS at 5k actors).
+  - **W6 (Web + DB MVCC, 10k rows)**: AlienWeb + AlienDB **53,213 req/s** (`p99` `2,294 us`, `11.3 MB`) vs. Go 1.27.3 `47,452 req/s` (`p99` `2,901 us`, `14.0 MB`) -> **1.12x** Go median at 19% less memory.
+  - **W7 (`wasm32-web` Browser RPC)**: Wasm ALNR + Alien ACR **51,125 req/s** (`p50` `247 us`, `3.20 MB` server RSS) vs. Node.js v24 JSON `17,870 req/s` (`p50` `617 us`, `79.7 MB` server RSS) -> **2.86x** Node median at **24.9x** less server memory.
+- **Core HTTP/1.1 & Binary RPC (same pinned `RUNS=5` sweep)**:
+  - **W1 (Dynamic JSON API)**: AlienWeb **254,062 req/s** (`5.90 MB`) exceeds Bun 1.3.11 (**1.55x**), Go 1.27.3 (**2.18x**), and Node.js v24 (**3.75x**) medians; reaches `0.92x` minimal hand-written C `-O3` (`275,240`) with lower `p99` (`2,051` vs `2,590 us`).
+  - **W3 (Typed Binary RPC `ALNR` v1)**: AlienWeb **295,752 RPC/s** (`4.25 MB`) posts the highest in-sweep median across all 5 arms (**1.03x** C `-O3` median with overlapping min/max ranges, **1.20x** Go, **1.35x** Bun, **2.46x** Node).
+  - **W4 (Escaped SSR HTML, 100-Row Table)**: AlienWeb **42,486 pages/s** (`5.03 MB`) posts the highest in-sweep median across all 5 arms (**1.61x** C `-O3`, **2.52x** Bun, **4.89x** Node, **13.08x** Go).
+  - **W8a (HTTP/1.1 + 10k KV)**: AlienWeb **216,344 req/s** (`6.89 MB`) exceeds Bun (**1.41x**), Go (**2.19x**), and Node (**3.65x**) medians; `0.78x` minimal C `-O3` (`277,479`).
+
+Optimizations behind this sweep (all general-purpose in `lib/`):
+- **HTTP/1.1 (`lib/exp/web/server.aln`)**: 2-slot validated HTTP/1.1 header-block cache (accelerating multi-header keep-alive clients such as Go `net/http` in W6 as well as W1/W4/W8a), 7-byte SWAR target validation via `bytes-u56-at`, and direct non-pipelined flush.
+- **HTTP/2 (`lib/acr_h2.aln`, `lib/acr_h2_conn.aln`)**: single-slot HPACK response header cache on unchanged `HpackCtx`, direct small-body DATA framing bypassing pending-queue copies, and batched `H2SrvWriterEvs` coordinator notifications.
+- **HTTP/3 (`lib/acr_h3.aln`, `lib/acr_h3_qpack.aln`, `lib/exp/web/h3_server.aln`)**: per-connection pooled request worker actors with verdict-synchronized mailbox hygiene (eliminating per-stream `spawn`/`monitor`/`DOWN` churn), static QPACK fast paths for `x-content-type-options` and `content-type`, in-place `!i64-vec` gate stats, and 7-byte SWAR target validation.
+- **Live CDC & SSE (`lib/exp/web/live.aln`, `lib/exp/web/sse.aln`)**: zero-alloc SIMD `bytes-find-json-special` fast path and `strbuf-push-i64!` in `live-patch-encode-json`, plus cached O(N) SIMD EOL scanning in `sse-event-bytes`.
+
+## Extended Results (prior quiet-host snapshot, median of 3 runs)
 
 Measured with `RUNS=3 ./bench/web/run_extended_bench.sh` on commit `944d1f30`. Ranges and "quiet" figures come from additional runs on a lightly loaded host, as noted.
 

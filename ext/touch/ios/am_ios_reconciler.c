@@ -116,7 +116,7 @@ struct AmIosHost {
   uint64_t next_bind_incarnation;
   PendingScroll *pending_scrolls;
   uint32_t pending_scroll_count, pending_scroll_cap;
-  bool apply_in_progress, deferred_destroy, needs_full_reset;
+  bool apply_in_progress, bulk_update_in_progress, deferred_destroy, needs_full_reset;
 #ifdef IOS_HAS_OWNER_THREAD
   pthread_t owner_thread;
 #endif
@@ -1514,8 +1514,11 @@ int am_ios_host_hot_reload(AmIosHost *h, const uint8_t *b, size_t n,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
-  return finish_turn(h, am_app_hot_reload(h->app, b, n, vp, vn, &p, &m), &p,
-                     &m, NULL);
+  h->bulk_update_in_progress = true;
+  int out = finish_turn(h, am_app_hot_reload(h->app, b, n, vp, vn, &p, &m), &p,
+                        &m, NULL);
+  h->bulk_update_in_progress = false;
+  return out;
 }
 int am_ios_host_hot_reload_diff(AmIosHost *h, const uint8_t *b, size_t n,
                                 const uint8_t *vp, size_t vn) {
@@ -1530,8 +1533,11 @@ int am_ios_host_hot_reload_diff(AmIosHost *h, const uint8_t *b, size_t n,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
-  return finish_turn(h, am_app_hot_reload_diff(h->app, b, n, vp, vn, &p, &m), &p,
-                     &m, NULL);
+  h->bulk_update_in_progress = true;
+  int out = finish_turn(h, am_app_hot_reload_diff(h->app, b, n, vp, vn, &p, &m),
+                        &p, &m, NULL);
+  h->bulk_update_in_progress = false;
+  return out;
 }
 int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a,
                                          const uint8_t *r, size_t rn,
@@ -1552,11 +1558,18 @@ int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
-  return finish_turn(
+  h->bulk_update_in_progress = true;
+  int out = finish_turn(
       h, am_app_hot_reload_authenticated(h->app, a, r, rn, vp, vn, &p, &m, mac),
       &p, &m, NULL);
+  h->bulk_update_in_progress = false;
+  return out;
 }
 #endif
+
+bool am_ios_host_is_bulk_update(const AmIosHost *h) {
+  return h ? h->bulk_update_in_progress : false;
+}
 
 static int send_event(AmIosHost *h, uint8_t kind, uint32_t node,
                       uint32_t handler, uint32_t ts, int64_t a0, int32_t a1,
