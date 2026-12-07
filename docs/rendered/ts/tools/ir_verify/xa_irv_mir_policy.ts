@@ -1802,6 +1802,8 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_u8_vec_len") ||
         al_equal(nm, "rt_b_u8_vec_sum"))) {
         return 1n;
+      } else if ((al_equal(nm, "rt_b_u8_vec_adc_rows") || al_equal(nm, "rt_b_u8_vec_hamming_rows"))) {
+        return 6n;
       } else {
         return -1n;
       }
@@ -1867,7 +1869,7 @@ function xavAmirRtArityFfi(nm: string): bigint {
       {
         if (al_equal(nm, "rt_ffi_box_f64")) {
           return 0n;
-        } else if (al_equal(nm, "rt_ffi_bool_to_val")) {
+        } else if ((al_equal(nm, "rt_ffi_bool_to_val") || al_equal(nm, "rt_ffi_bmi2_probe"))) {
           return 1n;
         } else {
           return -1n;
@@ -1901,6 +1903,14 @@ function xavAmirRtArityFfi(nm: string): bigint {
       {
         if (al_equal(nm, "rt_ffi_i64_to_val")) {
           return 1n;
+        } else {
+          return -1n;
+        }
+      }
+      case 108n:
+      {
+        if ((al_equal(nm, "rt_ffi_leb128_dec_bmi2") || al_equal(nm, "rt_ffi_leb128_enc_bmi2"))) {
+          return 5n;
         } else {
           return -1n;
         }
@@ -2222,7 +2232,13 @@ function xavAmirRtArity(tgt: string): bigint {
     al_equal(tgt, "rt_val_to_i64") ||
     al_equal(tgt, "rt_val_to_raw_i64") ||
     al_equal(tgt, "rt_neg") ||
-    al_equal(tgt, "rt_fbip_reverse"))) {
+    al_equal(tgt, "rt_fbip_reverse") ||
+    al_equal(tgt, "rt_sb_longjmp") ||
+    al_equal(tgt, "rt_aead_hw_probe") ||
+    al_equal(tgt, "rt_aead_aes128_ecb_hw") ||
+    al_equal(tgt, "rt_aead_aes128_gcm_hw") ||
+    al_equal(tgt, "rt_aead_aes256_gcm_hw") ||
+    al_equal(tgt, "rt_aead_chacha20_avx2"))) {
     return 1n;
   } else if ((al_equal(tgt, "rt_add2") ||
     al_equal(tgt, "rt_add2_fold") ||
@@ -2238,13 +2254,21 @@ function xavAmirRtArity(tgt: string): bigint {
     al_equal(tgt, "rt_str_append2") ||
     al_equal(tgt, "rt_rem_slot") ||
     al_equal(tgt, "rt_f64_both") ||
-    al_equal(tgt, "rt_arena_unwind_to_depth"))) {
+    al_equal(tgt, "rt_arena_unwind_to_depth") ||
+    al_equal(tgt, "rt_cstr_to_num") ||
+    al_equal(tgt, "rt_vref_f64s") ||
+    al_equal(tgt, "rt_vref_i64s") ||
+    al_equal(tgt, "rt_fbip_f64_beam_pop"))) {
     return 2n;
   } else if ((al_equal(tgt, "rt_slice_chk") ||
     al_equal(tgt, "rt_str_range_to_str") ||
-    al_equal(tgt, "rt_str_range_to_sym"))) {
+    al_equal(tgt, "rt_str_range_to_sym") ||
+    al_equal(tgt, "rt_crc32c_hw") ||
+    al_equal(tgt, "rt_sha256_blocks_shani"))) {
     return 3n;
-  } else if ((al_equal(tgt, "rt_map_get_str_range") || al_equal(tgt, "rt_str_range_eq"))) {
+  } else if ((al_equal(tgt, "rt_map_get_str_range") ||
+    al_equal(tgt, "rt_str_range_eq") ||
+    al_equal(tgt, "rt_clone_thread"))) {
     return 4n;
   } else {
     return 6n;

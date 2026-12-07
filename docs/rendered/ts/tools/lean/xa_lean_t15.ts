@@ -3826,7 +3826,8 @@ function xalT15Rounds(forms: unknown, gt: unknown, n: bigint): unknown {
   return xalLetOk(
     (_o(xalT15ChkOverlap(mapKeys(al_at(gt, 0n)), gt)))(
       _i(xalT15ChkAllInsts(mapKeys(al_at(gt, 2n)), gt)),
-      gens(xalT15CollectGens(forms, gt, new Map()))
+      gens(xalT15CollectGens(forms, gt, new Map())),
+      _a(((n === 0n) ? xat9AuditT15Gens(forms, gens) : cons(true, null)))
     ),
     (() => {
       const gt2 = xalT15Gt(al_at(gt, 0n), al_at(gt, 1n), al_at(gt, 2n), al_at(gt, 3n), gens, al_at(gt, 5n), al_at(gt, 6n), al_at(gt, 7n));
