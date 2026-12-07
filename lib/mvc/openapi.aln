@@ -1,7 +1,7 @@
 ;;; Pure OpenAPI bridge for AlienMVC route and schema metadata.
 (module mvc.openapi
   (export
-    ApiModel api-model ApiBinding make-apibinding make-apibinding-ex MvcApiCfg make-mvcapicfg
+    ApiModel api-model ApiBinding make-apibinding make-apibinding-ex apibinding-with-statuses MvcApiCfg make-mvcapicfg
     ApiAuthView AuthSession AuthBearer AuthPublic
     mvc-openapi-auth-view mvc-openapi-check-boot mvc-openapi-build mvc-openapi-emit-opts mvc-openapi-render
     mvc-openapi-conformance ApiServeMode ApiServeOff ApiServeDevLoopback ApiServeAuthenticated ApiServePublic
@@ -19,39 +19,47 @@
   ;; Keep model field projections and the name-only secret audit inventory together.
   (struct ApiModel (name str) (fields (list core/ApiFieldMeta)) (secret-names (list str)))
 
-  ;; Bind an OpenAPI contract for a single method or every method of a handler, with optional description and parameters.
+  ;; Bind an OpenAPI contract for a single method or every method of a handler, with optional description,
+  ;; extra parameters, and per-route extra HTTP status codes (e.g. 304, 412, 428).
   (data ApiBinding
     (ApiBind (handler str) (method (? str)) (req-schema (? str)) (resp oa/OaRespShape)
-      (status i64) (media str) (summary str) (desc str) (params (list oa/OaParam))))
+      (status i64) (media str) (summary str) (desc str) (params (list oa/OaParam)) (extra-statuses (list i64))))
 
-  ;; Construct an ApiBinding with default empty description and no extra header/query parameters.
+  ;; Construct an ApiBinding with default empty description, no extra parameters, and no extra status codes.
   (def make-apibinding ((handler str) (method (? str)) (req-schema (? str)) (resp oa/OaRespShape)
                         (status i64) (media str) (summary str)) -> ApiBinding
-    (ApiBind handler method req-schema resp status media summary "" nil))
+    (ApiBind handler method req-schema resp status media summary "" nil nil))
 
   ;; Construct an ApiBinding with explicit operation description and extra header/query parameters (e.g. If-Match).
   (def make-apibinding-ex ((handler str) (method (? str)) (req-schema (? str)) (resp oa/OaRespShape)
                            (status i64) (media str) (summary str) (desc str) (params (list oa/OaParam))) -> ApiBinding
-    (ApiBind handler method req-schema resp status media summary desc params))
+    (ApiBind handler method req-schema resp status media summary desc params nil))
+
+  ;; Attach per-operation extra HTTP status codes (e.g. 304, 412, 428) to an ApiBinding so only routes that
+  ;; genuinely emit those statuses declare them in OpenAPI responses.
+  (def apibinding-with-statuses ((b ApiBinding) (codes (list i64))) -> ApiBinding
+    (match b ((ApiBind h m rq rp st md sm ds ps _) (ApiBind h m rq rp st md sm ds ps codes))))
 
   ;; Extract handler name from ApiBinding.
-  (def- apibinding-handler ((b ApiBinding)) -> str (match b ((ApiBind h _ _ _ _ _ _ _ _) h)))
+  (def- apibinding-handler ((b ApiBinding)) -> str (match b ((ApiBind h _ _ _ _ _ _ _ _ _) h)))
   ;; Extract optional HTTP method override from ApiBinding.
-  (def- apibinding-method ((b ApiBinding)) -> (? str) (match b ((ApiBind _ m _ _ _ _ _ _ _) m)))
+  (def- apibinding-method ((b ApiBinding)) -> (? str) (match b ((ApiBind _ m _ _ _ _ _ _ _ _) m)))
   ;; Extract optional request schema name from ApiBinding.
-  (def- apibinding-req-schema ((b ApiBinding)) -> (? str) (match b ((ApiBind _ _ rq _ _ _ _ _ _) rq)))
+  (def- apibinding-req-schema ((b ApiBinding)) -> (? str) (match b ((ApiBind _ _ rq _ _ _ _ _ _ _) rq)))
   ;; Extract response shape from ApiBinding.
-  (def- apibinding-resp ((b ApiBinding)) -> oa/OaRespShape (match b ((ApiBind _ _ _ rp _ _ _ _ _) rp)))
+  (def- apibinding-resp ((b ApiBinding)) -> oa/OaRespShape (match b ((ApiBind _ _ _ rp _ _ _ _ _ _) rp)))
   ;; Extract success HTTP status code from ApiBinding.
-  (def- apibinding-status ((b ApiBinding)) -> i64 (match b ((ApiBind _ _ _ _ st _ _ _ _) st)))
+  (def- apibinding-status ((b ApiBinding)) -> i64 (match b ((ApiBind _ _ _ _ st _ _ _ _ _) st)))
   ;; Extract response media type from ApiBinding.
-  (def- apibinding-media ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ md _ _ _) md)))
+  (def- apibinding-media ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ md _ _ _ _) md)))
   ;; Extract operation summary from ApiBinding.
-  (def- apibinding-summary ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ _ sm _ _) sm)))
+  (def- apibinding-summary ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ _ sm _ _ _) sm)))
   ;; Extract optional operation description from ApiBinding.
-  (def- apibinding-desc ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ _ _ ds _) ds)))
+  (def- apibinding-desc ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ _ _ ds _ _) ds)))
   ;; Extract optional extra operation parameters from ApiBinding.
-  (def- apibinding-params ((b ApiBinding)) -> (list oa/OaParam) (match b ((ApiBind _ _ _ _ _ _ _ _ ps) ps)))
+  (def- apibinding-params ((b ApiBinding)) -> (list oa/OaParam) (match b ((ApiBind _ _ _ _ _ _ _ _ ps _) ps)))
+  ;; Extract optional per-operation extra status codes from ApiBinding.
+  (def- apibinding-extra-statuses ((b ApiBinding)) -> (list i64) (match b ((ApiBind _ _ _ _ _ _ _ _ _ es) es)))
 
   ;; Pure source of truth shared by CLI generation, response conformance and serving actions.
   (struct MvcApiCfg (title str) (version str) (desc str) (servers (list str)) (origin str) (bearer-on bool)
@@ -317,11 +325,13 @@
                               ((equal extra-desc "") base-desc)
                               (t (cat base-desc " " extra-desc))))
                   (base-params (if mut (append (cdr p) (list (csrf-param (eq (core/routedoc-format d) 'json)))) (cdr p)))
-                  (all-params (append base-params (apibinding-params b))))
+                  (all-params (append base-params (apibinding-params b)))
+                  (safe-codes (if (safe-method-p m) (list 304 412) nil))
+                  (extra-codes (append safe-codes (apibinding-extra-statuses b))))
              (res/Ok (make-operation
                (oa/make-openapiroute m (car p) id (apibinding-summary b) desc all-params
                  (apibinding-req-schema b) (oa/oa-shape-schema shape) sec nil)
-               (oa/make-oaopmeta id status media shape))))))))))
+               (oa/make-oaopmeta-ex id status media shape extra-codes))))))))))
 
   ;; Choose an operation's binding with explicit method overrides taking precedence over REST inference.
   (def- operation-binding ((cfg MvcApiCfg) (d core/RouteDoc) (m str)) -> (res/Result (? ApiBinding) str)
@@ -376,9 +386,10 @@
         (list (oa/make-oasecscheme "sessionCookie" (oa/SecApiKeyCookie (trc/mvc-session-cookie-name-for-origin (mvcapicfg-origin cfg)))
                 "MVC session cookie")) nil)))
 
-  ;; Standard MVC responses are shared by the spec (304 on safe methods, 412/428 for preconditions, 429 rate limit).
+  ;; Standard MVC error responses shared by the spec (safe GET/HEAD routes also emit 304/412 automatically via the
+  ;; conditional/encode seam; unsafe routes opt into 412/428 per-route via apibinding-with-statuses).
   (def- mvc-emit-opts ((ms (list oa/OaOpMeta))) -> oa/OaEmitOpts
-    (oa/make-oaemitopts (list 304 400 404 412 429 503) (list 401 403) (list 413 415 422 428)
+    (oa/make-oaemitopts (list 400 404 429 503) (list 401 403) (list 413 415 422)
       (list (cons 422 "MvcValidationErrors")) t ms))
 
   ;; Validate the final spec once for all artifact kinds, retaining the companion operation contracts.
@@ -390,10 +401,14 @@
        (match (operations cfg (car bs) (cdr bs) (map) nil nil)
          ((res/Err e) (res/Err e))
          ((res/Ok ops)
-          (let* ((rs (car ops)) (spec (oa/make-openapispec (mvcapicfg-title cfg) (mvcapicfg-version cfg)
-                                   (mvcapicfg-desc cfg) (mvcapicfg-servers cfg) schemas (security cfg rs) rs)))
+          (let* ((rs (car ops)) (opts (mvc-emit-opts (cdr ops)))
+                 (spec (oa/make-openapispec (mvcapicfg-title cfg) (mvcapicfg-version cfg)
+                         (mvcapicfg-desc cfg) (mvcapicfg-servers cfg) schemas (security cfg rs) rs)))
             (match (oa/openapi-validate spec)
-              ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (cons spec (mvc-emit-opts (cdr ops))))))))))))
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (match (oa/openapi-validate-opts spec opts)
+                 ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (cons spec opts))))))))))))
 
   ;; Audit the complete schema graph before deriving any operations.
   (def- build-all ((cfg MvcApiCfg)) -> (res/Result (pair oa/OpenApiSpec oa/OaEmitOpts) str)
