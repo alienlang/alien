@@ -1,6 +1,10 @@
 ;;; bench/db/bench_10m_pager.aln -- 10M-row variable-schema exp.db.pager_schema table in a 16 MiB buffer pool
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file bench/db/bench_10m_pager.aln --run main --args '(10000000)'
-;;; Pairs with bench/db/bench_10m_oss.cpp (RocksDB / LMDB, same rows, keys, probes and checksums).
+;;; Entry points: main (16 MiB bounded pool, covering index on ts; pairs with RocksDB), mmap (the same with
+;;; pschema-open-mmap: pager.db and heap.dat mapped read-only; pairs with LMDB) and plain (pool, standard
+;;; loc-checked index: the pre-covering baseline). Each takes the row count.
+;;; Pairs with bench/db/bench_10m_oss.cpp (RocksDB / LMDB, same rows, keys, probes and checksums); every checksum is
+;;; also compared with its closed-form ground truth (truth=ok / truth=BAD).
 ;;; Rows (pk, ts i64 = pk / 4, cat str "c" + 3 digits, score f64, flag bool) with a disk-backed secondary index on
 ;;; ts. Phases, every one checksummed:
 ;;;   load    n rows in batches of 10,000 (pschema-put-batch: one heap write, two pager batches), a commit each
@@ -66,9 +70,14 @@
     (i64-vec-set st (ps/pschema-ix-count) acc)
     (let* ((pk (probe i n))
            ((s1 !i64-vec) (ps/pschema-get st pk))
-           (row (ps/pschema-row (i64-vec-ref s1 (ps/pschema-ix-fd)) (i64-vec-ref s1 (ps/pschema-ix-loc)) pk))
+           (row (st-row s1 pk))
            (v (if (null row) -1000000000 (match (at (dbt/dbrow-vals row) 0) ((dbt/DbInt x) x) (_ -1000000000)))))
       (gets s1 (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; The row of pk at the loc register, read through the heap mapping when the table has one (a borrow of the state).
+(defmacro st-row (st pk)
+  `(ps/pschema-row-at (i64-vec-ref ,st (ps/pschema-ix-hmap)) (i64-vec-ref ,st (ps/pschema-ix-hmlen))
+                      (i64-vec-ref ,st (ps/pschema-ix-fd)) (i64-vec-ref ,st (ps/pschema-ix-loc)) ,pk))
 
 ;; Sum of the n result pks of the scan buffer from slot i.
 (def- sum-pks ((st !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec
@@ -115,8 +124,34 @@
     (i64-vec-set st (ps/pschema-ix-count) bad)
     (let* ((pk (probe (fx+ i 7777777) n))
            ((s1 !i64-vec) (ps/pschema-get st pk))
-           (row (ps/pschema-row (i64-vec-ref s1 (ps/pschema-ix-fd)) (i64-vec-ref s1 (ps/pschema-ix-loc)) pk)))
+           (row (st-row s1 pk)))
       (verify s1 (fx+ i 1) cnt n (if (equal row (mk-row pk)) bad (fx+ bad 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Closed-form ground truth of every checksum (independent of any engine)
+;; ---------------------------------------------------------------------------
+
+;; Sum of pk / 4 over the get probes i .. cnt-1.
+(def- truth-get ((i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt) acc (truth-get (fx+ i 1) cnt n (fx+ acc (fx/ (probe i n) 4)))))
+
+;; Sum of the pks (< n) whose ts lies in [lo, hi]: pks 4 lo .. min(4 hi + 3, n - 1).
+(def- pk-sum ((lo i64) (hi i64) (n i64)) -> i64
+  (let* ((a (fx* lo 4))
+         (b0 (fx+ (fx* hi 4) 3))
+         (b (if (fx< b0 n) b0 (fx- n 1))))
+    (if (fx< b a) 0 (fx/ (fx* (fx+ a b) (fx+ (fx- b a) 1)) 2))))
+
+;; Ground truth of the idxeq (w 1) or idxrng (w 25) phase over queries i .. cnt-1.
+(def- truth-idx ((i i64) (cnt i64) (nts i64) (n i64) (w i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let ((lo (if (fx= w 1) (probe i nts) (probe i (fx- nts 25)))))
+      (truth-idx (fx+ i 1) cnt nts n w (fx+ acc (pk-sum lo (fx+ lo (fx- w 1)) (fx* 4 nts)))))))
+
+;; Ground truth of the scan phase: each scan returns pks lo .. lo + 99.
+(def- truth-scan ((i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt) acc (let ((lo (probe i (fx- n 100)))) (truth-scan (fx+ i 1) cnt n (fx+ acc (fx+ (fx* lo 100) 4950))))))
 
 ;; Peak resident set size in KiB from /proc/self/status (VmHWM), or -1 when unavailable.
 (def- vm-hwm () -> i64 (!fs-ro !try)
@@ -147,14 +182,32 @@
 (def- line ((tag str) (ns i64) (cnt i64) (chk i64)) -> bool !io
   (let ((_ (print (cat "  " tag "=" (fmt-ms ns) " ms (" (str (ops cnt ns)) " ops/s, chk=" (str chk) ")")))) t))
 
-;; Run every phase over n rows in a fresh scratch table, then remove it. Returns 0 when error-free and every
+;; Open the benchmark table in dir: mode 1 maps pager.db and heap.dat (pschema-open-mmap), else the bounded pool.
+(def- open-table ((dir str) (mode i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx= mode 1) (ps/pschema-open-mmap dir (cols) (pool-frames) 0) (ps/pschema-open dir (cols) (pool-frames) 0)))
+
+;; Index on ts: covering for modes 0 and 1, the standard loc-checked index for mode 2.
+(def- make-index ((st !i64-vec) (mode i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx= mode 2) (ps/pschema-idx-create st 0) (ps/pschema-add-covering-index st 0)))
+
+;; Print the ground-truth comparison of the four read checksums.
+(def- truth-line ((n i64) (nts i64) (g i64) (e i64) (r i64) (sc i64)) -> bool !io
+  (let* ((tg (truth-get 0 1000000 n 0))
+         (te (truth-idx 0 100000 nts n 1 0)) (tr (truth-idx 0 10000 nts n 25 0)) (ts (truth-scan 0 10000 n 0))
+         (ok (and (fx= g tg) (fx= e te) (fx= r tr) (fx= sc ts)))
+         (_ (print (cat "  truth=" (if ok "ok" "BAD") " (get " (str tg) ", idxeq " (str te) ", idxrng " (str tr) ", scan "
+                        (str ts) ")"))))
+    ok))
+
+;; Run every phase over n rows in a fresh scratch table (mode 0 pool + covering index, 1 mmap + covering index, 2 pool
+;; + standard index), then remove it. Returns 0 when error-free, every checksum matches its ground truth and every
 ;; reopened row checks out.
-(def main ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-bench ((n0 i64) (mode i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((n (if (fx< n0 100000) 10000000 n0))
          (dir0 (scratch-dir))
          (dir (if (fx= (len dir0) 0) (error "mktemp -d failed") (cat dir0 "/t")))
          (nts (fx/ (fx+ n 3) 4))
-         ((s0 !i64-vec) (ps/pschema-idx-create (ps/pschema-open dir (cols) (pool-frames) 0) 0))
+         ((s0 !i64-vec) (make-index (open-table dir mode) mode))
          (t0 (sys-time-ns))
          ((s1 !i64-vec) (load s0 0 n))
          (t1 (sys-time-ns))
@@ -164,32 +217,50 @@
          (_c (line "ckpt" (fx- t2 t1) 1 (i64-vec-ref s2 (pg/pager-ix-npages))))
          ((s3 !i64-vec) (gets s2 0 1000000 n 0))
          (t3 (sys-time-ns))
-         (_g (line "get1M" (fx- t3 t2) 1000000 (i64-vec-ref s3 (ps/pschema-ix-count))))
+         (cg (i64-vec-ref s3 (ps/pschema-ix-count)))
+         (_g (line "get1M" (fx- t3 t2) 1000000 cg))
          ((s4 !i64-vec) (idxeq s3 0 100000 nts 0))
          (t4 (sys-time-ns))
-         (_e (line "idxeq100k" (fx- t4 t3) 100000 (i64-vec-ref s4 (ps/pschema-ix-count))))
+         (ce (i64-vec-ref s4 (ps/pschema-ix-count)))
+         (_e (line "idxeq100k" (fx- t4 t3) 100000 ce))
          ((s5 !i64-vec) (idxrng s4 0 10000 nts 0))
          (t5 (sys-time-ns))
-         (_r (line "idxrng10kx25" (fx- t5 t4) 10000 (i64-vec-ref s5 (ps/pschema-ix-count))))
+         (cr (i64-vec-ref s5 (ps/pschema-ix-count)))
+         (_r (line "idxrng10kx25" (fx- t5 t4) 10000 cr))
          ((s6 !i64-vec) (scans s5 0 10000 n 0))
          (t6 (sys-time-ns))
-         (_s (line "scan10kx100" (fx- t6 t5) 10000 (i64-vec-ref s6 (ps/pschema-ix-count))))
+         (cs (i64-vec-ref s6 (ps/pschema-ix-count)))
+         (_s (line "scan10kx100" (fx- t6 t5) 10000 cs))
+         (truth (truth-line n nts cg ce cr cs))
          (pages (i64-vec-ref s6 (pg/pager-ix-npages)))
          (err (i64-vec-ref s6 (ps/pschema-ix-err)))
          (rc (ps/pschema-close s6))
          (t7 (sys-time-ns))
-         ((r0 !i64-vec) (ps/pschema-open dir (cols) (pool-frames) 0))
+         ((r0 !i64-vec) (open-table dir mode))
          (t8 (sys-time-ns))
          ((r1 !i64-vec) (verify r0 0 1000 n 0))
          (bad (i64-vec-ref r1 (ps/pschema-ix-count)))
          (rc2 (ps/pschema-close r1))
          (hwm (vm-hwm))
-         (_rm (sys-exec (list "rm" "-rf" "--" dir0) "")))
+         (_rm (sys-exec (list "rm" "-rf" "--" dir0) ""))
+         (tag (cond ((fx= mode 1) "mmap pager.db + heap.dat, covering index") ((fx= mode 2) "pool, standard index") (t "pool, covering index"))))
     (progn
       (print (cat "  reopen=" (fmt-ms (fx- t8 t7)) " ms (1,000 rows re-checked, mismatches=" (str bad) ")"))
-      (print (cat "AlienDB pager_schema " (str n) " rows (-O2, " (str (fx/ (fx* (pool-frames) 4) 1024)) " MiB pool) | load="
-                  (fmt-ms (fx- t1 t0)) " ms | ckpt=" (fmt-ms (fx- t2 t1)) " ms | get1M=" (fmt-ms (fx- t3 t2))
+      (print (cat "AlienDB pager_schema " (str n) " rows (-O2, " (str (fx/ (fx* (pool-frames) 4) 1024)) " MiB pool, " tag
+                  ") | load=" (fmt-ms (fx- t1 t0)) " ms | ckpt=" (fmt-ms (fx- t2 t1)) " ms | get1M=" (fmt-ms (fx- t3 t2))
                   " ms | idxeq100k=" (fmt-ms (fx- t4 t3)) " ms | idxrng10kx25=" (fmt-ms (fx- t5 t4)) " ms | scan10kx100="
                   (fmt-ms (fx- t6 t5)) " ms | pages=" (str pages) " (" (str (fx/ (fx* pages 4) 1024)) " MiB) | VmHWM="
                   (str (fx/ hwm 1024)) " MiB | err=" (str err)))
-      (if (and (fx= err 0) (fx= rc 0) (fx= rc2 0) (fx= bad 0)) 0 1))))
+      (if (and truth (fx= err 0) (fx= rc 0) (fx= rc2 0) (fx= bad 0)) 0 1))))
+
+;; 16 MiB bounded pool with a covering index on ts (pairs with RocksDB 9.7.3).
+(def main ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (run-bench n0 0))
+
+;; Opt-in read-only mappings of pager.db and heap.dat with a covering index on ts (pairs with LMDB 0.9.33).
+(def mmap ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (run-bench n0 1))
+
+;; 16 MiB bounded pool with the standard loc-checked index on ts (the pre-covering baseline).
+(def plain ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (run-bench n0 2))
