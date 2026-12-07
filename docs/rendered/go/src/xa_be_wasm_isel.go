@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3487,7 +3487,7 @@ func xaBeWasmUnsupInsts(insts any, i any, n any, mc any) any {
 		m := func() any {
 			if (!alTruthy(xaBeWasmOpSupportedP(op))) {
 				return alCat("AIR-L op ", op)
-			} else if ((alEqual(op, "v.load") || alEqual(op, "v.store")) && alTruthy(xaBeWasmVWideP(args))) {
+			} else if (alTruthy(xaBeWasmVopP(op)) && alTruthy(xaBeWasmVWideP(op, args, xaAirInstDsts(ins)))) {
 				return alCat(op, " of a vector that is not 128 bits wide")
 			} else if (alEqual(op, "l.fence") && alTruthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) {
 				return "native hardware I/O fence"
@@ -4625,22 +4625,44 @@ func xaBeWasmSimdOpP(op any) any {
 		alEqual(op, "v.reduce"))
 }
 
-// Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
-// access in one v128 load or store.
-func xaBeWasmVWideP(args any) any {
-	return alAnd(
-		pairp(args),
-		func() any {
-			return alAnd(
-				alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")),
-				func() any {
-					return func() any {
-						ty := xaAirVOpArg1(alHead(args))
-						return (!(pairp(ty) && alEq(alHead(ty), alSym("vec")) && (nth(3, xaBeA64VecInfo(ty)) == 16)))
-					}()
-				},
-			)
-		},
-	)
+// Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
+func xaBeWasmVopP(op any) any {
+	return (stringp(op) && (alLen(op) > 2) && alEqual(alSub(op, 0, 2), "v."))
+}
+
+// Whether vector type ty is a 16-byte (vec T N), the only width SIMD128 holds in one v128.
+func xaBeWasmV128TyP(ty any) any {
+	return (pairp(ty) && alEq(alHead(ty), alSym("vec")) && (nth(3, xaBeA64VecInfo(ty)) == 16))
+}
+
+// Whether any vector type among the dsts types is not 16 bytes wide.
+func xaBeWasmVWideDstsP(dsts any) any {
+	if (dsts == nil) {
+		return nil
+	} else if alTruthy(xaBeWasmVWideTyP(xaAirVDstType(alHead(dsts)))) {
+		return true
+	} else {
+		return xaBeWasmVWideDstsP(alTail(dsts))
+	}
+}
+
+// Whether ty is a (vec T N) type that is not 16 bytes wide (scalar types are never wide).
+func xaBeWasmVWideTyP(ty any) any {
+	return (pairp(ty) && alEq(alHead(ty), alSym("vec")) && (!alTruthy(xaBeWasmV128TyP(ty))))
+}
+
+// Whether v.* op names a vector type SIMD128 cannot hold: a v.load / v.store whose leading imm-type is not a 16-byte
+// vector, any other v.* op whose leading imm-type or result is a vector of another width (every vector operand is
+// some v.* op's result, so checking all of them covers every operand too).
+func xaBeWasmVWideP(op any, args any, dsts any) any {
+	a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+	ty := func() any { if alEq(xaAirVOpTag(a0), alSym("imm-type")) { return xaAirVOpArg1(a0) }; return nil }()
+	if (alEqual(op, "v.load") || alEqual(op, "v.store")) {
+		return (!alTruthy(xaBeWasmV128TyP(ty)))
+	} else if alTruthy(xaBeWasmVWideTyP(ty)) {
+		return true
+	} else {
+		return xaBeWasmVWideDstsP(dsts)
+	}
 }
 
