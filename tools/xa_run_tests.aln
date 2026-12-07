@@ -1731,6 +1731,7 @@
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
   (list "bench/orbital/alien_arm.aln" "bench/orbital/run.aln"
+        "bench/cas_poly/alien_arm.aln" "bench/cas_poly/run.aln"
         "bench/geodesy/alien_arm.aln" "bench/geodesy/run.aln"
         "bench/dist_copula/run.aln" "bench/dist_copula/alien_arm.aln"
         "bench/prox_opt/alien_arm.aln" "bench/prox_opt/run.aln"
@@ -1921,6 +1922,7 @@
                         "tests/exp_pathfind_test.aln" "tests/exp_pathfind_hostile_test.aln"
                         "tests/exp_cas_test.aln" "tests/exp_cas_hostile_test.aln" "tests/exp_cas_oracle_test.aln"
                         "tests/exp_cas_regress_test.aln"
+                        "tests/exp_cas_groebner_test.aln" "tests/exp_cas_groebner_edge_test.aln"
                         "tests/exp_dsp_test.aln" "tests/exp_dsp_hostile_test.aln" "tests/exp_dsp_oracle_test.aln"
                         "tests/exp_prob_test.aln" "tests/exp_prob_edge_test.aln"
                         "tests/exp_bayes_nuts_test.aln" "tests/exp_bayes_nuts_edge_test.aln"
@@ -2224,6 +2226,7 @@
     (xrt-cmd-job "exp-vision-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "vision")) env-s wd nil)
     (xrt-cmd-job "exp-pathfind-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pathfind")) env-s wd nil)
     (xrt-cmd-job "exp-cas-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cas")) env-s wd nil)
+    (xrt-cmd-job "exp-cas-groebner-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cas_groebner")) env-s wd nil)
     (xrt-cmd-job "exp-dsp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "dsp")) env-s wd nil)
     (xrt-cmd-job "exp-spice-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "spice")) env-s wd nil)
     (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
