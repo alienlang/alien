@@ -2957,8 +2957,10 @@ def xa_air_opt_lv_try_loop(fn, fx, lp, iv):
                                 )
                                 if (not (s7 is None)):
                                     return xa_air_opt_lv_emit_map(fn, fx, lp, iv, s7)
-                                else:
+                                elif al_truthy(no_map):
                                     return None
+                                else:
+                                    return xa_air_opt_lv_s_try(fn, fx, lp, iv)
 
 # Tries vectorization on the headers `hdrs` (inner loops first): returns `(fn done real-p)` or nil.
 def xa_air_opt_lv_try_hdrs(hdrs, fn, fx, done):
@@ -2972,13 +2974,15 @@ def xa_air_opt_lv_try_hdrs(hdrs, fn, fx, done):
         iv = (None if (lp is None) else xa_air_opt_loop_iv(lp, fx))
         if (key in done):
             return xa_air_opt_lv_try_hdrs(tail(hdrs), fn, fx, done)
-        elif (iv is None):
+        elif ((iv is None) and (not (lp is None))):
             return xa_air_opt_lv_try_hdrs(tail(hdrs), fn, fx, map_put(done, key, True))
-        elif al_eq(lp[4], sym("entry")):
+        elif ((not (lp is None)) and al_eq(lp[4], sym("entry"))):
             return [xa_air_opt_loop_canon_entry(fn, fx), done, None]
         else:
-            r = xa_air_opt_lv_try_loop(fn, fx, lp, iv)
-            if ((r is None) or (not al_truthy(xa_air_opt_loop_fn_ok_p(head(r))))):
+            r = (xa_air_opt_lv_u_try(fn, fx, h) if (lp is None) else xa_air_opt_lv_try_loop(fn, fx, lp, iv))
+            if al_eq(r, sym("entry")):
+                return [xa_air_opt_loop_canon_entry(fn, fx), done, None]
+            elif ((r is None) or (not al_truthy(xa_air_opt_loop_fn_ok_p(head(r))))):
                 return xa_air_opt_lv_try_hdrs(tail(hdrs), fn, fx, map_put(done, key, True))
             else:
                 vh = tail(r)

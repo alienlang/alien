@@ -1941,7 +1941,10 @@ export function xaAirOptSelftest(): unknown {
     xaAirOptStCollectFails(append(checks, append(xaAirOptStLoopRp8c3Checks(), xaAirOptStW6cChecks())), null),
     append(
       xaAirOptLicmSelftest(),
-      append(xaAirOptKbSelftest(), append(xaAirOptLoopSelftest(), xaAirSroaSelftest()))
+      append(
+        xaAirOptKbSelftest(),
+        append(xaAirOptLoopSelftest(), append(xaAirOptLvSelftest(), xaAirSroaSelftest()))
+      )
     )
   );
   if ((fails === null)) {

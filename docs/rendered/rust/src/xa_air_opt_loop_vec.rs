@@ -3343,8 +3343,10 @@ pub fn xa_air_opt_lv_try_loop(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
                                 };
                                 if (!s7.is_none()) {
                                     xa_air_opt_lv_emit_map(fn_, fx, lp, iv, s7)
-                                } else {
+                                } else if al_truthy(&(no_map)) {
                                     None
+                                } else {
+                                    xa_air_opt_lv_s_try(fn_, fx, lp, iv)
                                 }
                             }
                         }
@@ -3367,13 +3369,19 @@ pub fn xa_air_opt_lv_try_hdrs(hdrs: Val, fn_: Val, fx: Val, done: Val) -> Val {
         let iv = (if lp.is_none() { None } else { xa_air_opt_loop_iv(lp, fx) });
         if done.contains_key(key) {
             xa_air_opt_lv_try_hdrs(tail(hdrs), fn_, fx, done)
-        } else if iv.is_none() {
+        } else if (iv.is_none() && (!lp.is_none())) {
             xa_air_opt_lv_try_hdrs(tail(hdrs), fn_, fx, map_put(done, key, true))
-        } else if al_eq(lp[4], sym("entry")) {
+        } else if ((!lp.is_none()) && al_eq(lp[4], sym("entry"))) {
             vec![xa_air_opt_loop_canon_entry(fn_, fx), done, None]
         } else {
-            let r = xa_air_opt_lv_try_loop(fn_, fx, lp, iv);
-            if (r.is_none() || (!al_truthy(&(xa_air_opt_loop_fn_ok_p(head(r)))))) {
+            let r = if lp.is_none() {
+                xa_air_opt_lv_u_try(fn_, fx, h)
+            } else {
+                xa_air_opt_lv_try_loop(fn_, fx, lp, iv)
+            };
+            if al_eq(r, sym("entry")) {
+                vec![xa_air_opt_loop_canon_entry(fn_, fx), done, None]
+            } else if (r.is_none() || (!al_truthy(&(xa_air_opt_loop_fn_ok_p(head(r)))))) {
                 xa_air_opt_lv_try_hdrs(tail(hdrs), fn_, fx, map_put(done, key, true))
             } else {
                 let vh = tail(r);

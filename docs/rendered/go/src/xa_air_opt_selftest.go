@@ -2261,7 +2261,10 @@ func xaAirOptSelftest() any {
 		),
 		append(
 			xaAirOptLicmSelftest(),
-			append(xaAirOptKbSelftest(), append(xaAirOptLoopSelftest(), xaAirSroaSelftest())),
+			append(
+				xaAirOptKbSelftest(),
+				append(xaAirOptLoopSelftest(), append(xaAirOptLvSelftest(), xaAirSroaSelftest())),
+			),
 		),
 	)
 	if (fails == nil) {
