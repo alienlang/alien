@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2477,6 +2477,36 @@ fn xar_t18_st_rs_kind_concrete(cls: Vec<Val>, ty0: Val, ty: Val, nm: String, v: 
     }
 }
 
+/// Emit a Rust view-mode kind predicate on a universal value (matching `xa_render_py_js_ts_rust_expr` predicates).
+// local
+fn xar_t18_st_rs_kind_dyn(nm: String, v: String) -> String {
+    if (nm == "nil") {
+        concat("(", v, ").is_none()")
+    } else if (nm == "map") {
+        concat("mapp(", v, ")")
+    } else if al_truthy(&(xar_str_eq2(nm, "i64", "fixnum"))) {
+        concat("fixnump(", v, ")")
+    } else if (nm == "int") {
+        concat("intp(", v, ")")
+    } else if al_truthy(&(xar_str_eq2(nm, "f64", "float"))) {
+        concat("f64p(", v, ")")
+    } else if al_truthy(&(xar_str_eq2(nm, "num", "number"))) {
+        concat("numberp(", v, ")")
+    } else if al_truthy(&(xar_str_eq2(nm, "bool", "boolean"))) {
+        concat("boolp(", v, ")")
+    } else if ((nm == "str") || (nm == "string") || (nm == "slice")) {
+        concat("stringp(", v, ")")
+    } else if al_truthy(&(xar_str_eq2(nm, "sym", "symbol"))) {
+        concat("symbolp(", v, ")")
+    } else if (nm == "vec") {
+        concat("vecp(", v, ")")
+    } else if (nm == "list") {
+        concat("listp(", v, ")")
+    } else {
+        concat("al_is_", xar_sanitize_ident(nm, "rust", HashMap::new()), "(", v, ")")
+    }
+}
+
 /// Emit a Rust kind test on `Option<Inner>`, preserving fix61, strict bool, and `Some(false)` nil.
 // local
 fn xar_t18_st_rs_kind_opt(inner_ty: Val, ty0: Val, ty: Val, nm: String, v: String, env: Val, stbl: Val) -> String {
@@ -2489,7 +2519,7 @@ fn xar_t18_st_rs_kind_opt(inner_ty: Val, ty0: Val, ty: Val, nm: String, v: Strin
         if (nm == "nil") {
             concat("(", v, ").is_none()")
         } else {
-            xar_t18_unsupported(concat("type pattern ", format_sexp(ty0), " on universal value"), "rust")
+            concat("(", v, ").as_ref().map_or(false, |__v| ", xar_t18_st_rs_kind_dyn(nm, "__v"), ")")
         }
     } else if (!(al_truthy(&(xar_t18_st_rs_known_kind_p(nm, ty, env, stbl))))) {
         xar_t18_unsupported(concat("type pattern ", format_sexp(ty0)), "rust")
@@ -2631,7 +2661,7 @@ fn xar_t18_st_rs_as(ty0: Val, op_expr: Val, v: String, env: Val, stbl: Val) -> S
     if al_eq(tag, sym("opt")) {
         xar_t18_st_rs_as_opt(det, ty0, ty, nm, v, env, stbl)
     } else if al_eq(tag, sym("dyn")) {
-        xar_t18_unsupported(concat("type narrow ", format_sexp(ty0), " on universal value"), "rust")
+        concat("((", v, ").clone())")
     } else if (al_eq(tag, sym("i64")) && al_truthy(&(xar_str_eq2(nm, "i64", "fixnum")))) {
         v
     } else if (al_eq(tag, sym("i64")) && (nm == "int")) {
@@ -2679,7 +2709,7 @@ fn xar_t18_st_rs_expr(expr: Val, env: Val, stbl: Val) -> String {
         if al_eq(al_at(cls, 0), sym("opt")) {
             xar_t18_st_rs_kind_opt(al_at(cls, 1), ty0, ty, nm, v, env, stbl)
         } else if al_eq(al_at(cls, 0), sym("dyn")) {
-            xar_t18_unsupported(concat("type pattern ", format_sexp(ty0), " on universal value"), "rust")
+            xar_t18_st_rs_kind_dyn(nm, v)
         } else {
             xar_t18_st_rs_kind_concrete(cls, ty0, ty, nm, v, env, stbl)
         }
@@ -2694,9 +2724,22 @@ fn xar_t18_st_rs_expr(expr: Val, env: Val, stbl: Val) -> String {
         let mc = xar_t18_st_rs_classify(xar_t18_st_rs_infer_op(m_op, env, stbl), env, stbl);
         let tag = al_at(mc, 0);
         let inner = (if al_eq(tag, sym("opt")) { xar_t18_st_rs_classify(al_at(mc, 1), env, stbl) } else { mc });
-        let opt_hmap = (al_eq(tag, sym("opt")) && al_eq(al_at(inner, 0), sym("hmap")));
-        let val_opt = xar_ty_opt_p(xar_canon_or_nil_ty(al_at(inner, 1)));
-        if (!(al_eq(tag, sym("hmap")) || al_truthy(&(opt_hmap)))) {
+        let opt_hmap = (
+            al_eq(tag, sym("opt")) &&
+            (
+                al_eq(al_at(inner, 0), sym("hmap")) ||
+                (al_eq(al_at(inner, 0), sym("umap")) || al_eq(al_at(inner, 0), sym("dyn")))
+            )
+        );
+        let val_opt = if al_eq(al_at(inner, 0), sym("hmap")) {
+            xar_ty_opt_p(xar_canon_or_nil_ty(al_at(inner, 1)))
+        } else {
+            None
+        };
+        if (!(al_eq(tag, sym("hmap")) ||
+            al_eq(tag, sym("umap")) ||
+            al_eq(tag, sym("dyn")) ||
+            al_truthy(&(opt_hmap)))) {
             xar_t18_unsupported("record pattern on universal map", "rust")
         } else if al_eq(h, sym("__xar_t18_map_size")) {
             if al_truthy(&(opt_hmap)) {
