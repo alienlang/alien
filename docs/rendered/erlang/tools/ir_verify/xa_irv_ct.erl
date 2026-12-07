@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 128 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_tc_widen/2, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_level_missing/3, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_tc_widen/2, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -194,7 +194,11 @@ xcb_ser(St) ->
 %% Location string for violation messages.
 % -spec xcb_where(xai_cfg_map(), integer()) -> string().
 xcb_where(C, Idx) ->
-    ("[B] " ++ maps:get("fnname", C, nil) ++ " (" ++ maps:get("fn", C, nil) ++ "): inst " ++ al_str(Idx)).
+    Iv = maps:get("iv", C, nil),
+    ("[B] " ++ maps:get("fnname", C, nil) ++ " (" ++ maps:get("fn", C, nil) ++ "): inst " ++ al_str(Idx) ++ case ((is_tuple(Iv) andalso element(1, Iv) =:= al_vec) andalso (Idx >= 0) andalso (Idx < al_len(Iv))) of
+    true -> (" " ++ al_str(al_at(Iv, Idx)));
+    false -> ""
+end).
 
 %% Canonical condition-code name (aliases folded).
 % -spec xcb_cc(string()) -> string().
@@ -2703,15 +2707,17 @@ xcb_split_dump(Form) ->
         end
     end.
 
-%% Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
+%% Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). The header keeps the
+%% stable "CT-CHECK PASS|FAIL [tag] spec levelA=.. levelB=.." prefix and appends the ISA, optimization level, resolved
+%% function and secret parameters; every violation is followed by its class and a one-line remediation hint.
 % -spec xcb_check_form(any(), string(), string(), string(), list(), list()) -> any().
 xcb_check_form(Form, Spec, Tag, Level, Declass, RtTbls) ->
     {values, Oks, Fname, Idxs, Ovr, Serr} = xct_parse_spec(Spec),
     {values, Okd, Lmod, Mir, Derr, Arch} = xcb_split_dump(Form),
     case (Oks =:= nil orelse Oks =:= []) of
-        true -> {values, nil, [Serr]};
+        true -> {values, nil, [("CT-CHECK FAIL [" ++ Tag ++ "] " ++ Spec ++ " error: " ++ Serr)]};
         false -> case (Okd =:= nil orelse Okd =:= []) of
-            true -> {values, nil, [Derr]};
+            true -> {values, nil, [("CT-CHECK FAIL [" ++ Tag ++ "] " ++ Spec ++ " error: " ++ Derr)]};
             false -> case al_truthy(xcb_level_missing(Level, Lmod, Mir)) of
                 true -> {values, nil, [("CT-CHECK FAIL [" ++ Tag ++ "] " ++ Spec ++ " " ++ xcb_level_missing(Level, Lmod, Mir))]};
                 false -> {values, Oka, Msga, Va, Namea} = case ((not (Level =:= "b")) andalso (not (Lmod =:= nil orelse Lmod =:= []))) of
@@ -2738,19 +2744,77 @@ end ++ " levelB=" ++ case (not (Msgb =:= "skipped")) of
         false -> "fail"
     end;
     false -> "skipped"
-end),
+end ++ " isa=" ++ case (Mir =:= nil orelse Mir =:= []) of
+    true -> "none";
+    false -> case (Arch =:= "a64") of
+        true -> "aarch64";
+        false -> "x86-64"
+    end
+end ++ " opt=" ++ xcb_opt_of(Tag) ++ " fn=" ++ case is_list(Namea) of
+    true -> Namea;
+    false -> Fname
+end ++ " secret=" ++ xcb_secret_desc(Idxs, Ovr)),
                 {values, Ok, al_cons(Head, xav_append_fast(
-    case ((Oka =:= nil orelse Oka =:= []) andalso (Va =:= nil orelse Va =:= [])) of
-        true -> [("  error: " ++ Msga)];
-        false -> xcb_viol_lines(Va)
-    end,
-    case ((Okb =:= nil orelse Okb =:= []) andalso (Vb =:= nil orelse Vb =:= [])) of
-        true -> [("  error: " ++ Msgb)];
-        false -> xcb_viol_lines(Vb)
+    xav_append_fast(
+        case ((Oka =:= nil orelse Oka =:= []) andalso (Va =:= nil orelse Va =:= [])) of
+            true -> [("  error: " ++ Msga)];
+            false -> xcb_viol_lines(Va)
+        end,
+        case ((Okb =:= nil orelse Okb =:= []) andalso (Vb =:= nil orelse Vb =:= [])) of
+            true -> [("  error: " ++ Msgb)];
+            false -> xcb_viol_lines(Vb)
+        end
+    ),
+    case al_truthy(Ok) of
+        true -> nil;
+        false -> xcb_kind_note(Idxs, Ovr)
     end
 ))}
             end
         end
+    end.
+
+%% Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
+% -spec xcb_opt_of(string()) -> string().
+xcb_opt_of(Tag) ->
+    case al_truthy(xav_str_contains_p(Tag, "O1")) of
+        true -> "-O1";
+        false -> case al_truthy(xav_str_contains_p(Tag, "O2")) of
+            true -> "-O2";
+            false -> Tag
+        end
+    end.
+
+%% Secret parameter positions with their declared kinds, e.g. "#0:str,#2:fix" ("auto" = inferred, "struct" = field list).
+% -spec xcb_secret_desc(list(), xct_amap()) -> string().
+xcb_secret_desc(Idxs, Ovr) ->
+    case (Idxs =:= nil orelse Idxs =:= []) of
+        true -> "none";
+        false ->
+            string_join(
+                lists:reverse(xav_list_fold(
+                    fun(Acc, I) -> K = maps:get(I, Ovr, nil),
+                        al_cons(("#" ++ al_str(I) ++ ":" ++ case (K =:= nil orelse K =:= []) of
+                        true -> "auto";
+                        false -> case is_list(K) of
+                            true -> K;
+                            false -> "struct"
+                        end
+                    end), Acc) end,
+                    nil,
+                    Idxs
+                )),
+                ","
+            )
+    end.
+
+%% Note for a failing report whose secret parameters carry no kind suffix: a dynamic type guard on such a parameter is
+%% itself checked as a secret branch.
+% -spec xcb_kind_note(list(), xct_amap()) -> xai_str_list().
+xcb_kind_note(Idxs, Ovr) ->
+    case al_truthy(xav_list_any_p(fun(I) -> al_null(maps:get(I, Ovr, nil)) end, Idxs)) of
+        true -> ["  note: a secret index without a kind suffix keeps its dynamic type guard; declare x (fixnum), s (string), v/n (i64-vec) or [..] (struct) when the type is fixed"];
+        false -> nil
     end.
 
 %% Fail-closed level guard: the error text when a requested level has no input in the dump (zero levels would run), else nil.
@@ -2767,12 +2831,71 @@ xcb_level_missing(Level, Lmod, Mir) ->
         end
     end.
 
-%% Indent violation strings for the report.
+%% Report lines of violations: each "  violation: <msg>" line is followed by its class and remediation hint.
 % -spec xcb_viol_lines(list()) -> xai_str_list().
 xcb_viol_lines(Vs) ->
-    lists:reverse(xav_list_fold(fun(Acc, V) -> al_cons(("  violation: " ++ V), Acc) end, nil, Vs)).
+    lists:reverse(xav_list_fold(
+    fun(Acc, V) -> {values, Cls, Hint} = xcb_viol_class(V),
+        [("    class: " ++ Cls ++ "; hint: " ++ Hint) | al_cons(("  violation: " ++ V), Acc)] end,
+    nil,
+    Vs
+)).
 
-%% Run every spec against one dump file; prints the report and returns t when all pass.
+%% True when msg contains any of the needles.
+% -spec xcb_has_any(string(), xai_str_list()) -> boolean().
+xcb_has_any(Msg, Needles) ->
+    xav_list_any_p(fun(N) -> xav_str_contains_p(Msg, N) end, Needles).
+
+%% Violation class and one-line remediation hint of a violation message: (values class hint). Order matters: the
+%% more specific sinks are tested before the generic branch and memory patterns.
+% -spec xcb_viol_class(string()) -> any().
+xcb_viol_class(M) ->
+    case al_truthy(xcb_has_any(M, ["floating-point"])) of
+        true -> {values, "secret floating-point operand", "keep secrets in integer limbs; floating-point latency can depend on the data"};
+        false -> case al_truthy(xcb_has_any(M, ["variable shift"])) of
+            true -> {values, "secret variable shift", "shift by public amounts only, or compute every candidate shift and mask-select the result"};
+            false -> case al_truthy(xcb_has_any(M, ["variable-latency"])) of
+                true -> {values, "secret division", "avoid div/rem on secrets: use Barrett/Montgomery reduction or multiply by a public precomputed inverse"};
+                false -> case al_truthy(xcb_has_any(M, ["allocation size", "capacity", "length passed to", "allocation length"])) of
+                    true -> {values, "secret alloc length", "allocate a public (maximum) length and mask the payload; lengths must not depend on secrets"};
+                    false -> case al_truthy(xcb_has_any(M, ["secret branch", "secret switch", "secret target register"])) of
+                        true -> {values, "secret branch", ("replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq;" ++ " if it only builds the returned verdict, pass --ct-declassify <fn>")};
+                        false -> case al_truthy(xcb_has_any(
+                            M,
+                            [
+                                "secret index",
+                                "secret base address",
+                                "secret address offset",
+                                "table lookup",
+                                "secret pointer",
+                                "pointer passed to"
+                            ]
+                        )) of
+                            true -> {values, "secret memory index", "scan the whole table and mask-select the entry instead of indexing memory with a secret"};
+                            false -> case al_truthy(xcb_has_any(M, ["passed to trap"])) of
+                                true -> {values, "secret type-guard trap", "declare the secret parameter's kind in the spec (x, s, v, n or [..]) so its type guard is proven"};
+                                false -> case al_truthy(xcb_has_any(M, ["unaudited runtime helper", "non-CT-summarized"])) of
+                                    true -> {values, "unaudited call", "pass only public values to this builtin or helper, or use a constant-time alternative"};
+                                    false -> case al_truthy(xcb_has_any(M, ["thread control block"])) of
+                                        true -> {values, "secret runtime-state store", "keep secrets out of runtime thread state; return them as ordinary values"};
+                                        false -> case al_truthy(xcb_has_any(
+                                            M,
+                                            ["fail closed", "unmodeled", "malformed", "unknown", "mismatch", "not found", "converge"]
+                                        )) of
+                                            true -> {values, "unmodeled (fail closed)", "the verifier cannot model this code; simplify it or check a smaller function"};
+                                            false -> {values, "constant-time violation", "remove the dependency of timing on secret data"}
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Run every spec against one dump file; prints the report and returns (pair passed failed) report counts.
 % !caps: (!io !fs-ro !try)
 % -spec xcb_run_dump(string(), list(), string(), string(), list(), list()) -> any().
 xcb_run_dump(Path, Specs, Tag, Level, Declass, RtTbls) ->
@@ -2780,7 +2903,7 @@ xcb_run_dump(Path, Specs, Tag, Level, Declass, RtTbls) ->
     case (Ok =:= nil orelse Ok =:= []) of
         true ->
             print(("CT-CHECK FAIL [" ++ Tag ++ "] " ++ Err)),
-            nil;
+            al_cons(0, 1);
         false ->
             xav_list_fold(
                 fun(Acc, Spec) -> {values, Okc, Lines} = xcb_check_form(Form, Spec, Tag, Level, Declass, RtTbls),
@@ -2790,13 +2913,16 @@ xcb_run_dump(Path, Specs, Tag, Level, Declass, RtTbls) ->
                         nil,
                         Lines
                     ),
-                    case al_truthy(Acc) of true -> Okc; false -> nil end end,
-                true,
+                    case al_truthy(Okc) of
+                        true -> al_cons(al_wrap((al_car(Acc) + 1)), al_cdr(Acc));
+                        false -> al_cons(al_car(Acc), al_wrap((al_cdr(Acc) + 1)))
+                    end end,
+                al_cons(0, 0),
                 Specs
             )
     end.
 
-%% CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+%% CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both: (pair passed failed).
 %% With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
 % !caps: (!io !fs-ro !exec !try)
 % -spec xcb_run_file(string(), string(), string(), list(), string(), list(), boolean()) -> any().
@@ -2828,7 +2954,7 @@ xcb_run_file(Comp, Src, Td, Specs, Level, Declass, A64P) ->
     case (Ok1 =:= nil orelse Ok1 =:= []) of
         true ->
             print(("CT-CHECK FAIL [" ++ T1 ++ "] " ++ M1)),
-            nil;
+            al_cons(0, 1);
         false ->
             {values, Ok2, M2} = xav_run_cmd(
                 [
@@ -2848,11 +2974,11 @@ xcb_run_file(Comp, Src, Td, Specs, Level, Declass, A64P) ->
             case (Ok2 =:= nil orelse Ok2 =:= []) of
                 true ->
                     print(("CT-CHECK FAIL [" ++ T2 ++ "] " ++ M2)),
-                    nil;
+                    al_cons(0, 1);
                 false ->
                     R1 = xcb_run_dump(P1, Specs, T1, Level, Declass, RtTbls),
                     R2 = xcb_run_dump(P2, Specs, T2, Level, Declass, RtTbls),
-                    case al_truthy(R1) of true -> R2; false -> nil end
+                    al_cons(al_wrap((al_car(R1) + al_car(R2))), al_wrap((al_cdr(R1) + al_cdr(R2))))
             end
     end.
 
