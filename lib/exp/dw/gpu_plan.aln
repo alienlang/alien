@@ -17,8 +17,25 @@
     dw-gpu-ext-win-prefix-f64
     dw-gpu-ext-topk-f64
     dw-gpu-ext-dict-filter-hist
+    DwGpuW9Ctx
+    DwVramNormOut dwvramnormout-rows dwvramnormout-hx dwvramnormout-hy
+    DwDdpTrainOut dwddptrainout-rows dwddptrainout-mse0 dwddptrainout-mse-end
+    dw-gpu-w9-open
+    dw-gpu-w9-bitunpack-i32
+    dw-gpu-w9-gather-f64
+    dw-gpu-w9-multiway-join-agg
+    dw-gpu-w9-case-ratio-agg
+    dw-gpu-w9-semi-anti-filter
+    dw-gpu-w9-vram-feature-norm
     dw-mgpu-stream-oov-q6
-    dw-mgpu-stream-oov-q1)
+    dw-mgpu-stream-oov-q1
+    dw-mgpu-w9-open
+    dw-mgpu-tpch-case-ratio
+    dw-mgpu-tpch-case-ratio-w9
+    dw-mgpu-tpch-star-join
+    dw-mgpu-tpch-star-join-w9
+    dw-mgpu-ddp-mlp-train
+    dw-mgpu-ddp-mlp-train-w9)
 
   (import result :as res)
   (import exp.ml.gpu_ir :as ir)
@@ -28,6 +45,7 @@
   (import exp.dw.gpu_kernels :as gk)
   (import exp.dw.gpu_exec :as ge)
   (import exp.dw.gpu_multi :as gm)
+  (import exp.dw.gpu_ml_bridge :as gml)
 
   ;; Re-export pure GPU AlienQL DwPlan route classifier from exp.dw.gpu_kernels.
   (def dw-gpu-plan-route ((pl p/DwPlan)) -> str (gk/dw-gpu-plan-route pl))
@@ -253,4 +271,381 @@
 
   (def dw-mgpu-stream-oov-q1 ((cl gm/DwMultiGpuCluster) (nwaves i64) (rows-per-wave i64) (d-hi i64))
                              -> (res/Result (pair i64-vec f64-vec) s/DwErr) (!io !fs !fs-ro !net !try)
-    (oov-q1-waves-lp cl 0 nwaves rows-per-wave d-hi (i64-vec-make 6 0) (f64-vec-make 6 0.0))))
+    (oov-q1-waves-lp cl 0 nwaves rows-per-wave d-hi (i64-vec-make 6 0) (f64-vec-make 6 0.0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 9C Extended Kernels 17..22 Drivers (BitUnpack, Gather, Multi-Way StarJoin,
+  ;; CASE-Ratio, Semi/Anti Bitset, Zero-Copy VRAM Z-Score Feature-Store -> DDP MLP!)
+  ;; ---------------------------------------------------------------------------
+
+  (struct DwGpuW9Ctx
+    (gctx ge/DwGpuCtx)
+    (k-bitunpack i64)
+    (k-gather i64)
+    (k-mjoin i64)
+    (k-caseratio i64)
+    (k-semianti i64)
+    (k-vnorm i64)
+    (k-mlp i64))
+
+  (def dw-gpu-w9-open ((gctx ge/DwGpuCtx)) -> (res/Result DwGpuW9Ctx s/DwErr) (!io !fs !fs-ro !net !try)
+    (let ((sess (ge/dwgpuctx-sess gctx)))
+      (match (load-k sess (gk/dw-gpu-bitunpack-i32-kernel) "dw_gpu_bitunpack_i32")
+        ((res/Err e) (res/Err e))
+        ((res/Ok k17)
+         (match (load-k sess (gk/dw-gpu-gather-f64-kernel) "dw_gpu_gather_f64")
+           ((res/Err e) (res/Err e))
+           ((res/Ok k18)
+            (match (load-k sess (gk/dw-gpu-multiway-join-agg-kernel) "dw_gpu_multiway_join_agg")
+              ((res/Err e) (res/Err e))
+              ((res/Ok k19)
+               (match (load-k sess (gk/dw-gpu-case-ratio-agg-kernel) "dw_gpu_case_ratio_agg")
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok k20)
+                  (match (load-k sess (gk/dw-gpu-semi-anti-filter-kernel) "dw_gpu_semi_anti_filter")
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok k21)
+                     (match (load-k sess (gk/dw-gpu-vram-feature-norm-f32-kernel) "dw_gpu_vram_feature_norm_f32")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok k22)
+                        (match (load-k sess (gk/dw-gpu-mlp-fwd-bwd-f32-kernel) "dw_gpu_mlp_fwd_bwd_f32")
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok k16) (res/Ok (make-dwgpuw9ctx gctx k17 k18 k19 k20 k21 k22 k16))))))))))))))))))
+
+  ;; Check BOTH launch error AND checked-access fault flag `(cdr kl)` (non-zero = GPU OOB fault!).
+  (def- check-klaunch ((kl (pair sym any)) (nm str)) -> (res/Result i64 s/DwErr)
+    (cond
+      ((eq (car kl) 'err) (res/Err (s/DwErrIo (cat nm " launch failed: " (str (cdr kl))))))
+      ((not (fx= (int (cdr kl)) 0)) (res/Err (s/DwErrBounds (cat nm " checked GPU access fault: " (str (cdr kl))))))
+      (t (res/Ok 0))))
+
+  (def- safe-free-res ((sess rt/RtSession) (r0 (pair sym any))) -> i64 (!io !fs !fs-ro !net !try)
+    (if (eq (car r0) 'ok) (progn (rt/rt-free sess (int (cdr r0))) 0) 0))
+
+  ;; K17: Unpack bit-packed i32 words in HBM2e -> returns output handle (caller frees via rt-free).
+  (def dw-gpu-w9-bitunpack-i32 ((wctx DwGpuW9Ctx) (h-packed i64) (n i64) (bit-w i64) (base-val i64))
+                               -> (res/Result i64 s/DwErr) (!io !fs !fs-ro !net !try)
+    (let* ((gctx (dwgpuw9ctx-gctx wctx)) (sess (ge/dwgpuctx-sess gctx))
+           (mask-w (fx- (fxshl 1 bit-w) 1))
+           (ro (rt/rt-fill sess 'i32 n 0)))
+      (if (eq (car ro) 'err) (res/Err (s/DwErrIo "bitunpack alloc failed"))
+        (let* ((ho (int (cdr ro)))
+               (kl (rt/rt-kernel-launch sess (dwgpuw9ctx-k-bitunpack wctx)
+                     (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                     (list (list 'r 'i32 h-packed) (list 'w 'i32 ho)
+                           (list 's 'i64 n) (list 's 'i32 bit-w) (list 's 'i32 mask-w) (list 's 'i32 base-val)))))
+          (match (check-klaunch kl "k17_bitunpack")
+            ((res/Err e) (progn (rt/rt-free sess ho) (res/Err e)))
+            ((res/Ok _)
+             (match (ge/dw-gpu-sync gctx)
+               ((res/Err e) (progn (rt/rt-free sess ho) (res/Err e)))
+               ((res/Ok _) (res/Ok ho)))))))))
+
+  ;; K18: Late-materialization f64 gather in HBM2e -> returns output handle.
+  (def dw-gpu-w9-gather-f64 ((wctx DwGpuW9Ctx) (h-src i64) (h-idx i64) (n-idx i64) (src-len i64))
+                            -> (res/Result i64 s/DwErr) (!io !fs !fs-ro !net !try)
+    (let* ((gctx (dwgpuw9ctx-gctx wctx)) (sess (ge/dwgpuctx-sess gctx))
+           (ro (rt/rt-fill sess 'f64 n-idx 0.0)))
+      (if (eq (car ro) 'err) (res/Err (s/DwErrIo "gather alloc failed"))
+        (let* ((ho (int (cdr ro)))
+               (kl (rt/rt-kernel-launch sess (dwgpuw9ctx-k-gather wctx)
+                     (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                     (list (list 'r 'f64 h-src) (list 'r 'i32 h-idx) (list 'w 'f64 ho)
+                           (list 's 'i64 n-idx) (list 's 'i64 src-len)))))
+          (match (check-klaunch kl "k18_gather")
+            ((res/Err e) (progn (rt/rt-free sess ho) (res/Err e)))
+            ((res/Ok _)
+             (match (ge/dw-gpu-sync gctx)
+               ((res/Err e) (progn (rt/rt-free sess ho) (res/Err e)))
+               ((res/Ok _) (res/Ok ho)))))))))
+
+  ;; K19: Fused 3-table Star-Join + Range Filter + Grouped f32 SUM & COUNT (TPC-H Q3/Q5/Q7/Q10 on GPU!).
+  (def dw-gpu-w9-multiway-join-agg ((wctx DwGpuW9Ctx) (h-fka i64) (h-fkb i64) (h-ship i64) (h-ep i64) (h-disc i64)
+                                    (ht-a i32-vec) (ht-b i32-vec) (n i64) (d-lo i64) (d-hi i64) (n-grps i64))
+                                   -> (res/Result (pair f32-vec i32-vec) s/DwErr) (!io !fs !fs-ro !net !try)
+    (let* ((gctx (dwgpuw9ctx-gctx wctx)) (sess (ge/dwgpuctx-sess gctx))
+           (ra (rt/rt-upload-i32 sess ht-a)) (rb (rt/rt-upload-i32 sess ht-b))
+           (rs (rt/rt-fill sess 'f32 n-grps 0.0)) (rc (rt/rt-fill sess 'i32 n-grps 0)))
+      (if (or (eq (car ra) 'err) (eq (car rb) 'err) (eq (car rs) 'err) (eq (car rc) 'err))
+        (progn (safe-free-res sess rc) (safe-free-res sess rs) (safe-free-res sess rb) (safe-free-res sess ra)
+               (res/Err (s/DwErrIo "multiway-join alloc failed")))
+        (let* ((ha (int (cdr ra))) (hb (int (cdr rb))) (hs (int (cdr rs))) (hc (int (cdr rc)))
+               (kl (rt/rt-kernel-launch sess (dwgpuw9ctx-k-mjoin wctx)
+                     (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                     (list (list 'r 'i32 h-fka) (list 'r 'i32 h-fkb) (list 'r 'i32 h-ship)
+                           (list 'r 'f64 h-ep) (list 'r 'f64 h-disc)
+                           (list 'r 'i32 ha) (list 'r 'i32 hb) (list 'w 'f32 hs) (list 'w 'i32 hc)
+                           (list 's 'i64 n) (list 's 'i64 (i32-vec-len ht-a)) (list 's 'i64 (i32-vec-len ht-b))
+                           (list 's 'i32 d-lo) (list 's 'i32 d-hi) (list 's 'i64 n-grps))))
+               (res0 (match (check-klaunch kl "k19_multiway_join")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _)
+                        (match (ge/dw-gpu-sync gctx)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (let ((ds (rt/rt-download-f32 sess hs)) (dc (rt/rt-download-i32 sess hc)))
+                             (if (or (eq (car ds) 'err) (eq (car dc) 'err))
+                               (res/Err (s/DwErrIo "multiway-join download failed"))
+                               (res/Ok (cons (cdr ds) (cdr dc))))))))))
+               (_f1 (rt/rt-free sess hc)) (_f2 (rt/rt-free sess hs))
+               (_f3 (rt/rt-free sess hb)) (_f4 (rt/rt-free sess ha)))
+          res0))))
+
+  (def- sum-f64v ((v f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (sum-f64v v (fx+ i 1) n (f64+ a (f64-vec-ref v i)))))
+
+  ;; K20: Fused Join + Conditional CASE Ratio Aggregator (TPC-H Q8 / Q14 on GPU!).
+  (def dw-gpu-w9-case-ratio-agg ((wctx DwGpuW9Ctx) (h-fk i64) (h-ship i64) (h-ep i64) (h-disc i64)
+                                 (dim-flag i32-vec) (n i64) (d-lo i64) (d-hi i64))
+                                -> (res/Result (pair f64 f64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (let* ((gctx (dwgpuw9ctx-gctx wctx)) (sess (ge/dwgpuctx-sess gctx)) (gb (ge/dwgpuctx-grid-blocks gctx))
+           (rf (rt/rt-upload-i32 sess dim-flag))
+           (rn (rt/rt-fill sess 'f64 gb 0.0)) (rd (rt/rt-fill sess 'f64 gb 0.0)))
+      (if (or (eq (car rf) 'err) (eq (car rn) 'err) (eq (car rd) 'err))
+        (progn (safe-free-res sess rd) (safe-free-res sess rn) (safe-free-res sess rf)
+               (res/Err (s/DwErrIo "case-ratio alloc failed")))
+        (let* ((hf (int (cdr rf))) (hn (int (cdr rn))) (hd (int (cdr rd)))
+               (kl (rt/rt-kernel-launch sess (dwgpuw9ctx-k-caseratio wctx)
+                     (list gb) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                     (list (list 'r 'i32 h-fk) (list 'r 'i32 h-ship) (list 'r 'f64 h-ep) (list 'r 'f64 h-disc)
+                           (list 'r 'i32 hf) (list 'w 'f64 hn) (list 'w 'f64 hd)
+                           (list 's 'i64 n) (list 's 'i64 (i32-vec-len dim-flag)) (list 's 'i32 d-lo) (list 's 'i32 d-hi))))
+               (res0 (match (check-klaunch kl "k20_case_ratio")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _)
+                        (match (ge/dw-gpu-sync gctx)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (let ((dn (rt/rt-download-f64 sess hn)) (dd (rt/rt-download-f64 sess hd)))
+                             (if (or (eq (car dn) 'err) (eq (car dd) 'err))
+                               (res/Err (s/DwErrIo "case-ratio download failed"))
+                               (res/Ok (cons (sum-f64v (cdr dn) 0 gb 0.0) (sum-f64v (cdr dd) 0 gb 0.0))))))))))
+               (_f1 (rt/rt-free sess hd)) (_f2 (rt/rt-free sess hn)) (_f3 (rt/rt-free sess hf)))
+          res0))))
+
+  ;; K21: GPU Coalesced SEMI / ANTI Bitset Filter + Compaction (returns (clamped-count . h_out_idx), caller frees handle!).
+  (def dw-gpu-w9-semi-anti-filter ((wctx DwGpuW9Ctx) (h-fk i64) (bs-words i32-vec) (n i64) (bs-cap i64)
+                                   (max-out i64) (is-anti bool))
+                                  -> (res/Result (pair i64 i64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (let* ((gctx (dwgpuw9ctx-gctx wctx)) (sess (ge/dwgpuctx-sess gctx))
+           (rb (rt/rt-upload-i32 sess bs-words))
+           (ri (rt/rt-fill sess 'i32 max-out 0)) (rc (rt/rt-fill sess 'i32 1 0)))
+      (if (or (eq (car rb) 'err) (eq (car ri) 'err) (eq (car rc) 'err))
+        (progn (safe-free-res sess rc) (safe-free-res sess ri) (safe-free-res sess rb)
+               (res/Err (s/DwErrIo "semi-anti alloc failed")))
+        (let* ((hb (int (cdr rb))) (hi (int (cdr ri))) (hc (int (cdr rc)))
+               (kl (rt/rt-kernel-launch sess (dwgpuw9ctx-k-semianti wctx)
+                     (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                     (list (list 'r 'i32 h-fk) (list 'r 'i32 hb) (list 'w 'i32 hi) (list 'w 'i32 hc)
+                           (list 's 'i64 n) (list 's 'i64 bs-cap) (list 's 'i64 max-out)
+                           (list 's 'i32 (if is-anti 1 0)))))
+               (res0 (match (check-klaunch kl "k21_semi_anti")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _)
+                        (match (ge/dw-gpu-sync gctx)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (let ((dc (rt/rt-download-i32 sess hc)))
+                             (if (eq (car dc) 'err) (res/Err (s/DwErrIo "semi-anti cnt download failed"))
+                               (let ((cnt (i32-vec-ref (cdr dc) 0)))
+                                 (res/Ok (cons (if (fx> cnt max-out) max-out cnt) hi))))))))))
+               (_f1 (rt/rt-free sess hc)) (_f2 (rt/rt-free sess hb)))
+          (match res0 ((res/Err e) (progn (rt/rt-free sess hi) (res/Err e))) ((res/Ok p0) (res/Ok p0)))))))
+
+  (struct DwVramNormOut (rows i64) (hx i64) (hy i64))
+  (struct DwDdpTrainOut (rows i64) (mse0 f64) (mse-end f64))
+
+  ;; K22: Zero-Copy VRAM Feature-Store Z-Score Norm -> returns DwVramNormOut staying 100% in HBM2e!
+  (def dw-gpu-w9-vram-feature-norm ((wctx DwGpuW9Ctx) (sh gm/DwMultiGpuShard) (stats-f32 f32-vec) (d-lo i64) (max-out i64))
+                                   -> (res/Result DwVramNormOut s/DwErr) (!io !fs !fs-ro !net !try)
+    (let* ((gctx (dwgpuw9ctx-gctx wctx)) (sess (ge/dwgpuctx-sess gctx))
+           (rs (rt/rt-upload-f32 sess stats-f32))
+           (rx (rt/rt-fill sess 'f32 (fx* max-out 4) 0.0))
+           (ry (rt/rt-fill sess 'f32 max-out 0.0))
+           (rc (rt/rt-fill sess 'i32 1 0)))
+      (if (or (eq (car rs) 'err) (eq (car rx) 'err) (eq (car ry) 'err) (eq (car rc) 'err))
+        (progn (safe-free-res sess rc) (safe-free-res sess ry) (safe-free-res sess rx) (safe-free-res sess rs)
+               (res/Err (s/DwErrIo "vram-feature-norm alloc failed")))
+        (let* ((hs (int (cdr rs))) (hx (int (cdr rx))) (hy (int (cdr ry))) (hc (int (cdr rc)))
+               (kl (rt/rt-kernel-launch sess (dwgpuw9ctx-k-vnorm wctx)
+                     (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                     (list (list 'r 'i32 (ge/dwgpucol-handle (gm/dwmultigpushard-sd sh)))
+                           (list 'r 'i32 (ge/dwgpucol-handle (gm/dwmultigpushard-qty sh)))
+                           (list 'r 'f64 (ge/dwgpucol-handle (gm/dwmultigpushard-ep sh)))
+                           (list 'r 'f64 (ge/dwgpucol-handle (gm/dwmultigpushard-disc sh)))
+                           (list 'r 'f32 (ge/dwgpucol-handle (gm/dwmultigpushard-fv sh)))
+                           (list 'r 'f32 hs)
+                           (list 'w 'f32 hx) (list 'w 'f32 hy) (list 'w 'i32 hc)
+                           (list 's 'i64 (gm/dwmultigpushard-nrows sh)) (list 's 'i32 d-lo) (list 's 'i64 max-out))))
+               (res0 (match (check-klaunch kl "k22_vram_norm")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _)
+                        (match (ge/dw-gpu-sync gctx)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (let ((dc (rt/rt-download-i32 sess hc)))
+                             (if (eq (car dc) 'err) (res/Err (s/DwErrIo "vram-feature-norm cnt failed"))
+                               (let ((cnt (i32-vec-ref (cdr dc) 0)))
+                                 (res/Ok (make-dwvramnormout (if (fx> cnt max-out) max-out cnt) hx hy))))))))))
+               (_f1 (rt/rt-free sess hc)) (_f2 (rt/rt-free sess hs)))
+          (match res0 ((res/Err e) (progn (rt/rt-free sess hy) (rt/rt-free sess hx) (res/Err e))) ((res/Ok v) (res/Ok v)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8x A100 Multi-GPU TPC-H SF100 (600M Rows!) Star-Join, CASE-Ratio & DDP MLP!
+  ;; ---------------------------------------------------------------------------
+  (def- open-w9-ctxs ((ctxs (pvec ge/DwGpuCtx)) (i i64) (n i64) (acc (pvec DwGpuW9Ctx)))
+                     -> (res/Result (pvec DwGpuW9Ctx) s/DwErr) (!io !fs !fs-ro !net !try)
+    (if (fx>= i n) (res/Ok acc)
+      (match (dw-gpu-w9-open (pvec-ref ctxs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok wc) (open-w9-ctxs ctxs (fx+ i 1) n (pvec-push acc wc))))))
+
+  (def- mgpu-caseratio-lp ((wctxs (pvec DwGpuW9Ctx)) (sfs (pvec gm/DwMultiGpuShard)) (dim-flag i32-vec)
+                           (d-lo i64) (d-hi i64) (i i64) (n i64) (an f64) (ad f64))
+                          -> (res/Result (pair f64 f64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (if (fx>= i n) (res/Ok (cons an ad))
+      (let ((sh (pvec-ref sfs i)))
+        (match (dw-gpu-w9-case-ratio-agg (pvec-ref wctxs i)
+                                         (ge/dwgpucol-handle (gm/dwmultigpushard-fk sh))
+                                         (ge/dwgpucol-handle (gm/dwmultigpushard-sd sh))
+                                         (ge/dwgpucol-handle (gm/dwmultigpushard-ep sh))
+                                         (ge/dwgpucol-handle (gm/dwmultigpushard-disc sh))
+                                         dim-flag (gm/dwmultigpushard-nrows sh) d-lo d-hi)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr) (mgpu-caseratio-lp wctxs sfs dim-flag d-lo d-hi (fx+ i 1) n (f64+ an (car pr)) (f64+ ad (cdr pr))))))))
+
+  (def dw-mgpu-w9-open ((cl gm/DwMultiGpuCluster)) -> (res/Result (pvec DwGpuW9Ctx) s/DwErr) (!io !fs !fs-ro !net !try)
+    (let ((ctxs (gm/dwmultigpucluster-ctxs cl)))
+      (open-w9-ctxs ctxs 0 (pvec-len ctxs) (pvec-empty))))
+
+  (def dw-mgpu-tpch-case-ratio-w9 ((wctxs (pvec DwGpuW9Ctx)) (shards (pvec gm/DwMultiGpuShard))
+                                   (dim-flag i32-vec) (d-lo i64) (d-hi i64))
+                                  -> (res/Result (pair f64 f64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (mgpu-caseratio-lp wctxs shards dim-flag d-lo d-hi 0 (pvec-len shards) 0.0 0.0))
+
+  ;; Multi-GPU TPC-H Q14 CASE-Ratio across all shards (deterministic ascending 0..G-1 reduction!).
+  (def dw-mgpu-tpch-case-ratio ((cl gm/DwMultiGpuCluster) (shards (pvec gm/DwMultiGpuShard))
+                                (dim-flag i32-vec) (d-lo i64) (d-hi i64))
+                               -> (res/Result (pair f64 f64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (match (dw-mgpu-w9-open cl)
+      ((res/Err e) (res/Err e))
+      ((res/Ok wctxs) (dw-mgpu-tpch-case-ratio-w9 wctxs shards dim-flag d-lo d-hi))))
+
+  (def- add-f32v-to-f64 ((base f64-vec) (src f32-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (add-f32v-to-f64 base src (fx+ i 1) n (f64-vec-set dst i (f64+ (f64-vec-ref base i) (f64 (f32-vec-ref src i)))))))
+  (def- add-i32v-to-i64 ((base i64-vec) (src i32-vec) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i n) dst (add-i32v-to-i64 base src (fx+ i 1) n (i64-vec-set dst i (fx+ (i64-vec-ref base i) (i32-vec-ref src i))))))
+
+  (def- mgpu-starjoin-lp ((wctxs (pvec DwGpuW9Ctx)) (sfs (pvec gm/DwMultiGpuShard)) (ht-a i32-vec) (ht-b i32-vec)
+                          (d-lo i64) (d-hi i64) (ng i64) (i i64) (n i64) (sums f64-vec) (cnts i64-vec))
+                         -> (res/Result (pair f64-vec i64-vec) s/DwErr) (!io !fs !fs-ro !net !try)
+    (if (fx>= i n) (res/Ok (cons sums cnts))
+      (let ((sh (pvec-ref sfs i)))
+        (match (dw-gpu-w9-multiway-join-agg (pvec-ref wctxs i)
+                                            (ge/dwgpucol-handle (gm/dwmultigpushard-fk sh))
+                                            (ge/dwgpucol-handle (gm/dwmultigpushard-rf sh))
+                                            (ge/dwgpucol-handle (gm/dwmultigpushard-sd sh))
+                                            (ge/dwgpucol-handle (gm/dwmultigpushard-ep sh))
+                                            (ge/dwgpucol-handle (gm/dwmultigpushard-disc sh))
+                                            ht-a ht-b (gm/dwmultigpushard-nrows sh) d-lo d-hi ng)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (mgpu-starjoin-lp wctxs sfs ht-a ht-b d-lo d-hi ng (fx+ i 1) n
+                             (add-f32v-to-f64 sums (car pr) 0 ng (f64-vec-make ng 0.0))
+                             (add-i32v-to-i64 cnts (cdr pr) 0 ng (i64-vec-make ng 0))))))))
+
+  (def dw-mgpu-tpch-star-join-w9 ((wctxs (pvec DwGpuW9Ctx)) (shards (pvec gm/DwMultiGpuShard))
+                                  (ht-a i32-vec) (ht-b i32-vec) (d-lo i64) (d-hi i64) (ng i64))
+                                 -> (res/Result (pair f64-vec i64-vec) s/DwErr) (!io !fs !fs-ro !net !try)
+    (mgpu-starjoin-lp wctxs shards ht-a ht-b d-lo d-hi ng 0 (pvec-len shards) (f64-vec-make ng 0.0) (i64-vec-make ng 0)))
+
+  ;; Multi-GPU 3-table Star-Join + Grouped SUM across all shards (deterministic ascending 0..G-1 reduction!).
+  (def dw-mgpu-tpch-star-join ((cl gm/DwMultiGpuCluster) (shards (pvec gm/DwMultiGpuShard))
+                               (ht-a i32-vec) (ht-b i32-vec) (d-lo i64) (d-hi i64) (ng i64))
+                              -> (res/Result (pair f64-vec i64-vec) s/DwErr) (!io !fs !fs-ro !net !try)
+    (match (dw-mgpu-w9-open cl)
+      ((res/Err e) (res/Err e))
+      ((res/Ok wctxs) (dw-mgpu-tpch-star-join-w9 wctxs shards ht-a ht-b d-lo d-hi ng))))
+
+  ;; Zero-Copy 8x A100 VRAM Feature-Store Normalization -> Synchronous Multi-GPU DDP ReLU MLP All-Reduce!
+  (def- ddp-norm-shards ((wctxs (pvec DwGpuW9Ctx)) (sfs (pvec gm/DwMultiGpuShard)) (stats f32-vec)
+                         (d-lo i64) (max-out i64) (i i64) (n i64) (acc (pvec DwVramNormOut)))
+                        -> (res/Result (pvec DwVramNormOut) s/DwErr) (!io !fs !fs-ro !net !try)
+    (if (fx>= i n) (res/Ok acc)
+      (match (dw-gpu-w9-vram-feature-norm (pvec-ref wctxs i) (pvec-ref sfs i) stats d-lo max-out)
+        ((res/Err e) (progn (ddp-free-norm wctxs acc 0 (pvec-len acc)) (res/Err e)))
+        ((res/Ok t3) (ddp-norm-shards wctxs sfs stats d-lo max-out (fx+ i 1) n (pvec-push acc t3))))))
+
+  (def- ddp-free-norm ((wctxs (pvec DwGpuW9Ctx)) (ts (pvec DwVramNormOut)) (i i64) (n i64)) -> i64 (!io !fs !fs-ro !net !try)
+    (if (fx>= i n) 0
+      (let ((sess (ge/dwgpuctx-sess (dwgpuw9ctx-gctx (pvec-ref wctxs i)))) (t3 (pvec-ref ts i)))
+        (rt/rt-free sess (dwvramnormout-hy t3)) (rt/rt-free sess (dwvramnormout-hx t3))
+        (ddp-free-norm wctxs ts (fx+ i 1) n))))
+
+  (def- ddp-grad-allreduce-lp ((wctxs (pvec DwGpuW9Ctx)) (ts (pvec DwVramNormOut)) (params f32-vec)
+                               (i i64) (n i64) (gsum f64-vec) (tot-m i64))
+                              -> (res/Result (pair f64-vec i64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (if (fx>= i n) (res/Ok (cons gsum tot-m))
+      (let* ((wc (pvec-ref wctxs i)) (gctx (dwgpuw9ctx-gctx wc)) (sess (ge/dwgpuctx-sess gctx))
+             (t3 (pvec-ref ts i)) (m (dwvramnormout-rows t3)) (hx (dwvramnormout-hx t3)) (hy (dwvramnormout-hy t3))
+             (rp (rt/rt-upload-f32 sess params)) (rg (rt/rt-fill sess 'f32 26 0.0)))
+        (if (or (eq (car rp) 'err) (eq (car rg) 'err))
+          (progn (safe-free-res sess rg) (safe-free-res sess rp) (res/Err (s/DwErrIo "ddp mlp alloc failed")))
+          (let* ((hp (int (cdr rp))) (hg (int (cdr rg)))
+                 (kl (rt/rt-kernel-launch sess (dwgpuw9ctx-k-mlp wc)
+                       (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                       (list (list 'r 'f32 hx) (list 'r 'f32 hy) (list 'r 'f32 hp) (list 'w 'f32 hg) (list 's 'i64 m))))
+                 (r0 (match (check-klaunch kl "k16_mlp")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _)
+                        (match (ge/dw-gpu-sync gctx)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (let ((dg (rt/rt-download-f32 sess hg)))
+                             (if (eq (car dg) 'err) (res/Err (s/DwErrIo "ddp grad download failed"))
+                               (res/Ok (cdr dg)))))))))
+                 (_f1 (rt/rt-free sess hg)) (_f2 (rt/rt-free sess hp)))
+            (match r0
+              ((res/Err e) (res/Err e))
+              ((res/Ok g32)
+               (ddp-grad-allreduce-lp wctxs ts params (fx+ i 1) n (add-f32v-to-f64 gsum g32 0 26 (f64-vec-make 26 0.0)) (fx+ tot-m m)))))))))
+
+  (def- ddp-apply-sgd ((params f32-vec) (gsum f64-vec) (inv-m f64) (lr f64) (i i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i 25) out
+      (let* ((w0 (f64 (f32-vec-ref params i)))
+             (g0 (f64* (f64-vec-ref gsum i) inv-m))
+             (w1 (f64- w0 (f64* lr g0))))
+        (ddp-apply-sgd params gsum inv-m lr (fx+ i 1) (f32-vec-set out i w1)))))
+
+  (def- ddp-epochs-lp ((wctxs (pvec DwGpuW9Ctx)) (ts (pvec DwVramNormOut)) (params f32-vec)
+                       (ep i64) (nepochs i64) (lr f64) (loss0 f64) (last-loss f64) (tot-m i64))
+                      -> (res/Result DwDdpTrainOut s/DwErr) (!io !fs !fs-ro !net !try)
+    (if (fx>= ep nepochs) (res/Ok (make-dwddptrainout tot-m loss0 last-loss))
+      (match (ddp-grad-allreduce-lp wctxs ts params 0 (pvec-len wctxs) (f64-vec-make 26 0.0) 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((gs (car pr)) (tm (cdr pr)) (inv-m (if (fx> tm 0) (f64/ 1.0 (f64 tm)) 0.0))
+                (mse (f64* (f64-vec-ref gs 25) inv-m))
+                (l0 (if (fx= ep 0) mse loss0))
+                (p1 (ddp-apply-sgd params gs inv-m lr 0 (f32-vec-make 25 0.0))))
+           (ddp-epochs-lp wctxs ts p1 (fx+ ep 1) nepochs lr l0 mse tm))))))
+
+  (def dw-mgpu-ddp-mlp-train-w9 ((wctxs (pvec DwGpuW9Ctx)) (shards (pvec gm/DwMultiGpuShard))
+                                 (stats f32-vec) (init-params f32-vec) (d-lo i64) (max-per-gpu i64)
+                                 (nepochs i64) (lr f64))
+                                -> (res/Result DwDdpTrainOut s/DwErr) (!io !fs !fs-ro !net !try)
+    (match (ddp-norm-shards wctxs shards stats d-lo max-per-gpu 0 (pvec-len shards) (pvec-empty))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ts)
+       (let* ((res0 (ddp-epochs-lp wctxs ts init-params 0 nepochs lr 0.0 0.0 0))
+              (_fr (ddp-free-norm wctxs ts 0 (pvec-len ts))))
+         res0))))
+
+  ;; End-to-end 8x A100 Zero-Copy VRAM Feature-Store Normalization -> Synchronous DDP ReLU MLP Training!
+  (def dw-mgpu-ddp-mlp-train ((cl gm/DwMultiGpuCluster) (shards (pvec gm/DwMultiGpuShard))
+                              (stats f32-vec) (init-params f32-vec) (d-lo i64) (max-per-gpu i64)
+                              (nepochs i64) (lr f64))
+                             -> (res/Result DwDdpTrainOut s/DwErr) (!io !fs !fs-ro !net !try)
+    (match (dw-mgpu-w9-open cl)
+      ((res/Err e) (res/Err e))
+      ((res/Ok wctxs) (dw-mgpu-ddp-mlp-train-w9 wctxs shards stats init-params d-lo max-per-gpu nepochs lr)))))
