@@ -6,29 +6,29 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">KVM HW-MMU: CR3+PCID IPC</text>
   <text x="16.0" y="39.0" font-size="10" fill="#57606a">2 SYSCALL + CR3 switch · Lower is better</text>
   <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienOS (Ring 0, PCID)</text>
-  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">231.8 ns</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">228.5 ns</text>
   <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="63.5" width="19.6" height="9.5" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="63.5" width="19.5" height="9.5" rx="3" fill="#0f766e"/>
   <text x="16.0" y="86.0" font-size="10.6" font-weight="600" fill="#57606a">Bare-metal C -O3</text>
-  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">230.8 ns</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">230.4 ns</text>
   <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="91.5" width="19.5" height="9.5" rx="3" fill="#475569"/>
+  <rect x="16.0" y="91.5" width="19.7" height="9.5" rx="3" fill="#475569"/>
   <text x="16.0" y="114.0" font-size="10.6" font-weight="600" fill="#57606a">Hardware floor</text>
-  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">230.7 ns</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">225.8 ns</text>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="119.5" width="19.5" height="9.5" rx="3" fill="#94a3b8"/>
+  <rect x="16.0" y="119.5" width="19.3" height="9.5" rx="3" fill="#94a3b8"/>
   <text x="16.0" y="142.0" font-size="10.6" font-weight="600" fill="#57606a">Linux eventfd (1-core)</text>
-  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">2.22 us</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">2.21 us</text>
   <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="147.5" width="187.7" height="9.5" rx="3" fill="#0284c7"/>
+  <rect x="16.0" y="147.5" width="189.1" height="9.5" rx="3" fill="#0284c7"/>
   <text x="16.0" y="170.0" font-size="10.6" font-weight="600" fill="#57606a">Linux pipe2 (1-core)</text>
   <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">2.31 us</text>
   <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="175.5" width="195.4" height="9.5" rx="3" fill="#b45309"/>
+  <rect x="16.0" y="175.5" width="197.5" height="9.5" rx="3" fill="#b45309"/>
   <text x="16.0" y="198.0" font-size="10.6" font-weight="600" fill="#57606a">Linux AF_UNIX (1-core)</text>
-  <text x="370.0" y="198.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">4.19 us</text>
+  <text x="370.0" y="198.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">4.15 us</text>
   <rect x="16.0" y="203.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="16.0" y="203.5" width="354.0" height="9.5" rx="3" fill="#be185d"/>
   <rect x="16.0" y="228.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">99.6% of C -O3 · 9.97x faster vs Linux pipe2</text>
+  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">1.01x faster vs C -O3 · 10.1x faster vs Linux pipe2</text>
 </svg>
