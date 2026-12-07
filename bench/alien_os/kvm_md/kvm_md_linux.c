@@ -73,15 +73,34 @@ void linux_segv_child(void) {
     _exit(3);
 }
 
+static pid_t wait_child(pid_t pid, int *status) {
+    pid_t got;
+    do got = waitpid(pid, status, 0);
+    while (got < 0 && errno == EINTR);
+    return got;
+}
+
 /* ---- raw io_uring (no liburing) ---- */
 typedef struct {
     int fd;
+    uint8_t *ring_ptr;
+    size_t ring_len, sqes_len;
     unsigned *sq_head, *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
     struct io_uring_sqe *sqes;
     struct io_uring_cqe *cqes;
 } Uring;
 
+static void uring_close(Uring *u) {
+    if (u->ring_ptr && u->ring_ptr != MAP_FAILED) munmap(u->ring_ptr, u->ring_len);
+    if (u->sqes && u->sqes != MAP_FAILED) munmap(u->sqes, u->sqes_len);
+    if (u->fd >= 0) close(u->fd);
+    memset(u, 0, sizeof *u);
+    u->fd = -1;
+}
+
 static int uring_init(Uring *u, const char **why) {
+    memset(u, 0, sizeof *u);
+    u->fd = -1;
     struct io_uring_params p;
     memset(&p, 0, sizeof p);
     u->fd = (int)syscall(__NR_io_uring_setup, 8, &p);
@@ -92,16 +111,20 @@ static int uring_init(Uring *u, const char **why) {
     size_t sql = p.sq_off.array + p.sq_entries * sizeof(unsigned), cql = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
     if (!(p.features & IORING_FEAT_SINGLE_MMAP)) {
         *why = "io_uring lacks IORING_FEAT_SINGLE_MMAP";
+        uring_close(u);
         return -1;
     }
     size_t rl = sql > cql ? sql : cql;
-    uint8_t *r = mmap(NULL, rl, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, IORING_OFF_SQ_RING);
-    u->sqes = mmap(NULL, p.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
-                   u->fd, IORING_OFF_SQES);
-    if (r == MAP_FAILED || u->sqes == MAP_FAILED) {
+    u->ring_len = rl;
+    u->sqes_len = p.sq_entries * sizeof(struct io_uring_sqe);
+    u->ring_ptr = mmap(NULL, rl, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, IORING_OFF_SQ_RING);
+    u->sqes = mmap(NULL, u->sqes_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, IORING_OFF_SQES);
+    if (u->ring_ptr == MAP_FAILED || u->sqes == MAP_FAILED) {
         *why = "io_uring mmap failed";
+        uring_close(u);
         return -1;
     }
+    uint8_t *r = u->ring_ptr;
     u->sq_head = (unsigned *)(r + p.sq_off.head), u->sq_tail = (unsigned *)(r + p.sq_off.tail);
     u->sq_mask = (unsigned *)(r + p.sq_off.ring_mask), u->sq_array = (unsigned *)(r + p.sq_off.array);
     u->cq_head = (unsigned *)(r + p.cq_off.head), u->cq_tail = (unsigned *)(r + p.cq_off.tail);
@@ -131,7 +154,7 @@ static void uring_go(Uring *u, unsigned submit, unsigned want, const int *expect
             if (errno == EINTR) continue;
             abort();
         }
-        submit = 0;
+        submit = (unsigned long)r < (unsigned long)submit ? submit - (unsigned)r : 0;
         unsigned h = *u->cq_head;
         while (h != __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE) && got < want) {
             if (u->cqes[h & *u->cq_mask].res != expect[got]) abort();
@@ -163,6 +186,20 @@ static void xfer(int fd, void *buf, size_t n, int wr) {
 
 typedef struct { int a[2], b[2], efd[2]; Shm *shm; } Chan;
 
+static void chan_init(Chan *c) {
+    c->a[0] = c->a[1] = c->b[0] = c->b[1] = c->efd[0] = c->efd[1] = -1;
+    c->shm = NULL;
+}
+
+static void chan_close(Chan *c) {
+    for (int i = 0; i < 2; ++i) {
+        if (c->a[i] >= 0) close(c->a[i]), c->a[i] = -1;
+        if (c->b[i] >= 0) close(c->b[i]), c->b[i] = -1;
+        if (c->efd[i] >= 0) close(c->efd[i]), c->efd[i] = -1;
+    }
+    if (c->shm && c->shm != MAP_FAILED) munmap(c->shm, sizeof(Shm)), c->shm = NULL;
+}
+
 /* One request/response on the peer side of mechanism `m` (payload in *v); returns 0 at the end. */
 static void peer_loop(int m, Chan *c, int64_t n, const char **why) {
     uint64_t v = 0;
@@ -178,6 +215,7 @@ static void peer_loop(int m, Chan *c, int64_t n, const char **why) {
             if (i + 1 < n) uring_prep(&u, IORING_OP_READ, c->a[0], &v, 8, 0, 0);
             uring_go(&u, i + 1 < n ? 2 : 1, i + 1 < n ? 2 : 1, e8);
         }
+        uring_close(&u);
         return;
     }
     for (int64_t i = 0; i < n; ++i) {
@@ -234,26 +272,50 @@ static uint64_t client_loop(int m, Chan *c, int64_t n, Uring *u, int64_t seq0) {
 /* Eventfd needs one counter per direction: efd[0] carries requests, efd[1] replies. */
 static int ipc(int m, int64_t n, int cpu_peer, Result *r, const char **why) {
     Chan c;
-    memset(&c, 0, sizeof c);
-    if (pipe2(c.a, O_CLOEXEC) || pipe2(c.b, O_CLOEXEC)) die("pipe2");
-    if (m == M_UNIX) {
-        close(c.a[0]), close(c.a[1]);
+    chan_init(&c);
+    if (m == M_PIPE || m == M_URING) {
+        if (pipe2(c.a, O_CLOEXEC) || pipe2(c.b, O_CLOEXEC)) die("pipe2");
+    } else if (m == M_UNIX) {
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, c.a)) die("socketpair");
+    } else if (m == M_EVENTFD) {
+        if ((c.efd[0] = eventfd(0, EFD_CLOEXEC)) < 0 || (c.efd[1] = eventfd(0, EFD_CLOEXEC)) < 0)
+            die("eventfd");
+    } else {
+        c.shm = mmap(NULL, sizeof(Shm), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (c.shm == MAP_FAILED) die("mmap shm");
     }
-    if (m == M_EVENTFD && ((c.efd[0] = eventfd(0, EFD_CLOEXEC)) < 0 || (c.efd[1] = eventfd(0, EFD_CLOEXEC)) < 0))
-        die("eventfd");
-    c.shm = mmap(NULL, sizeof(Shm), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (c.shm == MAP_FAILED) die("mmap shm");
     Uring u;
-    if (m == M_URING && uring_init(&u, why)) return -1;
+    memset(&u, 0, sizeof u);
+    u.fd = -1;
+    if (m == M_URING && uring_init(&u, why)) {
+        chan_close(&c);
+        return -1;
+    }
     int64_t warm = warm_n(n);
+    pid_t parent = getpid();
+    fflush(stdout);
     pid_t pid = fork();
     if (pid < 0) die("fork");
     if (pid == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) _exit(1);
+        if (m == M_PIPE || m == M_URING) {
+            close(c.a[1]), c.a[1] = -1;
+            close(c.b[0]), c.b[0] = -1;
+        } else if (m == M_UNIX) {
+            close(c.a[0]), c.a[0] = -1;
+        }
+        if (m == M_URING) uring_close(&u);
         pin_self(cpu_peer);
         const char *w2 = NULL;
         peer_loop(m, &c, warm + n, &w2);
+        chan_close(&c);
         _exit(0);
+    }
+    if (m == M_PIPE || m == M_URING) {
+        close(c.a[0]), c.a[0] = -1;
+        close(c.b[1]), c.b[1] = -1;
+    } else if (m == M_UNIX) {
+        close(c.a[1]), c.a[1] = -1;
     }
     client_loop(m, &c, warm, &u, 0); /* untimed: the peer is scheduled, caches and TLBs are warm */
     int64_t t0 = now_ns();
@@ -261,8 +323,10 @@ static int ipc(int m, int64_t n, int cpu_peer, Result *r, const char **why) {
     uint64_t sum = client_loop(m, &c, n, &u, warm);
     uint64_t c1 = rdtsc_end();
     int64_t t1 = now_ns();
+    if (m == M_URING) uring_close(&u);
+    chan_close(&c);
     int st;
-    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st)) {
+    if (wait_child(pid, &st) != pid || !WIFEXITED(st) || WEXITSTATUS(st)) {
         *why = "peer process failed";
         return -1;
     }
@@ -287,7 +351,9 @@ static int pf_arm(int madv, int64_t n, Result *r) {
         if (madv ? madvise((void *)q, 4096, MADV_DONTNEED) : munmap((void *)q, 4096)) abort();
     }
     uint64_t c1 = rdtsc_end();
-    *r = (Result){c1 - c0, sum, (uint64_t)(now_ns() - t0)};
+    int64_t t1 = now_ns();
+    if (madv) munmap(p, 4096);
+    *r = (Result){c1 - c0, sum, (uint64_t)(t1 - t0)};
     return 0;
 }
 
@@ -329,8 +395,9 @@ static int mprotect_arm(int xcore, int64_t n, int cpu_peer, Result *r) {
     }
     if (xcore) {
         atomic_store(&spin.stop, 1);
-        pthread_join(th, NULL);
+        if (pthread_join(th, NULL)) die("pthread_join");
     }
+    munmap(p, 4096);
     *r = (Result){cyc, sum, (uint64_t)ns};
     return 0;
 }
@@ -341,6 +408,7 @@ static int respawn_arm(int spawn, int64_t n, Result *r) {
     char *argv[] = {self, "--segv-child", NULL};
     uint64_t sum = 0, c0 = 0;
     int64_t t0 = 0;
+    fflush(stdout);
     for (int64_t i = -2; i < n; ++i) {
         if (i == 0) t0 = now_ns(), c0 = rdtsc_begin(), sum = 0;
         pid_t pid;
@@ -352,7 +420,7 @@ static int respawn_arm(int spawn, int64_t n, Result *r) {
             if (pid == 0) linux_segv_child();
         }
         int st;
-        if (waitpid(pid, &st, 0) != pid || !WIFSIGNALED(st) || WTERMSIG(st) != SIGSEGV) abort();
+        if (wait_child(pid, &st) != pid || !WIFSIGNALED(st) || WTERMSIG(st) != SIGSEGV) abort();
         sum += 1;
     }
     uint64_t c1 = rdtsc_end();
@@ -360,12 +428,27 @@ static int respawn_arm(int spawn, int64_t n, Result *r) {
     return 0;
 }
 
+static ssize_t pxfer(int fd, void *buf, size_t n, off_t off, int wr) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t k = wr ? pwrite(fd, (char *)buf + done, n - done, off + (off_t)done)
+                       : pread(fd, (char *)buf + done, n - done, off + (off_t)done);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (k == 0) return (ssize_t)done;
+        done += (size_t)k;
+    }
+    return (ssize_t)done;
+}
+
 /* 512-byte write then read-back of sector i mod 64 with the same tag as the virtio arms. */
 static int blk_arm(int mode, int64_t n, Result *r, const char **why) {
     const char *dir = mode == 1 ? "/var/tmp" : "/dev/shm";
     char path[128];
-    snprintf(path, sizeof path, "%s/kvm_md_blk_%d", dir, (int)getpid());
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | (mode == 1 ? O_DIRECT : 0), 0600);
+    snprintf(path, sizeof path, "%s/kvm_md_blk_XXXXXX", dir);
+    int fd = mkostemp(path, O_CLOEXEC | (mode == 1 ? O_DIRECT : 0));
     if (fd < 0) {
         *why = mode == 1 ? "O_DIRECT open refused on /var/tmp" : "cannot create a file in /dev/shm";
         return -1;
@@ -374,13 +457,28 @@ static int blk_arm(int mode, int64_t n, Result *r, const char **why) {
     if (ftruncate(fd, 64 * 4096)) die("ftruncate");
     uint8_t *wb = aligned_alloc(4096, 4096), *rb = aligned_alloc(4096, 4096);
     if (!wb || !rb) die("aligned_alloc");
+    memset(wb, 0, 4096);
+    memset(rb, 0, 4096);
     for (int i = 0; i < 512; ++i) wb[i] = (uint8_t)(i * 7 + 3);
     Uring u;
-    if (mode == 2 && uring_init(&u, why)) return close(fd), -1;
+    memset(&u, 0, sizeof u);
+    u.fd = -1;
+    if (mode == 2 && uring_init(&u, why)) {
+        free(wb), free(rb), close(fd);
+        return -1;
+    }
     size_t bs = 512;
-    if (mode == 1 && pwrite(fd, wb, 512, 0) != 512) {
-        if (errno != EINVAL) return *why = "O_DIRECT write failed", close(fd), -1;
-        bs = 4096; /* the device's logical block is 4 KiB */
+    if (mode == 1) {
+        ssize_t probe = pxfer(fd, wb, 512, 0, 1);
+        if (probe != 512) {
+            /* A short transfer does not set errno; only retry an actual EINVAL. */
+            if (probe >= 0 || errno != EINVAL || pxfer(fd, wb, 4096, 0, 1) != 4096) {
+                *why = "O_DIRECT write failed";
+                free(wb), free(rb), close(fd);
+                return -1;
+            }
+            bs = 4096; /* the device's logical block is 4 KiB */
+        }
     }
     uint64_t sum = 0, c0 = 0;
     int64_t t0 = 0, warm = warm_n(n);
@@ -394,7 +492,7 @@ static int blk_arm(int mode, int64_t n, Result *r, const char **why) {
             uring_prep(&u, IORING_OP_WRITE, fd, wb, 512, (uint64_t)off, 1);
             uring_prep(&u, IORING_OP_READ, fd, rb, 512, (uint64_t)off, 0);
             uring_go(&u, 2, 2, e);
-        } else if (pwrite(fd, wb, bs, off) != (ssize_t)bs || pread(fd, rb, bs, off) != (ssize_t)bs) {
+        } else if (pxfer(fd, wb, bs, off, 1) != (ssize_t)bs || pxfer(fd, rb, bs, off, 0) != (ssize_t)bs) {
             abort();
         }
         uint64_t got;
@@ -403,8 +501,10 @@ static int blk_arm(int mode, int64_t n, Result *r, const char **why) {
         sum += got;
     }
     uint64_t c1 = rdtsc_end();
-    *r = (Result){c1 - c0, sum, (uint64_t)(now_ns() - t0)};
-    close(fd);
+    int64_t t1 = now_ns();
+    if (mode == 2) uring_close(&u);
+    free(wb), free(rb), close(fd);
+    *r = (Result){c1 - c0, sum, (uint64_t)(t1 - t0)};
     if (bs != 512) *why = "4096";
     return 0;
 }
@@ -428,20 +528,40 @@ static int run_in_process(int arm, int64_t n, int cpu0, int cpu1, Result *r, con
 
 typedef struct { int rc; Result r; char why[96]; } ArmOut;
 
+static int parse_i64(const char *s, int64_t lo, int64_t hi, int64_t *out) {
+    char *end;
+    errno = 0;
+    long long v = strtoll(s, &end, 10);
+    if (errno || end == s || *end || v < lo || v > hi) return -1;
+    *out = (int64_t)v;
+    return 0;
+}
+
 /* Entry of the lean measurement process: `kvm_md_bench --linux-arm ARM N CPU0 CPU1` writes one ArmOut
  * record to stdout. A fresh exec (not a fork of the VMM) keeps the 64 MiB guest mapping out of its mm. */
 int linux_arm_main(int argc, char **argv) {
     if (argc != 6) return 2;
-    int arm = atoi(argv[2]), cpu0 = atoi(argv[4]), cpu1 = atoi(argv[5]);
-    int64_t n = atoll(argv[3]);
-    if (arm < 0 || arm >= linux_arm_count || n < 1) return 2;
-    pin_self(cpu0);
+    int64_t arm, n, cpu0, cpu1;
+    if (parse_i64(argv[2], 0, linux_arm_count - 1, &arm) || parse_i64(argv[3], 1, 50000000, &n) ||
+        parse_i64(argv[4], 0, CPU_SETSIZE - 1, &cpu0) || parse_i64(argv[5], 0, CPU_SETSIZE - 1, &cpu1))
+        return 2;
+    pin_self((int)cpu0);
     ArmOut out;
     memset(&out, 0, sizeof out);
     const char *w = NULL;
-    out.rc = run_in_process(arm, n, cpu0, cpu1, &out.r, &w);
+    out.rc = run_in_process((int)arm, n, (int)cpu0, (int)cpu1, &out.r, &w);
     if (w) snprintf(out.why, sizeof out.why, "%s", w);
-    return write(1, &out, sizeof out) == (ssize_t)sizeof out ? 0 : 5;
+    size_t sent = 0;
+    while (sent < sizeof out) {
+        ssize_t k = write(1, (const char *)&out + sent, sizeof out - sent);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            return 5;
+        }
+        if (k == 0) return 5;
+        sent += (size_t)k;
+    }
+    return 0;
 }
 
 int linux_run(int arm, int64_t n, int cpu0, int cpu1, Result *r, const char **why) {
@@ -453,8 +573,8 @@ int linux_run(int arm, int64_t n, int cpu0, int cpu1, Result *r, const char **wh
     snprintf(s0, sizeof s0, "%d", cpu0), snprintf(s1, sizeof s1, "%d", cpu1);
     char *argv[] = {self, "--linux-arm", sa, sn, s0, s1, NULL};
     posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    if (posix_spawn_file_actions_init(&fa) || posix_spawn_file_actions_adddup2(&fa, fds[1], 1))
+        die("posix_spawn_file_actions");
     fflush(stdout);
     pid_t pid;
     if (posix_spawn(&pid, self, &fa, NULL, argv, environ)) die("posix_spawn");
@@ -464,17 +584,22 @@ int linux_run(int arm, int64_t n, int cpu0, int cpu1, Result *r, const char **wh
     ssize_t got = 0;
     while (got < (ssize_t)sizeof in) {
         ssize_t k = read(fds[0], (char *)&in + got, sizeof in - (size_t)got);
-        if (k <= 0) break;
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (k == 0) break;
         got += k;
     }
     close(fds[0]);
     int st;
-    if (waitpid(pid, &st, 0) != pid || got != (ssize_t)sizeof in || !WIFEXITED(st) || WEXITSTATUS(st)) {
+    if (wait_child(pid, &st) != pid || got != (ssize_t)sizeof in || !WIFEXITED(st) || WEXITSTATUS(st)) {
         fprintf(stderr, "kvm_md_bench: linux arm %s failed\n", linux_arms[arm].name);
         exit(1);
     }
     static char whybuf[96];
     memcpy(whybuf, in.why, sizeof whybuf);
+    whybuf[sizeof whybuf - 1] = '\0';
     *why = whybuf;
     *r = in.r;
     return in.rc;

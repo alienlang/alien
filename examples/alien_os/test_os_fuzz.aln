@@ -181,9 +181,63 @@
   (if (fx= n 0) seed
     (campaigns (fx- n 1) (campaign (checked (k/os-boot) 8 "campaign boot") seed 64))))
 
+;; Verify complete JSON preserves the snapshot and incomplete JSON fails parsing.
+(def- check-json-roundtrip ((st (map str any)) (tag str)) -> bool
+  (let* ((raw (json/stringify st))
+         (pr (json/parse-unique raw)))
+    (need (not (car (json/parse-unique (sub raw 0 (fx- (len raw) 1))))) tag "truncated JSON snapshot accepted")
+    (need (and (car pr) (wire/os-valid-snapshot-p (cdr pr)) (equal (cdr pr) st)) tag "JSON snapshot round-trip mismatch")))
+
+;; Verify monotonic tick saturation and structural snapshot consistency rejections.
+(def- snapshot-roundtrip-checks () -> bool
+  (let* ((boot (k/os-boot))
+         (_ (check-json-roundtrip boot "boot round-trip"))
+         ;; Tick saturation near and at the 10^12 wire counter limit
+         (near-max (put boot "tick" 999999000001))
+         (_ (need (wire/os-valid-snapshot-p near-max) "tick near max" "valid near-max tick rejected"))
+         (r-near (shell/os-exec-cmd near-max "tick 1"))
+         (_ (need (fx= (get (at r-near 0) "tick") 999999000002) "tick near max" "tick jumped early"))
+         (_ (check-json-roundtrip (at r-near 0) "near-max tick round-trip"))
+         (at-max (put boot "tick" 1000000000000))
+         (r-max (shell/os-exec-cmd at-max "tick 1"))
+         (_ (need (fx= (get (at r-max 0) "tick") 1000000000000) "tick at max" "tick moved backwards"))
+         (_ (check-json-roundtrip (at r-max 0) "at-max tick round-trip"))
+         ;; Reject tampered immutable domain metadata
+         (bad-sup (put boot "domains" (put (get boot "domains") "nic" (put (get (get boot "domains") "nic") "supervisor" "shell"))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-sup)) "bad-sup" "tampered supervisor accepted"))
+         (bad-heap (put boot "domains" (put (get boot "domains") "nic" (put (get (get boot "domains") "nic") "heap_kb" 999))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-heap)) "bad-heap" "tampered heap_kb accepted"))
+         (bad-role (put boot "domains" (put (get boot "domains") "nic" (put (get (get boot "domains") "nic") "role" "service"))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-role)) "bad-role" "tampered role accepted"))
+         ;; Reject reclaimed frames claiming protected domain crash
+         (bad-reclaim-fr (put (put (put (put (put (get (get boot "frames") "f0") "state" "reclaimed") "prev_owner" "kernel")
+                                        "tombstones" #("kernel")) "owner" "kernel") "data" ""))
+         (bad-reclaim (put boot "frames" (put (get boot "frames") "f0" bad-reclaim-fr)))
+         (_ (need (not (wire/os-valid-snapshot-p bad-reclaim)) "bad-reclaim" "reclaimed kernel frame accepted"))
+         ;; Build a valid 2-hop move state and verify round-trip, then break sum(moves) and IPC chain
+         (m1 (checked-move boot "shell" "ramfs" "f2" "rt move 1"))
+         (m2 (checked-move m1 "ramfs" "nic" "f2" "rt move 2"))
+         (_ (check-json-roundtrip m2 "2-hop round-trip"))
+         (m2-crash (step m2 "crash nic" 1 "CRASH+RECOVERY OK" "rt crash"))
+         (_ (check-json-roundtrip m2-crash "reclaimed round-trip"))
+         ;; Break frame moves vs next_ipc - 1 sum
+         (bad-sum (put m1 "frames" (put (get m1 "frames") "f2" (put (get (get m1 "frames") "f2") "moves" 3))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-sum)) "bad-sum" "moves sum mismatch accepted"))
+         ;; Break per-frame IPC transfer chain (seq 1 dst != seq 2 src)
+         (ipc2 (get m2 "ipc"))
+         (bad-e0 (put (at ipc2 0) "dst" "uart"))
+         (bad-chain (put m2 "ipc" (vec bad-e0 (at ipc2 1))))
+         (_ (need (not (wire/os-valid-snapshot-p bad-chain)) "bad-chain" "discontinuous IPC chain accepted"))
+         ;; Break terminal IPC src vs frame prev_owner while keeping chain continuity and tombstones valid
+         (bad-e0b (put (put (at ipc2 0) "src" "ramfs") "dst" "shell"))
+         (bad-e1 (put (at ipc2 1) "src" "shell"))
+         (bad-src (put m2 "ipc" (vec bad-e0b bad-e1))))
+    (need (not (wire/os-valid-snapshot-p bad-src)) "bad-src" "last IPC src mismatch with prev_owner accepted")))
+
 ;; Run the pure properties and print seed and transition totals for reproducibility.
 (def xa-cli-main () -> i64 !io
   (fixed-transitions)
+  (snapshot-roundtrip-checks)
   (let ((last (campaigns 40 234217)))
     (print (cat "[PASS] AlienOS properties: 2560 seeded commands, 39 fixed transitions (24 ring-wrap hops); seed=234217 final=" (str last))))
   0)
