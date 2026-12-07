@@ -2720,6 +2720,8 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/echem_battery/alien_arm.aln",
+    "bench/echem_battery/run.aln",
     "bench/power_grid/alien_arm.aln",
     "bench/power_grid/run.aln",
     "bench/astro_ephem/alien_arm.aln",
@@ -2954,6 +2956,9 @@ function xrtFmtCheckBenchFiles() {
 // local
 function xrtFmtCheckTestFiles() {
   return [
+    "tests/exp_echem_battery_test.aln",
+    "tests/exp_echem_battery_edge_test.aln",
+    "tests/exp_echem_battery_review_test.aln",
     "tests/exp_power_grid_test.aln",
     "tests/exp_power_grid_edge_test.aln",
     "tests/exp_power_grid_review_test.aln",
@@ -3555,6 +3560,7 @@ function xrtWave1ExpJobsA(repo, envS, wd) {
 // local
 function xrtWave1ExpJobsB(repo, envS, wd) {
   return [
+    xrtCmdJob("exp-echem-battery-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["echem_battery"]), envS, wd, null),
     xrtCmdJob("exp-sph-xpbd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sph_xpbd"]), envS, wd, null),
     xrtCmdJob("exp-color-cie-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["color_cie"]), envS, wd, null),
     xrtCmdJob("exp-astro-ephem-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["astro_ephem"]), envS, wd, null),
