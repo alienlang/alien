@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2135,6 +2135,169 @@ pub fn xa_be_x64_mmio_selftest() -> Val {
         true
     } else {
         panic!("{}", "x64 selftest: MMIO volatile load/store and op 186 fence regression");
+    }
+}
+
+/// Verify exact CFG-sound CRF `cs -> r11` demotion across positive (loop, disjoint r11, dead-before-call)
+/// and negative (live-across-call, live-on-entry, r11 overlap, dead-write clobber, same-ins, mov-ripr) shapes.
+pub fn xa_be_x64_crf_demote_selftest() -> Val {
+    let kept = vec![cons(-16, 3)];
+    let p_loop = vec![
+        vec![0, "f1"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![1, 3, 7],
+        vec![0, 1],
+        vec![23, 0, 3],
+        vec![12, 6, 1],
+        vec![28, 6, 6],
+        vec![5, "g", 1],
+        vec![14, 11, 7, 8],
+        vec![2, 0, 11, 0],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let p_call = vec![
+        vec![0, "f2"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![148, 3, 7, 6, 0, 0],
+        vec![3, 3, 8, 0],
+        vec![9, "xfn_cal"],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let n_call = vec![
+        vec![0, "f3"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![1, 3, 7],
+        vec![9, "xfn_cal"],
+        vec![23, 0, 3],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let n_ent = vec![
+        vec![0, "f4"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![23, 0, 3],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let n_ovl = vec![
+        vec![0, "f5"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![1, 3, 7],
+        vec![1, 11, 6],
+        vec![23, 0, 3],
+        vec![23, 0, 11],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let n_dwcs = vec![
+        vec![0, "f6"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![1, 11, 6],
+        vec![4, 3, 9],
+        vec![1, 0, 11],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let n_dw11 = vec![
+        vec![0, "f7"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![1, 3, 7],
+        vec![4, 11, 9],
+        vec![1, 0, 3],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let n_both = vec![
+        vec![0, "f8"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![1, 11, 7],
+        vec![1, 3, 11],
+        vec![1, 0, 3],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let n_ripr = vec![
+        vec![0, "f9"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![1, 3, 7],
+        vec![17, "xg", 3],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let r1 = xa_be_x64_crf_demote_loop(p_loop, kept, HashMap::new(), None);
+    let r2 = xa_be_x64_crf_demote_loop(p_call, kept, HashMap::new(), None);
+    if (tail(r1).is_none() &&
+        (nth(6, head(r1)) == vec![1, 11, 7]) &&
+        (nth(8, head(r1)) == vec![23, 0, 11]) &&
+        tail(r2).is_none() &&
+        (nth(6, head(r2)) == vec![148, 11, 7, 6, 0, 0]) &&
+        (nth(7, head(r2)) == vec![3, 11, 8, 0]) &&
+        (tail(xa_be_x64_crf_demote_loop(n_call, kept, HashMap::new(), None)) == kept) &&
+        (tail(xa_be_x64_crf_demote_loop(n_ent, kept, HashMap::new(), None)) == kept) &&
+        (tail(xa_be_x64_crf_demote_loop(n_ovl, kept, HashMap::new(), None)) == kept) &&
+        (tail(xa_be_x64_crf_demote_loop(n_dwcs, kept, HashMap::new(), None)) == kept) &&
+        (tail(xa_be_x64_crf_demote_loop(n_dw11, kept, HashMap::new(), None)) == kept) &&
+        (tail(xa_be_x64_crf_demote_loop(n_both, kept, HashMap::new(), None)) == kept) &&
+        (tail(xa_be_x64_crf_demote_loop(n_ripr, kept, HashMap::new(), None)) == kept)) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: CRF cs->r11 demotion regression");
     }
 }
 

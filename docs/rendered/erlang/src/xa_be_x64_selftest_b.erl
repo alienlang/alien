@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 54 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -2302,6 +2302,167 @@ xa_be_x64_mmio_selftest() ->
         (xa_inst_size([185, 8, 1], 0) =:= 5)) of
         true -> true;
         false -> error("x64 selftest: MMIO volatile load/store and op 186 fence regression")
+    end.
+
+%% Verify exact CFG-sound CRF `cs -> r11` demotion across positive (loop, disjoint r11, dead-before-call)
+%% and negative (live-across-call, live-on-entry, r11 overlap, dead-write clobber, same-ins, mov-ripr) shapes.
+xa_be_x64_crf_demote_selftest() ->
+    Kept = [al_cons(-16, 3)],
+    PLoop = [
+        [0, "f1"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [0, 1],
+        [23, 0, 3],
+        [12, 6, 1],
+        [28, 6, 6],
+        [5, "g", 1],
+        [14, 11, 7, 8],
+        [2, 0, 11, 0],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    PCall = [
+        [0, "f2"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [148, 3, 7, 6, 0, 0],
+        [3, 3, 8, 0],
+        [9, "xfn_cal"],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    NCall = [
+        [0, "f3"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [9, "xfn_cal"],
+        [23, 0, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    NEnt = [
+        [0, "f4"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [23, 0, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    NOvl = [
+        [0, "f5"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [1, 11, 6],
+        [23, 0, 3],
+        [23, 0, 11],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    NDwcs = [
+        [0, "f6"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 11, 6],
+        [4, 3, 9],
+        [1, 0, 11],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    NDw11 = [
+        [0, "f7"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [4, 11, 9],
+        [1, 0, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    NBoth = [
+        [0, "f8"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 11, 7],
+        [1, 3, 11],
+        [1, 0, 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    NRipr = [
+        [0, "f9"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 8],
+        [3, 5, -16, 3],
+        [1, 3, 7],
+        [17, "xg", 3],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    R1 = xa_be_x64_crf_demote_loop(PLoop, Kept, #{}, nil),
+    R2 = xa_be_x64_crf_demote_loop(PCall, Kept, #{}, nil),
+    case (al_null(al_cdr(R1)) andalso
+        (al_nth(6, al_car(R1)) =:= [1, 11, 7]) andalso
+        (al_nth(8, al_car(R1)) =:= [23, 0, 11]) andalso
+        al_null(al_cdr(R2)) andalso
+        (al_nth(6, al_car(R2)) =:= [148, 11, 7, 6, 0, 0]) andalso
+        (al_nth(7, al_car(R2)) =:= [3, 11, 8, 0]) andalso
+        (al_cdr(xa_be_x64_crf_demote_loop(NCall, Kept, #{}, nil)) =:= Kept) andalso
+        (al_cdr(xa_be_x64_crf_demote_loop(NEnt, Kept, #{}, nil)) =:= Kept) andalso
+        (al_cdr(xa_be_x64_crf_demote_loop(NOvl, Kept, #{}, nil)) =:= Kept) andalso
+        (al_cdr(xa_be_x64_crf_demote_loop(NDwcs, Kept, #{}, nil)) =:= Kept) andalso
+        (al_cdr(xa_be_x64_crf_demote_loop(NDw11, Kept, #{}, nil)) =:= Kept) andalso
+        (al_cdr(xa_be_x64_crf_demote_loop(NBoth, Kept, #{}, nil)) =:= Kept) andalso
+        (al_cdr(xa_be_x64_crf_demote_loop(NRipr, Kept, #{}, nil)) =:= Kept)) of
+        true -> true;
+        false -> error("x64 selftest: CRF cs->r11 demotion regression")
     end.
 
 %% Alien semantics helpers
