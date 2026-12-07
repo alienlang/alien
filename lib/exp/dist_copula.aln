@@ -17,11 +17,11 @@
   ;; Clayton keeps the term in addition to max(-log u,-log v) separate.
   (struct ClaytonParts (x f64) (y f64) (base f64) (extra f64))
 
-  ;; Gumbel retains log coordinates and the shared power sum for its derivatives.
-  (struct GumbelParts (x f64) (y f64) (lx f64) (ly f64) (root f64) (lr f64))
+  ;; Gumbel retains log coordinates, their max, and the log-sum excess separately to avoid cancellation.
+  (struct GumbelParts (x f64) (y f64) (lx f64) (ly f64) (root f64) (maxl f64) (inc f64))
 
-  ;; Frank stores the normalized denominator and the cancellation-free small-C ratio.
-  (struct FrankParts (w f64) (ratio f64) (den f64) (ln-scale f64))
+  ;; Frank stores log(1-w) = den - theta*shift so large theta never cancels the O(1) log-sum remainder.
+  (struct FrankParts (w f64) (ratio f64) (den f64) (shift f64) (ln-scale f64))
 
   ;; Private unboxed finiteness macro keeping f64 parameters in direct unboxed context (0 B heap boxing).
   (defmacro fin? (x)
@@ -318,35 +318,49 @@
                     (f64/ (log1p-u w) theta))))
       (make-claytonparts x y a extra)))
 
-  ;; Computes Gumbel's power mean in log space even when powers overflow (unboxed kernels).
+  ;; Computes Gumbel's power mean in log space, keeping max(lx, ly) and inc separate (unboxed kernels).
   (def- gumbel ((u f64) (v f64) (theta f64)) -> GumbelParts
     (let* ((x (f64- 0.0 (log-u u))) (y (f64- 0.0 (log-u v))) (a (log-u x)) (b (log-u y))
            (inc (f64/ (log1p-u (exp-u (f64* (f64- 0.0 theta) (ab (f64- a b))))) theta)))
-      (make-gumbelparts x y a b (f64* (mx x y) (exp-u inc)) (f64+ (mx a b) inc))))
+      (make-gumbelparts x y a b (f64* (mx x y) (exp-u inc)) (mx a b) inc)))
 
-  ;; Uses a log sum of positive denominator terms when 1-w would be near zero (unboxed kernels).
-  (def- frank ((u f64) (v f64) (theta f64)) -> FrankParts
-    (let* ((a (f64* theta u)) (b (f64* theta v)) (lt (if (f64< theta 0.001) (log-u (exp-ratio (f64- 0.0 theta)))
-                                                       (f64- (log-u (exp-complement theta)) (log-u theta))))
+  ;; Exact signed reflected gap u + v - 1 via Knuth TwoSum (s - 1 is exact by Sterbenz when u + v >= 0.5).
+  (def- reflected-gap ((u f64) (v f64)) -> f64
+    (let* ((s (f64+ u v)) (z (f64- s u)) (e (f64+ (f64- u (f64- s z)) (f64- v z))))
+      (f64+ (f64- s 1.0) e)))
+
+  ;; Exact low-order tail of 1 - v via Dekker FastTwoSum so w + tail = 1 - v for all v in (0, 1).
+  (def- one-minus-lo ((v f64) (w f64)) -> f64
+    (f64- (f64- 1.0 w) v))
+
+  ;; Factors out theta*min(u,w) using exact gap = u - w_exact so large theta never cancels O(1) terms.
+  (def- frank ((u f64) (w f64) (theta f64) (gap f64)) -> FrankParts
+    (let* ((a (f64* theta u)) (b (f64* theta w))
+           (lt (if (f64< theta 0.001) (log-u (exp-ratio (f64- 0.0 theta)))
+                 (f64- (log-u (exp-complement theta)) (log-u theta))))
            (ratio (if (f64< theta 0.001)
-                     (f64/ (f64* (f64* u v) (f64* (exp-ratio (f64- 0.0 a)) (exp-ratio (f64- 0.0 b)))) (exp-u lt))
-                     (f64/ (f64* (exp-complement a) (exp-complement b)) (f64* theta (exp-complement theta)))))
-           (w (f64* theta ratio))
-           (den (if (f64< w 0.5) (log1p-u (f64- 0.0 w))
-                  (f64- (log-add (f64- (log-u (exp-complement (f64* theta (f64- 1.0 u)))) a)
-                           (f64- (log-u (exp-complement a)) b)) (log-u (exp-complement theta))))))
-      (make-frankparts w ratio den lt)))
+                    (f64/ (f64* (f64* u w) (f64* (exp-ratio (f64- 0.0 a)) (exp-ratio (f64- 0.0 b)))) (exp-u lt))
+                    (f64/ (f64* (exp-complement a) (exp-complement b)) (f64* theta (exp-complement theta)))))
+           (wf (f64* theta ratio)))
+      (if (f64< wf 0.5)
+        (make-frankparts wf ratio (log1p-u (f64- 0.0 wf)) 0.0 lt)
+        (let* ((du (if (f64> gap 0.0) gap 0.0))
+               (dw (if (f64< gap 0.0) (f64- 0.0 gap) 0.0))
+               (t1 (f64- (log-u (exp-complement (f64* theta (f64- 1.0 u)))) (f64* theta du)))
+               (t2 (f64- (log-u (exp-complement a)) (f64* theta dw)))
+               (den (f64- (log-add t1 t2) (log-u (exp-complement theta)))))
+          (make-frankparts wf ratio den (mn u w) lt)))))
 
   ;; Frank CDF for theta>0. Negative association is handled as a reflection by the caller.
   (def- frank-cdf ((u f64) (v f64) (theta f64)) -> f64
-    (let ((p (frank u v theta)))
+    (let ((p (frank u v theta (f64- u v))))
       (if (f64< (frankparts-w p) 0.5)
         (f64* (frankparts-ratio p) (log-ratio (f64- 0.0 (frankparts-w p))))
-        (f64/ (f64- 0.0 (frankparts-den p)) theta))))
+        (f64- (frankparts-shift p) (f64/ (frankparts-den p) theta)))))
 
   ;; Direct negative-Frank CDF avoids subtracting two nearly equal probabilities in the reflected tail.
   (def- frank-negative-cdf ((u f64) (v f64) (theta f64)) -> f64
-    (let* ((a (f64* theta u)) (b (f64* theta v)) (z (f64* theta (f64- u (f64- 1.0 v)))))
+    (let* ((a (f64* theta u)) (b (f64* theta v)) (z (f64* theta (reflected-gap u v))))
       (if (f64< theta 0.001)
         (let* ((e0 (exp-ratio (f64- 0.0 a))) (e1 (exp-ratio (f64- 0.0 b))) (e2 (exp-ratio (f64- 0.0 theta)))
                (ratio (f64* (f64* u v) (f64* (m/exp z) (f64/ (f64* e0 e1) e2)))))
@@ -379,7 +393,7 @@
       ((or (f64= u 0.0) (f64= v 0.0)) (r/Ok 0.0))
       ((f64= u 1.0) (r/Ok v)) ((f64= v 1.0) (r/Ok u))
       (t (let ((p (cdf-value family u v theta df)))
-           (if (q/finite? p) (r/Ok (q/clamp-f p (q/max-f 0.0 (f64- u (f64- 1.0 v))) (q/min-f u v)))
+           (if (q/finite? p) (r/Ok (q/clamp-f p (q/max-f 0.0 (reflected-gap u v)) (q/min-f u v)))
              (r/Err "copula: CDF is not representable"))))))
 
   ;; Ratio of the standardized t normalizer to the standard normal normalizer, per marginal.
@@ -415,16 +429,25 @@
            (base (f64- (f64* -0.5 (log-u v)) (f64* 2.0 norm))))
       (f64+ base (f64+ (f64* (f64* 0.5 df) (f64- (f64+ a b) c)) (f64- (f64* 0.5 (f64+ a b)) c)))))
 
-  ;; Analytic Archimedean density, using log space for high association.
+  ;; Analytic Archimedean density, using cancellation-free log space for high association.
   (def- arch-logpdf ((f sym) (u f64) (v f64) (th f64)) -> f64
     (case f
-      ((clayton) (let* ((p (clayton u v th)) (a (claytonparts-base p)) (b (q/min-f (claytonparts-x p) (claytonparts-y p))) (e (claytonparts-extra p)))
-                   (f64+ (q/log1p th) (f64+ (f64- b e) (f64* th (f64- (f64- b a) (f64* 2.0 e)))))))
-      ((gumbel) (let* ((p (gumbel u v th)) (k (gumbelparts-root p)) (l (gumbelparts-lr p)) (tm (f64- th 1.0)))
-                  (f64+ (f64- (f64+ (gumbelparts-x p) (gumbelparts-y p)) k)
-                    (f64+ (f64* tm (f64+ (f64- (gumbelparts-lx p) l) (f64- (gumbelparts-ly p) l))) (q/log1p (f64/ tm k))))))
-      (t (let* ((positive (f64> th 0.0)) (theta (q/abs-f th)) (w (if positive v (f64- 1.0 v))) (p (frank u w theta)))
-           (f64- (f64- (f64- 0.0 (frankparts-ln-scale p)) (f64* theta (f64+ u w))) (f64* 2.0 (frankparts-den p)))))))
+      ((clayton)
+       (let* ((p (clayton u v th)) (a (claytonparts-base p)) (b (q/min-f (claytonparts-x p) (claytonparts-y p)))
+              (e (claytonparts-extra p)))
+         (f64+ (q/log1p th) (f64+ (f64- b e) (f64* th (f64- (f64- b a) (f64* 2.0 e)))))))
+      ((gumbel)
+       (let* ((p (gumbel u v th)) (k (gumbelparts-root p)) (ml (gumbelparts-maxl p)) (inc (gumbelparts-inc p))
+              (tm (f64- th 1.0)) (ld (f64+ (f64- (gumbelparts-lx p) ml) (f64- (gumbelparts-ly p) ml))))
+         (f64+ (f64- (f64+ (gumbelparts-x p) (gumbelparts-y p)) k)
+           (f64+ (f64* tm (f64- ld (f64* 2.0 inc))) (q/log1p (f64/ tm k))))))
+      (t
+       (let* ((positive (f64> th 0.0)) (theta (q/abs-f th)) (w (if positive v (f64- 1.0 v)))
+              (gap (if positive (f64- u v) (reflected-gap u v))) (p (frank u w theta gap))
+              (es (if (f64< (frankparts-w p) 0.5)
+                    (f64+ (f64* theta (f64+ u w)) (if positive 0.0 (f64* theta (one-minus-lo v w))))
+                    (f64* theta (ab gap)))))
+         (f64- (f64- (f64- 0.0 (frankparts-ln-scale p)) es) (f64* 2.0 (frankparts-den p)))))))
 
   ;; Log-density requires interior probabilities because endpoint derivatives may not exist.
   (def dist-copula-logpdf ((family sym) (u f64) (v f64) (theta f64) (df f64)) -> (r/Result f64 str)
@@ -450,14 +473,26 @@
           (if (f64= c 0.0) 0.0
             (let ((p (f64/ a c)) (w (f64/ b c))) (f64* (f64* c base) (f64sqrt (f64+ (f64* p p) (f64* w w))))))))))
 
-  ;; Frank derivative or its complement, evaluated as a ratio rather than subtracting from one.
+  ;; Frank derivative or its complement, cancelling the shared theta*shift with exact reflected gap.
   (def- frank-h ((u f64) (v f64) (theta f64)) -> f64
-    (let* ((positive (f64> theta 0.0)) (th (q/abs-f theta)) (w (if positive v (f64- 1.0 v)))
-           (p (frank u w th)) (a (f64* th u)) (b (f64* th w)))
+    (let* ((positive (f64> theta 0.0))
+           (th (q/abs-f theta))
+           (w (if positive v (f64- 1.0 v)))
+           (gap (if positive (f64- u v) (reflected-gap u v)))
+           (p (frank u w th gap))
+           (a (f64* th u))
+           (b (f64* th w)))
       (if (f64< th 0.001)
         (let* ((y (if positive a b)) (z (f64* th v)))
           (f64* v (f64* (exp-ratio (f64- 0.0 z)) (m/exp (f64- (f64- (f64- 0.0 y) (frankparts-ln-scale p)) (frankparts-den p))))))
-        (let* ((e (if positive a b)) (b0 (if positive b (f64* th v)))
+        (let* ((e
+                 (cond
+                   ((f64< (frankparts-w p) 0.5)
+                    (if positive a (f64+ b (f64* th (one-minus-lo v w)))))
+                   (positive (if (f64> gap 0.0) (f64* th gap) 0.0))
+                   ((f64< gap 0.0) (f64* th (f64- 0.0 gap)))
+                   (t 0.0)))
+               (b0 (if positive b (f64* th v)))
                (lp (f64- (f64- (m/log (exp-complement b0)) e) (m/log (exp-complement th)))))
           (m/exp (f64- lp (frankparts-den p)))))))
 
@@ -466,9 +501,10 @@
     (cond ((independent? f theta) v)
       ((eq f 'clayton) (let* ((p (clayton u v theta)) (u0 (f64- (claytonparts-base p) (claytonparts-x p))))
                          (m/exp (f64* (f64- -1.0 theta) (f64+ u0 (claytonparts-extra p))))))
-      ((eq f 'gumbel) (let ((p (gumbel u v theta)))
+      ((eq f 'gumbel) (let* ((p (gumbel u v theta))
+                             (dl (f64- (f64- (gumbelparts-lx p) (gumbelparts-maxl p)) (gumbelparts-inc p))))
                         (m/exp (f64+ (f64- (gumbelparts-x p) (gumbelparts-root p))
-                                 (f64* (f64- theta 1.0) (f64- (gumbelparts-lx p) (gumbelparts-lr p)))))))
+                                 (f64* (f64- theta 1.0) dl)))))
       ((eq f 'frank) (frank-h u v theta))
       (t (let* ((x (quantile u df)) (y (quantile v df)) (sc (conditional-scale x theta df)) (z (f64/ (f64- y (f64* theta x)) sc)))
            (marginal z (if (f64= df 0.0) 0.0 (f64+ df 1.0)))))))
@@ -681,11 +717,11 @@
              (z (f64+ acc term)))
         (if (fin? z) (ll-gumbel gv th tm (fx+ j 4) n4 z) (f64/ 0.0 0.0)))))
 
-  ;; Zero-alloc Frank log-likelihood hoisting theta-only constants with inline exp-complement.
+  ;; Zero-alloc Frank log-likelihood hoisting theta-only constants and factoring theta*min(u,w0) with exact gap.
   (def- ll-frank ((x f64-vec) (y f64-vec) (pos bool) (th f64) (small bool) (lt f64) (inv-elt f64) (ec-th f64)
                   (lec-th f64) (j i64) (n i64) (acc f64)) -> f64
     (if (fx= j n) (f64+ acc 0.0)
-      (let* ((u (f64-vec-ref x j)) (w0 (if pos (f64-vec-ref y j) (f64- 1.0 (f64-vec-ref y j))))
+      (let* ((u (f64-vec-ref x j)) (v (f64-vec-ref y j)) (w0 (if pos v (f64- 1.0 v)))
              (a (f64* th u)) (b (f64* th w0))
              (eca (if (f64< a 0.001) (f64* a (exp-ratio (f64- 0.0 a))) (f64- 1.0 (exp-u (f64- 0.0 a)))))
              (ecb (if (f64< b 0.001) (f64* b (exp-ratio (f64- 0.0 b))) (f64- 1.0 (exp-u (f64- 0.0 b)))))
@@ -693,10 +729,16 @@
                       (f64* (f64* (f64* u w0) (f64* (exp-ratio (f64- 0.0 a)) (exp-ratio (f64- 0.0 b)))) inv-elt)
                       (f64/ (f64* eca ecb) (f64* th ec-th))))
              (w (f64* th ratio))
-             (den (if (f64< w 0.5) (log1p-u (f64- 0.0 w))
-                    (f64- (log-add (f64- (log-u (exp-complement (f64* th (f64- 1.0 u)))) a)
-                             (f64- (log-u eca) b)) lec-th)))
-             (term (f64- (f64- (f64- 0.0 lt) (f64* th (f64+ u w0))) (f64* 2.0 den)))
+             (term (if (f64< w 0.5)
+                     (let ((es (f64+ (f64* th (f64+ u w0)) (if pos 0.0 (f64* th (one-minus-lo v w0))))))
+                       (f64- (f64- (f64- 0.0 lt) es) (f64* 2.0 (log1p-u (f64- 0.0 w)))))
+                     (let* ((gap (if pos (f64- u w0) (reflected-gap u v)))
+                            (du (if (f64> gap 0.0) gap 0.0))
+                            (dw (if (f64< gap 0.0) (f64- 0.0 gap) 0.0))
+                            (t1 (f64- (log-u (exp-complement (f64* th (f64- 1.0 u)))) (f64* th du)))
+                            (t2 (f64- (log-u eca) (f64* th dw)))
+                            (den (f64- (log-add t1 t2) lec-th)))
+                       (f64- (f64- (f64- 0.0 lt) (f64* th (ab gap))) (f64* 2.0 den)))))
              (z (f64+ acc term)))
         (if (fin? z) (ll-frank x y pos th small lt inv-elt ec-th lec-th (fx+ j 1) n z) (f64/ 0.0 0.0)))))
 
