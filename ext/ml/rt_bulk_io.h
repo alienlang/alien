@@ -1145,7 +1145,8 @@ static void rt_bulk_invalidate(RtState *st, const RtBulkBatch *b) {
         if (w->state != 1 || w->st != st) continue;
         for (size_t j = 0; j < b->count; ++j) {
             const RtBulkEntry *e = &b->entries[j];
-            if (w->src_h == e->handle || w->pack_h == e->handle || (w->aux_ptr && w->aux_ptr == e->slot->host_ptr)) {
+            if (w->src_h == e->handle || w->pack_h == e->handle || (w->aux_h && w->aux_h == e->handle) ||
+                (w->aux_ptr && w->aux_ptr == e->slot->host_ptr)) {
                 w->state = 2;
                 atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
                 break;

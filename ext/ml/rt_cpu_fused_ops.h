@@ -1958,7 +1958,7 @@ static bool rt_wpack_qgemm(RtState *st, const char *mode_str, const RtSlot *a, c
         !__builtin_mul_overflow(m, n, &mn) && a->numel == mk &&
         (!q4 ? (qw->numel == nk && sc->numel == n) : ((k % 32) == 0 && qw->numel == nk / 2 && sc->numel == nk / 32))) {
         const uint8_t *wp = rt_wpack_lookup(st, qw, q8 ? RT_WPACK_Q8 : q4 ? RT_WPACK_Q4 : RT_WPACK_Q80, n, k,
-                                            sc->host_ptr, NULL);
+                                            sc, NULL);
         bool scales_ok = wp != NULL;
         for (int64_t i = 0; scales_ok && q8 && i < n; ++i) scales_ok = isfinite(((const float *)sc->host_ptr)[i]);
         if (scales_ok) {

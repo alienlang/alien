@@ -3736,7 +3736,7 @@ static bool rt_cfo_wpack(RtCfoCtx *c) {
                : rt_wpack_build_q(c->st, (const uint8_t *)w->host_ptr, (const float *)s->host_ptr, dst, n, k,
                                   fmt == RT_WPACK_Q4);
     if (!built) return rt_cfo_fail(c, "ERR_UNSUPPORTED", "this build or CPU lacks the packed kernels for this format");
-    if (!rt_wpack_register(c->st, rt_wpack_slot_handle(c->st, w), w->host_ptr, s ? s->host_ptr : NULL,
+    if (!rt_wpack_register(c->st, rt_wpack_slot_handle(c->st, w), w->host_ptr, s,
                            *c->out_h, fmt, n, k))
         return rt_cfo_fail(c, "ERR_OOM", "weight pack registry is full");
     return true;
