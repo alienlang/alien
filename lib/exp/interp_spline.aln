@@ -145,28 +145,61 @@
 
   ;; Normalized knots and samples with their exponents. Slopes y/x and the cubic coefficient y/x^3 overflow or
   ;; underflow at extreme uniform scales (knots near 1e150 with samples near 1, say), so builders work on exact
-  ;; power-of-two copies near unit magnitude, and evaluation scales coordinates in and results out. Data already in
-  ;; [2^-64, 2^64) keeps exponent zero and its own vectors, so every ordinary fit is unchanged bit for bit.
+  ;; power-of-two copies near unit magnitude, and evaluation scales coordinates in and results out. Knots already in
+  ;; [2^-64, 2^64) and values whose peak squares to a normal number keep exponent zero and their own vectors, so every
+  ;; ordinary fit is unchanged bit for bit.
   (type Frame (tuple f64-vec f64-vec i64 i64))
 
-  ;; Frame exponent of a validated, strictly increasing axis; zero when the scaled copy would merge tiny knots.
+  ;; True when v 2^-e scales back to v exactly (no bits lost to the subnormal range or to zero).
+  (def- exact-in? ((v f64) (e i64)) -> bool (f64= (rescale (rescale v (fx- 0 e)) e) v))
+
+  ;; Frame exponent of a validated, strictly increasing axis; zero when the scaled copy would merge tiny knots or round
+  ;; an end knot, so the physical domain is always exactly the scaled-back end knots.
   (def- axis-exp ((x f64-vec)) -> i64
-    (let* ((n (f64-vec-len x)) (e (norm-exp (maxf-abs (f64-vec-ref x 0) (f64-vec-ref x (fx- n 1))) 0)))
-      (if (or (fx= e 0) (increasing (scaled x e) 1 n)) e 0)))
+    (let* ((n (f64-vec-len x)) (a (f64-vec-ref x 0)) (b (f64-vec-ref x (fx- n 1))) (e (norm-exp (maxf-abs a b) 0)))
+      (if (or (fx= e 0) (and (exact-in? a e) (exact-in? b e) (increasing (scaled x e) 1 n))) e 0)))
+
+  ;; True when every lane in [i, n) survives the frame 2^-e exactly.
+  (def- lanes-exact? ((v f64-vec) (e i64) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (exact-in? (f64-vec-ref v i) e) (lanes-exact? v e (fx+ i 1) n))))
+
+  ;; Value frame exponent for the largest finite magnitude pk. Values whose largest magnitude squares to a normal
+  ;; number fit the arithmetic unscaled and keep a zero frame, so mixed magnitudes such as 1e60 beside 1e-280 stay
+  ;; exact. A larger peak is scaled down only when every lane survives exactly; a smaller one is scaled up, which is
+  ;; always exact.
+  (def- value-exp ((y f64-vec) (pk f64)) -> i64
+    (let ((e (norm-exp pk 0)))
+      (cond ((fx= e 0) 0)
+            ((and (not (f64< pk 1.4916681462400413e-154)) (f64< pk 1.3407807929942597e154)) 0)
+            ((or (fx< e 0) (lanes-exact? y e 0 (f64-vec-len y))) e)
+            (t 0))))
+
+  ;; Value frame exponent of y, or 1 (never a frame exponent) when a lane is not finite. One vectorized sum of squares
+  ;; certifies the common case, every lane finite with a peak that squares to a normal number (a lane of 2^512 or more
+  ;; overflows the sum, and a peak below 2^-511 keeps it under n 2^-1021), so the frame is zero; anything else takes the
+  ;; exact peak scan.
+  (def- value-frame ((y f64-vec)) -> i64
+    (let* ((n (f64-vec-len y)) (s (f64-vec-dot y y)))
+      (if (and (finite-p s) (not (f64< s (f64* (f64 n) 4.450147717014403e-308)))) 0
+        (let ((pk (peak y 0 n 0.0))) (if (finite-p pk) (value-exp y pk) 1)))))
 
   ;; Builds the frame for validated, strictly increasing knots and finite values with value exponent ey.
   (def- frame-with ((x f64-vec) (y f64-vec) (ey i64)) -> Frame
     (let ((ex (axis-exp x))) (vec (scaled x ex) (scaled y ey) ex ey)))
 
   ;; Builds the frame for validated, strictly increasing knots and finite values.
-  (def- frame ((x f64-vec) (y f64-vec)) -> Frame (frame-with x y (norm-exp (peak y 0 (f64-vec-len y) 0.0) 0)))
+  (def- frame ((x f64-vec) (y f64-vec)) -> Frame (frame-with x y (value-frame y)))
 
-  ;; Exact v 2^e for tensor builders sharing this module's frames.
+  ;; Exact v 2^e for tensor builders sharing this module's frames, for any fixnum e in O(1): past 2^-2100 every finite
+  ;; value rounds to a signed zero and past 2^2100 every nonzero one overflows to a signed infinity.
   (def interp-rescale ((v f64) (e int)) -> f64
-    (if (and (fixnump e) (fx>= e -4096) (fx<= e 4096)) (rescale v (fx+ e 0)) (f64/ 0.0 0.0)))
+    (cond ((not (fixnump e)) (f64/ 0.0 0.0))
+          ((fx< e -2100) (f64* v 0.0))
+          ((fx> e 2100) (if (f64= v 0.0) v (f64* v (f64/ 1.0 0.0))))
+          (t (rescale v (fx+ e 0)))))
 
-  ;; Frame exponent of the largest finite magnitude in v (zero inside [2^-64, 2^64)).
-  (def interp-frame-exp ((v f64-vec)) -> i64 (norm-exp (peak v 0 (f64-vec-len v) 0.0) 0))
+  ;; Value frame exponent of v (zero when its largest finite magnitude squares to a normal number).
+  (def interp-frame-exp ((v f64-vec)) -> i64 (let ((e (value-frame v))) (if (fx= e 1) 0 e)))
 
   ;; Frame exponent of a strictly increasing finite axis (zero if scaling would merge knots).
   (def interp-axis-exp ((x f64-vec)) -> i64
@@ -210,18 +243,18 @@
   (def- out-exp ((ex i64) (ey i64) (order i64)) -> i64 (fx- ey (fx* (if (fx> order 3) 0 order) ex)))
 
   ;; Validates knots and values shared by every builder (min-n is the method's smallest knot count) and returns their
-  ;; frame; the scan that rejects nonfinite values also finds their largest magnitude.
+  ;; frame; the certificate that rejects nonfinite values also finds the value frame.
   (def- check-xy ((x f64-vec) (y f64-vec) (min-n i64)) -> (res/Result Frame str)
     (let ((n (f64-vec-len x)))
       (cond
         ((fx< n min-n) (res/Err (cat "interp: at least " (str min-n) " knots are required")))
         ((fx> n (interp-max-knots)) (res/Err "interp: knot count exceeds limit"))
         ((not (fx= (f64-vec-len y) n)) (res/Err "interp: x and y lengths differ"))
-        (t (let ((pk (peak y 0 n 0.0)))
+        (t (let ((ey (value-frame y)))
              (cond
-               ((not (and (all-finite x 0 n) (finite-p pk))) (res/Err "interp: knots and values must be finite"))
+               ((not (and (all-finite x 0 n) (not (fx= ey 1)))) (res/Err "interp: knots and values must be finite"))
                ((not (increasing x 1 n)) (res/Err "interp: knots must be strictly increasing"))
-               (t (res/Ok (frame-with x y (norm-exp pk 0))))))))))
+               (t (res/Ok (frame-with x y ey)))))))))
 
   ;; Interval widths dx[i] = x[i+1] - x[i] and secant slopes (y[i+1] - y[i]) / dx[i] into two fresh vectors.
   (def- widths ((x f64-vec) (y f64-vec) (dx !f64-vec) (i i64) (m i64)) -> f64-vec
@@ -345,11 +378,19 @@
     (let* ((q (eval-coordinate x mode v)) (i (spline-find x q 0 (extrapolates? mode))))
       (if (fx< i 0) (f64/ 0.0 0.0) (interval-value x c y mode q i order))))
 
+  ;; A physical coordinate in the knot frame 2^-ex. Without extrapolation a point outside the physical span of the
+  ;; end knots becomes NaN before scaling, so a nonzero outside point that rounds onto an end knot (-1e-200 onto 0.0,
+  ;; say) is still outside.
+  (def- frame-query ((x f64-vec) (mode sym) (ex i64) (v f64)) -> f64
+    (if (and (eq mode 'error) (not (fx= ex 0))
+             (or (f64< v (rescale (f64-vec-ref x 0) ex)) (f64> v (rescale (f64-vec-ref x (fx- (f64-vec-len x) 1)) ex))))
+      (f64/ 0.0 0.0) (rescale v (fx- 0 ex))))
+
   ;; A nonnegative fixnum order is allowed; derivatives past degree three are zero.
   (def (interp-spline-at a) ((sp a) (v f64) (order int)) -> (res/Result f64 str)
     (if (and (fixnump order) (fx>= order 0) (finite-p v) (spline-valid? sp))
-      (let* ((ex (fx+ (slot sp 6) 0)) (k (fx+ order 0))
-             (out (rescale (eval-one (slot sp 1) (slot sp 2) (slot sp 5) (slot sp 3) (rescale v (fx- 0 ex)) k)
+      (let* ((ex (fx+ (slot sp 6) 0)) (k (fx+ order 0)) (x (slot sp 1)) (mode (slot sp 3))
+             (out (rescale (eval-one x (slot sp 2) (slot sp 5) mode (frame-query x mode ex v) k)
                     (out-exp ex (fx+ (slot sp 7) 0) k))))
         (if (finite-p out) (res/Ok out) (res/Err "interp: query outside domain or overflow")))
       (res/Err "interp: invalid spline, coordinate or derivative order")))
@@ -396,10 +437,16 @@
         (if (vec-finite? out) (res/Ok out) (res/Err "interp: query outside domain or overflow")))
       (res/Err "interp: invalid spline, batch size or derivative order")))
 
+  ;; Writes lanes [i, len) of xs, framed by frame-query, into out.
+  (def- frame-queries ((x f64-vec) (mode sym) (ex i64) (xs f64-vec) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len xs)) out
+      (frame-queries x mode ex xs (f64-vec-set out i (frame-query x mode ex (f64-vec-ref xs i))) (fx+ i 1))))
+
   ;; Evaluates a validated record on a batch, scaling coordinates into and results out of a nonzero frame.
   (def- (frame-batch a) ((sp a) (xs f64-vec) (order i64)) -> f64-vec
-    (let* ((ex (fx+ (slot sp 6) 0)) (ey (fx+ (slot sp 7) 0)) (n (f64-vec-len xs))
-           (out (eval-batch (slot sp 1) (slot sp 2) (slot sp 5) (slot sp 3) (scaled xs ex) (f64-vec-make n 0.0) order))
+    (let* ((x (slot sp 1)) (mode (slot sp 3)) (ex (fx+ (slot sp 6) 0)) (ey (fx+ (slot sp 7) 0)) (n (f64-vec-len xs))
+           (out (eval-batch x (slot sp 2) (slot sp 5) mode (frame-queries x mode ex xs (f64-vec-make n 0.0) 0)
+                  (f64-vec-make n 0.0) order))
            (e (out-exp ex ey order)))
       (if (fx= e 0) out (scale-into out e (f64-vec-make n 0.0) 0))))
 
@@ -455,8 +502,8 @@
   ;; Exact bounded integral, including reversed intervals and periodic continuation.
   (def (interp-spline-integral a) ((sp a) (a f64) (b f64)) -> (res/Result f64 str)
     (if (not (and (finite-p a) (finite-p b) (spline-valid? sp))) (res/Err "interp: invalid spline or bounds")
-      (let* ((rev (f64< b a)) (ex (fx+ (slot sp 6) 0)) (lo (rescale (if rev b a) (fx- 0 ex))) (hi (rescale (if rev a b) (fx- 0 ex)))
-             (x (slot sp 1)) (c (slot sp 2)) (mode (slot sp 3))
+      (let* ((rev (f64< b a)) (ex (fx+ (slot sp 6) 0)) (x (slot sp 1)) (c (slot sp 2)) (mode (slot sp 3))
+             (lo (frame-query x mode ex (if rev b a))) (hi (frame-query x mode ex (if rev a b)))
              (v (rescale (if (eq mode 'periodic) (periodic-definite x c lo hi) (definite x c lo hi (extrapolates? mode)))
                   (fx+ ex (fx+ (slot sp 7) 0)))))
         (if (finite-p v) (res/Ok (if rev (f64- 0.0 v) v)) (res/Err "interp: bounds outside domain or overflow")))))
@@ -766,13 +813,14 @@
                (res/Ok (make-spline1d xn c 'periodic (make-interplimits 33554432) yn (at fr 2) (at fr 3)))
                (res/Err "interp: periodic coefficient overflow"))))))))
 
-  ;; Node slopes let tensor builders reuse the same validated one-dimensional boundary system.
+  ;; Node slopes let tensor builders reuse the same validated one-dimensional boundary system; one certificate rejects
+  ;; nonfinite values and finds the value frame.
   (def (interp-cubic-slopes a) ((x f64-vec) (y f64-vec) (bc sym) (limits a)) -> (res/Result f64-vec str)
-    (let ((cap (interp-lane-cap limits)) (n (f64-vec-len x)))
-      (if (not (and (interp-axis-valid? x 2 cap) (fx= (f64-vec-len y) n) (all-finite y 0 n)
-                    (or (eq bc 'not-a-knot) (eq bc 'natural) (eq bc 'clamped))))
+    (let* ((cap (interp-lane-cap limits)) (n (f64-vec-len x))
+           (ey (if (and (interp-axis-valid? x 2 cap) (fx= (f64-vec-len y) n)) (value-frame y) 1)))
+      (if (not (and (not (fx= ey 1)) (or (eq bc 'not-a-knot) (eq bc 'natural) (eq bc 'clamped))))
         (res/Err "interp: invalid axis, values, limit or spline boundary")
-        (let* ((k (cond ((eq bc 'natural) 2) ((eq bc 'clamped) 1) (t 0))) (fr (frame x y))
+        (let* ((k (cond ((eq bc 'natural) 2) ((eq bc 'clamped) 1) (t 0))) (fr (frame-with x y ey))
                (d (scaled (node-slopes-core (at fr 0) (at fr 1) k 0.0 k 0.0) (fx- (at fr 2) (at fr 3)))))
           (if (all-finite d 0 n) (res/Ok d) (res/Err "interp: spline slope system overflow"))))))
 
