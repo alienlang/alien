@@ -27,13 +27,14 @@
   ;; Finiteness test of exp.linalg_core/f64-finite-p, expanded in place.
   (defmacro finite-m (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
-  ;; The treatment split validates every lane, including non-finite values.
-  (def- treated-count ((y f64-vec) (i i64) (ones i64)) -> i64
-    (if (fx= i (len y)) ones
+  ;; The treatment split validates every lane, including non-finite values: the count of 1.0 lanes, or -1 when a lane
+  ;; is not 0 or 1. v (v - 1) is exactly 0 only for 0.0, -0.0 and 1.0 (it is NaN or infinite for non-finite v and
+  ;; never underflows to 0 otherwise), so one predictable test replaces a data-dependent branch per lane, and the
+  ;; ones are summed exactly in f64 (fewer than 2^53 lanes).
+  (def- treated-count ((y f64-vec) (i i64) (ones f64)) -> i64
+    (if (fx>= i (len y)) (let ((c (f64->int ones))) (if (fixnump c) (fx+ c 0) -1))
       (let ((v (f64-vec-ref y i)))
-        (cond ((f64= v 0.0) (treated-count y (fx+ i 1) ones))
-              ((f64= v 1.0) (treated-count y (fx+ i 1) (fx+ ones 1)))
-              (t -1)))))
+        (if (f64= (f64* v (f64- v 1.0)) 0.0) (treated-count y (fx+ i 1) (f64+ ones v)) -1))))
 
   ;; Evaluate log(1+x) for x in [0,1], restoring tiny increments lost in 1+x.
   (def- log1p ((x f64)) -> f64
@@ -129,7 +130,7 @@
       (if (and (fixnump k) (fixnump steps) (e/econ-fits? n k steps lim) (e/econ-fits? k k 0 lim) (fx> steps 0)
                (fx= (len x) (fx* n k)) (finite-m ridge) (not (f64< ridge 0.0))
                (f64> tol 0.0) (not (f64> tol 0.01)))
-        (let ((ones (treated-count y 0 0)))
+        (let ((ones (treated-count y 0 0.0)))
           (if (or (fx<= ones 0) (fx= ones n)) (r/Err "econ logit: need both binary treatment arms")
             (let* ((design (m/make-matrix n k x)) (b (f64-vec-make k 0.0)))
               (mac/let-result (r/Ok r/Err) ((state (evaluate design y b ridge lim)))
@@ -183,7 +184,7 @@
                (or (not augment) (and (fx= (len m0) n) (fx= (len m1) n)
                                       (m/f64-vec-all-finite-p m0) (m/f64-vec-all-finite-p m1)))
                (m/f64-vec-all-finite-p y) (probabilities? p 0))
-        (let ((ones (treated-count treat 0 0)))
+        (let ((ones (treated-count treat 0 0.0)))
           (if (and (fx> ones 0) (fx< ones n))
             (aipw-loop treat y p m0 m1 augment clip hi 0 0.0 0.0 0 (f64-vec-make n 0.0))
             (r/Err "econ ATE: need both binary treatment arms")))
@@ -273,7 +274,7 @@
     (let ((n (len y)))
       (if (and (fixnump k) (fixnump steps) (fx> steps 0) (e/econ-fits? n k steps lim) (e/econ-fits? k k 0 lim)
                (fx= (len x) (fx* n k)) (fx= (len folds) n) (fx= (len treat) n)
-               (fx>= (treated-count treat 0 0) 0) (m/f64-vec-all-finite-p y) (m/f64-vec-all-finite-p x))
+               (fx>= (treated-count treat 0 0.0) 0) (m/f64-vec-all-finite-p y) (m/f64-vec-all-finite-p x))
         (mac/let-result (r/Ok r/Err) ((codes (c/econ-labels folds (i64-vec-make 0 0) lim)))
           (let ((g (cdr codes)))
             (if (and (fixnump g) (fx>= g 2) (fx<= g 32) (e/econ-fits? g k 0 lim))
@@ -314,7 +315,7 @@
   (def (econ-did a) ((treat f64-vec) (post f64-vec) (y f64-vec) (lim a)) -> (r/Result EconATE str)
     (let ((n (len y)))
       (if (and (e/econ-fits? n 1 0 lim) (fx>= n 8) (e/econ-fits? 4 1 0 lim)
-               (fx= (len treat) n) (fx= (len post) n) (fx>= (treated-count treat 0 0) 0) (fx>= (treated-count post 0 0) 0)
+               (fx= (len treat) n) (fx= (len post) n) (fx>= (treated-count treat 0 0.0) 0) (fx>= (treated-count post 0 0.0) 0)
                (m/f64-vec-all-finite-p y))
         (did-loop treat post y 0 (i64-vec-make 4 0) (f64-vec-make 4 0.0) (f64-vec-make 4 0.0))
         (r/Err "econ DID: invalid binary indicators, data or limits"))))
