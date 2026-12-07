@@ -2926,7 +2926,10 @@ pub fn xa_ref_desugar_if(forms: Val, ifm: Val) -> Val {
     } else {
         let bt = xa_ref_build_tabs(forms, ft);
         let top = xa_ref_rw_top(forms, nth(0, bt), nth(1, bt), None);
-        xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None))
+        xa_mpat_ref_mark(
+            xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None)),
+            nth(0, bt)
+        )
     }
 }
 

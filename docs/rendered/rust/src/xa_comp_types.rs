@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1078,6 +1078,17 @@ pub fn xa_typ_eval_let(isstar: Val, args: Val, env: Val, kstk: Val, state: Val) 
     }
 }
 
+/// Legacy-pass view of a Wave-T18 pattern marker: a typed match chain (`__xa_mexh`) and a field default
+/// (`__xa_mdflt`) are typed as their wrapped code; every binder, probe and narrowing marker is unknown (0), since
+/// only the generic checker models narrowed pattern types.
+pub fn xa_typ_eval_mty_marker(args: Val, env: Val, kstk: Val, state: Val) -> Val {
+    if al_truthy(&(xa_mty_legacy_inner_p(args))) {
+        xa_typ_eval(nth(1, args), env, kstk, state)
+    } else {
+        xa_typ_cont(0, kstk, state)
+    }
+}
+
 /// Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
 /// whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
 pub fn xa_typ_mfld_call(args: Val, env: Val) -> Val {
@@ -1155,7 +1166,9 @@ pub fn xa_typ_eval(expr: Val, env: Val, kstk: Val, state: Val) -> Val {
                     xa_typ_eval(xa_typ_last_expr(args), env, kstk, state)
                 }
             } else if (hn == "__xa_uniq") {
-                if al_truthy(&(xa_typ_mfld_hint(args, env, state))) {
+                if al_truthy(&(xa_mty_marker_spec(args))) {
+                    xa_typ_eval_mty_marker(args, env, kstk, state)
+                } else if al_truthy(&(xa_typ_mfld_hint(args, env, state))) {
                     xa_typ_cont(xa_typ_mfld_hint(args, env, state), kstk, state)
                 } else if al_truthy(&(xa_typ_mfld_call(args, env))) {
                     xa_typ_eval(xa_typ_mfld_call(args, env), env, kstk, state)
@@ -2358,7 +2371,13 @@ pub fn xa_typ_chk_loop(stk: Val, state: Val) -> Val {
                         } else if (hn == "__xa_contract_fail") {
                             xa_typ_chk_loop(xa_typ_chk_push_all0(args, env, rem), state)
                         } else if (hn == "__xa_uniq") {
-                            if (!xa_gtyp_mfld_spec(args).is_none()) {
+                            if al_truthy(&(xa_mty_marker_spec(args))) {
+                                if al_truthy(&(xa_mty_legacy_inner_p(args))) {
+                                    xa_typ_chk_loop(cons(vec![nth(1, args), env, exp], rem), state)
+                                } else {
+                                    xa_typ_chk_loop(rem, state)
+                                }
+                            } else if (!xa_gtyp_mfld_spec(args).is_none()) {
                                 if al_truthy(&(xa_typ_chk_ret(expr, env, exp, state))) {
                                     xa_typ_chk_loop(rem, state)
                                 } else {

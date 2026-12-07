@@ -1679,7 +1679,7 @@ xa_air_rt_w2p_pool_part_10() ->
                     ['let-mv', [[e, i64], [eok, i64]], [call, "rt_w2p_pool_try_enc", payload, 1], ['set!', enc, e]]
                 ],
                 [store, i64, ['i64->ptr', ['-', ['val->i64', enc_box], 5]], 16, enc],
-                [ret, [true]]
+                [ret, ['$alien:sym:true']]
             ]
         ],
         [
@@ -4513,7 +4513,11 @@ xa_air_rt_w2p_pool_part_17() ->
                 'let',
                 [[w, i64, ['val->i64', x]]],
                 ['if', ['!=', ['and', w, 7], 5], [ret, [nil]]],
-                ['if', ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 176], [ret, [true]]],
+                [
+                    'if',
+                    ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 176],
+                    [ret, ['$alien:sym:true']]
+                ],
                 [ret, [nil]]
             ]
         ]

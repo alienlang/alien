@@ -613,8 +613,13 @@
                (xae-validate-exprs-types rem smap tpset effset)))
             ((and (pairp rem) (symbolp (car rem))
                   (equal (string-downcase (str (car rem))) ":when") (pairp (cdr rem)))
-             (xae-validate-exprs-types (cdr rem) smap tpset effset))
-            (t (xae-validate-exprs-types rem smap tpset effset))))
+             (progn
+               (xae-t18-walk-pat-dflts pat (lambda (e) (xae-validate-expr-types e smap tpset effset)))
+               (xae-validate-exprs-types (cdr rem) smap tpset effset)))
+            (t
+             (progn
+               (xae-t18-walk-pat-dflts pat (lambda (e) (xae-validate-expr-types e smap tpset effset)))
+               (xae-validate-exprs-types rem smap tpset effset)))))
         t)
       (xae-validate-match-types (cdr cls) isrecv smap tpset effset))))
 
@@ -689,6 +694,10 @@
                t))
             ((equal hn "recv-match")
              (xae-validate-match-types args t smap tpset effset))
+            ((or (equal hn "if-some") (equal hn "when-some"))
+             (xae-t18-validate-some-types hn args smap tpset effset))
+            ((or (equal hn "if-match") (equal hn "when-match"))
+             (xae-t18-validate-ifmatch-types hn args smap tpset effset))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")
                  (equal hn "struct") (equal hn "defstruct") (equal hn "data")
                  (equal hn "trait") (equal hn "impl")
@@ -1974,7 +1983,8 @@
        (if (not (or (symbolp v) (and (pairp v) (xae-proper-list-p v) (symbolp (car v)))))
          (xae-raise (cat "Data error: invalid variant spec in " tstr))
          (let ((vlow (string-downcase (str (if (symbolp v) v (car v))))))
-           (if (or (equal vlow "nil") (equal vlow "t") (equal vlow "_"))
+           (if (or (equal vlow "nil") (equal vlow "t") (equal vlow "_")
+                   (equal vlow "record") (equal vlow ":"))
              (xae-raise (cat "Data error: reserved variant name " vlow))
              (progn
                (xae-validate-fields (if (pairp v) (cdr v) nil) "Data error" (cat tstr "/" vlow) (map))
@@ -2020,7 +2030,9 @@
            (vpredsym (sym (cat vlow "-p")))
            (_rv (xae-chk-reserved-name vsym))
            (_rp (xae-chk-reserved-name vpredsym))
-           (g1 (xae-genv-with-structs genv (put (xae-genv-structs genv) (sym (cat "__dvar:" vlow)) (cons vtag nf))))
+           (g1 (xae-genv-with-structs genv
+                 (put (put (xae-genv-structs genv) (sym (cat "__dvar:" vlow)) (cons vtag nf))
+                      (sym (cat "__dvar_dt:" vlow)) (car tpt))))
            ;; A 0-field variant returns one self-evaluating `#(tag)` built here, the shared singleton compiled code
            ;; reads from its static vector literal, so `eq` on two `(Variant)` calls agrees with every compiled mode.
            (ctor-body (if (fx= nf 0) (vec vtag) (cons '__xae_b_vec (cons vtag fields))))

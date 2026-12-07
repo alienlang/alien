@@ -1100,7 +1100,7 @@
           (xal-builtin-arity-problem hd (cdr expr)))
      (cons nil (xal-builtin-arity-problem hd (cdr expr))))
     ((or (xal-pure-special-p hd) (xal-pure-builtin-p hd)
-         (xal-t18-contract-head-p hd)
+         (xal-t18-contract-head-p hd) (xal-t18a-expr-head-p hd)
          (and (not (null allowed)) (has allowed hd)))
      (if (xal-proper-list-p (cdr expr))
        (xal-check-expr-pure-loop

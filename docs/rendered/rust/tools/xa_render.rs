@@ -215,8 +215,8 @@ pub fn xa_cli_main() -> Val {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);
-            if ((idx < 1) || (idx > 51)) {
-                xar_err(concat("invalid --st-case index (expected 1..51): ", sidx))
+            if ((idx < 1) || (idx > 52)) {
+                xar_err(concat("invalid --st-case index (expected 1..52): ", sidx))
             } else if al_truthy(&(xar_st_run_one(idx, nth(2, args)))) {
                 0
             } else {

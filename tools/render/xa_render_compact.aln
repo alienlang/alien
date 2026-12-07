@@ -1632,7 +1632,7 @@
 ;; injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
 ;; `al_*` prelude, and UTF-8 byte escaping.
 (def xar-render-program-with-cases (forms0 lang annotate cases docmap)
-  (let ((forms (if (equal lang "compact") forms0 (xar-mnorm-forms (xar-ffi-cb-norm-forms forms0) lang))))
+  (let ((forms (if (equal lang "compact") forms0 (xar-mnorm-forms (xar-ffi-cb-norm-forms (xar-t18-forms forms0 lang)) lang))))
     (xar-render-program-dispatch forms lang annotate cases docmap)))
 
 ;; Dispatches a (normalized) program to the compact, Go, Erlang, C++20, Swift, Kotlin, or shared py/js/ts/rust renderer.

@@ -3096,7 +3096,7 @@ func xaRwNeedLoop(kind any, xs any, stk any, mode any) any {
 				return true
 			}
 		} else if alEqual(kind, 3) {
-			if pairp(x) {
+			if (pairp(x) && (xaMpatRichP(alHead(x)) == nil)) {
 				return xaRwNeedLoop(0, alTail(x), xaRwNeedPush(3, rest, stk), mode)
 			} else {
 				return true

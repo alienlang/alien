@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1701,7 +1701,11 @@ pub fn xa_mod_push_clause_bodies(cls: Val, stk: Val) -> Val {
         stk
     } else {
         let cl = head(cls);
-        let ns = (if pairp(cl) { xa_rev_prepend(tail(cl), stk) } else { stk });
+        let ns = if pairp(cl) {
+            xa_rev_prepend(tail(cl), xa_rev_prepend(xa_mpat_dflt_exprs(head(cl)), stk))
+        } else {
+            stk
+        };
         xa_mod_push_clause_bodies(tail(cls), ns)
     }
 }
@@ -2873,8 +2877,70 @@ pub fn xa_ta_rw_expr_clauses(cls: Val, isrecv: Val, submap: Val, sdmap: Val, tam
             pairp(tail(head(cl0)))) {
             xa_ta_rw_expr_eval(nth(1, head(cl0)), submap, sdmap, tamap, tlim, cons(vec![5, None, tail(cls), tail(cl0), isrecv], kstk))
         } else {
-            xa_ta_rw_expr_list(tail(cl0), submap, sdmap, tamap, tlim, cons(vec![4, None, tail(cls), head(cl0), isrecv], kstk))
+            xa_ta_rw_expr_list(tail(cl0), submap, sdmap, tamap, tlim, cons(vec![4, None, tail(cls), xa_ta_rw_pat(head(cl0), submap, sdmap, tamap, tlim), isrecv], kstk))
         }
+    }
+}
+
+/// Expands aliases in the typed binders and initializers of an `if-some` / `when-some` binding spec.
+pub fn xa_ta_rw_some_spec(spec: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val) -> Val {
+    if (pairp(spec) && symbolp(head(spec))) {
+        cons(head(spec), xa_ta_rw_some_inits(tail(spec), submap, sdmap, tamap, tlim, None))
+    } else {
+        xa_ta_rw_some_ents(spec, submap, sdmap, tamap, tlim, None)
+    }
+}
+
+/// Rewrites initializer expressions of one binding entry.
+pub fn xa_ta_rw_some_inits(es: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
+    if pairp(es).is_none() {
+        xa_rev_prepend(acc, es)
+    } else {
+        xa_ta_rw_some_inits(tail(es), submap, sdmap, tamap, tlim, cons(xa_ta_rw_expr_eval(head(es), submap, sdmap, tamap, tlim, None), acc))
+    }
+}
+
+/// Rewrites binding-list entries: typed binder types as types, initializers as expressions.
+pub fn xa_ta_rw_some_ents(bs: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
+    if pairp(bs).is_none() {
+        xa_rev_prepend(acc, bs)
+    } else {
+        let b = head(bs);
+        let nb = if pairp(b) {
+            cons(
+                xa_ta_rw_bnd_lhs(b, submap, sdmap, tamap, tlim),
+                xa_ta_rw_some_inits(tail(b), submap, sdmap, tamap, tlim, None)
+            )
+        } else {
+            b
+        };
+        xa_ta_rw_some_ents(tail(bs), submap, sdmap, tamap, tlim, cons(nb, acc))
+    }
+}
+
+/// Expands aliases in the types of a clause pattern's type patterns and walks its record defaults as expressions.
+pub fn xa_ta_rw_pat(pat: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val) -> Val {
+    if xa_mpat_pslots_p(pat).is_none() {
+        pat
+    } else {
+        xa_mpat_pfill(pat, xa_ta_rw_pslots(xa_mpat_pslots(pat), submap, sdmap, tamap, tlim, None))
+    }
+}
+
+/// Rewrites pattern slots: types through `xa-ta-rw-type`, defaults through `xa-ta-rw-expr-eval`.
+pub fn xa_ta_rw_pslots(slots: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
+    if slots.is_none() {
+        reverse(acc)
+    } else {
+        let s = head(slots);
+        xa_ta_rw_pslots(tail(slots), submap, sdmap, tamap, tlim, cons(
+            if (head(s) == "T") {
+                xa_ta_rw_type(nth(1, s), submap, sdmap, tamap, tlim)
+            } else {
+                xa_ta_rw_expr_eval(nth(1, s), submap, sdmap, tamap, tlim, None)
+            },
+            acc
+        ))
     }
 }
 
@@ -2955,7 +3021,9 @@ pub fn xa_ta_rw_need_expr(x: Val, kind: Val, rest: Val, stk: Val) -> Val {
             true
         } else {
             let hn = hd.to_string();
-            if (hn == "__xa_vec_lit") {
+            if al_truthy(&(xa_str_in(hn, "if-some", "when-some", "if-match", "when-match"))) {
+                true
+            } else if (hn == "__xa_vec_lit") {
                 xa_rw_need_loop(kind, rest, stk, 1)
             } else if (hn == "__xa_setq") {
                 if pairp(args) {
@@ -3018,6 +3086,10 @@ pub fn xa_ta_rw_expr_eval(expr: Val, submap: Val, sdmap: Val, tamap: Val, tlim: 
                 } else {
                     xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, tlim, kstk)
                 }
+            } else if (al_truthy(&(xa_str_in(hn, "if-some", "when-some"))) && pairp(args)) {
+                xa_ta_rw_expr_list(tail(args), submap, sdmap, tamap, tlim, cons(vec![1, vec![hd, xa_ta_rw_some_spec(head(args), submap, sdmap, tamap, tlim)]], kstk))
+            } else if (al_truthy(&(xa_str_in(hn, "if-match", "when-match"))) && pairp(args)) {
+                xa_ta_rw_expr_list(tail(args), submap, sdmap, tamap, tlim, cons(vec![1, vec![hd, xa_ta_rw_pat(head(args), submap, sdmap, tamap, tlim)]], kstk))
             } else if ((hn == "mv-let") || (hn == "bind")) {
                 if pairp(args) {
                     let nps = xa_ta_rw_params(head(args), submap, sdmap, tamap, tlim, None);
@@ -3105,7 +3177,7 @@ pub fn xa_ta_rw_expr_cont(val: Val, submap: Val, sdmap: Val, tamap: Val, tlim: V
                     pairp(tail(head(nxt)))) {
                     xa_ta_rw_expr_eval(nth(1, head(nxt)), submap, sdmap, tamap, tlim, cons(vec![5, ndone, tail(todo), tail(nxt), isrecv], rem))
                 } else {
-                    xa_ta_rw_expr_list(tail(nxt), submap, sdmap, tamap, tlim, cons(vec![4, ndone, tail(todo), head(nxt), isrecv], rem))
+                    xa_ta_rw_expr_list(tail(nxt), submap, sdmap, tamap, tlim, cons(vec![4, ndone, tail(todo), xa_ta_rw_pat(head(nxt), submap, sdmap, tamap, tlim), isrecv], rem))
                 }
             }
         } else if (kind == 5) {

@@ -1057,12 +1057,17 @@ xan_t15_rw_scoped(E, Wenv, Want) ->
             false -> Sr = xan_t15_rw_expr(al_car(al_cdr(E)), Wenv, nil),
             case al_null(al_at(Sr, 0)) of
                 true -> Sr;
-                false -> case al_truthy(xan_t15_reck_p(al_at(Sr, 2))) of
-                    true -> xan_t15_bad("Unmodelled record operation: record value as a match or case scrutinee");
-                    false -> R_1 = xan_t15_rw_arms(al_cdr(al_cdr(E)), Wenv, Want, (al_car(E) =:= match), nil, nil),
-                    case al_null(al_at(R_1, 0)) of
-                        true -> R_1;
-                        false -> xan_t15_ok([al_car(E) | al_cons(al_at(Sr, 1), al_at(R_1, 1))], xan_t15_join_kinds(al_at(R_1, 2)))
+                false -> case ((al_car(E) =:= match) andalso
+                    is_list(al_at(Sr, 2)) andalso
+                    al_truthy(xan_t18a_t15_arms_p(al_cdr(al_cdr(E))))) of
+                    true -> xan_t18a_t15_match(E, Sr, Wenv, Want);
+                    false -> case al_truthy(xan_t15_reck_p(al_at(Sr, 2))) of
+                        true -> xan_t15_bad("Unmodelled record operation: record value as a match or case scrutinee");
+                        false -> R_1 = xan_t15_rw_arms(al_cdr(al_cdr(E)), Wenv, Want, (al_car(E) =:= match), nil, nil),
+                        case al_null(al_at(R_1, 0)) of
+                            true -> R_1;
+                            false -> xan_t15_ok([al_car(E) | al_cons(al_at(Sr, 1), al_at(R_1, 1))], xan_t15_join_kinds(al_at(R_1, 2)))
+                        end
                     end
                 end
             end

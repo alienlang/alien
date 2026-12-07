@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
@@ -973,7 +975,9 @@ def xa_mod_rw_type(texpr, tpset, env):
 # Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 # pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 def xa_mod_pat_eval(pat, headp, env, pvars, kstk):
-    if ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
+    if ((headp is None) and pairp(pat) and al_truthy(xa_mpat_rich_p(pat))):
+        return xa_mod_pat_rich(pat, env, pvars, kstk)
+    elif ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
         return xa_mod_pat_cont(pat, pvars, env, kstk)
     elif symbolp(pat):
         sn = string_downcase(str(pat))
@@ -1011,6 +1015,87 @@ def xa_mod_pat_eval(pat, headp, env, pvars, kstk):
                     else xa_mod_rw_sym(hd, None, None, env)
                 )
                 return xa_mod_pat_list(tail(pat), env, pvars, cons([0, [nhd]], kstk))
+
+# Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
+# as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+def xa_mod_pat_rich(pat, env, pvars, kstk):
+    r = xa_mod_pat_rich_slots(xa_mpat_pslots_full(pat), env, pvars, pvars, None)
+    return xa_mod_pat_cont(xa_mpat_pfill_full(pat, head(r)), tail(r), env, kstk)
+
+# Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+def xa_mod_pat_rich_slots(slots, env, lex, pvars, acc):
+    if (slots is None):
+        return cons(reverse(acc), pvars)
+    else:
+        s = head(slots)
+        k = head(s)
+        v = nth(1, s)
+        if al_equal(k, "P"):
+            r = xa_mod_pat_eval(v, None, env, pvars, None)
+            return xa_mod_pat_rich_slots(tail(slots), env, lex, tail(r), cons(head(r), acc))
+        elif al_equal(k, "B"):
+            return xa_mod_pat_rich_slots(tail(slots), env, lex, xa_avl_put(string_downcase(str(v)), True, pvars), cons(v, acc))
+        elif al_equal(k, "T"):
+            return xa_mod_pat_rich_slots(tail(slots), env, lex, pvars, cons(xa_mod_rw_type(v, xa_nth_safe(11, env), env), acc))
+        else:
+            return xa_mod_pat_rich_slots(tail(slots), env, lex, pvars, cons(xa_mod_rw_expr(v, lex, env), acc))
+
+# Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
+# initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+def xa_mod_rw_bform(hd, hn, args, lex, env):
+    if al_truthy(xa_str_in(hn, "if-match", "when-match")):
+        if (pairp(args) and pairp(tail(args))):
+            pr = xa_mod_pat_eval(head(args), None, env, lex, None)
+            ne = xa_mod_rw_expr(nth(1, args), lex, env)
+            nthen = xa_mod_rw_exprs((xa_list_head_n(tail(tail(args)), 1) if al_equal(hn, "if-match") else tail(tail(args))), tail(pr), env)
+            nelse = (xa_mod_rw_exprs(xa_list_tail_safe(args, 3), lex, env) if al_equal(hn, "if-match") else None)
+            return cons(hd, cons(head(pr), cons(ne, xa_append_fast(nthen, nelse))))
+        else:
+            return cons(hd, args)
+    elif pairp(args):
+        sr = xa_mod_rw_some_spec(head(args), lex, env)
+        nthen = xa_mod_rw_exprs((xa_list_head_n(tail(args), 1) if al_equal(hn, "if-some") else tail(args)), tail(sr), env)
+        nelse = (xa_mod_rw_exprs(xa_list_tail_safe(args, 2), lex, env) if al_equal(hn, "if-some") else None)
+        return cons(hd, cons(head(sr), xa_append_fast(nthen, nelse)))
+    else:
+        return cons(hd, args)
+
+# First `n` elements of a list.
+def xa_list_head_n(xs, n):
+    return xa_list_head_n_acc(xs, n, None)
+
+# Worker of `xa-list-head-n`.
+def xa_list_head_n_acc(xs, n, acc):
+    if ((n <= 0) or (pairp(xs) is None)):
+        return reverse(acc)
+    else:
+        return xa_list_head_n_acc(tail(xs), (n - 1), cons(head(xs), acc))
+
+# Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+def xa_mod_rw_some_spec(spec, lex, env):
+    if (pairp(spec) and symbolp(head(spec)) and (not (head(spec) is None))):
+        return cons(
+            cons(head(spec), xa_mod_rw_exprs(tail(spec), lex, env)),
+            xa_avl_put(string_downcase(str(head(spec))), True, lex)
+        )
+    else:
+        return xa_mod_rw_some_ents(spec, lex, env, None)
+
+# Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+def xa_mod_rw_some_ents(bs, lex, env, acc):
+    if (pairp(bs) is None):
+        return cons(reverse(acc), lex)
+    else:
+        b = head(bs)
+        lhs = (head(b) if pairp(b) else None)
+        x = (head(lhs) if pairp(lhs) else lhs)
+        nlhs = (
+            [head(lhs), xa_mod_rw_type(nth(1, lhs), xa_nth_safe(11, env), env)]
+            if (pairp(lhs) and pairp(tail(lhs)))
+            else lhs
+        )
+        nb = (cons(nlhs, xa_mod_rw_exprs(tail(b), lex, env)) if pairp(b) else b)
+        return xa_mod_rw_some_ents(tail(bs), (xa_avl_put(string_downcase(str(x)), True, lex) if (symbolp(x) and (not (x is None))) else lex), env, cons(nb, acc))
 
 # Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
 def xa_mod_pat_list(xs, env, pvars, kstk):
@@ -2383,7 +2468,9 @@ def xa_mod_rw_expr_eval(expr, lex, env, kstk):
             return xa_mod_rw_expr_list(expr, lex, env, kstk)
         else:
             hn = string_downcase(str(hd))
-            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+            if al_truthy(xa_str_in(hn, "if-some", "when-some", "if-match", "when-match")):
+                return xa_mod_rw_expr_cont(xa_mod_rw_bform(hd, hn, args, lex, env), lex, env, kstk)
+            elif (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return xa_mod_rw_expr_cont((
                     [hd, xa_mtp_sym(head(args), None, env)]
                     if (al_equal(hn, "quote") and

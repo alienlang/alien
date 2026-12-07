@@ -187,9 +187,14 @@
          (xaf-disc-del-pat-vars-items (at pat-nd 1) rmap)))
       ((eq k 'list)
        (let ((items (at pat-nd 1)))
-         (if (or (null items) (equal (xaf-sym-low (xaf-item-node (car items))) "quote"))
+         (if (null items)
            rmap
-           (xaf-disc-del-pat-vars-items (cdr items) rmap))))
+           (let ((hn (xaf-sym-low (xaf-item-node (car items)))))
+             (cond
+               ((equal hn "quote") rmap)
+               ((and (equal hn ":") (pairp (cdr items))) (xaf-disc-del-pat-vars (xaf-item-node (cadr items)) rmap))
+               ((equal hn "record") (xaf-t18-del-rec-pat-vars (cdr items) rmap))
+               (t (xaf-disc-del-pat-vars-items (cdr items) rmap)))))))
       (t rmap))))
 
 ;; Alpha-rename fresh `let`/`let*` binders to canonical `v0#`, `v1#`, ... auto-gensyms.
@@ -248,22 +253,22 @@
     (let ((cnd (xaf-item-node (car cls))))
       (if (and (eq (at cnd 0) 'list) (pairp (at cnd 1)) (pairp (cdr (at cnd 1))))
         (let* ((pat (xaf-item-node (car (at cnd 1))))
-               (pat2 (xaf-disc-strip-spans pat))
                (rmap2 (xaf-disc-del-pat-vars pat rmap))
                (rest (cdr (at cnd 1))))
-          (if (and (equal (xaf-sym-low (xaf-item-node (car rest))) ":when")
-                   (pairp (cdr rest)) (pairp (cddr rest)))
-            (bind (g2 u1 gc1) (xaf-disc-alpha-node (xaf-item-node (cadr rest)) rmap2 used-orig gcnt)
-              (bind (bd2 u2 gc2) (xaf-disc-alpha-items (cddr rest) rmap2 u1 gc1 nil)
-                (let ((nc (xaf-mk-list-node
-                            (cons (xaf-mk-item nil pat2 "")
-                                  (cons (xaf-mk-sym-item ":when")
-                                        (cons (xaf-mk-item nil g2 "") bd2)))
-                            nil)))
-                  (xaf-disc-alpha-match-cls (cdr cls) rmap u2 gc2 (cons (xaf-mk-item nil nc "") acc)))))
-            (bind (bd2 u1 gc1) (xaf-disc-alpha-items rest rmap2 used-orig gcnt nil)
-              (let ((nc (xaf-mk-list-node (cons (xaf-mk-item nil pat2 "") bd2) nil)))
-                (xaf-disc-alpha-match-cls (cdr cls) rmap u1 gc1 (cons (xaf-mk-item nil nc "") acc))))))
+          (bind (pat2 u0 gc0) (xaf-t18-disc-alpha-pat pat rmap used-orig gcnt)
+            (if (and (equal (xaf-sym-low (xaf-item-node (car rest))) ":when")
+                     (pairp (cdr rest)) (pairp (cddr rest)))
+              (bind (g2 u1 gc1) (xaf-disc-alpha-node (xaf-item-node (cadr rest)) rmap2 u0 gc0)
+                (bind (bd2 u2 gc2) (xaf-disc-alpha-items (cddr rest) rmap2 u1 gc1 nil)
+                  (let ((nc (xaf-mk-list-node
+                              (cons (xaf-mk-item nil pat2 "")
+                                    (cons (xaf-mk-sym-item ":when")
+                                          (cons (xaf-mk-item nil g2 "") bd2)))
+                              nil)))
+                    (xaf-disc-alpha-match-cls (cdr cls) rmap u2 gc2 (cons (xaf-mk-item nil nc "") acc)))))
+              (bind (bd2 u1 gc1) (xaf-disc-alpha-items rest rmap2 u0 gc0 nil)
+                (let ((nc (xaf-mk-list-node (cons (xaf-mk-item nil pat2 "") bd2) nil)))
+                  (xaf-disc-alpha-match-cls (cdr cls) rmap u1 gc1 (cons (xaf-mk-item nil nc "") acc)))))))
         (xaf-disc-alpha-match-cls (cdr cls) rmap used-orig gcnt
           (cons (xaf-mk-item nil (xaf-disc-strip-spans cnd) "") acc))))))
 
@@ -345,6 +350,8 @@
                             (cons (xaf-mk-item nil (xaf-disc-strip-spans (xaf-item-node (car items))) "") c2)
                             nil)
                     u1 g1)))
+               ((or (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match"))
+                (xaf-t18-disc-alpha-form hn items rmap used-orig gcnt))
                (t
                 (bind (xs2 u1 g1) (xaf-disc-alpha-items items rmap used-orig gcnt nil)
                   (values (xaf-mk-list-node xs2 nil) u1 g1))))))))
@@ -413,15 +420,18 @@
         (let* ((pat-nd (xaf-item-node (car (at cnd 1))))
                (b1 (xaf-bind-pat-specials pat-nd bound))
                (b2 (xaf-bind-pat-vars pat-nd b1))
+               (dflts (reverse (xaf-t18-pat-dflt-items pat-nd nil)))
                (rest (cdr (at cnd 1))))
           (if (and (equal (xaf-sym-low (xaf-item-node (car rest))) ":when")
                    (pairp (cdr rest)) (pairp (cddr rest)))
             (->> stk
               (xaf-disc-push-items (cddr rest) b2 fctx)
               (cons (vec 'enter (xaf-item-node (cadr rest)) b2 fctx))
+              (xaf-disc-push-items dflts bound fctx)
               (xaf-disc-push-match-cls (cdr rcls) bound fctx))
             (xaf-disc-push-match-cls (cdr rcls) bound fctx
-              (xaf-disc-push-items rest b2 fctx stk))))
+              (xaf-disc-push-items dflts bound fctx
+                (xaf-disc-push-items rest b2 fctx stk)))))
         (xaf-disc-push-match-cls (cdr rcls) bound fctx stk)))))
 
 ;; Schedule all test and body expressions of `cond` clauses onto the discovery DFS stack.
@@ -524,6 +534,9 @@
                                   (cons (vec 'enter (xaf-item-node (cadr items)) bound fctx) s1)))
                                ((equal hn "recv-match")
                                 (xaf-disc-push-match-cls (reverse (cdr items)) bound fctx rem1))
+                               ((or (equal hn "if-some") (equal hn "when-some")
+                                    (equal hn "if-match") (equal hn "when-match"))
+                                (xaf-t18-disc-push-form hn items bound fctx rem1))
                                ((equal hn "cond")
                                 (xaf-disc-push-cond-cls (reverse (cdr items)) bound fctx rem1))
                                ((and (equal hn "->>") (pairp (cdr items)))
@@ -1281,12 +1294,16 @@
                (null (at tc 1)) (null (at nc 1))
                (not (fx= (xaf-list-len (at tc 1)) (xaf-list-len (at nc 1)))))
          (values nil nil)
-         (let* ((npat (xaf-item-node (car (at nc 1))))
+         (let* ((tpat (xaf-item-node (car (at tc 1))))
+                (npat (xaf-item-node (car (at nc 1))))
                 (b2 (xaf-bind-pat-vars npat cur-b)))
-           (bind (ok1 hm1) (xaf-disc-extract-items (cdr (at tc 1)) (cdr (at nc 1)) gs-map b2 hmap)
-             (if (null ok1)
+           (bind (ok0 hm0) (xaf-t18-disc-extract-pat tpat npat gs-map cur-b hmap)
+             (if (null ok0)
                (values nil nil)
-               (xaf-disc-extract-match-cls (cdr tcls) (cdr ncls) gs-map cur-b hm1)))))))))
+               (bind (ok1 hm1) (xaf-disc-extract-items (cdr (at tc 1)) (cdr (at nc 1)) gs-map b2 hm0)
+                 (if (null ok1)
+                   (values nil nil)
+                   (xaf-disc-extract-match-cls (cdr tcls) (cdr ncls) gs-map cur-b hm1)))))))))))
 
 ;; Map each template hole ID to its concrete subtree and lexical bound map, recording any captured template gensyms.
 (def xaf-disc-extract-holes (tnd nd gs-map cur-b hmap)
@@ -1338,6 +1355,8 @@
                 (if (null ok1)
                   (values nil nil)
                   (xaf-disc-extract-match-cls (cddr tits) (cddr nits) gs-map cur-b hm1))))
+             ((or (equal thn "if-some") (equal thn "when-some") (equal thn "if-match") (equal thn "when-match"))
+              (xaf-t18-disc-extract-form thn tits nits gs-map cur-b hmap))
              (t (xaf-disc-extract-items tits nits gs-map cur-b hmap)))))))
     (t (values t hmap))))
 

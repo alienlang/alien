@@ -8,6 +8,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -2426,10 +2428,10 @@ def xae_mod_pat_eval(pat, headp, env, pvars):
     if (symbolp(pat) and (not (pat is None)) and al_equal(string_downcase(str(pat)), "else")):
         return cons(pat, pvars)
     else:
-        return xae_mod_subpat_eval(pat, headp, env, pvars)
+        return xae_mod_subpat_eval(pat, headp, env, pvars, pvars)
 
-# Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included).
-def xae_mod_subpat_eval(pat, headp, env, pvars):
+# Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included) while keeping enclosing `base-lex` for record defaults.
+def xae_mod_subpat_eval(pat, headp, env, pvars, base_lex):
     if ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
         return cons(pat, pvars)
     elif symbolp(pat):
@@ -2455,22 +2457,29 @@ def xae_mod_subpat_eval(pat, headp, env, pvars):
                 return cons(pat, pvars)
             elif (not al_truthy(xae_proper_list_p(tail(pat)))):
                 return xae_raise(("match: invalid or pattern" if al_equal(hn, "or") else "match: invalid pattern list"))
+            elif (al_equal(hn, ":") and pairp(tail(pat)) and pairp(tail(tail(pat)))):
+                r1 = xae_mod_subpat_eval(head(tail(pat)), None, env, pvars, base_lex)
+                nt = xae_mod_rw_type(nth(2, pat), xae_mod_env_tpset(env), env)
+                return cons(cons(hd, cons(head(r1), cons(nt, tail(tail(tail(pat)))))), tail(r1))
+            elif al_equal(hn, "record"):
+                res = xae_t18_mod_rw_rec_pat(tail(pat), base_lex, env, pvars, None)
+                return cons(cons(hd, head(res)), tail(res))
             else:
                 nhd = (
                     hd
                     if (al_equal(hn, "cons") or al_equal(hn, "vec") or al_equal(hn, "list") or al_equal(hn, "or"))
                     else xae_mod_rw_sym(hd, {}, None, env)
                 )
-                res = xae_mod_pat_list(tail(pat), env, pvars, None)
+                res = xae_mod_pat_list(tail(pat), env, pvars, base_lex, None)
                 return cons(cons(nhd, head(res)), tail(res))
 
 # Rewrites a list of sub-patterns left-to-right, threading accumulated pattern variable bindings.
-def xae_mod_pat_list(xs, env, pvars, acc):
+def xae_mod_pat_list(xs, env, pvars, base_lex, acc):
     if (xs is None):
         return cons(reverse(acc), pvars)
     else:
-        r1 = xae_mod_subpat_eval(head(xs), None, env, pvars)
-        return xae_mod_pat_list(tail(xs), env, tail(r1), cons(head(r1), acc))
+        r1 = xae_mod_subpat_eval(head(xs), None, env, pvars, base_lex)
+        return xae_mod_pat_list(tail(xs), env, tail(r1), base_lex, cons(head(r1), acc))
 
 # Adds parameter or binding variable names (bare or typed pairs) into a lexical shadowing map.
 def xae_mod_add_syms_lex(xs: list[Any], lex: XaeStrSet) -> XaeStrSet:

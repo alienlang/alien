@@ -1087,6 +1087,10 @@ function xanT15RwScoped(e, wenv, want) {
     const sr = xanT15RwExpr(head(tail(e)), wenv, null);
     if ((al_at(sr, 0n) === null)) {
       return sr;
+    } else if ((al_eq(head(e), sym("match")) &&
+      stringp(al_at(sr, 2n)) &&
+      al_truthy(xanT18aT15ArmsP(tail(tail(e)))))) {
+      return xanT18aT15Match(e, sr, wenv, want);
     } else if (al_truthy(xanT15ReckP(al_at(sr, 2n)))) {
       return xanT15Bad("Unmodelled record operation: record value as a match or case scrutinee");
     } else {

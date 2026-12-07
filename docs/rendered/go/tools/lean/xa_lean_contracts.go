@@ -3258,23 +3258,29 @@ func xalCheckMatchDupsLoop(stk any, tenv any) any {
 				} else {
 					hadt := xalMatchHasAdtP(cls, vmap)
 					return xalLetOk(
-						(wfr(xalCheckAdtPatWf(alTail(er), hadt, vmap, smap)))(
+						(wfr(func() any { if alTruthy(xalT18aTypedClsP(cls)) { return alCons(true, nil) }; return xalCheckAdtPatWf(alTail(er), hadt, vmap, smap) }()))(
 							exr(
-								xalMatchExhaustStep(
-									alTail(er),
-									hadt,
-									nil,
-									nil,
-									nil,
-									nil,
-									nil,
-									nil,
-									nil,
-									map[any]any{},
-									nil,
-									true,
-									tenv,
-								),
+								func() any {
+									if alTruthy(xalT18aTypedClsP(cls)) {
+										return alCons(true, nil)
+									} else {
+										return xalMatchExhaustStep(
+											alTail(er),
+											hadt,
+											nil,
+											nil,
+											nil,
+											nil,
+											nil,
+											nil,
+											nil,
+											map[any]any{},
+											nil,
+											true,
+											tenv,
+										)
+									}
+								}(),
 							),
 						),
 						func() any {

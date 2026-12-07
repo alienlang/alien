@@ -3121,8 +3121,8 @@ xa_air_opt_l_sr_compare(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M,
                 Tag0M,
                 Ci64M,
                 al_put(Cb1M, D0, case al_truthy(Truth) of
-                    true -> true;
-                    false -> false
+                    true -> '$alien:sym:true';
+                    false -> '$alien:sym:false'
                 end),
                 NotB1M,
                 DefM,
@@ -3262,7 +3262,7 @@ xa_air_opt_l_sr_select(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, 
     end,
     case (not (Cv =:= nil orelse Cv =:= [])) of
         true ->
-            Arm = case (Cv =:= true) of
+            Arm = case (Cv =:= '$alien:sym:true') of
                 true -> al_nth(1, Args);
                 false -> al_nth(2, Args)
             end,
@@ -3381,7 +3381,7 @@ xa_air_opt_l_sr_zext(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, De
                 NchgKeep
             );
         false ->
-            Rv = case (Cv =:= true) of
+            Rv = case (Cv =:= '$alien:sym:true') of
                 true -> 1;
                 false -> 0
             end,
@@ -5950,7 +5950,7 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                     FixV_1,
                     SbLoads,
                     Info,
-                    al_put(FoldedB1, D0, false),
+                    al_put(FoldedB1, D0, '$alien:sym:false'),
                     al_cons(Nins, Acc0),
                     true
                 );
@@ -5979,7 +5979,7 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                         FixV_1,
                         SbLoads,
                         Info,
-                        al_put(FoldedB1, D0, true),
+                        al_put(FoldedB1, D0, '$alien:sym:true'),
                         al_cons(Nins_1, Acc0_1),
                         true
                     );
@@ -6005,7 +6005,7 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                             FixV_1,
                             SbLoads,
                             Info,
-                            al_put(FoldedB1, D0, true),
+                            al_put(FoldedB1, D0, '$alien:sym:true'),
                             al_cons(Nins_2, Acc0_2),
                             true
                         );
@@ -6031,7 +6031,7 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                                 FixV_1,
                                 SbLoads,
                                 Info,
-                                al_put(FoldedB1, D0, false),
+                                al_put(FoldedB1, D0, '$alien:sym:false'),
                                 al_cons(Nins_3, Acc0_3),
                                 true
                             );

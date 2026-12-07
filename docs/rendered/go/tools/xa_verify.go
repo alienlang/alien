@@ -133,7 +133,7 @@ func alPut(m any, k, v any) any {
 // T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
 // T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
 // T15 multi-parameter traits, associated types and typed structural records,
-// T18D container-element refinements and open records).
+// T18D container-element refinements and open records, T18A record/type patterns).
 // !caps: (!io !try)
 func xanRunSelfTest() any {
 	t0 := sysTimeNs()
@@ -166,6 +166,7 @@ func xanRunSelfTest() any {
 	p27 := xanStT12SymPolyvecRefine()
 	p28 := xanStT15TraitsRecords()
 	p29 := xanStT18ContainerRefOpenRec()
+	p30 := xanStT18aPatterns()
 	ok := alAnd(
 		p1,
 		func() any {
@@ -244,7 +245,12 @@ func xanRunSelfTest() any {
 																																																			return alAnd(
 																																																				p26,
 																																																				func() any {
-																																																					return alAnd(p27, func() any { return alAnd(p28, func() any { return p29 }) })
+																																																					return alAnd(
+																																																						p27,
+																																																						func() any {
+																																																							return alAnd(p28, func() any { return alAnd(p29, func() any { return p30 }) })
+																																																						},
+																																																					)
 																																																				},
 																																																			)
 																																																		},

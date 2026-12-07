@@ -85,7 +85,14 @@ def xar_go_let_prep_loop(bnds, outer_env, env, stbl, acc):
         sym_2, has_ty, ty = xar_split_let_lhs(lhs)
         nm, env2 = xar_go_env_alloc_wild(sym_2, env)
         ty_s = (xar_go_render_type(ty, xar_env_kw(env), outer_env, stbl) if al_truthy(has_ty) else None)
-        ity = (xar_t15_go_let_inferred_ty(rhs, outer_env, stbl) if (ty_s is None) else ty_s)
+        ity = (
+            al_or(
+                xar_t18_go_let_type(sym_2, rhs, outer_env, stbl),
+                lambda: xar_t15_go_let_inferred_ty(rhs, outer_env, stbl)
+            )
+            if (ty_s is None)
+            else ty_s
+        )
         stbl2 = (
             map_put(stbl, ("__go_ltype_" + nm), ity)
             if ((not (stbl is None)) and
