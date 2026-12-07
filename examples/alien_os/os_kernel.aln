@@ -8,9 +8,11 @@
           os-cap-revoke-obj os-cap-revoke-slot os-frame-alloc os-ipc-send-move
           os-frame-read os-crash-domain os-fs-read os-fs-write os-tick
           os-domain-has-cap-p os-vec-take-last os-as-i64 os-as-str
-          os-domain-specs os-object-specs os-root-cap-specs os-cap-validities os-valid-ramfs-p)
+          os-domain-specs os-object-specs os-root-cap-specs os-cap-validities os-valid-ramfs-p
+          os-max-derive-depth os-cap-depth os-text-safe-p)
 
   (import json :as json)
+  (import json_scan :as utf8)
   (import os_vfs :as v)
 
   ;; Coerce a JSON-compatible map value to fixnum i64 with fallback `defv` (rejects floats and BigInts).
@@ -55,13 +57,50 @@
       (utf8-safe-cut s (fx- cut 1))
       cut))
 
-  ;; Record a timestamped audit line in `st["audit"]` (bounded to 40 entries, <= 256 UTF-8 bytes each).
+  ;; U+200E/F, U+2028/9 and U+202A..E (`E2 80 xx`) plus U+2066..9 (`E2 81 A6..A9`): marks that reorder or break lines.
+  (def- bidi-e2-p ((b1 i64) (b2 i64)) -> bool
+    (or (and (fx= b1 128) (or (fx= b2 142) (fx= b2 143) (and (fx>= b2 168) (fx<= b2 174))))
+        (and (fx= b1 129) (fx>= b2 166) (fx<= b2 169))))
+
+  ;; Jump between SIMD-located specials (controls, quote, backslash, non-ASCII) of a string already known to be valid
+  ;; UTF-8 without DEL, so every lead byte below is followed by its continuation bytes.
+  (def- text-scan-p ((s str) (i i64) (n i64) (ws bool)) -> bool
+    (let ((p (bytes-find-json-special s i n)))
+      (or (fx= p n)
+          (let ((b (byte s p)))
+            (cond ((fx< b 32) (and ws (or (fx= b 9) (fx= b 10) (fx= b 13)) (text-scan-p s (fx+ p 1) n ws)))
+                  ((fx< b 128) (text-scan-p s (fx+ p 1) n ws))
+                  ((fx= b 194) (and (fx> (byte s (fx+ p 1)) 159) (text-scan-p s (fx+ p 2) n ws)))
+                  ((fx= b 216) (and (not (fx= (byte s (fx+ p 1)) 156)) (text-scan-p s (fx+ p 2) n ws)))
+                  ((fx= b 226) (and (not (bidi-e2-p (byte s (fx+ p 1)) (byte s (fx+ p 2)))) (text-scan-p s (fx+ p 3) n ws)))
+                  (t (text-scan-p s (fx+ p 1) n ws)))))))
+
+  ;; True for valid UTF-8 without C0 controls (tab/LF/CR only when `ws`), DEL, C1 controls, U+061C, bidi
+  ;; embedding/override/isolate marks or U+2028/9, so shell input, labels and audit lines cannot spoof a display.
+  ;; RamFS contents and frame payloads are data and stay unrestricted; displays must escape them (the web demo does).
+  ;; Printable ASCII without quote or backslash returns after two SIMD scans, skipping UTF-8 validation.
+  (def os-text-safe-p ((s str) (ws bool)) -> bool
+    (and (fx< (bytes-find-byte s 0 127) 0)
+         (let* ((n (len s)) (p (bytes-find-json-special s 0 n)))
+           (or (fx= p n) (and (utf8/valid-utf8-p s) (text-scan-p s p n ws))))))
+
+  ;; Collect printable-ASCII runs of `s` and one `?` per other byte (at most 256 pieces for one audit line).
+  (def- ascii-fold-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> str
+    (cond ((fx= i n) (string-join (reverse (if (fx< start i) (cons (sub s start i) acc) acc)) ""))
+          ((let ((b (byte s i))) (and (fx>= b 32) (fx< b 127))) (ascii-fold-loop s (fx+ i 1) start n acc))
+          (t (ascii-fold-loop s (fx+ i 1) (fx+ i 1) n (cons "?" (if (fx< start i) (cons (sub s start i) acc) acc))))))
+
+  ;; Keep display-safe lines byte-for-byte; otherwise fold every non-printable-ASCII byte to `?` (CWE-117 log forging).
+  (def- audit-safe-text ((s str)) -> str
+    (if (os-text-safe-p s nil) s (ascii-fold-loop s 0 0 (len s) nil)))
+
+  ;; Record a timestamped audit line in `st["audit"]` (bounded to 40 entries, <= 256 display-safe UTF-8 bytes each).
   (def os-audit-push ((st (map str any)) (msg str)) -> (map str any)
     (let* ((tk (os-as-i64 (get-or st "tick" 0) 0))
            (cur (get st "audit"))
            (raw (cat "[t=" (str tk) "] " msg))
            (line (if (fx> (len raw) 256) (cat (sub raw 0 (utf8-safe-cut raw 253)) "...") raw)))
-      (put st "audit" (os-vec-append-cap cur line 40))))
+      (put st "audit" (os-vec-append-cap cur (audit-safe-text line) 40))))
 
   ;; Format a capability rights bitmask (`1=R, 2=W, 4=X, 8=SEND, 16=RECV, 32=GRANT, 64=REVOKE, 128=IRQ`).
   (def os-format-rights ((m i64)) -> str
@@ -162,7 +201,22 @@
          "audit" (vec "[t=1] BOOT: Layer-0 Alien-S microkernel initialized (MMU+IOMMU+ObjectTable)"
                       "[t=1] INIT: Spawned 5 supervised domains under init (uart, ramfs, nic, shell, sandbox)")))
 
+  ;; Bound every delegation chain like the reference kernel (`os_ref`, depth 8) so each slot check walks at most
+  ;; 8 ancestors; unbounded chains made every RamFS/IPC capability scan quadratic in the slot count.
+  (def os-max-derive-depth () -> i64 8)
+
+  ;; Count ancestor hops of slot `c`, stopping at a root, a missing parent, or one hop past the depth limit.
+  (def- cap-depth-loop ((caps (map str any)) (c (map str any)) (d i64)) -> i64
+    (let ((parent (get-or c "parent" "")))
+      (if (or (not (stringp parent)) (equal parent "") (fx> d (os-max-derive-depth)) (not (has caps parent))) d
+        (cap-depth-loop caps (get caps parent) (fx+ d 1)))))
+
+  ;; Delegation depth of slot `c` (roots are 0); any value above `os-max-derive-depth` means the chain is too deep.
+  (def os-cap-depth ((caps (map str any)) (c (map str any))) -> i64
+    (cap-depth-loop caps c 0))
+
   ;; Resolve live delegation ancestry so revoking one slot invalidates descendants but never siblings.
+  ;; Callers pass the depth limit as `budget`, so a cyclic or over-deep chain fails closed in O(8) hops.
   (def- cap-live-chain-p ((caps (map str any)) (c (map str any)) (budget i64)) -> bool
     (and (json/json-true-p (get c "active"))
          (let ((parent (get-or c "parent" "")))
@@ -182,7 +236,7 @@
                (cep (get c "obj_epoch"))
                (rights (get c "rights")))
           (cond
-            ((not (cap-live-chain-p caps c (map-len caps)))
+            ((not (cap-live-chain-p caps c (os-max-derive-depth)))
              (vec nil (cat "ERR_CAP_REVOKED_SLOT: cap " cid " or an ancestor slot was revoked")))
             ((not (has objs oid))
              (vec nil (cat "ERR_OBJ_MISSING: object " oid " does not exist")))
@@ -201,24 +255,27 @@
                                 " (has " (str rights) ")")))
                  (t (vec t "OK"))))))))))
 
-  ;; Compute one liveness result per slot in creation order so a listing never rescans ancestors.
-  (def- cap-validities-loop ((caps (map str any)) (objs (map str any)) (i i64) (end i64) (out (map str bool))) -> (map str bool)
+  ;; Compute one liveness result per slot in creation order so a listing never rescans ancestors; `depths` mirrors
+  ;; the per-check depth limit so the batch view agrees with `os-cap-check`.
+  (def- cap-validities-loop ((caps (map str any)) (objs (map str any)) (i i64) (end i64) (out (map str bool))
+                             (depths (map str i64))) -> (map str bool)
     (if (fx>= i end) out
       (let* ((id (cat "c" (str i))) (c (get caps id)) (p (get-or c "parent" ""))
              (obj (get objs (get c "obj_id")))
+             (d (if (equal p "") 0 (fx+ (get-or depths p 99) 1)))
              (ok (and (json/json-true-p (get c "active")) (json/json-true-p (get obj "active"))
-                      (fx= (get c "obj_epoch") (get obj "epoch"))
-                      (or (equal p "") (get out p)))))
-        (cap-validities-loop caps objs (fx+ i 1) end (put out id ok)))))
+                      (fx= (get c "obj_epoch") (get obj "epoch")) (fx<= d (os-max-derive-depth))
+                      (or (equal p "") (get-or out p nil)))))
+        (cap-validities-loop caps objs (fx+ i 1) end (put out id ok) (put depths id d)))))
 
   ;; Supply a batch view for the shell inspector while preserving constant-time slot revocation.
   (def os-cap-validities ((st (map str any))) -> (map str bool)
-    (cap-validities-loop (get st "caps") (get st "objects") 1 (get st "next_cap") (map)))
+    (cap-validities-loop (get st "caps") (get st "objects") 1 (get st "next_cap") (map) (map)))
 
   ;; Compare the slot against a previously resolved live object without allocating a diagnostic result.
   (def- cap-permits-p ((caps (map str any)) (c (map str any)) (oid str) (epoch i64) (req i64)) -> bool
     (and (equal (get c "obj_id") oid) (fx= (get c "obj_epoch") epoch)
-         (fx= (fxand (get c "rights") req) req) (cap-live-chain-p caps c (map-len caps))))
+         (fx= (fxand (get c "rights") req) req) (cap-live-chain-p caps c (os-max-derive-depth))))
 
   ;; Search for one qualifying slot on an already checked object.
   (def- domain-cap-loop ((ks (list str)) (caps (map str any)) (dom str) (oid str) (epoch i64) (req i64)) -> bool
@@ -252,8 +309,23 @@
     (let ((d (get-or doms dom nil)))
       (and (mapp d) (equal (os-as-str (get-or d "status" "") "") "running"))))
 
+  ;; Mint the attenuated child slot once every precondition of `os-cap-derive` has passed.
+  (def- mint-derived ((st (map str any)) (parent-cid str) (to-dom str) (mask i64) (nid i64)) -> (vec any)
+    (let* ((caps (get-or st "caps" (map)))
+           (pc (get caps parent-cid))
+           (pr (os-as-i64 (get-or pc "rights" 0) 0))
+           (cr (fxand pr mask))
+           (ncid (cat "c" (str nid)))
+           (nc (put (mk-cap ncid (get pc "obj_id") (get pc "obj_epoch") to-dom cr 1)
+                    "parent" parent-cid))
+           (st1 (put (put st "caps" (put caps ncid nc)) "next_cap" (fx+ nid 1)))
+           (msg (cat "GRANT OK: minted " ncid " for " to-dom " on " (os-as-str (get-or pc "obj_id" "") "")
+                     " rights=" (os-format-rights cr) " (attenuated from " (str pr) " & " (str mask) ")")))
+      (vec (os-audit-push st1 msg) msg)))
+
   ;; Derive a child capability from `parent-cid` for `to-dom` with monotonically attenuated rights `parent & mask`.
-  ;; Enforces 0..255 mask bounds and the 9-digit snapshot slot ID bound; returns `(vec new-state msg)`.
+  ;; Enforces 0..255 mask bounds, the 9-digit snapshot slot ID bound and the depth-8 delegation limit (ERR_LIMIT
+  ;; results leave the audit log untouched); returns `(vec new-state msg)`.
   (def os-cap-derive ((st (map str any)) (parent-cid str) (to-dom str) (mask i64)) -> (vec any)
     (let ((doms (get-or st "domains" (map)))
           (nid (os-as-i64 (get-or st "next_cap" 8) 8)))
@@ -268,20 +340,13 @@
          (vec st "ERR_LIMIT: capability slot table exhausted"))
         (t
          (let ((chk (os-cap-check st parent-cid 32)))
-           (if (not (at chk 0))
-             (vec (os-audit-push st (cat "DENY grant from " parent-cid ": " (at chk 1)))
-                  (cat "GRANT DENIED (requires GRANT bit 32): " (at chk 1)))
-             (let* ((caps (get-or st "caps" (map)))
-                    (pc (get caps parent-cid))
-                    (pr (os-as-i64 (get-or pc "rights" 0) 0))
-                    (cr (fxand pr mask))
-                    (ncid (cat "c" (str nid)))
-                    (nc (put (mk-cap ncid (get pc "obj_id") (get pc "obj_epoch") to-dom cr 1)
-                             "parent" parent-cid))
-                    (st1 (put (put st "caps" (put caps ncid nc)) "next_cap" (fx+ nid 1)))
-                    (msg (cat "GRANT OK: minted " ncid " for " to-dom " on " (os-as-str (get-or pc "obj_id" "") "")
-                              " rights=" (os-format-rights cr) " (attenuated from " (str pr) " & " (str mask) ")")))
-               (vec (os-audit-push st1 msg) msg))))))))
+           (cond
+             ((not (at chk 0))
+              (vec (os-audit-push st (cat "DENY grant from " parent-cid ": " (at chk 1)))
+                   (cat "GRANT DENIED (requires GRANT bit 32): " (at chk 1))))
+             ((fx>= (os-cap-depth (get st "caps") (get (get st "caps") parent-cid)) (os-max-derive-depth))
+              (vec st (cat "ERR_LIMIT: delegation depth " (str (os-max-derive-depth)) " reached at " parent-cid)))
+             (t (mint-derived st parent-cid to-dom mask nid))))))))
 
   ;; Advance an object's generation or permanently retire it if the demo counter is exhausted.
   (def- invalidate-object ((obj (map str any))) -> (map str any)
@@ -327,8 +392,8 @@
          (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
         ((not (dom-running-p doms dom))
          (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
-        ((or (fx< (len label) 1) (fx> (len label) 64))
-         (vec st "ERR_ARG: frame label must be 1..64 bytes"))
+        ((or (fx< (len label) 1) (fx> (len label) 64) (not (os-text-safe-p label nil)))
+         (vec st "ERR_ARG: frame label must be 1..64 bytes of display-safe UTF-8"))
         ((fx> (len payload) 4096)
          (vec st "ERR_SIZE: frame payload exceeds 4096 bytes"))
         ((or (fx< nf 8) (fx>= nf 1000000000))
