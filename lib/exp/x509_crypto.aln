@@ -20,7 +20,7 @@
           ed25519-verify-msg)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. FIPS 180-4 SHA-384 (split 32+32-bit unsigned 64-bit arithmetic)
+  ;; 1. FIPS 180-4 SHA-384 (runtime builtin) and 32-bit byte helpers
   ;; ---------------------------------------------------------------------------
 
   ;; Mask an integer to its low 32 unsigned bits.
@@ -34,178 +34,13 @@
                    (fxor (fxshl (fxand (fxshr v 8) 255) 16)
                          (fxshl (fxand v 255) 24))))))
 
-  ;; High 32-bit halves of the 80 FIPS 180-4 SHA-384/SHA-512 round constants.
-  (def- sha384-k-hi () -> i64-vec
-    (i64-vec-from-list
-      (list 1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
-            3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
-            3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
-            2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
-            666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
-            2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
-            430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
-            1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298
-            3391569614 3515267271 3940187606 4118630271 116418474 174292421 289380356 460393269
-            685471733 852142971 1017036298 1126000580 1288033470 1501505948 1607167915 1816402316)))
-
-  ;; Low 32-bit halves of the 80 FIPS 180-4 SHA-384/SHA-512 round constants.
-  (def- sha384-k-lo () -> i64-vec
-    (i64-vec-from-list
-      (list 3609767458 602891725 3964484399 2173295548 4081628472 3053834265 2937671579 3664609560
-            2734883394 1164996542 1323610764 3590304994 4068182383 991336113 633803317 3479774868
-            2666613458 944711139 2341262773 2007800933 1495990901 1856431235 3175218132 2198950837
-            3999719339 766784016 2566594879 3203337956 1034457026 2466948901 3758326383 168717936
-            1188179964 1546045734 1522805485 2643833823 2343527390 1014477480 1206759142 344077627
-            1290863460 3158454273 3505952657 106217008 3606008344 1432725776 1467031594 851169720
-            3100823752 1363258195 3750685593 3785050280 3318307427 3812723403 2003034995 3602036899
-            1575990012 1125592928 2716904306 442776044 593698344 3733110249 2999351573 3815920427
-            3928383900 566280711 3454069534 4000239992 1914138554 2731055270 3203993006 320620315
-            587496836 1086792851 365543100 2618297676 3409855158 4234509866 987167468 1246189591)))
-
-  ;; Emit sequential in-place !i64-vec writes starting at slot start.
-  (defmacro vec-put-seq (v start &rest vals)
-    (let ((go (lambda (self i xs acc)
-                (if (null (cdr xs))
-                  (let ((last (list 'put v i (car xs))))
-                    (if (null acc) last (list 'let* (reverse acc) last)))
-                  (self self (+ i 1) (cdr xs)
-                        (cons (list (list v '!i64-vec) (list 'put v i (car xs))) acc))))))
-      (go go start vals nil)))
-
-  ;; Emit split 32+32-bit fold-in of 8 SHA-384 working pairs into ctx[0..15].
-  (defmacro sha384-fold (ctx &rest pairs)
-    (let* ((lsym (lambda (pfx i) (sym (cat pfx (str i)))))
-           (sums (lambda (self i ps acc)
-                   (if (null ps) (reverse acc)
-                     (let* ((hi (car ps)) (lo (car (cdr ps)))
-                            (sl (lsym "s" i)) (sh (lsym "sh" i))
-                            (b1 (list sl (list 'fx+ (list 'at ctx (+ i 8)) lo)))
-                            (b2 (list sh (list 'u32 (list 'fx+ (list 'fx+ (list 'at ctx i) hi) (list 'fxshr sl 32))))))
-                       (self self (+ i 1) (cdr (cdr ps)) (cons b2 (cons b1 acc)))))))
-           (puts (lambda (self i acc)
-                   (if (= i 7)
-                     (reverse (cons (list (list ctx '!i64-vec) (list 'put ctx 7 (lsym "sh" 7))) acc))
-                     (let ((p1 (list (list ctx '!i64-vec) (list 'put ctx i (lsym "sh" i))))
-                           (p2 (list (list ctx '!i64-vec) (list 'put ctx (+ i 8) (list 'u32 (lsym "s" i))))))
-                       (self self (+ i 1) (cons p2 (cons p1 acc))))))))
-      (list 'let* (append (sums sums 0 pairs nil) (puts puts 0 nil))
-            (list 'put ctx 15 (list 'u32 (lsym "s" 7))))))
-
-  ;; Initialize the 176-word SHA-384 context with FIPS 180-4 SHA-384 initial hash values.
-  (def- sha384-ctx-init ((ctx !i64-vec)) -> !i64-vec
-    (vec-put-seq ctx 0
-      3418070365 1654270250 2438529370 355462360 1731405415 2394180231 3675008525 1203062813
-      3238371032 914150663 812702999 4144912697 4290775857 1750603025 1694076839 3204075428))
-
-  ;; Rotate 64-bit word (hi, lo) right by n < 32 bits, returning the high 32-bit half.
-  (def- r64-hi ((hi i64) (lo i64) (n i64)) -> i64
-    (u32 (fxor (fxshr hi n) (fxshl lo (fx- 32 n)))))
-
-  ;; Rotate 64-bit word (hi, lo) right by n < 32 bits, returning the low 32-bit half.
-  (def- r64-lo ((hi i64) (lo i64) (n i64)) -> i64
-    (u32 (fxor (fxshr lo n) (fxshl hi (fx- 32 n)))))
-
-  ;; Expand SHA-384 message schedule words 16..79 in place inside ctx.
-  (def- sha384-expand-w ((ctx !i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 80)
-      ctx
-      (let* ((a-h (at ctx (fx+ i 1))) (a-l (at ctx (fx+ i 81)))
-             (b-h (at ctx (fx+ i 14))) (b-l (at ctx (fx+ i 94)))
-             (s0-h (fxxor (fxxor (r64-hi a-h a-l 1) (r64-hi a-h a-l 8)) (fxshr a-h 7)))
-             (s0-l (fxxor (fxxor (r64-lo a-h a-l 1) (r64-lo a-h a-l 8)) (r64-lo a-h a-l 7)))
-             (s1-h (fxxor (fxxor (r64-hi b-h b-l 19) (r64-lo b-h b-l 29)) (fxshr b-h 6)))
-             (s1-l (fxxor (fxxor (r64-lo b-h b-l 19) (r64-hi b-h b-l 29)) (r64-lo b-h b-l 6)))
-             (lo-sum (fx+ (fx+ (at ctx (fx+ i 80)) s0-l) (fx+ (at ctx (fx+ i 89)) s1-l)))
-             (hi-sum (fx+ (fx+ (fx+ (at ctx i) s0-h) (fx+ (at ctx (fx+ i 9)) s1-h)) (fxshr lo-sum 32)))
-             ((ctx !i64-vec) (put ctx (fx+ i 16) (u32 hi-sum)))
-             ((ctx !i64-vec) (put ctx (fx+ i 96) (u32 lo-sum))))
-        (sha384-expand-w ctx (fx+ i 1)))))
-
-  ;; Load 16 big-endian 64-bit words from msg[off..off+128) into ctx and expand schedule.
-  (def- sha384-load-w ((msg str) (off i64) (ctx !i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 16)
-      (sha384-expand-w ctx 16)
-      (let* ((p (fx+ off (fxshl i 3)))
-             ((ctx !i64-vec) (put ctx (fx+ i 16) (bytes-u32be-at msg p)))
-             ((ctx !i64-vec) (put ctx (fx+ i 96) (bytes-u32be-at msg (fx+ p 4)))))
-        (sha384-load-w msg off ctx (fx+ i 1)))))
-
-  ;; Execute 80 SHA-384 compression rounds and fold working state into ctx[0..15].
-  (def- sha384-rounds ((kh i64-vec) (kl i64-vec) (ctx !i64-vec) (i i64)
-                       (ah i64) (al i64) (bh i64) (bl i64) (ch i64) (cl i64) (dh i64) (dl i64)
-                       (eh i64) (el i64) (fh i64) (fl i64) (gh i64) (gl i64) (hh i64) (hl i64)) -> !i64-vec
-    (if (fx= i 80)
-      (sha384-fold ctx ah al bh bl ch cl dh dl eh el fh fl gh gl hh hl)
-      (let* ((s1h (fxxor (fxxor (r64-hi eh el 14) (r64-hi eh el 18)) (r64-lo eh el 9)))
-             (s1l (fxxor (fxxor (r64-lo eh el 14) (r64-lo eh el 18)) (r64-hi eh el 9)))
-             (chh (fxxor gh (fxand eh (fxxor fh gh))))
-             (chl (fxxor gl (fxand el (fxxor fl gl))))
-             (t1l-raw (fx+ (fx+ (fx+ hl s1l) chl) (fx+ (at kl i) (at ctx (fx+ i 96)))))
-             (t1h (u32 (fx+ (fx+ (fx+ (fx+ hh s1h) chh) (fx+ (at kh i) (at ctx (fx+ i 16)))) (fxshr t1l-raw 32))))
-             (t1l (u32 t1l-raw))
-             (s0h (fxxor (fxxor (r64-hi ah al 28) (r64-lo ah al 2)) (r64-lo ah al 7)))
-             (s0l (fxxor (fxxor (r64-lo ah al 28) (r64-hi ah al 2)) (r64-hi ah al 7)))
-             (majh (fxor (fxand ah bh) (fxand (fxor ah bh) ch)))
-             (majl (fxor (fxand al bl) (fxand (fxor al bl) cl)))
-             (t2l-raw (fx+ s0l majl))
-             (t2h (u32 (fx+ (fx+ s0h majh) (fxshr t2l-raw 32))))
-             (t2l (u32 t2l-raw))
-             (nal-raw (fx+ t1l t2l))
-             (nah (u32 (fx+ (fx+ t1h t2h) (fxshr nal-raw 32))))
-             (nal (u32 nal-raw))
-             (nel-raw (fx+ dl t1l))
-             (neh (u32 (fx+ (fx+ dh t1h) (fxshr nel-raw 32))))
-             (nel (u32 nel-raw)))
-        (sha384-rounds kh kl ctx (fx+ i 1)
-          nah nal ah al bh bl ch cl neh nel eh el fh fl gh gl))))
-
-  ;; Compress all 128-byte blocks in msg[off..limit) into SHA-384 context ctx.
-  (def- sha384-blocks ((msg str) (off i64) (limit i64) (kh i64-vec) (kl i64-vec) (ctx !i64-vec)) -> !i64-vec
-    (if (fx>= off limit)
-      ctx
-      (let* (((ctx !i64-vec) (sha384-load-w msg off ctx 0))
-             (h0h (at ctx 0)) (h0l (at ctx 8)) (h1h (at ctx 1)) (h1l (at ctx 9))
-             (h2h (at ctx 2)) (h2l (at ctx 10)) (h3h (at ctx 3)) (h3l (at ctx 11))
-             (h4h (at ctx 4)) (h4l (at ctx 12)) (h5h (at ctx 5)) (h5l (at ctx 13))
-             (h6h (at ctx 6)) (h6l (at ctx 14)) (h7h (at ctx 7)) (h7l (at ctx 15))
-             ((ctx !i64-vec)
-              (sha384-rounds kh kl ctx 0
-                h0h h0l h1h h1l h2h h2l h3h h3l h4h h4l h5h h5l h6h h6l h7h h7l)))
-        (sha384-blocks msg (fx+ off 128) limit kh kl ctx))))
-
   ;; Append n repeated byte values to sb.
   (def- push-repeat ((sb !strbuf) (b i64) (n i64)) -> !strbuf
     (if (fx<= n 0) sb (push-repeat (strbuf-push-byte! sb b) b (fx- n 1))))
 
-  ;; Build the final 128- or 256-byte padded FIPS 180-4 SHA-384 block(s).
-  (def- sha384-pad ((msg str) (full-end i64) (ml i64)) -> str
-    (let* ((rem (fx- ml full-end))
-           (zeros (if (fx< rem 112) (fx- 111 rem) (fx- 239 rem)))
-           (bits-hi (fxand (fxshr ml 29) 4294967295))
-           (bits-lo (fxand (fxshl (fxand ml 536870911) 3) 4294967295))
-           ((sb !strbuf) (strbuf-new (if (fx< rem 112) 128 256)))
-           ((sb !strbuf) (strbuf-push-slice! sb msg full-end ml))
-           ((sb !strbuf) (strbuf-push-byte! sb 128))
-           ((sb !strbuf) (push-repeat sb 0 zeros))
-           ((sb !strbuf) (strbuf-push-str! sb (bytes-u64 0)))
-           ((sb !strbuf) (strbuf-push-str! sb (u32-be bits-hi)))
-           ((sb !strbuf) (strbuf-push-str! sb (u32-be bits-lo))))
-      (strbuf-to-str sb)))
-
-  ;; Compute the raw 48-byte FIPS 180-4 SHA-384 digest of msg.
+  ;; Compute the FIPS 180-4 48-byte raw SHA-384 digest of msg (the `bytes-sha384` runtime builtin).
   (def sha384 ((msg str)) -> str
-    (let* ((kh (sha384-k-hi)) (kl (sha384-k-lo))
-           (ml (len msg)) (full-end (fx- ml (fxand ml 127)))
-           (tail (sha384-pad msg full-end ml))
-           ((ctx !i64-vec) (sha384-ctx-init (i64-vec-make 176 0)))
-           ((ctx !i64-vec) (sha384-blocks msg 0 full-end kh kl ctx))
-           ((ctx !i64-vec) (sha384-blocks tail 0 (len tail) kh kl ctx)))
-      (cat (u32-be (at ctx 0)) (u32-be (at ctx 8))
-           (u32-be (at ctx 1)) (u32-be (at ctx 9))
-           (u32-be (at ctx 2)) (u32-be (at ctx 10))
-           (u32-be (at ctx 3)) (u32-be (at ctx 11))
-           (u32-be (at ctx 4)) (u32-be (at ctx 12))
-           (u32-be (at ctx 5)) (u32-be (at ctx 13)))))
+    (bytes-sha384 msg))
 
   ;; Compute the lowercase 96-character hexadecimal SHA-384 digest of msg.
   (def sha384-hex ((msg str)) -> str

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 90 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 77 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated
@@ -55,7 +55,6 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
-def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_tls_crypto
@@ -332,173 +331,13 @@ def acr_tls_crypto__word64_add(a: AcrTlsCrypto__Word64, b: AcrTlsCrypto__Word64)
         acr_tls_crypto__u32(lo)
     )
 
-# Select y or z bitwise with x as the per-lane mask.
-# local
-def acr_tls_crypto__choose32(x: int, y: int, z: int) -> int:
-    return (z ^ (x & (y ^ z)))
-
-# Take the majority of three bits in parallel across a lane.
-# local
-def acr_tls_crypto__majority32(x: int, y: int, z: int) -> int:
-    return ((x & y) | ((x | y) & z))
-
-# Read a 32-bit word in SHA-512's big-endian wire order.
-# local
-def acr_tls_crypto__u32_be_at(s: str, i: int) -> int:
-    return (al_wrap((acr_tls_crypto__u16_be_at(s, i) << 16)) | acr_tls_crypto__u16_be_at(s, al_wrap((i + 2))))
-
-# Emit one 32-bit lane (half 0 high, 1 low) of the 64-bit word hi:lo rotated right by n (shift when shr is true).
-# Bits shifted past bit 31 are masked off, so the fixnum's own upper bits never matter.
-# macro
-def acr_tls_crypto__w64_rot(hi, lo, n, half, shr):
-    swap = al_bool((n >= 32))
-    k = ((n - 32) if al_truthy(swap) else n)
-    a = (lo if al_truthy(swap) else hi)
-    b = (hi if al_truthy(swap) else lo)
-    if (al_truthy(shr) and al_num_eq(half, 0)):
-        return [sym("fxshr"), hi, n]
-    elif al_truthy(shr):
-        return [sym("fxand"), [sym("fxor"), [sym("fxshr"), lo, n], [sym("fxshl"), hi, (32 - n)]], 4294967295]
-    elif al_num_eq(half, 0):
-        return [sym("fxand"), [sym("fxor"), [sym("fxshr"), a, k], [sym("fxshl"), b, (32 - k)]], 4294967295]
-    else:
-        return [sym("fxand"), [sym("fxor"), [sym("fxshr"), b, k], [sym("fxshl"), a, (32 - k)]], 4294967295]
-
-# Emit one lane of a SHA-512 sigma: the XOR of rotations r1 and r2 and a rotation (or, for the message schedule's
-# lowercase sigmas, a shift) r3.
-# macro
-def acr_tls_crypto__w64_sigma(hi, lo, r1, r2, r3, half, shr):
-    return [
-        sym("fxxor"),
-        [sym("fxxor"), [sym("w64-rot"), hi, lo, r1, half, None], [sym("w64-rot"), hi, lo, r2, half, None]],
-        [sym("w64-rot"), hi, lo, r3, half, shr]
-    ]
-
-# Emit a static byte string of 32-bit words, four little-endian bytes each, for indexed bytes-u32-at reads.
-# macro
-def acr_tls_crypto__u32_table_lit(*words):
-    go = (lambda self, ws, acc: (
-        bytes_concat(reverse(acc))
-        if (ws is None)
-        else (
-            lambda w:
-                self(self, tail(ws), cons(
-                    (bytes_byte((w % 256)) + bytes_byte((al_div(w, 256) % 256)) + bytes_byte((al_div(w, 65536) % 256)) + bytes_byte(al_div(w, 16777216))),
-                    acc
-                ))
-        )(head(ws))
-    ))
-    return go(go, words, None)
-
-# SHA-512 round constants as (high, low) 32-bit word pairs.
-# local
-def acr_tls_crypto__sha512_k() -> str:
-    return acr_tls_crypto__u32_table_lit(1116352408, 3609767458, 1899447441, 602891725, 3049323471, 3964484399, 3921009573, 2173295548, 961987163, 4081628472, 1508970993, 3053834265, 2453635748, 2937671579, 2870763221, 3664609560, 3624381080, 2734883394, 310598401, 1164996542, 607225278, 1323610764, 1426881987, 3590304994, 1925078388, 4068182383, 2162078206, 991336113, 2614888103, 633803317, 3248222580, 3479774868, 3835390401, 2666613458, 4022224774, 944711139, 264347078, 2341262773, 604807628, 2007800933, 770255983, 1495990901, 1249150122, 1856431235, 1555081692, 3175218132, 1996064986, 2198950837, 2554220882, 3999719339, 2821834349, 766784016, 2952996808, 2566594879, 3210313671, 3203337956, 3336571891, 1034457026, 3584528711, 2466948901, 113926993, 3758326383, 338241895, 168717936, 666307205, 1188179964, 773529912, 1546045734, 1294757372, 1522805485, 1396182291, 2643833823, 1695183700, 2343527390, 1986661051, 1014477480, 2177026350, 1206759142, 2456956037, 344077627, 2730485921, 1290863460, 2820302411, 3158454273, 3259730800, 3505952657, 3345764771, 106217008, 3516065817, 3606008344, 3600352804, 1432725776, 4094571909, 1467031594, 275423344, 851169720, 430227734, 3100823752, 506948616, 1363258195, 659060556, 3750685593, 883997877, 3785050280, 958139571, 3318307427, 1322822218, 3812723403, 1537002063, 2003034995, 1747873779, 3602036899, 1955562222, 1575990012, 2024104815, 1125592928, 2227730452, 2716904306, 2361852424, 442776044, 2428436474, 593698344, 2756734187, 3733110249, 3204031479, 2999351573, 3329325298, 3815920427, 3391569614, 3928383900, 3515267271, 566280711, 3940187606, 3454069534, 4118630271, 4000239992, 116418474, 1914138554, 174292421, 2731055270, 289380356, 3203993006, 460393269, 320620315, 685471733, 587496836, 852142971, 1086792851, 1017036298, 365543100, 1126000580, 2618297676, 1288033470, 3409855158, 1501505948, 4234509866, 1607167915, 987167468, 1816402316, 1246189591)
-
-# SHA-512 initial hash values as (high, low) 32-bit word pairs.
-# local
-def acr_tls_crypto__sha512_h0() -> str:
-    return acr_tls_crypto__u32_table_lit(1779033703, 4089235720, 3144134277, 2227873595, 1013904242, 4271175723, 2773480762, 1595750129, 1359893119, 2917565137, 2600822924, 725511199, 528734635, 4215389547, 1541459225, 327033209)
-
-# Pad message for SHA-512.
-# local
-def acr_tls_crypto__sha512_pad(msg: str) -> str:
-    ml = al_len(msg)
-    ml_bits = (ml * 8)
-    padded = (msg + bytes_byte(128))
-    pl = al_len(padded)
-    rem = (pl % 128)
-    zeros_needed = (al_wrap((240 - al_int(rem))) if (al_int(rem) > 112) else al_wrap((112 - al_int(rem))))
-    padded_2 = (padded + acr_tls_crypto__zero_bytes(zeros_needed))
-    padded_3 = (padded_2 + bytes_u64(0) + acr_tls_crypto__bytes_u32_be(al_div(ml_bits, 4294967296)) + acr_tls_crypto__bytes_u32_be((ml_bits % 4294967296)))
-    return padded_3
-
-# Fill the 80-word schedule in place as (high, low) lanes, the first 16 words loaded big-endian from the block.
-# local
-def acr_tls_crypto__sha512_schedule(msg: str, off: int, i: int, w: Annotated[list[int], 160]) -> Annotated[list[int], 160]:
-    if al_num_eq(i, 80):
-        return w
-    elif (i < 16):
-        p = al_wrap((off + al_wrap((i * 8))))
-        w_2: Annotated[list[int], 160] = map_put(w, al_wrap((i * 2)), acr_tls_crypto__u32_be_at(msg, p))
-        w_3: Annotated[list[int], 160] = map_put(w_2, al_wrap((al_wrap((i * 2)) + 1)), acr_tls_crypto__u32_be_at(msg, al_wrap((p + 4))))
-        return acr_tls_crypto__sha512_schedule(msg, off, al_wrap((i + 1)), w_3)
-    else:
-        j = al_wrap((i * 2))
-        ah = al_vec_ref(w, al_wrap((j - 4)))
-        al = al_vec_ref(w, al_wrap((j - 3)))
-        bh = al_vec_ref(w, al_wrap((j - 30)))
-        bl = al_vec_ref(w, al_wrap((j - 29)))
-        lo = al_wrap((al_wrap((acr_tls_crypto__w64_sigma(ah, al, 19, 61, 6, 1, True) + al_vec_ref(w, al_wrap((j - 13))))) + al_wrap((acr_tls_crypto__w64_sigma(bh, bl, 1, 8, 7, 1, True) + al_vec_ref(w, al_wrap((j - 31)))))))
-        hi = al_wrap((al_wrap((acr_tls_crypto__w64_sigma(ah, al, 19, 61, 6, 0, True) + al_vec_ref(w, al_wrap((j - 14))))) + al_wrap((al_wrap((acr_tls_crypto__w64_sigma(bh, bl, 1, 8, 7, 0, True) + al_vec_ref(w, al_wrap((j - 32))))) + (lo >> 32)))))
-        w_2: Annotated[list[int], 160] = map_put(w, j, acr_tls_crypto__u32(hi))
-        w_3: Annotated[list[int], 160] = map_put(w_2, al_wrap((j + 1)), acr_tls_crypto__u32(lo))
-        return acr_tls_crypto__sha512_schedule(msg, off, al_wrap((i + 1)), w_3)
-
-# Run rounds i..79 on the working variables a..h held as (high, low) 32-bit lanes in locals, so a round allocates
-# nothing; returns the final working variables.
-# local
-def acr_tls_crypto__sha512_rounds(k: str, w: Annotated[list[int], 160], i: int, ah: int, al: int, bh: int, bl: int, ch: int, cl: int, dh: int, dl: int, eh: int, el: int, fh: int, fl: int, gh: int, gl: int, hh: int, hl: int) -> Annotated[list[int], 16]:
-    if al_num_eq(i, 80):
-        return list([ah, al, bh, bl, ch, cl, dh, dl, eh, el, fh, fl, gh, gl, hh, hl])
-    else:
-        t1l = al_wrap((al_wrap((al_wrap((hl + acr_tls_crypto__w64_sigma(eh, el, 14, 18, 41, 1, None))) + acr_tls_crypto__choose32(el, fl, gl))) + al_wrap((bytes_u32_at(k, al_wrap((al_wrap((i * 8)) + 4))) + al_vec_ref(w, al_wrap((al_wrap((i * 2)) + 1)))))))
-        t1h = al_wrap((al_wrap((al_wrap((hh + acr_tls_crypto__w64_sigma(eh, el, 14, 18, 41, 0, None))) + acr_tls_crypto__choose32(eh, fh, gh))) + al_wrap((al_wrap((bytes_u32_at(k, al_wrap((i * 8))) + al_vec_ref(w, al_wrap((i * 2))))) + (t1l >> 32)))))
-        t2l = al_wrap((acr_tls_crypto__w64_sigma(ah, al, 28, 34, 39, 1, None) + acr_tls_crypto__majority32(al, bl, cl)))
-        t2h = al_wrap((al_wrap((acr_tls_crypto__w64_sigma(ah, al, 28, 34, 39, 0, None) + acr_tls_crypto__majority32(ah, bh, ch))) + (t2l >> 32)))
-        nel = al_wrap((dl + acr_tls_crypto__u32(t1l)))
-        nal = al_wrap((acr_tls_crypto__u32(t1l) + acr_tls_crypto__u32(t2l)))
-        return acr_tls_crypto__sha512_rounds(k, w, al_wrap((i + 1)), acr_tls_crypto__u32(al_wrap((al_wrap((t1h + t2h)) + (nal >> 32)))), acr_tls_crypto__u32(nal), ah, al, bh, bl, ch, cl, acr_tls_crypto__u32(al_wrap((al_wrap((dh + t1h)) + (nel >> 32)))), acr_tls_crypto__u32(nel), eh, el, fh, fl, gh, gl)
-
-# Add the working variables to the chaining state lane pair by lane pair, modulo 2^64.
-# local
-def acr_tls_crypto__sha512_add(h: Annotated[list[int], 16], v: Annotated[list[int], 16], i: int, out: Annotated[list[int], 16]) -> Annotated[list[int], 16]:
-    if al_num_eq(i, 16):
-        return out
-    else:
-        lo = al_wrap((al_vec_ref(h, al_wrap((i + 1))) + al_vec_ref(v, al_wrap((i + 1)))))
-        out_2: Annotated[list[int], 16] = map_put(out, i, acr_tls_crypto__u32(al_wrap((al_wrap((al_vec_ref(h, i) + al_vec_ref(v, i))) + (lo >> 32)))))
-        out_3: Annotated[list[int], 16] = map_put(out_2, al_wrap((i + 1)), acr_tls_crypto__u32(lo))
-        return acr_tls_crypto__sha512_add(h, v, al_wrap((i + 2)), out_3)
-
-# Serialize the sixteen state lanes big-endian.
-# local
-def acr_tls_crypto__sha512_out(h: Annotated[list[int], 16], i: int, acc: list[str]) -> str:
-    if (i < 0):
-        return bytes_concat(acc)
-    else:
-        return acr_tls_crypto__sha512_out(h, al_wrap((i - 1)), cons(acr_tls_crypto__bytes_u32_be(al_vec_ref(h, i)), acc))
-
-# Compress each 128-byte block of the padded message into the state h.
-# local
-def acr_tls_crypto__sha512_loop(msg: str, off: int, k: str, h: Annotated[list[int], 16]) -> str:
-    if (off >= al_len(msg)):
-        return acr_tls_crypto__sha512_out(h, 15, None)
-    else:
-        w = acr_tls_crypto__sha512_schedule(msg, off, 0, ([0] * 160))
-        return acr_tls_crypto__sha512_loop(msg, al_wrap((off + 128)), k, acr_tls_crypto__sha512_add(h, acr_tls_crypto__sha512_rounds(k, w, 0, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]), 0, ([0] * 16)))
-
-# Initial state lanes read from the static table.
-# local
-def acr_tls_crypto__sha512_init(t0: str, i: int, v: Annotated[list[int], 16]) -> Annotated[list[int], 16]:
-    if al_num_eq(i, 16):
-        return v
-    else:
-        v_2: Annotated[list[int], 16] = map_put(v, i, bytes_u32_at(t0, al_wrap((i * 4))))
-        return acr_tls_crypto__sha512_init(t0, al_wrap((i + 1)), v_2)
-
-# Compute the raw, 64-byte SHA-512 digest.
+# Compute the raw, 64-byte SHA-512 digest (`bytes-sha512` runtime builtin).
 def acr_tls_crypto__sha512_impl(msg: str) -> str:
-    return acr_tls_crypto__sha512_loop(acr_tls_crypto__sha512_pad(msg), 0, acr_tls_crypto__sha512_k(), acr_tls_crypto__sha512_init(acr_tls_crypto__sha512_h0(), 0, ([0] * 16)))
+    return bytes_sha512(msg)
 
-# SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs.
-# local
-def acr_tls_crypto__sha384_h0() -> str:
-    return acr_tls_crypto__u32_table_lit(3418070365, 3238371032, 1654270250, 914150663, 2438529370, 812702999, 355462360, 4144912697, 1731405415, 4290775857, 2394180231, 1750603025, 3675008525, 1694076839, 1203062813, 3204075428)
-
-# Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated.
+# Compute the raw, 48-byte SHA-384 digest (`bytes-sha384` runtime builtin).
 def acr_tls_crypto__sha384_impl(msg: str) -> str:
-    return al_sub((acr_tls_crypto__sha512_loop(acr_tls_crypto__sha512_pad(msg), 0, acr_tls_crypto__sha512_k(), acr_tls_crypto__sha512_init(acr_tls_crypto__sha384_h0(), 0, ([0] * 16)))), 0, 48)
+    return bytes_sha384(msg)
 
 # XOR every byte of s with the constant c.
 # local
