@@ -302381,7 +302381,7 @@ pF U2 ^ !pF0 xA8w
     (list "rt_acr_reactor_fdsh_ptr" (list "i64") (list "i64"))
     (list "rt_acr_reactor_lock_home" (list "i64") (list "i64"))
     (list "rt_acr_reactor_claim_fallback" (list "i64") (list "i64"))
-    (list "rt_acr_reactor_rehome" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_reactor_rehome" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_reactor_lock_route" (list "i64" "i64") (list "i64"))
     (list "rt_acr_reactor_pack_ev" (list "i64" "i64" "i64") nil)
     (list "rt_acr_reactor_fdwt_ptr" (list "i64") (list "i64"))
@@ -304330,7 +304330,7 @@ pF U2 ^ !pF0 xA8w
     ;; a green actor's first wait homed it round-robin. Return 3 if the caller must retire
     ;; the old ring outside the lock before retrying. This routing means
     ;; connections accepted (and spawned) on one worker start out spread evenly and stay put.
-    (routine "rt_acr_reactor_rehome" ((sp i64) (fd i64) (hp i64) (cell i64) (want i64)) -> (i64)
+    (routine "rt_acr_reactor_rehome" ((sp i64) (fd i64) (hp i64) (cell i64) (want i64) (local_p i64)) -> (i64)
       (attrs noguard)
       (let ((base i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
         (if (or (== base 0) (> want (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))) (ret 0))
@@ -304359,7 +304359,7 @@ pF U2 ^ !pF0 xA8w
           (if (!= wt 0) (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want)) (ret 1)))
           (if (== (and st 128) 0)
             (let ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
-              (if (or (== want 0) (<= nws 1))
+              (if (or (== want 0) (<= nws 1) (!= local_p 0))
                 (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want)) (ret 1)))
               (store-rel i64 (i64->ptr hp) 0
                 (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1))
@@ -304395,9 +304395,11 @@ pF U2 ^ !pF0 xA8w
   '(
     ;; Route and lock fd's shard for a wait (homing an unrouted fd first) and return it with its lock held.
     ;; An owned-handle wait (persist != 0) re-homes fd onto the caller's worker shard first when possible.
-    ;; A green actor's first wait on an unrouted fd claims a worker shard round-robin, as rt_acr_reactor_rehome
-    ;; homes one, not the caller's: the connections one acceptor spawns all start on its worker, and homing each
-    ;; there would leave every other worker's poller idle (keep-alive HTTP lost about a fifth of its throughput).
+    ;; A green actor's first wait on an unrouted fd claims a worker shard round-robin (persist == 1), as
+    ;; rt_acr_reactor_rehome homes one, not the caller's: the connections one acceptor spawns all start on its
+    ;; worker, and homing each there would leave every other worker's poller idle (keep-alive HTTP lost about a
+    ;; fifth of its throughput). persist == 2 requests local-worker first-homing for single-issuer io_uring
+    ;; write paths so unrouted sockets run on the caller's ring while already-routed sockets keep their home.
     (routine "rt_acr_reactor_lock_route" ((fd i64) (persist i64)) -> (i64)
       (attrs noguard)
       (let ((hp i64 (call "rt_acr_reactor_fdsh_ptr" fd))
@@ -304405,7 +304407,7 @@ pF U2 ^ !pF0 xA8w
             (moves i64 0))
         (if (and (!= cw 0) (!= hp 0) (== (load-acq i64 (i64->ptr hp) 0) 0))
           (let* ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
-                 (want i64 (if (> nws 1)
+                 (want i64 (if (and (> nws 1) (!= persist 2))
                              (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1)
                              (+ (load i64 (i64->ptr cw) 72) 1)))
                  (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
@@ -304432,7 +304434,7 @@ pF U2 ^ !pF0 xA8w
                       (if (and (== tag 1) (!= workers 0)
                                (== (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0) 1)
                                (== (load-acq i64 (i64->ptr workers) 176) 0))
-                        (let ((rh i64 (call "rt_acr_reactor_rehome" sp fd hp cell 0)))
+                        (let ((rh i64 (call "rt_acr_reactor_rehome" sp fd hp cell 0 0)))
                           (if (!= rh 0)
                             (progn
                               (call-void "rt_spin_unlock" sp)
@@ -304445,7 +304447,7 @@ pF U2 ^ !pF0 xA8w
                         (if (!= cell tag) (store-rel i64 (i64->ptr hp) 0 tag))
                         (ret sp)))
                     ;; A fresh round-robin home is final for this wait (moves = 2).
-                    (let ((rh i64 (call "rt_acr_reactor_rehome" sp fd hp cell want)))
+                    (let ((rh i64 (call "rt_acr_reactor_rehome" sp fd hp cell want (if (== persist 2) 1 0))))
                       (if (== rh 0) (ret sp))
                       (if (== rh 3)
                         (progn
@@ -311027,15 +311029,23 @@ pF U2 ^ !pF0 xA8w
     ;; Else return 0 unlocked.
     (routine "rt_acr_upb_begin" ((fd i64)) -> (i64)
       (attrs noguard)
+      (tailcall "rt_acr_upb_begin_mode" fd 1))
+
+    (routine "rt_acr_upb_begin_mode" ((fd i64) (persist i64)) -> (i64)
+      (attrs noguard)
       (if (u>= fd 65536) (ret 0))
       (call-void "rt_acr_reactor_ensure")
-      (let ((sb i64 (call "rt_acr_reactor_lock_route" fd 1)))
+      (let ((sb i64 (call "rt_acr_reactor_lock_route" fd persist)))
         (if (== (call "rt_acr_uring_local_p" sb) 0)
           (progn
             (if (!= (call "rt_acr_upb_pinned" sb fd) 0) (ret sb))
             (call-void "rt_spin_unlock" sb)
             (ret 0)))
         (let ((r i64 (load i64 (i64->ptr sb) 48)))
+          ;; On the owner thread, enable a cold SINGLE_ISSUER ring before first SEND/RECV op.
+          (if (and (!= r 0) (== (load-acq i64 (i64->ptr r) 216) 0) (== (load i64 (i64->ptr r) 232) 0)
+                   (>= (load i64 (i64->ptr r) 160) 0) (!= (and (load i64 (i64->ptr r) 240) 8192) 0))
+            (call "rt_acr_uring_enable_locked" r))
           (if (or (== r 0) (!= (load-acq i64 (i64->ptr r) 216) 0) (== (load i64 (i64->ptr r) 232) 0)
                   (== (and (load i64 (i64->ptr r) 240) 8192) 0))
             (progn
@@ -311587,7 +311597,7 @@ pF U2 ^ !pF0 xA8w
                 (set! first 0)
                 (if (< dl 0) (ret (+ off sent) 1))
                 (if (== lk 0)
-                  (let ((b i64 (call "rt_acr_upb_begin" fd)))
+                  (let ((b i64 (call "rt_acr_upb_begin_mode" fd 2)))
                     (if (== (and b 1) 0)
                       (progn (if (!= b 0) (call-void "rt_spin_unlock" b)) (ret (+ off sent) 2)))
                     (set! lk (and b -2))))
@@ -311648,7 +311658,7 @@ pF U2 ^ !pF0 xA8w
         (if (== stg 0) (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms))
         (let ((chunk i64 (if (> (- slen off0) (if (!= big 0) 65536 4096)) (if (!= big 0) 65536 4096) (- slen off0))))
           (memcpy (i64->ptr stg) (i64->ptr (+ (+ (- (val->i64 data) 2) 16) off0)) chunk))
-        (let ((sbl i64 (call "rt_acr_upb_begin" fd)))
+        (let ((sbl i64 (call "rt_acr_upb_begin_mode" fd 2)))
           (if (== (and sbl 1) 0)
             (progn
               (if (!= sbl 0) (call-void "rt_spin_unlock" sbl))
@@ -311786,7 +311796,7 @@ pF U2 ^ !pF0 xA8w
             (if (!= p 0)
               (progn
                 (memcpy (i64->ptr (+ p 32)) (i64->ptr (+ (+ (- (val->i64 data) 2) 16) off)) n)
-                (let ((sb i64 (call "rt_acr_upb_begin" fd)))
+                (let ((sb i64 (call "rt_acr_upb_begin_mode" fd 2)))
                   (if (!= sb 0)
                     (if (and (!= (and sb 1) 0) (< (call "rt_acr_zc_pressure" (and sb -2)) 128))
                       (progn
@@ -312206,6 +312216,7 @@ pF U2 ^ !pF0 xA8w
     (list "rt_acr_upb_retire_locked" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_test_stat" (list "i64") (list "i64"))
     (list "rt_acr_upb_begin" (list "i64") (list "i64"))
+    (list "rt_acr_upb_begin_mode" (list "i64" "i64") (list "i64"))
     (list "rt_acr_upb_park" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_abort_park" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_token_locked" (list "i64" "i64" "i64") (list "i64"))

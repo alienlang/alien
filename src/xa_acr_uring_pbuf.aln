@@ -1189,15 +1189,23 @@
     ;; Else return 0 unlocked.
     (routine "rt_acr_upb_begin" ((fd i64)) -> (i64)
       (attrs noguard)
+      (tailcall "rt_acr_upb_begin_mode" fd 1))
+
+    (routine "rt_acr_upb_begin_mode" ((fd i64) (persist i64)) -> (i64)
+      (attrs noguard)
       (if (u>= fd 65536) (ret 0))
       (call-void "rt_acr_reactor_ensure")
-      (let ((sb i64 (call "rt_acr_reactor_lock_route" fd 1)))
+      (let ((sb i64 (call "rt_acr_reactor_lock_route" fd persist)))
         (if (== (call "rt_acr_uring_local_p" sb) 0)
           (progn
             (if (!= (call "rt_acr_upb_pinned" sb fd) 0) (ret sb))
             (call-void "rt_spin_unlock" sb)
             (ret 0)))
         (let ((r i64 (load i64 (i64->ptr sb) 48)))
+          ;; On the owner thread, enable a cold SINGLE_ISSUER ring before first SEND/RECV op.
+          (if (and (!= r 0) (== (load-acq i64 (i64->ptr r) 216) 0) (== (load i64 (i64->ptr r) 232) 0)
+                   (>= (load i64 (i64->ptr r) 160) 0) (!= (and (load i64 (i64->ptr r) 240) 8192) 0))
+            (call "rt_acr_uring_enable_locked" r))
           (if (or (== r 0) (!= (load-acq i64 (i64->ptr r) 216) 0) (== (load i64 (i64->ptr r) 232) 0)
                   (== (and (load i64 (i64->ptr r) 240) 8192) 0))
             (progn
@@ -1749,7 +1757,7 @@
                 (set! first 0)
                 (if (< dl 0) (ret (+ off sent) 1))
                 (if (== lk 0)
-                  (let ((b i64 (call "rt_acr_upb_begin" fd)))
+                  (let ((b i64 (call "rt_acr_upb_begin_mode" fd 2)))
                     (if (== (and b 1) 0)
                       (progn (if (!= b 0) (call-void "rt_spin_unlock" b)) (ret (+ off sent) 2)))
                     (set! lk (and b -2))))
@@ -1810,7 +1818,7 @@
         (if (== stg 0) (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms))
         (let ((chunk i64 (if (> (- slen off0) (if (!= big 0) 65536 4096)) (if (!= big 0) 65536 4096) (- slen off0))))
           (memcpy (i64->ptr stg) (i64->ptr (+ (+ (- (val->i64 data) 2) 16) off0)) chunk))
-        (let ((sbl i64 (call "rt_acr_upb_begin" fd)))
+        (let ((sbl i64 (call "rt_acr_upb_begin_mode" fd 2)))
           (if (== (and sbl 1) 0)
             (progn
               (if (!= sbl 0) (call-void "rt_spin_unlock" sbl))
@@ -1948,7 +1956,7 @@
             (if (!= p 0)
               (progn
                 (memcpy (i64->ptr (+ p 32)) (i64->ptr (+ (+ (- (val->i64 data) 2) 16) off)) n)
-                (let ((sb i64 (call "rt_acr_upb_begin" fd)))
+                (let ((sb i64 (call "rt_acr_upb_begin_mode" fd 2)))
                   (if (!= sb 0)
                     (if (and (!= (and sb 1) 0) (< (call "rt_acr_zc_pressure" (and sb -2)) 128))
                       (progn
@@ -2368,6 +2376,7 @@
     (list "rt_acr_upb_retire_locked" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_test_stat" (list "i64") (list "i64"))
     (list "rt_acr_upb_begin" (list "i64") (list "i64"))
+    (list "rt_acr_upb_begin_mode" (list "i64" "i64") (list "i64"))
     (list "rt_acr_upb_park" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_abort_park" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_token_locked" (list "i64" "i64" "i64") (list "i64"))

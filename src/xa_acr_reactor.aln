@@ -843,7 +843,7 @@
     (list "rt_acr_reactor_fdsh_ptr" (list "i64") (list "i64"))
     (list "rt_acr_reactor_lock_home" (list "i64") (list "i64"))
     (list "rt_acr_reactor_claim_fallback" (list "i64") (list "i64"))
-    (list "rt_acr_reactor_rehome" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_reactor_rehome" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_reactor_lock_route" (list "i64" "i64") (list "i64"))
     (list "rt_acr_reactor_pack_ev" (list "i64" "i64" "i64") nil)
     (list "rt_acr_reactor_fdwt_ptr" (list "i64") (list "i64"))
