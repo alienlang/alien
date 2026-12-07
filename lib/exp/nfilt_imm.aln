@@ -16,17 +16,61 @@
   (type NfiltImmFrame (tuple NfiltImmState g/NfiltState f64-vec f64))
   (type NfiltImmRun (tuple NfiltImmState (list NfiltImmFrame) f64))
   (type Moment (pair f64-vec f64-vec))
-  (type ModeUpdate (tuple g/NfiltState f64 f64))
+  ;; Updated state, log prior, log likelihood and the state's Gaussian moment (x, L L').
+  (type ModeUpdate (tuple g/NfiltState f64 f64 Moment))
   (type BankData (pair NfiltImmState (vec Moment)))
 
   ;; Casts an erased slot only after its enclosing shape and slot tag have passed validation.
   (def- (narrow a z) ((v a)) -> z (let ((w (if (eq 0 1) 0 v))) w))
   ;; Avoids allocating boxed floats in inner loops.
   (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+  ;; Lane scan for k/finite-vec? with the finite test inlined (no boxed predicate call per lane).
+  (def- fin-from? ((x f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fin? (f64-vec-ref x i)) (fin-from? x (fx+ i 1) n)) (t nil)))
+  ;; Same truth value as k/finite-vec?: every lane is finite.
+  (def- fin-vec? ((x f64-vec)) -> bool (fin-from? x 0 (len x)))
   ;; Used only for exact zero probability, not for failed calculations.
   (defmacro neg-inf () `(f64/ -1.0 0.0))
   ;; Computes row-major coordinates of a checked matrix.
   (defmacro ix (n i j) `(fx+ (fx* ,n ,i) ,j))
+  ;; Four exact row-dot accumulators (the k/mm and k/mt summation order) for output lanes o..o+3; b lane
+  ;; (j+q) sits at bj + k*bs + q*cs for inner index k.
+  (def- dot4! ((a f64-vec) (b f64-vec) (ai i64) (bj i64) (bs i64) (cs i64) (k i64) (inner i64)
+               (s0 f64) (s1 f64) (s2 f64) (s3 f64) (o i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k inner)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o s0) (fx+ o 1) s1) (fx+ o 2) s2) (fx+ o 3) s3)
+      (let* ((x (f64-vec-ref a (fx+ ai k))) (r (fx+ bj (fx* k bs))))
+        (dot4! a b ai bj bs cs (fx+ k 1) inner
+          (f64+ s0 (f64* x (f64-vec-ref b r))) (f64+ s1 (f64* x (f64-vec-ref b (fx+ r cs))))
+          (f64+ s2 (f64* x (f64-vec-ref b (fx+ r (fx* 2 cs))))) (f64+ s3 (f64* x (f64-vec-ref b (fx+ r (fx* 3 cs))))) o out))))
+  ;; Two exact row-dot accumulators for output lanes o and o+1.
+  (def- dot2! ((a f64-vec) (b f64-vec) (ai i64) (bj i64) (bs i64) (cs i64) (k i64) (inner i64) (s0 f64) (s1 f64) (o i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k inner) (f64-vec-set (f64-vec-set out o s0) (fx+ o 1) s1)
+      (let* ((x (f64-vec-ref a (fx+ ai k))) (r (fx+ bj (fx* k bs))))
+        (dot2! a b ai bj bs cs (fx+ k 1) inner (f64+ s0 (f64* x (f64-vec-ref b r))) (f64+ s1 (f64* x (f64-vec-ref b (fx+ r cs)))) o out))))
+  ;; One exact row-dot accumulator for output lane o.
+  (def- dot1! ((a f64-vec) (b f64-vec) (ai i64) (bj i64) (bs i64) (k i64) (inner i64) (s f64) (o i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k inner) (f64-vec-set out o s)
+      (dot1! a b ai bj bs (fx+ k 1) inner (f64+ s (f64* (f64-vec-ref a (fx+ ai k)) (f64-vec-ref b (fx+ bj (fx* k bs))))) o out)))
+  ;; Fills row i from column j onward in blocks of four, two and one output lanes; column j of B starts at
+  ;; j*cs and steps by bs along the inner index (cs = 1, bs = cols for k/mm; cs = inner, bs = 1 for k/mt).
+  (def- prod-row! ((a f64-vec) (b f64-vec) (ai i64) (o i64) (j i64) (inner i64) (cols i64) (bs i64) (cs i64) (out !f64-vec)) -> !f64-vec
+    (let ((left (fx- cols j)) (bj (fx* j cs)))
+      (cond ((fx<= left 0) out)
+            ((fx>= left 4) (prod-row! a b ai (fx+ o 4) (fx+ j 4) inner cols bs cs (dot4! a b ai bj bs cs 0 inner 0.0 0.0 0.0 0.0 o out)))
+            ((fx>= left 2) (prod-row! a b ai (fx+ o 2) (fx+ j 2) inner cols bs cs (dot2! a b ai bj bs cs 0 inner 0.0 0.0 o out)))
+            (t (dot1! a b ai bj bs 0 inner 0.0 o out)))))
+  ;; Visits every output row of a dense product.
+  (def- prod-rows! ((a f64-vec) (b f64-vec) (i i64) (rows i64) (inner i64) (cols i64) (trans bool) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i rows) out
+      (prod-rows! a b (fx+ i 1) rows inner cols trans
+        (prod-row! a b (fx* i inner) (fx* i cols) 0 inner cols (if trans 1 cols) (if trans inner 1) out))))
+  ;; A*B with exactly the k/mm lane values, computing four independent output sums per pass.
+  (def- mm ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64)) -> f64-vec
+    (prod-rows! a b 0 rows inner cols nil (f64-vec-make (fx* rows cols) 0.0)))
+  ;; A*B^T with exactly the k/mt lane values, B kept in its row-major shape.
+  (def- mt ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64)) -> f64-vec
+    (prod-rows! a b 0 rows inner cols t (f64-vec-make (fx* rows cols) 0.0)))
   ;; Caps dense workspace and a whole mode bank before allocating a single numeric row.
   (def- bank-size? ((m int) (d int) (b0 g/NfiltBudget)) -> bool
     (and (fixnump m) (fixnump d) (b/in-range? m 1 (at b0 1)) (b/in-range? d 1 (at b0 1))
@@ -63,8 +107,8 @@
         ((r/Err e) (r/Err e))
         ((r/Ok sd)
          (if (fx= (len (car sd)) d)
-           (let* ((l (cdr sd)) (p (k/mt l l d d d)))
-             (if (k/finite-vec? p)
+           (let* ((l (cdr sd)) (p (mt l l d d d)))
+             (if (fin-vec? p)
                (get-moments! states m d (fx+ i 1) limits (put out i (cons (car sd) p)))
                (r/Err "nfilt-imm: mode covariance overflow")))
            (r/Err "nfilt-imm: inconsistent mode state dimensions"))))))
@@ -166,7 +210,7 @@
   (def- mix-mean! ((xs (vec Moment)) (w f64-vec) (i i64) (x f64-vec)) -> f64-vec
     (if (fx= i (len xs)) x
       (let ((p (math/exp (f64-vec-ref w i))))
-        (mix-mean! xs w (fx+ i 1) (k/combine x (f64-vec-scale (car (at xs i)) p) nil)))))
+        (mix-mean! xs w (fx+ i 1) (f64-vec-add x (f64-vec-scale (car (at xs i)) p))))))
   ;; Adds a weighted within-mode covariance and the exact between-mode outer product.
   (def- mix-add! ((out !f64-vec) (c f64-vec) (dx f64-vec) (w f64) (d i64) (i i64) (j i64)) -> !f64-vec
     (cond ((fx= i d) out) ((fx> j i) (mix-add! out c dx w d (fx+ i 1) 0))
@@ -186,15 +230,15 @@
            (p (mix-cov! xs w x d 0 (f64-vec-make (fx* d d) 0.0))))
       (g/nfilt-state x p limits)))
   ;; Packages one destination without exposing a writable raw mode-update constructor.
-  (def- updated ((st g/NfiltState) (prior f64) (ll f64)) -> ModeUpdate
-    (let (((v ModeUpdate) (vec st prior ll))) v))
+  (def- updated ((st g/NfiltState) (prior f64) (ll f64) (mo Moment)) -> ModeUpdate
+    (let (((v ModeUpdate) (vec st prior ll mo))) v))
   ;; Interacts and filters each reachable destination independently. A zero-mass mode keeps its old state.
   (def- (bank-step a) ((s NfiltImmState) (xs (vec Moment)) (p f64-vec) (f NfiltImmMode) (y f64-vec) (m i64) (d i64)
                         (i i64) (out (list ModeUpdate)) (limits a)) -> (r/Result (list ModeUpdate) str)
     (if (fx= i m) (r/Ok (reverse out))
       (let* ((logs (source-logs! (nfiltimmstate-logs s) p i 0 (f64-vec-make m 0.0))) (prior (normalize logs)))
         (if (fx= (len (car prior)) 0)
-          (bank-step s xs p f y m d (fx+ i 1) (cons (updated (at (nfiltimmstate-states s) i) (neg-inf) (neg-inf)) out) limits)
+          (bank-step s xs p f y m d (fx+ i 1) (cons (updated (at (nfiltimmstate-states s) i) (neg-inf) (neg-inf) (at xs i)) out) limits)
           (match (mix xs (car prior) d limits)
             ((r/Err e) (r/Err e))
             ((r/Ok start)
@@ -208,7 +252,8 @@
                      ((r/Err e) (r/Err e))
                      ((r/Ok v)
                       (if (fx= (len (car v)) d)
-                        (bank-step s xs p f y m d (fx+ i 1) (cons (updated (at frame 1) (cdr prior) (at frame 3)) out) limits)
+                        (bank-step s xs p f y m d (fx+ i 1)
+                          (cons (updated (at frame 1) (cdr prior) (at frame 3) (cons (car v) (mt (cdr v) (cdr v) d d d))) out) limits)
                         (r/Err "nfilt-imm: model changed common state dimension"))))))))))))))
   ;; Centers observation scores before adding log priors, so a common large observation offset cancels.
   (def- best-like ((xs (list ModeUpdate)) (a f64)) -> f64
@@ -219,17 +264,22 @@
     (if (null xs) out
       (let* ((a (car xs)) (v (f64+ (at a 1) (f64- (at a 2) p))))
         (score! (cdr xs) p (fx+ i 1) (f64-vec-set out i v)))))
+  ;; Gathers the moments of the updated states in mode-index order, rejecting covariance overflow as get-moments does.
+  (def- moments! ((xs (list ModeUpdate)) (i i64) (out (!vec Moment))) -> (r/Result (vec Moment) str)
+    (if (null xs) (r/Ok out)
+      (let ((mo (at (car xs) 3)))
+        (if (fin-vec? (cdr mo)) (moments! (cdr xs) (fx+ i 1) (put out i mo)) (r/Err "nfilt-imm: mode covariance overflow")))))
   ;; Gathers the updated component states in mode-index order.
   (def- states! ((xs (list ModeUpdate)) (i i64) (out (!vec g/NfiltState))) -> (vec g/NfiltState)
     (if (null xs) out (states! (cdr xs) (fx+ i 1) (put out i (at (car xs) 0)))))
   ;; Normalizes the likelihood-weighted modes, then moment-matches the posterior under that law.
-  (def- (combine-bank a) ((us (list ModeUpdate)) (d i64) (m i64) (tick i64) (limits a)) -> (r/Result NfiltImmFrame str)
+  (def- (combine-bank a) ((us (list ModeUpdate)) (d i64) (m i64) (tick i64) (limits a)) -> (r/Result (pair NfiltImmFrame (vec Moment)) str)
     (let ((peak (best-like us (neg-inf))))
       (if (not (fin? peak)) (r/Err "nfilt-imm: all modes unreachable")
         (let* ((z (normalize (score! us peak 0 (f64-vec-make m 0.0)))) (ell (f64+ peak (cdr z)))
                (states (states! us 0 (vec-make m (at (car us) 0)))))
           (if (not (fin? ell)) (r/Err "nfilt-imm: nonfinite mode evidence")
-            (match (get-moments states m d limits)
+            (match (moments! us 0 (vec-make m (at (car us) 3)))
               ((r/Err e) (r/Err e))
               ((r/Ok xs)
                (match (mix xs (car z) d limits)
@@ -237,12 +287,12 @@
                  ((r/Ok combined)
                   (let* ((next (make-NfiltImmState m d tick (car z) states))
                          ((v NfiltImmFrame) (vec next combined (convert (car z) nil) ell)))
-                    (r/Ok v)))))))))))
+                    (r/Ok (cons v xs))))))))))))
   ;; Validates transition orientation and shape once, before running interaction or any model.
   (def- law? ((s NfiltImmState) (p f64-vec)) -> bool
     (let ((m (b/as-fix (nfiltimmstate-modes s)))) (and (fx= (len p) (fx* m m)) (markov? p m 0))))
-  ;; Runs the four IMM stages on a fully checked bank and Markov matrix.
-  (def- (core a) ((bank BankData) (p f64-vec) (f NfiltImmMode) (y f64-vec) (limits a)) -> (r/Result NfiltImmFrame str)
+  ;; Runs the four IMM stages on a fully checked bank and Markov matrix; also returns the new states' moments.
+  (def- (core a) ((bank BankData) (p f64-vec) (f NfiltImmMode) (y f64-vec) (limits a)) -> (r/Result (pair NfiltImmFrame (vec Moment)) str)
     (let* ((s (car bank)) (m (b/as-fix (nfiltimmstate-modes s))) (d (b/as-fix (nfiltimmstate-order s))))
       (match (bank-step s (cdr bank) p f y m d 0 nil limits)
         ((r/Err e) (r/Err e)) ((r/Ok xs) (combine-bank xs d m (fx+ 1 (b/as-fix (nfiltimmstate-tick s))) limits)))))
@@ -255,8 +305,16 @@
          ((r/Err e) (r/Err e))
          ((r/Ok bank)
           (if (and (law? (car bank) p) (fx< (b/as-fix (nfiltimmstate-tick (car bank))) (at b0 2))
-                (b/in-range? (len y) 1 (at b0 1)) (fx<= (len y) (at b0 0)) (k/finite-vec? y))
-            (core bank p f y limits) (r/Err "nfilt-imm: invalid Markov law, observation or exhausted step budget")))))))
+                (b/in-range? (len y) 1 (at b0 1)) (fx<= (len y) (at b0 0)) (fin-vec? y))
+            (match (core bank p f y limits) ((r/Err e) (r/Err e)) ((r/Ok fr) (r/Ok (car fr))))
+            (r/Err "nfilt-imm: invalid Markov law, observation or exhausted step budget")))))))
+  ;; Re-admits a bank built by core from already validated states: the tick, size and log-law checks of bank-view,
+  ;; with the moments core computed from exactly those states instead of a second validation sweep.
+  (def- next-bank ((s NfiltImmState) (xs (vec Moment)) (b0 g/NfiltBudget)) -> (r/Result BankData str)
+    (let ((m (b/as-fix (nfiltimmstate-modes s))) (d (b/as-fix (nfiltimmstate-order s))) (p (nfiltimmstate-logs s)))
+      (cond ((not (b/in-range? (nfiltimmstate-tick s) 0 (at b0 2))) (r/Err "nfilt-imm: malformed mode bank"))
+        ((and (bank-size? m d b0) (fx= m (len p)) (fx= m (len (nfiltimmstate-states s))) (valid-logs? p 0 0.0)) (r/Ok (cons s xs)))
+        (t (r/Err "nfilt-imm: invalid mode probabilities or state dimensions")))))
   ;; Reads one checked observation row from a time-major sequence.
   (def- obs-row! ((ys f64-vec) (off i64) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx= i (len out)) out
@@ -267,10 +325,10 @@
     (if (fx= i (len ys)) (let (((v NfiltImmRun) (vec (car bank) (reverse out) sum))) (r/Ok v))
       (match (core bank p f (obs-row! ys i 0 (f64-vec-make order 0.0)) limits)
         ((r/Err e) (r/Err e))
-        ((r/Ok frame)
-         (let ((v (f64+ sum (at frame 3))))
+        ((r/Ok fm)
+         (let* ((frame (car fm)) (v (f64+ sum (at frame 3))))
            (if (fin? v)
-             (match (bank-view (at frame 0) b0 limits)
+             (match (next-bank (at frame 0) (cdr fm) b0)
                ((r/Err e) (r/Err e)) ((r/Ok next) (run-core next p f ys order (fx+ i order) v (cons frame out) b0 limits)))
              (r/Err "nfilt-imm: accumulated log evidence overflow")))))))
   ;; Bounds the complete retained bank tape, not just one filtering step.
@@ -288,7 +346,7 @@
          ((r/Ok bank)
           (if (and (fixnump order) (b/in-range? order 1 (at b0 1)) (fx<= (len ys) (at b0 0))
                 (fx= (fxmod (len ys) order) 0) (trace-size? (car bank) (fx/ (len ys) order) b0)
-                (k/finite-vec? ys) (law? (car bank) p))
+                (fin-vec? ys) (law? (car bank) p))
             (run-core bank p f ys order 0 0.0 nil b0 limits)
             (r/Err "nfilt-imm: invalid Markov law or excessive observation series")))))))
 
@@ -303,9 +361,9 @@
         (let* ((sn (math/sin z)) (cs (math/cos z)) (a (f64* dt (sinc z))) (h (f64* 0.5 z))
                (b0 (f64* dt (f64* (sinc h) (math/sin h))))
                (mat (f64-vec-from-list (list 1.0 0.0 a (f64- 0.0 b0) 0.0 1.0 b0 a 0.0 0.0 cs (f64- 0.0 sn) 0.0 0.0 sn cs))))
-          (if (k/finite-vec? mat)
+          (if (fin-vec? mat)
             (r/Ok (lambda ((x f64-vec)) -> f64-vec
-                    (if (fx= (len x) 4) (k/mm mat x 4 4 1) (f64-vec-make 0 0.0))))
+                    (if (fx= (len x) 4) (mm mat x 4 4 1) (f64-vec-make 0 0.0))))
             (r/Err "nfilt-imm: nonfinite coordinated-turn coefficients")))
         (r/Err "nfilt-imm: invalid time interval or turn rate"))))
   ;; The zero-turn limit is the constant-velocity model in the same state coordinates.
