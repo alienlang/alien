@@ -1,0 +1,91 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/irv_file_imports_test.aln -- `alien-ir-verify --file` on sources that import modules.
+;;; The compiler resolves no module paths, so the verifier flattens a source that imports a module it does not define
+;;; with the sibling `alien` CLI (`--expand-macros`, modules beside the source first, then `--lib-dir`, by default the
+;;; lib/ beside the tool) before it dumps and verifies it. Checks, in order:
+;;;   1. x86-64 --file of a source importing a library module (result) and a module beside it passes and reports the
+;;;      original path; the same with an explicit --lib-dir.
+;;;   2. AArch64 (--arch aarch64) --file of the same source passes.
+;;;   3. --ct-check over --file of the same source passes for a public-operand function.
+;;;   4. A missing --lib-dir and an unknown module fail with the CLI's diagnostic instead of a compiler module error.
+;;;   5. A source without imports, and one importing only a module it defines itself, are verified as before.
+;;; Usage: [IRV=...] ./tests/multi_target/irv_file_imports_test.aln [work-dir]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Returns a non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Prints one result line and returns 1 on failure, 0 otherwise.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Text of the main source: it imports result (lib/) and irvsib (beside it) and has a public-operand select.
+(def- main-src () -> str
+  (cat "(import result :as r)\n(import irvsib :as sib)\n"
+       ";; Public-operand select for the --ct-check run.\n"
+       "(def- pick ((k i64) (a i64) (b i64)) -> i64 (fxxor a (fxand k b)))\n"
+       "(def main () -> i64 (if (r/ok-p (r/ok (sib/twice 4))) (pick 1 2 3) 0))\n"))
+
+;; Text of the sibling module irvsib.
+(def- sib-src () -> str
+  "(module irvsib\n  (export twice)\n  ;; Twice x.\n  (def twice ((x i64)) -> i64 (fx* 2 x)))\n")
+
+;; Runs the verifier with `args`: (rc stdout+stderr).
+(def- irv ((bin str) (args (list str))) -> list (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (cons bin args) "")))
+    (list (at r 0) (cat (at r 1) (at r 2)))))
+
+;; True when verifier result `r` passed and names `path` as the verified file.
+(def- pass-p ((r list) (path str)) -> bool
+  (and (fx= (car r) 0) (fx>= (string-find (cadr r) "IR-VERIFY PASS" 0) 0)
+       (fx>= (string-find (cadr r) (cat "file=" path) 0) 0)))
+
+;; True when verifier result `r` failed with a message containing `needle`.
+(def- fail-p ((r list) (needle str)) -> bool
+  (and (not (fx= (car r) 0)) (fx>= (string-find (cadr r) needle 0) 0)))
+
+;; Entry point: runs every check and exits non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/irv_file_imports_test"))
+         (bin (env-or "IRV" "build/alien-ir-verify"))
+         (_m (sh/mkdir-p work))
+         (src (cat work "/irv_main.aln"))
+         (plain (cat work "/irv_plain.aln"))
+         (bad (cat work "/irv_bad.aln"))
+         (_w1 (write-file src (main-src)))
+         (_w2 (write-file (cat work "/irvsib.aln") (sib-src)))
+         (_w3 (write-file plain "(def main () -> i64 (fx+ 40 2))\n"))
+         (_w4 (write-file bad "(import irv_no_such_module_q)\n(def main () -> i64 0)\n"))
+         (inmod (cat work "/irv_inmod.aln"))
+         (_w5 (write-file inmod (cat "(module irvin\n  (export one)\n  ;; One.\n  (def one () -> i64 1))\n"
+                                     "(import irvin)\n(def main () -> i64 (irvin/one))\n")))
+         (r1 (irv bin (list "--file" src)))
+         (r2 (irv bin (list "--lib-dir" "lib" "--file" src)))
+         (r3 (irv bin (list "--arch" "aarch64" "--file" src)))
+         (r4 (irv bin (list "--ct-check" "pick:0" "--file" src)))
+         (r5 (irv bin (list "--lib-dir" (cat work "/no-such-lib") "--file" src)))
+         (r6 (irv bin (list "--file" bad)))
+         (r7 (irv bin (list "--file" plain)))
+         (r8 (irv bin (list "--lib-dir" (cat work "/no-such-lib") "--file" inmod)))
+         (fails (fx+ (fx+ (fx+ (report (pass-p r1 src) "x86-64 --file with library and sibling imports" (s/trunc (cadr r1) 400 "..."))
+                               (report (pass-p r2 src) "x86-64 --file with an explicit --lib-dir" (s/trunc (cadr r2) 400 "...")))
+                          (fx+ (report (pass-p r3 src) "AArch64 --file with imports" (s/trunc (cadr r3) 400 "..."))
+                               (report (and (fx= (car r4) 0) (fx>= (string-find (cadr r4) "CT-CHECK PASS [O2] pick:0" 0) 0))
+                                       "--ct-check over --file with imports" (s/trunc (cadr r4) 400 "..."))))
+                     (fx+ (fx+ (report (fail-p r5 "--lib-dir is not an existing directory") "missing --lib-dir is diagnosed"
+                                       (s/trunc (cadr r5) 400 "..."))
+                               (report (fail-p r6 "module 'irv_no_such_module_q' not found in") "unknown module is diagnosed by the flattener"
+                                       (s/trunc (cadr r6) 400 "...")))
+                          (fx+ (report (pass-p r7 plain) "--file without imports" (s/trunc (cadr r7) 400 "..."))
+                               (report (pass-p r8 inmod) "--file importing only its own module is not flattened"
+                                       (s/trunc (cadr r8) 400 "...")))))))
+    (if (fx= fails 0)
+      (progn (print "irv_file_imports_test: PASS") 0)
+      (progn (print (cat "irv_file_imports_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

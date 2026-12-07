@@ -2972,17 +2972,17 @@
 ;; CLI `--arch aarch64 --file <aln>` mode: verify AArch64 MIR at both `-O1` and `-O2`.
 (def xav-a64-run-file-mode ((cfg xai-cfg-map) (td str) t0) -> i64 (!io !fs-ro !exec !try)
   (let ((comp (get cfg "compiler"))
-        (lp (get cfg "file")))
+        (lp (get cfg "file")) (lbl (xav-file-label cfg)))
     (if (not (xav-file-exists-p lp))
       (xav-finish td t0 nil (cat "source file not found: " lp))
       (let ((rt-tbls (xav-make-rt-tables-opts (get cfg "strict-unpriv"))))
         (bind (ok1 m1 af1 mf1 mi1) (xav-a64-verify-lisp-rt comp lp td "file_a64_o1" nil rt-tbls)
           (if (null ok1)
-            (xav-finish td t0 nil (cat lp " (AArch64 -O1): " m1))
+            (xav-finish td t0 nil (cat lbl " (AArch64 -O1): " m1))
             (bind (ok2 m2 af2 mf2 mi2) (xav-a64-verify-lisp-rt comp lp td "file_a64_o2" t rt-tbls)
               (if (null ok2)
-                (xav-finish td t0 nil (cat lp " (AArch64 -O2): " m2))
+                (xav-finish td t0 nil (cat lbl " (AArch64 -O2): " m2))
                 (xav-finish td t0 t
-                  (cat "file=" lp
+                  (cat "file=" lbl
                        " a64-o1(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
                        " a64-o2(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"))))))))))
