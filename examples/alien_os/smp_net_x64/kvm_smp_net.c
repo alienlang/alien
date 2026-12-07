@@ -77,6 +77,7 @@ typedef struct {
     uint8_t *ram;
     uint64_t tsc_khz;
     atomic_int stop;
+    atomic_int stop_ready; /* published after vm_finish completes all pthread_kill calls */
     atomic_int exit_code;
     char why[256];
 } Vm;
@@ -104,6 +105,7 @@ static void vm_finish(int code, const char *why) {
         if (vm.run[i]) vm.run[i]->immediate_exit = 1;
     for (int i = 0; i < vm.ncpu; ++i)
         if (vm.thread[i]) pthread_kill(vm.thread[i], SIGUSR1);
+    atomic_store_explicit(&vm.stop_ready, 1, memory_order_release);
 }
 
 static void pin_self(int cpu) {
@@ -122,7 +124,7 @@ static int load_elf(const char *path, uint64_t *entry) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     struct stat st;
     if (fd < 0) return -1;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
         close(fd);
         return -1;
     }
@@ -132,37 +134,93 @@ static int load_elf(const char *path, uint64_t *entry) {
     uint64_t size = (uint64_t)st.st_size;
     const Elf64_Ehdr *eh = (const void *)img;
     int ok = !memcmp(eh->e_ident, ELFMAG, SELFMAG) && eh->e_ident[EI_CLASS] == ELFCLASS64 &&
-             eh->e_machine == EM_X86_64 && eh->e_phentsize == sizeof(Elf64_Phdr) && eh->e_phoff < size &&
+             eh->e_ident[EI_DATA] == ELFDATA2LSB && eh->e_ident[EI_VERSION] == EV_CURRENT &&
+             eh->e_version == EV_CURRENT && eh->e_type == ET_EXEC && eh->e_machine == EM_X86_64 &&
+             eh->e_ehsize == sizeof(Elf64_Ehdr) && eh->e_phentsize == sizeof(Elf64_Phdr) &&
+             eh->e_phnum > 0 && eh->e_phnum <= 64 && eh->e_phoff < size &&
              eh->e_phnum <= (size - eh->e_phoff) / sizeof(Elf64_Phdr);
+    uint64_t span_lo[64], span_hi[64], exec_lo[64], exec_hi[64];
+    int nspans = 0, nexec = 0, found_entry = 0;
     *entry = 0;
+    const char *bad = NULL;
     for (int i = 0; ok && i < eh->e_phnum; ++i) {
         const Elf64_Phdr *ph = (const void *)(img + eh->e_phoff + (uint64_t)i * sizeof *ph);
-        if (ph->p_offset > size || ph->p_filesz > size - ph->p_offset || ph->p_filesz > ph->p_memsz) ok = 0;
-        else if (ph->p_type == PT_LOAD && ph->p_memsz) {
-            uint64_t a = ph->p_paddr;
-            if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a || (a < G_PVH_END && a + ph->p_memsz > G_PVH_INFO))
+        if (ph->p_offset > size || ph->p_filesz > size - ph->p_offset) {
+            bad = "phdr file span out of bounds";
+            ok = 0;
+        } else if (ph->p_type == PT_INTERP || ph->p_type == PT_DYNAMIC) {
+            bad = "unexpected PT_INTERP/PT_DYNAMIC";
+            ok = 0;
+        } else if (ph->p_type == PT_LOAD) {
+            if (ph->p_filesz > ph->p_memsz) {
+                bad = "PT_LOAD filesz > memsz";
                 ok = 0;
-            else memcpy(vm.ram + a, img + ph->p_offset, ph->p_filesz);
+                break;
+            }
+            if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
+                bad = "W+X PT_LOAD segment";
+                ok = 0;
+                break;
+            }
+            if (!ph->p_memsz) continue;
+            uint64_t a = ph->p_paddr;
+            if (a < 0x1000ull) {
+                bad = "PT_LOAD below page 0x1000";
+                ok = 0;
+                break;
+            }
+            if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a ||
+                (a < G_PVH_END && a + ph->p_memsz > G_PVH_INFO)) {
+                bad = "PT_LOAD out of guest RAM or overlaps PVH";
+                ok = 0;
+                break;
+            }
+            uint64_t end = a + ph->p_memsz;
+            for (int j = 0; j < nspans; ++j)
+                if (a < span_hi[j] && span_lo[j] < end) {
+                    bad = "overlapping PT_LOAD segments";
+                    ok = 0;
+                }
+            if (!ok) break;
+            span_lo[nspans] = a;
+            span_hi[nspans++] = end;
+            if ((ph->p_flags & PF_X) && ph->p_filesz) {
+                exec_lo[nexec] = a;
+                exec_hi[nexec++] = a + ph->p_filesz;
+            }
+            if (ph->p_filesz) memcpy(vm.ram + a, img + ph->p_offset, ph->p_filesz);
         } else if (ph->p_type == PT_NOTE) {
-            for (uint64_t p = ph->p_offset; ok && p + 12 <= ph->p_offset + ph->p_filesz;) {
+            uint64_t note_end = ph->p_offset + ph->p_filesz;
+            for (uint64_t p = ph->p_offset; ok && p + 12 <= note_end;) {
                 uint32_t nsz, dsz, type;
                 memcpy(&nsz, img + p, 4);
                 memcpy(&dsz, img + p + 4, 4);
                 memcpy(&type, img + p + 8, 4);
-                /* 64-bit alignment arithmetic: a name size near 2^32 cannot wrap the descriptor offset. */
-                uint64_t name = p + 12, desc = name + (((uint64_t)nsz + 3) & ~(uint64_t)3);
-                if (desc + dsz > ph->p_offset + ph->p_filesz) break;
+                uint64_t name = p + 12, nspan = ((uint64_t)nsz + 3) & ~(uint64_t)3;
+                if (nspan > note_end - name) break;
+                uint64_t desc = name + nspan;
+                if (dsz > note_end - desc) break;
                 if (nsz == 4 && !memcmp(img + name, "Xen", 4) && type == 18 && dsz == 4) {
                     uint32_t e;
                     memcpy(&e, img + desc, 4);
+                    if (found_entry && *entry != e) ok = 0;
                     *entry = e;
+                    found_entry = 1;
                 }
-                p = desc + (((uint64_t)dsz + 3) & ~(uint64_t)3);
+                uint64_t dspan = ((uint64_t)dsz + 3) & ~(uint64_t)3;
+                if (dspan > note_end - desc) break;
+                p = desc + dspan;
             }
         }
     }
     munmap(img, (size_t)size);
-    return ok && *entry ? 0 : -1;
+    int entry_covered = 0;
+    for (int j = 0; j < nexec; ++j)
+        if (*entry >= exec_lo[j] && *entry < exec_hi[j]) entry_covered = 1;
+    if (ok && found_entry && entry_covered) return 0;
+    if (!bad) bad = !ok ? "invalid ELF header" : !found_entry ? "missing PVH entry note" : "PVH entry not executable";
+    fprintf(stderr, "kvm_smp_net: bad ELF: %s\n", bad);
+    return -1;
 }
 
 static void write_start_info(int cpus) {
@@ -182,15 +240,25 @@ static void write_start_info(int cpus) {
 }
 
 /* ---- COM1 ---- */
+static void com1_flush_locked(int with_newline) {
+    if (!com1.quiet && (com1.line_len > 0 || with_newline)) {
+        flockfile(stdout);
+        if (com1.line_len > 0) fwrite(com1.line, 1, com1.line_len, stdout);
+        if (with_newline) fputc('\n', stdout);
+        fflush(stdout);
+        funlockfile(stdout);
+    }
+    com1.line_len = 0;
+}
 static void com1_out(uint8_t ch) {
-    if (!com1.quiet) fputc(ch, stdout);
     if (ch == '\n') {
         com1.line[com1.line_len] = 0;
         wire_on_line(&wire, com1.line);
-        if (!strncmp(com1.line, "kernel panic", 12)) fflush(stdout);
-        com1.line_len = 0;
-    } else if (com1.line_len + 1 < sizeof com1.line) {
+        com1_flush_locked(1);
+    } else {
+        if (com1.line_len + 1 >= sizeof com1.line) com1_flush_locked(0);
         com1.line[com1.line_len++] = (char)ch;
+        if (com1.interactive && com1.line_len == 4 && !memcmp(com1.line, "os> ", 4)) com1_flush_locked(0);
     }
 }
 static int com1_rx_ready(void) {
@@ -265,10 +333,15 @@ static void dump_vcpu(int i, const char *why) {
 }
 static int handle_io(int i) {
     struct kvm_run *run = vm.run[i];
+    uint64_t total = (uint64_t)run->io.size * (uint64_t)run->io.count;
+    if (run->io.data_offset > vm.run_size || total > vm.run_size - run->io.data_offset) {
+        vm_finish(1, "KVM_EXIT_IO data out of kvm_run bounds");
+        return -1;
+    }
     uint8_t *data = (uint8_t *)run + run->io.data_offset;
     uint16_t port = run->io.port;
     int out = run->io.direction == KVM_EXIT_IO_OUT;
-    if (port == 0x604 && out && run->io.size == 2) {
+    if (port == 0x604 && out && run->io.size == 2 && run->io.count >= 1) {
         uint16_t v;
         memcpy(&v, data, 2);
         vm_finish(v == 0x2000 ? 0 : 1, v == 0x2000 ? "guest poweroff" : "guest reported failure");
@@ -329,18 +402,26 @@ static void *vcpu_main(void *arg) {
 
 static int set_cpuid(int kvm, int vcpu, int id) {
     uint32_t nent = 256;
-    struct kvm_cpuid2 *c = calloc(1, sizeof *c + nent * sizeof(struct kvm_cpuid_entry2));
-    if (!c) return -1;
-    c->nent = nent;
-    if (ioctl(kvm, KVM_GET_SUPPORTED_CPUID, c) != 0) return free(c), -1;
-    for (uint32_t k = 0; k < c->nent; ++k) {
-        struct kvm_cpuid_entry2 *e = &c->entries[k];
-        if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
-        if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        struct kvm_cpuid2 *c = calloc(1, sizeof *c + nent * sizeof(struct kvm_cpuid_entry2));
+        if (!c) return -1;
+        c->nent = nent;
+        if (ioctl(kvm, KVM_GET_SUPPORTED_CPUID, c) == 0) {
+            for (uint32_t k = 0; k < c->nent; ++k) {
+                struct kvm_cpuid_entry2 *e = &c->entries[k];
+                if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
+                if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
+            }
+            int rc = ioctl(vcpu, KVM_SET_CPUID2, c);
+            free(c);
+            return rc;
+        }
+        int err = errno;
+        free(c);
+        if (err != E2BIG) return -1;
+        nent *= 2;
     }
-    int rc = ioctl(vcpu, KVM_SET_CPUID2, c);
-    free(c);
-    return rc;
+    return -1;
 }
 static void flat32(struct kvm_segment *s, uint16_t sel, uint8_t type) {
     memset(s, 0, sizeof *s);
@@ -397,7 +478,9 @@ static int vm_create(void) {
         fprintf(stderr, "kvm_smp_net: cannot load PVH ELF kernel %s\n", opt.kernel);
         return 1;
     }
-    vm.run_size = (size_t)ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+    int msz = ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+    if (msz <= 0) return perror("KVM_GET_VCPU_MMAP_SIZE"), 1;
+    vm.run_size = (size_t)msz;
     vm.ncpu = opt.cpus;
     for (int i = 0; i < vm.ncpu; ++i) {
         vm.vcpu[i] = ioctl(vm.vm, KVM_CREATE_VCPU, i);
@@ -419,20 +502,31 @@ static void *rx_thread(void *arg) {
     pin_self(opt.dev_cpu);
     uint8_t f[2048];
     while (!atomic_load(&vm.stop)) {
-        struct pollfd p = {vnet.fd, POLLIN, 0};
-        if (poll(&p, 1, 100) <= 0) continue;
-        ssize_t n = recv(vnet.fd, f, sizeof f, 0);
-        if (n <= 0) continue;
-        if (n < 1 || (size_t)n > VNET_FRAME_MAX) {
+        int want_tx = atomic_load_explicit(&vnet.tx_pending, memory_order_acquire);
+        struct pollfd p = {vnet.fd, (short)(POLLIN | (want_tx ? POLLOUT : 0)), 0};
+        if (poll(&p, 1, 10) <= 0) continue;
+        if (p.revents & POLLOUT) {
+            pthread_mutex_lock(&vnet.lock);
+            vnet_tx_drain(&vnet);
+            pthread_mutex_unlock(&vnet.lock);
+            if (atomic_load_explicit(&vnet.broken, memory_order_acquire)) {
+                vm_finish(1, vnet.err);
+                break;
+            }
+        }
+        if (!(p.revents & POLLIN)) continue;
+        ssize_t n = recv(vnet.fd, f, sizeof f, MSG_DONTWAIT);
+        if (n < 0) continue;
+        if (n == 0 || (size_t)n > VNET_FRAME_MAX) {
             __atomic_fetch_add(&vnet.rx_drops, 1, __ATOMIC_RELAXED);
             continue;
         }
         uint64_t t0 = now_ns();
         for (;;) {
             pthread_mutex_lock(&vnet.lock);
-            int ok = vnet_rx_deliver(&vnet, f, (size_t)n);
+            int rrc = vnet_rx_deliver(&vnet, f, (size_t)n);
             pthread_mutex_unlock(&vnet.lock);
-            if (ok || atomic_load(&vm.stop)) break;
+            if (rrc != 0 || atomic_load(&vm.stop)) break;
             if (now_ns() - t0 > 2000000000ull) {
                 __atomic_fetch_add(&vnet.rx_drops, 1, __ATOMIC_RELAXED);
                 break;
@@ -451,14 +545,23 @@ static void *poll_thread(void *arg) {
     while (!atomic_load(&vm.stop)) {
         if (!have) {
             n = recv(vnet.fd, f, sizeof f, MSG_DONTWAIT);
-            if (n >= 1 && (size_t)n <= VNET_FRAME_MAX) have = 1;
-            else if (n > 0) __atomic_fetch_add(&vnet.rx_drops, 1, __ATOMIC_RELAXED);
+            if (n >= 0) {
+                if (n >= 1 && (size_t)n <= VNET_FRAME_MAX) have = 1;
+                else __atomic_fetch_add(&vnet.rx_drops, 1, __ATOMIC_RELAXED);
+            }
         }
         pthread_mutex_lock(&vnet.lock);
-        if (have && vnet_rx_deliver(&vnet, f, (size_t)n)) have = 0;
-        vnet_tx_drain(&vnet);
+        int did = 0;
+        if (have) {
+            int rrc = vnet_rx_deliver(&vnet, f, (size_t)n);
+            if (rrc != 0) {
+                have = 0;
+                if (rrc > 0) did = 1;
+            }
+        }
+        if (vnet_tx_drain(&vnet) > 0) did = 1;
         pthread_mutex_unlock(&vnet.lock);
-        __builtin_ia32_pause();
+        if (!did) __builtin_ia32_pause();
     }
     return NULL;
 }
@@ -580,12 +683,15 @@ int main(int argc, char **argv) {
     for (int i = 0; i < vm.ncpu; ++i)
         if (pthread_create(&vm.thread[i], NULL, vcpu_main, (void *)(intptr_t)i) != 0) return perror("vcpu thread"), 1;
     pthread_barrier_wait(&vm.start);
-    while (!atomic_load(&vm.stop)) {
+    while (!atomic_load_explicit(&vm.stop_ready, memory_order_acquire)) {
         usleep(2000);
         if (atomic_load_explicit(&vnet.broken, memory_order_acquire)) vm_finish(1, vnet.err);
         if (now_ns() - t0 > (uint64_t)opt.timeout * 1000000000ull) vm_finish(1, "timeout");
     }
     for (int i = 0; i < vm.ncpu; ++i) pthread_join(vm.thread[i], NULL);
+    pthread_mutex_lock(&com1.lock);
+    com1_flush_locked(0);
+    pthread_mutex_unlock(&com1.lock);
     pthread_mutex_lock(&wire.lock);
     wire.quit = 1;
     pthread_cond_broadcast(&wire.cond);
