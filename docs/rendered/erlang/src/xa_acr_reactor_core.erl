@@ -156,7 +156,7 @@ xa_acr_reactor_core_shard_routines() ->
         [
             routine,
             "rt_acr_reactor_rehome",
-            [[sp, i64], [fd, i64], [hp, i64], [cell, i64], [want, i64]],
+            [[sp, i64], [fd, i64], [hp, i64], [cell, i64], [want, i64], [local_p, i64]],
             '->',
             [i64],
             [attrs, noguard],
@@ -251,7 +251,7 @@ xa_acr_reactor_core_shard_routines() ->
                             [[nws, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]]],
                             [
                                 'if',
-                                ['or', ['==', want, 0], ['<=', nws, 1]],
+                                ['or', ['==', want, 0], ['<=', nws, 1], ['!=', local_p, 0]],
                                 [progn, ['store-rel', i64, ['i64->ptr', hp], 0, ['if', ['==', want, 0], 65536, want]], [ret, 1]]
                             ],
                             [
@@ -345,7 +345,7 @@ xa_acr_reactor_core_heap_routines() ->
                                 i64,
                                 [
                                     'if',
-                                    ['>', nws, 1],
+                                    ['and', ['>', nws, 1], ['!=', persist, 2]],
                                     ['+', [urem, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_reactor_home_rr"]], 0, 1], nws], 1],
                                     ['+', [load, i64, ['i64->ptr', cw], 72], 1]
                                 ]
@@ -425,7 +425,7 @@ xa_acr_reactor_core_heap_routines() ->
                                                 ],
                                                 [
                                                     'let',
-                                                    [[rh, i64, [call, "rt_acr_reactor_rehome", sp, fd, hp, cell, 0]]],
+                                                    [[rh, i64, [call, "rt_acr_reactor_rehome", sp, fd, hp, cell, 0, 0]]],
                                                     [
                                                         'if',
                                                         ['!=', rh, 0],
@@ -451,7 +451,7 @@ xa_acr_reactor_core_heap_routines() ->
                                         ],
                                         [
                                             'let',
-                                            [[rh, i64, [call, "rt_acr_reactor_rehome", sp, fd, hp, cell, want]]],
+                                            [[rh, i64, [call, "rt_acr_reactor_rehome", sp, fd, hp, cell, want, ['if', ['==', persist, 2], 1, 0]]]],
                                             ['if', ['==', rh, 0], [ret, sp]],
                                             [
                                                 'if',

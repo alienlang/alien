@@ -3652,11 +3652,20 @@ def xa_acr_upb_op_routines():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
+            [sym("tailcall"), "rt_acr_upb_begin_mode", sym("fd"), 1]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_upb_begin_mode",
+            [[sym("fd"), sym("i64")], [sym("persist"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
             [sym("if"), [sym("u>="), sym("fd"), 65536], [sym("ret"), 0]],
             [sym("call-void"), "rt_acr_reactor_ensure"],
             [
                 sym("let"),
-                [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_reactor_lock_route", sym("fd"), 1]]],
+                [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_reactor_lock_route", sym("fd"), sym("persist")]]],
                 [
                     sym("if"),
                     [sym("=="), [sym("call"), "rt_acr_uring_local_p", sym("sb")], 0],
@@ -3674,6 +3683,18 @@ def xa_acr_upb_op_routines():
                 [
                     sym("let"),
                     [[sym("r"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 48]]],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("!="), sym("r"), 0],
+                            [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216], 0],
+                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 232], 0],
+                            [sym(">="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 160], 0],
+                            [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 240], 8192], 0]
+                        ],
+                        [sym("call"), "rt_acr_uring_enable_locked", sym("r")]
+                    ],
                     [
                         sym("if"),
                         [
@@ -5675,7 +5696,7 @@ def xa_acr_upb_send_routines():
                                     [sym("=="), sym("lk"), 0],
                                     [
                                         sym("let"),
-                                        [[sym("b"), sym("i64"), [sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+                                        [[sym("b"), sym("i64"), [sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2]]],
                                         [
                                             sym("if"),
                                             [sym("=="), [sym("and"), sym("b"), 1], 0],
@@ -5905,7 +5926,7 @@ def xa_acr_upb_send_routines():
                 ],
                 [
                     sym("let"),
-                    [[sym("sbl"), sym("i64"), [sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+                    [[sym("sbl"), sym("i64"), [sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2]]],
                     [
                         sym("if"),
                         [sym("=="), [sym("and"), sym("sbl"), 1], 0],
@@ -6417,7 +6438,7 @@ def xa_acr_upb_zc_write_routines():
                                 ],
                                 [
                                     sym("let"),
-                                    [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+                                    [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2]]],
                                     [
                                         sym("if"),
                                         [sym("!="), sym("sb"), 0],
@@ -7605,6 +7626,7 @@ def xa_acr_upb_expected_sigs():
         ["rt_acr_upb_retire_locked", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_test_stat", ["i64"], ["i64"]],
         ["rt_acr_upb_begin", ["i64"], ["i64"]],
+        ["rt_acr_upb_begin_mode", ["i64", "i64"], ["i64"]],
         ["rt_acr_upb_park", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_abort_park", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_token_locked", ["i64", "i64", "i64"], ["i64"]],
