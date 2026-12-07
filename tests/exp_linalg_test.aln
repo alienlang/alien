@@ -536,6 +536,20 @@
     (assert-true (f64< (col-rel-err a p 2) 1.0e-13) "R76 qr mixed columns: unit column")
     (assert-true (f64< (rel-fro-err g (ok-m (la/mat-eye 3) "I3") (ok-m (la/mat-eye 3) "I3")) 1.0e-14) "R76 qr mixed columns: Q orthonormal")))
 
+;; Column 1 relative error of Q*R for a 3 x 2 panel whose column 0 is in range and column 1 is 1e-270: the panel's
+;; overall peak (1e55 or 1e-59) is in range, so the old guard skipped column scaling and lost the first reflector.
+(def- qr-tiny-col-err ((s f64)) -> f64
+  (let* ((a (ok-m (la/mat-from-lists (list (list (f64* 1.0 s) 1.0e-270) (list (f64* 2.0 s) 2.0e-270) (list (f64* 3.0 s) -1.0e-270))) "tiny"))
+         (f (ok-qr (la/qr a) "qr tiny"))
+         (p (ok-m (la/mat-mul (la/qrfactor-q f) (la/qrfactor-r f)) "q*r tiny")))
+    (col-rel-err a p 1)))
+
+;; R78: any column peak outside [1e-60, 1e60] triggers the columnwise scaling, not only the overall peak.
+(def- test-qr-tiny-column () -> bool
+  (progn
+    (assert-true (f64< (qr-tiny-col-err 1.0e55) 1.0e-13) "R78 qr 1e55 column beside 1e-270 column")
+    (assert-true (f64< (qr-tiny-col-err 1.0e-59) 1.0e-13) "R78 qr 1e-59 column beside 1e-270 column")))
+
 ;; Runs all exp.linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -551,4 +565,5 @@
     (test-hostile)
     (test-review-regressions)
     (test-qr-mixed-columns)
+    (test-qr-tiny-column)
     "ALL_TESTS_PASSED"))
