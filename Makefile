@@ -957,12 +957,16 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
 #   1. All bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
-#      + hand-edited Field25519, ML-DSA and P-256 provenance negatives and live extraction drift checks
+#      (incl. P256Extracted/Proof, MlDsaNttExtracted/Proof, ChaChaGhashExtracted/Proof, QuicTlsStateProofs)
+#      + hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH provenance negatives and the five live
+#      extraction drift checks (check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check)
 #      (FAILS without lean).
 #   2. `tests/run_exp_pkg_test.aln crypto` (15 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
-#      SLH-DSA/HPKE, JWKS, Wycheproof/ACVP, SHA-256 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
+#      SLH-DSA/HPKE, JWKS, P-256 fast path, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
+#      SHA-512 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
 #   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with
-#      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 / SSH PQ KEX with live OpenSSL and ssh-keygen).
+#      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 / SSH PQ KEX with live OpenSSL and ssh-keygen,
+#      SCRAM-SHA-256).
 #   4. dudect positive control (`ct_dudect_harness.aln`).
 #   5. All 6 OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.py`, PYTHON3 default /usr/bin/python3).
 #   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`) and the
