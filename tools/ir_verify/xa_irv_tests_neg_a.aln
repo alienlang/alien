@@ -2276,10 +2276,10 @@
               (list "xfn_lam_8712" 0 80 t (list (list 0 "xfn_lam_8712") (list 7 "xfn_lam_8713")))
               (list "xfn_lam_8713" 0 80 t (list (list 0 "xfn_lam_8713") (list 2 0 10 36) (list 21))))))))
 
-;; Negative MIR tests 986..992 (R85 / R85b): cross-unit exported entries (`xfn:*`) may never read r10 on entry
-;; (directly or by forwarding it to a reader) even when grounded locally (xav-env-ext-entry-p); conversely, Tier A
-;; `lea-rip` may not materialize undefined non-exported code labels (bare `xfn_*`, `xfn_lam_*`, `<pfx>xfn_lam_*`,
-;; malformed prefixes), and every `<pfx>xclo_lam_*` static closure record is unit-private (xav-sclo-same-unit-p).
+;; Negative MIR tests 986..995 (R85 / R85b / R85c): cross-unit exported entries (`xfn:*`) and XAO top-level entries
+;; (`xfn_xa_top_*`) may never read r10 on entry even when grounded locally; mid-function `xfn_*`/`xfn:*` label
+;; definitions are forbidden; Tier A `lea-rip` refuses undefined non-exported code labels; and every `<pfx>xclo_lam_*`
+;; static closure record is unit-private (xav-sclo-same-unit-p).
 (def- xav-air-neg-group-47 () -> list
   (list
     ;; 986. exported xfn:* function reading r10 on entry despite a local guarded caller
@@ -2311,4 +2311,20 @@
       (list 0 "xfn_r85b4") (list 4 10 42) (list 15 11 "o-5_xfn:evil") (list 60 11))
     ;; 992. R85b MED-1: non-canonical object-prefixed lambda closure record o5a1_xclo_lam_foo is unit-private
     (xav-amir-neg "air-mir-neg-r85b-sclo-pfxlam-noncanon" "xfn_r85b5" 0 t
-      (list 0 "xfn_r85b5") (list 15 0 "o5a1_xclo_lam_foo") (list 11 0 4) (list 21))))
+      (list 0 "xfn_r85b5") (list 15 0 "o5a1_xclo_lam_foo") (list 11 0 4) (list 21))
+    ;; 993. R85c HIGH-1: mid-function xfn:* label in x86-64 lets another unit's lea-rip + jmp-r bypass entry guards
+    (cons "air-mir-neg-r85c-mid-xfn-colon-lbl"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn:r85cg" 0 80 t
+                (list (list 0 "xfn:r85cg") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr85x") (list 1 10 7)
+                      (list 0 "xfn:mid") (list 2 0 10 36) (list 0 ".Lr85x") (list 21))))))
+    ;; 994. R85c HIGH-1: mid-function <pfx>xfn_* label in x86-64 is rejected (only valid as a function's first label)
+    (xav-amir-neg "air-mir-neg-r85c-mid-xfn-pfx-lbl" "xfn_r85c2" 0 t
+      (list 0 "xfn_r85c2") (list 0 "o5a1_xfn_mid") (list 21))
+    ;; 995. R85c MED-1: XAO top-level entry xfn_xa_top_* reading r10 on entry is rejected even with a local guarded caller
+    (cons "air-mir-neg-r85c-xaotop-reader"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_r85c3" 0 80 t
+                (list (list 0 "xfn_r85c3") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr85x") (list 1 10 7)
+                      (list 7 "xfn_xa_top_o9c3_") (list 0 ".Lr85x") (list 21)))
+              (list "xfn_xa_top_o9c3_" 0 80 t (list (list 0 "xfn_xa_top_o9c3_") (list 2 0 10 36) (list 21))))))))
