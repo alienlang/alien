@@ -10,6 +10,7 @@
 #define K4_PD         0x4000
 #define K4_GDT        0x5000
 #define K4_DOMAIN_ROOTS 0x6000
+#define K4_PT0        0x8000 /* 4 KiB supervisor PT for PDE 0: unmaps NULL page 0 and enforces W^X */
 #define K4_ENTRY      0x10000
 #define K4_USER_CODE_PAGE 0x11000 /* fixed by kvm_guest.ld */
 #define K4_SAMPLES    0x200000
@@ -39,7 +40,7 @@
 
 #define K4_USER_BASE (UINT64_C(1) << 39)
 #define K4_LAYOUT_MAGIC UINT64_C(0x4b344c41594f5554) /* "K4LAYOUT" */
-#define K4_LAYOUT_VERSION UINT64_C(1)
+#define K4_LAYOUT_VERSION UINT64_C(2)
 #define K4_PAGE_ALIGN_UP(x) (((uint64_t)(x) + K4_PAGE - 1) & ~(uint64_t)(K4_PAGE - 1))
 #define K4_DOMAIN_ROOTS_BYTES K4_PAGE_ALIGN_UP((uint64_t)K4_NDOMAIN * sizeof(uint64_t))
 #define K4_RPC_BUF_BYTES K4_PAGE_ALIGN_UP((uint64_t)K4_NRPC * sizeof(uint64_t))
@@ -60,6 +61,7 @@ struct k4_guest_layout {
     uint64_t entry;
     uint64_t user_page;
     uint64_t user_end;
+    uint64_t text_end;
     uint64_t image_end;
     uint64_t bss_start;
     uint64_t bss_end;
@@ -73,12 +75,13 @@ struct k4_shared {
     uint64_t map_count;
     struct k4_map_range map_ranges[K4_MAX_MAP_RANGES];
 };
-_Static_assert(sizeof(struct k4_guest_layout) == 9 * sizeof(uint64_t), "host guest-layout ABI");
+_Static_assert(sizeof(struct k4_guest_layout) == 10 * sizeof(uint64_t), "host guest-layout ABI");
 _Static_assert(offsetof(struct k4_shared, cr3_domain_loads) == K4_CR3_LOADS_OFFSET, "CR3 count assembly ABI");
 _Static_assert(K4_PAGE == 4096 && K4_MAX_MAP_RANGES >= 4, "page size and static batch capacity");
 _Static_assert((K4_SHARED % K4_PAGE) == 0 && (K4_PML4 % K4_PAGE) == 0 &&
                (K4_PDPT % K4_PAGE) == 0 && (K4_PD % K4_PAGE) == 0 &&
                (K4_GDT % K4_PAGE) == 0 && (K4_DOMAIN_ROOTS % K4_PAGE) == 0 &&
+               (K4_PT0 % K4_PAGE) == 0 &&
                (K4_ENTRY % K4_PAGE) == 0 && (K4_USER_CODE_PAGE % K4_PAGE) == 0 &&
                (K4_SAMPLES % K4_PAGE) == 0 && (K4_RESPONSES % K4_PAGE) == 0 &&
                (K4_STACK_BYTES % K4_PAGE) == 0 && (K4_IRQ_TOP % K4_PAGE) == 0 &&
@@ -86,7 +89,8 @@ _Static_assert((K4_SHARED % K4_PAGE) == 0 && (K4_PML4 % K4_PAGE) == 0 &&
                (K4_RAM % K4_PAGE) == 0, "K4 ABI addresses must be page-aligned");
 _Static_assert(K4_SHARED + sizeof(struct k4_shared) <= K4_PML4, "shared page fits");
 _Static_assert(K4_GDT + K4_PAGE <= K4_DOMAIN_ROOTS, "GDT precedes domain roots");
-_Static_assert(K4_DOMAIN_ROOTS + K4_DOMAIN_ROOTS_BYTES <= K4_ENTRY, "root manifest fits before entry");
+_Static_assert(K4_DOMAIN_ROOTS + K4_DOMAIN_ROOTS_BYTES <= K4_PT0 && K4_PT0 + K4_PAGE <= K4_ENTRY,
+               "root manifest and boot PT0 fit before entry");
 _Static_assert(K4_ENTRY < K4_USER_CODE_PAGE && K4_USER_CODE_PAGE + K4_PAGE <= K4_SAMPLES,
                "entry and user page precede sample area");
 _Static_assert(K4_SAMPLES + K4_RPC_BUF_BYTES <= K4_RESPONSES, "RPC buffers do not overlap and stay ascending");

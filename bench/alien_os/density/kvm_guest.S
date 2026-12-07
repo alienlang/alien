@@ -72,7 +72,11 @@ k4_user_page_fault:
     mov (%rsp), %rdx                  /* return {vector, RIP} in RAX:RDX */
     mov $K4_PML4, %ecx
     mov %rcx, %cr3
-    mov k4_saved_rsp(%rip), %rsp
+    mov k4_saved_rsp(%rip), %rcx
+    test %rcx, %rcx
+    jz k4_unexpected_trap
+    movq $0, k4_saved_rsp(%rip)       /* single-use continuation; prevent stale reuse */
+    mov %rcx, %rsp
     pop %r15
     pop %r14
     pop %r13
@@ -82,6 +86,8 @@ k4_user_page_fault:
     cld
     ret
 k4_unexpected_trap:
+    mov $K4_PML4, %ecx
+    mov %rcx, %cr3
     mov $K4_STACK_TOP, %esp
     cld
     mov $0xff, %edi
