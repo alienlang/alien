@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial] ...
 ;;;   (default: all)
 ;;;   spatial Pure STR R-Tree brute-force parity, 54+ polygon boolean algebraic/grid oracles, Hilbert/Geohash, SHA-256 parity, and 51,200 edge/wide-int trials per mode.
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
@@ -282,6 +282,7 @@
 ;;;   physics2d   strict pure convex collision and rigid-body world suites, exact state parity across modes and AArch64,
 ;;;               four review regressions, and 40,000 rejection and degeneracy trials at -O2 and -O2 GC64K.
 ;;;   physics3d  Pure rigid-body mechanics, SHA-256 transcript parity, and 64,000 bounded edge trials in two GC modes.
+;;;   stiff_dae Strict Radau IIA, variable-order BDF and index-1 DAE numerical oracles, target SHA-256 parity and 51,200 bounded trials.
 ;;;   scicomp  exp.sparse, exp.ode and exp.interp (and their submodules) zero-caps strict compiles, the pure suite
 ;;;         (tests/exp_scicomp_test.aln) and the adversarial-review regressions (tests/exp_scicomp_regress_test.aln,
 ;;;         22 checks) in every mode and AArch64 -O2 under qemu-aarch64, the 56,000-case hostile fuzz
@@ -4821,6 +4822,26 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "prox_opt 60,000 trials -O2 GC64K" "main" marker limit))
       (progn (print "[FAIL] prox_opt edge build") (cons (car tally) (fx+ (cdr tally) 1))))))
 
+;; Stiff ODE/DAE: strict compiles, independent numerical pins, target parity and a bounded hostile corpus.
+(def- run-stiff-dae ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((suite "tests/exp_stiff_dae_test.aln") (flags (list "--strict-types" "--caps" "none")))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (scicomp-compiles repo-dir alien tmp-dir (list "stiff_core" "stiff_radau" "stiff_bdf" "stiff_dae"))
+      (run-reject-check repo-dir alien tmp-dir "stiff-private-limits.aln" "stiff raw limits constructor is private"
+        "(import exp.stiff_core :as s)\n(def main () (s/make-stifflimits 4 4))\n" "not exported")
+      (run-reject-check repo-dir alien tmp-dir "stiff-private-options.aln" "stiff raw options constructor is private"
+        "(import exp.stiff_core :as s)\n(def main () (s/make-stiffopts 1.0 1.0 0.0 0.0 1.0))\n" "not exported")
+      (run-reject-check repo-dir alien tmp-dir "stiff-private-interval.aln" "Radau raw interval constructor is private"
+        "(import exp.stiff_radau :as r)\n(def main () (r/make-radaustep 0.0 1.0 nil nil nil nil))\n" "not exported")
+      (run-modes repo-dir alien "stiff ODE and DAE numerical oracles" suite flags "STIFF_DAE_OK SHA256=" (all-modes))
+      (transcript-parity repo-dir alien tmp-dir "stiff_dae" suite)
+      (run-modes repo-dir alien "stiff numerical review: seven reproducers" "tests/exp_stiff_dae_review_test.aln"
+        flags "STIFF_DAE_REVIEW_OK" (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_stiff_dae_review" "tests/exp_stiff_dae_review_test.aln" "STIFF_DAE_REVIEW_OK")
+      (run-peak-live-modes repo-dir alien "stiff ODE and DAE 51,200 validation trials"
+        "tests/exp_stiff_dae_edge_test.aln" flags "STIFF_DAE_EDGE_OK TRIALS=51200 RAISES=0" 67108864 (list 'o2 'o2gc)))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -4830,7 +4851,8 @@
          (gp (if (or all-p (equal section "gp_bo")) (run-gp-bo repo-dir alien tmp-dir ctrl) ctrl))
          (sde (if (or all-p (equal section "sparse_direct")) (run-sparse-direct repo-dir alien tmp-dir gp) gp))
          (mg (if (or all-p (equal section "multigrid")) (run-multigrid repo-dir alien tmp-dir sde) sde))
-         (spice (if (or all-p (equal section "spice")) (run-spice repo-dir alien tmp-dir mg) mg))
+         (stiff (if (or all-p (equal section "stiff_dae")) (run-stiff-dae repo-dir alien tmp-dir mg) mg))
+         (spice (if (or all-p (equal section "spice")) (run-spice repo-dir alien tmp-dir stiff) stiff))
          (bio (if (or all-p (equal section "bio")) (run-bio repo-dir alien tmp-dir spice) spice))
          (cp-t (if (or all-p (equal section "cp")) (run-cp repo-dir alien tmp-dir bio) bio))
          (smt-t (if (or all-p (equal section "smt")) (run-smt repo-dir alien tmp-dir cp-t) cp-t))
@@ -5270,7 +5292,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial"))
+        "scicomp" "stiff_dae" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -5342,7 +5364,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
