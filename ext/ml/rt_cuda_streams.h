@@ -50,6 +50,15 @@ typedef struct {
     CUstream comm_stream;
     bool has_comm_stream;
 
+    /* Dedicated non-blocking copy streams and handoff events for async bulk H2D/D2H overlap */
+    CUstream h2d_stream;
+    CUstream d2h_stream;
+    CUevent h2d_done_ev;
+    CUevent d2h_ready_ev;
+    CUevent d2h_done_ev;
+    CUevent comp_done_ev;
+    bool has_copy_streams;
+
     CUevent events[RT_MAX_EVENTS];
     bool event_used[RT_MAX_EVENTS];
     bool event_recorded[RT_MAX_EVENTS];
@@ -407,18 +416,77 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
     return false;
 }
 
-/* Drains async collectives before a group or session is destroyed, with bounded abort recovery. */
+/* Lazily creates dedicated non-blocking H2D/D2H copy streams and lightweight handoff events. */
+static bool rt_streams_ensure_copy(RtState *st, CUstream *out_h2d, CUstream *out_d2h,
+                                   CUevent *out_h2d_done, CUevent *out_d2h_ready, CUevent *out_d2h_done,
+                                   CUevent *out_comp_done) {
+    if (!st || !st->is_cuda || !st->cu.loaded || st->poisoned || st->cu.is_capturing) return false;
+    RtCudaStreamsState *ss = rt_streams_ensure(st, NULL, NULL, 0);
+    if (!ss || !ss->cuStreamWaitEvent || !st->cu.cuEventCreate || !st->cu.cuEventRecord ||
+        !st->cu.cuEventSynchronize) return false;
+    if (!ss->has_copy_streams) {
+        char ec[32] = {0}, eb[128] = {0};
+        if (!ss->h2d_stream && !rt_streams_create_raw(st, ss, ss->prio_least, &ss->h2d_stream, ec, eb, sizeof(eb)))
+            return false;
+        if (!ss->d2h_stream && !rt_streams_create_raw(st, ss, ss->prio_least, &ss->d2h_stream, ec, eb, sizeof(eb)))
+            return false;
+        if (!ss->h2d_done_ev && st->cu.cuEventCreate(&ss->h2d_done_ev, 2u) != CUDA_SUCCESS) {
+            ss->h2d_done_ev = NULL;
+            return false;
+        }
+        if (!ss->d2h_ready_ev && st->cu.cuEventCreate(&ss->d2h_ready_ev, 2u) != CUDA_SUCCESS) {
+            ss->d2h_ready_ev = NULL;
+            return false;
+        }
+        if (!ss->d2h_done_ev && st->cu.cuEventCreate(&ss->d2h_done_ev, 2u) != CUDA_SUCCESS) {
+            ss->d2h_done_ev = NULL;
+            return false;
+        }
+        if (!ss->comp_done_ev && st->cu.cuEventCreate(&ss->comp_done_ev, 2u) != CUDA_SUCCESS) {
+            ss->comp_done_ev = NULL;
+            return false;
+        }
+        ss->has_copy_streams = true;
+    }
+    if (out_h2d) *out_h2d = ss->h2d_stream;
+    if (out_d2h) *out_d2h = ss->d2h_stream;
+    if (out_h2d_done) *out_h2d_done = ss->h2d_done_ev;
+    if (out_d2h_ready) *out_d2h_ready = ss->d2h_ready_ev;
+    if (out_d2h_done) *out_d2h_done = ss->d2h_done_ev;
+    if (out_comp_done) *out_comp_done = ss->comp_done_ev;
+    return true;
+}
+
+/* Inserts a GPU-side dependency so `stream` waits for `ev` with zero host stall. */
+static CUresult rt_streams_wait_event(RtState *st, CUstream stream, CUevent ev) {
+    RtCudaStreamsState *ss = st ? (RtCudaStreamsState *)st->streams_state : NULL;
+    if (!ss || !ss->cuStreamWaitEvent || !ev) return 801; /* CUDA_ERROR_NOT_SUPPORTED */
+    return ss->cuStreamWaitEvent(stream, ev, 0u);
+}
+
+/* Drains dedicated H2D/D2H copy streams if they have been created. */
+static bool rt_streams_sync_copy(RtState *st) {
+    if (!st || !st->is_cuda || !st->cu.loaded || !st->streams_state) return true;
+    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    if (ss->h2d_stream && !rt_streams_sync_handle(st, ss->h2d_stream, NULL, NULL, 0)) return false;
+    if (ss->d2h_stream && !rt_streams_sync_handle(st, ss->d2h_stream, NULL, NULL, 0)) return false;
+    return true;
+}
+
+/* Drains async collectives and copy streams before a group or session is destroyed. */
 static void rt_cuda_streams_sync_comm(RtState *st) {
     (void)rt_streams_wait_comm(st, true);
+    (void)rt_streams_sync_copy(st);
 }
 
 /* Drains every stream before a graph changes ownership of buffers. Check the bounded
  * NCCL stream first: the default or a user stream may depend on its events. */
-/* Syncs the default and every user stream (not the comm stream); a failed sync poisons. */
+/* Syncs the default, copy, and every user stream (not the comm stream); a failed sync poisons. */
 static bool rt_streams_sync_local(RtState *st) {
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
     if (!rt_streams_sync_handle(st, ss ? ss->default_stream : st->cu.stream, NULL, NULL, 0)) return false;
     if (ss) {
+        if (!rt_streams_sync_copy(st)) return false;
         for (int i = 1; i < RT_MAX_STREAMS; ++i) {
             if (ss->stream_used[i] && !rt_streams_sync_handle(st, ss->streams[i], NULL, NULL, 0)) return false;
         }
@@ -562,6 +630,41 @@ static void rt_cuda_streams_shutdown(RtState *st) {
                 ss->stream_used[i] = false;
             }
         }
+        /* Drain and destroy dedicated H2D/D2H copy streams and handoff events */
+        if (ss->h2d_stream) {
+            if (!st->poisoned && st->cu.cuStreamSynchronize &&
+                st->cu.cuStreamSynchronize(ss->h2d_stream) != CUDA_SUCCESS) {
+                st->poisoned = true;
+            }
+            if (st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(ss->h2d_stream);
+            ss->h2d_stream = NULL;
+        }
+        if (ss->d2h_stream) {
+            if (!st->poisoned && st->cu.cuStreamSynchronize &&
+                st->cu.cuStreamSynchronize(ss->d2h_stream) != CUDA_SUCCESS) {
+                st->poisoned = true;
+            }
+            if (st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(ss->d2h_stream);
+            ss->d2h_stream = NULL;
+        }
+        if (ss->h2d_done_ev && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(ss->h2d_done_ev);
+            ss->h2d_done_ev = NULL;
+        }
+        if (ss->d2h_ready_ev && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(ss->d2h_ready_ev);
+            ss->d2h_ready_ev = NULL;
+        }
+        if (ss->d2h_done_ev && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(ss->d2h_done_ev);
+            ss->d2h_done_ev = NULL;
+        }
+        if (ss->comp_done_ev && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(ss->comp_done_ev);
+            ss->comp_done_ev = NULL;
+        }
+        ss->has_copy_streams = false;
+
         /* Every stream was drained above (a failed sync poisons: then keep the blocks). */
         if (!st->poisoned && ss->default_stream && st->cu.cuStreamSynchronize &&
             st->cu.cuStreamSynchronize(ss->default_stream) != CUDA_SUCCESS) {
@@ -1493,6 +1596,7 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         if (!rt_streams_create_raw(st, ss, prio, &s, errcode, errbuf, errsz)) return -1;
         ss->streams[sid] = s;
         ss->stream_used[sid] = true;
+        st->has_user_streams = true;
         snprintf(payload, payload_sz, "%d", sid);
         return 1;
     }
