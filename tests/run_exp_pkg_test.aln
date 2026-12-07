@@ -3037,7 +3037,11 @@
   (->> tally
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "ddg_laplace" "ddg_geodesic" "ddg_param"))
+    (run-modes repo-dir alien "exp_ddg --strict-types --caps none" "tests/exp_ddg_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (transcript-parity repo-dir alien tmp-dir "exp_ddg" "tests/exp_ddg_test.aln")
+    (run-modes repo-dir alien "exp_ddg_review --strict-types --caps none" "tests/exp_ddg_review_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (transcript-parity repo-dir alien tmp-dir "exp_ddg_review" "tests/exp_ddg_review_test.aln")
     (run-ddg-edge repo-dir alien tmp-dir)))
 
@@ -6689,6 +6693,8 @@
         "(import exp.gopt_core :as g)\n(def main () (g/make-goptlimits 8 8))\n" "not exported")
       (run-reject-check repo-dir alien tmp-dir "gopt-private-rates.aln" "CMA-ES raw rate constructor is private"
         "(import exp.gopt_cmaes :as g)\n(def main () (g/make-rates nil 1 1.0 1.0 1.0 1.0 1.0 1.0 1.0))\n" "not exported")
+      (run-modes repo-dir alien "exp_gopt --strict-types --caps none" "tests/exp_gopt_cmaes_test.aln"
+        (list "--strict-types" "--caps" "none") "GOPT_ORACLES_OK ALL_TESTS_PASSED" (all-modes))
       (transcript-parity repo-dir alien tmp-dir "exp_gopt" "tests/exp_gopt_cmaes_test.aln")
       (run-gopt-edge repo-dir alien tmp-dir))))
 
