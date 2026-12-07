@@ -1,0 +1,345 @@
+;;; lib/exp/db/embed_lite_wasm.aln -- Featherweight OLTP + Reactive wasm32 embedded database library
+;;; Zero SQL parser, zero vector/FTS/JSONB/graph bloat; 100% pure (--caps none --strict-types -O2).
+;;; Imports ONLY exp.db.types and exp.db.store (DbSnap, TableSchema, ordered B+Tree secondary index,
+;;; ColSegment, transactional alndb_put_batch ingest, and incremental reactive delta counter).
+;;; Multimodal Wasm apps opt into lib/exp/db/embed_wasm.aln explicitly.
+
+(module exp.db.embed_lite_wasm
+  (export
+    alndb-wasm-ping
+    alndb-wasm-build-10k
+    alndb-wasm-build-10k-single
+    alndb-wasm-put-batch
+    alndb-wasm-pk-batch
+    alndb-wasm-idx-batch
+    alndb-wasm-sum-ge
+    alndb-wasm-reactive-bench
+    alndb-wasm-reactive-delta-count)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Deterministic Schema & Dataset Generators
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic balance value in [0, 99999] for account id.
+  (def- gen-bal ((id i64)) -> i64
+    (fxmod (fx+ (fx* id 7919) 13) 100000))
+
+  ;; Deterministic secondary index code in [0, 4999] for account id.
+  (def- gen-code ((id i64)) -> i64
+    (fxmod (fx+ (fx* id 31337) 7) 5000))
+
+  ;; Overflow-safe pseudo-random probe key in [0, n-1] matching JS and Python baselines.
+  (def- probe-key ((im i64) (cm i64) (n i64)) -> i64
+    (fxmod (fx* im cm) n))
+
+  ;; Advance im = i mod n by one step without division.
+  (def- next-mod ((im i64) (n i64)) -> i64
+    (let ((j (fx+ im 1)))
+      (if (fx>= j n) 0 j)))
+
+  ;; Maximum row count accepted by wasm32 exports to guard linear-memory budgets.
+  (def- max-rows () -> i64 200000)
+
+  ;; True when n is a valid positive row count within the wasm32 memory bound.
+  (def- valid-rows-p ((n i64)) -> bool
+    (and (fx> n 0) (fx<= n (max-rows))))
+
+  ;; Build the canonical accounts TableSchema with an ordered B+Tree secondary index on code.
+  (def- accounts-schema () -> dbt/TableSchema
+    (dbt/make-tableschema
+      1 "accounts" 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "code" 'i64 nil "")
+            (dbt/make-coldef "balance" 'i64 nil "")
+            (dbt/make-coldef "tier" 'i64 nil ""))
+      (list (dbt/make-indexdef "idx_code" "code" t))
+      'local))
+
+  ;; Construct one DbRow for account id matching accounts-schema column order.
+  (def- make-acct-row ((id i64) (bal i64)) -> dbt/DbRow
+    (dbt/make-dbrow
+      id
+      (vec (dbt/DbInt id)
+           (dbt/DbInt (gen-code id))
+           (dbt/DbInt bal)
+           (dbt/DbInt (fxand id 3)))))
+
+  ;; Extract the i64 balance column (column 2) from a DbRow, returning 0 if non-integer.
+  (def- row-balance ((row dbt/DbRow)) -> i64
+    (match (at (dbt/dbrow-vals row) 2)
+      ((dbt/DbInt n) n)
+      (_ 0)))
+
+  ;; Populate rows i..n-1 into table 1 of snap via single-row st/db-snap-put (1-by-1 path).
+  (def- fill-snap-loop ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+    (if (fx>= i n)
+      snap
+      (match (st/db-snap-put snap 1 (make-acct-row i (gen-bal i)))
+        ((res/Ok s1) (fill-snap-loop s1 (fx+ i 1) n))
+        ((res/Err _) snap))))
+
+  ;; Create a fresh DbSnap with n deterministic rows via 1-by-1 st/db-snap-put.
+  (def- build-accounts-snap-single ((n i64)) -> st/DbSnap
+    (let ((s0 (st/db-empty-snap "0123456789abcdef")))
+      (match (st/db-create-table s0 (accounts-schema))
+        ((res/Ok s1) (fill-snap-loop s1 0 n))
+        ((res/Err _) s0))))
+
+  ;; Generate n deterministic account DbRow values into a packed vector for transactional bulk load.
+  (def- gen-acct-rows-loop ((out (!vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
+    (if (fx>= i n)
+      out
+      (gen-acct-rows-loop (vec-set out i (make-acct-row i (gen-bal i))) (fx+ i 1) n)))
+
+  ;; Create a fresh DbSnap with accounts table and n deterministic rows via transactional batch bulk load.
+  (def- build-accounts-snap ((n i64)) -> st/DbSnap
+    (let ((s0 (st/db-empty-snap "0123456789abcdef")))
+      (match (st/db-create-table s0 (accounts-schema))
+        ((res/Err _) s0)
+        ((res/Ok s1)
+         (let* ((dummy (make-acct-row 0 0))
+                (rows (gen-acct-rows-loop (vec-make n dummy) 0 n)))
+           (match (st/db-snap-bulk-put-rows s1 1 rows)
+             ((res/Ok s2) s2)
+             ((res/Err _) s1)))))))
+
+  ;; Decode one 4-byte non-NUL 7-bit-per-byte little-endian integer (each byte = 0x80 | bits) at offset off.
+  (def- dec-u28-nonnul ((buf str) (off i64)) -> i64
+    (let ((b0 (fxand (byte buf off) 127))
+          (b1 (fxand (byte buf (fx+ off 1)) 127))
+          (b2 (fxand (byte buf (fx+ off 2)) 127))
+          (b3 (fxand (byte buf (fx+ off 3)) 127)))
+      (fxor (fxor b0 (fxshl b1 7)) (fxor (fxshl b2 14) (fxshl b3 21)))))
+
+  ;; Decode n packed 16-byte rows (id, code, balance, tier) from linear-memory c-str buffer into a DbRow vector.
+  (def- decode-batch-rows-loop ((buf str) (i i64) (n i64) (out (!vec dbt/DbRow))) -> (vec dbt/DbRow)
+    (if (fx>= i n)
+      out
+      (let* ((off (fxshl i 4))
+             (id (dec-u28-nonnul buf off))
+             (code (dec-u28-nonnul buf (fx+ off 4)))
+             (bal (dec-u28-nonnul buf (fx+ off 8)))
+             (tier (dec-u28-nonnul buf (fx+ off 12)))
+             (row (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbInt code) (dbt/DbInt bal) (dbt/DbInt tier)))))
+        (decode-batch-rows-loop buf (fx+ i 1) n (vec-set out i row)))))
+
+  ;; Ingest n packed rows from linear-memory buffer buf into a fresh DbSnap with B+Tree idx_code in one transaction.
+  (def- ingest-packed-snap ((buf str) (n i64)) -> (? st/DbSnap)
+    (if (or (not (valid-rows-p n)) (fx< (len buf) (fxshl n 4)))
+      nil
+      (let ((s0 (st/db-empty-snap "0123456789abcdef")))
+        (match (st/db-create-table s0 (accounts-schema))
+          ((res/Err _) nil)
+          ((res/Ok s1)
+           (let* ((dummy (make-acct-row 0 0))
+                  (rows (decode-batch-rows-loop buf 0 n (vec-make n dummy))))
+             (match (st/db-snap-bulk-put-rows s1 1 rows)
+               ((res/Ok s2) s2)
+               ((res/Err _) nil))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Boundary Probe, Bulk Build, PK Lookup, Secondary B+Tree & ColSegment SUM
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lightweight pure probe used to measure exact per-call JS-to-Wasm boundary cost.
+  (def alndb-wasm-ping ((key i64)) -> i64
+    (gen-bal (if (fx< key 0) 0 key)))
+
+  (export-c "alndb_wasm_ping" alndb-wasm-ping ((key i64)) -> i64)
+
+  ;; Build a real DbSnap with n_rows rows and B+Tree idx_code via transactional batch load, returning row count.
+  (def alndb-wasm-build-10k ((n-rows i64)) -> i64
+    (if (not (valid-rows-p n-rows))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap n-rows)))
+          (st/db-snap-count snap 1)))))
+
+  (export-c "alndb_wasm_build_10k" alndb-wasm-build-10k ((n_rows i64)) -> i64)
+
+  ;; Build a real DbSnap with n_rows rows via 1-by-1 st/db-snap-put (single-row baseline), returning row count.
+  (def alndb-wasm-build-10k-single ((n-rows i64)) -> i64
+    (if (not (valid-rows-p n-rows))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap-single n-rows)))
+          (st/db-snap-count snap 1)))))
+
+  (export-c "alndb_wasm_build_10k_single" alndb-wasm-build-10k-single ((n_rows i64)) -> i64)
+
+  ;; Transactional batch ingest from a packed JS linear-memory buffer: builds DbSnap + B+Tree idx_code in one pass.
+  ;; Returns row count when thresh < 0, or builds ColSegment and returns filtered SUM(balance >= thresh) when thresh >= 0.
+  (def alndb-wasm-put-batch ((buf str) (n-rows i64) (thresh i64)) -> i64
+    (with-arena
+      (let ((snap (ingest-packed-snap buf n-rows)))
+        (cond
+          ((null snap) -1)
+          ((fx< thresh 0) (st/db-snap-count snap 1))
+          (t
+           (match (st/db-build-col-segment snap 1 2)
+             ((res/Err _) -1)
+             ((res/Ok seg)
+              (match (st/db-col-sum-where-ge seg thresh)
+                ((res/Ok pr) (car pr))
+                ((res/Err _) -1)))))))))
+
+  (export-c "alndb_put_batch" alndb-wasm-put-batch ((buf c-str) (n_rows i64) (thresh i64)) -> i64)
+
+  ;; Run rem primary-key lookups via st/db-snap-get and accumulate balance checksum.
+  (def- pk-lookup-loop ((snap st/DbSnap) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let ((k (probe-key im cm n)))
+        (match (st/db-snap-get snap 1 k)
+          ((res/Ok row)
+           (pk-lookup-loop snap n cm (next-mod im n) (fx- rem 1) (fx+ acc (row-balance row))))
+          ((res/Err _)
+           (pk-lookup-loop snap n cm (next-mod im n) (fx- rem 1) acc))))))
+
+  ;; Build real DbSnap (n_rows) and run n_lookups PK point lookups, returning balance sum.
+  (def alndb-wasm-pk-batch ((n-rows i64) (n-lookups i64)) -> i64
+    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap n-rows)))
+          (pk-lookup-loop snap n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+
+  (export-c "alndb_wasm_pk_batch" alndb-wasm-pk-batch ((n_rows i64) (n_lookups i64)) -> i64)
+
+  ;; Sum the balance column across a list of DbRow values returned by a secondary index scan.
+  (def- sum-rows-bal ((rows (list dbt/DbRow)) (acc i64)) -> i64
+    (if (null rows)
+      acc
+      (sum-rows-bal (cdr rows) (fx+ acc (row-balance (car rows))))))
+
+  ;; Run rem ordered B+Tree secondary-index lookups via st/db-index-eq and sum balances.
+  (def- idx-lookup-loop ((snap st/DbSnap) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let* ((k (probe-key im cm n))
+             (c (gen-code k))
+             (rows (st/db-index-eq snap 1 "idx_code" (dbt/DbInt c))))
+        (idx-lookup-loop snap n cm (next-mod im n) (fx- rem 1) (sum-rows-bal rows acc)))))
+
+  ;; Build real DbSnap (n_rows) and run n_lookups B+Tree secondary-index lookups.
+  (def alndb-wasm-idx-batch ((n-rows i64) (n-lookups i64)) -> i64
+    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap n-rows)))
+          (idx-lookup-loop snap n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+
+  (export-c "alndb_wasm_idx_batch" alndb-wasm-idx-batch ((n_rows i64) (n_lookups i64)) -> i64)
+
+  ;; Repeat st/db-col-sum-where-ge rem times over a materialized ColSegment, returning last sum.
+  (def- col-sum-rep-loop ((seg st/ColSegment) (thresh i64) (rem i64) (last i64)) -> i64
+    (if (fx<= rem 0)
+      last
+      (match (st/db-col-sum-where-ge seg thresh)
+        ((res/Ok pr) (col-sum-rep-loop seg thresh (fx- rem 1) (car pr)))
+        ((res/Err _) -1))))
+
+  ;; Build DbSnap + ColSegment on balance and execute reps filtered SUM (>= thresh) scans.
+  (def alndb-wasm-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64
+    (if (or (not (valid-rows-p n-rows)) (fx<= reps 0))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap n-rows)))
+          (match (st/db-build-col-segment snap 1 2)
+            ((res/Ok seg) (col-sum-rep-loop seg thresh reps 0))
+            ((res/Err _) -1))))))
+
+  (export-c "alndb_wasm_sum_ge" alndb-wasm-sum-ge ((n_rows i64) (thresh i64) (reps i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Incremental Reactive View & Delta Counter over Real DbSnap
+  ;; ---------------------------------------------------------------------------
+
+  ;; Incremental reactive aggregate view bound to a live DbSnap with monotonic delta version counter.
+  (struct ReactSnapView
+    (snap st/DbSnap)
+    (thresh i64)
+    (live-sum i64)
+    (live-cnt i64)
+    (pub-sum i64)
+    (pub-cnt i64)
+    (version i64)
+    (pub-version i64))
+
+  ;; Apply one reactive row mutation on real DbSnap and incrementally update the view aggregate and delta counter.
+  (def- react-apply-tick ((rv ReactSnapView) (pk i64) (new-bal i64)) -> ReactSnapView
+    (let* ((snap (reactsnapview-snap rv))
+           (th (reactsnapview-thresh rv))
+           (old-bal (match (st/db-snap-get snap 1 pk)
+                      ((res/Ok r) (row-balance r))
+                      ((res/Err _) 0)))
+           (snap1 (match (st/db-snap-put snap 1 (make-acct-row pk new-bal))
+                    ((res/Ok s) s)
+                    ((res/Err _) snap)))
+           (old-in (fx>= old-bal th))
+           (new-in (fx>= new-bal th))
+           (dsum (fx- (if new-in new-bal 0) (if old-in old-bal 0)))
+           (dcnt (fx- (if new-in 1 0) (if old-in 1 0)))
+           (nsum (fx+ (reactsnapview-live-sum rv) dsum))
+           (ncnt (fx+ (reactsnapview-live-cnt rv) dcnt))
+           (changed (or (not (fx= dsum 0)) (not (fx= dcnt 0))))
+           (nver (if changed (fx+ (reactsnapview-version rv) 1) (reactsnapview-version rv))))
+      (make-reactsnapview snap1 th nsum ncnt
+                          (if changed nsum (reactsnapview-pub-sum rv))
+                          (if changed ncnt (reactsnapview-pub-cnt rv))
+                          nver nver)))
+
+  ;; Run n_ticks incremental reactive updates over real DbSnap and return final ReactSnapView.
+  (def- react-ticks-loop ((rv ReactSnapView) (n-rows i64) (i i64) (n-ticks i64)) -> ReactSnapView
+    (if (fx>= i n-ticks)
+      rv
+      (let* ((pk (fxmod (fx* i 37) n-rows))
+             (new-bal (fxmod (fx+ (fx* i 7919) 101) 100000)))
+        (react-ticks-loop (react-apply-tick rv pk new-bal) n-rows (fx+ i 1) n-ticks))))
+
+  ;; Shared reactive run helper: builds DbSnap, runs n_ticks mutations, verifies against ColSegment, returns view or nil.
+  (def- run-reactive-verified ((n-rows i64) (n-ticks i64) (thresh i64)) -> (? ReactSnapView)
+    (if (or (fx<= n-rows 0) (fx> n-rows 4096) (fx< n-ticks 0))
+      nil
+      (let ((snap0 (build-accounts-snap n-rows)))
+        (match (st/db-build-col-segment snap0 1 2)
+          ((res/Err _) nil)
+          ((res/Ok seg0)
+           (match (st/db-col-sum-where-ge seg0 thresh)
+             ((res/Err _) nil)
+             ((res/Ok init-pr)
+              (let* ((rv0 (make-reactsnapview snap0 thresh (car init-pr) (cdr init-pr)
+                                              (car init-pr) (cdr init-pr) 0 0))
+                     (rv1 (react-ticks-loop rv0 n-rows 0 n-ticks)))
+                (match (st/db-build-col-segment (reactsnapview-snap rv1) 1 2)
+                  ((res/Err _) nil)
+                  ((res/Ok seg1)
+                   (match (st/db-col-sum-where-ge seg1 thresh)
+                     ((res/Err _) nil)
+                     ((res/Ok chk-pr)
+                      (if (and (fx= (reactsnapview-pub-sum rv1) (car chk-pr))
+                               (fx= (reactsnapview-pub-cnt rv1) (cdr chk-pr)))
+                        rv1
+                        nil)))))))))))))
+
+  ;; Run n_ticks reactive mutations over real DbSnap, verifying incremental sum == ColSegment recompute.
+  (def alndb-wasm-reactive-bench ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
+    (with-arena
+      (let ((rv (run-reactive-verified n-rows n-ticks thresh)))
+        (if (null rv) -1 (reactsnapview-pub-sum rv)))))
+
+  (export-c "alndb_wasm_reactive_bench" alndb-wasm-reactive-bench
+    ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64)
+
+  ;; Run n_ticks reactive mutations over real DbSnap and return the monotonic published delta counter.
+  (def alndb-wasm-reactive-delta-count ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
+    (with-arena
+      (let ((rv (run-reactive-verified n-rows n-ticks thresh)))
+        (if (null rv) -1 (reactsnapview-pub-version rv)))))
+
+  (export-c "alndb_wasm_reactive_delta_count" alndb-wasm-reactive-delta-count
+    ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64))

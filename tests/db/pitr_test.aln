@@ -11,6 +11,7 @@
 (import exp.db.vector :as vec)
 (import exp.db.fts :as fts)
 (import exp.db.pitr :as pitr)
+(import exp.db.pitr_multi :as pitrm)
 
 ;; Print PASS/FAIL line for one check and return ok-p.
 (def- chk ((name str) (ok-p bool)) -> bool !io
@@ -376,10 +377,10 @@
   (let* ((vs (build-vecs8 0 20 nil))
          (h0 (vec/hnsw-build-batch (vec/VecDistL2) 8 8 64 vs))
          (h1 (delete-even-hnsw h0 0 20))
-         (vout (pitr/pitr-vacuum-vector h1 (vec/VecDistL2) 8 64 (odd-ids 1 20 nil)))
-         (h2 (pitr/vectorvacuumout-index vout))
-         (lmap (pitr/vectorvacuumout-live-ids vout))
-         (vrep (pitr/vectorvacuumout-report vout))
+         (vout (pitrm/pitr-vacuum-vector h1 (vec/VecDistL2) 8 64 (odd-ids 1 20 nil)))
+         (h2 (pitrm/vectorvacuumout-index vout))
+         (lmap (pitrm/vectorvacuumout-live-ids vout))
+         (vrep (pitrm/vectorvacuumout-report vout))
          (ok-vec (chk "pitr-vacuum-vector-reclaims-and-preserves-recall"
                    (and (fx= (vec/hnsw-count h2) 10)
                         (fx= (pitr/vacuumreport-entries-after vrep) 10)
@@ -397,9 +398,9 @@
          (f1 (car (fts/fts-add-doc f0 "incremental fts compaction delta")))
          (f2 (car (fts/fts-add-doc f1 "point in time restore snapshot")))
          (f3 (fts/fts-delete-doc (fts/fts-delete-doc (fts/fts-delete-doc f2 2) 3) 4))
-         (fout (pitr/pitr-vacuum-fts f3))
-         (f4 (pitr/ftsvacuumout-index fout))
-         (frep (pitr/ftsvacuumout-report fout))
+         (fout (pitrm/pitr-vacuum-fts f3))
+         (f4 (pitrm/ftsvacuumout-index fout))
+         (frep (pitrm/ftsvacuumout-report fout))
          (hits-live (fts/fts-search-bm25 f4 "pitr backup" 5))
          (hits-dead (fts/fts-search-bm25 f4 "obsolete" 5))
          (ok-fts (chk "pitr-vacuum-fts-compacts-preserves-live"
@@ -516,9 +517,9 @@
          (h0 (vec/hnsw-build-batch (vec/VecDistL2) 8 8 64 vs))
          (h1 (delete-even-hnsw h0 0 20))
          (dirty-ids (list -1 0 1 1 2 3 3 20 25 5))
-         (vout (pitr/pitr-vacuum-vector h1 (vec/VecDistL2) 8 64 dirty-ids))
-         (lmap (pitr/vectorvacuumout-live-ids vout))
-         (vrep (pitr/vectorvacuumout-report vout))
+         (vout (pitrm/pitr-vacuum-vector h1 (vec/VecDistL2) 8 64 dirty-ids))
+         (lmap (pitrm/vectorvacuumout-live-ids vout))
+         (vrep (pitrm/vectorvacuumout-report vout))
          (ok-h3 (chk "H3-vector-vacuum-no-resurrect-dedup-oob"
                   (and (fx= (i64-vec-len lmap) 3)
                        (fx= (i64-vec-ref lmap 0) 1)

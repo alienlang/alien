@@ -131,17 +131,20 @@ All 47 build under `--strict-types -O2` (**47/47 PASS**). Wave 11 added `pager_m
 - **`lib/exp/db/cidx.aln`** (`Pure (--caps none)`)
   - Multi-column composite B+Tree index (`Cidx`): order-preserving, NUL-free `(v1, ..., vn, pk)` key encoding (exact IEEE-754 `f64` order, `-0.0 == +0.0`, `NaN` last), `cidx-seek` / `cidx-prefix-scan` / `cidx-range-scan`, `UNIQUE`, and `TxnOp` maintenance.
 - **`lib/exp/db/aql.aln`** (`Pure (--caps none)`)
-  - AlienQL (AQL) engine over `DbSnap`: PK / secondary / composite access, typed three-valued predicates, project / order / limit / distinct / top-k, overflow-checked aggregates and `GROUP BY`, window functions.
-  - Hash and sort-merge joins (`INNER` / `LEFT`), data-defined plans and materialized views, and vector / FTS / RRF / JSONB / graph helpers.
+  - AlienQL (AQL) core engine over `DbSnap`: PK / secondary / composite access, typed three-valued predicates, project / order / limit / distinct / top-k, overflow-checked aggregates and `GROUP BY`, window functions, hash and sort-merge joins (`INNER` / `LEFT`), data-defined plans, and materialized views.
 - **`lib/exp/db/aql_opt.aln`** (`Pure (--caps none)`)
-  - Cost-based AQL optimizer: `aql-analyze` statistics with equi-depth histograms, access-path choice (PK, secondary, composite), join ordering, `aql-explain` plan trees, and `aql-opt-render-sql` pushdown through `sql_render`.
+  - Cost-based AQL core optimizer: `aql-analyze` statistics with equi-depth histograms, access-path choice (PK, secondary, composite), join ordering, and `aql-explain` plan trees.
+- **`lib/exp/db/aql_multi.aln`** (`Pure (--caps none)`)
+  - Opt-in multimodal AQL and optimizer facade: vector k-NN (`aql-vec-knn`, `aql-vec-knn-where`, `aql-vec-exact`), BM25 FTS (`aql-fts`), hybrid RRF (`aql-hybrid`), JSONB / graph AQL helpers, and multimodal / SQL-render optimizer entry points (`aql-opt-vector`, `aql-opt-fts`, `aql-opt-render-sql`).
 - **`lib/exp/db/branch.aln`** (`Pure (--caps none)`)
   - O(1) zero-copy copy-on-write branches over `DbSnap` (`branch-fork`), LSN / timestamp time travel (`branch-as-of`), structural `branch-diff`, and 3-way `branch-merge` with explicit conflicts.
 - **`lib/exp/db/acr_dist_aql.aln`** (`!actors !io`)
   - Distributed AQL cluster: range-partitioned shard actors, one-hop point reads / writes, range scatter-gather, aggregate pushdown, exact vector and global BM25 top-k, co-located and broadcast joins.
   - Cahill cross-shard SSI over pinned snapshots, plus online split / merge and telemetry-driven rebalance.
 - **`lib/exp/db/graph.aln`** (`Pure (--caps none)`)
-  - Unified AlienGraph entity-link store: `GraphObj`, `GraphEdge`, dual `by-id2` HAMT + packed B+Tree `by-time` indexes, O(1) `edge_count`, bidirectional inverses, versioned tombstones, refill-fence predicate, 2-hop neighbor traversal, and AlienGraph SQL rendering.
+  - Unified AlienGraph entity-link store: `GraphObj`, `GraphEdge`, dual `by-id2` HAMT + packed B+Tree `by-time` indexes, O(1) `edge_count`, bidirectional inverses, versioned tombstones, refill-fence predicate, and 2-hop neighbor traversal.
+- **`lib/exp/db/graph_sql.aln`** (`Pure (--caps none)`)
+  - Opt-in AlienGraph SQL rendering (`graph-render-ddl`, `graph-render-edge-range-sql`) over `sql_render` for external DBA review and export.
 - **`lib/exp/db/storage.aln`** (`!fs !fs-ro !try`)
   - Tier 0 (`DurableMemory`), Tier 1 (`DurableWalBuffered`, persistent open WAL fd), and Tier 2 (`DurableTier2Sync`, persistent `<dir>/LOCK` `flock`, `fdatasync`, `fd-fsync-dir`, `disk-db-exec-batch-checked` group commit, writer fencing via `DiskTxnOut`).
 - **`lib/exp/db/acr_shard.aln`** (`!actors !fs !fs-ro !try`)
@@ -150,14 +153,19 @@ All 47 build under `--strict-types -O2` (**47/47 PASS**). Wave 11 added `pager_m
   - Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner.
 - **`lib/exp/db/pitr.aln`** (`!fs !fs-ro !io !try`)
   - Online MVCC hot backup (`APIT` v1 atomic `.tmp`+`fdatasync`+`rename`), continuous live `DiskDb` `ADBW` WAL archiving (`APWS`/`APIA` v1, CRC32C-authenticated headers & segments).
-  - Exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`) and unified tombstone vacuum across HNSW, FTS, and `DiskDb` WAL epochs.
+  - Exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`) and `DiskDb` WAL epoch vacuum.
+- **`lib/exp/db/pitr_multi.aln`** (`Pure (--caps none)`)
+  - Opt-in multimodal tombstone vacuum (`pitr-vacuum-vector`, `pitr-vacuum-fts`) for HNSW and BM25 indexes.
 - **`lib/exp/db/graph_acr.aln`** (`!actors`)
   - Distributed 2-tier ACR `GraphLeader` / `GraphFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `GraphFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair.
 - **`lib/exp/db/embed_c.aln`** (`Pure (--caps none, --lib)`)
   - Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64.
+- **`lib/exp/db/embed_lite_c.aln`** (`Pure (--caps none, --lib)`)
+  - Featherweight core-only C-ABI `(export-c ...)` profile (PK, B+Tree, `ColSegment`, WAL roundtrip, reactive deltas) with zero multimodal dependencies.
+- **`lib/exp/db/embed_lite_wasm.aln`** (`Pure (--caps none, --lib)`)
+  - Featherweight core-only `wasm32` AQL library (`DbSnap`, B+Tree, `ColSegment`, packed `alndb_put_batch`, reactive views) with zero vector/FTS bloat (`115.4 KiB` gzip).
 - **`lib/exp/db/embed_wasm.aln`** (`Pure (--caps none, --lib)`)
-  - AlienQL (AQL) `wasm32` / ARM64 edge library (`alndb-wasm-*` exports): deterministic datasets over `exp.db.store` (`DbSnap`), ordered B+Tree secondary index and `ColSegment` scans.
-  - Includes HNSW / flat recall, BM25 and incremental reactive views, with zero SQL parser (`230 KB` gzip `wasm32` vs `360 KB` `sql.js`).
+  - Full multimodal AlienQL (AQL) `wasm32` / ARM64 edge library (`alndb-wasm-*` exports): `exp.db.store` (`DbSnap`), ordered B+Tree secondary index, `ColSegment`, HNSW / flat recall, BM25, and incremental reactive views.
 - **`lib/exp/db/acr_alnr_srv.aln`** (`!actors !fs !fs-ro !io !try`)
   - Native typed binary `ALNR` v1 RPC server: persistent loopback TCP sessions, 13-byte `ALDB` frame header with a 1 MiB body cap, and an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners.
   - One `DiskDb` owner actor drains its mailbox into WAL group commits (`fdatasync` per group, or OS append before ack plus periodic `fdatasync` in async mode) across 12 opcodes (`PING`, `GET`, `PUT`, `DEL`, `RANGE`, AQL `SUM >=`, `TRANSFER`, `BATCH`, `CHECKPOINT`, sync mode, `STATS`, and the Wave 11 `PIPELINE`).
@@ -536,7 +544,7 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
 - **Windows**: `aq/aql-win-row-number`, `aq/aql-win-rank`, `aq/aql-win-dense-rank`, `aq/aql-win-running-sum` (overflow-checked), `aq/aql-win-moving-avg` and `aq/aql-win-lag-lead` over sorted partitions.
 - **Joins**: `aq/aql-hash-join` (O(N+M)) and `aq/aql-sort-merge-join`, `INNER` / `LEFT`, multi-key, with `-0.0 == +0.0` and NULL / `NaN` keys never matching; both return the same multiset.
 - **Plans & materialized views**: `aq/aql-run` evaluates an `AqlPlan` tree (scan, ranges, filter, project, order, limit, distinct, hash / merge join, group); `aq/aql-matview-create` / `-refresh` / `-query` / `-drop` keep precomputed results with advisory `aq/aql-matview-stale-p`.
-- **Multimodal**: `aq/aql-vec-knn`, filtered `aq/aql-vec-knn-where` (adaptive HNSW), exact `aq/aql-vec-exact`, `aq/aql-fts` (BM25), `aq/aql-rrf` / `aq/aql-hybrid` (Reciprocal Rank Fusion), `aq/aql-jsonb-contains` / `aq/aql-jsonb-path-eq`, and `aq/aql-graph-1hop` / `-2hop` / `-bfs`.
+- **Multimodal (`exp.db.aql_multi`)**: `am/aql-vec-knn`, filtered `am/aql-vec-knn-where` (adaptive HNSW), exact `am/aql-vec-exact`, `am/aql-fts` (BM25), `aq/aql-rrf` / `am/aql-hybrid` (Reciprocal Rank Fusion), `am/aql-jsonb-contains` / `am/aql-jsonb-path-eq`, and `am/aql-graph-1hop` / `-2hop` / `-bfs`.
 - Verified by `tests/db/aql_engine_w10_test.aln` (`--strict-types -O2`).
 
 ### Distributed AQL (`exp.db.acr_dist_aql`)
@@ -552,8 +560,8 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
 ### Cost-Based Optimizer (`exp.db.aql_opt`, Wave 11)
 - **Statistics**: `ao/aql-analyze` gathers the row count and, per column, distinct non-null values, nulls, extrema and at most sixteen equi-depth buckets. `ao/aql-opt-catalog` binds statistics to one exact immutable `DbSnap`, so indexes and estimates cannot drift; `ao/aql-opt-add-composite` builds a composite index from the catalog's own rows.
 - **Planning**: `ao/aql-opt-plan` takes relations with local predicates, join edges and a projection, picks access paths (PK, secondary, composite or scan) and an inner-join order by estimated cost (relative page and tuple work, not time), and `ao/aql-opt-execute` runs the plan through `exp.db.aql`. Results are unordered bags unless the caller orders them.
-- **Explain and render**: `ao/aql-explain` returns the plan tree (node, estimated rows, cost, index, children) without executing it; `ao/aql-opt-render-sql` delegates parameterized SQL generation to `sql_render` and never executes SQL.
-- **Multimodal**: `ao/aql-opt-vector` builds a verified bitmap for narrow filters and uses adaptive HNSW traversal for broad ones; `ao/aql-opt-fts` uses the BM25 inverted index.
+- **Explain and render**: `ao/aql-explain` returns the plan tree (node, estimated rows, cost, index, children) without executing it; opt-in `am/aql-opt-render-sql` (`exp.db.aql_multi`) delegates parameterized SQL generation to `sql_render` and never executes SQL.
+- **Multimodal (`exp.db.aql_multi`)**: `am/aql-opt-vector` builds a verified bitmap for narrow filters and uses adaptive HNSW traversal for broad ones; `am/aql-opt-fts` uses the BM25 inverted index.
 - Plan equivalence is modeled in Lean section 27; benchmarked in [section 11](#w11-5-optimizer-branching--live-streams).
 
 ### O(1) Copy-on-Write Branching & Time Travel (`exp.db.branch`, Wave 11)
@@ -572,7 +580,7 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
 ### 1M Vectors & Zero-Clang AArch64 AOT (`exp.db.vector_1m`)
 - **1M vectors (`vector_1m`, `vector_1m_io`) and adaptive filtered HNSW (`vector`)**:
   - `CompactSq8` / `CompactSq2` / `CompactBq1` IVF indexes hold 1,000,000 x 128-d vectors in **133.5 / 42.0 / 26.7 MiB** of index RAM (peak RSS `209-263 MiB` with exact `f32` disk rerank).
-  - `hnsw-search-filtered-adaptive` picks an exact SIMD pre-filter scan (selectivity `<= 2%`), an ACORN-style 2-hop expansion (`2%-30%`) or an inline-bitmap beam (`> 30%`); `aq/aql-vec-knn-where` uses it for predicate-filtered k-NN.
+  - `hnsw-search-filtered-adaptive` picks an exact SIMD pre-filter scan (selectivity `<= 2%`), an ACORN-style 2-hop expansion (`2%-30%`) or an inline-bitmap beam (`> 30%`); `am/aql-vec-knn-where` (`exp.db.aql_multi`) uses it for predicate-filtered k-NN.
 - **Pager write batches**: `pg/pager-put-batch` applies a batch in ascending key order (stable LSD radix sort in `pager_wb`, the last put of a repeated key wins) and merges each run of keys that falls into one cached leaf in one pass, while every key is still WAL-logged as its own record.
 - **Zero-clang AArch64 AOT**:
   - `tests/db/w9_strict_aot_test.aln` (store, `sql_render` `CHECK`, `aql` + `cidx`, `fts`, `jsonb`, `vector` and a 5,000-key file-backed pager with reopen) passes 7/7 sections under `--strict-types -O2` on x86-64.
