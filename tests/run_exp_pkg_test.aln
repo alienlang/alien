@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery] ...
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|heat_transfer|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|heat_transfer|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery] ...
 ;;;   echem_battery Pure kinetics and CV, equivalent circuit fits, and single-particle cell simulation.
 ;;;   plasma_mhd Pure Boris/Vay, 1D HLLD and kinetic dispersion; AIR-L, SHA-256 parity and 51,200 hostile trials.
 ;;;   sph_xpbd Pure SPH kernels and particle grids, WCSPH and PBF, XPBD material and contact oracles.
@@ -3590,6 +3590,46 @@
       (transcript-parity repo alien tmp "exp_hydro_pipe_review" "tests/exp_hydro_pipe_review_test.aln")
       (hydro-edges repo alien tmp))))
 
+;; Enforce process RSS, time and heap ceilings on the same binary in both allocation modes.
+(def- heat-edges ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "heat-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (marker "HEAT_EDGE_OK trials=51200 finite_ok=8000 rejected=43200 raises=0 nonfinite_ok=0")
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c"
+                            "ulimit -v 1048576; \"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 8388608 268435456 (if measure 65536 0) 30))
+         (built (run-marker-check repo "heat transfer strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/exp_heat_transfer_edge_test.aln" "--bin" bin) nil nil tally)))
+    (if measure nil (print "[SKIP] heat-transfer edge RSS: GNU time or sh not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "heat transfer 51,200 validation trials -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "heat transfer 51,200 validation trials GC64K" "main" marker bounds))
+      built)))
+
+;; Compile strict thermal modules, verify AIR-L and compare raw numerical transcripts across modes.
+(def- run-heat-transfer ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((mods (list "heat_cond" "heat_rad" "heat_exch")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (file "tests/exp_heat_transfer_test.aln") (args (list "--strict-types" "--caps" "none"))
+         (review "tests/exp_heat_transfer_review_test.aln")
+         (review-ok "HEAT_REVIEW_OK aligned=t perpendicular=t steady=t transient=t flux=t reciprocity=t")
+         (tested (->> tally
+                   (run-catalog-count repo)
+                   (run-pdf-compiles repo alien tmp mods)
+                   (run-reject-check repo alien tmp "heat-private-limits.aln" "heat limits raw constructor stays private"
+                     "(import exp.heat_cond :as h)\n(def main () (h/make-heatlimits 64 8 4))\n" "not exported")
+                   (run-reject-check repo alien tmp "heat-private-boundary.aln" "heat boundary raw constructor stays private"
+                     "(import exp.heat_cond :as h)\n(def main () (h/make-heatboundary 300.0 0.0 0.0 1.0))\n" "not exported")))
+         (air (if (sh/exec-p ir) (verify-exp-air-modules repo alien tmp ir mods tested)
+                (progn (print "[SKIP] heat transfer AIR-L: alien-ir-verify not found") tested))))
+    (->> air
+      (run-modes repo alien "heat transfer analytical oracles" file args "ALL_TESTS_PASSED" (list 'o2))
+      (transcript-parity repo alien tmp "exp_heat_transfer" file)
+      (run-modes repo alien "heat transfer cancellation and scaling regressions" review args review-ok (all-modes))
+      (run-pure-a64-marker repo alien tmp "exp_heat_transfer_review" review review-ok)
+      (heat-edges repo alien tmp))))
+
 ;; Runs the OT numerical and hostile corpora, pinning the same raw result digest on both architectures.
 (def- run-ot ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let ((marker "OT_SHA256=9a957fbb23ead778a662f43c976a2f4b2acd0022924bbde7b1f6a77ff8dfce1e")
@@ -6647,7 +6687,8 @@
          (t57d (if (or all-p (equal section "md_thermo")) (run-md-thermo repo-dir alien tmp-dir t57nb) t57nb))
          (tchem (if (or all-p (equal section "chem_kinetics")) (run-chem-kinetics repo-dir alien tmp-dir t57d) t57d))
          (t57hydro (if (or all-p (equal section "hydro_pipe")) (run-hydro-pipe repo-dir alien tmp-dir tchem) tchem))
-         (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57hydro) t57hydro))
+         (t57heat (if (or all-p (equal section "heat_transfer")) (run-heat-transfer repo-dir alien tmp-dir t57hydro) t57hydro))
+         (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57heat) t57heat))
          (t57sdp (if (or all-p (equal section "sdp")) (run-sdp repo-dir alien tmp-dir t57cone) t57cone))
          (tnth (if (or all-p (equal section "ntheory")) (run-ntheory repo-dir alien tmp-dir t57sdp) t57sdp))
          (colors (if (or all-p (equal section "color_cie")) (run-color-cie repo-dir alien tmp-dir tnth) tnth))
@@ -7039,7 +7080,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "plasma_mhd" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "heat_transfer" "plasma_mhd" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -7122,8 +7163,8 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|plasma_mhd|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery] ...")
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|plasma_mhd|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|heat_transfer|plasma_mhd|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|heat_transfer|plasma_mhd|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
