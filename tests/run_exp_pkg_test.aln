@@ -5613,6 +5613,41 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "manifold edge GC64K" "main" mark bounds))
       built)))
 
+;; Emit and verify AIR-L for each module under the same strict pure flags as the native suite.
+(def- run-ntheory-air ((repo-dir str) (alien str) (tmp-dir str) (ir str) (mods (list str)) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+  (if (null mods) tally
+    (let* ((m (car mods)) (out (sh/path-join tmp-dir (cat m ".air")))
+           (t1 (run-marker-check repo-dir (cat m " emits strict pure AIR-L")
+                (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
+                  "--file" (cat "lib/exp/" m ".aln") "--emit-air-l" "--out" out) nil nil tally)))
+      (run-ntheory-air repo-dir alien tmp-dir ir (cdr mods)
+        (run-marker-check repo-dir (cat m " AIR-L verifier") (list ir "--air-file" out) nil "IR-VERIFY PASS" t1)))))
+
+;; Require exact transcript hashes, cap hostile-input memory, and keep the raw policy constructor private.
+(def- run-ntheory ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods '("ntheory_prime" "ntheory_factor" "ntheory_mod"))
+         (ir (sh/path-join repo-dir "build/alien-ir-verify"))
+         (timer (sh/find-gnu-time)) (bin (sh/path-join tmp-dir "ntheory-edge"))
+         (cmd (if timer (list timer "-q" "-f" "VMHWM_KB=%M" "--" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (lim (vec 8388608 134217728 (if timer 32768 0) 30))
+         (mark "NTHEORY_EDGE_OK trials=56000 accepted=8000 rejected=48000 raises=0")
+         (t1 (->> tally
+               (run-catalog-count repo-dir)
+               (run-pdf-compiles repo-dir alien tmp-dir mods)
+               (run-reject-check repo-dir alien tmp-dir "ntheory-private.aln" "ntheory hides its raw policy constructor"
+                 "(import exp.ntheory_prime :as p)\n(def main () (p/make-ntheorylimits 8 8 8))\n" "not exported")
+               (transcript-parity repo-dir alien tmp-dir "ntheory-oracles" "tests/exp_ntheory_test.aln")
+               (transcript-parity repo-dir alien tmp-dir "ntheory-edge" "tests/exp_ntheory_edge_test.aln")))
+         (t2 (if (sh/exec-p ir) (run-ntheory-air repo-dir alien tmp-dir ir mods t1)
+               (progn (print "[SKIP] ntheory AIR-L verifier: build/alien-ir-verify not found") t1))))
+    (if timer nil (print "[SKIP] ntheory edge RSS: GNU time not found"))
+    (if (transcript-build repo-dir alien (list "-O2") "tests/exp_ntheory_edge_test.aln" bin)
+      (->> t2
+        (run-peak-live-case cmd "ntheory 56,000 edge trials -O2" "main" mark lim)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "ntheory 56,000 edge trials GC64K" "main" mark lim))
+      (progn (print "[FAIL] ntheory edge strict build") (cons (car t2) (fx+ (cdr t2) 1))))))
+
 ;; Checks the strict modules, a cross-target oracle transcript, and the two bounded validation runs.
 (def- run-sig-stats ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "sig-stats-edge")) (timer (sh/find-gnu-time))
@@ -5855,7 +5890,8 @@
          (t57d (if (or all-p (equal section "nbody")) (run-nbody repo-dir alien tmp-dir t57ddg) t57ddg))
          (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57d) t57d))
          (t57sdp (if (or all-p (equal section "sdp")) (run-sdp repo-dir alien tmp-dir t57cone) t57cone))
-         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57sdp) t57sdp))
+         (tnth (if (or all-p (equal section "ntheory")) (run-ntheory repo-dir alien tmp-dir t57sdp) t57sdp))
+         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir tnth) tnth))
          (t58dist (if (or all-p (equal section "dist_copula")) (run-dist-copula repo-dir alien tmp-dir t58) t58))
          (t58econ (if (or all-p (equal section "econ")) (run-econ repo-dir alien tmp-dir t58dist) t58dist))
          (geo2 (if (or all-p (equal section "geodesy")) (run-geodesy repo-dir alien tmp-dir t58econ) t58econ))
@@ -6233,12 +6269,12 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "physics3d" "robo" "timeseries"
 
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
         "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
 
@@ -6312,7 +6348,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|sdp|quad_nd|bvp_colloc|hull3d|manifold] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|sdp|quad_nd|bvp_colloc|hull3d|manifold|ntheory] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
