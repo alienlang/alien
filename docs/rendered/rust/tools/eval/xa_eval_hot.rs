@@ -1493,6 +1493,16 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         xae_eval_trait_check_form(args, lenv, genv)
     } else if __xar_case_k == sym("__xae_b_ref_all") {
         xae_t12e_eval_ref_all_d(args, lenv, genv, d)
+    } else if __xar_case_k == sym("__xae_b_nt_ok_p") {
+        xae_t21a_eval_nt_ok_p(args, lenv, genv, d)
+    } else if __xar_case_k == sym("newtype") {
+        if (al_truthy(&(xae_lenv_find(hd, lenv))) || xae_genv_bindings(genv).contains_key(hd)) {
+            xae_eval_call_slow(hd, args, lenv, genv, d)
+        } else if (pairp(args) && pairp(tail(args))) {
+            xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
+        } else {
+            xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
+        }
     } else if __xar_case_k == sym("match") {
         xae_eval_match_d(args, lenv, genv, d)
     } else if __xar_case_k == sym("recv-match") {
@@ -1805,30 +1815,33 @@ pub fn xae_thread_bad_head_p(hn: Val) -> Val {
                                                                                                                             (
                                                                                                                                 (hn == "data") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "module") ||
+                                                                                                                                    (hn == "newtype") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "trait") ||
+                                                                                                                                        (hn == "module") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "impl") ||
+                                                                                                                                            (hn == "trait") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "pack-dyn") ||
+                                                                                                                                                (hn == "impl") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "import") ||
+                                                                                                                                                    (hn == "pack-dyn") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "export") ||
+                                                                                                                                                        (hn == "import") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "setq") ||
+                                                                                                                                                            (hn == "export") ||
                                                                                                                                                             (
-                                                                                                                                                                (hn == "defvar") ||
+                                                                                                                                                                (hn == "setq") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (hn == "while") ||
+                                                                                                                                                                    (hn == "defvar") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (hn == "with-arena") ||
+                                                                                                                                                                        (hn == "while") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (hn == "catch-return") ||
+                                                                                                                                                                            (hn == "with-arena") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (hn == "return-val") ||
-                                                                                                                                                                                ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                                                (hn == "catch-return") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                    (hn == "return-val") ||
+                                                                                                                                                                                    ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                                                )
                                                                                                                                                                             )
                                                                                                                                                                         )
                                                                                                                                                                     )

@@ -760,7 +760,7 @@
       ((xar-impl-form-p f) (xar-t15-walk-impl f st))
       ((or (xar-str-eq2 h "struct" "defstruct") (xar-str-eq2 h "data" "deftype") (equal h "type"))
        (xar-t15-walk-type-decl f))
-      ((or (xar-trait-form-p f) (equal h "export") (equal h "defmacro") (xar-str-eq2 h "defextern" "defvar")) f)
+      ((or (xar-trait-form-p f) (equal h "export") (equal h "newtype") (equal h "defmacro") (xar-str-eq2 h "defextern" "defvar")) f)
       (t (bind (e _ty) (xar-t15-expr f nil st) e)))))
 ;; Thread source-order imports while retaining declaration and docblock positions.
 (def- xar-t15-walk-forms (forms st acc)

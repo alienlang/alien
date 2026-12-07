@@ -659,6 +659,11 @@
 (def- kload! ((sess rt/RtSession) (label str) (ast any)) -> i64 (!io !fs !net !try)
   (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label (lw/ln-kernel-verified ast)) nil))))
 
+;; Loads the 16-bit LayerNorm forward that serves dt at width d (lw/ln-warp-fwd-ast-for: CR10 for d % 4 = 0,
+;; CR9 otherwise).
+(def- k16! ((gpu rt/RtSession) (dt sym) (d i64) (biased bool)) -> i64 (!io !fs !net !try)
+  (kload! gpu (cat (str dt) (if biased " bias " " ") (str d)) (lw/ln-warp-fwd-ast-for biased dt d)))
+
 ;; Formats an f64 launch scalar bit-exactly.
 (def- f64-tok ((v f64)) -> str
   (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 v))))
@@ -700,12 +705,12 @@
 
 ;; One problem: the 16-bit kernel against the CR6 f32 kernel on the widened inputs, rounded to dt (equal except
 ;; where the f64 statistics differ in their last bit and the f32 result sits on a 16-bit rounding tie).
-(def- ln-case! ((gpu rt/RtSession) (k16 i64) (k32 i64) (dt sym) (n i64) (d i64) (biased bool) (bad i64)) -> bool
+(def- ln-case! ((gpu rt/RtSession) (k32 i64) (dt sym) (n i64) (d i64) (biased bool) (bad i64)) -> bool
   (!io !fs !fs-ro !net !try)
   (let* ((hx (up! gpu dt (rnd-bad (fx+ d 51) (fx* n d) 3.0 (if (fx> bad 0) (fx+ d 3) -1) bad))) (hw (up! gpu dt (rnd 52 d 1.5 nil))) (hb (up! gpu dt (rnd 53 d 0.5 nil)))
          (xf (down! gpu dt hx)) (wf (down! gpu dt hw)) (bf (down! gpu dt hb))
          (gx (up! gpu 'f32 xf)) (gw (up! gpu 'f32 wf)) (gb (up! gpu 'f32 bf))
-         (y16 (ln-run! gpu k16 dt n d 1.0e-5 biased (if biased (list hx hw hb) (list hx hw))))
+         (y16 (ln-run! gpu (k16! gpu dt d biased) dt n d 1.0e-5 biased (if biased (list hx hw hb) (list hx hw))))
          (y32 (ln-run! gpu k32 'f32 n d 1.0e-5 biased (if biased (list gx gw gb) (list gx gw))))
          (h32 (up! gpu dt y32)) (want (down! gpu dt h32))
          (dd (ulp-diff y16 want 0 0 0.0))
@@ -720,12 +725,10 @@
 
 ;; The LayerNorm gate: verified 16-bit kernels on bf16 and f16, narrow (8-lane) and wide (32-lane) rows.
 (def- ln-suite! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((kb (kload! gpu "bf16" (lw/ln-warp-fwd-ast-dt nil 'bf16))) (kbb (kload! gpu "bf16 bias" (lw/ln-warp-fwd-ast-dt t 'bf16)))
-         (kh (kload! gpu "f16" (lw/ln-warp-fwd-ast-dt nil 'f16))) (khb (kload! gpu "f16 bias" (lw/ln-warp-fwd-ast-dt t 'f16)))
-         (kf (kload! gpu "f32" (lw/ln-warp-fwd-ast nil))) (kfb (kload! gpu "f32 bias" (lw/ln-warp-fwd-ast t))))
-    (and (ln-case! gpu kbb kfb 'bf16 300 64 t 0) (ln-case! gpu kb kf 'bf16 1000 256 nil 0) (ln-case! gpu kbb kfb 'bf16 37 130 t 0)
-         (ln-case! gpu kb kf 'bf16 5 4098 nil 0) (ln-case! gpu khb kfb 'f16 513 128 t 0) (ln-case! gpu kh kf 'f16 64 1026 nil 0)
-         (ln-case! gpu kbb kfb 'bf16 16384 64 t 0) (ln-case! gpu kbb kfb 'bf16 40 64 t 1) (ln-case! gpu kh kf 'f16 40 300 nil 2))))
+  (let* ((kf (kload! gpu "f32" (lw/ln-warp-fwd-ast nil))) (kfb (kload! gpu "f32 bias" (lw/ln-warp-fwd-ast t))))
+    (and (ln-case! gpu kfb 'bf16 300 64 t 0) (ln-case! gpu kf 'bf16 1000 256 nil 0) (ln-case! gpu kfb 'bf16 37 130 t 0)
+         (ln-case! gpu kf 'bf16 5 4098 nil 0) (ln-case! gpu kfb 'f16 513 128 t 0) (ln-case! gpu kf 'f16 64 1026 nil 0)
+         (ln-case! gpu kfb 'bf16 16384 64 t 0) (ln-case! gpu kfb 'bf16 40 64 t 1) (ln-case! gpu kf 'f16 40 300 nil 2))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2e: an end-to-end bf16 RecSys step captured as one CUDA Graph

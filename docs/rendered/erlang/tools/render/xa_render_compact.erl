@@ -512,12 +512,15 @@ xar_compact_top_form_ctx_b(F, TopBound, Stbl, ModCtx) ->
                                                 (is_atom(al_car(al_cdr(F))) orelse
                                                     (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
                                                 true -> F;
-                                                false -> case al_truthy(xar_str_eq2(Hn, "export", "import")) of
+                                                false -> case al_truthy(xar_t21a_newtype_form_p(F)) of
                                                     true -> F;
-                                                    false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                                        true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
-                                                        [module | al_cons(al_car(al_cdr(F)), xar_compact_forms_ctx_loop(al_cdr(al_cdr(F)), TopBound, Stbl, xar_mod_ctx_empty(Mpfx), nil))];
-                                                        false -> xar_compact_expr_ctx(F, TopBound, Stbl, ModCtx)
+                                                    false -> case al_truthy(xar_str_eq2(Hn, "export", "import")) of
+                                                        true -> F;
+                                                        false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                            true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
+                                                            [module | al_cons(al_car(al_cdr(F)), xar_compact_forms_ctx_loop(al_cdr(al_cdr(F)), TopBound, Stbl, xar_mod_ctx_empty(Mpfx), nil))];
+                                                            false -> xar_compact_expr_ctx(F, TopBound, Stbl, ModCtx)
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1249,34 +1252,37 @@ xar_cs_collect_topfns_loop(Forms, Acc) ->
                                         A2 = xar_cs_add_struct_fields(Sn, Fnames, A1),
                                         xar_cs_collect_topfns_loop(Rem, A2)
                                 end;
-                                false -> case ((al_car(F) =:= data) andalso al_pairp(al_cdr(F))) of
-                                    true -> {values, _Dsym, Draw, _Tps_2} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                    case (al_len(Draw) =:= 0) of
-                                        true -> xar_cs_collect_topfns_loop(Rem, Acc);
-                                        false ->
-                                            Dn = string:lowercase(Draw),
-                                            _Th1 = true,
-                                            _Th2 = al_put(Acc, (Dn ++ "-p"), _Th1),
-                                            _Th3 = xar_cs_add_data_variants(al_cdr(al_cdr(F)), _Th2),
-                                            xar_cs_collect_topfns_loop(Rem, _Th3)
-                                    end;
-                                    false -> case ((al_car(F) =:= import) andalso al_pairp(al_cdr(F))) of
-                                        true -> {values, HasAl, _Alias, HasOn, Onlys} = xar_parse_import_opts(al_cdr(al_cdr(F)), nil, nil, nil, nil),
-                                        A1_1 = case ((not al_truthy(HasAl)) andalso al_truthy(HasOn) andalso (is_list(Onlys) andalso Onlys =/= [])) of
-                                            true -> xar_cs_add_sym_list(Onlys, Acc);
-                                            false -> Acc
-                                        end,
-                                        xar_cs_collect_topfns_loop(Rem, A1_1);
-                                        false -> case ((al_car(F) =:= module) andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
-                                            true -> xar_cs_collect_topfns_loop(Rem, xar_cs_collect_topfns_loop(al_cdr(al_cdr(F)), Acc));
-                                            false -> case al_truthy(xar_trait_form_p(F)) of
-                                                true -> xar_cs_collect_topfns_loop(Rem, xar_cs_add_trait_methods(xar_trait_methods(F), Acc));
-                                                false -> case al_truthy(xar_impl_form_p(F)) of
-                                                    true -> xar_cs_collect_topfns_loop(
-                                                        Rem,
-                                                        xar_cs_collect_topfns_loop(xar_impl_members(F), xar_cs_add_impl_members(xar_impl_members(F), Acc))
-                                                    );
-                                                    false -> xar_cs_collect_topfns_loop(Rem, Acc)
+                                false -> case al_truthy(xar_t21a_newtype_form_p(F)) of
+                                    true -> xar_cs_collect_topfns_loop(Rem, xar_t21a_compact_add_topfns(F, Acc));
+                                    false -> case ((al_car(F) =:= data) andalso al_pairp(al_cdr(F))) of
+                                        true -> {values, _Dsym, Draw, _Tps_2} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                        case (al_len(Draw) =:= 0) of
+                                            true -> xar_cs_collect_topfns_loop(Rem, Acc);
+                                            false ->
+                                                Dn = string:lowercase(Draw),
+                                                _Th1 = true,
+                                                _Th2 = al_put(Acc, (Dn ++ "-p"), _Th1),
+                                                _Th3 = xar_cs_add_data_variants(al_cdr(al_cdr(F)), _Th2),
+                                                xar_cs_collect_topfns_loop(Rem, _Th3)
+                                        end;
+                                        false -> case ((al_car(F) =:= import) andalso al_pairp(al_cdr(F))) of
+                                            true -> {values, HasAl, _Alias, HasOn, Onlys} = xar_parse_import_opts(al_cdr(al_cdr(F)), nil, nil, nil, nil),
+                                            A1_1 = case ((not al_truthy(HasAl)) andalso al_truthy(HasOn) andalso (is_list(Onlys) andalso Onlys =/= [])) of
+                                                true -> xar_cs_add_sym_list(Onlys, Acc);
+                                                false -> Acc
+                                            end,
+                                            xar_cs_collect_topfns_loop(Rem, A1_1);
+                                            false -> case ((al_car(F) =:= module) andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                                                true -> xar_cs_collect_topfns_loop(Rem, xar_cs_collect_topfns_loop(al_cdr(al_cdr(F)), Acc));
+                                                false -> case al_truthy(xar_trait_form_p(F)) of
+                                                    true -> xar_cs_collect_topfns_loop(Rem, xar_cs_add_trait_methods(xar_trait_methods(F), Acc));
+                                                    false -> case al_truthy(xar_impl_form_p(F)) of
+                                                        true -> xar_cs_collect_topfns_loop(
+                                                            Rem,
+                                                            xar_cs_collect_topfns_loop(xar_impl_members(F), xar_cs_add_impl_members(xar_impl_members(F), Acc))
+                                                        );
+                                                        false -> xar_cs_collect_topfns_loop(Rem, Acc)
+                                                    end
                                                 end
                                             end
                                         end

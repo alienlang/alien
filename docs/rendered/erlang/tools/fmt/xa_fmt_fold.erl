@@ -920,25 +920,33 @@ xaf_collect_scope_defs(Items, Topdefs, Mcnts) ->
                                         false -> xaf_add_struct_form_defs(Sn, HdrNd, al_cdr(al_cdr(Xs)), Topdefs)
                                     end,
                                     xaf_collect_scope_defs(al_cdr(Items), T2, Mcnts);
-                                    false -> case ((Hn =:= "data") andalso al_pairp(al_cdr(Xs))) of
-                                        true -> Dn = xaf_type_hdr_name(xaf_item_node(al_car(al_cdr(Xs)))),
-                                        T1 = case (Dn =:= nil orelse Dn =:= []) of
+                                    false -> case ((Hn =:= "newtype") andalso al_pairp(al_cdr(Xs))) of
+                                        true -> Sn_1 = xaf_type_hdr_name(xaf_item_node(al_car(al_cdr(Xs)))),
+                                        T2_1 = case (Sn_1 =:= nil orelse Sn_1 =:= []) of
                                             true -> Topdefs;
-                                            false -> al_put(al_put(Topdefs, Dn, true), (Dn ++ "-p"), true)
+                                            false -> xaf_t21a_add_newtype_defs(Sn_1, al_cdr(al_cdr(Xs)), Topdefs)
                                         end,
-                                        T2_1 = xaf_add_data_topdefs(al_cdr(al_cdr(Xs)), T1),
                                         xaf_collect_scope_defs(al_cdr(Items), T2_1, Mcnts);
-                                        false -> case ((Hn =:= "type") andalso al_pairp(al_cdr(Xs))) of
-                                            true -> Tn = xaf_type_hdr_name(xaf_item_node(al_car(al_cdr(Xs)))),
-                                            xaf_collect_scope_defs(
-                                                al_cdr(Items),
-                                                case (Tn =:= nil orelse Tn =:= []) of
-                                                    true -> Topdefs;
-                                                    false -> al_put(Topdefs, Tn, true)
-                                                end,
-                                                Mcnts
-                                            );
-                                            false -> xaf_collect_scope_defs(al_cdr(Items), Topdefs, Mcnts)
+                                        false -> case ((Hn =:= "data") andalso al_pairp(al_cdr(Xs))) of
+                                            true -> Dn = xaf_type_hdr_name(xaf_item_node(al_car(al_cdr(Xs)))),
+                                            T1 = case (Dn =:= nil orelse Dn =:= []) of
+                                                true -> Topdefs;
+                                                false -> al_put(al_put(Topdefs, Dn, true), (Dn ++ "-p"), true)
+                                            end,
+                                            T2_2 = xaf_add_data_topdefs(al_cdr(al_cdr(Xs)), T1),
+                                            xaf_collect_scope_defs(al_cdr(Items), T2_2, Mcnts);
+                                            false -> case ((Hn =:= "type") andalso al_pairp(al_cdr(Xs))) of
+                                                true -> Tn = xaf_type_hdr_name(xaf_item_node(al_car(al_cdr(Xs)))),
+                                                xaf_collect_scope_defs(
+                                                    al_cdr(Items),
+                                                    case (Tn =:= nil orelse Tn =:= []) of
+                                                        true -> Topdefs;
+                                                        false -> al_put(Topdefs, Tn, true)
+                                                    end,
+                                                    Mcnts
+                                                );
+                                                false -> xaf_collect_scope_defs(al_cdr(Items), Topdefs, Mcnts)
+                                            end
                                         end
                                     end
                                 end
@@ -975,7 +983,6 @@ xaf_macros_exports_list() ->
         "and-let*",
         "let-result",
         "let-some",
-        "newtype",
         "do-with"
     ].
 
@@ -4520,6 +4527,14 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                                 false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
                                             end
                                         end
+                                    end;
+                                    110 -> case (Hn =:= "newtype") of
+                                        true ->
+                                            case al_truthy(xaf_decl_shadowed_p(Hn, Bound)) of
+                                                true -> {values, nil, Nd};
+                                                false -> xaf_t21a_xform_newtype(Nd, Items, Bound, Flags)
+                                            end;
+                                        false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
                                     end;
                                     115 -> case (Hn =:= "struct") of
                                         true ->

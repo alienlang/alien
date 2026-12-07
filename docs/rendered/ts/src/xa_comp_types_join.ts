@@ -1740,7 +1740,11 @@ export function xaGtypNthFrontLoop(i: unknown, xs: unknown, acc: unknown): unkno
  * `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol.
  */
 export function xaGtypChkArgPairs(hn: unknown, args: unknown, exps: unknown, state: unknown, dyn: unknown): unknown {
-  const r = xaGtypArgPairsFit(args, exps, dyn, 0n);
+  const r = (
+    al_truthy(xaNtGchkRefinedArgs(args, exps, state, dyn))
+      ? xaGtypArgPairsFit(args, exps, dyn, 0n)
+      : null
+  );
   if ((head(r) < 0n)) {
     return xaGtypStrictPidFix(hn, args, exps, state, tail(r));
   } else {

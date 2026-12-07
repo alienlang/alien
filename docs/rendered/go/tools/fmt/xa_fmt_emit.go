@@ -726,6 +726,8 @@ func xafEmitListNode(src any, nd any, col any) any {
 			} else {
 				return xafEmitListDefault(src, nd, hdS, args, trail, col)
 			}
+		} else if alEq(alVecGetOr(nd, 6, nil), alSym("t21a-newtype")) {
+			return xafT21aEmitNewtype(src, nd, hdS, args, trail, col)
 		} else {
 			return xafEmitListDefault(src, nd, hdS, args, trail, col)
 		}
@@ -1193,6 +1195,7 @@ func xafStreamPrescan(src string, i int64, n int64, decls [][]any, ldefs map[any
 						alEqual(hn, "struct") ||
 						alEqual(hn, "defstruct") ||
 						alEqual(hn, "data") ||
+						alEqual(hn, "newtype") ||
 						alEqual(hn, "trait") ||
 						alEqual(hn, "impl")) {
 						return xafPrescanDecl(src, p, n, decls, ldefs, hasUq)

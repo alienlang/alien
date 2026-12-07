@@ -1831,7 +1831,7 @@ xa_mod_filter_pub_metas(Metas, Privmap, PubSet, PubKeys, SigTypes, Acc) ->
                     _ ->
                         InSig
                 end;
-                false -> case (Mh =:= "__xa_struct_meta") of
+                false -> case al_truthy(xa_str_in(Mh, "__xa_struct_meta", "__xa_newtype_meta")) of
                     true -> case (al_null(xa_sb_has_p(Nm, Privmap)) orelse al_truthy(InSig)) of
                         true -> true;
                         false ->
@@ -2773,7 +2773,7 @@ xa_mod_enforce_loop(Forms, Privmap, Hasauth, Authcounts, ChkTypesP, Acc) ->
                                                     end,
                                                     _Ok_8 = xa_mod_chk_priv_loop_ex([F], Privmap, Own, ChkTypesP),
                                                     xa_mod_enforce_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_3), ChkTypesP, al_cons(F, Acc));
-                                                    false -> case ((Hn =:= "__xa_struct_meta") orelse (Hn =:= "__xa_data_meta")) of
+                                                    false -> case al_truthy(xa_str_in(Hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta")) of
                                                         true -> case (al_truthy(Hasauth) andalso
                                                             al_pairp(al_cdr(F)) andalso
                                                             is_list(al_nth(1, F)) andalso
@@ -3509,13 +3509,16 @@ xa_ta_collect_sd_loop(Forms, Acc) ->
                             end
                         ),
                         xa_ta_collect_sd_loop(al_cdr(Forms), xa_avl_put(al_nth(0, Hinfo), al_nth(1, Hinfo), Acc));
-                        false -> case ((Hn =:= "__xa_struct_meta") orelse (Hn =:= "__xa_data_meta")) of
-                            true -> Nt = case (al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(F))))) andalso is_number(al_nth(4, F))) of
-                                true -> al_nth(4, F);
-                                false -> 0
-                            end,
-                            xa_ta_collect_sd_loop(al_cdr(Forms), xa_avl_put(al_nth(1, F), Nt, Acc));
-                            false -> xa_ta_collect_sd_loop(al_cdr(Forms), Acc)
+                        false -> case al_truthy(xa_nt_meta_form_p(F)) of
+                            true -> xa_ta_collect_sd_loop(al_cdr(Forms), xa_avl_put(al_nth(1, F), al_nth(2, F), Acc));
+                            false -> case ((Hn =:= "__xa_struct_meta") orelse (Hn =:= "__xa_data_meta")) of
+                                true -> Nt = case (al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(F))))) andalso is_number(al_nth(4, F))) of
+                                    true -> al_nth(4, F);
+                                    false -> 0
+                                end,
+                                xa_ta_collect_sd_loop(al_cdr(Forms), xa_avl_put(al_nth(1, F), Nt, Acc));
+                                false -> xa_ta_collect_sd_loop(al_cdr(Forms), Acc)
+                            end
                         end
                     end;
                 false -> xa_ta_collect_sd_loop(al_cdr(Forms), Acc)
@@ -4678,7 +4681,8 @@ xa_ta_rw_top_loop(Forms, Sdmap, Declstbl, Tamap, Tlim, Acc) ->
                             (Hn =:= "__xa_mod_priv_meta") orelse
                             (Hn =:= "__xa_struct_meta") orelse
                             (Hn =:= "__xa_data_meta") orelse
-                            (Hn =:= "__xa_type_meta")) of
+                            (Hn =:= "__xa_type_meta") orelse
+                            (Hn =:= "__xa_newtype_meta")) of
                             true -> xa_ta_rw_top_loop(al_cdr(Forms), Sdmap, Declstbl, Tamap, Tlim, al_cons(F, Acc));
                             false -> case (Hn =:= "__xa_mod_top") of
                                 true -> Ni = xa_ta_rw_expr_eval(al_nth(2, F), nil, Sdmap, Tamap, Tlim, nil),
@@ -4911,7 +4915,10 @@ xa_expand_macros_pre_b(Forms00, Nodelim) ->
         true -> xa_avl_put("__sbx_nodelim", Nodelim, Stbl0);
         false -> Stbl0
     end,
-    Res0 = xa_mac_expand_top_loop(Forms, Stbl, [1 | al_cons(lazy, Forms)], nil),
+    Res0 = begin
+        Rf = xa_nt_rw_forms(Forms, Stbl0),
+        xa_mac_expand_top_loop(Rf, Stbl, [1 | al_cons(lazy, Rf)], nil)
+    end,
     [Res0, Pa, Stbl].
 
 %% Finishes a `xa-expand-macros-pre-b` result: Pass B, the sandbox node-budget check and privacy enforcement.

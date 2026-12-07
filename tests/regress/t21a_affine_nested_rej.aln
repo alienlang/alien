@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; An affine newtype is not allowed as a container element.
+(newtype Buf (!vec i64))
+(def f ((xs (vec Buf))) -> i64 (vec-len xs))
+(def main () (f (vec (make-buf (vec 1)))))

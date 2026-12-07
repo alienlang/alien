@@ -945,6 +945,7 @@ def xat_compiler_modules():
         "xa_be_wasm_isel",
         "xa_comp_mac",
         "xa_comp_mac_struct",
+        "xa_comp_newtype",
         "xa_comp_mac_match",
         "xa_comp_mpat",
         "xa_comp_mac_expand",
@@ -965,6 +966,7 @@ def xat_compiler_modules():
         "xa_comp_types_apply",
         "xa_comp_types_chk",
         "xa_comp_types_strict",
+        "xa_comp_nt_erase",
         "xa_comp_o2",
         "xa_comp_o2_rewrite",
         "xa_comp_o2_fbip",
@@ -2036,7 +2038,13 @@ def xat_thread_bad_head_p(h):
                                                                                                                                 al_equal(h, "catch-return") or
                                                                                                                                 (
                                                                                                                                     al_equal(h, "return-val") or
-                                                                                                                                    (al_equal(h, "values") or (al_equal(h, "future") or (al_equal(h, "map") or al_equal(h, "->>"))))
+                                                                                                                                    (
+                                                                                                                                        al_equal(h, "values") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(h, "future") or
+                                                                                                                                            (al_equal(h, "map") or (al_equal(h, "->>") or al_equal(h, "newtype")))
+                                                                                                                                        )
+                                                                                                                                    )
                                                                                                                                 )
                                                                                                                             )
                                                                                                                         )

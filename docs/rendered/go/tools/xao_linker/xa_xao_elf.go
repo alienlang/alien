@@ -1211,6 +1211,7 @@ func xalScanAtomHead(s string, e int64, n int64, depth int64, hst int64, hkind i
 			)
 		} else if (alEqual(tok, "struct") ||
 			alEqual(tok, "defstruct") ||
+			alEqual(tok, "newtype") ||
 			alEqual(tok, "data") ||
 			alEqual(tok, "type") ||
 			alEqual(tok, "trait") ||

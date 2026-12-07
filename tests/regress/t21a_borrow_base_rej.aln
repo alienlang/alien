@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; &UserId is rejected: the base i64 has no borrowed form (message 15).
+(newtype UserId i64)
+(def- f ((u &UserId)) -> i64 0)
+(def main () 0)

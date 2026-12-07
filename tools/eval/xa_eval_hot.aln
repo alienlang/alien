@@ -916,6 +916,14 @@
     (pack-dyn (xae-t18b-eval-pack-dyn-d args lenv genv d))
     (__xae_b_tcon_chk (xae-eval-trait-check-form args lenv genv))
     (__xae_b_ref_all (xae-t12e-eval-ref-all-d args lenv genv d))
+    (__xae_b_nt_ok_p (xae-t21a-eval-nt-ok-p args lenv genv d))
+    (newtype
+     (cond
+       ((or (xae-lenv-find hd lenv) (has (xae-genv-bindings genv) hd))
+        (xae-eval-call-slow hd args lenv genv d))
+       ((and (pairp args) (pairp (cdr args)))
+        (xae-raise "newtype: a newtype declaration is only allowed at top level or directly inside a module"))
+       (t (xae-eval-nontop-decl-d hd args lenv genv d))))
     (match (xae-eval-match-d args lenv genv d))
     (recv-match (xae-eval-recv-match-d args lenv genv d))
     ((if-some when-some) (xae-t18-eval-some-d (string-downcase (str hd)) args lenv genv d))
@@ -1102,7 +1110,7 @@
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "module")
+      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype") (equal hn "module")
       (equal hn "trait") (equal hn "impl") (equal hn "pack-dyn")
       (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")

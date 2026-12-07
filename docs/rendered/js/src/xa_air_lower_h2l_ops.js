@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 112 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3225,11 +3225,93 @@ function xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st) {
   return tail(xaAirH2lBoxF64To(head(ur), dst, facts, attrs, tail(ur)));
 }
 
+/**
+ * `(kind . entry)` for an `f64-vec-axpy` (allocating or in-place) or `f64-vec-scale` runtime call with a destination
+ * and val operands: kind 'f64-sc1 (the scalar is operand 1, axpy) or 'f64-sc2 (operand 2, scale) and the raw-scalar
+ * runtime entry `xa-air-h2l-emit-f64v-sc` lowers it through, else nil. The box-elision scans treat the scalar
+ * operand as an unboxed f64 consumer and the vector operands as boxed uses.
+ */
+function xaAirH2lF64vScSite(cname, args, dst, valtbl) {
+  const n = xaListLen(args);
+  if (((dst === null) ||
+    (n < 3n) ||
+    (n > 4n) ||
+    (!(al_truthy(xaAirH2lAllValOpsP(tail(args), valtbl)))))) {
+    return null;
+  } else if (((n === 4n) && al_equal(cname, "rt_b_f64_vec_axpy"))) {
+    return cons(sym("f64-sc1"), "rt_b_f64_vec_axpy_u");
+  } else if (((n === 4n) && al_equal(cname, "rt_fbip_f64_vec_axpy"))) {
+    return cons(sym("f64-sc1"), "rt_fbip_f64_vec_axpy_u");
+  } else if (((n === 3n) && al_equal(cname, "rt_b_f64_vec_scale"))) {
+    return cons(sym("f64-sc2"), "rt_b_f64_vec_scale_u");
+  } else {
+    return null;
+  }
+}
+
+/** True when every operand in `ops` has type `val`. */
+function xaAirH2lAllValOpsP(ops, valtbl) {
+  if ((ops === null)) {
+    return true;
+  } else if ((!(al_equal(xaAirVOpType(head(ops), valtbl), "val")))) {
+    return null;
+  } else {
+    return xaAirH2lAllValOpsP(tail(ops), valtbl);
+  }
+}
+
+/** Operand index of the f64 scalar of an `xa-air-h2l-f64v-sc-site` kind. */
+function xaAirH2lF64vScIdx(kind) {
+  if (al_eq(kind, sym("f64-sc1"))) {
+    return 1n;
+  } else {
+    return 2n;
+  }
+}
+
+/** The vector operands (all but the callee symbol and the scalar) of an `xa-air-h2l-f64v-sc-site` call. */
+function xaAirH2lF64vScRest(kind, args) {
+  if (al_eq(kind, sym("f64-sc1"))) {
+    return [nth(2n, args), nth(3n, args)];
+  } else {
+    return [nth(1n, args)];
+  }
+}
+
+/**
+ * Lower an `xa-air-h2l-f64v-sc-site` call through its raw-scalar entry when the scalar is unboxed in `f64-unbox-map`
+ * (its box may be elided) or proven `f64` (its payload is read directly), so neither the caller nor the runtime boxes
+ * or re-checks it; any other scalar keeps the boxed call, whose scalar check raises "expected an f64 value".
+ */
+function xaAirH2lEmitF64vSc(site, ins, dsts, origArgs, args, facts, src, attrs, kmap, st) {
+  const si = xaAirH2lF64vScIdx(head(site));
+  const scOp = nth(si, args);
+  const uv = xaAirH2lLookupUnboxedF64(scOp, st);
+  if (((uv === null) && (!(al_truthy(xaAirH2lArgKindP(si, null, origArgs, args, kmap, "f64")))))) {
+    return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st);
+  } else {
+    const fr = (
+      (uv === null)
+        ? xaAirH2lEmitFresh("f64", "l.load", [[sym("imm-type"), "f64"], scOp, [sym("imm-i"), 3n]], st)
+        : cons(uv, st)
+    );
+    const rv = [sym("var"), head(fr)];
+    const uargs = (
+      (si === 1n)
+        ? [[sym("imm-sym"), tail(site)], rv, nth(2n, args), nth(3n, args)]
+        : [[sym("imm-sym"), tail(site)], nth(1n, args), rv]
+    );
+    return xaAirH2lEmitInst(xaAirMkInst(dsts, "call.rt", uargs, facts, src, attrs), tail(fr));
+  }
+}
+
 /** Specialize runtime container and byte operations before trying the numeric paths. */
 // local
 function xaAirH2lLowerRtAccess(ins, dsts, origArgs, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, ak1, ak2, cname, tvk, tvk0, blop, cpred) {
   if (al_truthy(xaAirH2lF64vRedP(cname, args, dst, valtbl))) {
     return xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st0);
+  } else if ((!(xaAirH2lF64vScSite(cname, args, dst, valtbl) === null))) {
+    return xaAirH2lEmitF64vSc(xaAirH2lF64vScSite(cname, args, dst, valtbl), ins, dsts, origArgs, args, facts, src, attrs, kmap, st0);
   } else if ((al_equal(cname, "rt_b_map_has") &&
     (xaListLen(args) === 3n) &&
     (!(dst === null)) &&

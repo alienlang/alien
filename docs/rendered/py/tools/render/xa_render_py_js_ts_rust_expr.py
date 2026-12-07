@@ -1444,41 +1444,45 @@ def xar_thread_bad_head_p(hn):
                                                                                                 if al_equal(hn, "data")
                                                                                                 else (
                                                                                                     True
-                                                                                                    if al_equal(hn, "module")
+                                                                                                    if al_equal(hn, "newtype")
                                                                                                     else (
                                                                                                         True
-                                                                                                        if al_equal(hn, "import")
+                                                                                                        if al_equal(hn, "module")
                                                                                                         else (
                                                                                                             True
-                                                                                                            if al_equal(hn, "export")
+                                                                                                            if al_equal(hn, "import")
                                                                                                             else (
                                                                                                                 True
-                                                                                                                if al_equal(hn, "setq")
+                                                                                                                if al_equal(hn, "export")
                                                                                                                 else (
                                                                                                                     True
-                                                                                                                    if al_equal(hn, "defvar")
+                                                                                                                    if al_equal(hn, "setq")
                                                                                                                     else (
                                                                                                                         True
-                                                                                                                        if al_equal(hn, "while")
+                                                                                                                        if al_equal(hn, "defvar")
                                                                                                                         else (
                                                                                                                             True
-                                                                                                                            if al_equal(hn, "with-arena")
+                                                                                                                            if al_equal(hn, "while")
                                                                                                                             else (
                                                                                                                                 True
-                                                                                                                                if al_equal(hn, "catch-return")
+                                                                                                                                if al_equal(hn, "with-arena")
                                                                                                                                 else (
                                                                                                                                     True
-                                                                                                                                    if al_equal(hn, "return-val")
+                                                                                                                                    if al_equal(hn, "catch-return")
                                                                                                                                     else (
                                                                                                                                         True
-                                                                                                                                        if al_equal(hn, "values")
+                                                                                                                                        if al_equal(hn, "return-val")
                                                                                                                                         else (
                                                                                                                                             True
-                                                                                                                                            if al_equal(hn, "future")
+                                                                                                                                            if al_equal(hn, "values")
                                                                                                                                             else (
                                                                                                                                                 True
-                                                                                                                                                if al_equal(hn, "map")
-                                                                                                                                                else (True if al_equal(hn, "->>") else xar_t18_binding_p(string_to_symbol(hn)))
+                                                                                                                                                if al_equal(hn, "future")
+                                                                                                                                                else (
+                                                                                                                                                    True
+                                                                                                                                                    if al_equal(hn, "map")
+                                                                                                                                                    else (True if al_equal(hn, "->>") else xar_t18_binding_p(string_to_symbol(hn)))
+                                                                                                                                                )
                                                                                                                                             )
                                                                                                                                         )
                                                                                                                                     )
@@ -1785,6 +1789,8 @@ def xar_render_compound_call(expr, hd, hn: str, args, n: int, env, stbl, lang: s
         return xar_render_compound_expr(expr, env, stbl, lang)
     elif al_truthy(xar_pjtr_m_str_in(hn, "mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close")):
         return xar_pjtr_m_call_list(xar_env_lookup_str(hn, env, lang), args, env, stbl, lang)
+    elif al_truthy(xar_t21a_call_p(hn, env, stbl)):
+        return xar_t21a_pjtr_call(hn, args, env, stbl, lang)
     elif al_truthy(xar_adt_ctor_head_p(hn, env, stbl)):
         adt_key, base_key, vmem, tmod = xar_resolve_adt_var(hn, env, stbl)
         kw = xar_env_kw(env)

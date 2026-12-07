@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 85 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 87 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mty_spec_p/1, xa_mty_marker_spec/1, xa_mty_legacy_inner_p/1, xa_mty_members_loop/3, xa_mty_members/2, xa_mty_nom/1, xa_mty_var_classes/2, xa_mty_nom_classes/2, xa_mty_base_classes/2, xa_mty_classes/2, xa_mty_atoms/4, xa_mty_atoms_of/3, xa_mty_has_any_p/1, xa_mty_pfx_p/2, xa_mty_ty_term/2, xa_mty_sub_p/3, xa_mty_holes_p/3, xa_mty_claim_p/2, xa_mty_exact_loop/2, xa_mty_field_types/2, xa_mty_exact_p/3, xa_mty_vecp_cls_p/1, xa_mty_vec_sym_p/2, xa_mty_nom_may_p/4, xa_mty_str_may_p/4, xa_mty_recs_disjoint_p/3, xa_mty_lacks_req_p/2, xa_mty_sing_clash_p/3, xa_mty_tm_may_p/4, xa_mty_tm_covers_p/5, xa_mty_tms_may_p/4, xa_mty_tms_covers_p/5, xa_mty_ty_info/2, xa_mty_pat_rec_disjoint_p/4, xa_mty_omits_req_p/2, xa_mty_pat_key_clash_p/3, xa_mty_err/2, xa_mty_raw_disp/1, xa_mty_fmt/2, xa_mty_lit_may_p/2, xa_mty_sums_may_p/4, xa_mty_sum_may_p/4, xa_mty_sums_covers_p/4, xa_mty_sum_covers_p/4, xa_mty_sub_ok_p/3, xa_mty_ty_covers_all_p/3, xa_mty_covers_atoms_p/5, xa_mty_rec_fields_ok_p/3, xa_mty_all_listed_p/2, xa_mty_rec_covers_p/5, xa_mty_uncovered/5, xa_mty_any_may_p/4, xa_mty_atom_disp/3, xa_mty_chk_admissible/5, xa_mty_adm_loop/8, xa_mty_rec_members/2, xa_mty_chk_rec_single/3, xa_mty_chk_rec_arm/7, xa_mty_chk_rec_opt_only/3, xa_mty_chk_reach/8, xa_mty_info_missing/2, xa_mty_chk_exhaust/6, xa_mty_arm_loop/8, xa_mty_analyze/4, xa_mty_cx/2, xa_mty_res_idx/5, xa_mty_join_all/3, xa_mty_drop_nil/2, xa_mty_join_raw/3, xa_mty_clip/5, xa_mty_same_adt_p/3, xa_mty_residual/3, xa_mty_chk_adm_at/3, xa_mty_binder_type/4, xa_mty_open_adt/2, xa_mty_no_eff_params_p/1, xa_mty_nils/2, xa_mty_member_field/4, xa_mty_field_cands/7, xa_mty_field_type/5, xa_mty_nonnil/2, xa_mty_sync/4, xa_mty_msrc/5, xa_mty_eval_dflt/5, xa_mty_eval/6]).
+-export([xa_mty_spec_p/1, xa_mty_marker_spec/1, xa_mty_legacy_inner_p/1, xa_mty_members_loop/3, xa_mty_members/2, xa_mty_nom/1, xa_mty_var_classes/2, xa_mty_nom_classes/2, xa_mty_base_classes/2, xa_mty_nt_classes/2, xa_mty_nt_may_p/4, xa_mty_classes/2, xa_mty_atoms/4, xa_mty_atoms_of/3, xa_mty_has_any_p/1, xa_mty_pfx_p/2, xa_mty_ty_term/2, xa_mty_sub_p/3, xa_mty_holes_p/3, xa_mty_claim_p/2, xa_mty_exact_loop/2, xa_mty_field_types/2, xa_mty_exact_p/3, xa_mty_vecp_cls_p/1, xa_mty_vec_sym_p/2, xa_mty_nom_may_p/4, xa_mty_str_may_p/4, xa_mty_recs_disjoint_p/3, xa_mty_lacks_req_p/2, xa_mty_sing_clash_p/3, xa_mty_tm_may_p/4, xa_mty_tm_covers_p/5, xa_mty_tms_may_p/4, xa_mty_tms_covers_p/5, xa_mty_ty_info/2, xa_mty_pat_rec_disjoint_p/4, xa_mty_omits_req_p/2, xa_mty_pat_key_clash_p/3, xa_mty_err/2, xa_mty_raw_disp/1, xa_mty_fmt/2, xa_mty_lit_may_p/2, xa_mty_sums_may_p/4, xa_mty_sum_may_p/4, xa_mty_sums_covers_p/4, xa_mty_sum_covers_p/4, xa_mty_sub_ok_p/3, xa_mty_ty_covers_all_p/3, xa_mty_covers_atoms_p/5, xa_mty_rec_fields_ok_p/3, xa_mty_all_listed_p/2, xa_mty_rec_covers_p/5, xa_mty_uncovered/5, xa_mty_any_may_p/4, xa_mty_atom_disp/3, xa_mty_chk_admissible/5, xa_mty_adm_loop/8, xa_mty_rec_members/2, xa_mty_chk_rec_single/3, xa_mty_chk_rec_arm/7, xa_mty_chk_rec_opt_only/3, xa_mty_chk_reach/8, xa_mty_info_missing/2, xa_mty_chk_exhaust/6, xa_mty_arm_loop/8, xa_mty_analyze/4, xa_mty_cx/2, xa_mty_res_idx/5, xa_mty_join_all/3, xa_mty_drop_nil/2, xa_mty_join_raw/3, xa_mty_clip/5, xa_mty_same_adt_p/3, xa_mty_residual/3, xa_mty_chk_adm_at/3, xa_mty_binder_type/4, xa_mty_open_adt/2, xa_mty_no_eff_params_p/1, xa_mty_nils/2, xa_mty_member_field/4, xa_mty_field_cands/7, xa_mty_field_type/5, xa_mty_nonnil/2, xa_mty_sync/4, xa_mty_msrc/5, xa_mty_eval_dflt/5, xa_mty_eval/6]).
 
 %% Marker spec heads the checker types itself.
 xa_mty_spec_p(Q) ->
@@ -121,37 +121,40 @@ xa_mty_nom_classes(Nm, St0) ->
 
 %% Classes a base-type string occupies.
 xa_mty_base_classes(M, St0) ->
-    case al_truthy(xa_str_in(M, "i64", "fixnum")) of
-        true -> ["FIX"];
-        false -> case al_truthy(xa_str_in(M, "int", "integer")) of
-            true -> ["FIX", "BIG"];
-            false -> case al_truthy(xa_str_in(M, "num", "number")) of
-                true -> ["FIX", "BIG", "F64"];
-                false -> case (M =:= "f64") of
-                    true -> ["F64"];
-                    false -> case (M =:= "str") of
-                        true -> ["STR"];
-                        false -> case (M =:= "sym") of
-                            true -> ["SYM", "T"];
-                            false -> case al_truthy(xa_sym_lit_p(M)) of
-                                true -> [("SYM:" ++ xa_sym_lit_name(M))];
-                                false -> case (M =:= "bool") of
-                                    true -> ["T", "NIL"];
-                                    false -> case (M =:= "nil") of
-                                        true -> ["NIL"];
-                                        false -> case (M =:= "list") of
-                                            true -> ["NIL", "PAIR"];
-                                            false -> case (M =:= "pair") of
-                                                true -> ["PAIR"];
-                                                false -> case al_truthy(xa_str_in(M, "vec", "tuple")) of
-                                                    true -> ["VEC"];
-                                                    false -> case (M =:= "pvec") of
-                                                        true -> ["PVEC"];
-                                                        false -> case (M =:= "map") of
-                                                            true -> ["MAP"];
-                                                            false -> case al_truthy(xa_typ_is_struct_p(M)) of
-                                                                true -> xa_mty_nom_classes(al_sub(M, 7, al_len(M)), St0);
-                                                                false -> [("K:" ++ M)]
+    case al_truthy(xa_nt_code_p(M)) of
+        true -> xa_mty_nt_classes(xa_nt_code_name(M), St0);
+        false -> case al_truthy(xa_str_in(M, "i64", "fixnum")) of
+            true -> ["FIX"];
+            false -> case al_truthy(xa_str_in(M, "int", "integer")) of
+                true -> ["FIX", "BIG"];
+                false -> case al_truthy(xa_str_in(M, "num", "number")) of
+                    true -> ["FIX", "BIG", "F64"];
+                    false -> case (M =:= "f64") of
+                        true -> ["F64"];
+                        false -> case (M =:= "str") of
+                            true -> ["STR"];
+                            false -> case (M =:= "sym") of
+                                true -> ["SYM", "T"];
+                                false -> case al_truthy(xa_sym_lit_p(M)) of
+                                    true -> [("SYM:" ++ xa_sym_lit_name(M))];
+                                    false -> case (M =:= "bool") of
+                                        true -> ["T", "NIL"];
+                                        false -> case (M =:= "nil") of
+                                            true -> ["NIL"];
+                                            false -> case (M =:= "list") of
+                                                true -> ["NIL", "PAIR"];
+                                                false -> case (M =:= "pair") of
+                                                    true -> ["PAIR"];
+                                                    false -> case al_truthy(xa_str_in(M, "vec", "tuple")) of
+                                                        true -> ["VEC"];
+                                                        false -> case (M =:= "pvec") of
+                                                            true -> ["PVEC"];
+                                                            false -> case (M =:= "map") of
+                                                                true -> ["MAP"];
+                                                                false -> case al_truthy(xa_typ_is_struct_p(M)) of
+                                                                    true -> xa_mty_nom_classes(al_sub(M, 7, al_len(M)), St0);
+                                                                    false -> [("K:" ++ M)]
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -168,6 +171,34 @@ xa_mty_base_classes(M, St0) ->
         end
     end.
 
+%% Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+xa_mty_nt_classes(N, St0) ->
+    C = xa_nte_name_code(N, St0),
+    case (C =:= 0) of
+        true -> ["ANY"];
+        false -> case (C =:= 1) of
+            true -> xa_mty_base_classes("i64", St0);
+            false -> case is_list(C) of
+                true -> xa_mty_base_classes(C, St0);
+                false -> ["ANY"]
+            end
+        end
+    end.
+
+%% Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+xa_mty_nt_may_p(N, M, Cls, Cx) ->
+    C = xa_nte_name_code(N, al_nth(1, Cx)),
+    case (C =:= 0) of
+        true -> true;
+        false -> case (C =:= 1) of
+            true -> xa_mty_str_may_p("i64", M, Cls, Cx);
+            false -> case is_list(C) of
+                true -> xa_mty_str_may_p(C, M, Cls, Cx);
+                false -> true
+            end
+        end
+    end.
+
 %% Runtime classes of one member; unknown and parametric members are `"ANY"`.
 xa_mty_classes(M, St0) ->
     case (M =:= nil orelse M =:= []) of
@@ -176,21 +207,24 @@ xa_mty_classes(M, St0) ->
             true -> xa_mty_base_classes(M, St0);
             false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "g")) of
                 true -> Nm = al_nth(1, M),
-                case al_truthy(xa_gtrec_name_p(Nm)) of
-                    true -> ["R"];
-                    false -> case (Nm =:= "list") of
-                        true -> ["NIL", "PAIR"];
-                        false -> case (Nm =:= "pair") of
-                            true -> ["PAIR"];
-                            false -> case al_truthy(xa_str_in(Nm, "vec", "tuple")) of
-                                true -> ["VEC"];
-                                false -> case (Nm =:= "pvec") of
-                                    true -> ["PVEC"];
-                                    false -> case (Nm =:= "map") of
-                                        true -> ["MAP"];
-                                        false -> case al_truthy(xa_str_in(Nm, "pid", "future")) of
-                                            true -> [("K:" ++ Nm)];
-                                            false -> xa_mty_nom_classes(Nm, St0)
+                case (not al_null(xa_nt_rep(Nm, St0))) of
+                    true -> xa_mty_nt_classes(Nm, St0);
+                    false -> case al_truthy(xa_gtrec_name_p(Nm)) of
+                        true -> ["R"];
+                        false -> case (Nm =:= "list") of
+                            true -> ["NIL", "PAIR"];
+                            false -> case (Nm =:= "pair") of
+                                true -> ["PAIR"];
+                                false -> case al_truthy(xa_str_in(Nm, "vec", "tuple")) of
+                                    true -> ["VEC"];
+                                    false -> case (Nm =:= "pvec") of
+                                        true -> ["PVEC"];
+                                        false -> case (Nm =:= "map") of
+                                            true -> ["MAP"];
+                                            false -> case al_truthy(xa_str_in(Nm, "pid", "future")) of
+                                                true -> [("K:" ++ Nm)];
+                                                false -> xa_mty_nom_classes(Nm, St0)
+                                            end
                                         end
                                     end
                                 end
@@ -327,25 +361,33 @@ xa_mty_exact_loop(Stk, Cx) ->
                 true -> xa_mty_exact_loop(Rem, Cx);
                 false -> case ((is_list(D) andalso D =/= []) andalso ((al_car(D) =:= "?") orelse (al_car(D) =:= "or"))) of
                     true -> xa_mty_exact_loop(xa_append_fast(xa_mty_members(D, al_nth(0, Cx)), Rem), Cx);
-                    false -> case is_list(D) of
-                        true -> case al_truthy(xa_typ_is_struct_p(D)) of
-                            true ->
-                                Tm = xa_sb_get_val((" ?typmeta:" ++ al_sub(D, 7, al_len(D))), al_nth(1, Cx)),
-                                case ((Tm =:= nil orelse Tm =:= []) orelse (al_nth(0, Tm) =:= 0)) of
-                                    true -> xa_mty_exact_loop(Rem, Cx);
-                                    false -> nil
-                                end;
-                            false -> xa_mty_exact_loop(Rem, Cx)
-                        end;
+                    false -> case al_truthy(xa_nt_code_p(D)) of
+                        true -> nil;
                         false -> case ((is_list(D) andalso D =/= []) andalso
                             (al_car(D) =:= "g") andalso
-                            al_truthy(xa_gtrec_name_p(al_nth(1, D)))) of
-                            true -> Fv = xa_gtrec_flat(D, al_nth(0, Cx)),
-                            case al_null(xa_gtrec_f_row(Fv)) of
-                                true -> xa_mty_exact_loop(xa_mty_field_types(xa_gtrec_f_fields(Fv), Rem), Cx);
-                                false -> nil
-                            end;
-                            false -> nil
+                            (not al_null(xa_nt_rep(al_nth(1, D), al_nth(1, Cx))))) of
+                            true -> nil;
+                            false -> case is_list(D) of
+                                true -> case al_truthy(xa_typ_is_struct_p(D)) of
+                                    true ->
+                                        Tm = xa_sb_get_val((" ?typmeta:" ++ al_sub(D, 7, al_len(D))), al_nth(1, Cx)),
+                                        case ((Tm =:= nil orelse Tm =:= []) orelse (al_nth(0, Tm) =:= 0)) of
+                                            true -> xa_mty_exact_loop(Rem, Cx);
+                                            false -> nil
+                                        end;
+                                    false -> xa_mty_exact_loop(Rem, Cx)
+                                end;
+                                false -> case ((is_list(D) andalso D =/= []) andalso
+                                    (al_car(D) =:= "g") andalso
+                                    al_truthy(xa_gtrec_name_p(al_nth(1, D)))) of
+                                    true -> Fv = xa_gtrec_flat(D, al_nth(0, Cx)),
+                                    case al_null(xa_gtrec_f_row(Fv)) of
+                                        true -> xa_mty_exact_loop(xa_mty_field_types(xa_gtrec_f_fields(Fv), Rem), Cx);
+                                        false -> nil
+                                    end;
+                                    false -> nil
+                                end
+                            end
                         end
                     end
                 end
@@ -433,45 +475,48 @@ xa_mty_nom_may_p(Nm, M, Cls, Cx) ->
 
 %% Predicate inclusion for a base-type string member `tm` of a pattern type.
 xa_mty_str_may_p(Tm, M, Cls, Cx) ->
-    case al_truthy(xa_str_in(Tm, "i64", "fixnum")) of
-        true -> (Cls =:= "FIX");
-        false -> case al_truthy(xa_str_in(Tm, "int", "integer")) of
-            true -> xa_str_in(Cls, "FIX", "BIG");
-            false -> case al_truthy(xa_str_in(Tm, "num", "number")) of
-                true -> xa_str_in(Cls, "FIX", "BIG", "F64");
-                false -> case (Tm =:= "f64") of
-                    true -> (Cls =:= "F64");
-                    false -> case (Tm =:= "str") of
-                        true -> (Cls =:= "STR");
-                        false -> case (Tm =:= "sym") of
-                            true -> case (Cls =:= "SYM") of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                _ ->
-                                    case (Cls =:= "T") of
-                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                        _ ->
-                                            xa_mty_pfx_p(Cls, "SYM:")
-                                    end
-                            end;
-                            false -> case al_truthy(xa_sym_lit_p(Tm)) of
-                                true -> ((Cls =:= "SYM") orelse (Cls =:= ("SYM:" ++ xa_sym_lit_name(Tm))));
-                                false -> case (Tm =:= "bool") of
-                                    true -> xa_str_in(Cls, "T", "NIL");
-                                    false -> case (Tm =:= "nil") of
-                                        true -> (Cls =:= "NIL");
-                                        false -> case (Tm =:= "list") of
-                                            true -> xa_str_in(Cls, "NIL", "PAIR");
-                                            false -> case (Tm =:= "pair") of
-                                                true -> (Cls =:= "PAIR");
-                                                false -> case al_truthy(xa_str_in(Tm, "vec", "tuple")) of
-                                                    true -> xa_mty_vecp_cls_p(Cls);
-                                                    false -> case (Tm =:= "pvec") of
-                                                        true -> (Cls =:= "PVEC");
-                                                        false -> case (Tm =:= "map") of
-                                                            true -> xa_str_in(Cls, "MAP", "R");
-                                                            false -> case al_truthy(xa_typ_is_struct_p(Tm)) of
-                                                                true -> xa_mty_nom_may_p(al_sub(Tm, 7, al_len(Tm)), M, Cls, Cx);
-                                                                false -> (Cls =:= ("K:" ++ Tm))
+    case al_truthy(xa_nt_code_p(Tm)) of
+        true -> xa_mty_nt_may_p(xa_nt_code_name(Tm), M, Cls, Cx);
+        false -> case al_truthy(xa_str_in(Tm, "i64", "fixnum")) of
+            true -> (Cls =:= "FIX");
+            false -> case al_truthy(xa_str_in(Tm, "int", "integer")) of
+                true -> xa_str_in(Cls, "FIX", "BIG");
+                false -> case al_truthy(xa_str_in(Tm, "num", "number")) of
+                    true -> xa_str_in(Cls, "FIX", "BIG", "F64");
+                    false -> case (Tm =:= "f64") of
+                        true -> (Cls =:= "F64");
+                        false -> case (Tm =:= "str") of
+                            true -> (Cls =:= "STR");
+                            false -> case (Tm =:= "sym") of
+                                true -> case (Cls =:= "SYM") of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        case (Cls =:= "T") of
+                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                            _ ->
+                                                xa_mty_pfx_p(Cls, "SYM:")
+                                        end
+                                end;
+                                false -> case al_truthy(xa_sym_lit_p(Tm)) of
+                                    true -> ((Cls =:= "SYM") orelse (Cls =:= ("SYM:" ++ xa_sym_lit_name(Tm))));
+                                    false -> case (Tm =:= "bool") of
+                                        true -> xa_str_in(Cls, "T", "NIL");
+                                        false -> case (Tm =:= "nil") of
+                                            true -> (Cls =:= "NIL");
+                                            false -> case (Tm =:= "list") of
+                                                true -> xa_str_in(Cls, "NIL", "PAIR");
+                                                false -> case (Tm =:= "pair") of
+                                                    true -> (Cls =:= "PAIR");
+                                                    false -> case al_truthy(xa_str_in(Tm, "vec", "tuple")) of
+                                                        true -> xa_mty_vecp_cls_p(Cls);
+                                                        false -> case (Tm =:= "pvec") of
+                                                            true -> (Cls =:= "PVEC");
+                                                            false -> case (Tm =:= "map") of
+                                                                true -> xa_str_in(Cls, "MAP", "R");
+                                                                false -> case al_truthy(xa_typ_is_struct_p(Tm)) of
+                                                                    true -> xa_mty_nom_may_p(al_sub(Tm, 7, al_len(Tm)), M, Cls, Cx);
+                                                                    false -> (Cls =:= ("K:" ++ Tm))
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -561,7 +606,10 @@ xa_mty_tm_may_p(Tm, M, Cls, Cx) ->
                                                 true -> xa_str_in(Cls, "MAP", "R");
                                                 false -> case al_truthy(xa_str_in(Nm, "pid", "future")) of
                                                     true -> (Cls =:= ("K:" ++ Nm));
-                                                    false -> xa_mty_nom_may_p(Nm, M, Cls, Cx)
+                                                    false -> case (not al_null(xa_nt_rep(Nm, al_nth(1, Cx)))) of
+                                                        true -> xa_mty_nt_may_p(Nm, M, Cls, Cx);
+                                                        false -> xa_mty_nom_may_p(Nm, M, Cls, Cx)
+                                                    end
                                                 end
                                             end
                                         end

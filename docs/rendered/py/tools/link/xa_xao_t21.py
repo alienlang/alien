@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,14 +37,6 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
-def al_map_get_or(m, k, d):  # preserves nil values when key is present
-    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
-    return m[k] if k in m else d
-def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
-    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
-    if type(i) is not int: raise TypeError("index must be an integer")
-    k = i + len(v) if i < 0 else i
-    return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Recognizes parameterized `vec` heads (bare, `!` unique, `&` borrowed) whose 3-element form carries a length slot.
@@ -549,7 +541,7 @@ def xal_t21_defs_links_types(defs, links, acc):
     else:
         return acc
 
-# Extracts the type-position worklist of a parsed XIF1 metadata record `f`.
+# Extracts the type-position worklist of a parsed XIF1 metadata record `f` (a `__xa_newtype_meta` contributes its base type).
 def xal_t21_meta_form_types(f):
     h = string_downcase(str(head(f)))
     ml = xal_list_len(f)
@@ -587,6 +579,11 @@ def xal_t21_meta_form_types(f):
         return xal_t21_defs_links_types((nth(6, f) if (ml >= 7) else None), (nth(7, f) if (ml >= 8) else None), None)
     elif al_equal(h, "__xa_tdef_meta"):
         return xal_t21_defs_links_types(([nth(4, f)] if (ml >= 5) else None), (nth(5, f) if (ml >= 6) else None), None)
+    elif al_equal(h, "__xa_newtype_meta"):
+        if (ml >= 5):
+            return [nth(4, f)]
+        else:
+            return None
     else:
         return None
 
@@ -713,103 +710,6 @@ def xal_t21_iface_ok_p(metas: XalStrlist, sigs: XalVeclist) -> bool:
         else None
     )
 
-# Classifies one producer interface record: `2` (has `t21` marker), `1` (valid without `t21`), or `-1` (missing `t21`).
-def xal_t21_producer_status(rec: list[Any]) -> int:
-    metas = al_at(rec, 1)
-    sigs = al_at(rec, 2)
-    if al_truthy(xal_t15_member_p(xal_t21_marker_str(), metas)):
-        return 2
-    elif (al_truthy(xal_t21_metas_need_marker_p(metas)) or al_truthy(xal_t21_sigs_need_marker_p(sigs))):
-        return -1
-    else:
-        return 1
-
-# Builds the per-producer Wave-T21 status cache (`idx -> 1|2|-1`) stored in `ictx` slot 6.
-def xal_t21_status_map(imap: XalIdxvecmap, ks: XalIntlist, acc: XalIdxintmap) -> XalIdxintmap:
-    if (ks is None):
-        return acc
-    else:
-        u = head(ks)
-        rec = imap.get(u)
-        return xal_t21_status_map(imap, tail(ks), map_put(acc, u, (xal_t21_producer_status(rec) if al_truthy(rec) else 1)))
-
-# Formats the exact Section 7.1 missing-marker diagnostic for producer unit `u`.
-def xal_t21_missing_err(u: int) -> str:
-    return ("cross-unit interface of " + str(u) + " uses Wave-T21 records without the t21 marker")
-
-# Validates producer `u` directly against `imap` before flattening metadata, raising on a missing `t21` marker.
-def xal_t21_chk_producer(u: int, imap: XalIdxvecmap) -> bool:
-    rec = imap.get(u)
-    if (al_truthy(rec) and al_num_eq(xal_t21_producer_status(rec), -1)):
-        raise RuntimeError(xal_t21_missing_err(u))
-    else:
-        return True
-
-# Validates producer `u` using the cached status map in `ictx` slot 6 (or `imap`), raising on a missing `t21` marker.
-def xal_t21_chk_producer_ctx(u: int, ictx: list[Any]) -> bool:
-    stmap = al_vec_get_or(ictx, 6, None)
-    if (stmap is None):
-        return xal_t21_chk_producer(u, al_at(ictx, 0))
-    elif al_num_eq(al_map_get_or(stmap, u, 1), -1):
-        raise RuntimeError(xal_t21_missing_err(u))
-    else:
-        return True
-
-# True when producer `u`'s interface carries `(__xa_xif_feat "t21")`.
-def xal_t21_producer_has_marker_p(u: int, ictx: list[Any]) -> bool:
-    stmap = al_vec_get_or(ictx, 6, None)
-    if (stmap is None):
-        rec = (al_at(ictx, 0)).get(u)
-        return (xal_t15_member_p(xal_t21_marker_str(), al_at(rec, 1)) if (not (rec is None)) else None)
-    else:
-        return al_bool(al_num_eq(al_map_get_or(stmap, u, 1), 2))
-
-# Partitions sorted signature names by their producing unit index, adding every signature producer to `pset`.
-def xal_t21_group_sigs(snames: XalStrlist, smap: XalVecmap, pset: XalIdxset, psigs: dict[int, XalStrlist]):
-    if (snames is None):
-        return cons(pset, psigs)
-    else:
-        nm = head(snames)
-        rec = smap.get(nm)
-        u = al_at(rec, 0)
-        return xal_t21_group_sigs(tail(snames), smap, map_put(pset, u, True), map_put(psigs, u, cons(nm, al_map_get_or(psigs, u, None))))
-
-# Emits `(xif-unit <idx> <t21-p>)` followed by that producer's metadata and sorted signatures for each producer in `pids`.
-def xal_t21_emit_groups(pids: XalIntlist, mset: XalIdxset, psigs: dict[int, XalStrlist], ictx: list[Any], acc: XalStrlist) -> XalStrlist:
-    if (pids is None):
-        return acc
-    else:
-        u = head(pids)
-        _chk = xal_t21_chk_producer_ctx(u, ictx)
-        imap = al_at(ictx, 0)
-        smap = al_at(ictx, 2)
-        um_rev = (xal_xif_meta_items_one(al_at(imap.get(u), 1), None) if (u in mset) else None)
-        us_rev = xal_xif_sig_items(reverse(al_map_get_or(psigs, u, None)), smap, None)
-        if ((um_rev is None) and (us_rev is None)):
-            return xal_t21_emit_groups(tail(pids), mset, psigs, ictx, acc)
-        else:
-            hdr = ("(xif-unit " + str(u) + (" t)\n" if al_truthy(xal_t21_producer_has_marker_p(u, ictx)) else " nil)\n"))
-            return xal_t21_emit_groups(tail(pids), mset, psigs, ictx, append(us_rev, append(um_rev, cons(hdr, acc))))
-
-# Shared producer-grouped serializer for `xal-xif-meta-text-for` (phase-2 metadata imports; pins stay outside groups).
-def xal_t21_meta_text_for(mods: XalIdxset, ictx: list[Any]) -> str:
-    pids = xal_xif_sort_fx(map_keys(mods))
-    items = (None if (pids is None) else xal_t21_emit_groups(pids, mods, {}, ictx, None))
-    if (items is None):
-        return ""
-    else:
-        return bytes_concat(cons("(", append(reverse(items), [")\n"])))
-
-# Shared producer-grouped serializer for `xal-xif-text-of` (both metadata and signatures grouped per producer; `xif-ustd` outside).
-def xal_t21_text_of(mods: XalIdxset, snames: XalStrlist, u_items: XalStrlist, ictx: list[Any]) -> str:
-    sg = xal_t21_group_sigs(snames, al_at(ictx, 2), mods, {})
-    pids = xal_xif_sort_fx(map_keys(head(sg)))
-    g_items = (None if (pids is None) else xal_t21_emit_groups(pids, mods, tail(sg), ictx, None))
-    if ((g_items is None) and (u_items is None)):
-        return ""
-    else:
-        return bytes_concat(cons("(", append(reverse(g_items), append(reverse(u_items), [")\n"]))))
-
 # Verifies linear-length grammar, budgets, canonical bounds, record C9 rejection, and `t21` marker validation.
 def xal_t21_st_grammar() -> str | None:
     ok_stubs = [
@@ -838,8 +738,15 @@ def xal_t21_st_grammar() -> str | None:
         return "Self-test failed: XIF1 rejected a valid Pillar C linear-length stub"
     elif (not al_truthy(xal_t21_st_all_stubs_p(bad_stubs, None))):
         return "Self-test failed: XIF1 accepted an invalid Pillar C linear-length stub"
+    elif (not ((xal_err_of(xal_xif_parse(xal_t21_st_nt_xif("(+ 2 3)"))) is None) and
+        al_truthy(xal_err_of(xal_xif_parse(xal_t21_st_nt_xif("(* 1048576 (* 2 3))")))))):
+        return "Self-test failed: XIF1 newtype base type skipped Pillar C linear-length validation"
     else:
         return None
+
+# One-newtype XIF1 interface (marker plus a `__xa_newtype_meta` whose base is `(vec i64 <len>)`).
+def xal_t21_st_nt_xif(len_src: str) -> str:
+    return ("XIF1\nT big\nM (__xa_xif_feat \"t21\")\nM (__xa_newtype_meta \"big\" 0 () (vec i64 " + len_src + ") \"val\" nil)\n")
 
 # Checks that every stub in `xs` matches expected validity `want`.
 def xal_t21_st_all_stubs_p(xs: XalStrlist, want: bool) -> bool:
@@ -904,7 +811,7 @@ def xal_t21_st_provenance() -> str | None:
     err_bad_ab = xa_try((lambda : xal_xif_text_for(2, cbin_bad, "", "", ictx_bad_ab)))
     err_bad_ba = xa_try((lambda : xal_xif_text_for(2, cbin_bad, "", "", ictx_bad_ba)))
     err_m_bad = xa_try((lambda : xal_xif_meta_text_for(1, cbin_m, "", "", ictx_m_bad)))
-    err_mi_bad = xa_try((lambda : xal_xif_meta_items([0], imap_m_bad, None)))
+    err_mi_bad = xa_try((lambda : xal_xif_meta_items([0], ictx_m_bad, None)))
     err_sel_bad = xa_try((lambda : xal_xif_add_sig("grow2", 2, ictx_bad_ab, {})))
     if al_truthy(xal_err_of(xal_xif_parse(xif_ok))):
         return "Self-test failed: XIF1 rejected valid Pillar C interface with t21 marker"

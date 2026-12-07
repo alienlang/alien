@@ -1625,7 +1625,7 @@ pub fn xa_mod_filter_pub_metas(metas: Val, privmap: Val, pub_set: Val, pub_keys:
             ""
         };
         let in_sig = ((!sig_types.is_none()) && (!(xa_sb_has_p(nm, sig_types)).is_none()));
-        let keep = (if (mh == "__xa_type_meta") { (if (xa_sb_has_p(nm, privmap)).is_none() { true } else { in_sig }) } else { (if (mh == "__xa_struct_meta") { if ((xa_sb_has_p(nm, privmap)).is_none() || al_truthy(&(in_sig))) {
+        let keep = (if (mh == "__xa_type_meta") { (if (xa_sb_has_p(nm, privmap)).is_none() { true } else { in_sig }) } else { (if al_truthy(&(xa_str_in(mh, "__xa_struct_meta", "__xa_newtype_meta"))) { if ((xa_sb_has_p(nm, privmap)).is_none() || al_truthy(&(in_sig))) {
             true
         } else {
             {
@@ -2474,7 +2474,7 @@ pub fn xa_mod_enforce_loop(forms: Val, privmap: Val, hasauth: Val, authcounts: V
                 };
                 let _ok = xa_mod_chk_priv_loop_ex(vec![f], privmap, own, chk_types_p);
                 xa_mod_enforce_loop(tail(forms), privmap, hasauth, tail(cr), chk_types_p, cons(f, acc))
-            } else if ((hn == "__xa_struct_meta") || (hn == "__xa_data_meta")) {
+            } else if al_truthy(&(xa_str_in(hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta"))) {
                 if (al_truthy(&(hasauth)) &&
                     pairp(tail(f)) &&
                     stringp(nth(1, f)) &&
@@ -3092,6 +3092,8 @@ pub fn xa_ta_collect_sd_loop(forms: Val, acc: Val) -> Val {
             if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), (if (hn == "data") { "Data error" } else { "Struct error" }));
                 xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(0, hinfo), nth(1, hinfo), acc))
+            } else if al_truthy(&(xa_nt_meta_form_p(f))) {
+                xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(1, f), nth(2, f), acc))
             } else if ((hn == "__xa_struct_meta") || (hn == "__xa_data_meta")) {
                 let nt = (if (pairp(tail(tail(tail(tail(f))))) && numberp(nth(4, f))) { nth(4, f) } else { 0 });
                 xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(1, f), nt, acc))
@@ -4051,7 +4053,8 @@ pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, tlim
                 (hn == "__xa_mod_priv_meta") ||
                 (hn == "__xa_struct_meta") ||
                 (hn == "__xa_data_meta") ||
-                (hn == "__xa_type_meta")) {
+                (hn == "__xa_type_meta") ||
+                (hn == "__xa_newtype_meta")) {
                 xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc))
             } else if (hn == "__xa_mod_top") {
                 let ni = xa_ta_rw_expr_eval(nth(2, f), None, sdmap, tamap, tlim, None);
@@ -4230,7 +4233,10 @@ pub fn xa_expand_macros_pre_b(forms00: Val, nodelim: Val) -> Val {
     let forms = xa_expand_type_aliases_lim((if al_truthy(&(need)) { head(pa) } else { forms0 }), None, nodelim);
     let stbl0 = xa_trat_mac_assoc_map(pa, xa_mac_collect_structs(forms, None));
     let stbl = (if (nodelim > 0) { xa_avl_put("__sbx_nodelim", nodelim, stbl0) } else { stbl0 });
-    let res0 = xa_mac_expand_top_loop(forms, stbl, cons(1, cons(sym("lazy"), forms)), None);
+    let res0 = {
+        let rf = xa_nt_rw_forms(forms, stbl0);
+        xa_mac_expand_top_loop(rf, stbl, cons(1, cons(sym("lazy"), rf)), None)
+    };
     vec![res0, pa, stbl]
 }
 

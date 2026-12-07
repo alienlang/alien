@@ -439,6 +439,8 @@
           ((eq (vec-get-or nd 6 nil) 't21-len)
            (let ((flat (xaf-t21-flat-len-node src nd col)))
              (if (not (null flat)) flat (xaf-emit-list-default src nd hd-s args trail col))))
+          ((eq (vec-get-or nd 6 nil) 't21a-newtype)
+           (xaf-t21a-emit-newtype src nd hd-s args trail col))
           (t (xaf-emit-list-default src nd hd-s args trail col)))))))
 
 ;; Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
@@ -744,7 +746,7 @@
                              ((fx> (fx* (fx- end p) 4) n) (values 'fallback nil ldefs has-uq))
                              (t (xaf-prescan-decl src p n decls ldefs has-uq)))))
                         ((or (equal hn "defmacro") (equal hn "import") (equal hn "type")
-                             (equal hn "struct") (equal hn "defstruct") (equal hn "data")
+                             (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype")
                              (equal hn "trait") (equal hn "impl"))
                          (xaf-prescan-decl src p n decls ldefs has-uq))
                         ((xaf-defun-head-p hn)

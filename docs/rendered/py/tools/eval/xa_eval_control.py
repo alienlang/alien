@@ -215,7 +215,7 @@ def xae_eval_let_bnds_d(bnds, lenv, genv, d: int, body_env: XaeLenv, seen, who):
     elif pairp(bnds):
         b = head(bnds)
         vsym = (
-            (head(b) if symbolp(head(b)) else xae_extract_bind_lhs(head(b)))
+            (head(b) if symbolp(head(b)) else xae_t21a_extract_bind_lhs(head(b), xae_genv_structs(genv)))
             if (pairp(b) and pairp(tail(b)) and (tail(tail(b)) is None))
             else None
         )
@@ -247,7 +247,7 @@ def xae_eval_letstar_bnds_d(bnds, lenv, genv, d: int):
         b = head(bnds)
         if (pairp(b) and pairp(tail(b)) and (tail(tail(b)) is None)):
             lhs = head(b)
-            vsym = (lhs if symbolp(lhs) else xae_extract_bind_lhs(lhs))
+            vsym = (lhs if symbolp(lhs) else xae_t21a_extract_bind_lhs(lhs, xae_genv_structs(genv)))
             if (not (vsym is None)):
                 v, ng0 = xae_eval_nt_d(head(tail(b)), lenv, genv, d)
                 nlenv = cons(cons(vsym, v), lenv)

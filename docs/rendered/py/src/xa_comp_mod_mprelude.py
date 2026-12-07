@@ -1971,7 +1971,7 @@ def xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace
     no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_mode is None))))
     cflags = xa_cflags_with_mt(xa_cflags_with_tc(cflags0, no_tc, strict_tc), mt_opts)
     upm = (
-        cons(forms, (None if al_eq(pre_p, True) else pre_p))
+        cons(xa_nt_desugar_forms(forms), (None if al_eq(pre_p, True) else pre_p))
         if al_truthy(pre_p)
         else xa_expand_user_macros_pm(forms, allow_stash, None)
     )
@@ -2036,9 +2036,7 @@ def xa_air_mt_std_roots(mt_opts, mod, std_roots):
 # strip and later steps here raise, so only a caller that falls back to the canonical order may defer.
 # !caps: (!jit !try)
 def xa_air_prep_cmod_tail(mod1c, mres0, o2, pre_done, defer_gtyp):
-    mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
-    mod1t = (nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, pre_done)) if al_truthy(o2) else mod1pre)
-    tr = xa_infer_types_mod_core(mod1t, al_bool((not al_truthy(pre_done))), True, defer_gtyp)
+    tr = xa_nte_stage(mod1c, mres0, o2, pre_done, defer_gtyp)
     return cons(xa_trace_cache_retcounts(head(tr)), tail(tr))
 
 # Standard AIR frontend preparation wrapper with stdlib hooks enabled.

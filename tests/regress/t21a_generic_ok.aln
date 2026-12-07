@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A generic newtype erases to the universal boxed representation.
+(newtype (Tagged a) a)
+(def- tag-str ((s str)) -> (Tagged str) (make-tagged s))
+(def main () (list (tagged-val (tag-str "hi")) (tagged-val (make-tagged 7))))

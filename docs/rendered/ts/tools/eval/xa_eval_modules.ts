@@ -1929,7 +1929,11 @@ export function xaeModTypeExprListP(xs: unknown, typs: unknown, aliases: unknown
 /** Module-pass predicate distinguishing valid type expressions from return-type refinement pairs (T pred). */
 export function xaeModTypeExprP(expr: unknown, typs: unknown, aliases: unknown, modmap: unknown, tpset: unknown): unknown {
   if (symbolp(expr)) {
-    const ls = xaeUnbangTypeStr(expr);
+    const ls = (
+      al_truthy(xaeT21aSymAmpP(expr))
+        ? al_sub(stringDowncase(al_str(expr)), 1n, al_len(al_str(expr)))
+        : xaeUnbangTypeStr(expr)
+    );
     return al_or(
       xaeAtomicTypeSymP(expr),
       () => al_or(
@@ -1974,6 +1978,12 @@ export function xaeModTypeExprP(expr: unknown, typs: unknown, aliases: unknown, 
       return ((n === 2n) ? xaeModTypeExprListP(args, typs, aliases, modmap, tpset) : null);
     } else if ((al_truthy(isBang) && al_truthy(xaeTypedVecHeadP(s)))) {
       return ((n === 1n) ? xaeVecLenOkP(head(args)) : null);
+    } else if (((al_truthy(isBang) || al_truthy(xaeT21aSymAmpP(hd))) &&
+      al_truthy((() => {
+        const ar = xaeModLookupTypeArity(al_sub(rawS, 1n, al_len(rawS)), typs, aliases, modmap);
+        return (al_bool((!(ar === null))) && (al_bool((ar > 0n)) && al_bool((n === ar))));
+      })()))) {
+      return xaeModTypeExprListP(args, typs, aliases, modmap, tpset);
     } else if (al_truthy(isBang)) {
       return null;
     } else if (al_equal(s, "vec")) {
@@ -3283,7 +3293,9 @@ export function xaeModGenSfields(hdr: unknown, r2: unknown, decls: unknown): unk
  * (xa-mod-gen-sure-type-p).
  */
 export function xaeModGenSureTypeP(x: unknown, hdr: unknown, decls: unknown): boolean {
-  if (pairp(x)) {
+  if (al_truthy(xaeT21aNtbaseP(x))) {
+    return true;
+  } else if (pairp(x)) {
     return (symbolp(head(x)) ? ((!(head(x) === null)) ? xaeProperListP(x) : null) : null);
   } else if ((symbolp(x) && (!(x === null)))) {
     const s = stringDowncase(al_str(x));
@@ -4609,7 +4621,7 @@ export function xaePrescanCollectLoop(forms: unknown, smap: unknown, sdSeen: unk
           if (alSeen.has(nm)) {
             return xaeRaise(("Type error: duplicate type definition " + nm));
           } else {
-            return xaePrescanCollectLoop(tail(forms), mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), 0n), mapPut(sdSeen, nm, true), alSeen, alNames);
+            return xaePrescanCollectLoop(tail(forms), xaeT21aPrescanCarrier(f, nm, null, mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), 0n)), mapPut(sdSeen, nm, true), alSeen, alNames);
           }
         } else if ((pairp(hdr) &&
           symbolp(head(hdr)) &&
@@ -4621,9 +4633,14 @@ export function xaePrescanCollectLoop(forms: unknown, smap: unknown, sdSeen: unk
           if (alSeen.has(nm)) {
             return xaeRaise(("Type error: duplicate type definition " + nm));
           } else {
-            return xaePrescanCollectLoop(tail(forms), xaeSmapAddAllTparams(
-              mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), ar), stringToSymbol(("__typ_params:" + nm)), reverse(tps)),
-              tps
+            return xaePrescanCollectLoop(tail(forms), xaeT21aPrescanCarrier(
+              f,
+              nm,
+              reverse(tps),
+              xaeSmapAddAllTparams(
+                mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), ar), stringToSymbol(("__typ_params:" + nm)), reverse(tps)),
+                tps
+              )
             ), mapPut(sdSeen, nm, true), alSeen, alNames);
           }
         } else {
@@ -4703,6 +4720,6 @@ export function xaePrescanTypeDeclsLoop(forms: unknown, smap: unknown): unknown 
   } else {
     true;
   }
-  return sm1;
+  return xaeT21aFinalizePrescan(reverse(al_map_get_or(sm1, sym("__nt_names"), null)), sm1);
 }
 

@@ -279,7 +279,15 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
     } else if symbolp(texpr) {
         let s = string_downcase(texpr.to_string());
         if al_truthy(&(xae_sym_bang_p(texpr))) {
-            if al_truthy(&(intarg)) {
+            if ((s.len() > 1) &&
+                smap.contains_key(string_to_symbol(concat("__nt_erased:", (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))) {
+                xae_t21a_validate_qual_sym(
+                    None,
+                    (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    smap,
+                    intarg
+                )
+            } else if al_truthy(&(intarg)) {
                 xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
             } else if (s == "!record") {
                 xae_raise("Type error: !record must be applied as (!record (:k T) ...)")
@@ -287,6 +295,14 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 xae_check_bang_type(texpr);
                 true
             }
+        } else if (al_truthy(&(xae_t21a_sym_amp_p(texpr))) &&
+            smap.contains_key(string_to_symbol(concat("__nt_erased:", (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))) {
+            xae_t21a_validate_qual_sym(
+                true,
+                (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                smap,
+                intarg
+            )
         } else if al_truthy(&(xae_atomic_type_sym_p(texpr))) {
             if (al_truthy(&(intarg)) && ((s == "t") || (s == "nil") || (s == "_"))) {
                 xae_raise(concat("Type error: invalid type argument ", s))
@@ -313,10 +329,22 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
         } else {
             let hd = head(texpr);
             let args = tail(texpr);
+            let raw_h = string_downcase(hd.to_string());
             let isb = xae_sym_bang_p(hd);
-            let s = (if al_truthy(&(isb)) { xae_check_bang_type(hd) } else { string_downcase(hd.to_string()) });
+            let isa = xae_t21a_sym_amp_p(hd);
+            let is_qnt = if al_truthy(&((if al_truthy(&(isb)) { isb } else { isa }))) {
+                (
+                    (raw_h.len() > 1) &&
+                    smap.contains_key(string_to_symbol(concat("__nt_erased:", (&raw_h[1..raw_h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+                )
+            } else {
+                None
+            };
+            let s = (if al_truthy(&(is_qnt)) { (&raw_h[1..raw_h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { (if al_truthy(&(isb)) { xae_check_bang_type(hd) } else { raw_h }) });
             let n = xae_proper_list_len_loop(args, 0);
-            if al_truthy(&(xae_t12_quote_type_p(texpr))) {
+            if al_truthy(&(is_qnt)) {
+                xae_t21a_validate_qual_app(isa, s, args, smap, tpset, effset, intarg)
+            } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
                 xae_t12_chk_singleton(texpr);
                 true
             } else if al_truthy(&(xae_t15_record_head_p(s))) {
@@ -705,7 +733,7 @@ pub fn xae_expand_type_in(texpr: Val, smap: Val, tpset: Val, submap: Val, visiti
                 }
             } else if (hs == "dyn") {
                 xae_t18b_expand_dyn_in(texpr, smap, tpset, submap, visiting, b0)
-            } else if al_truthy(&(xae_eff_arg_shape_p(hd))) {
+            } else if (al_truthy(&(xae_eff_arg_shape_p(hd))) && (!(al_truthy(&(xae_t21a_qual_nt_head_p(hd, smap)))))) {
                 let se = xae_subst_eff_elems(texpr, submap, None);
                 let sz = (if pairp(se) { al_wrap((1 + xae_proper_list_len_loop(se, 0))) } else { 1 });
                 if (budget < sz) {
@@ -1107,7 +1135,11 @@ pub fn xae_type_expr_list_p(xs: Val, smap: Val, tpset: Val) -> Val {
 /// Recognizes valid type expressions so return-type refinements (T pred) are not confused with parameterized types.
 pub fn xae_type_expr_p(expr: Val, smap: Val, tpset: Val) -> Val {
     if symbolp(expr) {
-        let s = xae_unbang_type_str(expr);
+        let s = if al_truthy(&(xae_t21a_sym_amp_p(expr))) {
+            (&string_downcase(expr.to_string())[1..expr.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            xae_unbang_type_str(expr)
+        };
         al_or(
             xae_atomic_type_sym_p(expr),
             || al_or(
@@ -1153,6 +1185,19 @@ pub fn xae_type_expr_p(expr: Val, smap: Val, tpset: Val) -> Val {
             (if (n == 2) { xae_type_expr_list_p(args, smap, tpset) } else { None })
         } else if (al_truthy(&(is_bang)) && al_truthy(&(xae_typed_vec_head_p(s)))) {
             (if (n == 1) { xae_vec_len_ok_p(head(args)) } else { None })
+        } else if ((al_truthy(&(is_bang)) || al_truthy(&(xae_t21a_sym_amp_p(hd)))) &&
+            al_truthy(&(xae_t21a_qual_nt_head_p(hd, smap)))) {
+            let nt = (&raw_s[1..raw_s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let ar = xae_lookup_tdecl_arity(nt, smap);
+            if (!ar.is_none()) {
+                if (ar > 0) {
+                    (if (n == ar) { xae_targ_list_p(args, smap, tpset) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else if al_truthy(&(is_bang)) {
             None
         } else if (s == "vec") {
@@ -1873,7 +1918,9 @@ pub fn xae_norm_sym_type(s: Val) -> Val {
 /// declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
 /// alias already does and as the compiler and `lib/semver.aln` expect; every other name is unaffected.
 pub fn xae_norm_sym_type_in(s: String, smap: Val) -> Val {
-    if (((s == "num") || (s == "number")) &&
+    if smap.contains_key(string_to_symbol(concat("__nt_erased:", s))) {
+        smap.get(string_to_symbol(concat("__nt_erased:", s)))
+    } else if (((s == "num") || (s == "number")) &&
         (!(smap.get(string_to_symbol(concat("__typ_decl:", s)))).is_none())) {
         xae_struct_pt(s)
     } else {
@@ -2026,7 +2073,10 @@ pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
         0
     } else if symbolp(typ) {
         let s = string_downcase(typ.to_string());
-        if ((s.len() > 1) && (al_at(s, 0) == 33)) {
+        if ((s.len() > 1) &&
+            ((al_at(s, 0) == 33) ||
+                ((al_at(s, 0) == 38) &&
+                    smap.contains_key(string_to_symbol(concat("__nt_erased:", (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))))) {
             xae_norm_sym_type_in((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), smap)
         } else if tpset.contains_key(s) {
             0
@@ -2090,6 +2140,11 @@ pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
             xae_struct_pt(string_downcase(head(tail(typ)).to_string()))
         } else if (hs == "dyn") {
             xae_t18b_norm_dyn(typ, smap)
+        } else if smap.contains_key(string_to_symbol(concat("__nt_erased:", hs))) {
+            smap.get(string_to_symbol(concat("__nt_erased:", hs)))
+        } else if (al_truthy(&(xae_t21a_sym_amp_p(head(typ)))) &&
+            smap.contains_key(string_to_symbol(concat("__nt_erased:", (&hs[1..hs.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))) {
+            smap.get(string_to_symbol(concat("__nt_erased:", (&hs[1..hs.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
         } else {
             xae_struct_pt(hs)
         }
@@ -2723,6 +2778,8 @@ pub fn xae_field_texpr_p(texpr: Val, tpset: Val, smap: Val) -> Val {
 pub fn xae_defstruct_raw_fields(r2: Val, tpset: Val, smap: Val) -> Val {
     if r2.is_none() {
         None
+    } else if al_truthy(&(xae_t21a_carrier_r2_p(r2))) {
+        xae_t21a_unwrap_carrier_r2(r2)
     } else if (tail(r2).is_none() && (head(r2).is_none() || pairp(head(r2)))) {
         let f0 = head(r2);
         if f0.is_none() {
@@ -2940,6 +2997,8 @@ pub fn xae_chk_struct_redecl(nstr: String, smap: Val) -> bool {
 pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
     if (!pairp(args)) {
         xae_raise("defstruct requires struct name")
+    } else if al_truthy(&(xae_t21a_carrier_args_p(args))) {
+        xae_t21a_eval_newtype(args, genv)
     } else {
         let hinfo = xae_parse_type_hdr(head(args), "Struct error");
         let nstr = al_at(hinfo, 0);

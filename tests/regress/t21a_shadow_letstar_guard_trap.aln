@@ -1,0 +1,5 @@
+;; regress: modes=notc
+;; A let* binder shadowing a typed parameter does not inherit its known kind (unchecked build).
+(newtype Meters f64)
+(def f ((x Meters)) (let* ((x "not-a-float")) (meters-val x)))
+(def main () (f (make-meters 2.0)))

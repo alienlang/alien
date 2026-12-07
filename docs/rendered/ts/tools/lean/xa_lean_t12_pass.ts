@@ -434,9 +434,14 @@ function xalT12FieldBinder(): string {
 // local
 function xalT12RwFieldType(ty: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: unknown): readonly unknown[] {
   const b = xalT12FieldBinder();
+  const ntHit = (al_truthy(xalT21aNtbaseP(ty)) ? null : xalT21aFieldNtref(ty, amap, b));
   const serr = xalT12SymtypeError(ty);
   const al = xalT12LookupAlias(ty, amap, tmap);
-  if ((!(serr === null))) {
+  if (al_truthy(xalT21aNtbaseP(ty))) {
+    return xalT21aRwNtbase(ty, amap, tmap);
+  } else if ((!(ntHit === null))) {
+    return ntHit;
+  } else if ((!(serr === null))) {
     return [null, serr];
   } else if (((!(al === null)) && al_eq(head(al), sym("symset")))) {
     return [
@@ -1940,7 +1945,7 @@ export function xalT12DesugarForms(forms: unknown): [boolean, unknown] {
         return xalT12Err(pre);
       } else {
         return xalLetOk(
-          (d1(xalT12PassDecls(forms, amap, tmap, null, new Map(), new Map())))(),
+          (d1(xalT12PassDecls(forms, xalT21aWithNtrefs(forms, amap, tmap), tmap, null, new Map(), new Map())))(),
           (() => {
             const forms1 = al_at(d1, 0n);
             const srefs = al_at(d1, 1n);
@@ -2219,7 +2224,7 @@ export function xalT12CtorRefNames(forms: unknown): ReadonlyMap<unknown, boolean
   if ((ar[0] === null)) {
     return new Map();
   } else {
-    const d1 = xalT12PassDecls(forms, xalT12ForwardAliases(forms, ar[1], 8n), tmap, null, new Map(), new Map());
+    const d1 = xalT12PassDecls(forms, xalT21aWithNtrefs(forms, xalT12ForwardAliases(forms, ar[1], 8n), tmap), tmap, null, new Map(), new Map());
     if ((d1[0] === null)) {
       return new Map();
     } else {

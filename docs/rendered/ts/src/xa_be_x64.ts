@@ -545,7 +545,13 @@ export function xaBeX64RtNogcP(rtName: string): boolean {
                                                       al_equal(rtName, "rt_b_f32_vec_len") ||
                                                       (
                                                         al_equal(rtName, "rt_b_f64_lt") ||
-                                                        (al_equal(rtName, "rt_b_f64_gt") || al_equal(rtName, "rt_b_f64_eq"))
+                                                        (
+                                                          al_equal(rtName, "rt_b_f64_gt") ||
+                                                          (
+                                                            al_equal(rtName, "rt_b_f64_eq") ||
+                                                            (al_equal(rtName, "rt_b_f64_vec_sum_u") || al_equal(rtName, "rt_b_f64_vec_dot_u"))
+                                                          )
+                                                        )
                                                       )
                                                     )
                                                   )
@@ -882,10 +888,13 @@ export function xaBeX64RtFixedArityBLo(rtName: unknown, c5: unknown): unknown {
         al_equal(rtName, "rt_b_f64_vec_len") ||
         al_equal(rtName, "rt_b_f64_vec_sum") ||
         al_equal(rtName, "rt_b_f64_vec_sum_u") ||
+        al_equal(rtName, "rt_b_f64_vec_scale_u") ||
         al_equal(rtName, "rt_b_f32_vec_from_list") ||
         al_equal(rtName, "rt_b_f32_vec_len") ||
         al_equal(rtName, "rt_b_f32_vec_sum"))) {
         return 1n;
+      } else if (al_equal(rtName, "rt_b_f64_vec_axpy_u")) {
+        return 2n;
       } else if ((al_equal(rtName, "rt_b_f64_vec_axpy") ||
         al_equal(rtName, "rt_b_f64_vec_set") ||
         al_equal(rtName, "rt_b_f32_vec_set"))) {
@@ -1265,6 +1274,8 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
         al_equal(rtName, "rt_fbip_ffi_read_f64_vec_into") ||
         al_equal(rtName, "rt_ffi_f64_dot_ptr_u"))) {
         return 3n;
+      } else if (al_equal(rtName, "rt_fbip_f64_vec_axpy_u")) {
+        return 2n;
       } else if ((al_equal(rtName, "rt_ffi_leb128_dec_bmi2") || al_equal(rtName, "rt_ffi_leb128_enc_bmi2"))) {
         return 5n;
       } else {
