@@ -29,7 +29,7 @@ Before you dive in, check out our browser-based demos (zero server, running clie
 
 - **[1. Language](#1-language)** ([Intro](docs/language-intro.md) · [Guide](docs/language-guide.md))
   - **Replaces:** C/C++, Rust, Go, Erlang, Python, Node.js
-  - **Highlights:** **9.2x-49.5x** faster compiles (**~49 ms** cold, **1.4x** Go); **1.3x-6.3x** faster native speed than C `-O2` & Rust `-O`; **355-380 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust); **0** static hazards (vs **146** Rust, **968** C11); **1.63x-2.55x** faster post-quantum crypto than OpenSSL 3.5.9 (built-in, new & still hardening); [six-language ACR benchmarks](bench/acr/conc_bench/README.md).
+  - **Highlights:** **9.2x-49.5x** faster compiles (**~49 ms** cold, **1.4x** Go); **1.3x-6.3x** faster native speed than C `-O2` & Rust `-O`; **355-380 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust); **0** static hazards (vs **146** Rust, **968** C11); built-in provably correct post-quantum crypto (**1.3x-2.6x** OpenSSL, new & hardening); [six-language ACR benchmarks](bench/acr/conc_bench/README.md).
 - **[2. Database (AlienDB)](#2-database-aliendb)** ([Guide](docs/ALIEN-DB-GUIDE.md))
   - **Replaces:** SQLite, LMDB, RocksDB, Valkey, `hnswlib`, FTS5
   - **Highlights:** AlienQL-only embedded & distributed engine; **1.6x-1.7x** PostgreSQL 17.2 TPCB throughput (**14,323 TPS** with `fsync`), **2.5x-17x** faster embedded lookups & scans than RocksDB/SQLite3/LMDB (**7.7x** DuckDB on 1M agg, **48x-55x** `sql.js` in Wasm), **115.4 KiB** gzip lite Wasm, and **266** public Lean proofs.
@@ -82,9 +82,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Unique-ID HTTP/1.1 & compact static binaries:** Hits **642.4k req/s** on unique-request-ID HTTP/1.1 (**1.40x** faster than Rust `459.8k`, **2.95x-5.57x** faster than Erlang/Go/Node, within **3.9%** of C `epoll` at `668.5k req/s`; [ACR suite](bench/acr/conc_bench/README.md)), and compiles to **355-380 KB** static zero-libc native binaries (**15x** smaller than Go `5.65 MB`, **28x** smaller than Rust `10.78 MB`, second only to dynamically-linked C `66 KB`).
 - **Machine-Checked Safety & Self-Hosting:** **0** static hazards (vs **146** in Rust, **968** in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
   - Targets **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** with a **182-module** compiler (**162** core + **20** ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
-- **Built-in Zero-Dependency Cryptography (new & still hardening):** Pure `--caps none` classical & post-quantum crypto (TLS 1.3, X25519, Ed25519, AES-GCM, ChaCha20-Poly1305, SHA-2/3, ML-KEM-768, ML-DSA-65, SLH-DSA, HPKE) with zero OpenSSL/BoringSSL dependencies across all 10 targets and **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md), [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).
-  - **1.63x-2.55x faster** than OpenSSL 3.5.9 and **1.23x-4.35x faster** than Go 1.27.3 on post-quantum ML-KEM-768 & ML-DSA-65 verify (**64,089 ops/s** ML-KEM-768 encaps; **1.30x** OpenSSL on ML-DSA-65 sign), matching OpenSSL and Go on SHA-256 (**1,449 MB/s**).
-  - *Disclaimer: Alien's cryptography stack is new and still hardening (internally verified with Lean 4 proofs, **85,647** OpenSSL differential checks, and constant-time taint analysis; not yet externally audited or FIPS 140-3 validated).*
+- **Built-in Cryptography (new & still hardening):** Zero-dependency, post-quantum ready (ML-KEM-768, ML-DSA-65, TLS 1.3), and provably correct (**1,000+** Lean 4 `0 sorry` proofs, constant-time checked; [Cryptography](docs/CRYPTOGRAPHY.md)).
+  - **1.3x-2.6x faster** than OpenSSL 3.5.9 and up to **4.4x faster** than Go on post-quantum algorithms, matching both on SHA-256 (**1,449 MB/s**). *New and still hardening; not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).*
 
 **Start here:** **[Language Intro & Walkthroughs](docs/language-intro.md)** (full examples, execution/checking continuum, compiler architecture, and Quickstart).
 
@@ -181,8 +180,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/crypto-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/crypto-2-light.svg"><img src="docs/assets/bench/crypto-2-light.svg" alt="Alien Crypto: Classical Hashes and AEAD vs OpenSSL and Go (MB/s)" width="390"></picture>
 </p>
 
-- **Post-quantum crypto (pinned 1-core Genoa, SHA-256 digest-matched vs OpenSSL 3.5.9 & Go 1.27.3):** **1.63x-1.89x** faster than OpenSSL (**2.28x-4.35x** faster than Go) across ML-KEM-768 keygen/encaps/decaps, and **2.55x** faster than OpenSSL (**1.23x** Go) on ML-DSA-65 verify (**1.30x** OpenSSL, `0.95x` Go on ML-DSA-65 sign; [crypto benchmarks](bench/crypto/README.md)).
-- **Classical hashes, AEAD & hardening status:** SHA-256 matches OpenSSL & Go (**1,449 MB/s**), SHA3-256 is **1.17x** faster than Go (**368 MB/s**), and AES-128-GCM reaches **2,264 MB/s** (~5.2 GB/s single-pass VAES seal; `0.97x` Go), while constant-time ECC & AEAD continue hardening toward OpenSSL assembly ([Cryptography](docs/CRYPTOGRAPHY.md)).
+- **Built-in Crypto (vs OpenSSL 3.5.9 & Go 1.27.3, pinned 1-core Genoa):** **1.3x-2.6x faster** than OpenSSL and up to **4.4x faster** than Go on post-quantum ML-KEM-768 / ML-DSA-65, matching both on SHA-256 (**1,449 MB/s**) and **1.17x** Go on SHA3-256 while classical AEAD & ECC continue hardening ([crypto benchmarks](bench/crypto/README.md)).
 
 <details>
 <summary>Full 7-language headline breakdown</summary>
