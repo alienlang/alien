@@ -208,11 +208,11 @@
     (let* ((left (if (fx> (fxmod i nx) 0) (f64-vec-ref u (fx- i 1)) 0.0))
            (up (if (fx>= i nx) (f64-vec-ref v (fx- i nx)) 0.0)))
       (f64- (f64+ left up) (f64+ (f64-vec-ref u i) (f64-vec-ref v i)))))
-  ;; Recover the primal prox point from the dual field, including the optional positivity constraint.
-  (def- primal ((z f64-vec) (u f64-vec) (v f64-vec) (nx i64) (k f64) (nn bool) (i i64) (out !f64-vec)) -> f64-vec
+  ;; Recover the primal prox point from the scaled dual field w = k*p, including the optional positivity constraint.
+  (def- primal ((z f64-vec) (u f64-vec) (v f64-vec) (nx i64) (nn bool) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx= i (f64-vec-len z)) out
-      (let ((x (f64- (f64-vec-ref z i) (f64* k (dt u v nx i)))))
-        (primal z u v nx k nn (fx+ i 1) (f64-vec-set out i (if nn (positive x) x))))))
+      (let ((x (f64- (f64-vec-ref z i) (dt u v nx i))))
+        (primal z u v nx nn (fx+ i 1) (f64-vec-set out i (if nn (positive x) x))))))
   ;; Keep the center value at a Neumann boundary, where the outward difference is zero.
   (def- right ((x f64-vec) (nx i64) (i i64) (center f64)) -> f64
     (if (fx= (fxmod (fx+ i 1) nx) 0) center (f64-vec-ref x (fx+ i 1))))
@@ -223,25 +223,42 @@
   (def- scaled-difference ((a f64) (b f64) (scale f64)) -> f64
     (let ((d (f64- a b)))
       (if (tr/tomo-finite? d) (f64/ d scale) (f64- (f64/ a scale) (f64/ b scale)))))
-  ;; Project q = k*p + Dx/8 onto the radius-k disk in common scaled units.
+  ;; Compute 0.125*(a - b) without intermediate subtraction overflow for opposite finite extrema.
+  (def- step-diff ((a f64) (b f64)) -> f64
+    (let ((d (f64- a b)))
+      (if (tr/tomo-finite? d) (f64* 0.125 d) (f64- (f64* 0.125 a) (f64* 0.125 b)))))
+  ;; Project scaled dual step w + Dx/8 onto the radius-k disk; k = +Inf leaves the step unconstrained.
   (def- dual-step ((x f64-vec) (nx i64) (i i64) (u f64) (v f64) (k f64) (vertical bool)) -> f64
-    (let* ((z (f64-vec-ref x i)) (e (right x nx i z)) (s (down x nx i z)))
-      (if (and (f64= z e) (f64= z s)) (if vertical v u)
-        (let* ((scale (max64 k (max64 (abs64 z) (max64 (abs64 e) (abs64 s)))))
-               (r0 (f64/ k scale))
-               (a (f64+ (f64* r0 u) (f64* 0.125 (scaled-difference e z scale))))
-               (b (f64+ (f64* r0 v) (f64* 0.125 (scaled-difference s z scale))))
-               (h (hypot a b)) (q (if vertical b a)))
-          (cond ((f64= h 0.0) 0.0) ((f64> h r0) (f64/ q h)) (t (f64/ q r0)))))))
+    (let* ((z (f64-vec-ref x i))
+           (e (right x nx i z))
+           (s (down x nx i z)))
+      (if (and (f64= z e) (f64= z s))
+        (if vertical v u)
+        (let* ((dx (step-diff e z))
+               (dy (step-diff s z))
+               (a (f64+ u dx))
+               (b (f64+ v dy)))
+          (if (and (tr/tomo-finite? a) (tr/tomo-finite? b))
+            (let ((h (hypot a b)) (q (if vertical b a)))
+              (if (and (f64> h k) (f64> h 0.0)) (f64* k (f64/ q h)) q))
+            (let* ((a2 (f64+ (f64* 0.25 u) (f64* 0.25 dx)))
+                   (b2 (f64+ (f64* 0.25 v) (f64* 0.25 dy)))
+                   (h2 (hypot a2 b2))
+                   (q2 (if vertical b2 a2)))
+              (cond
+                ((and (tr/tomo-finite? k) (f64> h2 0.0))
+                 (f64* k (f64/ q2 h2)))
+                (vertical b)
+                (t a))))))))
   ;; Both components use the same previous dual field and the same isotropic normalization.
   (def- dual ((x f64-vec) (u f64-vec) (v f64-vec) (nx i64) (k f64) (vertical bool) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx= i (f64-vec-len x)) out
       (dual x u v nx k vertical (fx+ i 1)
         (f64-vec-set out i (dual-step x nx i (f64-vec-ref u i) (f64-vec-ref v i) k vertical)))))
-  ;; Chambolle projected dual ascent: 1/8 is a safe step for this 2D forward-difference stencil.
+  ;; Chambolle projected dual ascent in scaled w = k*p coordinates: 1/8 is a safe step for this 2D stencil.
   (def- tv-loop ((p Problem) (z f64-vec) (u f64-vec) (v f64-vec) (k f64) (left i64)) -> f64-vec
     (let* ((n (problem-n p)) (nx (problem-nx p))
-           (x (primal z u v nx k (problem-positive p) 0 (f64-vec-make n 0.0))))
+           (x (primal z u v nx (problem-positive p) 0 (f64-vec-make n 0.0))))
       (if (fx= left 0) x
         (tv-loop p z (dual x u v nx k nil 0 (f64-vec-make n 0.0))
                      (dual x u v nx k t 0 (f64-vec-make n 0.0)) k (fx- left 1)))))
@@ -276,17 +293,20 @@
     (let ((nr (problem-nr p)))
       (with-ok ((y (forward p x 0 nr)))
         (back p (difference y (problem-y p) 0 0 (f64-vec-make nr 0.0)) 0 nr))))
-  ;; For a quadratic smooth term, majorization is step*||R dz||² <= ||dz||².
+  ;; For a quadratic smooth term, majorization is step*||R dz||² <= ||dz||²; backtrack if a step overflows.
   (def- trial ((p Problem) (y f64-vec) (g f64-vec) (step f64) (lambda f64) (inner i64) (left i64))
     -> (r/Result (tuple f64-vec f64) str)
     (if (or (fx= left 0) (not (f64> step 0.0))) (r/Err "tomo: TV line search exhausted")
-      (let* ((n (problem-n p)) (v (affine y g (f64- 0.0 step) nil 0 (f64-vec-make n 0.0)))
-             (x (prox p v (f64* step lambda) inner)))
-        (with-ok ((az (forward p (difference x y 0 0 (f64-vec-make n 0.0)) 0 (problem-nr p))))
-          (let ((d (norm2 (difference x y 0 0 (f64-vec-make n 0.0)))) (a (norm2 az)))
-            (if (and (tr/tomo-finite? d) (tr/tomo-finite? a) (if (f64= d 0.0) (f64= a 0.0)
-                  (f64<= (f64/ a d) (f64/ 1.000000000000001 (f64sqrt step)))))
-              (r/Ok (vec x step)) (trial p y g (f64* 0.5 step) lambda inner (fx- left 1))))))))
+      (let* ((n (problem-n p)) (v (affine y g (f64- 0.0 step) nil 0 (f64-vec-make n 0.0))))
+        (if (not (tr/tomo-data-finite? v)) (trial p y g (f64* 0.5 step) lambda inner (fx- left 1))
+          (let* ((x (prox p v (f64* step lambda) inner)) (dx (difference x y 0 0 (f64-vec-make n 0.0))))
+            (if (not (and (tr/tomo-data-finite? x) (tr/tomo-data-finite? dx)))
+              (trial p y g (f64* 0.5 step) lambda inner (fx- left 1))
+              (with-ok ((az (forward p dx 0 (problem-nr p))))
+                (let ((d (norm2 dx)) (a (norm2 az)))
+                  (if (and (tr/tomo-finite? d) (tr/tomo-finite? a) (if (f64= d 0.0) (f64= a 0.0)
+                        (f64<= (f64/ a d) (f64/ 1.000000000000001 (f64sqrt step)))))
+                    (r/Ok (vec x step)) (trial p y g (f64* 0.5 step) lambda inner (fx- left 1)))))))))))
   ;; Monotone FISTA restarts from the last accepted iterate after an uphill accelerated trial.
   (def- fista ((p Problem) (x f64-vec) (y f64-vec) (step f64) (theta f64) (old f64)
                (lambda f64) (inner i64) (left i64) (restart bool)) -> (r/Result f64-vec str)
@@ -298,7 +318,9 @@
             (t (let* ((n (problem-n p)) (t1 (f64* 0.5 (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64* 4.0 (f64* theta theta)))))))
                       (a (f64/ (f64- theta 1.0) t1)) (d (difference z x 0 0 (f64-vec-make n 0.0)))
                       (w (affine z d a nil 0 (f64-vec-make n 0.0))))
-                 (fista p z w next-step t1 value lambda inner (fx- left 1) nil))))))))
+                 (if (tr/tomo-data-finite? w)
+                   (fista p z w next-step t1 value lambda inner (fx- left 1) nil)
+                   (fista p z z next-step 1.0 value lambda inner (fx- left 1) t)))))))))
   ;; Accelerated proximal gradient for 1/2 ||Rx-y||² + lambda*TV(x), optionally constrained to x >= 0.
   (def (tomo-fista-tv p l) ((plan p) (y f64-vec) (init f64-vec) (lambda f64)
                            (steps int) (tv-steps int) (nn bool) (lim l)) -> (r/Result f64-vec str)
