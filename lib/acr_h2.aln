@@ -111,6 +111,7 @@
     acr-h2-ping
     acr-h2-close)
   (import acr_net :as net)
+  (import acr_supervisor :as sup)
   (import acr_h2_hpack :as hp)
   (import acr_h2_conn)
 
@@ -511,16 +512,18 @@
            ((H2TrWriteRes from wrote) :when (equal from writer) wrote)
            ((:after (fx+ (hp/fx-max timeout-ms 0) 5000)) nil))))))
 
-  ;; Close H2Transport tr: the writer actor closes the descriptor, then the reader is told to exit.
-  (def- transport-close ((tr H2Transport)) -> bool (!io !actors)
+  ;; Close H2Transport tr within tmo-ms, monitoring actor writer so an already-exited writer never stalls.
+  (def- transport-close ((tr H2Transport) (tmo-ms i64)) -> bool (!io !actors)
     (match tr
       ((H2TcpTransport fd) (net/acr-tcp-close fd))
       ((H2ActorTransport reader writer)
-       (let ((me (self)))
+       (let ((me (self)) (wait (if (fx> tmo-ms 0) tmo-ms 0)))
+         (monitor writer)
          (send writer (H2TrClose me))
          (let ((ok (recv-match
                      ((H2TrCloseRes from res) :when (equal from writer) res)
-                     ((:after 5000) nil))))
+                     ((list 'down p _) :when (equal p writer) nil)
+                     ((:after wait) nil))))
            (send reader (H2TrClose me))
            ok)))))
 
@@ -691,7 +694,7 @@
     (if (h2wstate-closed ws)
       ws
       (progn
-        (transport-close (h2wstate-tr ws))
+        (transport-close (h2wstate-tr ws) 5000)
         (h2wstate-with-out (h2wstate-with-closed (h2wstate-with-pending (h2wstate-with-swins ws (map)) nil) t)
           (outbuf-drop-bytes (h2wstate-out ws))))))
 
@@ -704,6 +707,13 @@
            (ws1 (if ok ws (writer-fail ws))))
       (writer-emit-evs ws1 (reverse (h2outbuf-evs ob)))
       (h2wstate-with-out ws1 (outbuf-new))))
+
+  ;; Flush queued wire bytes and close the transport, returning t iff BOTH flush and transport close succeeded.
+  (def- writer-flush-and-close ((ws H2WState) (tmo i64)) -> bool (!io !actors)
+    (let* ((ws1 (writer-flush ws tmo))
+           (flush-ok (not (h2wstate-closed ws1)))
+           (close-ok (if flush-ok (transport-close (h2wstate-tr ws1) tmo) nil)))
+      (and flush-ok close-ok)))
 
   ;; Flush everything still batched, then close the transport.
   (def- writer-close ((ws H2WState) (tmo i64)) -> H2WState (!io !actors)
@@ -873,9 +883,9 @@
       ((H2WGoAway last-sid err-code debug)
        (h2-writer-loop (writer-write ws (acr-h2-frame-goaway last-sid err-code debug))))
       ((H2WGoAwayAndClose last-sid err-code debug reply-to)
-       (writer-close (writer-write ws (acr-h2-frame-goaway last-sid err-code debug)) 3000)
-       (writer-ack reply-to)
-       'closed)
+       (let ((ok (writer-flush-and-close (writer-write ws (acr-h2-frame-goaway last-sid err-code debug)) 3000)))
+         (writer-ack-close reply-to ok)
+         'closed))
       ((H2WStop reply-to)
        (writer-close ws 3000)
        (writer-ack reply-to)
@@ -1207,14 +1217,30 @@
         ;; PRIORITY (0x2) and unknown extension frames are ignored.
         (t ss))))
 
+  ;; Confirm GOAWAY wire-buffer flush and transport close within 3.5 s; on stall kill writer & close transport.
+  (def- srv-stop-conn-close ((ss H2SrvState) (tr H2Transport)) -> sym (!io !actors)
+    (let* ((dl (fx+ (net/acr-monotonic-ns) 3500000000)) (w (h2srvstate-writer ss)) ((rep (pid H2WriterAck)) (self)))
+      (monitor w)
+      (send w (H2WGoAwayAndClose (h2srvstate-last-sid ss) 0 "server stopping" rep))
+      (let ((ok (recv-match
+                  ((H2WCloseResult from res) :when (equal from w) res)
+                  ((list 'down p _) :when (equal p w) nil)
+                  ((:after 3500) nil))))
+        (srv-wake-reader ss)
+        (srv-stop-workers ss)
+        (if ok 'stopped
+          (let ((rem (fx/ (fx- dl (net/acr-monotonic-ns)) 1000000)))
+            (sup/unlink w)
+            (sup/exit-actor w 'kill)
+            (if (not (transport-close tr rem))
+              (match tr ((H2ActorTransport rd wr) (sup/exit-actor wr 'kill) (sup/exit-actor rd 'kill) nil) (_ nil))
+              nil)
+            'timeout)))))
+
   ;; Server connection coordinator loop: processes frames and lifecycle events without blocking on handlers.
-  (def- (h2-srv-coord-loop !e) ((ss H2SrvState) (handler (fn (H2ReqMap) H2RespMap !e))) -> sym (!io !actors !e)
+  (def- (h2-srv-coord-loop !e) ((ss H2SrvState) (tr H2Transport) (handler (fn (H2ReqMap) H2RespMap !e))) -> sym (!io !actors !e)
     (recv-match
-      ((H2SrvStopConn)
-       (send (h2srvstate-writer ss) (H2WGoAwayAndClose (h2srvstate-last-sid ss) 0 "server stopping" nil))
-       (srv-wake-reader ss)
-       (srv-stop-workers ss)
-       'stopped)
+      ((H2SrvStopConn) (srv-stop-conn-close ss tr))
       ((H2SrvInEof)
        (send (h2srvstate-writer ss) (H2WStop nil))
        (srv-wake-reader ss)
@@ -1226,19 +1252,19 @@
        (srv-stop-workers ss)
        'proto-err)
       ((H2SrvWriterEv sid kind)
-       (h2-srv-coord-loop (srv-apply-writer-ev ss sid kind) handler))
+       (h2-srv-coord-loop (srv-apply-writer-ev ss sid kind) tr handler))
       ((H2SrvCtlAck)
        (h2-srv-coord-loop
-         (h2srvstate-with-ctl-pending ss (hp/fx-max 0 (fx- (h2srvstate-ctl-pending ss) 1))) handler))
+         (h2srvstate-with-ctl-pending ss (hp/fx-max 0 (fx- (h2srvstate-ctl-pending ss) 1))) tr handler))
       ((H2SrvWorkerDone sid w reuse)
-       (h2-srv-coord-loop (srv-worker-done ss sid w reuse) handler))
+       (h2-srv-coord-loop (srv-worker-done ss sid w reuse) tr handler))
       ((list 'down p _) :when (has (h2srvstate-workers ss) p)
-       (h2-srv-coord-loop (srv-worker-down ss p) handler))
+       (h2-srv-coord-loop (srv-worker-down ss p) tr handler))
       ((H2SrvWorkerIdleExit w)
-       (h2-srv-coord-loop (srv-worker-idle-exit ss w) handler))
+       (h2-srv-coord-loop (srv-worker-idle-exit ss w) tr handler))
       ((H2SrvInFrame frame)
        (if-some (r (srv-on-frame ss frame handler))
-         (h2-srv-coord-loop (srv-grant-credit r) handler)
+         (h2-srv-coord-loop (srv-grant-credit r) tr handler)
          (progn
            (srv-stop-workers ss)
            'closed)))))
@@ -1248,28 +1274,24 @@
   (def (acr-h2-serve-transport-opts !e) ((tr H2Transport) (handler (fn (H2ReqMap) H2RespMap !e))
                                          (max-body i64) (max-streams i64)) -> sym (!io !actors !e)
     (match (transport-read-exact tr "" 24 10000)
-      ((H2ExactEof)
-       (transport-close tr)
-       'bad-preface)
+      ((H2ExactEof) (transport-close tr 5000) 'bad-preface)
       ((H2ExactOk pref rest)
        (if (not (equal pref (acr-h2-preface)))
-         (progn
-           (transport-close tr)
-           'bad-preface)
+         (progn (transport-close tr 5000) 'bad-preface)
          (let* ((init-settings (acr-h2-frame-settings (list (cons 3 max-streams) (cons 4 65535) (cons 5 16384)
                                                             (cons 6 (acr-h2-max-header-list)))))
                 (ok-w (transport-write-all tr init-settings 10000)))
            (if (not ok-w)
-             (progn
-               (transport-close tr)
-               'write-err)
+             (progn (transport-close tr 5000) 'write-err)
              (let* ((coord (self))
                     (writer (spawn (lambda ()
+                              (sup/link coord)
                               (h2-writer-loop (make-h2wstate tr (acr-h2-hpack-new 4096) 65535 65535 16384
                                                 (map) nil nil coord nil (outbuf-new))))
                               nil))
                     ((reader (pid H2ReaderMsg))
                      (spawn (lambda ()
+                              (sup/link coord)
                               (transport-watch tr)
                               (h2-srv-reader-loop tr rest 16384 coord (acr-h2-reader-window)))
                               nil)))
@@ -1277,7 +1299,7 @@
                  (make-h2srvstate writer reader (acr-h2-hpack-new 4096) (map) (map) 0 nil nil 65535 0 0
                    65535 16384 4096 nil max-body max-streams
                    0 (hp/fx-max (acr-h2-max-conn-buffer) max-body) 0 0 0 (map) nil (map))
-                 handler))))))))
+                 tr handler))))))))
 
   ;; Run the HTTP/2 server protocol over an already-connected pluggable H2Transport (h2c or TLS ALPN h2).
   (def (acr-h2-serve-transport !e) ((tr H2Transport) (handler (fn (H2ReqMap) H2RespMap !e))) -> sym (!io !actors !e)
@@ -1830,9 +1852,7 @@
                                                         (cons 6 (acr-h2-max-header-list))))))
            (ok (transport-write-all tr init-wire 10000)))
       (if (not ok)
-        (progn
-          (transport-close tr)
-          nil)
+        (progn (transport-close tr 5000) nil)
         (let ((coord (spawn (lambda ()
                        (let* ((cself (self))
                               (writer (spawn (lambda ()

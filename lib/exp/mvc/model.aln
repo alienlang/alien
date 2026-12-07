@@ -29,7 +29,7 @@
     MvcRepoCfg make-mvcrepocfg mvcrepocfg-p mvcrepocfg-num-readers mvcrepocfg-stream-revoke
     mvcrepocfg-fk-checks mvcrepocfg-wall-base-ms mvcrepocfg-test-clock-enabled mvcrepocfg-test-clock-ms
     mvc-repo-default-cfg
-    MvcRepo mvcrepo-p mvcrepo-num-readers mvc-repo-start mvc-repo-start-cfg mvc-repo-stop mvc-repo-stopped-p
+    MvcRepo mvcrepo-p mvcrepo-num-readers mvc-repo-start mvc-repo-start-cfg mvc-repo-stop mvc-repo-stop-deadline mvc-repo-stopped-p
     repo-get repo-get-at repo-batch-get repo-pk-scan-asc repo-index-eq repo-index-range-asc repo-index-range-desc
     repo-count repo-compound-read repo-compound-read-at repo-read-packed repo-write-batch repo-write-batch-sync
     repo-revoke-sid! repo-bump-user-epoch! repo-set-user-role! repo-check-session-auth repo-prune-revoked-sids!
@@ -1291,6 +1291,18 @@
         (send p (WriterStop ref rep))
         (match (await-repo-reply ref 5000) ((RepBool _ b) b) (_ (not (__acr_rt_pid_alive p)))))))
 
+  ;; Stop the Writer within monotonic deadline dl-ns (capped at 5 s cooperative wait).
+  (def- stop-writer-deadline ((p (pid WriterCmd)) (dl-ns i64)) -> bool (!io !actors)
+    (if (not (__acr_rt_pid_alive p)) t
+      (let* ((ref (net/acr-monotonic-ns))
+             (rem-ms (fx/ (fx- dl-ns ref) 1000000))
+             (tmo (cond ((fx<= rem-ms 0) 0) ((fx< rem-ms 5000) rem-ms) (t 5000)))
+             ((rep (pid RepoReply)) (self)))
+        (send p (WriterStop ref rep))
+        (if (fx<= tmo 0)
+          (not (__acr_rt_pid_alive p))
+          (match (await-repo-reply ref tmo) ((RepBool _ b) b) (_ (not (__acr_rt_pid_alive p))))))))
+
   ;; Stop repository helpers even after a Writer timeout or crash. Keep its own stop queued to close the DB.
   (def mvc-repo-stop ((repo MvcRepo)) -> bool (!io !actors)
     (let* ((writer-ok (stop-writer (mvcrepo-writer repo)))
@@ -1300,6 +1312,19 @@
       (if (__acr_rt_pid_alive wm) (send wm (WmStop)) nil)
       (if (and (not (null auth)) (__acr_rt_pid_alive auth)) (wdata/lease-stop auth) nil)
       (let ((stopped (await-repo-stop repo (fx+ (net/acr-monotonic-ns) 2000000000))))
+        (and stopped writer-ok))))
+
+  ;; Stop repository actors within an absolute monotonic deadline dl-ns (clipped to <= 5 s Writer + <= 2 s helpers).
+  (def mvc-repo-stop-deadline ((repo MvcRepo) (dl-ns i64)) -> bool (!io !actors)
+    (let* ((writer-ok (stop-writer-deadline (mvcrepo-writer repo) dl-ns))
+           (wm (mvcrepo-revoke-wm repo)) (auth (mvcrepo-lease-auth repo)))
+      (if (readers-stopped-p (mvcrepo-readers repo) (mvcrepo-num-readers repo)) nil
+        (stop-readers (mvcrepo-readers repo) 0 (mvcrepo-num-readers repo) 0 nil))
+      (if (__acr_rt_pid_alive wm) (send wm (WmStop)) nil)
+      (if (and (not (null auth)) (__acr_rt_pid_alive auth)) (wdata/lease-stop auth) nil)
+      (let* ((cap2 (fx+ (net/acr-monotonic-ns) 2000000000))
+             (until (if (fx< dl-ns cap2) dl-ns cap2))
+             (stopped (await-repo-stop repo until)))
         (and stopped writer-ok))))
 
   ;; Await matching RepoReply while draining and discarding any late timed-out replies.
