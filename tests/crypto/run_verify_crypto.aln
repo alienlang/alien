@@ -241,7 +241,7 @@
              (list runner "bench/verify/crypto/check-chacha-ghash-extraction.aln" "--check")
              "[PASS] ChaCha20 and GHASH extracted Lean definitions are current")))))))
 
-;; Step 3 body for one extra suite: handles aes_ct_test, csprng_secret_test (with auto --qemu), and generic suites.
+;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
   (let ((f (cat "tests/crypto/" name)))
     (cond
@@ -269,6 +269,8 @@
                       (list runner "--lib-dir" "lib" f)
                       (list runner "--lib-dir" "lib" f "--" "--qemu" qemu))))
          (step g (cat f " (alien-run)") argv "PASS csprng_secret_test")))
+      ((equal name "wasm32_crypto_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "WASM32_CRYPTO_OK"))
       ((s/starts-with (sh/read-file-or f "") "#!")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) ""))
       (t
