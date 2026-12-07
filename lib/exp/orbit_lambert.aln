@@ -142,6 +142,16 @@
                     (f64- (f64* 0.5 (sq q)) (f64* 0.16666666666666666 (f64* (sq n) (f64/ d3 d1)))))))
         (f64- x (f64/ top bot)))))
 
+  ;; Once the bracket is two adjacent doubles, accepts the endpoint nearer the target time when the
+  ;; neighbour's residual has the opposite sign. Near x = +-1 one ulp of x moves T by more than 2e-13 T.
+  (def- adjacent-root ((x f64) (delta f64) (other f64) (target f64) (ll f64) (d f64) (m f64)) -> f64
+    (let ((rest (f64- (tof other ll d m) target)))
+      (cond
+        ((f64< (ab delta) (f64* 2.0e-13 target)) x)
+        ((not (or (and (f64< delta 0.0) (not (f64< rest 0.0))) (and (f64> delta 0.0) (not (f64> rest 0.0))))) -2.0)
+        ((and (fin rest) (f64< (ab rest) (ab delta)) (f64> other -1.0)) other)
+        (t x))))
+
   ;; Keeps every Householder iterate on the selected monotone branch; bisects on overshoot.
   (def- solve ((x f64) (lo f64) (hi f64) (target f64) (ll f64) (d f64) (m f64) (left bool)
                (budget i64)) -> f64
@@ -155,7 +165,7 @@
                   (step (if (and (f64= m 0.0) (f64< (ab (f64- x 1.0)) 0.01))
                           (parabolic-step x time target ll d) (householder x time target ll d))))
              (if (or (f64= mid p) (f64= mid q))
-               (if (f64< (ab delta) (f64* 2.0e-13 target)) x -2.0)
+               (if (fin delta) (adjacent-root x delta (if up q p) target ll d m) -2.0)
                (solve (if (and (f64> step p) (f64< step q)) step mid)
                  p q target ll d m left (fx- budget 1))))))))
 
