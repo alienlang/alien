@@ -74,95 +74,95 @@
     (is-jps bool)
     (max-exp i64)
     (bctx (? BatchCtx))
-    (qi i64))
+    (qi i64)
+    (stamp i64))
 
-  ;; Local closed-world 4-ary min-heap helpers for zero cross-module overhead in grid hot loops.
-  (def- gheap-copy ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (gheap-copy src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+  ;; Local closed-world 4-ary min-heap over one !f64-vec for the A*/JPS hot loops: lane 0 holds the size and entry
+  ;; i holds its key at 2i+1 and its cell at 2i+2. Keys and g costs are integers below 2^53 (at most 2^24 padded
+  ;; cells times the diagonal step cost), so f64 lanes order and add them exactly without fixnum overflow checks.
+  (def- gheap-new () -> !f64-vec (f64-vec-make 513 0.0))
 
-  ;; Doubles local heap capacity up to vec-cap when full.
-  (def- gheap-grow ((h !i64-vec) (need i64)) -> !i64-vec
+  ;; Copies the first n lanes of a full heap into a larger buffer.
+  (def- gheap-copy ((src &f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (gheap-copy src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Doubles local heap capacity up to vec-cap when full; sz entries are live.
+  (def- gheap-grow ((h !f64-vec) (sz i64) (need i64)) -> !f64-vec
     (let* ((cur (len h))
            (dbl (fxshl cur 1))
            (next (if (fx> dbl need) dbl need))
-           (cap (if (fx> next 33554432) 33554432 next))
-           (used (fx+ (fxshl (i64-vec-ref h 0) 1) 1)))
-      (gheap-copy h (i64-vec-make cap 0) 0 used)))
+           (cap (if (fx> next 33554432) 33554432 next)))
+      (gheap-copy h (f64-vec-make cap 0.0) 0 (fx+ (fxshl sz 1) 1))))
 
-  ;; Hole-sifting 4-ary sift-up on local grid heap.
-  (def- gheap-sift-up ((h !i64-vec) (idx i64) (key i64) (val i64)) -> !i64-vec
+  ;; Hole-sifting 4-ary sift-up on the local grid heap.
+  (def- gheap-sift-up ((h !f64-vec) (idx i64) (key f64) (val f64)) -> !f64-vec
     (if (fx= idx 0)
-      (i64-vec-set (i64-vec-set h 1 key) 2 val)
+      (f64-vec-set (f64-vec-set h 1 key) 2 val)
       (let* ((par (fxshr (fx- idx 1) 2))
              (po (fx+ (fxshl par 1) 1))
-             (pk (i64-vec-ref h po)))
-        (if (fx< key pk)
-          (let ((io (fx+ (fxshl idx 1) 1)) (pv (i64-vec-ref h (fx+ po 1))))
-            (gheap-sift-up (i64-vec-set (i64-vec-set h io pk) (fx+ io 1) pv) par key val))
+             (pk (f64-vec-ref h po)))
+        (if (f64< key pk)
+          (let ((io (fx+ (fxshl idx 1) 1)) (pv (f64-vec-ref h (fx+ po 1))))
+            (gheap-sift-up (f64-vec-set (f64-vec-set h io pk) (fx+ io 1) pv) par key val))
           (let ((io (fx+ (fxshl idx 1) 1)))
-            (i64-vec-set (i64-vec-set h io key) (fx+ io 1) val))))))
+            (f64-vec-set (f64-vec-set h io key) (fx+ io 1) val))))))
 
-  ;; Pushes (key, val) into the local 4-ary min-heap in place.
-  (def- gheap-push ((h !i64-vec) (key i64) (val i64)) -> !i64-vec
-    (let* ((sz (i64-vec-ref h 0))
+  ;; Pushes (key, cell) into the local 4-ary min-heap in place.
+  (def- gheap-push ((h !f64-vec) (key f64) (val f64)) -> !f64-vec
+    (let* ((sz (f64->int (f64-vec-ref h 0)))
            (need (fx+ (fxshl (fx+ sz 1) 1) 1))
-           ((h1 !i64-vec) (if (fx<= need (len h)) h (gheap-grow h need)))
-           ((h2 !i64-vec) (i64-vec-set h1 0 (fx+ sz 1))))
+           ((h1 !f64-vec) (if (fx<= need (len h)) h (gheap-grow h sz need)))
+           ((h2 !f64-vec) (f64-vec-set h1 0 (f64 (fx+ sz 1)))))
       (gheap-sift-up h2 sz key val)))
 
-  ;; Hole-sifting 4-ary sift-down on local grid heap with 4-load tournament fast path.
-  (def- gheap-sift-down ((h !i64-vec) (idx i64) (sz i64) (key i64) (val i64)) -> !i64-vec
+  ;; Hole-sifting 4-ary sift-down with a 4-load tournament fast path; the first smallest child wins ties.
+  (def- gheap-sift-down ((h !f64-vec) (idx i64) (sz i64) (key f64) (val f64)) -> !f64-vec
     (let ((c0 (fx+ (fxshl idx 2) 1)))
       (cond
         ((fx>= c0 sz)
          (let ((io (fx+ (fxshl idx 1) 1)))
-           (i64-vec-set (i64-vec-set h io key) (fx+ io 1) val)))
+           (f64-vec-set (f64-vec-set h io key) (fx+ io 1) val)))
         ((fx< (fx+ c0 3) sz)
          (let* ((o0 (fx+ (fxshl c0 1) 1))
-                (k0 (i64-vec-ref h o0))
-                (k1 (i64-vec-ref h (fx+ o0 2)))
-                (k2 (i64-vec-ref h (fx+ o0 4)))
-                (k3 (i64-vec-ref h (fx+ o0 6)))
-                (bo1 (if (fx< k1 k0) (fx+ o0 2) o0))
-                (bk1 (if (fx< k1 k0) k1 k0))
-                (bo2 (if (fx< k3 k2) (fx+ o0 6) (fx+ o0 4)))
-                (bk2 (if (fx< k3 k2) k3 k2))
-                (bo (if (fx< bk2 bk1) bo2 bo1))
-                (bk (if (fx< bk2 bk1) bk2 bk1)))
-           (if (fx< bk key)
-             (let ((io (fx+ (fxshl idx 1) 1)) (bv (i64-vec-ref h (fx+ bo 1))))
-               (gheap-sift-down (i64-vec-set (i64-vec-set h io bk) (fx+ io 1) bv) (fxshr (fx- bo 1) 1) sz key val))
+                (k0 (f64-vec-ref h o0)) (k1 (f64-vec-ref h (fx+ o0 2)))
+                (k2 (f64-vec-ref h (fx+ o0 4))) (k3 (f64-vec-ref h (fx+ o0 6)))
+                (bo1 (if (f64< k1 k0) (fx+ o0 2) o0)) (bk1 (if (f64< k1 k0) k1 k0))
+                (bo2 (if (f64< k3 k2) (fx+ o0 6) (fx+ o0 4))) (bk2 (if (f64< k3 k2) k3 k2))
+                (bo (if (f64< bk2 bk1) bo2 bo1)) (bk (if (f64< bk2 bk1) bk2 bk1)))
+           (if (f64< bk key)
+             (let ((io (fx+ (fxshl idx 1) 1)) (bv (f64-vec-ref h (fx+ bo 1))))
+               (gheap-sift-down (f64-vec-set (f64-vec-set h io bk) (fx+ io 1) bv) (fxshr (fx- bo 1) 1) sz key val))
              (let ((io (fx+ (fxshl idx 1) 1)))
-               (i64-vec-set (i64-vec-set h io key) (fx+ io 1) val)))))
+               (f64-vec-set (f64-vec-set h io key) (fx+ io 1) val)))))
         (t
          (let* ((o0 (fx+ (fxshl c0 1) 1))
-                (k0 (i64-vec-ref h o0))
+                (k0 (f64-vec-ref h o0))
                 (c1 (fx+ c0 1))
-                (k1 (if (fx< c1 sz) (i64-vec-ref h (fx+ o0 2)) k0))
-                (bo1 (if (and (fx< c1 sz) (fx< k1 k0)) (fx+ o0 2) o0))
-                (bk1 (if (and (fx< c1 sz) (fx< k1 k0)) k1 k0))
+                (k1 (if (fx< c1 sz) (f64-vec-ref h (fx+ o0 2)) k0))
+                (bo1 (if (and (fx< c1 sz) (f64< k1 k0)) (fx+ o0 2) o0))
+                (bk1 (if (and (fx< c1 sz) (f64< k1 k0)) k1 k0))
                 (c2 (fx+ c0 2))
-                (k2 (if (fx< c2 sz) (i64-vec-ref h (fx+ o0 4)) bk1))
-                (bo (if (and (fx< c2 sz) (fx< k2 bk1)) (fx+ o0 4) bo1))
-                (bk (if (and (fx< c2 sz) (fx< k2 bk1)) k2 bk1)))
-           (if (fx< bk key)
-             (let ((io (fx+ (fxshl idx 1) 1)) (bv (i64-vec-ref h (fx+ bo 1))))
-               (gheap-sift-down (i64-vec-set (i64-vec-set h io bk) (fx+ io 1) bv) (fxshr (fx- bo 1) 1) sz key val))
+                (k2 (if (fx< c2 sz) (f64-vec-ref h (fx+ o0 4)) bk1))
+                (bo (if (and (fx< c2 sz) (f64< k2 bk1)) (fx+ o0 4) bo1))
+                (bk (if (and (fx< c2 sz) (f64< k2 bk1)) k2 bk1)))
+           (if (f64< bk key)
+             (let ((io (fx+ (fxshl idx 1) 1)) (bv (f64-vec-ref h (fx+ bo 1))))
+               (gheap-sift-down (f64-vec-set (f64-vec-set h io bk) (fx+ io 1) bv) (fxshr (fx- bo 1) 1) sz key val))
              (let ((io (fx+ (fxshl idx 1) 1)))
-               (i64-vec-set (i64-vec-set h io key) (fx+ io 1) val))))))))
+               (f64-vec-set (f64-vec-set h io key) (fx+ io 1) val))))))))
 
-  ;; Pops minimum entry from the local 4-ary min-heap in place.
-  (def- gheap-pop ((h !i64-vec)) -> !i64-vec
-    (let ((sz (i64-vec-ref h 0)))
+  ;; Pops the minimum entry from the local 4-ary min-heap in place.
+  (def- gheap-pop ((h !f64-vec)) -> !f64-vec
+    (let ((sz (f64->int (f64-vec-ref h 0))))
       (cond
         ((fx<= sz 0) h)
-        ((fx= sz 1) (i64-vec-set h 0 0))
+        ((fx= sz 1) (f64-vec-set h 0 0.0))
         (t
          (let* ((nsz (fx- sz 1))
                 (lo (fx+ (fxshl nsz 1) 1))
-                (lk (i64-vec-ref h lo))
-                (lv (i64-vec-ref h (fx+ lo 1)))
-                ((h1 !i64-vec) (i64-vec-set h 0 nsz)))
+                (lk (f64-vec-ref h lo))
+                (lv (f64-vec-ref h (fx+ lo 1)))
+                ((h1 !f64-vec) (f64-vec-set h 0 (f64 nsz))))
            (gheap-sift-down h1 0 nsz lk lv))))))
 
   ;; Grid width in cells.
@@ -413,8 +413,8 @@
 
   ;; Counts reconstructed path vertices while preserving ws/heap/out uniqueness, then tail-calls recon-fill.
   (def- recon-count ((cfg GridQCfg) (stamp i64) (cur i64) (steps i64) (exp i64)
-                     (ws !i64-vec) (heap !i64-vec) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
-    (let ((par (fx- (fxand (i64-vec-ref ws (fx+ (fxshl cur 1) 1)) 33554431) 1)))
+                     (ws !f64-vec) (heap !f64-vec) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
+    (let ((par (fx- (fxand (f64->int (f64-vec-ref ws (fx+ (fxshl cur 1) 1))) 33554431) 1)))
       (cond
         ((or (fx< par 0) (fx>= steps (gridqcfg-pn cfg)))
          (let ((plen (fx+ steps 1)))
@@ -432,11 +432,11 @@
 
   ;; Fills xs and ys in one backward pass while keeping ws unique, then tail-calls finish-grid-search.
   (def- recon-fill ((cfg GridQCfg) (stamp i64) (cur i64) (idx i64) (plen i64) (exp i64)
-                    (xs !i32-vec) (ys !i32-vec) (ws !i64-vec) (heap !i64-vec)
+                    (xs !i32-vec) (ys !i32-vec) (ws !f64-vec) (heap !f64-vec)
                     (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
     (let* ((s (gridqcfg-s cfg))
            (cy (fx/ cur s)) (cx (fx- cur (fx* cy s)))
-           (par (fx- (fxand (i64-vec-ref ws (fx+ (fxshl cur 1) 1)) 33554431) 1)))
+           (par (fx- (fxand (f64->int (f64-vec-ref ws (fx+ (fxshl cur 1) 1))) 33554431) 1)))
       (cond
         ((or (fx< par 0) (fx<= idx 0))
          (let* ((xs-fin (i32-vec-set xs 0 (fx- cx 1)))
@@ -457,7 +457,7 @@
            (recon-fill cfg stamp par (fx- idx rem) plen exp xs2 ys2 ws heap out))))))
 
   ;; Dispatches single-query return or advances to the next A*/JPS batch query reusing ws and heap.
-  (def- finish-grid-search ((cfg GridQCfg) (stamp i64) (path GridPath) (ws !i64-vec) (heap !i64-vec)
+  (def- finish-grid-search ((cfg GridQCfg) (stamp i64) (path GridPath) (ws !f64-vec) (heap !f64-vec)
                             (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
     (let* (((out2 (!vec GridPath)) (vec-set out (gridqcfg-qi cfg) path))
            (bctx (gridqcfg-bctx cfg)))
@@ -483,96 +483,75 @@
   (def- dir-dy ((d i64)) -> i64
     (cond ((fx= d 0) -1) ((fx= d 1) 1) ((fx= d 4) -1) ((fx= d 5) -1) ((fx= d 6) 1) ((fx= d 7) 1) (t 0)))
 
-  ;; Relaxes cardinal (0..3) and optional diagonal (4..7) neighbors with zero helper calls on octile fast path.
-  (def- astar-relax ((cfg GridQCfg) (u i64) (uxy i64) (gu i64) (dcm i64)
-                     (stamp i64) (exp i64) (ws !i64-vec) (heap !i64-vec)
-                     (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
-    (let ((d (fxshr dcm 4))
-          (cmask (fxand dcm 15))
-          (lim-d (if (gridqcfg-diag cfg) 8 4)))
-      (if (fx>= d lim-d)
-        (astar-loop cfg stamp exp ws heap out)
-        (let* ((s (gridqcfg-s cfg))
-               (nv (cond
-                     ((fx= d 0) (fx- u s))
-                     ((fx= d 1) (fx+ u s))
-                     ((fx= d 2) (fx- u 1))
-                     ((fx= d 3) (fx+ u 1))
-                     ((fx= d 4) (fx- (fx- u s) 1))
-                     ((fx= d 5) (fx+ (fx- u s) 1))
-                     ((fx= d 6) (fx- (fx+ u s) 1))
-                     (t (fx+ (fx+ u s) 1))))
-               (walk (fx= (u8-vec-ref (gridqcfg-pad cfg) nv) 0))
-               (legal
-                 (cond
-                   ((not walk) nil)
-                   ((fx< d 4) t)
-                   ((gridqcfg-cc cfg) t)
-                   ((fx= d 4) (fx= (fxand cmask 5) 5))
-                   ((fx= d 5) (fx= (fxand cmask 9) 9))
-                   ((fx= d 6) (fx= (fxand cmask 6) 6))
-                   (t (fx= (fxand cmask 10) 10))))
-               (cm2 (if (and (fx< d 4) walk) (fxor cmask (fxshl 1 d)) cmask))
-               (ndcm (fxor (fxshl (fx+ d 1) 4) cm2)))
-          (if (not legal)
-            (astar-relax cfg u uxy gu ndcm stamp exp ws heap out)
-            (let* ((nvo (fxshl nv 1))
-                   (st (fxshr (i64-vec-ref ws (fx+ nvo 1)) 25))
-                   (ng (fx+ gu (if (fx< d 4) 93222358 131836323))))
-              (cond
-                ((or (fx= st (fx+ stamp 1)) (and (fx= st stamp) (fx>= ng (i64-vec-ref ws nvo))))
-                 (astar-relax cfg u uxy gu ndcm stamp exp ws heap out))
-                ((fx>= (i64-vec-ref heap 0) 16777214)
-                 (res/Err "pathfind: heap capacity exceeded"))
-                (t
-                 (let* ((ux (fxshr uxy 24)) (uy (fxand uxy 16777215))
-                        (vx (cond ((or (fx= d 2) (fx= d 4) (fx= d 6)) (fx- ux 1))
-                                  ((or (fx= d 3) (fx= d 5) (fx= d 7)) (fx+ ux 1))
-                                  (t ux)))
-                        (vy (cond ((or (fx= d 0) (fx= d 4) (fx= d 5)) (fx- uy 1))
-                                  ((or (fx= d 1) (fx= d 6) (fx= d 7)) (fx+ uy 1))
-                                  (t uy)))
-                        (hc (gridqcfg-hcode cfg))
-                        (gx (gridqcfg-gx cfg)) (gy (gridqcfg-gy cfg))
-                        (hv (if (fx= hc 0)
-                              (let* ((dx0 (fx- vx gx)) (adx (if (fx< dx0 0) (fx- 0 dx0) dx0))
-                                     (dy0 (fx- vy gy)) (ady (if (fx< dy0 0) (fx- 0 dy0) dy0)))
-                                (if (fx< adx ady)
-                                  (fx+ (fx* ady 93222358) (fx* adx 38613965))
-                                  (fx+ (fx* adx 93222358) (fx* ady 38613965))))
-                              (grid-h hc vx vy gx gy)))
-                        ((ws2 !i64-vec) (i64-vec-set (i64-vec-set ws nvo ng) (fx+ nvo 1)
-                                          (fxor (fxshl stamp 25) (fx+ u 1))))
-                        ((h2 !i64-vec) (gheap-push heap (fx+ ng hv) nv)))
-                   (astar-relax cfg u uxy gu ndcm stamp exp ws2 h2 out))))))))))
+  ;; One inline A* direction (only inside astar-expand, whose ws, heap, gu, lo, hi, mw, hc, gx and gy it uses):
+  ;; relaxes cell nv at step cost when legal and not closed, and stale or strictly cheaper than its open cost,
+  ;; rebinding ws and heap; a full heap returns the capacity error instead of body. A cell's meta lane holds
+  ;; stamp * 2^25 + parent + 1, so meta >= hi means closed and lo <= meta < hi means open in this query.
+  (defmacro astar-dir-m (legal nv step vx vy body)
+    `(let* ((_nv ,nv) (_ng (f64+ gu ,step))
+            (_go (and ,legal
+                      (let ((_m (f64-vec-ref ws (fx+ (fxshl _nv 1) 1))))
+                        (and (f64< _m hi) (or (f64< _m lo) (f64< _ng (f64-vec-ref ws (fxshl _nv 1)))))))))
+       (if (and _go (not (f64< (f64-vec-ref heap 0) 16777214.0)))
+         (res/Err "pathfind: heap capacity exceeded")
+         (let* (((ws !f64-vec) (if _go (f64-vec-set (f64-vec-set ws (fxshl _nv 1) _ng) (fx+ (fxshl _nv 1) 1) mw) ws))
+                ((heap !f64-vec)
+                 (if _go
+                   (let ((_hv (if (fx= hc 0)
+                                (let* ((_dx (fx- ,vx gx)) (_ax (if (fx< _dx 0) (fx- 0 _dx) _dx))
+                                       (_dy (fx- ,vy gy)) (_ay (if (fx< _dy 0) (fx- 0 _dy) _dy)))
+                                  (if (fx< _ax _ay)
+                                    (fx+ (fx* _ay 93222358) (fx* _ax 38613965))
+                                    (fx+ (fx* _ax 93222358) (fx* _ay 38613965))))
+                                (grid-h hc ,vx ,vy gx gy))))
+                     (gheap-push heap (f64+ _ng (f64 _hv)) (f64 _nv)))
+                   heap)))
+           ,body))))
+
+  ;; Expands closed cell u in one straight-line pass: its N, S, W, E and, with diagonal movement, its NW, NE, SW and SE
+  ;; neighbors in that fixed order (diagonals need both adjacent cardinals walkable unless corners may be cut).
+  (def- astar-expand ((cfg GridQCfg) (u i64) (gu f64) (exp i64) (ws !f64-vec) (heap !f64-vec)
+                      (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
+    (let* ((pad (gridqcfg-pad cfg)) (s (gridqcfg-s cfg)) (stamp (gridqcfg-stamp cfg)) (cc (gridqcfg-cc cfg))
+           (hc (gridqcfg-hcode cfg)) (gx (gridqcfg-gx cfg)) (gy (gridqcfg-gy cfg))
+           (lo (f64 (fxshl stamp 25))) (hi (f64 (fxshl (fx+ stamp 1) 25))) (mw (f64 (fxor (fxshl stamp 25) (fx+ u 1))))
+           (uy (fx/ u s)) (ux (fx- u (fx* uy s))) (n (fx- u s)) (so (fx+ u s))
+           (wn (fx= (u8-vec-ref pad n) 0)) (wso (fx= (u8-vec-ref pad so) 0))
+           (ww (fx= (u8-vec-ref pad (fx- u 1)) 0)) (we (fx= (u8-vec-ref pad (fx+ u 1)) 0)))
+      (astar-dir-m wn n 93222358.0 ux (fx- uy 1)
+        (astar-dir-m wso so 93222358.0 ux (fx+ uy 1)
+          (astar-dir-m ww (fx- u 1) 93222358.0 (fx- ux 1) uy
+            (astar-dir-m we (fx+ u 1) 93222358.0 (fx+ ux 1) uy
+              (if (not (gridqcfg-diag cfg)) (astar-loop cfg stamp exp ws heap out)
+                (astar-dir-m (and (fx= (u8-vec-ref pad (fx- n 1)) 0) (or cc (and wn ww))) (fx- n 1) 131836323.0 (fx- ux 1) (fx- uy 1)
+                  (astar-dir-m (and (fx= (u8-vec-ref pad (fx+ n 1)) 0) (or cc (and wn we))) (fx+ n 1) 131836323.0 (fx+ ux 1) (fx- uy 1)
+                    (astar-dir-m (and (fx= (u8-vec-ref pad (fx- so 1)) 0) (or cc (and wso ww))) (fx- so 1) 131836323.0 (fx- ux 1) (fx+ uy 1)
+                      (astar-dir-m (and (fx= (u8-vec-ref pad (fx+ so 1)) 0) (or cc (and wso we))) (fx+ so 1) 131836323.0
+                        (fx+ ux 1) (fx+ uy 1)
+                        (astar-loop cfg stamp exp ws heap out))))))))))))
 
   ;; Main 4-ary heap A* loop with 6 live params; handles both single queries and zero-alloc batches.
   (def- astar-loop ((cfg GridQCfg) (stamp i64) (exp i64)
-                    (ws !i64-vec) (heap !i64-vec) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
-    (if (fx<= (i64-vec-ref heap 0) 0)
+                    (ws !f64-vec) (heap !f64-vec) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
+    (if (not (f64> (f64-vec-ref heap 0) 0.0))
       (finish-grid-search cfg stamp (no-path exp) ws heap out)
-      (let* ((u (i64-vec-ref heap 2))
-             ((h1 !i64-vec) (gheap-pop heap))
+      (let* ((u (f64->int (f64-vec-ref heap 2)))
+             ((h1 !f64-vec) (gheap-pop heap))
              (uo (fxshl u 1))
-             (meta (i64-vec-ref ws (fx+ uo 1)))
-             (st (fxshr meta 25)))
+             (meta (f64-vec-ref ws (fx+ uo 1))))
         (cond
-          ((fx= st (fx+ stamp 1))
+          ((not (f64< meta (f64 (fxshl (fx+ stamp 1) 25))))
            (astar-loop cfg stamp exp ws h1 out))
           ((fx= u (gridqcfg-goal cfg))
            (recon-count cfg stamp u 0 exp ws h1 out))
           ((fx>= exp (gridqcfg-max-exp cfg)) (res/Err "pathfind: max-expansions limit exceeded"))
           (t
-           (let* ((gu (i64-vec-ref ws uo))
-                  (s (gridqcfg-s cfg))
-                  (uy (fx/ u s))
-                  (ux (fx- u (fx* uy s)))
-                  ((ws1 !i64-vec) (i64-vec-set ws (fx+ uo 1) (fxor (fxshl (fx+ stamp 1) 25) (fxand meta 33554431)))))
-             (astar-relax cfg u (fxor (fxshl ux 24) uy) gu 0 stamp (fx+ exp 1) ws1 h1 out)))))))
+           (let ((gu (f64-vec-ref ws uo)))
+             (astar-expand cfg u gu (fx+ exp 1) (f64-vec-set ws (fx+ uo 1) (f64+ meta 33554432.0)) h1 out)))))))
 
   ;; Advances A* batch execution over queries 0..qcount-1 reusing ws and heap with O(1) stamp resets.
   (def- astar-batch-step ((pad u8-vec) (s i64) (pn i64) (hcode i64) (diag bool) (cc bool) (max-exp i64)
-                          (stamp i64) (ws !i64-vec) (heap !i64-vec)
+                          (stamp i64) (ws !f64-vec) (heap !f64-vec)
                           (bctx BatchCtx) (qi i64) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
     (if (fx>= qi (batchctx-qcount bctx))
       (res/Ok out)
@@ -591,9 +570,9 @@
           (t
            (let* ((so (fxshl sp 1))
                   (f0 (grid-h hcode sx sy gx gy))
-                  ((ws1 !i64-vec) (i64-vec-set (i64-vec-set ws so 0) (fx+ so 1) (fxshl stamp 25)))
-                  ((h1 !i64-vec) (gheap-push (lim/heap-reset heap) f0 sp))
-                  (cfg (make-gridqcfg pad s pn gx gy gp hcode diag cc nil max-exp bctx qi)))
+                  ((ws1 !f64-vec) (f64-vec-set (f64-vec-set ws so 0.0) (fx+ so 1) (f64 (fxshl stamp 25))))
+                  ((h1 !f64-vec) (gheap-push (f64-vec-set heap 0 0.0) (f64 f0) (f64 sp)))
+                  (cfg (make-gridqcfg pad s pn gx gy gp hcode diag cc nil max-exp bctx qi stamp)))
              (astar-loop cfg stamp 0 ws1 h1 out)))))))
 
   ;; Runs 4-ary heap A* from (sx, sy) to (gx, gy) under explicit options.
@@ -618,11 +597,11 @@
                (let* ((hcode (heur-code (gridopts-heuristic opts)))
                       (so (fxshl sp 1))
                       (f0 (grid-h hcode (fx+ sxi 1) (fx+ syi 1) (fx+ gxi 1) (fx+ gyi 1)))
-                      ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fxshl pn 1) 0) so 0) (fx+ so 1) (fxshl 2 25)))
-                      ((heap !i64-vec) (gheap-push (lim/heap-new 256) f0 sp))
+                      ((ws !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fxshl pn 1) 0.0) so 0.0) (fx+ so 1) (f64 (fxshl 2 25))))
+                      ((heap !f64-vec) (gheap-push (gheap-new) (f64 f0) (f64 sp)))
                       (cfg (make-gridqcfg pad s pn (fx+ gxi 1) (fx+ gyi 1) gp hcode
                              (gridopts-diagonal opts) (gridopts-corner-cut opts) nil
-                             (lim/pathlimits-max-expansions (gridopts-limits opts)) nil 0)))
+                             (lim/pathlimits-max-expansions (gridopts-limits opts)) nil 0 2)))
                  (match (astar-loop cfg 2 0 ws heap (vec-make 1 (no-path 0)))
                    ((res/Err e) (res/Err e))
                    ((res/Ok v) (res/Ok (at v 0)))))))))))))
@@ -656,8 +635,8 @@
          (match (check-batch-coords (gridmap-w g) (gridmap-h g) sxs sys gxs gys 0 q)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (let* (((ws !i64-vec) (i64-vec-make (fxshl pn 1) 0))
-                   ((heap !i64-vec) (lim/heap-new 256))
+            (let* (((ws !f64-vec) (f64-vec-make (fxshl pn 1) 0.0))
+                   ((heap !f64-vec) (gheap-new))
                    ((out (!vec GridPath)) (vec-make q (no-path 0))))
               (astar-batch-step (gridmap-padded g) (gridmap-stride g) pn
                 (heur-code (gridopts-heuristic opts))
@@ -834,8 +813,8 @@
       (t (jps-jump-d pad (fx+ u (fx+ dx (fx* dy s))) dx (fx* dy s) goal s cc))))
 
   ;; Expands every set direction bit in dmask via jump scans with 10 live params, then tail-calls jps-loop.
-  (def- jps-expand-mask ((cfg GridQCfg) (u i64) (uxy i64) (gu i64) (d i64) (dmask i64)
-                         (stamp i64) (exp i64) (ws !i64-vec) (heap !i64-vec)
+  (def- jps-expand-mask ((cfg GridQCfg) (u i64) (uxy i64) (gu f64) (d i64) (dmask i64)
+                         (stamp i64) (exp i64) (ws !f64-vec) (heap !f64-vec)
                          (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
     (cond
       ((fx>= d 8) (jps-loop cfg stamp exp ws heap out))
@@ -858,51 +837,50 @@
                   (step-c (if (or (fx= adx 0) (fx= ady 0))
                             (fx* (fx+ adx ady) 93222358)
                             (fx* adx 131836323)))
-                  (ng (fx+ gu step-c))
+                  (ng (f64+ gu (f64 step-c)))
                   (jo (fxshl jp 1))
-                  (meta (i64-vec-ref ws (fx+ jo 1)))
-                  (st (fxshr meta 25)))
+                  (meta (f64-vec-ref ws (fx+ jo 1))))
              (cond
-               ((or (fx= st (fx+ stamp 1)) (and (fx= st stamp) (fx>= ng (i64-vec-ref ws jo))))
+               ((or (not (f64< meta (f64 (fxshl (fx+ stamp 1) 25))))
+                    (and (not (f64< meta (f64 (fxshl stamp 25)))) (not (f64< ng (f64-vec-ref ws jo)))))
                 (jps-expand-mask cfg u uxy gu (fx+ d 1) dmask stamp exp ws heap out))
-               ((fx>= (i64-vec-ref heap 0) 16777214)
+               ((not (f64< (f64-vec-ref heap 0) 16777214.0))
                 (res/Err "pathfind: heap capacity exceeded"))
                (t
-                (let* ((nf (fx+ ng (grid-h 0 jx jy (gridqcfg-gx cfg) (gridqcfg-gy cfg))))
-                       ((ws2 !i64-vec) (i64-vec-set (i64-vec-set ws jo ng) (fx+ jo 1)
-                                         (fxor (fxshl stamp 25) (fx+ u 1))))
-                       ((h2 !i64-vec) (gheap-push heap nf jp)))
+                (let* ((nf (f64+ ng (f64 (grid-h 0 jx jy (gridqcfg-gx cfg) (gridqcfg-gy cfg)))))
+                       ((ws2 !f64-vec) (f64-vec-set (f64-vec-set ws jo ng) (fx+ jo 1)
+                                         (f64 (fxor (fxshl stamp 25) (fx+ u 1)))))
+                       ((h2 !f64-vec) (gheap-push heap nf (f64 jp))))
                   (jps-expand-mask cfg u uxy gu (fx+ d 1) dmask stamp exp ws2 h2 out))))))))))
 
   ;; Main Jump Point Search loop with 6 live params supporting single queries and zero-alloc batches.
   (def- jps-loop ((cfg GridQCfg) (stamp i64) (exp i64)
-                  (ws !i64-vec) (heap !i64-vec) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
-    (if (fx<= (i64-vec-ref heap 0) 0)
+                  (ws !f64-vec) (heap !f64-vec) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
+    (if (not (f64> (f64-vec-ref heap 0) 0.0))
       (finish-grid-search cfg stamp (no-path exp) ws heap out)
-      (let* ((u (i64-vec-ref heap 2))
-             ((h1 !i64-vec) (gheap-pop heap))
+      (let* ((u (f64->int (f64-vec-ref heap 2)))
+             ((h1 !f64-vec) (gheap-pop heap))
              (uo (fxshl u 1))
-             (meta (i64-vec-ref ws (fx+ uo 1)))
-             (st (fxshr meta 25)))
+             (meta (f64-vec-ref ws (fx+ uo 1))))
         (cond
-          ((fx= st (fx+ stamp 1))
+          ((not (f64< meta (f64 (fxshl (fx+ stamp 1) 25))))
            (jps-loop cfg stamp exp ws h1 out))
           ((fx= u (gridqcfg-goal cfg))
            (recon-count cfg stamp u 0 exp ws h1 out))
           ((fx>= exp (gridqcfg-max-exp cfg)) (res/Err "pathfind: max-expansions limit exceeded"))
           (t
-           (let* ((gu (i64-vec-ref ws uo))
-                  (par (fx- (fxand meta 33554431) 1))
+           (let* ((gu (f64-vec-ref ws uo))
+                  (par (fx- (fxand (f64->int meta) 33554431) 1))
                   (s (gridqcfg-s cfg))
                   (uy (fx/ u s))
                   (ux (fx- u (fx* uy s)))
                   (dmask (jps-pruned-mask (gridqcfg-pad cfg) u ux uy par s (gridqcfg-cc cfg)))
-                  ((ws1 !i64-vec) (i64-vec-set ws (fx+ uo 1) (fxor (fxshl (fx+ stamp 1) 25) (fxand meta 33554431)))))
+                  ((ws1 !f64-vec) (f64-vec-set ws (fx+ uo 1) (f64+ meta 33554432.0))))
              (jps-expand-mask cfg u (fxor (fxshl ux 24) uy) gu 0 dmask stamp (fx+ exp 1) ws1 h1 out)))))))
 
   ;; Advances JPS batch execution reusing ws and heap with O(1) stamp resets across queries.
   (def- jps-batch-step ((pad u8-vec) (s i64) (pn i64) (cc bool) (max-exp i64) (stamp i64)
-                        (ws !i64-vec) (heap !i64-vec) (bctx BatchCtx) (qi i64) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
+                        (ws !f64-vec) (heap !f64-vec) (bctx BatchCtx) (qi i64) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
     (if (fx>= qi (batchctx-qcount bctx))
       (res/Ok out)
       (let* ((sx (fx+ (i32-vec-ref (batchctx-sxs bctx) qi) 1))
@@ -920,9 +898,9 @@
           (t
            (let* ((so (fxshl sp 1))
                   (f0 (grid-h 0 sx sy gx gy))
-                  ((ws1 !i64-vec) (i64-vec-set (i64-vec-set ws so 0) (fx+ so 1) (fxshl stamp 25)))
-                  ((h1 !i64-vec) (gheap-push (lim/heap-reset heap) f0 sp))
-                  (cfg (make-gridqcfg pad s pn gx gy gp 0 t cc t max-exp bctx qi)))
+                  ((ws1 !f64-vec) (f64-vec-set (f64-vec-set ws so 0.0) (fx+ so 1) (f64 (fxshl stamp 25))))
+                  ((h1 !f64-vec) (gheap-push (f64-vec-set heap 0 0.0) (f64 f0) (f64 sp)))
+                  (cfg (make-gridqcfg pad s pn gx gy gp 0 t cc t max-exp bctx qi stamp)))
              (jps-loop cfg stamp 0 ws1 h1 out)))))))
 
   ;; Runs Jump Point Search on an 8-way uniform-cost grid under explicit options (rejects 4-way options).
@@ -948,11 +926,11 @@
                 (t
                  (let* ((so (fxshl sp 1))
                         (f0 (grid-h 0 (fx+ sxi 1) (fx+ syi 1) (fx+ gxi 1) (fx+ gyi 1)))
-                        ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fxshl pn 1) 0) so 0) (fx+ so 1) (fxshl 2 25)))
-                        ((heap !i64-vec) (gheap-push (lim/heap-new 256) f0 sp))
+                        ((ws !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fxshl pn 1) 0.0) so 0.0) (fx+ so 1) (f64 (fxshl 2 25))))
+                        ((heap !f64-vec) (gheap-push (gheap-new) (f64 f0) (f64 sp)))
                         (cfg (make-gridqcfg pad s pn (fx+ gxi 1) (fx+ gyi 1) gp 0 t
                                (gridopts-corner-cut opts) t
-                               (lim/pathlimits-max-expansions (gridopts-limits opts)) nil 0)))
+                               (lim/pathlimits-max-expansions (gridopts-limits opts)) nil 0 2)))
                    (match (jps-loop cfg 2 0 ws heap (vec-make 1 (no-path 0)))
                      ((res/Err e) (res/Err e))
                      ((res/Ok v) (res/Ok (at v 0))))))))))))))
@@ -976,8 +954,8 @@
          (match (check-batch-coords (gridmap-w g) (gridmap-h g) sxs sys gxs gys 0 q)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (let* (((ws !i64-vec) (i64-vec-make (fxshl pn 1) 0))
-                   ((heap !i64-vec) (lim/heap-new 256))
+            (let* (((ws !f64-vec) (f64-vec-make (fxshl pn 1) 0.0))
+                   ((heap !f64-vec) (gheap-new))
                    ((out (!vec GridPath)) (vec-make q (no-path 0))))
               (jps-batch-step (gridmap-padded g) (gridmap-stride g) pn
                 (gridopts-corner-cut opts)
