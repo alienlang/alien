@@ -1022,9 +1022,21 @@
        (cons (xa-air-v-op-arg1 b) (xa-air-v-op-arg1 a)))
       (t nil))))
 
-;; True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
-;; `~v` for k = -1, so it is nonzero wherever v != k is known.
-(def- xa-be-x64-nzc-diff-p (ins v k)
+;; True when `v` is `(l.val.bits p)` of a proven fixnum `p` (low 3 bits zero, so `v != 0` iff `(v >> 3) != 0`).
+(def- xa-be-x64-nzc-fix-bits-p (v defs valtbl)
+  (let* ((vd (get defs v))
+         (vargs (if (and (not (null vd)) (equal (str (xa-air-inst-op vd)) "l.val.bits")) (xa-air-inst-args vd) nil))
+         (p (if (and (pairp vargs) (eq (xa-air-v-op-tag (car vargs)) 'var)) (xa-air-v-op-arg1 (car vargs)) nil))
+         (vt (if (null p) nil (get valtbl p)))
+         (fs (if (pairp vt) (nth 2 vt) nil))
+         (pd (if (null p) nil (get defs p))))
+    (and (not (null p))
+         (or (xa-air-v-has-fact-p fs "fix")
+             (and (not (null pd)) (equal (str (xa-air-inst-op pd)) "l.fix.word"))))))
+
+;; True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)`,
+;; `~v` for k = -1, or `(l.sar v 3)` when `v-fix-p` proves low 3 bits of `v` zero (`k = 0`).
+(def- xa-be-x64-nzc-diff-p (ins v k v-fix-p)
   (let* ((op (str (xa-air-inst-op ins)))
          (args (xa-air-inst-args ins))
          (a (nth 0 args))
@@ -1040,11 +1052,12 @@
       ((equal op "l.add") (or (and a-v (eq (xa-air-v-op-tag b) 'imm-i) (= (+ (xa-air-v-op-arg1 b) k) 0))
                               (and b-v (eq (xa-air-v-op-tag a) 'imm-i) (= (+ (xa-air-v-op-arg1 a) k) 0))))
       ((equal op "l.not") (and a-v (= k -1)))
+      ((equal op "l.sar") (and v-fix-p a-v (eq (xa-air-v-op-tag b) 'imm-i) (= (xa-air-v-op-arg1 b) 3)))
       (t nil))))
 
 ;; Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
 ;; `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
-(def- xa-be-x64-nzc-scan (insts i n v k nzs res)
+(def- xa-be-x64-nzc-scan (insts i n v k v-fix-p nzs res)
   (if (fx>= i n)
     res
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -1053,13 +1066,13 @@
            (args (xa-air-inst-args ins))
            (a (if (pairp args) (car args) nil)))
       (cond
-        ((null d) (xa-be-x64-nzc-scan insts (fx+ i 1) n v k nzs res))
+        ((null d) (xa-be-x64-nzc-scan insts (fx+ i 1) n v k v-fix-p nzs res))
         ((and (equal (str (xa-air-inst-op ins)) "l.ctz") (eq (xa-air-v-op-tag a) 'var)
               (equal (str (xa-air-v-dst-type d)) "i64") (has nzs (xa-air-v-op-arg1 a)))
-         (xa-be-x64-nzc-scan insts (fx+ i 1) n v k nzs (put res (xa-air-v-dst-name d) t)))
-        ((xa-be-x64-nzc-diff-p ins v k)
-         (xa-be-x64-nzc-scan insts (fx+ i 1) n v k (put nzs (xa-air-v-dst-name d) t) res))
-        (t (xa-be-x64-nzc-scan insts (fx+ i 1) n v k nzs res))))))
+         (xa-be-x64-nzc-scan insts (fx+ i 1) n v k v-fix-p nzs (put res (xa-air-v-dst-name d) t)))
+        ((xa-be-x64-nzc-diff-p ins v k v-fix-p)
+         (xa-be-x64-nzc-scan insts (fx+ i 1) n v k v-fix-p (put nzs (xa-air-v-dst-name d) t) res))
+        (t (xa-be-x64-nzc-scan insts (fx+ i 1) n v k v-fix-p nzs res))))))
 
 ;; For block i ending in `br c T F` with c = `v != k` (or `v == k`), scans the arm where v != k when that arm is not
 ;; the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
@@ -1079,16 +1092,17 @@
     (if (or (null vk) (not (stringp tn)) (not (stringp fn)) (equal tn fn) (equal sn entry)
             (not (has refs sn)) (not (fx= (get refs sn) 1)))
       res
-      (xa-be-x64-nzc-target blks 0 (xa-air-v-nblks blks) sn (car vk) (cdr vk) res))))
+      (xa-be-x64-nzc-target blks 0 (xa-air-v-nblks blks) sn (car vk) (cdr vk)
+        (and (= (cdr vk) 0) (xa-be-x64-nzc-fix-bits-p (car vk) defs valtbl)) res))))
 
 ;; Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
-(def- xa-be-x64-nzc-target (blks j n sn v k res)
+(def- xa-be-x64-nzc-target (blks j n sn v k v-fix-p res)
   (cond
     ((fx>= j n) res)
     ((equal (xa-air-blk-name (xa-air-v-blk-at blks j)) sn)
      (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks j))))
-       (xa-be-x64-nzc-scan insts 0 (xa-air-v-ninsts insts) v k (if (= k 0) (put (map) v t) (map)) res)))
-    (t (xa-be-x64-nzc-target blks (fx+ j 1) n sn v k res))))
+       (xa-be-x64-nzc-scan insts 0 (xa-air-v-ninsts insts) v k v-fix-p (if (= k 0) (put (map) v t) (map)) res)))
+    (t (xa-be-x64-nzc-target blks (fx+ j 1) n sn v k v-fix-p res))))
 
 ;; Applies xa-be-x64-nzc-blk to blocks i..n-1.
 (def- xa-be-x64-nzc-blks (blks i n defs refs valtbl entry res)

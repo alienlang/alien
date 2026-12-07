@@ -1469,3 +1469,214 @@
               "lv-wdiv2-slp")
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wdiv2") "lv-wdiv2-unforce"))
           nil)))))
+
+;;; ============================================================================
+;;; 5. Counted-Loop FFI Guard Versioning (W16A)
+;;; ============================================================================
+;;; Recognizes inline FFI guards (`sandbox != 2`, invariant `p` fixnum, `wp > 0`, and `wp + wo > 0` for linear
+;;; offset `wo` over the IV) whose failing arm is a cold block calling `rt_ffi_*`. The dispatch proves them once
+;;; with exact overflow-checked endpoint arithmetic over `[X_lo, X_hi]` (never trapping on 0-trip or OOB/sandboxed
+;;; loops, which fall back to the untouched original loop); the fast clone forces the guards, dead-codes the cold
+;;; FFI call blocks, and lets LICM hoist `(l.i64.to.ptr (l.shr wp 3))` out of the safepoint-free loop.
+
+;; True when `insts[i..n)` contains a `call.rt` to an `rt_ffi_*` routine.
+(def- xa-air-opt-loop-ffi-has-rt-p (insts (i i64) (n i64))
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+      (if (and (equal op "call.rt")
+               (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
+                 (and (stringp cn) (string-eq-at cn 0 "rt_ffi_"))))
+        t
+        (xa-air-opt-loop-ffi-has-rt-p insts (fx+ i 1) n)))))
+
+;; True when block id `bid` is a cold block containing a `call.rt rt_ffi_*`.
+(def xa-air-opt-loop-ffi-cold-p (bid blocks)
+  (if (not (numberp bid))
+    nil
+    (let* ((blk (vec-ref blocks bid))
+           (insts (xa-air-blk-insts blk)))
+      (and (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+           (xa-air-opt-loop-ffi-has-rt-p insts 0 (vec-len insts))))))
+
+;; Returns `(op . need-fix-p)` when `a` is an invariant `i64` (already materializable, `need-fix-p = nil`) or
+;; `(l.val.bits pv)` for an invariant `val` var `pv` (`need-fix-p = t`), else nil.
+(def- xa-air-opt-loop-ffi-inv-wp (a lp fx)
+  (cond
+    ((xa-air-opt-loop-inv-i64-p a lp fx) (cons a nil))
+    ((and (equal (xa-air-opt-loop-def-op a fx) "l.val.bits")
+          (let ((va (car (xa-air-opt-loop-def-args a fx))))
+            (and (xa-air-opt-licm-var-p va)
+                 (equal (xa-air-opt-licm-type-of (nth 1 va) (vec-ref fx 2)) "val")
+                 (xa-air-opt-loop-inv-p va lp fx))))
+     (cons (car (xa-air-opt-loop-def-args a fx)) t))
+    (t nil)))
+
+;; True when operand `a` is `(l.tc.load (type i64) (sym sandbox))`.
+(def- xa-air-opt-loop-ffi-sb-op-p (a fx)
+  (let ((ins (if (xa-air-opt-licm-var-p a) (xa-air-opt-loop-def (nth 1 a) fx) nil)))
+    (and (not (null ins))
+         (xa-air-opt-licm-sandbox-tc-p (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins)))))
+
+;; Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
+(def- xa-air-opt-loop-ffi-sum-parts (a0 a1 lp iv fx)
+  (let* ((w0 (xa-air-opt-loop-ffi-inv-wp a0 lp fx))
+         (s1 (if (null w0) nil (xa-air-opt-loop-idx a1 lp iv fx))))
+    (if (and (not (null s1)) (not (nth 2 s1)) (fx<= (xa-list-len (nth 2 (nth 0 s1))) 1))
+      (cons w0 s1)
+      (let* ((w1 (xa-air-opt-loop-ffi-inv-wp a1 lp fx))
+             (s0 (if (null w1) nil (xa-air-opt-loop-idx a0 lp iv fx))))
+        (if (and (not (null s0)) (not (nth 2 s0)) (fx<= (xa-list-len (nth 2 (nth 0 s0))) 1))
+          (cons w1 s0)
+          nil)))))
+
+;; Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns
+;; `(kind bid pass-arm wp-spec extra)` or nil.
+(def xa-air-opt-loop-ffi-check (b lp iv fx)
+  (let* ((blocks (vec-ref fx 0))
+         (blkidx (vec-ref fx 1))
+         (term (xa-air-blk-term (vec-ref blocks b)))
+         (targs (if (null term) nil (xa-air-term-args term)))
+         (c (if (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
+                     (fx= (xa-list-len targs) 3) (xa-air-opt-licm-var-p (nth 0 targs)))
+              (nth 0 targs)
+              nil))
+         (cop (if (null c) "" (xa-air-opt-loop-def-op c fx)))
+         (ca (if (null c) nil (xa-air-opt-loop-def-args c fx)))
+         (tbid (if (null c) nil (get blkidx (nth 1 (nth 1 targs)))))
+         (fbid (if (null c) nil (get blkidx (nth 1 (nth 2 targs))))))
+    (cond
+      ((or (null c) (not (fx= (xa-list-len ca) 2))) nil)
+      ((and (equal cop "l.eq") (equal (xa-air-opt-loop-imm (nth 1 ca)) 2)
+            (xa-air-opt-loop-ffi-sb-op-p (nth 0 ca) fx) (xa-air-opt-loop-ffi-cold-p tbid blocks))
+       (list 'sb b 2 nil nil))
+      ((and (equal cop "l.ne") (equal (xa-air-opt-loop-imm (nth 1 ca)) 2)
+            (xa-air-opt-loop-ffi-sb-op-p (nth 0 ca) fx) (xa-air-opt-loop-ffi-cold-p fbid blocks))
+       (list 'sb b 1 nil nil))
+      ((not (xa-air-opt-loop-ffi-cold-p fbid blocks)) nil)
+      ((and (equal cop "l.eq") (equal (xa-air-opt-loop-imm (nth 1 ca)) 0)
+            (equal (xa-air-opt-loop-def-op (nth 0 ca) fx) "l.and")
+            (let ((aa (xa-air-opt-loop-def-args (nth 0 ca) fx)))
+              (and (fx= (xa-list-len aa) 2) (equal (xa-air-opt-loop-imm (nth 1 aa)) 7))))
+       (let ((ws (xa-air-opt-loop-ffi-inv-wp (nth 0 (xa-air-opt-loop-def-args (nth 0 ca) fx)) lp fx)))
+         (if (null ws) nil (list 'fix b 1 ws nil))))
+      ((and (or (equal cop "l.gt") (equal cop "l.ge")) (equal (xa-air-opt-loop-imm (nth 1 ca)) 0))
+       (let* ((lhs (nth 0 ca))
+              (ge-p (equal cop "l.ge"))
+              (ws (xa-air-opt-loop-ffi-inv-wp lhs lp fx)))
+         (cond
+           ((not (null ws)) (list 'pos b 1 ws ge-p))
+           ((and (equal (xa-air-opt-loop-def-op lhs fx) "l.add")
+                 (fx= (xa-list-len (xa-air-opt-loop-def-args lhs fx)) 2))
+            (let* ((la (xa-air-opt-loop-def-args lhs fx))
+                   (sp (xa-air-opt-loop-ffi-sum-parts (nth 0 la) (nth 1 la) lp iv fx)))
+              (if (null sp) nil (list 'sum b 1 (car sp) (list (cdr sp) ge-p)))))
+           (t nil))))
+      (t nil))))
+
+;; Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
+(def xa-air-opt-loop-ffi-checks (bids lp iv fx acc)
+  (cond
+    ((or (null bids) (fx>= (xa-list-len acc) 64)) (reverse acc))
+    ((or (fx= (car bids) (vec-ref lp 0))
+         (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) (car bids))) "cold")
+         (not (xa-air-v-dom-p (get (vec-ref fx 1) (nth 1 (vec-ref iv 6))) (car bids) (vec-ref fx 5))))
+     (xa-air-opt-loop-ffi-checks (cdr bids) lp iv fx acc))
+    (t
+     (let ((ck (xa-air-opt-loop-ffi-check (car bids) lp iv fx)))
+       (xa-air-opt-loop-ffi-checks (cdr bids) lp iv fx (if (null ck) acc (cons ck acc)))))))
+
+;; Record each FFI guard's forced pass arm in forcing map `m`.
+(def xa-air-opt-loop-ffi-fmap (fcks m)
+  (if (null fcks)
+    m
+    (xa-air-opt-loop-ffi-fmap (cdr fcks) (put m (nth 1 (car fcks)) (nth 2 (car fcks))))))
+
+;; Force each FFI guard block in cloned blocks `cblks` to jump along its pass arm.
+(def xa-air-opt-loop-ffi-force (fcks cblks blocks bmap)
+  (if (null fcks)
+    cblks
+    (let ((fc (car fcks)))
+      (xa-air-opt-loop-ffi-force (cdr fcks)
+        (xa-air-opt-loop-force cblks (list (nth 1 fc)) blocks bmap (nth 2 fc))
+        blocks bmap))))
+
+;; Materialize FFI base `ws = (op . need-fix-p)` into dispatch state `st`, adding `mwp & 7 == 0` when `need-fix-p`.
+(def- xa-air-opt-loop-ffi-mat-wp (ws lp fx am st)
+  (let ((r (xa-air-opt-loop-mat (car ws) lp fx am (vec-ref st 2) 0)))
+    (if (null r)
+      nil
+      (let ((st1 (vec (vec-ref st 0) (vec-ref st 1) (cdr r))))
+        (if (not (cdr ws))
+          (cons (car r) st1)
+          (let* ((vb (xa-air-opt-loop-semit st1 "lv_fw" "i64" "l.val.bits" (list (car r)) fx))
+                 (tg (xa-air-opt-loop-semit (cdr vb) "lv_ft" "i64" "l.and" (list (car vb) (list 'imm-i 7)) fx))
+                 (st2 (xa-air-opt-loop-good "l.eq" (car tg) (list 'imm-i 0) (cdr tg) fx)))
+            (cons (car vb) st2)))))))
+
+;; Emit dispatch check for one FFI guard `fc` into `(st . seen)`, or nil if an operand cannot materialize.
+(def- xa-air-opt-loop-ffi-cond1 (fc lp iv fx am ep st seen)
+  (let ((k (nth 0 fc)))
+    (cond
+      ((eq k 'sb)
+       (if (has seen "sb")
+         (cons st seen)
+         (let* ((sb (xa-air-opt-loop-semit st "lv_sb" "i64" "l.tc.load"
+                      (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) fx))
+                (st1 (xa-air-opt-loop-good "l.ne" (car sb) (list 'imm-i 2) (cdr sb) fx)))
+           (cons st1 (put seen "sb" t)))))
+      ((eq k 'fix)
+       (let ((mw (xa-air-opt-loop-ffi-mat-wp (nth 3 fc) lp fx am st)))
+         (if (null mw)
+           nil
+           (let ((key (cat "fx:" (str (car mw)))))
+             (if (has seen key)
+               (cons (cdr mw) seen)
+               (let* ((tg (xa-air-opt-loop-semit (cdr mw) "lv_ft" "i64" "l.and" (list (car mw) (list 'imm-i 7)) fx))
+                      (st1 (xa-air-opt-loop-good "l.eq" (car tg) (list 'imm-i 0) (cdr tg) fx)))
+                 (cons st1 (put seen key t))))))))
+      ((eq k 'pos)
+       (let ((mw (xa-air-opt-loop-ffi-mat-wp (nth 3 fc) lp fx am st)))
+         (if (null mw)
+           nil
+           (let* ((op (if (nth 4 fc) "l.ge" "l.gt"))
+                  (key (cat op (cat ":" (str (car mw))))))
+             (if (has seen key)
+               (cons (cdr mw) seen)
+               (cons (xa-air-opt-loop-good op (car mw) (list 'imm-i 0) (cdr mw) fx) (put seen key t)))))))
+      (t
+       (let* ((mw (xa-air-opt-loop-ffi-mat-wp (nth 3 fc) lp fx am st))
+              (sp (nth 0 (nth 4 fc)))
+              (ge-p (nth 1 (nth 4 fc)))
+              (l (nth 0 sp))
+              (rs (if (or (null mw) (null (nth 1 l)))
+                    (if (null mw) nil (cons nil (vec-ref (cdr mw) 2)))
+                    (xa-air-opt-loop-mat (nth 1 l) lp fx am (vec-ref (cdr mw) 2) 0)))
+              (rt (if (null rs) nil (xa-air-opt-loop-mat-ts (nth 2 l) lp fx am (cdr rs) nil))))
+         (if (null rt)
+           nil
+           (let* ((st0 (vec (vec-ref (cdr mw) 0) (vec-ref (cdr mw) 1) (cdr rt)))
+                  (sv (car rs))
+                  (s (nth 0 l))
+                  (bx (eq (nth 1 sp) 'x))
+                  (st1 (if (null sv) st0 (xa-air-opt-loop-good "l.ge" sv (list 'imm-i 0) st0 fx)))
+                  (w0 (if (null sv) (cons (vec-ref ep (if bx 0 2)) st1) (xa-air-opt-loop-ovf "l.mul.ovf" (vec-ref ep (if bx 0 2)) sv st1 fx)))
+                  (w1 (if (null sv) (cons (vec-ref ep (if bx 1 3)) (cdr w0)) (xa-air-opt-loop-ovf "l.mul.ovf" (vec-ref ep (if bx 1 3)) sv (cdr w0) fx)))
+                  (tt (xa-air-opt-loop-tsum (car rt) nil (cdr w1) fx))
+                  (lo (xa-air-opt-loop-gend (car (if (fx< s 0) w1 w0)) s (car tt) (nth 3 l) nil (cdr tt) fx))
+                  (hi (xa-air-opt-loop-gend (car (if (fx< s 0) w0 w1)) s (car tt) (nth 3 l) nil (cdr lo) fx))
+                  (sl (xa-air-opt-loop-ovf "l.add.ovf" (car mw) (car lo) (cdr hi) fx))
+                  (sh (xa-air-opt-loop-ovf "l.add.ovf" (car mw) (car hi) (cdr sl) fx))
+                  (op (if ge-p "l.ge" "l.gt"))
+                  (st2 (xa-air-opt-loop-good op (car sh) (list 'imm-i 0)
+                         (xa-air-opt-loop-good op (car sl) (list 'imm-i 0) (cdr sh) fx) fx)))
+             (cons st2 seen))))))))
+
+;; Emit dispatch checks for all FFI guards `fcks` into `st`, returning updated state or nil.
+(def xa-air-opt-loop-ffi-conds (fcks lp iv fx am ep st seen)
+  (cond
+    ((or (null fcks) (null st)) st)
+    (t
+     (let ((r (xa-air-opt-loop-ffi-cond1 (car fcks) lp iv fx am ep st seen)))
+       (if (null r) nil (xa-air-opt-loop-ffi-conds (cdr fcks) lp iv fx am ep (car r) (cdr r)))))))

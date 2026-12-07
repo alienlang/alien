@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_x64_sysv_bmi2_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_standalone_jit_alts/0, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_jit_raw_leaks/2, xa_air_rt_jit_raw_leak_p/1, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
+-export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_x64_sysv_bmi2_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_compact_lib_core_roots/0, xa_air_rt_standalone_jit_alts/0, xa_air_rt_compact_nopar_alts/0, xa_air_rt_compact_all_alts/0, xa_air_rt_refs_use_par_p/1, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_mode/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_mode/5, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_jit_raw_leaks/2, xa_air_rt_jit_raw_leak_p/1, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
 %% Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 xa_air_rt_variadic_rt_p(Nm) ->
@@ -266,9 +266,8 @@ xa_air_rt_bclo_add_specs(Specs, M) ->
             xa_air_rt_bclo_add_specs(al_cdr(Specs), xa_sb_put(Clbl, [Flbl, Arity], M))
     end.
 
-%% First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency).
-% local
-xa_air_rt_bclo_table_a() ->
+%% Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
+xa_air_rt_bclo_table() ->
     M0 = xa_air_rt_bclo_add_specs(
         [
             ["cons", 2],
@@ -421,7 +420,7 @@ xa_air_rt_bclo_table_a() ->
         ],
         #{}
     ),
-    xa_air_rt_bclo_add_specs(
+    M1 = xa_air_rt_bclo_add_specs(
         [
             ["bytes_skip_ws", 2],
             ["bytes_scan_atom", 2],
@@ -526,13 +525,8 @@ xa_air_rt_bclo_table_a() ->
             ["xa_jit_sandbox_isolated", -1]
         ],
         M0
-    ).
-
-%% Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins).
-% local
-xa_air_rt_bclo_table_b(M1) ->
-    _Th1 = M1,
-    _Th2 = xa_air_rt_bclo_add_specs(
+    ),
+    M2 = xa_air_rt_bclo_add_specs(
         [
             ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
             ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
@@ -546,7 +540,13 @@ xa_air_rt_bclo_table_b(M1) ->
             ["ffi_read_u32", 2, "rt_ffi_read_u32"],
             ["ffi_write_i32", 3, "rt_ffi_write_i32"],
             ["ffi_read_f64", 2, "rt_ffi_read_f64"],
+            ["ffi_read_f32", 2, "rt_ffi_read_f32"],
             ["ffi_write_f64", 3, "rt_ffi_write_f64"],
+            ["ffi_write_f32", 3, "rt_ffi_write_f32"],
+            ["ffi_read_u32_be", 2, "rt_ffi_read_u32_be"],
+            ["ffi_write_u32_be", 3, "rt_ffi_write_u32_be"],
+            ["ffi_read_u64_be", 2, "rt_ffi_read_u64_be"],
+            ["ffi_write_u64_be", 3, "rt_ffi_write_u64_be"],
             ["ffi_read_u8", 2, "rt_ffi_read_u8"],
             ["ffi_write_u8", 3, "rt_ffi_write_u8"],
             ["ffi_memcpy", 3, "rt_ffi_memcpy"],
@@ -586,9 +586,9 @@ xa_air_rt_bclo_table_b(M1) ->
             ["sys_fd_read_bytes", 2],
             ["sys_fd_write_bytes", 4]
         ],
-        _Th1
+        M1
     ),
-    _Th3 = xa_air_rt_bclo_add_specs(
+    M3 = xa_air_rt_bclo_add_specs(
         [
             ["fd_open", 3],
             ["fd_close", 1],
@@ -657,9 +657,9 @@ xa_air_rt_bclo_table_b(M1) ->
             ["uring_ring_pwrite_sync", 5],
             ["uring_ring_pread_u8", 4]
         ],
-        _Th2
+        M2
     ),
-    xa_air_rt_bclo_add_specs(
+    M4 = xa_air_rt_bclo_add_specs(
         [
             ["bytes_u16_at", 2],
             ["bytes_u56_at", 2],
@@ -700,19 +700,13 @@ xa_air_rt_bclo_table_b(M1) ->
             ["strbuf_push_f32", 2],
             ["f64_to_bits", 1],
             ["bits_to_f64", 1],
-            ["vecx_append", 2],
-            ["vecx_push", 2],
-            ["vecx_sub", 3],
-            ["vecx_take", 2],
-            ["vecx_drop", 2],
-            ["vecx_tail", 1]
+            ["i64_popcnt", 1],
+            ["i64_ctz", 1],
+            ["i64_clz", 1]
         ],
-        _Th3
-    ).
-
-%% Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
-xa_air_rt_bclo_table() ->
-    xa_air_rt_bclo_table_b(xa_air_rt_bclo_table_a()).
+        M3
+    ),
+    M4.
 
 %% Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
 %% and in-place forms), else nil.
@@ -1672,6 +1666,35 @@ xa_air_rt_shake_core_roots() ->
         "rt_alloc_clo"
     ].
 
+%% Compact core roots for non-JIT `--lib` objects: retains GC, allocation, symbol interning and core trap
+%% targets while letting `rt_b_error` (formatter/Ryu) and `rt_arena_*` (arena evacuation) be shaken out unless used.
+xa_air_rt_compact_lib_core_roots() ->
+    [
+        "rt_alloc",
+        "rt_alloc_slow",
+        "rt_rem_slot",
+        "rt_gc_run",
+        "rt_gc_copy",
+        "rt_gc_scan_obj",
+        "rt_gc_scan_range",
+        "rt_gc_sweep_syms",
+        "rt_gc_grow_for",
+        "rt_intern_buf",
+        "rt_str_alloc",
+        "rt_sb_stack_err",
+        "rt_div_zero",
+        "rt_prim_oob",
+        "rt_fatal_str",
+        "rt_restore_heap_regs",
+        "rt_err_notfn",
+        "rt_err_arity",
+        "rt_err_type",
+        "rt_err_i64_val",
+        "rt_err_catch_depth",
+        "rt_arena_unwind_to",
+        "rt_alloc_clo"
+    ].
+
 %% A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
 %% to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
 xa_air_rt_standalone_jit_alts() ->
@@ -1680,6 +1703,140 @@ xa_air_rt_standalone_jit_alts() ->
         ["rt_w2s_jit_cli_exec" | "rt_aot_jit_cli_exec"],
         ["rt_w2s_unwind_try_jit" | "rt_aot_jit_unwind"]
     ].
+
+%% Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs.
+xa_air_rt_compact_nopar_alts() ->
+    [
+        ["rt_sb_unlock_locks" | "rt_sb_unlock_locks_nopar"],
+        ["rt_lib_stop_threads" | "rt_lib_stop_threads_nopar"]
+    ].
+
+%% Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
+xa_air_rt_compact_all_alts() ->
+    al_cons(al_cons("rt_err_arity_clo", "rt_err_arity"), xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_compact_nopar_alts())).
+
+%% True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
+% local
+xa_air_rt_ref_uses_clo_p(Nm) ->
+    case is_list(Nm) of
+        true ->
+            case (Nm =:= "rt_call_clo") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Nm =:= "rt_call_clo_vec") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (Nm =:= "rt_b_apply") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (Nm =:= "rt_b_funcall") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (Nm =:= "rt_b_xa_try") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case (Nm =:= "rt_b_map_fold") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case (Nm =:= "rt_b_pvec_fold") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    xa_air_rt_ref_uses_par_p(Nm)
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% True when any symbol in `refs` can invoke a closure indirectly.
+% local
+xa_air_rt_refs_use_clo_p(Refs) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_rt_ref_uses_clo_p(al_car(Refs))) of
+            true -> true;
+            false -> xa_air_rt_refs_use_clo_p(al_cdr(Refs))
+        end
+    end.
+
+%% True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads.
+% local
+xa_air_rt_ref_uses_par_p(Nm) ->
+    case is_list(Nm) of
+        true ->
+            case string_eq_at(Nm, 0, "rt_b_spawn") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case string_eq_at(Nm, 0, "rt_b_send") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case string_eq_at(Nm, 0, "rt_b_recv") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case string_eq_at(Nm, 0, "rt_b_self") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case string_eq_at(Nm, 0, "rt_b_monitor") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case string_eq_at(Nm, 0, "rt_b_node_") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case string_eq_at(Nm, 0, "rt_b_par_") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    case string_eq_at(Nm, 0, "rt_b_pmap") of
+                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                        _ ->
+                                                                            case string_eq_at(Nm, 0, "rt_b_pfold") of
+                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                _ ->
+                                                                                    case string_eq_at(Nm, 0, "rt_b_future") of
+                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                        _ ->
+                                                                                            case string_eq_at(Nm, 0, "rt_b_force") of
+                                                                                                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                                _ ->
+                                                                                                    case string_eq_at(Nm, 0, "rt_b_make_pid") of
+                                                                                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                        _ ->
+                                                                                                            case string_eq_at(Nm, 0, "rt_acr_") of
+                                                                                                                AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                                _ ->
+                                                                                                                    case string_eq_at(Nm, 0, "rt_pal_thread_") of
+                                                                                                                        AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                        _ ->
+                                                                                                                            ((Nm =:= "rt_w2p_enter_multicore") orelse (Nm =:= "rt_w2p_pool_init"))
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% True when any symbol in `refs` can spawn runtime concurrency threads (actors, nodes, futures, or pool).
+xa_air_rt_refs_use_par_p(Refs) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_rt_ref_uses_par_p(al_car(Refs))) of
+            true -> true;
+            false -> xa_air_rt_refs_use_par_p(al_cdr(Refs))
+        end
+    end.
 
 %% Override old entry names for the runtime dependency walk. When using template records,
 %% hide the old canonical record so the existing alias lookup takes precedence.
@@ -1698,35 +1855,61 @@ xa_air_rt_standalone_jit_aliases(Alts, Recs, Aliases) ->
             )
     end.
 
-%% Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
-%% selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+%% Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
+%% alternatives, and `compact-lib` additionally drops unused error/arena/concurrency roots for `--lib` objects.
+%% Always preserve complete signatures and the original ABI labels.
 xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, LinkMode, Index) ->
     Forms = xa_air_rt_full_merged_forms_for(Target),
     Maps = xa_air_rt_raw_build_maps_and_lbls(Forms, #{}, #{}, xa_air_rt_default_sigs(), nil, #{}),
     BodyM = al_nth(0, Maps),
-    AliasM = al_nth(1, Maps),
+    AliasM0 = al_nth(1, Maps),
     Sigs = al_nth(2, Maps),
     ErrRoots = al_nth(3, Maps),
     LblMap = xa_air_rt_add_tramp_lbls(al_nth(4, Maps)),
-    Wl0 = xa_rev_prepend(
-        ErrRoots,
-        xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(ExtraRoots, URefs))
-    ),
+    ClP = (LinkMode =:= 'compact-lib'),
+    ClCloP = case al_truthy(ClP) of
+        true ->
+            case xa_air_rt_refs_use_clo_p(URefs) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_rt_refs_use_clo_p(ExtraRoots)
+            end;
+        false -> nil
+    end,
+    CoreRoots = case al_truthy(ClP) of
+        true ->
+            case al_truthy(ClCloP) of
+                true -> al_cons("rt_err_arity_clo", xa_air_rt_compact_lib_core_roots());
+                false -> xa_air_rt_compact_lib_core_roots()
+            end;
+        false -> xa_air_rt_shake_core_roots()
+    end,
+    Wl0 = case al_truthy(ClP) of
+        true -> xa_rev_prepend(CoreRoots, xa_rev_prepend(ExtraRoots, URefs));
+        false -> xa_rev_prepend(ErrRoots, xa_rev_prepend(CoreRoots, xa_rev_prepend(ExtraRoots, URefs)))
+    end,
+    Alts = case al_truthy(ClP) of
+        true -> A0 = case (al_truthy(xa_air_rt_refs_use_par_p(URefs)) orelse
+            al_truthy(xa_air_rt_refs_use_par_p(ExtraRoots))) of
+            true -> xa_air_rt_standalone_jit_alts();
+            false -> xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_compact_nopar_alts())
+        end,
+        case al_truthy(ClCloP) of
+            true -> A0;
+            false -> al_cons(al_cons("rt_err_arity_clo", "rt_err_arity"), A0)
+        end;
+        false -> case (LinkMode =:= compact) of
+            true -> xa_air_rt_standalone_jit_alts();
+            false -> nil
+        end
+    end,
+    AliasM = case (Alts =:= nil orelse Alts =:= []) of
+        true -> AliasM0;
+        false -> al_cdr(xa_air_rt_standalone_jit_aliases(Alts, nil, AliasM0))
+    end,
     BcloTbl = xa_air_rt_bclo_table(),
     Visited = case al_truthy(LinkMode) of
-        true ->
-            xa_air_rt_raw_worklist_indexed(
-                Wl0,
-                #{},
-                case (LinkMode =:= compact) of
-                    true -> al_cdr(xa_air_rt_standalone_jit_aliases(xa_air_rt_standalone_jit_alts(), nil, AliasM));
-                    false -> AliasM
-                end,
-                BodyM,
-                Target,
-                BcloTbl,
-                Index
-            );
+        true -> xa_air_rt_raw_worklist_indexed(Wl0, #{}, AliasM, BodyM, Target, BcloTbl, Index);
         false -> xa_air_rt_raw_worklist(Wl0, #{}, AliasM, BodyM, Target, BcloTbl)
     end,
     KeptForms0 = xa_air_rt_raw_filter_forms(Forms, Visited, nil),
@@ -1751,15 +1934,19 @@ xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, LinkMode, Index) 
         LblMap
     ].
 
-%% Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-xa_air_rt_shaken_mod_from_refs_opts(Target, URefs, ExtraRoots, FixEffP) ->
-    Raw = xa_air_rt_shaken_raw_from_refs(Target, URefs, ExtraRoots),
+%% Pre-shakes raw merged runtime routines before lowering with an explicit `link-mode`, returning (rt-mod . full-lbl-map).
+xa_air_rt_shaken_mod_from_refs_mode(Target, URefs, ExtraRoots, FixEffP, LinkMode) ->
+    Raw = xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, LinkMode, nil),
     Fns0 = xa_air_rt_lower_routines(al_nth(1, Raw), Target, al_nth(2, Raw)),
     Fns = case al_truthy(FixEffP) of
         true -> xa_air_l_fix_effects_opts(Fns0, true);
         false -> Fns0
     end,
     al_cons(xa_air_mk_mod("xa_rt_full", al_nth(0, Raw), Fns, ["privileged"]), al_nth(3, Raw)).
+
+%% Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+xa_air_rt_shaken_mod_from_refs_opts(Target, URefs, ExtraRoots, FixEffP) ->
+    xa_air_rt_shaken_mod_from_refs_mode(Target, URefs, ExtraRoots, FixEffP, nil).
 
 %% Split the target's complete runtime without lowering it, including its platform-specific stubs.
 xa_air_rt_full_raw_and_lbl_map_for(Target) ->
@@ -1835,13 +2022,17 @@ xa_air_rt_bclo_refs_from_fn_lists(FnLists, Data, Cmod, Tbl) ->
     end,
     lists:reverse(al_cdr(R3)).
 
-%% Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
-xa_air_rt_shaken_mod_and_lbl_map_opts(Target, UserLmod, ExtraRoots, FixEffP) ->
+%% Pre-shakes and lowers the portable runtime from a user AIR module's references with explicit link mode.
+xa_air_rt_shaken_mod_and_lbl_map_mode(Target, UserLmod, ExtraRoots, FixEffP, LinkMode) ->
     URefs = case (UserLmod =:= nil orelse UserLmod =:= []) of
         true -> nil;
         false -> xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(UserLmod), nil)
     end,
-    xa_air_rt_shaken_mod_from_refs_opts(Target, URefs, ExtraRoots, FixEffP).
+    xa_air_rt_shaken_mod_from_refs_mode(Target, URefs, ExtraRoots, FixEffP, LinkMode).
+
+%% Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
+xa_air_rt_shaken_mod_and_lbl_map_opts(Target, UserLmod, ExtraRoots, FixEffP) ->
+    xa_air_rt_shaken_mod_and_lbl_map_mode(Target, UserLmod, ExtraRoots, FixEffP, nil).
 
 %% Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map.
 xa_air_rt_shaken_mod_and_lbl_map(Target, UserLmod, ExtraRoots) ->

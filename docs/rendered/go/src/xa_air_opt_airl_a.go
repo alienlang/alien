@@ -4653,6 +4653,8 @@ func xaAirOptLSbposSafeOpP(op any) any {
 			return (alEqual(op, "l.bits.f64") || alEqual(op, "l.bitcast") || alEqual(op, "l.bswap"))
 		} else if (c2 == 99) {
 			return (alEqual(op, "l.copy") ||
+				alEqual(op, "l.clz") ||
+				alEqual(op, "l.ctz") ||
 				alEqual(op, "l.cvt.f64.f32") ||
 				alEqual(op, "l.cvt.f32.f64") ||
 				alEqual(op, "l.cvt.f64.i64") ||
@@ -4696,7 +4698,7 @@ func xaAirOptLSbposSafeOpP(op any) any {
 		} else if (c2 == 111) {
 			return alEqual(op, "l.or")
 		} else if (c2 == 112) {
-			return alEqual(op, "l.ptr.to.i64")
+			return (alEqual(op, "l.ptr.to.i64") || alEqual(op, "l.popcnt"))
 		} else if (c2 == 115) {
 			return (alEqual(op, "l.sub") ||
 				alEqual(op, "l.sub.ovf") ||

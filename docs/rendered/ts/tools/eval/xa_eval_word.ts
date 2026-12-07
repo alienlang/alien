@@ -46,6 +46,12 @@ xaeDefB(xaeBF64ToBits, "f64->bits", f64ToBits, f64);
 
 xaeDefB(xaeBBitsToF64, "bits->f64", bitsToF64, any);
 
+xaeDefB(xaeBI64Popcnt, "i64-popcnt", i64Popcnt, any);
+
+xaeDefB(xaeBI64Ctz, "i64-ctz", i64Ctz, any);
+
+xaeDefB(xaeBI64Clz, "i64-clz", i64Clz, any);
+
 /**
  * XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
  * builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
@@ -93,7 +99,10 @@ export function xaeWordRegBuiltins(m: XaeSymMap): XaeSymMap {
       sym("strbuf-push-f64!"),
       sym("strbuf-push-f32!"),
       sym("f64->bits"),
-      sym("bits->f64")
+      sym("bits->f64"),
+      sym("i64-popcnt"),
+      sym("i64-ctz"),
+      sym("i64-clz")
     ]
   );
 }
@@ -192,6 +201,18 @@ export function xaeDispatchWord(bname: unknown, argVals: unknown, genv: unknown)
     case sym("bits->f64"):
     {
       return xaeBBitsToF64(argVals, genv);
+    }
+    case sym("i64-popcnt"):
+    {
+      return xaeBI64Popcnt(argVals, genv);
+    }
+    case sym("i64-ctz"):
+    {
+      return xaeBI64Ctz(argVals, genv);
+    }
+    case sym("i64-clz"):
+    {
+      return xaeBI64Clz(argVals, genv);
     }
     default:
     {

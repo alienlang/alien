@@ -553,7 +553,7 @@
 (def xal-builtin-arity-range (op)
   (case op
     ((/ mod fx+ fx* fx/ fxmod fxand fxor fxxor fxshl fxshr fxmulhi < > <= >= = fx< fx> fx<= fx>= fx= eq equal cons nth assoc member vec-ref vec-append vec-push vec-take vec-drop i64-vec-make i64-vec-ref f32-vec-make f32-vec-ref f32-vec-add f32-vec-scale i32-vec-make i32-vec-ref i32-vec-add i32-vec-dot u8-vec-make u8-vec-ref map-get map-has map-del get has del char-code-at byte at list-head-or) (cons 2 2))
-    ((car cdr cadr cddr caar cdar reverse length null not pairp numberp fixnump symbolp stringp vecp mapp pidp i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp vec-len vec-tail i64-vec-from-list i64-vec-len i64-vec-sum f32-vec-from-list f32-vec-len i32-vec-from-list i32-vec-len i32-vec-sum u8-vec-from-list u8-vec-len u8-vec-sum map-len string-length symbol-to-string string-to-symbol sym number-to-string str string-to-number int len) (cons 1 1))
+    ((car cdr cadr cddr caar cdar reverse length null not pairp numberp fixnump symbolp stringp vecp mapp pidp i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp vec-len vec-tail i64-vec-from-list i64-vec-len i64-vec-sum i64-popcnt i64-ctz i64-clz f32-vec-from-list f32-vec-len i32-vec-from-list i32-vec-len i32-vec-sum u8-vec-from-list u8-vec-len u8-vec-sum map-len string-length symbol-to-string string-to-symbol sym number-to-string str string-to-number int len) (cons 1 1))
     ((vec-set vec-sub i64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-find map-put put substring sub map-get-or get-or vec-get-or) (cons 3 3))
     (make-map (cons 0 0))
     (- (cons 1 -1))
@@ -588,7 +588,8 @@
   (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str) (eq op 'strbuf-push-backref!)
       (case op
         ((bytes-f64-at bytes-f32-at bytes-f64be-at bytes-ascii-upcase bytes-ascii-downcase
-          bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! vec-make f64->bits bits->f64) t)
+          bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! vec-make f64->bits bits->f64
+          i64-popcnt i64-ctz i64-clz) t)
         (else nil))))
 
 ;; Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.

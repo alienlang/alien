@@ -47,7 +47,10 @@ xae_word_reg_builtins(M) ->
             'strbuf-push-f64!',
             'strbuf-push-f32!',
             'f64->bits',
-            'bits->f64'
+            'bits->f64',
+            'i64-popcnt',
+            'i64-ctz',
+            'i64-clz'
         ]
     ).
 
@@ -77,6 +80,9 @@ xae_dispatch_word(Bname, ArgVals, Genv) ->
         'strbuf-push-f32!' -> xae_b_strbuf_push_f32(ArgVals, Genv);
         'f64->bits' -> xae_b_f64_to_bits(ArgVals, Genv);
         'bits->f64' -> xae_b_bits_to_f64(ArgVals, Genv);
+        'i64-popcnt' -> xae_b_i64_popcnt(ArgVals, Genv);
+        'i64-ctz' -> xae_b_i64_ctz(ArgVals, Genv);
+        'i64-clz' -> xae_b_i64_clz(ArgVals, Genv);
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
 
@@ -100,7 +106,10 @@ al_toplevel() ->
     xae_def_b('xae-b-bytes-ascii-upcase', "bytes-ascii-upcase", 'bytes-ascii-upcase', str),
     xae_def_b('xae-b-bytes-ascii-downcase', "bytes-ascii-downcase", 'bytes-ascii-downcase', str),
     xae_def_b('xae-b-f64-to-bits', "f64->bits", 'f64->bits', f64),
-    xae_def_b('xae-b-bits-to-f64', "bits->f64", 'bits->f64', any).
+    xae_def_b('xae-b-bits-to-f64', "bits->f64", 'bits->f64', any),
+    xae_def_b('xae-b-i64-popcnt', "i64-popcnt", 'i64-popcnt', any),
+    xae_def_b('xae-b-i64-ctz', "i64-ctz", 'i64-ctz', any),
+    xae_def_b('xae-b-i64-clz', "i64-clz", 'i64-clz', any).
 
 %% Alien semantics helpers
 

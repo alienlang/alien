@@ -2099,6 +2099,8 @@
      (xa-air-h2l-lower-rt-push-byte orig-args args valtbl blocks st0 kmap dst ak1 ak2))
     ((xa-air-h2l-word-f2b-p cname args valtbl dst)
      (xa-air-h2l-word-emit-f2b (nth 1 args) (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64") dst st0))
+    ((xa-air-h2l-word-bitop-p cname args valtbl dst)
+     (xa-air-h2l-word-emit-bitop cname (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst st0))
     ((xa-air-h2l-word-b2f-p cname args valtbl)
      (xa-air-h2l-word-emit-b2f (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs
        st0))
@@ -2258,3 +2260,47 @@
         'skip
         (xa-sb-get-val dst (vec-ref vs 5))))
     nil))
+
+;; True when operand list `args` references SSA variable `vn`.
+(def- xa-air-h2l-args-has-var-p (args vn)
+  (cond
+    ((null args) nil)
+    ((and (eq (xa-air-v-op-tag (car args)) 'var) (equal (xa-air-v-op-arg1 (car args)) vn)) t)
+    (t (xa-air-h2l-args-has-var-p (cdr args) vn))))
+
+;; True when `insts[j..lim)` reaches an `h.fx.*` instruction consuming `dst` after only pure non-trapping `h.const`/`copy` ops.
+(def- xa-air-h2l-fx-next-p (insts j lim dst)
+  (if (fx>= j lim)
+    nil
+    (let* ((ni (vec-ref insts j))
+           (nop (str (xa-air-inst-op ni))))
+      (cond
+        ((or (equal nop "h.const") (equal nop "h.copy") (equal nop "l.copy"))
+         (xa-air-h2l-fx-next-p insts (fx+ j 1) lim dst))
+        ((and (string-eq-at nop 0 "h.fx.")
+              (or (not (null (xa-air-h2l-fx-bin-l-op nop))) (not (null (xa-air-h2l-fx-cmp-l-op nop)))
+                  (equal nop "h.fx.mul") (equal nop "h.fx.shl") (equal nop "h.fx.shr")
+                  (equal nop "h.fx.div") (equal nop "h.fx.mod"))
+              (xa-air-h2l-args-has-var-p (xa-air-inst-args ni) dst))
+         t)
+        (t nil)))))
+
+;; Tag an `rt_b_i64_vec_ref` call with transient `fxuse` when its result is immediately consumed by `h.fx.*`
+;; (after only pure constants/copies) and the receiver may be an `i64-vec`, so out-of-range lanes trap `int` directly.
+(def xa-air-h2l-maybe-fxuse-inst (ins insts i n valtbl blocks st)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (dsts (xa-air-inst-dsts ins))
+         (args (xa-air-inst-args ins)))
+    (if (and (equal op "call.rt") (pairp dsts) (null (cdr dsts)) (not (null (nth 0 (car dsts))))
+             (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym)
+             (equal (str (xa-air-v-op-arg1 (nth 0 args))) "rt_b_i64_vec_ref")
+             (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+             (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+             (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
+             (xa-air-h2l-op-may-be-kind-p (xa-air-h2l-subst-op (nth 1 args) (xa-air-h2l-st-subst st))
+               (xa-air-h2l-st-kmap st) valtbl blocks "i64-vec")
+             (xa-air-h2l-fx-next-p insts (fx+ i 1) (if (fx< (fx+ i 6) n) (fx+ i 6) n) (nth 0 (car dsts))))
+      (xa-air-mk-inst dsts (xa-air-inst-op ins) args (xa-air-inst-facts ins) (xa-air-inst-src ins)
+        (cons (list "fxuse" t) (xa-air-inst-attrs ins)))
+      ins)))
+

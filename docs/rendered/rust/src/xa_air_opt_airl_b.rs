@@ -4553,6 +4553,7 @@ fn xa_air_opt_l_idx_const_disp(idx_op: Val, sc_op: Val, disp_op: Val, ci64_m: Va
             (!numberp(k)) ||
             (!numberp(sc)) ||
             (!numberp(d)) ||
+            ((d > 0) && (k < 0)) ||
             (k < -2147483648) ||
             (k > 2147483647) ||
             (sc < 1) ||

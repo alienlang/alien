@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -94,6 +94,12 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
     } else if (name == "bits->f64") {
         vec![1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"]
+    } else if (name == "i64-popcnt") {
+        vec![1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
+    } else if (name == "i64-ctz") {
+        vec![1, "rt_b_i64_ctz", "rt_clo_i64_ctz"]
+    } else if (name == "i64-clz") {
+        vec![1, "rt_b_i64_clz", "rt_clo_i64_clz"]
     } else {
         None
     }
@@ -278,6 +284,24 @@ pub fn xa_word_rt_f64_p(rtn: Val) -> Val {
     xa_str_in(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at")
 }
 
+/// Runtime labels of the 64-bit bit-manipulation builtins (`i64-popcnt`, `i64-ctz`, `i64-clz`).
+pub fn xa_word_rt_bitop_p(rtn: Val) -> Val {
+    xa_str_in(rtn, "rt_b_i64_popcnt", "rt_b_i64_ctz", "rt_b_i64_clz")
+}
+
+/// AIR-L opcode for a 64-bit bit-manipulation runtime label, or nil.
+pub fn xa_word_bitop_lop(rtn: Val) -> Val {
+    if (rtn == "rt_b_i64_popcnt") {
+        "l.popcnt"
+    } else if (rtn == "rt_b_i64_ctz") {
+        "l.ctz"
+    } else if (rtn == "rt_b_i64_clz") {
+        "l.clz"
+    } else {
+        None
+    }
+}
+
 /// Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64).
 pub fn xa_word_rt_bits_p(rtn: Val) -> Val {
     xa_str_in(rtn, "rt_b_f64_to_bits", "rt_b_bits_to_f64")
@@ -312,7 +336,8 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_keccak_xof4x"
     ))) {
         "string"
-    } else if al_truthy(&(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
+    } else if (al_truthy(&(xa_word_rt_bitop_p(rtn))) ||
+        al_truthy(&(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")))) {
         "fix"
     } else if al_truthy(&(xa_word_strbuf_rt_p(rtn))) {
         "strbuf"
@@ -368,18 +393,25 @@ pub fn xa_word_rt_fixres_p(rtn: Val) -> Val {
 }
 
 /// Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
-/// in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
+/// 64-bit bitops, the in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
     al_or(
         xa_word_rt_fix_p(rtn),
-        || xa_str_in(
-            rtn,
-            "rt_w1d_strbuf_writable",
-            "rt_aead_hw_probe",
-            "rt_aead_aes128_ecb_hw",
-            "rt_aead_aes128_gcm_hw",
-            "rt_aead_aes256_gcm_hw",
-            "rt_aead_chacha20_avx2"
+        || al_or(
+            xa_word_rt_bitop_p(rtn),
+            || if (rtn == "rt_b_i64_bit_raw") {
+                true
+            } else {
+                xa_str_in(
+                    rtn,
+                    "rt_w1d_strbuf_writable",
+                    "rt_aead_hw_probe",
+                    "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes128_gcm_hw",
+                    "rt_aead_aes256_gcm_hw",
+                    "rt_aead_chacha20_avx2"
+                )
+            }
         )
     )
 }
@@ -408,30 +440,37 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
 }
 
 /// Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
-/// casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
-/// `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
+/// casts, the 64-bit bitops, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery`
+/// and `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
 pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
     al_or(
         xa_word_rt_bits_p(rtn),
-        || xa_str_in(
-            rtn,
-            "rt_b_bytes_ascii_upcase",
-            "rt_b_bytes_ascii_downcase",
-            "rt_b_list_to_vec",
-            "rt_w1d_strbuf_writable",
-            "rt_w1d_vec_writable",
-            "rt_w1d_in_nursery",
-            "rt_aead_hw_probe",
-            "rt_aead_aes128_ecb_hw",
-            "rt_aead_aes128_gcm_hw",
-            "rt_aead_aes256_gcm_hw",
-            "rt_aead_chacha20_avx2",
-            "rt_b_bytes_keccak_f1600",
-            "rt_b_bytes_sha512",
-            "rt_b_bytes_sha384",
-            "rt_sha512_hw_probe",
-            "rt_b_bytes_keccak_f1600_4x",
-            "rt_pqc_hw_probe"
+        || al_or(
+            xa_word_rt_bitop_p(rtn),
+            || if (rtn == "rt_b_i64_bit_raw") {
+                true
+            } else {
+                xa_str_in(
+                    rtn,
+                    "rt_b_bytes_ascii_upcase",
+                    "rt_b_bytes_ascii_downcase",
+                    "rt_b_list_to_vec",
+                    "rt_w1d_strbuf_writable",
+                    "rt_w1d_vec_writable",
+                    "rt_w1d_in_nursery",
+                    "rt_aead_hw_probe",
+                    "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes128_gcm_hw",
+                    "rt_aead_aes256_gcm_hw",
+                    "rt_aead_chacha20_avx2",
+                    "rt_b_bytes_keccak_f1600",
+                    "rt_b_bytes_sha512",
+                    "rt_b_bytes_sha384",
+                    "rt_sha512_hw_probe",
+                    "rt_b_bytes_keccak_f1600_4x",
+                    "rt_pqc_hw_probe"
+                )
+            }
         )
     )
 }
@@ -492,7 +531,11 @@ pub fn xa_word_abi_selftest() -> Val {
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_strbuf_push_f64", 2))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_fbip_strbuf_push_f32", 2))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_f64_to_bits", 1))) &&
-        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bits_to_f64", 1)))) {
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bits_to_f64", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_popcnt", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_ctz", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_clz", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1)))) {
         true
     } else {
         panic!("{}", "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");
@@ -1501,5 +1544,81 @@ pub fn xa_air_h2l_word_emit_b2f(x_op: Val, kf: Val, dst: Val, facts: Val, attrs:
     let fvr = xa_air_h2l_fresh_val(st5);
     let st6 = xa_air_h2l_open_blk(jblk, vec![vec![head(fvr), "f64", None]], None, tail(fvr));
     tail(xa_air_h2l_box_f64_to(head(fvr), dst, facts, attrs, st6))
+}
+
+/// Selects the `rt_b_i64_{popcnt,ctz,clz}` sites lowered inline (one tagged argument and a destination).
+pub fn xa_air_h2l_word_bitop_p(cname: Val, args: Val, valtbl: Val, dst: Val) -> Val {
+    if al_truthy(&(xa_word_rt_bitop_p(cname))) {
+        (
+            (xa_list_len(args) == 2) &&
+            ((!dst.is_none()) && (xa_air_v_op_type(nth(1, args), valtbl) == "val"))
+        )
+    } else {
+        None
+    }
+}
+
+/// Lowers `(i64-popcnt x)` / `(i64-ctz x)` / `(i64-clz x)` inline to native `l.popcnt`/`l.ctz`/`l.clz`.
+/// Proven fixnums emit zero branches and zero calls; unproven values guard tag 0 and delegate BigInt/errors cold.
+pub fn xa_air_h2l_word_emit_bitop(cname: Val, x_op: Val, kf: Val, dst: Val, st: Val) -> Val {
+    let lop = xa_word_bitop_lop(cname);
+    if al_truthy(&(kf)) {
+        let wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![x_op], st);
+        let ur = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.sar",
+            vec![vec![sym("var"), head(wr)], vec![sym("imm-i"), 3]],
+            tail(wr)
+        );
+        let br = xa_air_h2l_emit_fresh("i64", lop, vec![vec![sym("var"), head(ur)]], tail(ur));
+        let sr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.shl",
+            vec![vec![sym("var"), head(br)], vec![sym("imm-i"), 3]],
+            tail(br)
+        );
+        xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "l.fix.word",
+            vec![vec![sym("var"), head(sr)]],
+            vec![vec!["tag0", true]],
+            tail(sr)
+        )
+    } else {
+        let src = xa_air_h2l_st_src(st);
+        let brs = xa_air_h2l_fresh_blk(st);
+        let sblk = head(brs);
+        let brj = xa_air_h2l_fresh_blk(tail(brs));
+        let jblk = head(brj);
+        let wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![x_op], tail(brj));
+        let tg = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.and",
+            vec![vec![sym("var"), head(wr)], vec![sym("imm-i"), 7]],
+            tail(wr)
+        );
+        let st1 = xa_air_h2l_word_guard("l.eq", vec![vec![sym("var"), head(tg)], vec![sym("imm-i"), 0]], sblk, src, tail(tg));
+        let ur = xa_air_h2l_emit_fresh("i64", "l.sar", vec![vec![sym("var"), head(wr)], vec![sym("imm-i"), 3]], st1);
+        let br = xa_air_h2l_emit_fresh("i64", lop, vec![vec![sym("var"), head(ur)]], tail(ur));
+        let sr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.shl",
+            vec![vec![sym("var"), head(br)], vec![sym("imm-i"), 3]],
+            tail(br)
+        );
+        let fwr = xa_air_h2l_emit_fresh_attrs(
+            "val",
+            "l.fix.word",
+            vec![vec![sym("var"), head(sr)]],
+            vec![vec!["tag0", true]],
+            tail(sr)
+        );
+        let st2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(fwr)], src), tail(fwr));
+        let st3 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st2);
+        let cr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), cname], x_op], st3);
+        let st4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr));
+        xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st4)
+    }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 25 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4115,11 +4115,219 @@ func xaAirRtCoreNumPart3() any {
 	}
 }
 
-// Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, comparisons, eq, and type predicate routines.
+// Core 64-bit bit-manipulation routines (`i64-popcnt`, `i64-ctz`, `i64-clz`, plus `rt_b_i64_bit_raw`).
+// local
+func xaAirRtCoreBitopRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_b_i64_bit_raw",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}},
+					[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("tg"), 0},
+					[]any{alSym("ret"), []any{alSym("sar"), alSym("w"), 3}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("tg"), 6},
+					[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_not_num"}, []any{alSym("ret"), 0}},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), alSym("w"), 6}},
+						[]any{
+							alSym("sign"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8},
+						},
+						[]any{
+							alSym("nl"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 16},
+						},
+						[]any{alSym("lp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("obj"), 24}}},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym(">"), alSym("nl"), 0},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("!="),
+								[]any{
+									alSym("zext"),
+									alSym("i64"),
+									[]any{
+										alSym("load"),
+										alSym("i32"),
+										alSym("lp"),
+										[]any{alSym("*"), []any{alSym("-"), alSym("nl"), 1}, 4},
+									},
+								},
+								0,
+							},
+							[]any{alSym("break")},
+							[]any{alSym("set!"), alSym("nl"), []any{alSym("-"), alSym("nl"), 1}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">"), alSym("nl"), 2},
+						[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_i64raw_ovf"}, []any{alSym("ret"), 0}},
+					},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("lo"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym(">="), alSym("nl"), 1},
+									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("lp"), 0}},
+									0,
+								},
+							},
+							[]any{
+								alSym("hi"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym(">="), alSym("nl"), 2},
+									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("lp"), 4}},
+									0,
+								},
+							},
+							[]any{
+								alSym("u"),
+								alSym("i64"),
+								[]any{alSym("or"), alSym("lo"), []any{alSym("shl"), alSym("hi"), 32}},
+							},
+						},
+						[]any{alSym("if"), []any{alSym(">="), alSym("sign"), 0}, []any{alSym("ret"), alSym("u")}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("u>"), alSym("u"), -9223372036854775808},
+							[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_i64raw_ovf"}, []any{alSym("ret"), 0}},
+						},
+						[]any{alSym("ret"), []any{alSym("-"), 0, alSym("u")}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_i64_popcnt",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("and"), alSym("w"), 7}, 0},
+					[]any{
+						alSym("ret"),
+						[]any{
+							alSym("fix-word"),
+							[]any{alSym("shl"), []any{alSym("popcnt"), []any{alSym("sar"), alSym("w"), 3}}, 3},
+						},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("u"), alSym("i64"), []any{alSym("call"), "rt_b_i64_bit_raw", alSym("x")}}},
+					[]any{
+						alSym("ret"),
+						[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("popcnt"), alSym("u")}, 3}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_i64_ctz",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("and"), alSym("w"), 7}, 0},
+					[]any{
+						alSym("ret"),
+						[]any{
+							alSym("fix-word"),
+							[]any{alSym("shl"), []any{alSym("ctz"), []any{alSym("sar"), alSym("w"), 3}}, 3},
+						},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("u"), alSym("i64"), []any{alSym("call"), "rt_b_i64_bit_raw", alSym("x")}}},
+					[]any{
+						alSym("ret"),
+						[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("ctz"), alSym("u")}, 3}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_i64_clz",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("and"), alSym("w"), 7}, 0},
+					[]any{
+						alSym("ret"),
+						[]any{
+							alSym("fix-word"),
+							[]any{alSym("shl"), []any{alSym("clz"), []any{alSym("sar"), alSym("w"), 3}}, 3},
+						},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("u"), alSym("i64"), []any{alSym("call"), "rt_b_i64_bit_raw", alSym("x")}}},
+					[]any{
+						alSym("ret"),
+						[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("clz"), alSym("u")}, 3}},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates.
 func xaAirRtCoreNumRoutines() any {
-	__th_1 := xaAirRtCoreNumPart3()
-	__th_2 := xaAppendFast(xaAirRtCoreNumPart2(), __th_1)
-	return xaAppendFast(xaAirRtCoreNumPart1(), __th_2)
+	__th_1 := xaAirRtCoreBitopRoutines()
+	__th_2 := xaAppendFast(xaAirRtCoreNumPart3(), __th_1)
+	__th_3 := xaAppendFast(xaAirRtCoreNumPart2(), __th_2)
+	return xaAppendFast(xaAirRtCoreNumPart1(), __th_3)
 }
 
 // Core pair and list routines rt_cons_slow through rt_b_elt (part 1 of 6 of xa-air-rt-core-list-routines).

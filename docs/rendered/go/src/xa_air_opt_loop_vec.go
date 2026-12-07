@@ -1118,17 +1118,18 @@ func xaAirOptLvChk61Branch(targs any, lp any, iv any, fx any) any {
 	}
 }
 
-// Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
-// returns `#(src rop acc-idx t t)` or nil.
+// Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (either the 6-block returning-call
+// form `lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5` or the 3-block direct-trap form): returns `#(src rop acc-idx t t)` or nil.
 func xaAirOptLvMatchRedChk61(lp any, iv any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	blkidx := alVecRef(fx, 1)
+	nb := xaListLen(alVecRef(lp, 2))
 	tbid := alGet(blkidx, nth(1, alVecRef(iv, 6)))
 	tblk := func() any { if numberp(tbid) { return alVecRef(blocks, tbid) }; return nil }()
 	tterm := func() any { if (tblk == nil) { return nil }; return xaAirBlkTerm(tblk) }()
 	targs := func() any { if (tterm == nil) { return nil }; return xaAirTermArgs(tterm) }()
 	br61 := func() any {
-		if ((xaListLen(alVecRef(lp, 2)) == 6) &&
+		if (((nb == 6) || (nb == 3)) &&
 			(!(tblk == nil)) &&
 			alTruthy(xaAirOptLvNoncoldPureP(alVecRef(lp, 2), blocks)) &&
 			alEqual(xaAirOptLvMemCounts(xaAirBlkInsts(tblk), 0, alLen(xaAirBlkInsts(tblk)), 0, 0), alCons(1, 0)) &&
@@ -1152,6 +1153,17 @@ func xaAirOptLvMatchRedChk61(lp any, iv any, fx any) any {
 			numberp(okb) &&
 			numberp(slb) &&
 			alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(alVecRef(blocks, slb)), "cold")))) {
+			return nil
+		} else if ((nb == 3) && (okb == lbid) && alTruthy(xaAirOptLvTrapBlkP(slb, blocks))) {
+			return xaAirOptLvFindRedParam(
+				xaAirBlkParams(alVecRef(blocks, alVecRef(lp, 0))),
+				0,
+				lp,
+				iv,
+				fx,
+				[]any{src, shOp},
+			)
+		} else if (!(nb == 6)) {
 			return nil
 		} else {
 			okt := xaAirBlkTerm(alVecRef(blocks, okb))
@@ -1522,14 +1534,9 @@ func xaAirOptLvI64RedExit(veNm any, lp any, hvars any, evars any, dps any, iv an
 	}
 }
 
-// Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
-// `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
+// Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
 func xaAirOptLvMapVop(op any, ety any) any {
-	if (alEqual(ety, "f64") && alEqual(op, "l.fdiv")) {
-		return "v.div"
-	} else if (alEqual(ety, "f64") && alEqual(op, "l.fsqrt")) {
-		return "v.sqrt"
-	} else if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
+	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
 		if alEqual(op, "l.fadd") {
 			return "v.add"
 		} else if alEqual(op, "l.fsub") {
@@ -3324,7 +3331,7 @@ func xaAirOptLvMatchIntMm(lp any, iv any, fx any) any {
 				return nil
 			}
 		}
-	} else if ((nb == 7) &&
+	} else if (((nb == 7) || (nb == 4)) &&
 		(!(tblk == nil)) &&
 		alTruthy(xaAirOptLvNoncoldPureP(bids, blocks)) &&
 		alEqual(xaAirOptLvMemCounts(xaAirBlkInsts(tblk), 0, alLen(xaAirBlkInsts(tblk)), 0, 0), alCons(1, 0))) {
@@ -3334,10 +3341,11 @@ func xaAirOptLvMatchIntMm(lp any, iv any, fx any) any {
 	}
 }
 
-// Recognizes the 7-block user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum range check.
+// Recognizes the 7-block (or 4-block direct-trap) user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum check.
 func xaAirOptLvMatchI64MmChk61(tblk any, lp any, iv any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	blkidx := alVecRef(fx, 1)
+	nb := xaListLen(alVecRef(lp, 2))
 	tterm := xaAirBlkTerm(tblk)
 	br61 := func() any { if ((!(tterm == nil)) && alEqual(xaAirOptLicmOpstr(xaAirTermOp(tterm)), "br")) { return xaAirOptLvChk61Branch(xaAirTermArgs(tterm), lp, iv, fx) }; return nil }()
 	if (br61 == nil) {
@@ -3351,6 +3359,24 @@ func xaAirOptLvMatchI64MmChk61(tblk any, lp any, iv any, fx any) any {
 			numberp(okb) &&
 			numberp(slb) &&
 			alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(alVecRef(blocks, slb)), "cold")))) {
+			return nil
+		} else if ((nb == 4) && alTruthy(xaAirOptLvTrapBlkP(slb, blocks))) {
+			b := xaAirOptLvIntMmBr(alVecRef(blocks, okb), lp, iv, fx)
+			if ((b == nil) ||
+				(!(alTruthy(nth(6, b)))) ||
+				(!(alEqual(xaAirOptLoopDefOp(nth(3, b), fx), "l.fix.word") &&
+					alEqual(xaAirOptLoopDefArgs(nth(3, b), fx), []any{shOp})))) {
+				return nil
+			} else {
+				aCmp := func() any { if alTruthy(xaAirOptLoopXP(nth(1, b), nth(7, b), true, fx)) { return nth(1, b) }; return func() any { if alTruthy(xaAirOptLoopXP(nth(2, b), nth(7, b), true, fx)) { return nth(2, b) }; return nil }() }()
+				dir := func() any { if (aCmp == nil) { return nil }; return xaAirOptLvMmDir(nth(0, b), nth(1, b), nth(2, b), shOp, aCmp, nth(4, b)) }()
+				if (dir == nil) {
+					return nil
+				} else {
+					return []any{"i64", alHead(dir), src, nth(5, b), true, true}
+				}
+			}
+		} else if (!(nb == 7)) {
 			return nil
 		} else {
 			okt := xaAirBlkTerm(alVecRef(blocks, okb))

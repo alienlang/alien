@@ -1554,8 +1554,6 @@ xav_air_op_rows() ->
         ["v.mul", 2, 2, nil],
         ["v.min", 2, 2, nil],
         ["v.max", 2, 2, nil],
-        ["v.div", 2, 2, nil],
-        ["v.sqrt", 1, 1, nil],
         ["v.or", 2, 2, nil],
         ["v.and", 2, 2, nil],
         ["v.xor", 2, 2, nil],
@@ -1898,6 +1896,9 @@ xav_air_builtin_clo_names() ->
         "i32-vec-set",
         "i32-vec-sum",
         "i32-vecp",
+        "i64-clz",
+        "i64-ctz",
+        "i64-popcnt",
         "i64-vec-from-list",
         "i64-vec-len",
         "i64-vec-make",
@@ -3260,9 +3261,7 @@ xav_air_v_typing_err(Dsts, Op, Args, ValTy) ->
         (Op =:= "v.cmpgt") orelse
         (Op =:= "v.or") orelse
         (Op =:= "v.and") orelse
-        (Op =:= "v.xor") orelse
-        (Op =:= "v.div") orelse
-        (Op =:= "v.sqrt")) of
+        (Op =:= "v.xor")) of
         true -> case xav_air_dst1_err(Dsts, "vec", Op) of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
             _ ->

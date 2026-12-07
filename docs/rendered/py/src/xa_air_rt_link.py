@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -311,9 +311,8 @@ def xa_air_rt_bclo_add_specs(specs, m):
         clbl = ("rt_clo_" + sfx)
         return xa_air_rt_bclo_add_specs(tail(specs), xa_sb_put(clbl, [flbl, arity], m))
 
-# First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency).
-# local
-def xa_air_rt_bclo_table_a():
+# Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
+def xa_air_rt_bclo_table():
     m0 = xa_air_rt_bclo_add_specs([
         ["cons", 2],
         ["car", 1],
@@ -463,7 +462,7 @@ def xa_air_rt_bclo_table_a():
         ["shm_ring_call", 3],
         ["shm_ring_close", 1]
     ], {})
-    return xa_air_rt_bclo_add_specs([
+    m1 = xa_air_rt_bclo_add_specs([
         ["bytes_skip_ws", 2],
         ["bytes_scan_atom", 2],
         ["bytes_find_byte", 3],
@@ -566,12 +565,7 @@ def xa_air_rt_bclo_table_a():
         ["hmac_sha256", 2],
         ["xa_jit_sandbox_isolated", -1]
     ], m0)
-
-# Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins).
-# local
-def xa_air_rt_bclo_table_b(m1):
-    __th_1 = m1
-    __th_2 = xa_air_rt_bclo_add_specs([
+    m2 = xa_air_rt_bclo_add_specs([
         ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
         ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
         ["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
@@ -584,7 +578,13 @@ def xa_air_rt_bclo_table_b(m1):
         ["ffi_read_u32", 2, "rt_ffi_read_u32"],
         ["ffi_write_i32", 3, "rt_ffi_write_i32"],
         ["ffi_read_f64", 2, "rt_ffi_read_f64"],
+        ["ffi_read_f32", 2, "rt_ffi_read_f32"],
         ["ffi_write_f64", 3, "rt_ffi_write_f64"],
+        ["ffi_write_f32", 3, "rt_ffi_write_f32"],
+        ["ffi_read_u32_be", 2, "rt_ffi_read_u32_be"],
+        ["ffi_write_u32_be", 3, "rt_ffi_write_u32_be"],
+        ["ffi_read_u64_be", 2, "rt_ffi_read_u64_be"],
+        ["ffi_write_u64_be", 3, "rt_ffi_write_u64_be"],
         ["ffi_read_u8", 2, "rt_ffi_read_u8"],
         ["ffi_write_u8", 3, "rt_ffi_write_u8"],
         ["ffi_memcpy", 3, "rt_ffi_memcpy"],
@@ -623,8 +623,8 @@ def xa_air_rt_bclo_table_b(m1):
         ["sys_fd_write_ptr", 3],
         ["sys_fd_read_bytes", 2],
         ["sys_fd_write_bytes", 4]
-    ], __th_1)
-    __th_3 = xa_air_rt_bclo_add_specs([
+    ], m1)
+    m3 = xa_air_rt_bclo_add_specs([
         ["fd_open", 3],
         ["fd_close", 1],
         ["fd_size", 1],
@@ -691,8 +691,8 @@ def xa_air_rt_bclo_table_b(m1):
         ["uring_close", 1],
         ["uring_ring_pwrite_sync", 5],
         ["uring_ring_pread_u8", 4]
-    ], __th_2)
-    return xa_air_rt_bclo_add_specs([
+    ], m2)
+    m4 = xa_air_rt_bclo_add_specs([
         ["bytes_u16_at", 2],
         ["bytes_u56_at", 2],
         ["bytes_u16be_at", 2],
@@ -732,17 +732,11 @@ def xa_air_rt_bclo_table_b(m1):
         ["strbuf_push_f32", 2],
         ["f64_to_bits", 1],
         ["bits_to_f64", 1],
-        ["vecx_append", 2],
-        ["vecx_push", 2],
-        ["vecx_sub", 3],
-        ["vecx_take", 2],
-        ["vecx_drop", 2],
-        ["vecx_tail", 1]
-    ], __th_3)
-
-# Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
-def xa_air_rt_bclo_table():
-    return xa_air_rt_bclo_table_b(xa_air_rt_bclo_table_a())
+        ["i64_popcnt", 1],
+        ["i64_ctz", 1],
+        ["i64_clz", 1]
+    ], m3)
+    return m4
 
 # Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
 # and in-place forms), else nil.
@@ -1434,6 +1428,35 @@ def xa_air_rt_shake_core_roots():
         "rt_alloc_clo"
     ]
 
+# Compact core roots for non-JIT `--lib` objects: retains GC, allocation, symbol interning and core trap
+# targets while letting `rt_b_error` (formatter/Ryu) and `rt_arena_*` (arena evacuation) be shaken out unless used.
+def xa_air_rt_compact_lib_core_roots():
+    return [
+        "rt_alloc",
+        "rt_alloc_slow",
+        "rt_rem_slot",
+        "rt_gc_run",
+        "rt_gc_copy",
+        "rt_gc_scan_obj",
+        "rt_gc_scan_range",
+        "rt_gc_sweep_syms",
+        "rt_gc_grow_for",
+        "rt_intern_buf",
+        "rt_str_alloc",
+        "rt_sb_stack_err",
+        "rt_div_zero",
+        "rt_prim_oob",
+        "rt_fatal_str",
+        "rt_restore_heap_regs",
+        "rt_err_notfn",
+        "rt_err_arity",
+        "rt_err_type",
+        "rt_err_i64_val",
+        "rt_err_catch_depth",
+        "rt_arena_unwind_to",
+        "rt_alloc_clo"
+    ]
+
 # A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
 # to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
 def xa_air_rt_standalone_jit_alts():
@@ -1442,6 +1465,123 @@ def xa_air_rt_standalone_jit_alts():
         cons("rt_w2s_jit_cli_exec", "rt_aot_jit_cli_exec"),
         cons("rt_w2s_unwind_try_jit", "rt_aot_jit_unwind")
     ]
+
+# Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs.
+def xa_air_rt_compact_nopar_alts():
+    return [
+        cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+        cons("rt_lib_stop_threads", "rt_lib_stop_threads_nopar")
+    ]
+
+# Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
+def xa_air_rt_compact_all_alts():
+    return cons(
+        cons("rt_err_arity_clo", "rt_err_arity"),
+        xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_compact_nopar_alts())
+    )
+
+# True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
+# local
+def xa_air_rt_ref_uses_clo_p(nm):
+    return (
+        (
+            True
+            if al_equal(nm, "rt_call_clo")
+            else (
+                True
+                if al_equal(nm, "rt_call_clo_vec")
+                else (
+                    True
+                    if al_equal(nm, "rt_b_apply")
+                    else (
+                        True
+                        if al_equal(nm, "rt_b_funcall")
+                        else (
+                            True
+                            if al_equal(nm, "rt_b_xa_try")
+                            else (
+                                True
+                                if al_equal(nm, "rt_b_map_fold")
+                                else (True if al_equal(nm, "rt_b_pvec_fold") else xa_air_rt_ref_uses_par_p(nm))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(nm)
+        else None
+    )
+
+# True when any symbol in `refs` can invoke a closure indirectly.
+# local
+def xa_air_rt_refs_use_clo_p(refs):
+    if (refs is None):
+        return None
+    elif al_truthy(xa_air_rt_ref_uses_clo_p(head(refs))):
+        return True
+    else:
+        return xa_air_rt_refs_use_clo_p(tail(refs))
+
+# True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads.
+# local
+def xa_air_rt_ref_uses_par_p(nm):
+    return (
+        al_or(
+            string_eq_at(nm, 0, "rt_b_spawn"),
+            lambda: al_or(
+                string_eq_at(nm, 0, "rt_b_send"),
+                lambda: al_or(
+                    string_eq_at(nm, 0, "rt_b_recv"),
+                    lambda: al_or(
+                        string_eq_at(nm, 0, "rt_b_self"),
+                        lambda: al_or(
+                            string_eq_at(nm, 0, "rt_b_monitor"),
+                            lambda: al_or(
+                                string_eq_at(nm, 0, "rt_b_node_"),
+                                lambda: al_or(
+                                    string_eq_at(nm, 0, "rt_b_par_"),
+                                    lambda: al_or(
+                                        string_eq_at(nm, 0, "rt_b_pmap"),
+                                        lambda: al_or(
+                                            string_eq_at(nm, 0, "rt_b_pfold"),
+                                            lambda: al_or(
+                                                string_eq_at(nm, 0, "rt_b_future"),
+                                                lambda: al_or(
+                                                    string_eq_at(nm, 0, "rt_b_force"),
+                                                    lambda: al_or(
+                                                        string_eq_at(nm, 0, "rt_b_make_pid"),
+                                                        lambda: al_or(
+                                                            string_eq_at(nm, 0, "rt_acr_"),
+                                                            lambda: al_or(
+                                                                string_eq_at(nm, 0, "rt_pal_thread_"),
+                                                                lambda: (al_equal(nm, "rt_w2p_enter_multicore") or al_equal(nm, "rt_w2p_pool_init"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(nm)
+        else None
+    )
+
+# True when any symbol in `refs` can spawn runtime concurrency threads (actors, nodes, futures, or pool).
+def xa_air_rt_refs_use_par_p(refs):
+    if (refs is None):
+        return None
+    elif al_truthy(xa_air_rt_ref_uses_par_p(head(refs))):
+        return True
+    else:
+        return xa_air_rt_refs_use_par_p(tail(refs))
 
 # Override old entry names for the runtime dependency walk. When using template records,
 # hide the old canonical record so the existing alias lookup takes precedence.
@@ -1452,27 +1592,50 @@ def xa_air_rt_standalone_jit_aliases(alts, recs, aliases):
         edge = head(alts)
         return xa_air_rt_standalone_jit_aliases(tail(alts), (None if (recs is None) else map_del(recs, head(edge))), xa_sb_put(head(edge), tail(edge), aliases))
 
-# Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
-# selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+# Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
+# alternatives, and `compact-lib` additionally drops unused error/arena/concurrency roots for `--lib` objects.
+# Always preserve complete signatures and the original ABI labels.
 def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, link_mode, index):
     forms = xa_air_rt_full_merged_forms_for(target)
     maps = xa_air_rt_raw_build_maps_and_lbls(forms, {}, {}, xa_air_rt_default_sigs(), None, {})
     body_m = nth(0, maps)
-    alias_m = nth(1, maps)
+    alias_m0 = nth(1, maps)
     sigs = nth(2, maps)
     err_roots = nth(3, maps)
     lbl_map = xa_air_rt_add_tramp_lbls(nth(4, maps))
-    wl0 = xa_rev_prepend(
-        err_roots,
-        xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(extra_roots, u_refs))
+    cl_p = al_eq(link_mode, sym("compact-lib"))
+    cl_clo_p = (
+        al_or(xa_air_rt_refs_use_clo_p(u_refs), lambda: xa_air_rt_refs_use_clo_p(extra_roots))
+        if al_truthy(cl_p)
+        else None
     )
+    core_roots = (
+        (
+            cons("rt_err_arity_clo", xa_air_rt_compact_lib_core_roots())
+            if al_truthy(cl_clo_p)
+            else xa_air_rt_compact_lib_core_roots()
+        )
+        if al_truthy(cl_p)
+        else xa_air_rt_shake_core_roots()
+    )
+    wl0 = (
+        xa_rev_prepend(core_roots, xa_rev_prepend(extra_roots, u_refs))
+        if al_truthy(cl_p)
+        else xa_rev_prepend(err_roots, xa_rev_prepend(core_roots, xa_rev_prepend(extra_roots, u_refs)))
+    )
+    alts = ((
+        lambda a0:
+            (a0 if al_truthy(cl_clo_p) else cons(cons("rt_err_arity_clo", "rt_err_arity"), a0))
+    )((
+            xa_air_rt_standalone_jit_alts()
+            if (al_truthy(xa_air_rt_refs_use_par_p(u_refs)) or
+                al_truthy(xa_air_rt_refs_use_par_p(extra_roots)))
+            else xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_compact_nopar_alts())
+        )) if al_truthy(cl_p) else (xa_air_rt_standalone_jit_alts() if al_eq(link_mode, sym("compact")) else None))
+    alias_m = (alias_m0 if (alts is None) else tail(xa_air_rt_standalone_jit_aliases(alts, None, alias_m0)))
     bclo_tbl = xa_air_rt_bclo_table()
     visited = (
-        xa_air_rt_raw_worklist_indexed(wl0, {}, (
-            tail(xa_air_rt_standalone_jit_aliases(xa_air_rt_standalone_jit_alts(), None, alias_m))
-            if al_eq(link_mode, sym("compact"))
-            else alias_m
-        ), body_m, target, bclo_tbl, index)
+        xa_air_rt_raw_worklist_indexed(wl0, {}, alias_m, body_m, target, bclo_tbl, index)
         if al_truthy(link_mode)
         else xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, bclo_tbl)
     )
@@ -1490,12 +1653,16 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, link_mode, 
         lbl_map
     ]
 
-# Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-def xa_air_rt_shaken_mod_from_refs_opts(target, u_refs, extra_roots, fix_eff_p):
-    raw = xa_air_rt_shaken_raw_from_refs(target, u_refs, extra_roots)
+# Pre-shakes raw merged runtime routines before lowering with an explicit `link-mode`, returning (rt-mod . full-lbl-map).
+def xa_air_rt_shaken_mod_from_refs_mode(target, u_refs, extra_roots, fix_eff_p, link_mode):
+    raw = xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, link_mode, None)
     fns0 = xa_air_rt_lower_routines(nth(1, raw), target, nth(2, raw))
     fns = (xa_air_l_fix_effects_opts(fns0, True) if al_truthy(fix_eff_p) else fns0)
     return cons(xa_air_mk_mod("xa_rt_full", nth(0, raw), fns, ["privileged"]), nth(3, raw))
+
+# Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+def xa_air_rt_shaken_mod_from_refs_opts(target, u_refs, extra_roots, fix_eff_p):
+    return xa_air_rt_shaken_mod_from_refs_mode(target, u_refs, extra_roots, fix_eff_p, None)
 
 # Split the target's complete runtime without lowering it, including its platform-specific stubs.
 def xa_air_rt_full_raw_and_lbl_map_for(target):
@@ -1564,14 +1731,18 @@ def xa_air_rt_bclo_refs_from_fn_lists(fn_lists, data, cmod, tbl):
     )
     return reverse(tail(r3))
 
-# Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
-def xa_air_rt_shaken_mod_and_lbl_map_opts(target, user_lmod, extra_roots, fix_eff_p):
+# Pre-shakes and lowers the portable runtime from a user AIR module's references with explicit link mode.
+def xa_air_rt_shaken_mod_and_lbl_map_mode(target, user_lmod, extra_roots, fix_eff_p, link_mode):
     u_refs = (
         None
         if (user_lmod is None)
         else xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(user_lmod), None)
     )
-    return xa_air_rt_shaken_mod_from_refs_opts(target, u_refs, extra_roots, fix_eff_p)
+    return xa_air_rt_shaken_mod_from_refs_mode(target, u_refs, extra_roots, fix_eff_p, link_mode)
+
+# Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
+def xa_air_rt_shaken_mod_and_lbl_map_opts(target, user_lmod, extra_roots, fix_eff_p):
+    return xa_air_rt_shaken_mod_and_lbl_map_mode(target, user_lmod, extra_roots, fix_eff_p, None)
 
 # Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map.
 def xa_air_rt_shaken_mod_and_lbl_map(target, user_lmod, extra_roots):

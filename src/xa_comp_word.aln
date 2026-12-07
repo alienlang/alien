@@ -52,6 +52,9 @@
     ((equal name "bytes-keccak-xof4x") (list 4 "rt_b_bytes_keccak_xof4x" "rt_clo_bytes_keccak_xof4x"))
     ((equal name "f64->bits") (list 1 "rt_b_f64_to_bits" "rt_clo_f64_to_bits"))
     ((equal name "bits->f64") (list 1 "rt_b_bits_to_f64" "rt_clo_bits_to_f64"))
+    ((equal name "i64-popcnt") (list 1 "rt_b_i64_popcnt" "rt_clo_i64_popcnt"))
+    ((equal name "i64-ctz") (list 1 "rt_b_i64_ctz" "rt_clo_i64_ctz"))
+    ((equal name "i64-clz") (list 1 "rt_b_i64_clz" "rt_clo_i64_clz"))
     (t nil)))
 
 ;; The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
@@ -145,6 +148,18 @@
 (def xa-word-rt-f64-p (rtn)
   (xa-str-in rtn "rt_b_bytes_f64_at" "rt_b_bytes_f32_at" "rt_b_bytes_f64be_at"))
 
+;; Runtime labels of the 64-bit bit-manipulation builtins (`i64-popcnt`, `i64-ctz`, `i64-clz`).
+(def xa-word-rt-bitop-p (rtn)
+  (xa-str-in rtn "rt_b_i64_popcnt" "rt_b_i64_ctz" "rt_b_i64_clz"))
+
+;; AIR-L opcode for a 64-bit bit-manipulation runtime label, or nil.
+(def xa-word-bitop-lop (rtn)
+  (cond
+    ((equal rtn "rt_b_i64_popcnt") "l.popcnt")
+    ((equal rtn "rt_b_i64_ctz") "l.ctz")
+    ((equal rtn "rt_b_i64_clz") "l.clz")
+    (t nil)))
+
 ;; Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64).
 (def xa-word-rt-bits-p (rtn)
   (xa-str-in rtn "rt_b_f64_to_bits" "rt_b_bits_to_f64"))
@@ -163,7 +178,7 @@
                     "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge"
                     "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_keccak_f1600_4x" "rt_b_bytes_keccak_xof4x")
      "string")
-    ((xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low") "fix")
+    ((or (xa-word-rt-bitop-p rtn) (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low")) "fix")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
 
@@ -191,9 +206,9 @@
   (or (xa-word-rt-fix-p rtn) (equal (xa-word-rt-kind rtn) "fix")))
 
 ;; Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
-;; in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
+;; 64-bit bitops, the in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 (def xa-word-rt-nogc-p (rtn)
-  (or (xa-word-rt-fix-p rtn)
+  (or (xa-word-rt-fix-p rtn) (xa-word-rt-bitop-p rtn) (equal rtn "rt_b_i64_bit_raw")
       (xa-str-in rtn "rt_w1d_strbuf_writable" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                      "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2")))
 
@@ -205,10 +220,10 @@
       (equal rtn "rt_keccak4x_hw") (equal rtn "rt_keccak1x_hw")))
 
 ;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
-;; casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
-;; `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
+;; casts, the 64-bit bitops, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery`
+;; and `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
 (def xa-word-rt-arity1-p (rtn)
-  (or (xa-word-rt-bits-p rtn)
+  (or (xa-word-rt-bits-p rtn) (xa-word-rt-bitop-p rtn) (equal rtn "rt_b_i64_bit_raw")
       (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_b_list_to_vec" "rt_w1d_strbuf_writable"
                  "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                  "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_b_bytes_keccak_f1600"
@@ -244,7 +259,11 @@
   (if (and (xa-word-abi-arity-ok-p "rt_b_bytes_xxh32" 4) (xa-word-abi-arity-ok-p "rt_b_bytes_xxh64" 4)
            (xa-word-abi-arity-ok-p "rt_b_bytes_xxh64_low" 4) (xa-word-abi-arity-ok-p "rt_b_strbuf_push_f64" 2)
            (xa-word-abi-arity-ok-p "rt_fbip_strbuf_push_f32" 2) (xa-word-abi-arity-ok-p "rt_b_f64_to_bits" 1)
-           (xa-word-abi-arity-ok-p "rt_b_bits_to_f64" 1))
+           (xa-word-abi-arity-ok-p "rt_b_bits_to_f64" 1)
+           (xa-word-abi-arity-ok-p "rt_b_i64_popcnt" 1)
+           (xa-word-abi-arity-ok-p "rt_b_i64_ctz" 1)
+           (xa-word-abi-arity-ok-p "rt_b_i64_clz" 1)
+           (xa-word-abi-arity-ok-p "rt_b_i64_bit_raw" 1))
     t
     (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")))
 
@@ -770,3 +789,36 @@
          (fvr (xa-air-h2l-fresh-val st5))
          (st6 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
     (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st6))))
+
+;; Selects the `rt_b_i64_{popcnt,ctz,clz}` sites lowered inline (one tagged argument and a destination).
+(def xa-air-h2l-word-bitop-p (cname args valtbl dst)
+  (and (xa-word-rt-bitop-p cname) (fx= (xa-list-len args) 2) (not (null dst))
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")))
+
+;; Lowers `(i64-popcnt x)` / `(i64-ctz x)` / `(i64-clz x)` inline to native `l.popcnt`/`l.ctz`/`l.clz`.
+;; Proven fixnums emit zero branches and zero calls; unproven values guard tag 0 and delegate BigInt/errors cold.
+(def xa-air-h2l-word-emit-bitop (cname x-op kf dst st)
+  (let ((lop (xa-word-bitop-lop cname)))
+    (if kf
+      (let* ((wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x-op) st))
+             (ur (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wr)) (list 'imm-i 3)) (cdr wr)))
+             (br (xa-air-h2l-emit-fresh "i64" lop (list (list 'var (car ur))) (cdr ur)))
+             (sr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car br)) (list 'imm-i 3)) (cdr br))))
+        (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car sr))) (list (list "tag0" t)) (cdr sr)))
+      (let* ((src (xa-air-h2l-st-src st))
+             (brs (xa-air-h2l-fresh-blk st))
+             (sblk (car brs))
+             (brj (xa-air-h2l-fresh-blk (cdr brs)))
+             (jblk (car brj))
+             (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x-op) (cdr brj)))
+             (tg (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr wr)))
+             (st1 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car tg)) (list 'imm-i 0)) sblk src (cdr tg)))
+             (ur (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wr)) (list 'imm-i 3)) st1))
+             (br (xa-air-h2l-emit-fresh "i64" lop (list (list 'var (car ur))) (cdr ur)))
+             (sr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car br)) (list 'imm-i 3)) (cdr br)))
+             (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sr))) (list (list "tag0" t)) (cdr sr)))
+             (st2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
+             (st3 (xa-air-h2l-open-blk sblk nil (list "cold") st2))
+             (cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym cname) x-op) st3))
+             (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cr)) src) (cdr cr))))
+        (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st4)))))

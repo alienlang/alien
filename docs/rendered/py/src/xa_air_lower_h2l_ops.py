@@ -3570,6 +3570,14 @@ def xa_air_h2l_lower_rt_access(ins, dsts, orig_args, args, facts, src, attrs, va
             dst,
             st0
         )
+    elif al_truthy(xa_air_h2l_word_bitop_p(cname, args, valtbl, dst)):
+        return xa_air_h2l_word_emit_bitop(
+            cname,
+            nth(1, args),
+            xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks),
+            dst,
+            st0
+        )
     elif al_truthy(xa_air_h2l_word_b2f_p(cname, args, valtbl)):
         return xa_air_h2l_word_emit_b2f(
             nth(1, args),

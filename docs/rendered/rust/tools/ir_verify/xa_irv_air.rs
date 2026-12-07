@@ -1498,8 +1498,6 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["v.mul", 2, 2, None],
         vec!["v.min", 2, 2, None],
         vec!["v.max", 2, 2, None],
-        vec!["v.div", 2, 2, None],
-        vec!["v.sqrt", 1, 1, None],
         vec!["v.or", 2, 2, None],
         vec!["v.and", 2, 2, None],
         vec!["v.xor", 2, 2, None],
@@ -1839,6 +1837,9 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "i32-vec-set",
         "i32-vec-sum",
         "i32-vecp",
+        "i64-clz",
+        "i64-ctz",
+        "i64-popcnt",
         "i64-vec-from-list",
         "i64-vec-len",
         "i64-vec-make",
@@ -3108,9 +3109,7 @@ pub fn xav_air_v_typing_err(dsts: XaiStrPairList, op: String, args: Val, val_ty:
         (op == "v.cmpgt") ||
         (op == "v.or") ||
         (op == "v.and") ||
-        (op == "v.xor") ||
-        (op == "v.div") ||
-        (op == "v.sqrt")) {
+        (op == "v.xor")) {
         al_or(xav_air_dst1_err(dsts, "vec", op), || xav_air_opnds_in_err(args, "vec", val_ty, op, 0))
     } else if (op == "v.broadcast") {
         al_or(

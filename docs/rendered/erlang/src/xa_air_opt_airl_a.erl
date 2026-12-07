@@ -4831,6 +4831,8 @@ xa_air_opt_l_sbpos_safe_op_p(Op) ->
                             true -> ((Op =:= "l.bits.f64") orelse (Op =:= "l.bitcast") orelse (Op =:= "l.bswap"));
                             false -> case (C2 =:= 99) of
                                 true -> ((Op =:= "l.copy") orelse
+                                    (Op =:= "l.clz") orelse
+                                    (Op =:= "l.ctz") orelse
                                     (Op =:= "l.cvt.f64.f32") orelse
                                     (Op =:= "l.cvt.f32.f64") orelse
                                     (Op =:= "l.cvt.f64.i64") orelse
@@ -4874,7 +4876,7 @@ xa_air_opt_l_sbpos_safe_op_p(Op) ->
                                                             false -> case (C2 =:= 111) of
                                                                 true -> (Op =:= "l.or");
                                                                 false -> case (C2 =:= 112) of
-                                                                    true -> (Op =:= "l.ptr.to.i64");
+                                                                    true -> ((Op =:= "l.ptr.to.i64") orelse (Op =:= "l.popcnt"));
                                                                     false -> case (C2 =:= 115) of
                                                                         true -> ((Op =:= "l.sub") orelse
                                                                             (Op =:= "l.sub.ovf") orelse

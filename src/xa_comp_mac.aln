@@ -1064,6 +1064,9 @@
     ((equal name "i64-vec-hash-sum") (list 4 "rt_b_i64_vec_hash_sum" "rt_clo_i64_vec_hash_sum"))
     ((equal name "i64-vec-ntt") (list 4 "rt_b_i64_vec_ntt" "rt_clo_i64_vec_ntt"))
     ((equal name "i64-vec-pqmul") (list 4 "rt_b_i64_vec_pqmul" "rt_clo_i64_vec_pqmul"))
+    ((equal name "i64-popcnt") (list 1 "rt_b_i64_popcnt" "rt_clo_i64_popcnt"))
+    ((equal name "i64-ctz") (list 1 "rt_b_i64_ctz" "rt_clo_i64_ctz"))
+    ((equal name "i64-clz") (list 1 "rt_b_i64_clz" "rt_clo_i64_clz"))
     (t (xa-builtin-info-i32 name))))
 
 ;; Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
@@ -2401,7 +2404,8 @@
     ((equal argc 1)
      (if (xa-str-in hname "fx-" "string-length" "char-code" "length" "vec-len" "len"
            "map-len" "pvec-len" "slice-len" "f64-vec-len" "i64-vec-len" "f32-vec-len"
-           "i32-vec-len" "u8-vec-len" "u8-vec-sum" "strbuf-len" "ffi-alloc-buf" "ffi-secret-alloc")
+           "i32-vec-len" "u8-vec-len" "u8-vec-sum" "strbuf-len" "ffi-alloc-buf" "ffi-secret-alloc"
+           "i64-popcnt" "i64-ctz" "i64-clz")
        1 0))
     ((equal argc 2)
      (if (or (xa-word-pure2-p hname) (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"

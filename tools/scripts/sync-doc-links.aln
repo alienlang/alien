@@ -1504,6 +1504,7 @@
        "f64*" "rt_b_f64_mul" "f64/" "rt_b_f64_div" "f64<" "rt_b_f64_lt" "f64>" "rt_b_f64_gt"
        "f64=" "rt_b_f64_eq" "f64sqrt" "rt_b_f64_sqrt" "f64->int" "rt_b_f64_to_int"
        "f64->str" "rt_b_f64_to_str" "f64->bits" "rt_b_f64_to_bits" "bits->f64" "rt_b_bits_to_f64"
+       "i64-popcnt" "rt_b_i64_popcnt" "i64-ctz" "rt_b_i64_ctz" "i64-clz" "rt_b_i64_clz"
        "xa-write-elf-raw" "rt_b_write_elf_raw"))
 
 ;; Strips balanced wrapping backticks and surrounding whitespace from a Markdown link label.

@@ -1366,7 +1366,8 @@
 (def xa-air-h2l-insts-loop (insts i n valtbl blocks st)
   (if (fx>= i n)
     st
-    (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks (xa-air-h2l-inst (vec-ref insts i) valtbl blocks st))))
+    (let ((ins (xa-air-h2l-maybe-fxuse-inst (vec-ref insts i) insts i n valtbl blocks st)))
+      (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks (xa-air-h2l-inst ins valtbl blocks st)))))
 
 ;; Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
 ;; registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An

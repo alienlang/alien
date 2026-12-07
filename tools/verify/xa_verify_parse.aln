@@ -650,7 +650,8 @@
         ((bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
           strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
           bytes-f64-at bytes-f32-at bytes-f64be-at bytes-ascii-upcase bytes-ascii-downcase
-          bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! vec-make f64->bits bits->f64) t)
+          bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! vec-make f64->bits bits->f64
+          i64-popcnt i64-ctz i64-clz) t)
         (else nil))))
 
 ;; Module name validation & flattening

@@ -1071,25 +1071,10 @@ xa_typ_eval_call(Hn0, Args, Env, Kstk, State) ->
                                                                                 false -> case ((Argc =:= 2) andalso
                                                                                     ((Hn =:= "+") orelse (Hn =:= "-") orelse (Hn =:= "*") orelse (Hn =:= "/"))) of
                                                                                     true -> xa_typ_eval(al_car(Args), Env, al_cons([9, al_nth(1, Args), Env], Kstk), State);
-                                                                                    false -> case al_truthy(xa_vlu_bi_p(Hn, Argc)) of
-                                                                                        true -> xa_typ_eval(
-                                                                                            al_car(Args),
-                                                                                            Env,
-                                                                                            al_cons([
-                                                                                                16,
-                                                                                                case ((Hn =:= "vec-append") andalso (Argc =:= 2)) of
-                                                                                                    true -> al_nth(1, Args);
-                                                                                                    false -> nil
-                                                                                                end,
-                                                                                                Env
-                                                                                            ], Kstk),
-                                                                                            State
-                                                                                        );
-                                                                                        false -> Bt_1 = xa_typ_builtin_ret(Hn, Argc),
-                                                                                        case (not (Bt_1 =:= 0)) of
-                                                                                            true -> xa_typ_cont(Bt_1, Kstk, State);
-                                                                                            false -> xa_typ_eval_fn_ret(Hn0, Kstk, State)
-                                                                                        end
+                                                                                    false -> Bt_1 = xa_typ_builtin_ret(Hn, Argc),
+                                                                                    case (not (Bt_1 =:= 0)) of
+                                                                                        true -> xa_typ_cont(Bt_1, Kstk, State);
+                                                                                        false -> xa_typ_eval_fn_ret(Hn0, Kstk, State)
                                                                                     end
                                                                                 end
                                                                             end
@@ -1585,17 +1570,7 @@ xa_typ_cont(Val, Kstk, State) ->
                                                                         true -> xa_typ_cont(xa_typ_ann_widen(al_nth(1, Fr), Val), Rem, State);
                                                                         false -> case (Kind =:= 15) of
                                                                             true -> xa_typ_cont(xa_rec_mono_get(Val, al_nth(1, Fr)), Rem, State);
-                                                                            false -> case (Kind =:= 16) of
-                                                                                true -> K = xa_vlu_mono_vec_kind(Val),
-                                                                                case is_list(K) of
-                                                                                    true -> xa_typ_cont(K, Rem, State);
-                                                                                    false -> case (not al_null(al_nth(1, Fr))) of
-                                                                                        true -> xa_typ_eval(al_nth(1, Fr), al_nth(2, Fr), al_cons([16, nil, nil], Rem), State);
-                                                                                        false -> xa_typ_cont(0, Rem, State)
-                                                                                    end
-                                                                                end;
-                                                                                false -> xa_typ_cont(0, Rem, State)
-                                                                            end
+                                                                            false -> xa_typ_cont(0, Rem, State)
                                                                         end
                                                                     end
                                                                 end
@@ -1962,20 +1937,23 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                         end
                     end
                 end;
-                105 -> case ((Argc =:= 2) andalso (Hn =:= "i64-vec-make")) of
-                    true -> 1;
-                    false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "i64-vec-len", "i64-vec-sum"))) of
-                        true -> "i64-vec";
-                        false -> case (((Argc =:= 2) andalso (Hn =:= "i64-vec-ref")) orelse
-                            ((Argc =:= 3) andalso (Hn =:= "i64-vec-set"))) of
-                            true -> case (Idx =:= 0) of
-                                true -> "i64-vec";
-                                false -> 1
-                            end;
-                            false -> Ty_1 = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
-                            case (Ty_1 =:= nil orelse Ty_1 =:= []) of
-                                true -> 0;
-                                false -> Ty_1
+                105 -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "i64-popcnt", "i64-ctz", "i64-clz"))) of
+                    true -> "int";
+                    false -> case ((Argc =:= 2) andalso (Hn =:= "i64-vec-make")) of
+                        true -> 1;
+                        false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "i64-vec-len", "i64-vec-sum"))) of
+                            true -> "i64-vec";
+                            false -> case (((Argc =:= 2) andalso (Hn =:= "i64-vec-ref")) orelse
+                                ((Argc =:= 3) andalso (Hn =:= "i64-vec-set"))) of
+                                true -> case (Idx =:= 0) of
+                                    true -> "i64-vec";
+                                    false -> 1
+                                end;
+                                false -> Ty_1 = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
+                                case (Ty_1 =:= nil orelse Ty_1 =:= []) of
+                                    true -> 0;
+                                    false -> Ty_1
+                                end
                             end
                         end
                     end
@@ -2461,11 +2439,10 @@ xa_typ_pairp_env_loop(Stk, Env, State) ->
 %% Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 %% `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 xa_typ_chk_bi_args(Hn, Argc, Args, Idx, Env, State) ->
-    case ((Idx =:= 0) andalso al_truthy(xa_vlu_bi_p(Hn, Argc))) of
-        true -> xa_vlu_mono_chk_bi(Hn, Argc, Args, Env, State);
-        false -> case (Args =:= nil orelse Args =:= []) of
-            true -> true;
-            false -> Tk = xa_typ_bi_argk(Hn, Argc, Args, Idx, Env, State),
+    case (Args =:= nil orelse Args =:= []) of
+        true -> true;
+        false ->
+            Tk = xa_typ_bi_argk(Hn, Argc, Args, Idx, Env, State),
             case (not (Tk =:= 0)) of
                 true -> Ta = xa_typ_infer_val(al_car(Args), Env, State),
                 Ok = case ((Hn =:= "symbol-to-string") andalso (Argc =:= 1)) of
@@ -2499,7 +2476,6 @@ xa_typ_chk_bi_args(Hn, Argc, Args, Idx, Env, State) ->
                     end
                 end
             end
-        end
     end.
 
 %% Verifies an expression's inferred gradual type is compatible with its expected return type `exp`
@@ -2792,9 +2768,7 @@ xa_gtyp_norm_base(T0) ->
                                                             true -> "fn";
                                                             false -> case al_truthy(xa_typ_is_vecn_p(T0)) of
                                                                 true -> Vk = xa_typ_vecn_kind(T0),
-                                                                Vl = xa_typ_vecn_len(T0),
-                                                                case ((not (Vl =:= nil orelse Vl =:= [])) andalso
-                                                                    (not al_truthy(xa_vlin_desc_suffix_p(xa_vecn_desc_suffix(T0))))) of
+                                                                case al_null(xa_vecn_desc_sym_name(T0)) of
                                                                     true ->
                                                                         xa_gtyp_mk_vn(
                                                                             Vk,
@@ -2802,7 +2776,7 @@ xa_gtyp_norm_base(T0) ->
                                                                                 true -> nil;
                                                                                 false -> xa_vecn_packed_elem(Vk)
                                                                             end,
-                                                                            Vl
+                                                                            xa_typ_vecn_len(T0)
                                                                         );
                                                                     false -> Vk
                                                                 end;
@@ -3974,14 +3948,7 @@ xa_gtyp_resolve_cont(Val, Subst, Kstk, N) ->
                                                 end;
                                                 false -> case (Kind =:= 10) of
                                                     true -> xa_gtyp_resolve_cont(
-                                                        case al_null(al_nth(2, Fr)) of
-                                                            true ->
-                                                                case (al_nth(1, Fr) =:= "vec") of
-                                                                    true -> ["g", "vec", [Val]];
-                                                                    false -> al_nth(1, Fr)
-                                                                end;
-                                                            false -> xa_gtyp_mk_vn_k(al_nth(1, Fr), Val, al_nth(2, Fr), al_nth(3, Fr))
-                                                        end,
+                                                        xa_gtyp_mk_vn_k(al_nth(1, Fr), Val, al_nth(2, Fr), al_nth(3, Fr)),
                                                         Subst,
                                                         Rem,
                                                         N
@@ -4247,10 +4214,7 @@ xa_gtyp_occurs_n(Uid, Stk, Subst, N) ->
                                             true -> xa_gtyp_occurs_n(Uid, [al_nth(1, T0) | al_cons(al_nth(2, T0), Rem)], Subst, N1);
                                             false -> case al_truthy(xa_gtyp_vn_p(T0)) of
                                                 true -> xa_gtyp_occurs_n(Uid, [al_nth(2, T0) | al_cons(al_nth(3, T0), Rem)], Subst, N1);
-                                                false -> case al_truthy(xa_vlin_p(T0)) of
-                                                    true -> xa_gtyp_occurs_n(Uid, xa_vlu_push_vars(al_nth(2, T0), Rem), Subst, N1);
-                                                    false -> xa_gtyp_occurs_n(Uid, Rem, Subst, N1)
-                                                end
+                                                false -> xa_gtyp_occurs_n(Uid, Rem, Subst, N1)
                                             end
                                         end
                                     end

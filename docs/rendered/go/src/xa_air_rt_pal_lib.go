@@ -3865,6 +3865,15 @@ func xaAirRtPalLibStopThreads() any {
 				[]any{alSym("portable"), []any{alSym("ret"), 0}},
 			},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_lib_stop_threads_nopar",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{alSym("ret"), 0},
+		},
 	}
 }
 

@@ -2923,7 +2923,7 @@
              (sc (xa-air-v-op-arg1 sc-op))
              (d (if (null disp-op) 0 (if (eq (xa-air-v-op-tag disp-op) 'imm-i) (xa-air-v-op-arg1 disp-op) nil))))
         (if (or (null d) (not (numberp k)) (not (numberp sc)) (not (numberp d))
-                (< k -2147483648) (> k 2147483647) (< sc 1) (> sc 8))
+                (and (> d 0) (< k 0)) (< k -2147483648) (> k 2147483647) (< sc 1) (> sc 8))
           nil
           (let ((comb (+ (* k sc) d)))
             (if (and (>= comb -2147483648) (<= comb 2147483647)) (cons t comb) nil)))))))

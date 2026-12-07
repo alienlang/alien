@@ -303,8 +303,10 @@
         ("ffi_read_i64" 2 "rt_ffi_read_i64") ("ffi_read_i64_fx" 2 "rt_ffi_read_i64_fx")
         ("ffi_write_i64" 3 "rt_ffi_write_i64") ("ffi_read_i32" 2 "rt_ffi_read_i32")
         ("ffi_read_u32" 2 "rt_ffi_read_u32") ("ffi_write_i32" 3 "rt_ffi_write_i32")
-        ("ffi_read_f64" 2 "rt_ffi_read_f64")
-        ("ffi_write_f64" 3 "rt_ffi_write_f64")
+        ("ffi_read_f64" 2 "rt_ffi_read_f64") ("ffi_read_f32" 2 "rt_ffi_read_f32")
+        ("ffi_write_f64" 3 "rt_ffi_write_f64") ("ffi_write_f32" 3 "rt_ffi_write_f32")
+        ("ffi_read_u32_be" 2 "rt_ffi_read_u32_be") ("ffi_write_u32_be" 3 "rt_ffi_write_u32_be")
+        ("ffi_read_u64_be" 2 "rt_ffi_read_u64_be") ("ffi_write_u64_be" 3 "rt_ffi_write_u64_be")
         ("ffi_read_u8" 2 "rt_ffi_read_u8")
         ("ffi_write_u8" 3 "rt_ffi_write_u8")
         ("ffi_memcpy" 3 "rt_ffi_memcpy")
@@ -375,7 +377,7 @@
         ("bytes_chacha20_poly1305_seal" 4) ("bytes_chacha20_poly1305_open" 4)
         ("bytes_sha512" 1) ("bytes_sha384" 1) ("bytes_keccak_f1600" 1) ("bytes_keccak_absorb" 3) ("bytes_keccak_sponge" 4) ("i64_vec_ntt" 4)
         ("bytes_keccak_f1600_4x" 1) ("bytes_keccak_xof4x" 4) ("i64_vec_pqmul" 4)
-        ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1)
+        ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1) ("i64_popcnt" 1) ("i64_ctz" 1) ("i64_clz" 1)
         ("vecx_append" 2) ("vecx_push" 2) ("vecx_sub" 3)
         ("vecx_take" 2) ("vecx_drop" 2) ("vecx_tail" 1)))))
 
@@ -921,12 +923,66 @@
         "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
         "rt_alloc_clo"))
 
+;; Compact core roots for non-JIT `--lib` objects: retains GC, allocation, symbol interning and core trap
+;; targets while letting `rt_b_error` (formatter/Ryu) and `rt_arena_*` (arena evacuation) be shaken out unless used.
+(def xa-air-rt-compact-lib-core-roots ()
+  (list "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
+        "rt_gc_run" "rt_gc_copy" "rt_gc_scan_obj"
+        "rt_gc_scan_range" "rt_gc_sweep_syms" "rt_gc_grow_for"
+        "rt_intern_buf" "rt_str_alloc"
+        "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
+        "rt_fatal_str" "rt_restore_heap_regs" "rt_err_notfn" "rt_err_arity"
+        "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_arena_unwind_to"
+        "rt_alloc_clo"))
+
 ;; A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
 ;; to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
 (def xa-air-rt-standalone-jit-alts ()
   '(("rt_b_xa_jit_call" . "rt_aot_jit_call")
     ("rt_w2s_jit_cli_exec" . "rt_aot_jit_cli_exec")
     ("rt_w2s_unwind_try_jit" . "rt_aot_jit_unwind")))
+
+;; Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs.
+(def xa-air-rt-compact-nopar-alts ()
+  '(("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar")
+    ("rt_lib_stop_threads" . "rt_lib_stop_threads_nopar")))
+
+;; Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
+(def xa-air-rt-compact-all-alts ()
+  (cons (cons "rt_err_arity_clo" "rt_err_arity")
+    (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-compact-nopar-alts))))
+
+;; True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
+(def- xa-air-rt-ref-uses-clo-p (nm)
+  (and (stringp nm)
+       (or (equal nm "rt_call_clo") (equal nm "rt_call_clo_vec")
+           (equal nm "rt_b_apply") (equal nm "rt_b_funcall") (equal nm "rt_b_xa_try")
+           (equal nm "rt_b_map_fold") (equal nm "rt_b_pvec_fold")
+           (xa-air-rt-ref-uses-par-p nm))))
+
+;; True when any symbol in `refs` can invoke a closure indirectly.
+(def- xa-air-rt-refs-use-clo-p (refs)
+  (cond
+    ((null refs) nil)
+    ((xa-air-rt-ref-uses-clo-p (car refs)) t)
+    (t (xa-air-rt-refs-use-clo-p (cdr refs)))))
+
+;; True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads.
+(def- xa-air-rt-ref-uses-par-p (nm)
+  (and (stringp nm)
+       (or (string-eq-at nm 0 "rt_b_spawn") (string-eq-at nm 0 "rt_b_send") (string-eq-at nm 0 "rt_b_recv")
+           (string-eq-at nm 0 "rt_b_self") (string-eq-at nm 0 "rt_b_monitor") (string-eq-at nm 0 "rt_b_node_")
+           (string-eq-at nm 0 "rt_b_par_") (string-eq-at nm 0 "rt_b_pmap") (string-eq-at nm 0 "rt_b_pfold")
+           (string-eq-at nm 0 "rt_b_future") (string-eq-at nm 0 "rt_b_force") (string-eq-at nm 0 "rt_b_make_pid")
+           (string-eq-at nm 0 "rt_acr_") (string-eq-at nm 0 "rt_pal_thread_")
+           (equal nm "rt_w2p_enter_multicore") (equal nm "rt_w2p_pool_init"))))
+
+;; True when any symbol in `refs` can spawn runtime concurrency threads (actors, nodes, futures, or pool).
+(def xa-air-rt-refs-use-par-p (refs)
+  (cond
+    ((null refs) nil)
+    ((xa-air-rt-ref-uses-par-p (car refs)) t)
+    (t (xa-air-rt-refs-use-par-p (cdr refs)))))
 
 ;; Override old entry names for the runtime dependency walk. When using template records,
 ;; hide the old canonical record so the existing alias lookup takes precedence.
@@ -937,25 +993,37 @@
       (xa-air-rt-standalone-jit-aliases (cdr alts) (if (null recs) nil (del recs (car edge)))
         (xa-sb-put (car edge) (cdr edge) aliases)))))
 
-;; Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
-;; selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+;; Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
+;; alternatives, and `compact-lib` additionally drops unused error/arena/concurrency roots for `--lib` objects.
+;; Always preserve complete signatures and the original ABI labels.
 (def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots link-mode index)
   (let* ((forms (xa-air-rt-full-merged-forms-for target))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
-         (alias-m (nth 1 maps))
+         (alias-m0 (nth 1 maps))
          (sigs (nth 2 maps))
          (err-roots (nth 3 maps))
          (lbl-map (xa-air-rt-add-tramp-lbls (nth 4 maps)))
-         (wl0 (xa-rev-prepend err-roots
-                (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-rev-prepend extra-roots u-refs))))
+         (cl-p (eq link-mode 'compact-lib))
+         (cl-clo-p (and cl-p (or (xa-air-rt-refs-use-clo-p u-refs) (xa-air-rt-refs-use-clo-p extra-roots))))
+         (core-roots (if cl-p
+                       (if cl-clo-p (cons "rt_err_arity_clo" (xa-air-rt-compact-lib-core-roots)) (xa-air-rt-compact-lib-core-roots))
+                       (xa-air-rt-shake-core-roots)))
+         (wl0 (if cl-p
+                (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs))
+                (xa-rev-prepend err-roots (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs)))))
+         (alts (cond
+                 (cl-p
+                  (let* ((a0 (if (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots))
+                               (xa-air-rt-standalone-jit-alts)
+                               (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-compact-nopar-alts)))))
+                    (if cl-clo-p a0 (cons (cons "rt_err_arity_clo" "rt_err_arity") a0))))
+                 ((eq link-mode 'compact) (xa-air-rt-standalone-jit-alts))
+                 (t nil)))
+         (alias-m (if (null alts) alias-m0 (cdr (xa-air-rt-standalone-jit-aliases alts nil alias-m0))))
          (bclo-tbl (xa-air-rt-bclo-table))
          (visited (if link-mode
-                    (xa-air-rt-raw-worklist-indexed wl0 (map)
-                      (if (eq link-mode 'compact)
-                        (cdr (xa-air-rt-standalone-jit-aliases (xa-air-rt-standalone-jit-alts) nil alias-m))
-                        alias-m)
-                      body-m target bclo-tbl index)
+                    (xa-air-rt-raw-worklist-indexed wl0 (map) alias-m body-m target bclo-tbl index)
                     (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl)))
          (kept-forms0 (xa-air-rt-raw-filter-forms forms visited nil))
          (kept-forms (if (xa-air-rt-static-target-p target)
@@ -965,12 +1033,16 @@
          (dr (xa-air-rt-split-mod-items kept-forms nil nil)))
     (list (if link-mode (xa-air-rt-raw-live-data (car dr) visited nil) (car dr)) (cdr dr) sigs lbl-map)))
 
-;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-(def xa-air-rt-shaken-mod-from-refs-opts (target u-refs extra-roots fix-eff-p)
-  (let* ((raw (xa-air-rt-shaken-raw-from-refs target u-refs extra-roots))
+;; Pre-shakes raw merged runtime routines before lowering with an explicit `link-mode`, returning (rt-mod . full-lbl-map).
+(def xa-air-rt-shaken-mod-from-refs-mode (target u-refs extra-roots fix-eff-p link-mode)
+  (let* ((raw (xa-air-rt-shaken-raw-from-refs-opts target u-refs extra-roots link-mode nil))
          (fns0 (xa-air-rt-lower-routines (nth 1 raw) target (nth 2 raw)))
          (fns (if fix-eff-p (xa-air-l-fix-effects-opts fns0 t) fns0)))
     (cons (xa-air-mk-mod "xa_rt_full" (nth 0 raw) fns (list "privileged")) (nth 3 raw))))
+
+;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+(def xa-air-rt-shaken-mod-from-refs-opts (target u-refs extra-roots fix-eff-p)
+  (xa-air-rt-shaken-mod-from-refs-mode target u-refs extra-roots fix-eff-p nil))
 
 ;; Split the target's complete runtime without lowering it, including its platform-specific stubs.
 (def xa-air-rt-full-raw-and-lbl-map-for (target)
@@ -1026,12 +1098,16 @@
          (r3 (if (null cmod) r2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
     (reverse (cdr r3))))
 
-;; Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
-(def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
+;; Pre-shakes and lowers the portable runtime from a user AIR module's references with explicit link mode.
+(def xa-air-rt-shaken-mod-and-lbl-map-mode (target user-lmod extra-roots fix-eff-p link-mode)
   (let ((u-refs (if (null user-lmod)
                   nil
                   (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs user-lmod) nil))))
-    (xa-air-rt-shaken-mod-from-refs-opts target u-refs extra-roots fix-eff-p)))
+    (xa-air-rt-shaken-mod-from-refs-mode target u-refs extra-roots fix-eff-p link-mode)))
+
+;; Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
+(def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
+  (xa-air-rt-shaken-mod-and-lbl-map-mode target user-lmod extra-roots fix-eff-p nil))
 
 ;; Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map.
 (def xa-air-rt-shaken-mod-and-lbl-map (target user-lmod extra-roots)

@@ -1109,6 +1109,7 @@
          (t (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))))
       (105
        (cond
+         ((and (equal argc 1) (xa-str-in hn "i64-popcnt" "i64-ctz" "i64-clz")) "int")
          ((and (equal argc 2) (equal hn "i64-vec-make")) 1)
          ((and (equal argc 1) (xa-str-in hn "i64-vec-len" "i64-vec-sum")) "i64-vec")
          ((or (and (equal argc 2) (equal hn "i64-vec-ref"))

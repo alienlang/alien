@@ -1658,18 +1658,6 @@ pub fn xan_pure_builtin_p(op: Val) -> Val {
         true
     } else if __xar_case_k == sym("vec-get-or") {
         true
-    } else if __xar_case_k == sym("vec-append") {
-        true
-    } else if __xar_case_k == sym("vec-push") {
-        true
-    } else if __xar_case_k == sym("vec-sub") {
-        true
-    } else if __xar_case_k == sym("vec-take") {
-        true
-    } else if __xar_case_k == sym("vec-drop") {
-        true
-    } else if __xar_case_k == sym("vec-tail") {
-        true
     } else if __xar_case_k == sym("pvec-empty") {
         true
     } else if __xar_case_k == sym("pvec-len") {
@@ -1823,7 +1811,7 @@ pub fn xan_reserved_op_p(sym_2: Val) -> Val {
                     } else {
                         {
                             let __xar_case_k = sym_2;
-                            if __xar_case_k == sym("bytes-u16-at") || __xar_case_k == sym("bytes-u56-at") || __xar_case_k == sym("bytes-u16be-at") || __xar_case_k == sym("bytes-u32be-at") || __xar_case_k == sym("fxmulhi") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") || __xar_case_k == sym("bytes-f64-at") || __xar_case_k == sym("bytes-f32-at") || __xar_case_k == sym("bytes-f64be-at") || __xar_case_k == sym("bytes-ascii-upcase") || __xar_case_k == sym("bytes-ascii-downcase") || __xar_case_k == sym("bytes-xxh32") || __xar_case_k == sym("bytes-xxh64") || __xar_case_k == sym("bytes-xxh64-low") || __xar_case_k == sym("strbuf-push-f64!") || __xar_case_k == sym("strbuf-push-f32!") || __xar_case_k == sym("vec-make") || __xar_case_k == sym("f64->bits") || __xar_case_k == sym("bits->f64") {
+                            if __xar_case_k == sym("bytes-u16-at") || __xar_case_k == sym("bytes-u56-at") || __xar_case_k == sym("bytes-u16be-at") || __xar_case_k == sym("bytes-u32be-at") || __xar_case_k == sym("fxmulhi") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") || __xar_case_k == sym("bytes-f64-at") || __xar_case_k == sym("bytes-f32-at") || __xar_case_k == sym("bytes-f64be-at") || __xar_case_k == sym("bytes-ascii-upcase") || __xar_case_k == sym("bytes-ascii-downcase") || __xar_case_k == sym("bytes-xxh32") || __xar_case_k == sym("bytes-xxh64") || __xar_case_k == sym("bytes-xxh64-low") || __xar_case_k == sym("strbuf-push-f64!") || __xar_case_k == sym("strbuf-push-f32!") || __xar_case_k == sym("vec-make") || __xar_case_k == sym("f64->bits") || __xar_case_k == sym("bits->f64") || __xar_case_k == sym("i64-popcnt") || __xar_case_k == sym("i64-ctz") || __xar_case_k == sym("i64-clz") {
                                 true
                             } else {
                                 None

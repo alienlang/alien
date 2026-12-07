@@ -902,11 +902,12 @@ xa_air_opt_lv_chk61_branch(Targs, Lp, Iv, Fx) ->
         end
     end.
 
-%% Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
-%% returns `#(src rop acc-idx t t)` or nil.
+%% Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (either the 6-block returning-call
+%% form `lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5` or the 3-block direct-trap form): returns `#(src rop acc-idx t t)` or nil.
 xa_air_opt_lv_match_red_chk61(Lp, Iv, Fx) ->
     Blocks = al_at(Fx, 0),
     Blkidx = al_at(Fx, 1),
+    Nb = xa_list_len(al_at(Lp, 2)),
     Tbid = maps:get(al_nth(1, al_at(Iv, 6)), Blkidx, nil),
     Tblk = case is_number(Tbid) of
         true -> al_at(Blocks, Tbid);
@@ -920,7 +921,7 @@ xa_air_opt_lv_match_red_chk61(Lp, Iv, Fx) ->
         true -> nil;
         false -> xa_air_term_args(Tterm)
     end,
-    Br61 = case ((xa_list_len(al_at(Lp, 2)) =:= 6) andalso
+    Br61 = case (((Nb =:= 6) orelse (Nb =:= 3)) andalso
         (not (Tblk =:= nil orelse Tblk =:= [])) andalso
         al_truthy(xa_air_opt_lv_noncold_pure_p(al_at(Lp, 2), Blocks)) andalso
         (xa_air_opt_lv_mem_counts(xa_air_blk_insts(Tblk), 0, al_len(xa_air_blk_insts(Tblk)), 0, 0) =:= al_cons(1, 0)) andalso
@@ -943,69 +944,81 @@ xa_air_opt_lv_match_red_chk61(Lp, Iv, Fx) ->
                 is_number(Slb) andalso
                 al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_at(Blocks, Slb)), "cold")))) of
                 true -> nil;
-                false ->
-                    Okt = xa_air_blk_term(al_at(Blocks, Okb)),
-                    OkRef = case ((not (Okt =:= nil orelse Okt =:= [])) andalso
-                        (xa_air_opt_licm_opstr(xa_air_term_op(Okt)) =:= "jump") andalso
-                        (xa_list_len(xa_air_term_args(Okt)) =:= 1)) of
-                        true -> al_car(xa_air_term_args(Okt));
-                        false -> nil
-                    end,
-                    OkArg = case ((not (OkRef =:= nil orelse OkRef =:= [])) andalso (xa_list_len(al_nth(2, OkRef)) =:= 1)) of
-                        true -> al_car(al_nth(2, OkRef));
-                        false -> nil
-                    end,
-                    OkBoxP = ((not (OkArg =:= nil orelse OkArg =:= [])) andalso
-                        (xa_air_opt_loop_def_op(OkArg, Fx) =:= "l.fix.word") andalso
-                        (xa_air_opt_loop_def_args(OkArg, Fx) =:= [ShOp])),
-                    Jbid = case al_truthy(OkBoxP) of
-                        true -> maps:get(al_nth(1, OkRef), Blkidx, nil);
-                        false -> nil
-                    end,
-                    Jblk = case is_number(Jbid) of
-                        true -> al_at(Blocks, Jbid);
-                        false -> nil
-                    end,
-                    Jps = case (Jblk =:= nil orelse Jblk =:= []) of
+                false -> case ((Nb =:= 3) andalso (Okb =:= Lbid) andalso al_truthy(xa_air_opt_lv_trap_blk_p(Slb, Blocks))) of
+                    true -> xa_air_opt_lv_find_red_param(
+                        xa_air_blk_params(al_at(Blocks, al_at(Lp, 0))),
+                        0,
+                        Lp,
+                        Iv,
+                        Fx,
+                        [Src, ShOp]
+                    );
+                    false -> case (not (Nb =:= 6)) of
                         true -> nil;
-                        false -> xa_air_blk_params(Jblk)
-                    end,
-                    Jterm = case (Jblk =:= nil orelse Jblk =:= []) of
-                        true -> nil;
-                        false -> xa_air_blk_term(Jblk)
-                    end,
-                    Jargs = case (Jterm =:= nil orelse Jterm =:= []) of
-                        true -> nil;
-                        false -> xa_air_term_args(Jterm)
-                    end,
-                    case (not ((not (Jblk =:= nil orelse Jblk =:= [])) andalso
-                        (xa_list_len(Jps) =:= 1) andalso
-                        (not (Jterm =:= nil orelse Jterm =:= [])) andalso
-                        (xa_air_opt_licm_opstr(xa_air_term_op(Jterm)) =:= "br") andalso
-                        (al_nth(1, al_nth(1, Jargs)) =:= xa_air_blk_name(Lblk)) andalso
-                        al_truthy(xa_air_opt_lv_trap_blk_p(maps:get(al_nth(1, al_nth(2, Jargs)), Blkidx, nil), Blocks)))) of
-                        true -> nil;
-                        false ->
-                            Rvar = xa_air_opt_lv_find_val_bits(
-                                xa_air_blk_insts(Jblk),
-                                0,
-                                al_len(xa_air_blk_insts(Jblk)),
-                                al_nth(0, al_car(Jps))
-                            ),
-                            case ((Rvar =:= nil orelse Rvar =:= []) orelse
-                                (not al_truthy(xa_air_opt_lv_fix_tag_cond_p(al_nth(0, Jargs), Rvar, Fx)))) of
-                                true -> nil;
-                                false ->
-                                    xa_air_opt_lv_find_red_param(
-                                        xa_air_blk_params(al_at(Blocks, al_at(Lp, 0))),
-                                        0,
-                                        Lp,
-                                        Iv,
-                                        Fx,
-                                        [Src, Rvar]
-                                    )
-                            end
+                        false -> Okt = xa_air_blk_term(al_at(Blocks, Okb)),
+                        OkRef = case ((not (Okt =:= nil orelse Okt =:= [])) andalso
+                            (xa_air_opt_licm_opstr(xa_air_term_op(Okt)) =:= "jump") andalso
+                            (xa_list_len(xa_air_term_args(Okt)) =:= 1)) of
+                            true -> al_car(xa_air_term_args(Okt));
+                            false -> nil
+                        end,
+                        OkArg = case ((not (OkRef =:= nil orelse OkRef =:= [])) andalso (xa_list_len(al_nth(2, OkRef)) =:= 1)) of
+                            true -> al_car(al_nth(2, OkRef));
+                            false -> nil
+                        end,
+                        OkBoxP = ((not (OkArg =:= nil orelse OkArg =:= [])) andalso
+                            (xa_air_opt_loop_def_op(OkArg, Fx) =:= "l.fix.word") andalso
+                            (xa_air_opt_loop_def_args(OkArg, Fx) =:= [ShOp])),
+                        Jbid = case al_truthy(OkBoxP) of
+                            true -> maps:get(al_nth(1, OkRef), Blkidx, nil);
+                            false -> nil
+                        end,
+                        Jblk = case is_number(Jbid) of
+                            true -> al_at(Blocks, Jbid);
+                            false -> nil
+                        end,
+                        Jps = case (Jblk =:= nil orelse Jblk =:= []) of
+                            true -> nil;
+                            false -> xa_air_blk_params(Jblk)
+                        end,
+                        Jterm = case (Jblk =:= nil orelse Jblk =:= []) of
+                            true -> nil;
+                            false -> xa_air_blk_term(Jblk)
+                        end,
+                        Jargs = case (Jterm =:= nil orelse Jterm =:= []) of
+                            true -> nil;
+                            false -> xa_air_term_args(Jterm)
+                        end,
+                        case (not ((not (Jblk =:= nil orelse Jblk =:= [])) andalso
+                            (xa_list_len(Jps) =:= 1) andalso
+                            (not (Jterm =:= nil orelse Jterm =:= [])) andalso
+                            (xa_air_opt_licm_opstr(xa_air_term_op(Jterm)) =:= "br") andalso
+                            (al_nth(1, al_nth(1, Jargs)) =:= xa_air_blk_name(Lblk)) andalso
+                            al_truthy(xa_air_opt_lv_trap_blk_p(maps:get(al_nth(1, al_nth(2, Jargs)), Blkidx, nil), Blocks)))) of
+                            true -> nil;
+                            false ->
+                                Rvar = xa_air_opt_lv_find_val_bits(
+                                    xa_air_blk_insts(Jblk),
+                                    0,
+                                    al_len(xa_air_blk_insts(Jblk)),
+                                    al_nth(0, al_car(Jps))
+                                ),
+                                case ((Rvar =:= nil orelse Rvar =:= []) orelse
+                                    (not al_truthy(xa_air_opt_lv_fix_tag_cond_p(al_nth(0, Jargs), Rvar, Fx)))) of
+                                    true -> nil;
+                                    false ->
+                                        xa_air_opt_lv_find_red_param(
+                                            xa_air_blk_params(al_at(Blocks, al_at(Lp, 0))),
+                                            0,
+                                            Lp,
+                                            Iv,
+                                            Fx,
+                                            [Src, Rvar]
+                                        )
+                                end
+                        end
                     end
+                end
             end
     end.
 
@@ -1290,35 +1303,49 @@ xa_air_opt_lv_i64_red_exit(VeNm, Lp, Hvars, Evars, Dps, Iv, Spec, Fx, Taken) ->
             )
     end.
 
-%% Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
-%% `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
+%% Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
 xa_air_opt_lv_map_vop(Op, Ety) ->
-    case ((Ety =:= "f64") andalso (Op =:= "l.fdiv")) of
-        true -> "v.div";
-        false -> case ((Ety =:= "f64") andalso (Op =:= "l.fsqrt")) of
-            true -> "v.sqrt";
-            false -> case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
-                true -> case (Op =:= "l.fadd") of
-                    true -> "v.add";
-                    false -> case (Op =:= "l.fsub") of
-                        true -> "v.sub";
-                        false -> case (Op =:= "l.fmul") of
-                            true -> "v.mul";
-                            false -> case (Op =:= "l.fmin") of
-                                true -> "v.min";
-                                false -> case (Op =:= "l.fmax") of
-                                    true -> "v.max";
-                                    false -> nil
-                                end
+    case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
+        true -> case (Op =:= "l.fadd") of
+            true -> "v.add";
+            false -> case (Op =:= "l.fsub") of
+                true -> "v.sub";
+                false -> case (Op =:= "l.fmul") of
+                    true -> "v.mul";
+                    false -> case (Op =:= "l.fmin") of
+                        true -> "v.min";
+                        false -> case (Op =:= "l.fmax") of
+                            true -> "v.max";
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end;
+        false -> case (Ety =:= "i64") of
+            true -> case (Op =:= "l.add") of
+                true -> "v.add";
+                false -> case (Op =:= "l.sub") of
+                    true -> "v.sub";
+                    false -> case (Op =:= "l.xor") of
+                        true -> "v.xor";
+                        false -> case (Op =:= "l.and") of
+                            true -> "v.and";
+                            false -> case (Op =:= "l.or") of
+                                true -> "v.or";
+                                false -> nil
                             end
                         end
                     end
-                end;
-                false -> case (Ety =:= "i64") of
-                    true -> case (Op =:= "l.add") of
-                        true -> "v.add";
-                        false -> case (Op =:= "l.sub") of
-                            true -> "v.sub";
+                end
+            end;
+            false -> case (Ety =:= "i32") of
+                true -> case (Op =:= "l.add") of
+                    true -> "v.add";
+                    false -> case (Op =:= "l.sub") of
+                        true -> "v.sub";
+                        false -> case (Op =:= "l.mul") of
+                            true -> "v.mul";
                             false -> case (Op =:= "l.xor") of
                                 true -> "v.xor";
                                 false -> case (Op =:= "l.and") of
@@ -1330,41 +1357,20 @@ xa_air_opt_lv_map_vop(Op, Ety) ->
                                 end
                             end
                         end
-                    end;
-                    false -> case (Ety =:= "i32") of
-                        true -> case (Op =:= "l.add") of
-                            true -> "v.add";
-                            false -> case (Op =:= "l.sub") of
-                                true -> "v.sub";
-                                false -> case (Op =:= "l.mul") of
-                                    true -> "v.mul";
-                                    false -> case (Op =:= "l.xor") of
-                                        true -> "v.xor";
-                                        false -> case (Op =:= "l.and") of
-                                            true -> "v.and";
-                                            false -> case (Op =:= "l.or") of
-                                                true -> "v.or";
-                                                false -> nil
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end;
-                        false -> case (Ety =:= "i8") of
-                            true -> case (Op =:= "l.xor") of
-                                true -> "v.xor";
-                                false -> case (Op =:= "l.and") of
-                                    true -> "v.and";
-                                    false -> case (Op =:= "l.or") of
-                                        true -> "v.or";
-                                        false -> nil
-                                    end
-                                end
-                            end;
-                            false -> nil
-                        end
                     end
+                end;
+                false -> case (Ety =:= "i8") of
+                    true -> case (Op =:= "l.xor") of
+                        true -> "v.xor";
+                        false -> case (Op =:= "l.and") of
+                            true -> "v.and";
+                            false -> case (Op =:= "l.or") of
+                                true -> "v.or";
+                                false -> nil
+                            end
+                        end
+                    end;
+                    false -> nil
                 end
             end
         end
@@ -3060,7 +3066,7 @@ xa_air_opt_lv_match_int_mm(Lp, Iv, Fx) ->
                     end
                 end
         end;
-        false -> case ((Nb =:= 7) andalso
+        false -> case (((Nb =:= 7) orelse (Nb =:= 4)) andalso
             (not (Tblk =:= nil orelse Tblk =:= [])) andalso
             al_truthy(xa_air_opt_lv_noncold_pure_p(Bids, Blocks)) andalso
             (xa_air_opt_lv_mem_counts(xa_air_blk_insts(Tblk), 0, al_len(xa_air_blk_insts(Tblk)), 0, 0) =:= al_cons(1, 0))) of
@@ -3069,10 +3075,11 @@ xa_air_opt_lv_match_int_mm(Lp, Iv, Fx) ->
         end
     end.
 
-%% Recognizes the 7-block user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum range check.
+%% Recognizes the 7-block (or 4-block direct-trap) user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum check.
 xa_air_opt_lv_match_i64_mm_chk61(Tblk, Lp, Iv, Fx) ->
     Blocks = al_at(Fx, 0),
     Blkidx = al_at(Fx, 1),
+    Nb = xa_list_len(al_at(Lp, 2)),
     Tterm = xa_air_blk_term(Tblk),
     Br61 = case ((not (Tterm =:= nil orelse Tterm =:= [])) andalso
         (xa_air_opt_licm_opstr(xa_air_term_op(Tterm)) =:= "br")) of
@@ -3091,86 +3098,114 @@ xa_air_opt_lv_match_i64_mm_chk61(Tblk, Lp, Iv, Fx) ->
                 is_number(Slb) andalso
                 al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_at(Blocks, Slb)), "cold")))) of
                 true -> nil;
-                false ->
-                    Okt = xa_air_blk_term(al_at(Blocks, Okb)),
-                    OkRef = case ((not (Okt =:= nil orelse Okt =:= [])) andalso
-                        (xa_air_opt_licm_opstr(xa_air_term_op(Okt)) =:= "jump")) of
-                        true -> al_car(xa_air_term_args(Okt));
-                        false -> nil
-                    end,
-                    OkArg = case ((not (OkRef =:= nil orelse OkRef =:= [])) andalso (xa_list_len(al_nth(2, OkRef)) =:= 1)) of
-                        true -> al_car(al_nth(2, OkRef));
-                        false -> nil
-                    end,
-                    OkBox = ((not (OkArg =:= nil orelse OkArg =:= [])) andalso
-                        (xa_air_opt_loop_def_op(OkArg, Fx) =:= "l.fix.word") andalso
-                        (xa_air_opt_loop_def_args(OkArg, Fx) =:= [ShOp])),
-                    Jbid = case al_truthy(OkBox) of
-                        true -> maps:get(al_nth(1, OkRef), Blkidx, nil);
-                        false -> nil
-                    end,
-                    Jblk = case is_number(Jbid) of
-                        true -> al_at(Blocks, Jbid);
-                        false -> nil
-                    end,
-                    Jps = case (Jblk =:= nil orelse Jblk =:= []) of
-                        true -> nil;
-                        false -> xa_air_blk_params(Jblk)
-                    end,
-                    Jterm = case (Jblk =:= nil orelse Jblk =:= []) of
-                        true -> nil;
-                        false -> xa_air_blk_term(Jblk)
-                    end,
-                    Jargs = case (Jterm =:= nil orelse Jterm =:= []) of
-                        true -> nil;
-                        false -> xa_air_term_args(Jterm)
-                    end,
-                    Cbid = case ((not (Jblk =:= nil orelse Jblk =:= [])) andalso
-                        (xa_list_len(Jps) =:= 1) andalso
-                        (not (Jterm =:= nil orelse Jterm =:= [])) andalso
-                        (xa_air_opt_licm_opstr(xa_air_term_op(Jterm)) =:= "br") andalso
-                        al_truthy(xa_air_opt_lv_trap_blk_p(maps:get(al_nth(1, al_nth(2, Jargs)), Blkidx, nil), Blocks))) of
-                        true -> maps:get(al_nth(1, al_nth(1, Jargs)), Blkidx, nil);
-                        false -> nil
-                    end,
-                    Rvar = case is_number(Cbid) of
-                        true ->
-                            xa_air_opt_lv_find_val_bits(
-                                xa_air_blk_insts(Jblk),
-                                0,
-                                al_len(xa_air_blk_insts(Jblk)),
-                                al_nth(0, al_car(Jps))
-                            );
-                        false -> nil
-                    end,
-                    case ((Rvar =:= nil orelse Rvar =:= []) orelse
-                        (not al_truthy(xa_air_opt_lv_fix_tag_cond_p(al_nth(0, Jargs), Rvar, Fx)))) of
+                false -> case ((Nb =:= 4) andalso al_truthy(xa_air_opt_lv_trap_blk_p(Slb, Blocks))) of
+                    true -> B = xa_air_opt_lv_int_mm_br(al_at(Blocks, Okb), Lp, Iv, Fx),
+                    case ((B =:= nil orelse B =:= []) orelse
+                        (not al_truthy(al_nth(6, B))) orelse
+                        (not ((xa_air_opt_loop_def_op(al_nth(3, B), Fx) =:= "l.fix.word") andalso
+                            (xa_air_opt_loop_def_args(al_nth(3, B), Fx) =:= [ShOp])))) of
                         true -> nil;
                         false ->
-                            B = xa_air_opt_lv_int_mm_br(al_at(Blocks, Cbid), Lp, Iv, Fx),
-                            case ((B =:= nil orelse B =:= []) orelse
-                                (not al_truthy(al_nth(6, B))) orelse
-                                (not (al_nth(3, B) =:= [var, al_nth(0, al_car(Jps))]))) of
-                                true -> nil;
+                            ACmp = case al_truthy(xa_air_opt_loop_x_p(al_nth(1, B), al_nth(7, B), true, Fx)) of
+                                true -> al_nth(1, B);
                                 false ->
-                                    ACmp = case al_truthy(xa_air_opt_loop_x_p(al_nth(1, B), al_nth(7, B), true, Fx)) of
-                                        true -> al_nth(1, B);
-                                        false ->
-                                            case al_truthy(xa_air_opt_loop_x_p(al_nth(2, B), al_nth(7, B), true, Fx)) of
-                                                true -> al_nth(2, B);
-                                                false -> nil
-                                            end
-                                    end,
-                                    Dir = case (ACmp =:= nil orelse ACmp =:= []) of
-                                        true -> nil;
-                                        false -> xa_air_opt_lv_mm_dir(al_nth(0, B), al_nth(1, B), al_nth(2, B), Rvar, ACmp, al_nth(4, B))
-                                    end,
-                                    case (Dir =:= nil orelse Dir =:= []) of
-                                        true -> nil;
-                                        false -> al_vec(["i64", al_car(Dir), Src, al_nth(5, B), true, true])
+                                    case al_truthy(xa_air_opt_loop_x_p(al_nth(2, B), al_nth(7, B), true, Fx)) of
+                                        true -> al_nth(2, B);
+                                        false -> nil
                                     end
+                            end,
+                            Dir = case (ACmp =:= nil orelse ACmp =:= []) of
+                                true -> nil;
+                                false -> xa_air_opt_lv_mm_dir(al_nth(0, B), al_nth(1, B), al_nth(2, B), ShOp, ACmp, al_nth(4, B))
+                            end,
+                            case (Dir =:= nil orelse Dir =:= []) of
+                                true -> nil;
+                                false -> al_vec(["i64", al_car(Dir), Src, al_nth(5, B), true, true])
                             end
+                    end;
+                    false -> case (not (Nb =:= 7)) of
+                        true -> nil;
+                        false -> Okt = xa_air_blk_term(al_at(Blocks, Okb)),
+                        OkRef = case ((not (Okt =:= nil orelse Okt =:= [])) andalso
+                            (xa_air_opt_licm_opstr(xa_air_term_op(Okt)) =:= "jump")) of
+                            true -> al_car(xa_air_term_args(Okt));
+                            false -> nil
+                        end,
+                        OkArg = case ((not (OkRef =:= nil orelse OkRef =:= [])) andalso (xa_list_len(al_nth(2, OkRef)) =:= 1)) of
+                            true -> al_car(al_nth(2, OkRef));
+                            false -> nil
+                        end,
+                        OkBox = ((not (OkArg =:= nil orelse OkArg =:= [])) andalso
+                            (xa_air_opt_loop_def_op(OkArg, Fx) =:= "l.fix.word") andalso
+                            (xa_air_opt_loop_def_args(OkArg, Fx) =:= [ShOp])),
+                        Jbid = case al_truthy(OkBox) of
+                            true -> maps:get(al_nth(1, OkRef), Blkidx, nil);
+                            false -> nil
+                        end,
+                        Jblk = case is_number(Jbid) of
+                            true -> al_at(Blocks, Jbid);
+                            false -> nil
+                        end,
+                        Jps = case (Jblk =:= nil orelse Jblk =:= []) of
+                            true -> nil;
+                            false -> xa_air_blk_params(Jblk)
+                        end,
+                        Jterm = case (Jblk =:= nil orelse Jblk =:= []) of
+                            true -> nil;
+                            false -> xa_air_blk_term(Jblk)
+                        end,
+                        Jargs = case (Jterm =:= nil orelse Jterm =:= []) of
+                            true -> nil;
+                            false -> xa_air_term_args(Jterm)
+                        end,
+                        Cbid = case ((not (Jblk =:= nil orelse Jblk =:= [])) andalso
+                            (xa_list_len(Jps) =:= 1) andalso
+                            (not (Jterm =:= nil orelse Jterm =:= [])) andalso
+                            (xa_air_opt_licm_opstr(xa_air_term_op(Jterm)) =:= "br") andalso
+                            al_truthy(xa_air_opt_lv_trap_blk_p(maps:get(al_nth(1, al_nth(2, Jargs)), Blkidx, nil), Blocks))) of
+                            true -> maps:get(al_nth(1, al_nth(1, Jargs)), Blkidx, nil);
+                            false -> nil
+                        end,
+                        Rvar = case is_number(Cbid) of
+                            true ->
+                                xa_air_opt_lv_find_val_bits(
+                                    xa_air_blk_insts(Jblk),
+                                    0,
+                                    al_len(xa_air_blk_insts(Jblk)),
+                                    al_nth(0, al_car(Jps))
+                                );
+                            false -> nil
+                        end,
+                        case ((Rvar =:= nil orelse Rvar =:= []) orelse
+                            (not al_truthy(xa_air_opt_lv_fix_tag_cond_p(al_nth(0, Jargs), Rvar, Fx)))) of
+                            true -> nil;
+                            false ->
+                                B_1 = xa_air_opt_lv_int_mm_br(al_at(Blocks, Cbid), Lp, Iv, Fx),
+                                case ((B_1 =:= nil orelse B_1 =:= []) orelse
+                                    (not al_truthy(al_nth(6, B_1))) orelse
+                                    (not (al_nth(3, B_1) =:= [var, al_nth(0, al_car(Jps))]))) of
+                                    true -> nil;
+                                    false ->
+                                        ACmp_1 = case al_truthy(xa_air_opt_loop_x_p(al_nth(1, B_1), al_nth(7, B_1), true, Fx)) of
+                                            true -> al_nth(1, B_1);
+                                            false ->
+                                                case al_truthy(xa_air_opt_loop_x_p(al_nth(2, B_1), al_nth(7, B_1), true, Fx)) of
+                                                    true -> al_nth(2, B_1);
+                                                    false -> nil
+                                                end
+                                        end,
+                                        Dir_1 = case (ACmp_1 =:= nil orelse ACmp_1 =:= []) of
+                                            true -> nil;
+                                            false -> xa_air_opt_lv_mm_dir(al_nth(0, B_1), al_nth(1, B_1), al_nth(2, B_1), Rvar, ACmp_1, al_nth(4, B_1))
+                                        end,
+                                        case (Dir_1 =:= nil orelse Dir_1 =:= []) of
+                                            true -> nil;
+                                            false -> al_vec(["i64", al_car(Dir_1), Src, al_nth(5, B_1), true, true])
+                                        end
+                                end
+                        end
                     end
+                end
             end
     end.
 

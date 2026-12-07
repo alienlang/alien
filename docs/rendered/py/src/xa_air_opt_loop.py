@@ -1697,7 +1697,7 @@ def xa_air_opt_loop_gconds(gs, ep, st, fx):
 # power-of-two c (low bits are exact even when the difference wraps), else `L' - 1` (tagged: & -8). `ok` conjoins
 # `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne` guard, every group test (xa-air-opt-loop-gcond)
 # free of signed overflow, and the writable plan's probes (`wf`). Returns nil when a term cannot be materialized.
-def xa_air_opt_loop_bce_cond(cks, wf, lp, iv, fx, dk):
+def xa_air_opt_loop_bce_cond(cks, fcks, wf, lp, iv, fx, dk):
     am = dk[2]
     pval = iv[2]
     c = iv[5]
@@ -1746,12 +1746,15 @@ def xa_air_opt_loop_bce_cond(cks, wf, lp, iv, fx, dk):
             if al_truthy(pval)
             else cons(head(xhi), tail(ulo))
         )
+        ep = [head(b0), head(xhi), head(ulo), head(uhi)]
         gs = xa_air_opt_loop_groups(cks, lp, fx, am, tail(uhi)[2], None)
-        st = (
+        st0 = (
             None
             if (gs is None)
-            else xa_air_opt_loop_nobad(xa_air_opt_loop_gconds(head(gs), [head(b0), head(xhi), head(ulo), head(uhi)], [tail(uhi)[0], tail(uhi)[1], tail(gs)], fx), fx)
+            else xa_air_opt_loop_gconds(head(gs), ep, [tail(uhi)[0], tail(uhi)[1], tail(gs)], fx)
         )
+        st1 = (None if (st0 is None) else xa_air_opt_loop_ffi_conds(fcks, lp, iv, fx, am, ep, st0, {}))
+        st = (None if (st1 is None) else xa_air_opt_loop_nobad(st1, fx))
         wc = (None if (st is None) else (cons(st[0], st[2]) if (wf is None) else xa_air_opt_loop_wf_conds(wf, am, st[2], st[0], fx)))
         ok = (None if (wc is None) else xa_air_opt_loop_all(head(wc), tail(wc), fx))
         if (ok is None):
@@ -1959,12 +1962,13 @@ def xa_air_opt_loop_ck_bids(cks, acc):
 def xa_air_opt_loop_bce(fn, fx, lp, iv):
     return xa_air_opt_loop_bce_n(fn, fx, lp, iv, 1)
 
-# Loop BCE versioning of one canonical loop with at least `mn` bounds checks: returns (new-fn . header-names) or nil.
-# When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
-# containers writable and the clone drops their sandbox and ownership checks with the bounds checks.
+# Loop BCE/FFI versioning of one canonical loop with at least `mn` bounds or FFI guards: returns (new-fn . header-names)
+# or nil. When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
+# containers writable and the clone drops their sandbox and ownership checks with the bounds and FFI checks.
 def xa_air_opt_loop_bce_n(fn, fx, lp, iv, mn: int):
     cks = xa_air_opt_loop_checks(lp[2], lp, iv, fx, None)
-    if (xa_list_len(cks) < mn):
+    fcks = xa_air_opt_loop_ffi_checks(lp[2], lp, iv, fx, None)
+    if (al_wrap((xa_list_len(cks) + xa_list_len(fcks))) < mn):
         return None
     else:
         rg = xa_air_opt_loop_region(lp, fx)
@@ -1972,13 +1976,13 @@ def xa_air_opt_loop_bce_n(fn, fx, lp, iv, mn: int):
         if al_eq(lc, sym("no")):
             return None
         else:
-            wf = xa_air_opt_loop_wf_plan(fx, lp, iv, cks)
+            wf = xa_air_opt_loop_wf_plan(fx, lp, iv, cks, fcks)
             dk = xa_air_opt_loop_disp(lp, fx, tail(lc))
-            cr = xa_air_opt_loop_bce_cond(cks, wf, lp, iv, fx, dk)
+            cr = xa_air_opt_loop_bce_cond(cks, fcks, wf, lp, iv, fx, dk)
             if (cr is None):
                 return None
             else:
-                return xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, head(lc), dk, cr, tail(rg), wf)
+                return xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, fcks, head(lc), dk, cr, tail(rg), wf)
 
 # Versioned region (set . ids): every block the header dominates when that subtree is small (its values are used
 # nowhere else, so cloning it needs no SSA repair), else the loop body plus the terminal exits entered only from it.
@@ -2037,12 +2041,17 @@ def xa_air_opt_loop_all_in_set_p(ids, set_2):
 # overflow branches and the planned setter sites (`wf`) of the clone, and routes the preheader through the dispatch:
 # its first block sends short trips to the original loop, its second block (marked `lv-wdisp` under a writable plan,
 # for the ACR revocation xa-air-opt-loop-unforce-fn) picks the clone when every term `cr` holds.
-def xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, rm, dk, cr, rids, wf):
+def xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf):
     blocks = fx[0]
     ms = cr[3]
     cl = xa_air_opt_loop_clone(xa_air_opt_loop_cur_blks(rids, rm, blocks, None), fx, "_lf", ms[1])
     bmap = cl[1]
-    cb1 = xa_air_opt_loop_force(cl[0], xa_air_opt_loop_ck_bids(cks, None), blocks, bmap, 1)
+    cb1 = xa_air_opt_loop_ffi_force(
+        fcks,
+        xa_air_opt_loop_force(cl[0], xa_air_opt_loop_ck_bids(cks, None), blocks, bmap, 1),
+        blocks,
+        bmap
+    )
     cb2 = xa_air_opt_loop_force(cb1, iv[9], blocks, bmap, 2)
     hn = lp[5]
     fh = bmap.get(hn)
@@ -2383,7 +2392,7 @@ def xa_air_opt_loop_hdrop(sites, blocks, uses, m):
 # Writable-versioning plan (sites hps fmap hdrop) of a loop with bounds checks `cks`, or nil (see the section
 # header): the body's setter sites, their distinct container parameters, the forcing map and the check-block test
 # lengths (xa-air-opt-loop-hdrop).
-def xa_air_opt_loop_wf_plan(fx, lp, iv, cks):
+def xa_air_opt_loop_wf_plan(fx, lp, iv, cks, fcks):
     blocks = fx[0]
     nb = al_len(blocks)
     blkidx = fx[1]
@@ -2398,7 +2407,10 @@ def xa_air_opt_loop_wf_plan(fx, lp, iv, cks):
     if ((sites is None) or al_eq(sites, sym("no"))):
         return None
     else:
-        fm = xa_air_opt_loop_fmap_sites(sites, xa_air_opt_loop_fmap_arm(xa_air_opt_loop_ck_bids(cks, None), 1, xa_air_opt_loop_fmap_arm(iv[9], 2, {})))
+        fm = xa_air_opt_loop_fmap_sites(sites, xa_air_opt_loop_ffi_fmap(
+            fcks,
+            xa_air_opt_loop_fmap_arm(xa_air_opt_loop_ck_bids(cks, None), 1, xa_air_opt_loop_fmap_arm(iv[9], 2, {}))
+        ))
         rs = xa_air_opt_loop_reach([lp[0]], fm, blocks, blkidx, lp[1], {})
         hps = (
             xa_air_opt_loop_wf_hps(sites, lp, fx, rs, None)

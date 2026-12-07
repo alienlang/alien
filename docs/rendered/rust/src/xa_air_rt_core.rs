@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
 
 /// Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
 pub fn xa_air_rt_core_data() -> Val {
@@ -3550,11 +3550,180 @@ fn xa_air_rt_core_num_part_3() -> Val {
     ]
 }
 
-/// Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, comparisons, eq, and type predicate routines.
+/// Core 64-bit bit-manipulation routines (`i64-popcnt`, `i64-ctz`, `i64-clz`, plus `rt_b_i64_bit_raw`).
+// local
+fn xa_air_rt_core_bitop_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_b_i64_bit_raw",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]],
+                    vec![sym("tg"), sym("i64"), vec![sym("and"), sym("w"), 7]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("tg"), 0], vec![sym("ret"), vec![sym("sar"), sym("w"), 3]]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("tg"), 6],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), 0]]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("obj"), sym("i64"), vec![sym("-"), sym("w"), 6]],
+                        vec![sym("sign"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 8]],
+                        vec![sym("nl"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 16]],
+                        vec![sym("lp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("obj"), 24]]]
+                    ],
+                    vec![
+                        sym("while"),
+                        vec![sym(">"), sym("nl"), 0],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("!="),
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i32"), sym("lp"), vec![sym("*"), vec![sym("-"), sym("nl"), 1], 4]]
+                                ],
+                                0
+                            ],
+                            vec![sym("break")],
+                            vec![sym("set!"), sym("nl"), vec![sym("-"), sym("nl"), 1]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym(">"), sym("nl"), 2],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_err_i64raw_ovf"], vec![sym("ret"), 0]]
+                    ],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("lo"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">="), sym("nl"), 1],
+                                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("lp"), 0]],
+                                    0
+                                ]
+                            ],
+                            vec![
+                                sym("hi"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">="), sym("nl"), 2],
+                                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("lp"), 4]],
+                                    0
+                                ]
+                            ],
+                            vec![sym("u"), sym("i64"), vec![sym("or"), sym("lo"), vec![sym("shl"), sym("hi"), 32]]]
+                        ],
+                        vec![sym("if"), vec![sym(">="), sym("sign"), 0], vec![sym("ret"), sym("u")]],
+                        vec![
+                            sym("if"),
+                            vec![sym("u>"), sym("u"), -9223372036854775808],
+                            vec![sym("progn"), vec![sym("call-void"), "rt_err_i64raw_ovf"], vec![sym("ret"), 0]]
+                        ],
+                        vec![sym("ret"), vec![sym("-"), 0, sym("u")]]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_i64_popcnt",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("and"), sym("w"), 7], 0],
+                    vec![
+                        sym("ret"),
+                        vec![sym("fix-word"), vec![sym("shl"), vec![sym("popcnt"), vec![sym("sar"), sym("w"), 3]], 3]]
+                    ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("u"), sym("i64"), vec![sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
+                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), vec![sym("popcnt"), sym("u")], 3]]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_i64_ctz",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("and"), sym("w"), 7], 0],
+                    vec![
+                        sym("ret"),
+                        vec![sym("fix-word"), vec![sym("shl"), vec![sym("ctz"), vec![sym("sar"), sym("w"), 3]], 3]]
+                    ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("u"), sym("i64"), vec![sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
+                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), vec![sym("ctz"), sym("u")], 3]]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_i64_clz",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("and"), sym("w"), 7], 0],
+                    vec![
+                        sym("ret"),
+                        vec![sym("fix-word"), vec![sym("shl"), vec![sym("clz"), vec![sym("sar"), sym("w"), 3]], 3]]
+                    ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("u"), sym("i64"), vec![sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
+                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), vec![sym("clz"), sym("u")], 3]]]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates.
 pub fn xa_air_rt_core_num_routines() -> Val {
-    let __th_1 = xa_air_rt_core_num_part_3();
-    let __th_2 = xa_append_fast(xa_air_rt_core_num_part_2(), __th_1);
-    xa_append_fast(xa_air_rt_core_num_part_1(), __th_2)
+    let __th_1 = xa_air_rt_core_bitop_routines();
+    let __th_2 = xa_append_fast(xa_air_rt_core_num_part_3(), __th_1);
+    let __th_3 = xa_append_fast(xa_air_rt_core_num_part_2(), __th_2);
+    xa_append_fast(xa_air_rt_core_num_part_1(), __th_3)
 }
 
 /// Core pair and list routines rt_cons_slow through rt_b_elt (part 1 of 6 of xa-air-rt-core-list-routines).

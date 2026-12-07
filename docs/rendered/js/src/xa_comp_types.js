@@ -1052,8 +1052,6 @@ function xaTypEvalCall(hn0, args, env, kstk, state) {
     } else if ((al_equal(argc, 2n) &&
       (al_equal(hn, "+") || al_equal(hn, "-") || al_equal(hn, "*") || al_equal(hn, "/")))) {
       return xaTypEval(head(args), env, cons([9n, nth(1n, args), env], kstk), state);
-    } else if (al_truthy(xaVluBiP(hn, argc))) {
-      return xaTypEval(head(args), env, cons([16n, ((al_equal(hn, "vec-append") && al_equal(argc, 2n)) ? nth(1n, args) : null), env], kstk), state);
     } else {
       const bt = xaTypBuiltinRet(hn, argc);
       if ((!(al_equal(bt, 0n)))) {
@@ -1451,15 +1449,6 @@ function xaTypCont(val, kstk, state) {
       return xaTypCont(xaTypAnnWiden(nth(1n, fr), val), rem, state);
     } else if (al_equal(kind, 15n)) {
       return xaTypCont(xaRecMonoGet(val, nth(1n, fr)), rem, state);
-    } else if (al_equal(kind, 16n)) {
-      const k = xaVluMonoVecKind(val);
-      if (stringp(k)) {
-        return xaTypCont(k, rem, state);
-      } else if ((!(nth(1n, fr) === null))) {
-        return xaTypEval(nth(1n, fr), nth(2n, fr), cons([16n, null, null], rem), state);
-      } else {
-        return xaTypCont(0n, rem, state);
-      }
     } else {
       return xaTypCont(0n, rem, state);
     }
@@ -1762,7 +1751,9 @@ function xaTypBuiltinArgType(hn, argc, idx) {
       }
       case 105n:
       {
-        if ((al_equal(argc, 2n) && al_equal(hn, "i64-vec-make"))) {
+        if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "i64-popcnt", "i64-ctz", "i64-clz")))) {
+          return "int";
+        } else if ((al_equal(argc, 2n) && al_equal(hn, "i64-vec-make"))) {
           return 1n;
         } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "i64-vec-len", "i64-vec-sum")))) {
           return "i64-vec";
@@ -2278,9 +2269,7 @@ function xaTypPairpEnvLoop(stk, env, state) {
  * `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
  */
 function xaTypChkBiArgs(hn, argc, args, idx, env, state) {
-  if ((al_equal(idx, 0n) && al_truthy(xaVluBiP(hn, argc)))) {
-    return xaVluMonoChkBi(hn, argc, args, env, state);
-  } else if ((args === null)) {
+  if ((args === null)) {
     return true;
   } else {
     const tk = xaTypBiArgk(hn, argc, args, idx, env, state);
@@ -2587,9 +2576,8 @@ function xaGtypNormBase(t0) {
       return "fn";
     } else if (al_truthy(xaTypIsVecnP(t0))) {
       const vk = xaTypVecnKind(t0);
-      const vl = xaTypVecnLen(t0);
-      if (((!(vl === null)) && (!al_truthy(xaVlinDescSuffixP(xaVecnDescSuffix(t0)))))) {
-        return xaGtypMkVn(vk, (al_equal(vk, "vec") ? null : xaVecnPackedElem(vk)), vl);
+      if ((xaVecnDescSymName(t0) === null)) {
+        return xaGtypMkVn(vk, (al_equal(vk, "vec") ? null : xaVecnPackedElem(vk)), xaTypVecnLen(t0));
       } else {
         return vk;
       }
@@ -3662,11 +3650,7 @@ function xaGtypResolveCont(val, subst, kstk, n) {
         return xaGtypResolveEv(head(todo), subst, cons([9n, ndone, tail(todo), inf], rem), n);
       }
     } else if (al_equal(kind, 10n)) {
-      return xaGtypResolveCont((
-        (nth(2n, fr) === null)
-          ? (al_equal(nth(1n, fr), "vec") ? ["g", "vec", [val]] : nth(1n, fr))
-          : xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr))
-      ), subst, rem, n);
+      return xaGtypResolveCont(xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr)), subst, rem, n);
     } else {
       const ndone = cons(val, nth(2n, fr));
       const todo = nth(3n, fr);
@@ -3849,8 +3833,6 @@ function xaGtypOccursN(uid, stk, subst, n) {
       return xaGtypOccursN(uid, cons(nth(1n, t0), cons(nth(2n, t0), rem)), subst, n1);
     } else if (al_truthy(xaGtypVnP(t0))) {
       return xaGtypOccursN(uid, cons(nth(2n, t0), cons(nth(3n, t0), rem)), subst, n1);
-    } else if (al_truthy(xaVlinP(t0))) {
-      return xaGtypOccursN(uid, xaVluPushVars(nth(2n, t0), rem), subst, n1);
     } else {
       return xaGtypOccursN(uid, rem, subst, n1);
     }

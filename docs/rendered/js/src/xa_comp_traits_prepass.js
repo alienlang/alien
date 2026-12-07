@@ -1477,7 +1477,6 @@ function xaScanDefun(f, isloc, rem, mod) {
   const rawret = head(retsp);
   const retpred = tail(retsp);
   const rtype = (al_truthy(head(sig)) ? xaNormTypeValIn(rawret, stypes, true, fntpset, true) : 0n);
-  const _lin = xaVlinCheckSignature(params, ptypes, rtype, rawptypes, rawret);
   const _effok = (
     (al_truthy(hastyp) || al_truthy(head(sig)) || al_truthy(xaListHasNonnilP(rawptypes)))
       ? xaValidateFnTypeEffs((al_truthy(head(sig)) ? cons(rawret, rawptypes) : rawptypes), fneffset)
@@ -3036,6 +3035,9 @@ function xaStaticFixExprP(expr, pfix, funs) {
             "f64-vec-len",
             "i64-vec-len",
             "f32-vec-len",
+            "i64-popcnt",
+            "i64-ctz",
+            "i64-clz",
             "i32-vec-len",
             "i32-vec-ref",
             "u8-vec-len",

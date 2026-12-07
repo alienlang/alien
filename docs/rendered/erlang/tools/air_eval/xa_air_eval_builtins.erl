@@ -417,17 +417,14 @@ xaire_builtin_rt_alias(Bname) ->
         "bytes-ascii-downcase" -> "rt_b_bytes_ascii_downcase";
         "f64->bits" -> "rt_b_f64_to_bits";
         "bits->f64" -> "rt_b_bits_to_f64";
+        "i64-popcnt" -> "rt_b_i64_popcnt";
+        "i64-ctz" -> "rt_b_i64_ctz";
+        "i64-clz" -> "rt_b_i64_clz";
         "strbuf-clear!" -> "rt_b_strbuf_clear";
         "vec-len" -> "rt_b_vec_len";
         "length" -> "rt_b_length";
         "vec-ref" -> "rt_b_vec_ref";
         "vec-set" -> "rt_b_vec_set";
-        "vec-append" -> "rt_b_vecx_append";
-        "vec-push" -> "rt_b_vecx_push";
-        "vec-sub" -> "rt_b_vecx_sub";
-        "vec-take" -> "rt_b_vecx_take";
-        "vec-drop" -> "rt_b_vecx_drop";
-        "vec-tail" -> "rt_b_vecx_tail";
         AlCase_2 when AlCase_2 =:= "string-eq-at"; AlCase_2 =:= "bytes-span-eq" -> "rt_b_string_eq_at";
         "string-join" -> "rt_b_string_join";
         "string-length" -> "rt_b_string_length";
@@ -3429,7 +3426,7 @@ xaire_exec_inst(Inst, St) ->
         AlCase_10 when AlCase_10 =:= 'l.fcmp'; AlCase_10 =:= 'l.cycles'; AlCase_10 =:= 'l.clo.self'; AlCase_10 =:= 'l.cpu.has'; AlCase_10 =:= 'l.ptr.to.i64'; AlCase_10 =:= 'l.i64.to.ptr'; AlCase_10 =:= 'l.ptr.add'; AlCase_10 =:= 'l.val.from.i64' -> xaire_exec_l_word(Inst, St);
         AlCase_11 when AlCase_11 =:= 'l.hp.get'; AlCase_11 =:= 'l.hp.set'; AlCase_11 =:= 'l.hl.get'; AlCase_11 =:= 'l.hl.set'; AlCase_11 =:= 'l.fp.get'; AlCase_11 =:= 'l.sym.addr'; AlCase_11 =:= 'l.alloca'; AlCase_11 =:= 'l.icache.flush'; AlCase_11 =:= 'l.fence'; AlCase_11 =:= 'l.spin-hint'; AlCase_11 =:= 'l.sys' -> xaire_exec_l_rt(Inst, St);
         AlCase_12 when AlCase_12 =:= 'l.alloc'; AlCase_12 =:= 'l.alloc.fill'; AlCase_12 =:= 'l.tag'; AlCase_12 =:= 'l.addr'; AlCase_12 =:= 'l.load'; AlCase_12 =:= 'l.load.imm'; AlCase_12 =:= 'l.load.vol'; AlCase_12 =:= 'l.store'; AlCase_12 =:= 'l.store.vol'; AlCase_12 =:= 'l.loadx'; AlCase_12 =:= 'l.storex'; AlCase_12 =:= 'l.store.wb'; AlCase_12 =:= 'l.memcpy'; AlCase_12 =:= 'l.memset'; AlCase_12 =:= 'l.tc.load'; AlCase_12 =:= 'l.tc.store'; AlCase_12 =:= 'l.load.acq'; AlCase_12 =:= 'l.load.sc'; AlCase_12 =:= 'l.store.rel'; AlCase_12 =:= 'l.store.sc'; AlCase_12 =:= 'l.cas'; AlCase_12 =:= 'l.xchg'; AlCase_12 =:= 'l.xadd' -> xaire_eval_l_mem(Inst, St);
-        AlCase_13 when AlCase_13 =:= 'v.load'; AlCase_13 =:= 'v.store'; AlCase_13 =:= 'v.add'; AlCase_13 =:= 'v.sub'; AlCase_13 =:= 'v.mul'; AlCase_13 =:= 'v.div'; AlCase_13 =:= 'v.sqrt'; AlCase_13 =:= 'v.min'; AlCase_13 =:= 'v.max'; AlCase_13 =:= 'v.fma'; AlCase_13 =:= 'v.broadcast'; AlCase_13 =:= 'v.cmpeq'; AlCase_13 =:= 'v.cmpgt'; AlCase_13 =:= 'v.movemask'; AlCase_13 =:= 'v.reduce'; AlCase_13 =:= 'v.or'; AlCase_13 =:= 'v.and'; AlCase_13 =:= 'v.xor'; AlCase_13 =:= 'v.widen'; AlCase_13 =:= 'v.extract'; AlCase_13 =:= 'v.zeroupper' -> xaire_eval_simd(Inst, St);
+        AlCase_13 when AlCase_13 =:= 'v.load'; AlCase_13 =:= 'v.store'; AlCase_13 =:= 'v.add'; AlCase_13 =:= 'v.mul'; AlCase_13 =:= 'v.fma'; AlCase_13 =:= 'v.broadcast'; AlCase_13 =:= 'v.cmpeq'; AlCase_13 =:= 'v.cmpgt'; AlCase_13 =:= 'v.movemask'; AlCase_13 =:= 'v.reduce'; AlCase_13 =:= 'v.or'; AlCase_13 =:= 'v.widen'; AlCase_13 =:= 'v.extract'; AlCase_13 =:= 'v.zeroupper' -> xaire_eval_simd(Inst, St);
         _ -> {values, nil, [trap, "user", ("unsupported instruction: " ++ al_nth(2, Inst))]}
     end.
 

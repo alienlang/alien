@@ -3215,6 +3215,12 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(1, f64ToBits)
 	case "rt_b_bits_to_f64":
 		return alCons(1, bitsToF64)
+	case "rt_b_i64_popcnt":
+		return alCons(1, i64Popcnt)
+	case "rt_b_i64_ctz":
+		return alCons(1, i64Ctz)
+	case "rt_b_i64_clz":
+		return alCons(1, i64Clz)
 	default:
 		return nil
 	}

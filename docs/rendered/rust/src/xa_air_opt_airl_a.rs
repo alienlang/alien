@@ -3169,8 +3169,14 @@ pub fn xa_air_opt_l_sbpos_safe_op_p(op: Val) -> Val {
             (
                 (op == "l.copy") ||
                 (
-                    (op == "l.cvt.f64.f32") ||
-                    ((op == "l.cvt.f32.f64") || ((op == "l.cvt.f64.i64") || (op == "l.cvt.i64.f64")))
+                    (op == "l.clz") ||
+                    (
+                        (op == "l.ctz") ||
+                        (
+                            (op == "l.cvt.f64.f32") ||
+                            ((op == "l.cvt.f32.f64") || ((op == "l.cvt.f64.i64") || (op == "l.cvt.i64.f64")))
+                        )
+                    )
                 )
             )
         } else if (c2 == 101) {
@@ -3238,7 +3244,7 @@ pub fn xa_air_opt_l_sbpos_safe_op_p(op: Val) -> Val {
         } else if (c2 == 111) {
             (op == "l.or")
         } else if (c2 == 112) {
-            (op == "l.ptr.to.i64")
+            ((op == "l.ptr.to.i64") || (op == "l.popcnt"))
         } else if (c2 == 115) {
             (
                 (op == "l.sub") ||

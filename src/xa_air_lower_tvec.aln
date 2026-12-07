@@ -171,14 +171,16 @@
 ;; Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 ;; `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 (def xa-air-h2l-emit-tvec-ref-chk (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
-  (if (xa-air-h2l-tvec-trap-p ek rtn known)
+  (if (xa-air-h2l-tvec-trap-p ek rtn known attrs)
     (xa-air-h2l-emit-tvec-ref-trap ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
     (xa-air-h2l-emit-tvec-ref-join ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)))
 
 ;; True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
-;; receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn`.
-(def- xa-air-h2l-tvec-trap-p (ek rtn known)
-  (and (not (eq ek 'i64)) (or known (not (equal rtn "rt_b_at")))))
+;; receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn` unless
+;; `fxuse` proves the immediately following instruction is an `h.fx.*` op that traps `int` on any non-fixnum.
+(def- xa-air-h2l-tvec-trap-p (ek rtn known attrs)
+  (and (or (not (eq ek 'i64)) (not (null (xa-air-v-get-attr attrs "fxuse"))))
+       (or known (not (equal rtn "rt_b_at")))))
 
 ;; Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
 ;; error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
@@ -264,14 +266,28 @@
   (let ((cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) x-op i-op) st)))
     (xa-air-h2l-close-blk (xa-air-mk-term "unreachable" nil src nil) (cdr cr))))
 
-;; Finish a trap-form read in its load block: floats join the unboxed-f64 map and i32/u8 lanes become `tag0`
-;; fixnums directly in `dst`.
+;; Finish a trap-form read in its load block: floats join the unboxed-f64 map, i32/u8 lanes become `tag0`
+;; fixnums directly in `dst`, and fixnum-consumed i64 lanes check 61-bit range with `l.mul.ovf` and trap `int`.
 (def- xa-air-h2l-tvec-ref-finish-tr (ek er dst facts attrs st)
   (cond
     ((eq ek 'f64) (cdr (xa-air-h2l-box-f64-to (car er) dst facts attrs st)))
     ((eq ek 'f32)
      (let ((wr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car er))) st)))
        (cdr (xa-air-h2l-box-f64-to (car wr) dst facts attrs (cdr wr)))))
+    ((eq ek 'i64)
+     (let* ((src (xa-air-h2l-st-src st))
+            (brt (xa-air-h2l-ensure-type-trap-blk "int" src st))
+            (itblk (car brt))
+            (sxv (xa-air-h2l-fresh-val (cdr brt)))
+            (ovv (xa-air-h2l-fresh-val (cdr sxv)))
+            (s1 (xa-air-h2l-emit (list (list (car sxv) "i64") (list (car ovv) "b1"))
+                  "l.mul.ovf" (list (list 'var (car er)) (list 'imm-i 8)) nil (cdr ovv)))
+            (bro (xa-air-h2l-fresh-blk s1))
+            (s2 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ovv) itblk nil (car bro) nil src) (cdr bro)))
+            (s3 (xa-air-h2l-finish-local-trap-blk "int" itblk src s2))
+            (s4 (xa-air-h2l-open-blk (car bro) nil nil s3))
+            (s5 (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car sxv))) (list (list "tag0" t)) s4)))
+       (xa-air-h2l-st-set-kinds s5 (xa-sb-put dst "fix" (xa-air-h2l-st-kmap s5)) (xa-air-h2l-st-dkmap s5))))
     (t
      (let* ((xr (xa-air-h2l-emit-fresh "i64" (if (eq ek 'u8) "l.zext" "l.sext")
                   (list (list 'imm-type "i64") (list 'var (car er))) st))
@@ -308,10 +324,12 @@
          (er (xa-air-h2l-tvec-load-raw ek x-op ui-op const-k st3)))
     (xa-air-h2l-tvec-ref-finish ek rtn x-op i-op er sblk jblk src dst facts attrs (cdr er))))
 
-;; Unbox/validate lane value `x` for packed setter of kind `ek` and emit `l.storex`.
+;; Unbox/validate lane value `x` for packed setter of kind `ek` and emit `l.storex`. For 8-byte lanes (`f64`/`i64`),
+;; `i-var` holds the tagged fixnum bits (byte offset, scale 1) matching `xa-air-h2l-tvec-load-raw`.
 (def- xa-air-h2l-emit-packed-set-store (ek v i-var x known-x fail src st)
-  (let ((ty (xa-air-h2l-tvec-ety ek))
-        (sc (xa-air-h2l-tvec-scale ek)))
+  (let* ((ty (xa-air-h2l-tvec-ety ek))
+         (sc0 (xa-air-h2l-tvec-scale ek))
+         (sc (if (fx= sc0 8) 1 sc0)))
     (if (xa-air-h2l-tvec-float-p ek)
       (let* ((fr (xa-air-h2l-unbox-f64-chk x known-x fail src st))
              (lane (if (eq ek 'f32)
@@ -346,12 +364,14 @@
 ;; Checks sandbox != 2, subtag (skipped if `known-v`), in-place ownership via `rt_w1d_vec_writable` (the nursery or
 ;; current arena, or old space outside arenas: the exact test the FBIP routines apply, so large vectors stay inline;
 ;; expanded inline on x86-64, zero privileged TC slot reads in user AIR!), non-negative in-bounds fixnum index, and raw
-;; lane value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). Cold slow path
-;; re-boxes elided f64 if needed and delegates to the full FBIP routine for frozen/sandboxed/negative-index/
-;; fixnum-to-f64/error cases.
+;; lane value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). For 8-byte lanes (`i64`/`f64`),
+;; checks the tagged fixnum bits directly against `len << 3` and stores with scale 1, sharing the exact bounds expression
+;; and byte offset with `i64-vec-ref`/`f64-vec-ref`. Cold slow path re-boxes elided f64 if needed and delegates to the
+;; full FBIP routine for frozen/sandboxed/negative-index/fixnum-to-f64/error cases.
 (def xa-air-h2l-emit-packed-set (ek args known-v known-i known-x dst st)
   (let* ((v (nth 1 args)) (idx (nth 2 args)) (x (nth 3 args))
          (uv-x (if (xa-air-h2l-tvec-float-p ek) (xa-air-h2l-lookup-unboxed-f64 x st) nil))
+         (bits-p (xa-air-h2l-tvec-bits-idx-p ek))
          (src (xa-air-h2l-st-src st))
          (slow (xa-air-h2l-fresh-blk st))
          (fail (car slow))
@@ -366,8 +386,9 @@
          (s3 (xa-air-h2l-guard "l.ne" (list (list 'var (car owner)) (list 'imm-i 0)) fail src (cdr owner)))
          (s4 (if known-i s3 (xa-air-h2l-emit-fix-guard idx fail src s3)))
          (iw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx) s4))
-         (i (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car iw)) (list 'imm-i 3)) (cdr iw)))
-         (lenr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v (list 'imm-i 3)) (cdr i)))
+         (i (if bits-p iw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car iw)) (list 'imm-i 3)) (cdr iw))))
+         (lenr0 (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v (list 'imm-i 3)) (cdr i)))
+         (lenr (if bits-p (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car lenr0)) (list 'imm-i 3)) (cdr lenr0)) lenr0))
          (s5 (xa-air-h2l-guard "l.ult" (list (list 'var (car i)) (list 'var (car lenr))) fail src (cdr lenr)))
          (s7 (xa-air-h2l-emit-packed-set-store ek v (car i) x (or known-x (not (null uv-x))) fail src s5))
          (s8 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (xa-air-v-op-arg1 v)) src) s7))
