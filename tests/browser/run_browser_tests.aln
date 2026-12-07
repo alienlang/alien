@@ -11,6 +11,7 @@
 ;;;   9. Live `--acr` loopback HTTP/2 (`acr_h2`) + Site-Partitioned Connection Pool (`acr_http_pool`) E2E (`examples/alien_browser/h2_pool_demo.aln`)
 ;;;  10. 10-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
 ;;;  11. Responsive Light/Dark Browser SVG parity (`bench/browser/gen_browser_svgs.aln --check`) + AlienOS Tier-1 `app-browser` E2E (`examples/alien_browser/os_shell_browser_demo.aln`)
+;;;  12. Cascade, CSS URL, compositor, session-history, JS-number and decode-budget regression guards (`tests/browser/test_browser_regress.aln`)
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
 
 (import exp.sh :as sh)
@@ -83,9 +84,12 @@
                 (cat "./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check && "
                      "./build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin "
                      tmp "/ab_os && " tmp "/ab_os --call main")))
-         (fails (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 f10))))))))))))
+         (f11 (run-cmd "12. Cascade, CSS URL, compositor, session-history, JS-number and decode-budget regression guards"
+                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
+                     tmp "/treg --call main")))
+         (fails (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 f11)))))))))))))
     (if (= fails 0)
-      (progn (print "[OK] ALL 11 ALIENBROWSER GATES PASSED (0 failures)\n") 0)
+      (progn (print "[OK] ALL 12 ALIENBROWSER GATES PASSED (0 failures)\n") 0)
       (error (cat "FAIL: ALIENBROWSER GATES: " (str fails) " failure(s)")))))
 
 (main)
