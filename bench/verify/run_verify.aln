@@ -3528,7 +3528,27 @@
                "  (def- poly1305-freeze-limb "))
     (vec "Poly1305Proofs" 'proof "bench/verify/crypto/Poly1305Proofs.lean" nil nil)
     (vec "ChaChaGhashExtracted" 'extracted "bench/verify/crypto/ChaChaGhashExtracted.lean"
-         "lib/exp/crypto.aln,lib/exp/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))))
+         "lib/exp/crypto.aln,lib/exp/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
+    (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/exp/crypto_mldsa_ntt.aln"
+         (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
+              "make-hint,use-hint,norm-step,reject-combine")
+         (list "  (def mldsa-q " "  (def sign-mask " "  (def eq-mask " "  (def select-mask " "  (def- signed32 "
+               "  (def montgomery-reduce " "  (def reduce32 " "  (def caddq " "  (def freeze " "  (struct Parts "
+               "  (def- power-high " "  (def- power-low " "  (def power2-round " "  (def- raw-high " "  (def- high-modulus "
+               "  (def high-bits " "  (def low-bits " "  (def decompose " "  (def make-hint " "  (def use-hint "
+               "  (def- norm-step " "  (def- reject-combine "))
+    (vec "P256Extracted" 'extracted "bench/verify/crypto/P256Extracted.lean" "lib/exp/crypto_p256.aln"
+         (cat "p256-fe-add,p256-fe-sub,p256-fe-neg,p256-fe-mul,p256-fe-sqr,p256-fe-cond-sel,p256-scalar-add-n,"
+              "p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-from-mont,fe-to-mont,fe-lt-p,ct-eq-mask,ct-zero-mask,"
+              "sn-neg,sn-r2,sn-reduce")
+         (list "  (def- m52 " "  (def- borrow52 " "  (def- ct-sel " "  (def- ct-eq-mask " "  (def- ct-zero-mask "
+               "  (def- limbs-lt-bit " "  (defmacro fe-let* " "  (defmacro p256-mont26 " "  (defmacro split26 "
+               "  (def- fe-sub-p-if-ge " "  (def- fe-wide " "  (def- fe-add " "  (def- fe-addl " "  (def- fe-sub "
+               "  (def- fe-mulk " "  (def- fe-neg " "  (def- fe-mul " "  (def- fe-sqr " "  (def- fe-csel " "  (def- fe-one "
+               "  (def- fe-r2 " "  (def- fe-canon " "  (def- fe-from-mont " "  (def- fe-lt-p " "  (def- fe-to-mont "
+               "  (def- sn-sub-n-if-ge " "  (def- sn-neg " "  (def- sn-add " "  (def- sn-mul " "  (def- sn-r2 "
+               "  (def- sn-reduce " "  (def p256-fe-add " "  (def p256-fe-sub " "  (def p256-fe-neg " "  (def p256-fe-mul "
+               "  (def p256-fe-sqr " "  (def p256-fe-cond-sel " "  (def p256-scalar-add-n " "  (def p256-scalar-mul-n "))))
 
 ;; alien-lean roots of ChaChaGhashExtracted: the ChaCha20 quarter round and the GHASH carry-less multiply,
 ;; GCM reduction and byte-swap helpers.

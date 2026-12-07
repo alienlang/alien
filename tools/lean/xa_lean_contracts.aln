@@ -1371,7 +1371,9 @@
                              (xal-has-data-param-p pkinds))))
             (if (not rec-ok)
               (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
-              (let* ((allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
+              ;; A scalar-only i64 function retains its aIn61 parameter guards even when it returns a struct.
+              ;; Keep the conservative policy for structured extractors that also read fields of input values.
+              (let* ((allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct) (not (xal-mv-all-i64-p ptypes))))
                      (vfacts (xal-vlen-param-facts params ptypes nil))
                      (rfacts (xal-t18-rec-param-facts params ptypes (xal-tenv-rmap tenv1) nil))
                      (param-vlens (xal-param-vlens-list ptypes nil))
