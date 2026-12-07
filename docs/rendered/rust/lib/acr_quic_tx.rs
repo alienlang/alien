@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 7 structs | 9 effectful]
+// [Alien pure view (rust) | 55 fns, 8 structs | 9 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -19,7 +19,7 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic_tx {
-    // export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+    // export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
     use acr_net as net;
 
@@ -640,14 +640,20 @@ pub mod acr_quic_tx {
         qc::protect_short_cipher(cipher, phase, dcid, pn, la, pl, key, iv, hp)
     }
 
-    /// Fold newly acknowledged packets out of SentTree and through CUBIC in one pass without copying QConn.
-    pub fn ack_fold<F>(sent: w::Senttree<F>, cc: w::Qcong, ps: Vec<w::Qsent<F>>, now: i64) -> (w::Senttree<F>, w::Qcong) {
+    /// Fold newly acknowledged packets ps (in order) through CUBIC.
+    // local
+    fn ack_cc_fold<F>(cc: w::Qcong, ps: Vec<w::Qsent<F>>, now: i64) -> w::Qcong {
         if ps.is_none() {
-            cons(sent, cc)
+            cc
         } else {
-            let p = head(ps);
-            ack_fold(w::sn_del(sent, w::qsent_pn(p)), qcc::cubic_on_ack(cc, p, now), tail(ps), now)
+            ack_cc_fold(qcc::cubic_on_ack(cc, head(ps), now), tail(ps), now)
         }
+    }
+
+    /// Retire the packets ps that the ACK ranges rs cover from SentTree (one O(log n) range cut per ACK range,
+    /// not one delete per packet) and fold them through CUBIC, without copying QConn.
+    pub fn ack_fold<F>(sent: w::Senttree<F>, cc: w::Qcong, ps: Vec<w::Qsent<F>>, rs: Vec<(i64, i64)>, now: i64) -> (w::Senttree<F>, w::Qcong) {
+        cons(w::sn_del_acked(sent, rs), ack_cc_fold(cc, ps, now))
     }
 
     /// True when both receive and transmit directions of stream st are finished so it can be garbage collected.
@@ -658,14 +664,7 @@ pub mod acr_quic_tx {
             ))) {
             al_or(
                 (if al_truthy(&(uni)) { (!al_truthy(&(local))) } else { None }),
-                || al_or(
-                    w::qstream_tx_reset(st),
-                    || if al_truthy(&(w::qstream_tx_fin_sent(st))) {
-                        (w::qstream_tx_pos(st) >= w::qstream_tx_buf(st).len())
-                    } else {
-                        None
-                    }
-                )
+                || al_or(w::qstream_tx_reset(st), || w::stream_tx_done(st))
             )
         } else {
             None
@@ -720,16 +719,117 @@ pub mod acr_quic_tx {
         }
     }
 
-    /// Append outbound data (and FIN) onto stream st, compacting only if a partial tx-pos prefix exists.
+    /// Stream st with its whole send side replaced in one record copy: head chunk, read position in it, forward
+    /// (q) and reversed (rq) tail chunks, unsent byte total, next send offset, FIN requested and FIN sent.
+    // local
+    fn with_tx(st: w::Qstream, head_2: String, pos: i64, q: Vec<String>, rq: Vec<String>, unsent: i64, off: i64, fin: bool, fin_sent: bool) -> w::Qstream {
+        w::make_qstream(
+            w::qstream_id(st),
+            head_2,
+            pos,
+            q,
+            rq,
+            unsent,
+            off,
+            fin,
+            fin_sent,
+            w::qstream_tx_max(st),
+            w::qstream_tx_reset(st),
+            w::qstream_rx_chunks(st),
+            w::qstream_rx_off(st),
+            w::qstream_rx_ready(st),
+            w::qstream_rx_ready_len(st),
+            w::qstream_rx_fin(st),
+            w::qstream_rx_high(st),
+            w::qstream_rx_max(st),
+            w::qstream_rx_read(st),
+            w::qstream_rx_reset(st),
+            w::qstream_fin_delivered(st)
+        )
+    }
+
+    /// Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
+    /// one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
     pub fn stream_append_tx(st: w::Qstream, data: String, fin: bool) -> w::Qstream {
-        let buf = w::qstream_tx_buf(st);
-        let pos = w::qstream_tx_pos(st);
-        let nbuf = if (pos == 0) {
-            (if (buf.len() == 0) { data } else { concat(buf, data) })
+        let n = data.len();
+        let u = w::qstream_tx_unsent(st);
+        if (n == 0) {
+            w::qstream_with_tx_fin(st, fin)
+        } else if (u == 0) {
+            with_tx(st, data, 0, None, None, n, w::qstream_tx_off(st), fin, w::qstream_tx_fin_sent(st))
         } else {
-            concat((&buf[pos..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), data)
-        };
-        w::qstream_with_tx_fin(w::qstream_with_tx_pos(w::qstream_with_tx_buf(st, nbuf), 0), fin)
+            with_tx(st, w::qstream_tx_head(st), w::qstream_tx_pos(st), w::qstream_tx_q(st), cons(data, w::qstream_tx_rq(st)), al_wrap((u + n)), w::qstream_tx_off(st), fin, w::qstream_tx_fin_sent(st))
+        }
+    }
+
+    /// Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
+    pub fn stream_reset_tx(st: w::Qstream) -> w::Qstream {
+        w::qstream_with_tx_reset(
+            with_tx(st, "", 0, None, None, 0, w::qstream_tx_off(st), w::qstream_tx_fin(st), w::qstream_tx_fin_sent(st)),
+            true
+        )
+    }
+
+    /// Bytes taken off the front of a send queue and the queue (head, pos, q, rq) left behind.
+    pub struct TxTake {
+        pub data: String,
+        pub head: String,
+        pub pos: i64,
+        pub q: Vec<String>,
+        pub rq: Vec<String>,
+    }
+
+    pub fn make_txtake(data: String, head: String, pos: i64, q: Vec<String>, rq: Vec<String>) -> TxTake {
+        TxTake { data, head, pos, q, rq }
+    }
+
+    /// One frame payload from the reversed pieces ps (zero-copy when a single piece).
+    // local
+    fn txq_join(ps: Vec<String>) -> String {
+        if tail(ps).is_none() {
+            head(ps)
+        } else {
+            bytes_concat(reverse(ps))
+        }
+    }
+
+    /// Take n > 0 bytes from position pos of head onwards, continuing into q and then into the reversed tail rq
+    /// (reversed once per refill, so amortized O(1) per chunk); pieces holds earlier parts, newest first. A whole
+    /// unread head chunk is passed through without a copy; an emptied queue leaves head "" and pos 0.
+    // local
+    fn txq_take(head_2: String, pos: i64, q: Vec<String>, rq: Vec<String>, n: i64, pieces: Vec<String>) -> TxTake {
+        let hl = head_2.len();
+        let r = al_wrap((hl - pos));
+        if (n < r) {
+            make_txtake(
+                txq_join(cons(
+                    (&head_2[pos..al_wrap((pos + n))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    pieces
+                )),
+                head_2,
+                al_wrap((pos + n)),
+                q,
+                rq
+            )
+        } else {
+            let ps = cons(
+                if (pos == 0) {
+                    head_2
+                } else {
+                    (&head_2[pos..hl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                },
+                pieces
+            );
+            let fq = (if q.is_none() { reverse(rq) } else { q });
+            let frq = (if q.is_none() { None } else { rq });
+            if fq.is_none() {
+                make_txtake(txq_join(ps), "", 0, None, None)
+            } else if (n == r) {
+                make_txtake(txq_join(ps), head(fq), 0, tail(fq), frq)
+            } else {
+                txq_take(head(fq), 0, tail(fq), frq, al_wrap((n - r)), ps)
+            }
+        }
     }
 
     /// Result of carving one STREAM frame payload out of a stream within room and flow credit.
@@ -748,12 +848,10 @@ pub mod acr_quic_tx {
         FillStep { ok, st, fl, off, data, fin, used, more }
     }
 
-    /// Carve one STREAM frame out of st within room bytes and flow credit.
+    /// Carve one STREAM frame out of st within room bytes and stream/connection flow credit, coalescing across
+    /// queued chunk boundaries; FIN rides on the frame that drains the queue (or alone once it is empty).
     pub fn fill_one_stream(st: w::Qstream, fl: w::Qflow, sid: i64, room: i64) -> FillStep {
-        let buf = w::qstream_tx_buf(st);
-        let pos = w::qstream_tx_pos(st);
-        let blen = buf.len();
-        let rem = al_wrap((blen - pos));
+        let rem = w::qstream_tx_unsent(st);
         let off = w::qstream_tx_off(st);
         let hdr = al_wrap((3 + al_wrap((w::vlq_len(sid) + (if (off > 0) { w::vlq_len(off) } else { 0 })))));
         let credit = w::imin(
@@ -769,27 +867,16 @@ pub mod acr_quic_tx {
         if (al_truthy(&(w::qstream_tx_reset(st))) || ((n == 0) && (!al_truthy(&(fin_now))))) {
             make_fillstep(None, st, fl, off, "", None, 0, None)
         } else {
-            let npos = al_wrap((pos + n));
-            let st1 = if (npos == blen) {
-                w::qstream_with_tx_pos(w::qstream_with_tx_buf(st, ""), 0)
+            let tk = if (n > 0) {
+                txq_take(w::qstream_tx_head(st), w::qstream_tx_pos(st), w::qstream_tx_q(st), w::qstream_tx_rq(st), n, None)
             } else {
-                w::qstream_with_tx_pos(st, npos)
+                make_txtake("", "", 0, None, None)
             };
-            let st2 = w::qstream_with_tx_fin_sent(
-                w::qstream_with_tx_off(st1, al_wrap((off + n))),
-                al_or(w::qstream_tx_fin_sent(st), || fin_now)
-            );
-            let fl2 = w::qflow_with_tx_data(fl, al_wrap((w::qflow_tx_data(fl) + n)));
-            make_fillstep(
-                true,
-                st2,
-                fl2,
-                off,
-                (&buf[pos..npos] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                fin_now,
-                al_wrap((hdr + n)),
-                w::stream_sendable(st2)
-            )
+            let d = txtake_data(tk);
+            let m = d.len();
+            let st2 = with_tx(st, txtake_head(tk), txtake_pos(tk), txtake_q(tk), txtake_rq(tk), al_wrap((rem - m)), al_wrap((off + m)), w::qstream_tx_fin(st), al_or(w::qstream_tx_fin_sent(st), || fin_now));
+            let fl2 = w::qflow_with_tx_data(fl, al_wrap((w::qflow_tx_data(fl) + m)));
+            make_fillstep(true, st2, fl2, off, d, fin_now, al_wrap((hdr + m)), w::stream_sendable(st2))
         }
     }
 

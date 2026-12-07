@@ -1580,7 +1580,7 @@ function acr_quic__onAck(c, i, rs, now) {
       if ((acked === null)) {
         return c;
       } else {
-        const af = qtx.ackFold(sent, acr_quic__qconnCc(c), acked, now);
+        const af = qtx.ackFold(sent, acr_quic__qconnCc(c), acked, rs, now);
         const lp = snGet(sent, largest);
         const cc1 = ((lp === null) ? tail(af) : qcc.cubicRttUpdate(tail(af), al_wrap((now - qsentTime(lp)))));
         const sp2 = acr_quic__qspaceWithLargestAcked(
@@ -1811,7 +1811,7 @@ function acr_quic__resetLocal(c, sid, code) {
       (al_truthy(uniSid(sid)) && (!(al_truthy(acr_quic__localSid(c, sid))))))) {
       return c;
     } else {
-      return acr_quic__maybeGc(acr_quic__queueFrame(acr_quic__putStream(c, qstreamWithTxPos(qstreamWithTxBuf(qstreamWithTxReset(st, true), ""), 0n)), 2n, AcrQuic__FResetStream(sid, code, qstreamTxOff(st))), sid);
+      return acr_quic__maybeGc(acr_quic__queueFrame(acr_quic__putStream(c, qtx.streamResetTx(st)), 2n, AcrQuic__FResetStream(sid, code, qstreamTxOff(st))), sid);
     }
   }
 }
@@ -1831,7 +1831,7 @@ function acr_quic__abortStream(c, sid, code) {
         ? c
         : acr_quic__queueFrame(acr_quic__putStream(c, qstreamWithRxReset(st, -2n)), 2n, AcrQuic__FStopSending(sid, code))
     );
-    if ((al_truthy(qstreamTxFinSent(st)) && (qstreamTxPos(st) >= al_len(qstreamTxBuf(st))))) {
+    if (al_truthy(streamTxDone(st))) {
       return c1;
     } else {
       return acr_quic__resetLocal(c1, sid, code);
@@ -2529,7 +2529,7 @@ function acr_quic__quicDebugAbort(cfg, sent, abort, n) {
   const c0 = acr_quic__putStream(acr_quic__qconnWithState(acr_quic__debugConn(true, "", 0n, cfg, sha256("acr_quic debug")), 1n), (
     al_truthy(sent)
       ? qstreamWithTxFinSent(qstreamWithTxOff(st, 3n), true)
-      : qstreamWithTxBuf(st, "GET")
+      : qtx.streamAppendTx(st, "GET", true)
   ));
   const c1 = (
     al_truthy(abort)

@@ -1,6 +1,7 @@
-;;; lib/acr_quic_tx.aln -- UDP GSO coalesced transmit and RFC 9001 Section 6 1-RTT Key Update helpers
+;;; lib/acr_quic_tx.aln -- UDP GSO coalesced transmit, RFC 9001 Section 6 1-RTT Key Update and stream send helpers
 ;;; Internal sub-module for lib/acr_quic.aln: keeps UDP_SEGMENT GSO batching with automatic sendmmsg
-;;; fallback and RFC 9001 Section 6 key phase transitions cleanly modularized and strictly typed.
+;;; fallback, RFC 9001 Section 6 key phase transitions and the O(1) chunked stream send queue (appends cons a
+;;; chunk, STREAM frames slice the head chunk) cleanly modularized and strictly typed.
 
 (module acr_quic_tx
   (export
@@ -20,7 +21,7 @@
     stream-part-check mig-build-probe
     ack-fold stream-gc-ready
     RxPull rxpull-data rxpull-rest rxpull-rest-len rxpull-fin
-    pull-rx-chunks stream-append-tx FillStep fillstep-ok fillstep-st fillstep-fl fillstep-off fillstep-data
+    pull-rx-chunks stream-append-tx stream-reset-tx FillStep fillstep-ok fillstep-st fillstep-fl fillstep-off fillstep-data
     fillstep-fin fillstep-used fillstep-more fill-one-stream split-send-chunks pto-deadline-val
     chunk-dgrams recv-dgram-batch stop-reader-generic close-after-reader-generic
     kill-all-generic close-all-generic
@@ -370,17 +371,20 @@
     (let ((pl (if pad1200 (w/pad-short-1200 raw (len dcid) pn la) raw)))
       (qc/protect-short-cipher cipher phase dcid pn la pl key iv hp)))
 
-  ;; Fold newly acknowledged packets out of SentTree and through CUBIC in one pass without copying QConn.
-  (def (ack-fold f) ((sent (w/SentTree f)) (cc w/QCong) (ps (list (w/QSent f))) (now i64)) -> (pair (w/SentTree f) w/QCong)
-    (if (null ps) (cons sent cc)
-      (let ((p (car ps)))
-        (ack-fold (w/sn-del sent (w/qsent-pn p)) (qcc/cubic-on-ack cc p now) (cdr ps) now))))
+  ;; Fold newly acknowledged packets ps (in order) through CUBIC.
+  (def- (ack-cc-fold f) ((cc w/QCong) (ps (list (w/QSent f))) (now i64)) -> w/QCong
+    (if (null ps) cc (ack-cc-fold (qcc/cubic-on-ack cc (car ps) now) (cdr ps) now)))
+
+  ;; Retire the packets ps that the ACK ranges rs cover from SentTree (one O(log n) range cut per ACK range,
+  ;; not one delete per packet) and fold them through CUBIC, without copying QConn.
+  (def (ack-fold f) ((sent (w/SentTree f)) (cc w/QCong) (ps (list (w/QSent f))) (rs (list (pair i64 i64))) (now i64))
+    -> (pair (w/SentTree f) w/QCong)
+    (cons (w/sn-del-acked sent rs) (ack-cc-fold cc ps now)))
 
   ;; True when both receive and transmit directions of stream st are finished so it can be garbage collected.
   (def stream-gc-ready ((st w/QStream) (local bool) (uni bool)) -> bool
     (and (or (and uni local) (w/qstream-fin-delivered st) (fx>= (w/qstream-rx-reset st) 0))
-         (or (and uni (not local)) (w/qstream-tx-reset st)
-             (and (w/qstream-tx-fin-sent st) (fx>= (w/qstream-tx-pos st) (len (w/qstream-tx-buf st)))))))
+         (or (and uni (not local)) (w/qstream-tx-reset st) (w/stream-tx-done st))))
 
   ;; Result of pulling up to max-bytes of ready stream chunks (fitting within the 4 KiB actor message slab).
   (struct RxPull (data str) (rest (list str)) (rest-len i64) (fin bool))
@@ -405,23 +409,66 @@
              (data (if (null (cdr taken)) (car taken) (bytes-concat taken))))
         (make-rxpull data (reverse rem) (fx- rlen (len data)) (and fin-all (null rem))))))
 
-  ;; Append outbound data (and FIN) onto stream st, compacting only if a partial tx-pos prefix exists.
+  ;; ==========================================================================
+  ;; 5. O(1) chunked stream send queue
+  ;; ==========================================================================
+
+  ;; Stream st with its whole send side replaced in one record copy: head chunk, read position in it, forward
+  ;; (q) and reversed (rq) tail chunks, unsent byte total, next send offset, FIN requested and FIN sent.
+  (def- with-tx ((st w/QStream) (head str) (pos i64) (q (list str)) (rq (list str)) (unsent i64) (off i64)
+                 (fin bool) (fin-sent bool)) -> w/QStream
+    (w/make-qstream (w/qstream-id st) head pos q rq unsent off fin fin-sent (w/qstream-tx-max st) (w/qstream-tx-reset st)
+      (w/qstream-rx-chunks st) (w/qstream-rx-off st) (w/qstream-rx-ready st) (w/qstream-rx-ready-len st)
+      (w/qstream-rx-fin st) (w/qstream-rx-high st) (w/qstream-rx-max st) (w/qstream-rx-read st)
+      (w/qstream-rx-reset st) (w/qstream-fin-delivered st)))
+
+  ;; Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
+  ;; one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
   (def stream-append-tx ((st w/QStream) (data str) (fin bool)) -> w/QStream
-    (let* ((buf (w/qstream-tx-buf st))
-           (pos (w/qstream-tx-pos st))
-           (nbuf (if (fx= pos 0) (if (fx= (len buf) 0) data (cat buf data)) (cat (sub buf pos (len buf)) data))))
-      (w/qstream-with-tx-fin (w/qstream-with-tx-pos (w/qstream-with-tx-buf st nbuf) 0) fin)))
+    (let ((n (len data))
+          (u (w/qstream-tx-unsent st)))
+      (cond
+        ((fx= n 0) (w/qstream-with-tx-fin st fin))
+        ((fx= u 0) (with-tx st data 0 nil nil n (w/qstream-tx-off st) fin (w/qstream-tx-fin-sent st)))
+        (t (with-tx st (w/qstream-tx-head st) (w/qstream-tx-pos st) (w/qstream-tx-q st) (cons data (w/qstream-tx-rq st))
+             (fx+ u n) (w/qstream-tx-off st) fin (w/qstream-tx-fin-sent st))))))
+
+  ;; Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
+  (def stream-reset-tx ((st w/QStream)) -> w/QStream
+    (w/qstream-with-tx-reset
+      (with-tx st "" 0 nil nil 0 (w/qstream-tx-off st) (w/qstream-tx-fin st) (w/qstream-tx-fin-sent st)) t))
+
+  ;; Bytes taken off the front of a send queue and the queue (head, pos, q, rq) left behind.
+  (struct TxTake (data str) (head str) (pos i64) (q (list str)) (rq (list str)))
+
+  ;; One frame payload from the reversed pieces ps (zero-copy when a single piece).
+  (def- txq-join ((ps (list str))) -> str
+    (if (null (cdr ps)) (car ps) (bytes-concat (reverse ps))))
+
+  ;; Take n > 0 bytes from position pos of head onwards, continuing into q and then into the reversed tail rq
+  ;; (reversed once per refill, so amortized O(1) per chunk); pieces holds earlier parts, newest first. A whole
+  ;; unread head chunk is passed through without a copy; an emptied queue leaves head "" and pos 0.
+  (def- txq-take ((head str) (pos i64) (q (list str)) (rq (list str)) (n i64) (pieces (list str))) -> TxTake
+    (let* ((hl (len head))
+           (r (fx- hl pos)))
+      (if (fx< n r)
+        (make-txtake (txq-join (cons (sub head pos (fx+ pos n)) pieces)) head (fx+ pos n) q rq)
+        (let* ((ps (cons (if (fx= pos 0) head (sub head pos hl)) pieces))
+               (fq (if (null q) (reverse rq) q))
+               (frq (if (null q) nil rq)))
+          (cond
+            ((null fq) (make-txtake (txq-join ps) "" 0 nil nil))
+            ((fx= n r) (make-txtake (txq-join ps) (car fq) 0 (cdr fq) frq))
+            (t (txq-take (car fq) 0 (cdr fq) frq (fx- n r) ps)))))))
 
   ;; Result of carving one STREAM frame payload out of a stream within room and flow credit.
   (struct FillStep
     (ok bool) (st w/QStream) (fl w/QFlow) (off i64) (data str) (fin bool) (used i64) (more bool))
 
-  ;; Carve one STREAM frame out of st within room bytes and flow credit.
+  ;; Carve one STREAM frame out of st within room bytes and stream/connection flow credit, coalescing across
+  ;; queued chunk boundaries; FIN rides on the frame that drains the queue (or alone once it is empty).
   (def fill-one-stream ((st w/QStream) (fl w/QFlow) (sid i64) (room i64)) -> FillStep
-    (let* ((buf (w/qstream-tx-buf st))
-           (pos (w/qstream-tx-pos st))
-           (blen (len buf))
-           (rem (fx- blen pos))
+    (let* ((rem (w/qstream-tx-unsent st))
            (off (w/qstream-tx-off st))
            (hdr (fx+ 3 (fx+ (w/vlq-len sid) (if (fx> off 0) (w/vlq-len off) 0))))
            (credit (w/imin (fx- (w/qstream-tx-max st) off) (fx- (w/qflow-peer-max-data fl) (w/qflow-tx-data fl))))
@@ -429,11 +476,18 @@
            (fin-now (and (w/qstream-tx-fin st) (not (w/qstream-tx-fin-sent st)) (fx= n rem))))
       (if (or (w/qstream-tx-reset st) (and (fx= n 0) (not fin-now)))
         (make-fillstep nil st fl off "" nil 0 nil)
-        (let* ((npos (fx+ pos n))
-               (st1 (if (fx= npos blen) (w/qstream-with-tx-pos (w/qstream-with-tx-buf st "") 0) (w/qstream-with-tx-pos st npos)))
-               (st2 (w/qstream-with-tx-fin-sent (w/qstream-with-tx-off st1 (fx+ off n)) (or (w/qstream-tx-fin-sent st) fin-now)))
-               (fl2 (w/qflow-with-tx-data fl (fx+ (w/qflow-tx-data fl) n))))
-          (make-fillstep t st2 fl2 off (sub buf pos npos) fin-now (fx+ hdr n) (w/stream-sendable st2))))))
+        (let* ((tk (if (fx> n 0) (txq-take (w/qstream-tx-head st) (w/qstream-tx-pos st) (w/qstream-tx-q st) (w/qstream-tx-rq st) n nil)
+                     (make-txtake "" "" 0 nil nil)))
+               (d (txtake-data tk))
+               (m (len d))
+               (st2 (with-tx st (txtake-head tk) (txtake-pos tk) (txtake-q tk) (txtake-rq tk) (fx- rem m) (fx+ off m)
+                      (w/qstream-tx-fin st) (or (w/qstream-tx-fin-sent st) fin-now)))
+               (fl2 (w/qflow-with-tx-data fl (fx+ (w/qflow-tx-data fl) m))))
+          (make-fillstep t st2 fl2 off d fin-now (fx+ hdr m) (w/stream-sendable st2))))))
+
+  ;; ==========================================================================
+  ;; 6. Send-path, timer, socket and actor helpers
+  ;; ==========================================================================
 
   ;; Split a payload string into <= chunk-sz pieces so cross-actor stream sends hit the 4 KiB slab cache.
   (def- split-chunks-loop ((s str) (pos i64) (n i64) (csz i64) (acc (list str))) -> (list str)

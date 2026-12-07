@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 50 fns, 7 structs | 9 effectful]
+% [Alien pure view (erlang) | 55 fns, 8 structs | 9 effectful]
 -module(acr_quic_tx).
--export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_unprotect_1rtt/9, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/4, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7]).
+-export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_unprotect_1rtt/9, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/5, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, stream_reset_tx/1, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7]).
 
 %% Per-connection UDP GSO/GRO runtime state and transmit telemetry.
 -record(qgso, {ok, gro, bursts, pkts}).
@@ -19,6 +19,9 @@
 
 %% Result of pulling up to max-bytes of ready stream chunks (fitting within the 4 KiB actor message slab).
 -record(rxpull, {data, rest, rest_len, fin}).
+
+%% Bytes taken off the front of a send queue and the queue (head, pos, q, rq) left behind.
+-record(txtake, {data, head, pos, q, rq}).
 
 %% Result of carving one STREAM frame payload out of a stream within room and flow credit.
 -record(fillstep, {ok, st, fl, off, data, fin, used, more}).
@@ -736,20 +739,20 @@ mig_build_probe(Cipher, Phase, Dcid, Pn, La, Raw, Key, Iv, Hp, Pad1200) ->
     end,
     acr_quic_crypto:protect_short_cipher(Cipher, Phase, Dcid, Pn, La, Pl, Key, Iv, Hp).
 
-%% Fold newly acknowledged packets out of SentTree and through CUBIC in one pass without copying QConn.
-% -spec ack_fold(acr_quic_wire:senttree(F), acr_quic_wire:qcong(), list(acr_quic_wire:qsent(F)), integer()) -> {acr_quic_wire:senttree(F), acr_quic_wire:qcong()}.
-ack_fold(Sent, Cc, Ps, Now) ->
+%% Fold newly acknowledged packets ps (in order) through CUBIC.
+% local
+% -spec ack_cc_fold(acr_quic_wire:qcong(), list(acr_quic_wire:qsent(F)), integer()) -> acr_quic_wire:qcong().
+ack_cc_fold(Cc, Ps, Now) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> al_cons(Sent, Cc);
-        false ->
-            P = al_car(Ps),
-            ack_fold(
-                acr_quic_wire:sn_del(Sent, acr_quic_wire:qsent_pn(P)),
-                acr_quic_cc:cubic_on_ack(Cc, P, Now),
-                al_cdr(Ps),
-                Now
-            )
+        true -> Cc;
+        false -> ack_cc_fold(acr_quic_cc:cubic_on_ack(Cc, al_car(Ps), Now), al_cdr(Ps), Now)
     end.
+
+%% Retire the packets ps that the ACK ranges rs cover from SentTree (one O(log n) range cut per ACK range,
+%% not one delete per packet) and fold them through CUBIC, without copying QConn.
+% -spec ack_fold(acr_quic_wire:senttree(F), acr_quic_wire:qcong(), list(acr_quic_wire:qsent(F)), list({integer(), integer()}), integer()) -> {acr_quic_wire:senttree(F), acr_quic_wire:qcong()}.
+ack_fold(Sent, Cc, Ps, Rs, Now) ->
+    al_cons(acr_quic_wire:sn_del_acked(Sent, Rs), ack_cc_fold(Cc, Ps, Now)).
 
 %% True when both receive and transmit directions of stream st are finished so it can be garbage collected.
 % -spec stream_gc_ready(acr_quic_wire:qstream(), boolean(), boolean()) -> boolean().
@@ -764,11 +767,7 @@ stream_gc_ready(St, Local, Uni) ->
                     case acr_quic_wire:qstream_tx_reset(St) of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case al_truthy(acr_quic_wire:qstream_tx_fin_sent(St)) of
-                                true ->
-                                    (acr_quic_wire:qstream_tx_pos(St) >= al_len(acr_quic_wire:qstream_tx_buf(St)));
-                                false -> nil
-                            end
+                            acr_quic_wire:stream_tx_done(St)
                     end
             end;
         false -> nil
@@ -827,23 +826,147 @@ pull_rx_chunks(Rq, Rlen, FinAll, MaxB) ->
             )
     end.
 
-%% Append outbound data (and FIN) onto stream st, compacting only if a partial tx-pos prefix exists.
+%% Stream st with its whole send side replaced in one record copy: head chunk, read position in it, forward
+%% (q) and reversed (rq) tail chunks, unsent byte total, next send offset, FIN requested and FIN sent.
+% local
+% -spec with_tx(acr_quic_wire:qstream(), string(), integer(), list(string()), list(string()), integer(), integer(), boolean(), boolean()) -> acr_quic_wire:qstream().
+with_tx(St, Head, Pos, Q, Rq, Unsent, Off, Fin, FinSent) ->
+    acr_quic_wire:make_qstream(
+        acr_quic_wire:qstream_id(St),
+        Head,
+        Pos,
+        Q,
+        Rq,
+        Unsent,
+        Off,
+        Fin,
+        FinSent,
+        acr_quic_wire:qstream_tx_max(St),
+        acr_quic_wire:qstream_tx_reset(St),
+        acr_quic_wire:qstream_rx_chunks(St),
+        acr_quic_wire:qstream_rx_off(St),
+        acr_quic_wire:qstream_rx_ready(St),
+        acr_quic_wire:qstream_rx_ready_len(St),
+        acr_quic_wire:qstream_rx_fin(St),
+        acr_quic_wire:qstream_rx_high(St),
+        acr_quic_wire:qstream_rx_max(St),
+        acr_quic_wire:qstream_rx_read(St),
+        acr_quic_wire:qstream_rx_reset(St),
+        acr_quic_wire:qstream_fin_delivered(St)
+    ).
+
+%% Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
+%% one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
 % -spec stream_append_tx(acr_quic_wire:qstream(), string(), boolean()) -> acr_quic_wire:qstream().
 stream_append_tx(St, Data, Fin) ->
-    Buf = acr_quic_wire:qstream_tx_buf(St),
-    Pos = acr_quic_wire:qstream_tx_pos(St),
-    Nbuf = case (Pos =:= 0) of
-        true ->
-            case (al_len(Buf) =:= 0) of
-                true -> Data;
-                false -> (Buf ++ Data)
-            end;
-        false -> (al_sub(Buf, Pos, al_len(Buf)) ++ Data)
-    end,
-    acr_quic_wire:qstream_with_tx_fin(
-        acr_quic_wire:qstream_with_tx_pos(acr_quic_wire:qstream_with_tx_buf(St, Nbuf), 0),
-        Fin
+    N = al_len(Data),
+    U = acr_quic_wire:qstream_tx_unsent(St),
+    case (N =:= 0) of
+        true -> acr_quic_wire:qstream_with_tx_fin(St, Fin);
+        false -> case (U =:= 0) of
+            true -> with_tx(
+                St,
+                Data,
+                0,
+                nil,
+                nil,
+                N,
+                acr_quic_wire:qstream_tx_off(St),
+                Fin,
+                acr_quic_wire:qstream_tx_fin_sent(St)
+            );
+            false -> with_tx(
+                St,
+                acr_quic_wire:qstream_tx_head(St),
+                acr_quic_wire:qstream_tx_pos(St),
+                acr_quic_wire:qstream_tx_q(St),
+                al_cons(Data, acr_quic_wire:qstream_tx_rq(St)),
+                al_wrap((U + N)),
+                acr_quic_wire:qstream_tx_off(St),
+                Fin,
+                acr_quic_wire:qstream_tx_fin_sent(St)
+            )
+        end
+    end.
+
+%% Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
+% -spec stream_reset_tx(acr_quic_wire:qstream()) -> acr_quic_wire:qstream().
+stream_reset_tx(St) ->
+    acr_quic_wire:qstream_with_tx_reset(
+        with_tx(
+            St,
+            "",
+            0,
+            nil,
+            nil,
+            0,
+            acr_quic_wire:qstream_tx_off(St),
+            acr_quic_wire:qstream_tx_fin(St),
+            acr_quic_wire:qstream_tx_fin_sent(St)
+        ),
+        true
     ).
+
+make_txtake(Data, Head, Pos, Q, Rq) -> #txtake{data = Data, head = Head, pos = Pos, q = Q, rq = Rq}.
+txtake_p(X) -> is_record(X, txtake).
+txtake_data(#txtake{data = Val}) -> Val.
+txtake_with_data(Rec, Val) -> Rec#txtake{data = Val}.
+txtake_head(#txtake{head = Val}) -> Val.
+txtake_with_head(Rec, Val) -> Rec#txtake{head = Val}.
+txtake_pos(#txtake{pos = Val}) -> Val.
+txtake_with_pos(Rec, Val) -> Rec#txtake{pos = Val}.
+txtake_q(#txtake{q = Val}) -> Val.
+txtake_with_q(Rec, Val) -> Rec#txtake{q = Val}.
+txtake_rq(#txtake{rq = Val}) -> Val.
+txtake_with_rq(Rec, Val) -> Rec#txtake{rq = Val}.
+
+%% One frame payload from the reversed pieces ps (zero-copy when a single piece).
+% local
+% -spec txq_join(list(string())) -> string().
+txq_join(Ps) ->
+    case al_null(al_cdr(Ps)) of
+        true -> al_car(Ps);
+        false -> bytes_concat(lists:reverse(Ps))
+    end.
+
+%% Take n > 0 bytes from position pos of head onwards, continuing into q and then into the reversed tail rq
+%% (reversed once per refill, so amortized O(1) per chunk); pieces holds earlier parts, newest first. A whole
+%% unread head chunk is passed through without a copy; an emptied queue leaves head "" and pos 0.
+% local
+% -spec txq_take(string(), integer(), list(string()), list(string()), integer(), list(string())) -> txtake().
+txq_take(Head, Pos, Q, Rq, N, Pieces) ->
+    Hl = al_len(Head),
+    R = al_wrap((Hl - Pos)),
+    case (N < R) of
+        true ->
+            make_txtake(
+                txq_join(al_cons(al_sub(Head, Pos, al_wrap((Pos + N))), Pieces)),
+                Head,
+                al_wrap((Pos + N)),
+                Q,
+                Rq
+            );
+        false ->
+            Ps = al_cons(case (Pos =:= 0) of
+    true -> Head;
+    false -> al_sub(Head, Pos, Hl)
+end, Pieces),
+            Fq = case (Q =:= nil orelse Q =:= []) of
+                true -> lists:reverse(Rq);
+                false -> Q
+            end,
+            Frq = case (Q =:= nil orelse Q =:= []) of
+                true -> nil;
+                false -> Rq
+            end,
+            case (Fq =:= nil orelse Fq =:= []) of
+                true -> make_txtake(txq_join(Ps), "", 0, nil, nil);
+                false -> case (N =:= R) of
+                    true -> make_txtake(txq_join(Ps), al_car(Fq), 0, al_cdr(Fq), Frq);
+                    false -> txq_take(al_car(Fq), 0, al_cdr(Fq), Frq, al_wrap((N - R)), Ps)
+                end
+            end
+    end.
 
 make_fillstep(Ok, St, Fl, Off, Data, Fin, Used, More) -> #fillstep{ok = Ok, st = St, fl = Fl, off = Off, data = Data, fin = Fin, used = Used, more = More}.
 fillstep_p(X) -> is_record(X, fillstep).
@@ -864,13 +987,11 @@ fillstep_with_used(Rec, Val) -> Rec#fillstep{used = Val}.
 fillstep_more(#fillstep{more = Val}) -> Val.
 fillstep_with_more(Rec, Val) -> Rec#fillstep{more = Val}.
 
-%% Carve one STREAM frame out of st within room bytes and flow credit.
+%% Carve one STREAM frame out of st within room bytes and stream/connection flow credit, coalescing across
+%% queued chunk boundaries; FIN rides on the frame that drains the queue (or alone once it is empty).
 % -spec fill_one_stream(acr_quic_wire:qstream(), acr_quic_wire:qflow(), integer(), integer()) -> fillstep().
 fill_one_stream(St, Fl, Sid, Room) ->
-    Buf = acr_quic_wire:qstream_tx_buf(St),
-    Pos = acr_quic_wire:qstream_tx_pos(St),
-    Blen = al_len(Buf),
-    Rem = al_wrap((Blen - Pos)),
+    Rem = acr_quic_wire:qstream_tx_unsent(St),
     Off = acr_quic_wire:qstream_tx_off(St),
     Hdr = al_wrap((3 + al_wrap((acr_quic_wire:vlq_len(Sid) + case (Off > 0) of
     true -> acr_quic_wire:vlq_len(Off);
@@ -890,28 +1011,44 @@ end)))),
         ((N =:= 0) andalso (not al_truthy(FinNow)))) of
         true -> make_fillstep(nil, St, Fl, Off, "", nil, 0, nil);
         false ->
-            Npos = al_wrap((Pos + N)),
-            St1 = case (Npos =:= Blen) of
-                true -> acr_quic_wire:qstream_with_tx_pos(acr_quic_wire:qstream_with_tx_buf(St, ""), 0);
-                false -> acr_quic_wire:qstream_with_tx_pos(St, Npos)
+            Tk = case (N > 0) of
+                true ->
+                    txq_take(
+                        acr_quic_wire:qstream_tx_head(St),
+                        acr_quic_wire:qstream_tx_pos(St),
+                        acr_quic_wire:qstream_tx_q(St),
+                        acr_quic_wire:qstream_tx_rq(St),
+                        N,
+                        nil
+                    );
+                false -> make_txtake("", "", 0, nil, nil)
             end,
-            St2 = acr_quic_wire:qstream_with_tx_fin_sent(
-                acr_quic_wire:qstream_with_tx_off(St1, al_wrap((Off + N))),
+            D = txtake_data(Tk),
+            M = al_len(D),
+            St2 = with_tx(
+                St,
+                txtake_head(Tk),
+                txtake_pos(Tk),
+                txtake_q(Tk),
+                txtake_rq(Tk),
+                al_wrap((Rem - M)),
+                al_wrap((Off + M)),
+                acr_quic_wire:qstream_tx_fin(St),
                 case acr_quic_wire:qstream_tx_fin_sent(St) of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
                         FinNow
                 end
             ),
-            Fl2 = acr_quic_wire:qflow_with_tx_data(Fl, al_wrap((acr_quic_wire:qflow_tx_data(Fl) + N))),
+            Fl2 = acr_quic_wire:qflow_with_tx_data(Fl, al_wrap((acr_quic_wire:qflow_tx_data(Fl) + M))),
             make_fillstep(
                 true,
                 St2,
                 Fl2,
                 Off,
-                al_sub(Buf, Pos, Npos),
+                D,
                 FinNow,
-                al_wrap((Hdr + N)),
+                al_wrap((Hdr + M)),
                 acr_quic_wire:stream_sendable(St2)
             )
     end.

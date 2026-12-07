@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 7 structs | 9 effectful]
+# [Alien pure view (python) | 55 fns, 8 structs | 9 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -35,7 +35,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_tx
 
-# export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+# export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 import acr_net as net
 
@@ -599,27 +599,25 @@ def acr_quic_tx__mig_build_probe(cipher: int, phase: int, dcid: str, pn: int, la
     pl = (w.pad_short_1200(raw, al_len(dcid), pn, la) if al_truthy(pad1200) else raw)
     return qc.protect_short_cipher(cipher, phase, dcid, pn, la, pl, key, iv, hp)
 
-# Fold newly acknowledged packets out of SentTree and through CUBIC in one pass without copying QConn.
-def acr_quic_tx__ack_fold[F](sent: w.Senttree[F], cc: w.Qcong, ps: list[w.Qsent[F]], now: int) -> tuple[w.Senttree[F], w.Qcong]:
+# Fold newly acknowledged packets ps (in order) through CUBIC.
+# local
+def acr_quic_tx__ack_cc_fold[F](cc: w.Qcong, ps: list[w.Qsent[F]], now: int) -> w.Qcong:
     if (ps is None):
-        return cons(sent, cc)
+        return cc
     else:
-        p = head(ps)
-        return acr_quic_tx__ack_fold(w.sn_del(sent, w.qsent_pn(p)), qcc.cubic_on_ack(cc, p, now), tail(ps), now)
+        return acr_quic_tx__ack_cc_fold(qcc.cubic_on_ack(cc, head(ps), now), tail(ps), now)
+
+# Retire the packets ps that the ACK ranges rs cover from SentTree (one O(log n) range cut per ACK range,
+# not one delete per packet) and fold them through CUBIC, without copying QConn.
+def acr_quic_tx__ack_fold[F](sent: w.Senttree[F], cc: w.Qcong, ps: list[w.Qsent[F]], rs: list[tuple[int, int]], now: int) -> tuple[w.Senttree[F], w.Qcong]:
+    return cons(w.sn_del_acked(sent, rs), acr_quic_tx__ack_cc_fold(cc, ps, now))
 
 # True when both receive and transmit directions of stream st are finished so it can be garbage collected.
 def acr_quic_tx__stream_gc_ready(st: w.Qstream, local: bool, uni: bool) -> bool:
     return (
         al_or(
             (al_bool((not al_truthy(local))) if al_truthy(uni) else None),
-            lambda: al_or(
-                w.qstream_tx_reset(st),
-                lambda: (
-                    al_bool((w.qstream_tx_pos(st) >= al_len(w.qstream_tx_buf(st))))
-                    if al_truthy(w.qstream_tx_fin_sent(st))
-                    else None
-                )
-            )
+            lambda: al_or(w.qstream_tx_reset(st), lambda: w.stream_tx_done(st))
         )
         if al_truthy(al_or(
             (local if al_truthy(uni) else None),
@@ -667,16 +665,95 @@ def acr_quic_tx__pull_rx_chunks(rq: list[str], rlen: int, fin_all: bool, max_b: 
             (al_bool((rem is None)) if al_truthy(fin_all) else None)
         )
 
-# Append outbound data (and FIN) onto stream st, compacting only if a partial tx-pos prefix exists.
-def acr_quic_tx__stream_append_tx(st: w.Qstream, data: str, fin: bool) -> w.Qstream:
-    buf = w.qstream_tx_buf(st)
-    pos = w.qstream_tx_pos(st)
-    nbuf = (
-        (data if al_num_eq(al_len(buf), 0) else (buf + data))
-        if al_num_eq(pos, 0)
-        else (al_sub(buf, pos, al_len(buf)) + data)
+# Stream st with its whole send side replaced in one record copy: head chunk, read position in it, forward
+# (q) and reversed (rq) tail chunks, unsent byte total, next send offset, FIN requested and FIN sent.
+# local
+def acr_quic_tx__with_tx(st: w.Qstream, head_2: str, pos: int, q: list[str], rq: list[str], unsent: int, off: int, fin: bool, fin_sent: bool) -> w.Qstream:
+    return w.make_qstream(
+        w.qstream_id(st),
+        head_2,
+        pos,
+        q,
+        rq,
+        unsent,
+        off,
+        fin,
+        fin_sent,
+        w.qstream_tx_max(st),
+        w.qstream_tx_reset(st),
+        w.qstream_rx_chunks(st),
+        w.qstream_rx_off(st),
+        w.qstream_rx_ready(st),
+        w.qstream_rx_ready_len(st),
+        w.qstream_rx_fin(st),
+        w.qstream_rx_high(st),
+        w.qstream_rx_max(st),
+        w.qstream_rx_read(st),
+        w.qstream_rx_reset(st),
+        w.qstream_fin_delivered(st)
     )
-    return w.qstream_with_tx_fin(w.qstream_with_tx_pos(w.qstream_with_tx_buf(st, nbuf), 0), fin)
+
+# Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
+# one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
+def acr_quic_tx__stream_append_tx(st: w.Qstream, data: str, fin: bool) -> w.Qstream:
+    n = al_len(data)
+    u = w.qstream_tx_unsent(st)
+    if al_num_eq(n, 0):
+        return w.qstream_with_tx_fin(st, fin)
+    elif al_num_eq(u, 0):
+        return acr_quic_tx__with_tx(st, data, 0, None, None, n, w.qstream_tx_off(st), fin, w.qstream_tx_fin_sent(st))
+    else:
+        return acr_quic_tx__with_tx(st, w.qstream_tx_head(st), w.qstream_tx_pos(st), w.qstream_tx_q(st), cons(data, w.qstream_tx_rq(st)), al_wrap((u + n)), w.qstream_tx_off(st), fin, w.qstream_tx_fin_sent(st))
+
+# Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
+def acr_quic_tx__stream_reset_tx(st: w.Qstream) -> w.Qstream:
+    return w.qstream_with_tx_reset(
+        acr_quic_tx__with_tx(st, "", 0, None, None, 0, w.qstream_tx_off(st), w.qstream_tx_fin(st), w.qstream_tx_fin_sent(st)),
+        True
+    )
+
+# Bytes taken off the front of a send queue and the queue (head, pos, q, rq) left behind.
+@dataclass(frozen=True)
+class AcrQuicTx__TxTake:
+    data: str
+    head: str
+    pos: int
+    q: list[str]
+    rq: list[str]
+
+# One frame payload from the reversed pieces ps (zero-copy when a single piece).
+# local
+def acr_quic_tx__txq_join(ps: list[str]) -> str:
+    if (tail(ps) is None):
+        return head(ps)
+    else:
+        return bytes_concat(reverse(ps))
+
+# Take n > 0 bytes from position pos of head onwards, continuing into q and then into the reversed tail rq
+# (reversed once per refill, so amortized O(1) per chunk); pieces holds earlier parts, newest first. A whole
+# unread head chunk is passed through without a copy; an emptied queue leaves head "" and pos 0.
+# local
+def acr_quic_tx__txq_take(head_2: str, pos: int, q: list[str], rq: list[str], n: int, pieces: list[str]) -> AcrQuicTx__TxTake:
+    hl = al_len(head_2)
+    r = al_wrap((hl - pos))
+    if (n < r):
+        return acr_quic_tx__make_txtake(
+            acr_quic_tx__txq_join(cons(al_sub(head_2, pos, al_wrap((pos + n))), pieces)),
+            head_2,
+            al_wrap((pos + n)),
+            q,
+            rq
+        )
+    else:
+        ps = cons((head_2 if al_num_eq(pos, 0) else al_sub(head_2, pos, hl)), pieces)
+        fq = (reverse(rq) if (q is None) else q)
+        frq = (None if (q is None) else rq)
+        if (fq is None):
+            return acr_quic_tx__make_txtake(acr_quic_tx__txq_join(ps), "", 0, None, None)
+        elif al_num_eq(n, r):
+            return acr_quic_tx__make_txtake(acr_quic_tx__txq_join(ps), head(fq), 0, tail(fq), frq)
+        else:
+            return acr_quic_tx__txq_take(head(fq), 0, tail(fq), frq, al_wrap((n - r)), ps)
 
 # Result of carving one STREAM frame payload out of a stream within room and flow credit.
 @dataclass(frozen=True)
@@ -690,12 +767,10 @@ class AcrQuicTx__FillStep:
     used: int
     more: bool
 
-# Carve one STREAM frame out of st within room bytes and flow credit.
+# Carve one STREAM frame out of st within room bytes and stream/connection flow credit, coalescing across
+# queued chunk boundaries; FIN rides on the frame that drains the queue (or alone once it is empty).
 def acr_quic_tx__fill_one_stream(st: w.Qstream, fl: w.Qflow, sid: int, room: int) -> AcrQuicTx__FillStep:
-    buf = w.qstream_tx_buf(st)
-    pos = w.qstream_tx_pos(st)
-    blen = al_len(buf)
-    rem = al_wrap((blen - pos))
+    rem = w.qstream_tx_unsent(st)
     off = w.qstream_tx_off(st)
     hdr = al_wrap((3 + al_wrap((w.vlq_len(sid) + (w.vlq_len(off) if (off > 0) else 0)))))
     credit = w.imin(
@@ -711,25 +786,23 @@ def acr_quic_tx__fill_one_stream(st: w.Qstream, fl: w.Qflow, sid: int, room: int
     if (al_truthy(w.qstream_tx_reset(st)) or (al_num_eq(n, 0) and (not al_truthy(fin_now)))):
         return acr_quic_tx__make_fillstep(None, st, fl, off, "", None, 0, None)
     else:
-        npos = al_wrap((pos + n))
-        st1 = (
-            w.qstream_with_tx_pos(w.qstream_with_tx_buf(st, ""), 0)
-            if al_num_eq(npos, blen)
-            else w.qstream_with_tx_pos(st, npos)
+        tk = (
+            acr_quic_tx__txq_take(w.qstream_tx_head(st), w.qstream_tx_pos(st), w.qstream_tx_q(st), w.qstream_tx_rq(st), n, None)
+            if (n > 0)
+            else acr_quic_tx__make_txtake("", "", 0, None, None)
         )
-        st2 = w.qstream_with_tx_fin_sent(
-            w.qstream_with_tx_off(st1, al_wrap((off + n))),
-            al_or(w.qstream_tx_fin_sent(st), lambda: fin_now)
-        )
-        fl2 = w.qflow_with_tx_data(fl, al_wrap((w.qflow_tx_data(fl) + n)))
+        d = acr_quic_tx__txtake_data(tk)
+        m = al_len(d)
+        st2 = acr_quic_tx__with_tx(st, acr_quic_tx__txtake_head(tk), acr_quic_tx__txtake_pos(tk), acr_quic_tx__txtake_q(tk), acr_quic_tx__txtake_rq(tk), al_wrap((rem - m)), al_wrap((off + m)), w.qstream_tx_fin(st), al_or(w.qstream_tx_fin_sent(st), lambda: fin_now))
+        fl2 = w.qflow_with_tx_data(fl, al_wrap((w.qflow_tx_data(fl) + m)))
         return acr_quic_tx__make_fillstep(
             True,
             st2,
             fl2,
             off,
-            al_sub(buf, pos, npos),
+            d,
             fin_now,
-            al_wrap((hdr + n)),
+            al_wrap((hdr + m)),
             w.stream_sendable(st2)
         )
 
