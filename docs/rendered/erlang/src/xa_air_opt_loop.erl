@@ -4771,7 +4771,7 @@ xa_air_opt_loop_st_v2_src() ->
 %% Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
 %% parse error message.
 xa_air_opt_loop_st_mod() ->
-    Src = ("(air-module loop_st (attrs privileged)\n" ++ (xa_air_opt_loop_st_bce_src() ++ (xa_air_opt_loop_st_sr_src() ++ (xa_air_opt_loop_st_v2_src() ++ (xa_air_opt_loop_st_wf_src() ++ ")\n"))))),
+    Src = ("(air-module loop_st (attrs privileged)\n" ++ (xa_air_opt_loop_st_bce_src() ++ (xa_air_opt_loop_st_sr_src() ++ (xa_air_opt_loop_st_v2_src() ++ (xa_air_opt_loop_st_wf_src() ++ (xa_air_opt_lv_st_src() ++ ")\n")))))),
     Pr = xa_air_parse_str(Src),
     case al_truthy(xa_air_err_p(Pr)) of
         true -> al_cdr(Pr);
@@ -4918,7 +4918,8 @@ xa_air_opt_loop_selftest() ->
                         xa_air_opt_loop_st_attr_novec(M0, "lp_fsub", "acr-preempt", "v.sub"),
                         "loop-acr-nomap"
                     ),
-                    xa_air_opt_loop_st_wf_checks(M)
+                    xa_air_opt_loop_st_wf_checks(M),
+                    xa_air_opt_lv_st_checks(M)
                 ],
                 nil
             )

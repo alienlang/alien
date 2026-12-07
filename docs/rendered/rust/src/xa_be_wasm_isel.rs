@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3273,7 +3273,8 @@ pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
         let ins = xa_air_v_inst_at(insts, i);
         let op = xa_air_inst_op(ins).to_string();
         let args = xa_air_inst_args(ins);
-        let m = (if (!al_truthy(&(xa_be_wasm_op_supported_p(op)))) { concat("AIR-L op ", op) } else { (if (((op == "v.load") || (op == "v.store")) && al_truthy(&(xa_be_wasm_v_wide_p(args)))) { concat(op, " of a vector that is not 128 bits wide") } else { (if ((op == "l.fence") && al_truthy(&(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))))) { "native hardware I/O fence" } else { (if (op == "call.ext.raw") { concat("native-only call.ext.raw ", xa_air_v_op_arg1(head(args)).to_string()) } else { (if (op == "call.ext") { {
+        let m = (if (!al_truthy(&(xa_be_wasm_op_supported_p(op)))) { concat("AIR-L op ", op) } else { (if (al_truthy(&(xa_be_wasm_vop_p(op))) &&
+            al_truthy(&(xa_be_wasm_v_wide_p(op, args, xa_air_inst_dsts(ins))))) { concat(op, " of a vector that is not 128 bits wide") } else { (if ((op == "l.fence") && al_truthy(&(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))))) { "native hardware I/O fence" } else { (if (op == "call.ext.raw") { concat("native-only call.ext.raw ", xa_air_v_op_arg1(head(args)).to_string()) } else { (if (op == "call.ext") { {
             let s = xa_air_v_op_arg1(head(args)).to_string();
             let imp = mc.get("imports").get(s);
             if (imp.is_none() ||
@@ -4348,20 +4349,50 @@ pub fn xa_be_wasm_simd_op_p(op: Val) -> Val {
     )
 }
 
-/// Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
-/// access in one v128 load or store.
-pub fn xa_be_wasm_v_wide_p(args: Val) -> Val {
-    if pairp(args) {
-        if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) {
-            {
-                let ty = xa_air_v_op_arg1(head(args));
-                (!(pairp(ty) && al_eq(head(ty), sym("vec")) && (nth(3, xa_be_a64_vec_info(ty)) == 16)))
-            }
-        } else {
-            None
-        }
-    } else {
+/// Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
+pub fn xa_be_wasm_vop_p(op: Val) -> Val {
+    (
+        stringp(op) &&
+        (
+            (op.len() > 2) &&
+            ((&op[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "v.")
+        )
+    )
+}
+
+/// Whether vector type ty is a 16-byte (vec T N), the only width SIMD128 holds in one v128.
+pub fn xa_be_wasm_v128_ty_p(ty: Val) -> Val {
+    (pairp(ty) && (al_eq(head(ty), sym("vec")) && (nth(3, xa_be_a64_vec_info(ty)) == 16)))
+}
+
+/// Whether any vector type among the dsts types is not 16 bytes wide.
+pub fn xa_be_wasm_v_wide_dsts_p(dsts: Val) -> Val {
+    if dsts.is_none() {
         None
+    } else if al_truthy(&(xa_be_wasm_v_wide_ty_p(xa_air_v_dst_type(head(dsts))))) {
+        true
+    } else {
+        xa_be_wasm_v_wide_dsts_p(tail(dsts))
+    }
+}
+
+/// Whether ty is a (vec T N) type that is not 16 bytes wide (scalar types are never wide).
+pub fn xa_be_wasm_v_wide_ty_p(ty: Val) -> Val {
+    (pairp(ty) && (al_eq(head(ty), sym("vec")) && (!al_truthy(&(xa_be_wasm_v128_ty_p(ty))))))
+}
+
+/// Whether v.* op names a vector type SIMD128 cannot hold: a v.load / v.store whose leading imm-type is not a 16-byte
+/// vector, any other v.* op whose leading imm-type or result is a vector of another width (every vector operand is
+/// some v.* op's result, so checking all of them covers every operand too).
+pub fn xa_be_wasm_v_wide_p(op: Val, args: Val, dsts: Val) -> Val {
+    let a0 = (if pairp(args) { head(args) } else { None });
+    let ty = (if al_eq(xa_air_v_op_tag(a0), sym("imm-type")) { xa_air_v_op_arg1(a0) } else { None });
+    if ((op == "v.load") || (op == "v.store")) {
+        (!al_truthy(&(xa_be_wasm_v128_ty_p(ty))))
+    } else if al_truthy(&(xa_be_wasm_v_wide_ty_p(ty))) {
+        true
+    } else {
+        xa_be_wasm_v_wide_dsts_p(dsts)
     }
 }
 

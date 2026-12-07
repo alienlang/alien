@@ -4134,7 +4134,7 @@ function xaAirOptLoopStV2Src() {
  * parse error message.
  */
 function xaAirOptLoopStMod() {
-  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + (xaAirOptLoopStV2Src() + (xaAirOptLoopStWfSrc() + ")\n")))));
+  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + (xaAirOptLoopStV2Src() + (xaAirOptLoopStWfSrc() + (xaAirOptLvStSrc() + ")\n"))))));
   const pr = xaAirParseStr(src);
   if (al_truthy(xaAirErrP(pr))) {
     return tail(pr);
@@ -4286,7 +4286,8 @@ function xaAirOptLoopSelftest() {
           xaAirOptLoopStAttrNovec(m0, "lp_fsub", "acr-preempt", "v.sub"),
           "loop-acr-nomap"
         ),
-        xaAirOptLoopStWfChecks(m)
+        xaAirOptLoopStWfChecks(m),
+        xaAirOptLvStChecks(m)
       ],
       null
     );

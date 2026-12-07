@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 206 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3180,7 +3180,8 @@ def xa_be_wasm_unsup_insts(insts, i, n, mc):
         ins = xa_air_v_inst_at(insts, i)
         op = str(xa_air_inst_op(ins))
         args = xa_air_inst_args(ins)
-        m = (("AIR-L op " + op) if (not al_truthy(xa_be_wasm_op_supported_p(op))) else ((op + " of a vector that is not 128 bits wide") if ((al_equal(op, "v.load") or al_equal(op, "v.store")) and al_truthy(xa_be_wasm_v_wide_p(args))) else ("native hardware I/O fence" if (al_equal(op, "l.fence") and al_truthy(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins)))) else (("native-only call.ext.raw " + str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "call.ext.raw") else ((
+        m = (("AIR-L op " + op) if (not al_truthy(xa_be_wasm_op_supported_p(op))) else ((op + " of a vector that is not 128 bits wide") if (al_truthy(xa_be_wasm_vop_p(op)) and
+            al_truthy(xa_be_wasm_v_wide_p(op, args, xa_air_inst_dsts(ins)))) else ("native hardware I/O fence" if (al_equal(op, "l.fence") and al_truthy(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins)))) else (("native-only call.ext.raw " + str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "call.ext.raw") else ((
             lambda s:
                 (
                     lambda imp:
@@ -4144,19 +4145,43 @@ def xa_be_wasm_simd_op_p(op):
         )
     )
 
-# Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
-# access in one v128 load or store.
-def xa_be_wasm_v_wide_p(args):
+# Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
+def xa_be_wasm_vop_p(op):
+    return (stringp(op) and (al_bool((al_len(op) > 2)) and al_equal(al_sub(op, 0, 2), "v.")))
+
+# Whether vector type ty is a 16-byte (vec T N), the only width SIMD128 holds in one v128.
+def xa_be_wasm_v128_ty_p(ty):
     return (
-        (
-            (
-                lambda ty:
-                    al_bool((not (pairp(ty) and al_eq(head(ty), sym("vec")) and al_num_eq(nth(3, xa_be_a64_vec_info(ty)), 16))))
-            )(xa_air_v_op_arg1(head(args)))
-            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type"))
-            else None
-        )
-        if pairp(args)
-        else None
+        pairp(ty) and
+        (al_eq(head(ty), sym("vec")) and al_bool(al_num_eq(nth(3, xa_be_a64_vec_info(ty)), 16)))
     )
+
+# Whether any vector type among the dsts types is not 16 bytes wide.
+def xa_be_wasm_v_wide_dsts_p(dsts):
+    if (dsts is None):
+        return None
+    elif al_truthy(xa_be_wasm_v_wide_ty_p(xa_air_v_dst_type(head(dsts)))):
+        return True
+    else:
+        return xa_be_wasm_v_wide_dsts_p(tail(dsts))
+
+# Whether ty is a (vec T N) type that is not 16 bytes wide (scalar types are never wide).
+def xa_be_wasm_v_wide_ty_p(ty):
+    return (
+        pairp(ty) and
+        (al_eq(head(ty), sym("vec")) and al_bool((not al_truthy(xa_be_wasm_v128_ty_p(ty)))))
+    )
+
+# Whether v.* op names a vector type SIMD128 cannot hold: a v.load / v.store whose leading imm-type is not a 16-byte
+# vector, any other v.* op whose leading imm-type or result is a vector of another width (every vector operand is
+# some v.* op's result, so checking all of them covers every operand too).
+def xa_be_wasm_v_wide_p(op, args, dsts):
+    a0 = (head(args) if pairp(args) else None)
+    ty = (xa_air_v_op_arg1(a0) if al_eq(xa_air_v_op_tag(a0), sym("imm-type")) else None)
+    if (al_equal(op, "v.load") or al_equal(op, "v.store")):
+        return al_bool((not al_truthy(xa_be_wasm_v128_ty_p(ty))))
+    elif al_truthy(xa_be_wasm_v_wide_ty_p(ty)):
+        return True
+    else:
+        return xa_be_wasm_v_wide_dsts_p(dsts)
 
