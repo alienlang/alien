@@ -1,0 +1,366 @@
+;;; Checked sparse solvers, error integration and adaptive refinement for triangular FEM.
+
+(module exp.fem_solve
+  (import result :as r)
+  (import exp.fem_mesh :as m)
+  (import exp.fem :as f)
+  (import exp.fem_assemble :as a)
+  (import exp.sparse :as sp)
+  (import exp.sparse_core :as sc)
+  (import exp.sparse_iter :as si)
+  (import exp.sparse_direct :as sd)
+
+  (export fem-solve-pcg fem-solve-cholesky fem-error-norms fem-kelly-indicators fem-mark-doerfler
+          FemAdaptive femadaptive-mesh femadaptive-solution femadaptive-estimates fem-solve-adaptive)
+
+  ;; Final solved mesh and coefficients, with one global estimator per solved level.
+  (struct FemAdaptive (mesh m/FemMesh) (solution f64-vec) (estimates f64-vec))
+
+  ;; Inclusive ordered comparison with an explicit NaN rejection.
+  (def- le? ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+
+  ;; Inclusive ordered comparison with reversed operands.
+  (def- ge? ((x f64) (y f64)) -> bool (le? y x))
+
+  ;; Narrows raw records only after their headers and field types have been checked.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Locates an entry in one canonical ascending CSR row, or returns -1.
+  (def- find-entry ((ind i32-vec) (j i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) -1
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (c (i32-vec-ref ind mid)))
+        (cond ((fx= c j) mid) ((fx< c j) (find-entry ind j (fx+ mid 1) hi)) (t (find-entry ind j lo mid))))))
+
+  ;; Checks every stored entry against its transpose. Omitted coefficients count as zero.
+  (def- symmetric? ((p i32-vec) (ind i32-vec) (dat f64-vec) (i i64) (k i64) (n i64)) -> bool
+    (cond
+      ((fx= i n) t)
+      ((fx= k (i32-vec-ref p (fx+ i 1))) (symmetric? p ind dat (fx+ i 1) k n))
+      (t (let* ((j (i32-vec-ref ind k)) (v (f64-vec-ref dat k)))
+           (and (or (fx= i j)
+                    (let ((q (find-entry ind i (i32-vec-ref p j) (i32-vec-ref p (fx+ j 1)))))
+                      (f64= v (if (fx< q 0) 0.0 (f64-vec-ref dat q)))))
+                (symmetric? p ind dat i (fx+ k 1) n))))))
+
+  ;; Copies the positive pivots and their row positions once, before entering a Krylov loop.
+  (def- diagonal ((p i32-vec) (ind i32-vec) (dat f64-vec) (i i64) (d !f64-vec) (k !i32-vec))
+      -> (r/Result (pair f64-vec i32-vec) str)
+    (if (fx= i (f64-vec-len d)) (r/Ok (cons d k))
+      (let ((q (find-entry ind i (i32-vec-ref p i) (i32-vec-ref p (fx+ i 1)))))
+        (if (fx< q 0) (r/Err "fem: missing diagonal")
+          (let ((v (f64-vec-ref dat q)))
+            (if (and (f64> v 0.0) (m/fem-finite-p (f64/ 1.0 v)))
+              (diagonal p ind dat (fx+ i 1) (f64-vec-set d i v) (i32-vec-set k i q))
+              (r/Err "fem: nonpositive or unrepresentable diagonal")))))))
+
+  ;; Fuses the lower triangular substitution against r into the destination buffer.
+  (def- lower ((p i32-vec) (ind i32-vec) (dat f64-vec) (d f64-vec) (diag i32-vec) (r &f64-vec)
+               (z !f64-vec) (i i64) (k i64) (acc f64)) -> !f64-vec
+    (cond
+      ((fx= i (f64-vec-len r)) z)
+      ((fx< k (i32-vec-ref diag i))
+       (let ((acc1 (f64- acc (f64* (f64-vec-ref dat k) (f64-vec-ref z (i32-vec-ref ind k))))))
+         (lower p ind dat d diag r z i (fx+ k 1) acc1)))
+      (t (let* ((j (fx+ i 1)) ((out !f64-vec) (f64-vec-set z i (f64/ acc (f64-vec-ref d i)))))
+           (if (fx= j (f64-vec-len r)) out (lower p ind dat d diag r out j (i32-vec-ref p j) (f64-vec-ref r j)))))))
+
+  ;; Applies the upper triangular substitution to D times the lower sweep result, in place.
+  (def- upper ((p i32-vec) (ind i32-vec) (dat f64-vec) (d f64-vec) (diag i32-vec)
+               (z !f64-vec) (i i64) (k i64) (acc f64)) -> !f64-vec
+    (if (fx> k (i32-vec-ref diag i))
+      (let ((acc1 (f64- acc (f64* (f64-vec-ref dat k) (f64-vec-ref z (i32-vec-ref ind k))))))
+        (upper p ind dat d diag z i (fx- k 1) acc1))
+      (let* (((out !f64-vec) (f64-vec-set z i (f64/ acc (f64-vec-ref d i)))) (j (fx- i 1)))
+        (if (fx< j 0) out
+          (let ((next (f64* (f64-vec-ref d j) (f64-vec-ref out j))))
+            (upper p ind dat d diag out j (fx- (i32-vec-ref p i) 1) next))))))
+
+  ;; Divides residual lanes by the positive diagonal for Jacobi.
+  (def- jacobi ((d &f64-vec) (r &f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (f64-vec-len r)) out
+      (jacobi d r (fx+ i 1) (f64-vec-set out i (f64/ (f64-vec-ref r i) (f64-vec-ref d i))))))
+
+  ;; Applies Jacobi or SSOR with omega=1 (symmetric Gauss-Seidel).
+  (def- precondition ((mat sp/CsrMatrix) (d f64-vec) (diag i32-vec) (r &f64-vec) (ssor bool)) -> !f64-vec
+    (let ((n (f64-vec-len r)))
+      (if (not ssor) (jacobi d r 0 (f64-vec-make n 0.0))
+        (let* ((p (sp/csrmatrix-indptr mat)) (ind (sp/csrmatrix-indices mat)) (dat (sp/csrmatrix-data mat))
+               (last (fx- n 1)) ((z !f64-vec) (lower p ind dat d diag r (f64-vec-make n 0.0) 0 0 (f64-vec-ref r 0)))
+               (seed (f64* (f64-vec-ref d last) (f64-vec-ref z last))))
+          (upper p ind dat d diag z last (fx- (i32-vec-ref p n) 1) seed)))))
+
+  ;; Recomputes b - A*x with a fresh buffer; the iteration's SpMV reuses its own unique buffer.
+  (def- true-residual ((mat sp/CsrMatrix) (b f64-vec) (x f64-vec)) -> !f64-vec
+    (f64-vec-axpy -1.0 (sc/spmv-into mat x (f64-vec-make (f64-vec-len b) 0.0)) (f64-vec-scale b 1.0)))
+
+  ;; Starts or restarts PCG from the recomputed residual, preserving the total iteration budget.
+  (def- pcg-start ((mat sp/CsrMatrix) (b f64-vec) (d f64-vec) (diag i32-vec) (ssor bool) (x f64-vec)
+                   (nb f64) (tol f64) (i i64) (maxit i64)) -> (r/Result sp/SolveResult str)
+    (let* (((r !f64-vec) (true-residual mat b x)) (rn (sc/vec-norm2 (f64-vec-scale r 1.0))))
+      (cond
+        ((not (m/fem-finite-p rn)) (r/Err "fem: non-finite PCG residual"))
+        ((if (f64= nb 0.0) (f64= rn 0.0) (le? (f64/ rn nb) tol))
+         (if (m/fem-finite-vector-p x) (r/Ok (si/make-solveresult x i rn 0)) (r/Err "fem: non-finite PCG solution")))
+        ((fx>= i maxit) (r/Err "fem: PCG iteration limit"))
+        (t (let* ((p (precondition mat d diag r ssor)) (rz (f64-vec-dot r p)))
+             (pcg-loop mat b d diag ssor (f64-vec-scale x 1.0) r p (f64-vec-make (f64-vec-len b) 0.0) rz nb tol i maxit))))))
+
+  ;; Advances the PCG recurrence using reusable SpMV, solution and residual buffers.
+  (def- pcg-loop ((mat sp/CsrMatrix) (b f64-vec) (d f64-vec) (diag i32-vec) (ssor bool)
+                  (x !f64-vec) (r !f64-vec) (p f64-vec) (q !f64-vec) (rz f64)
+                  (nb f64) (tol f64) (i i64) (maxit i64)) -> (r/Result sp/SolveResult str)
+    (if (not (and (f64> rz 0.0) (m/fem-finite-p rz))) (r/Err "fem: PCG preconditioner breakdown")
+      (let* (((q1 !f64-vec) (sc/spmv-into mat p q)) (pq (f64-vec-dot p q1)))
+        (if (not (and (f64> pq 0.0) (m/fem-finite-p pq))) (r/Err "fem: nonpositive PCG curvature")
+          (let* ((alpha (f64/ rz pq)) ((x1 !f64-vec) (f64-vec-axpy alpha p x))
+                 ((r1 !f64-vec) (f64-vec-axpy (f64- 0.0 alpha) q1 r))
+                 (ss (f64-vec-dot r1 r1)) (j (fx+ i 1)))
+            (cond
+              ((not (m/fem-finite-p ss)) (r/Err "fem: non-finite PCG recurrence"))
+              ((or (fx= j maxit) (le? (f64/ (f64sqrt ss) nb) tol))
+               (pcg-start mat b d diag ssor x1 nb tol j maxit))
+              (t (let* (((z !f64-vec) (precondition mat d diag r1 ssor))
+                        (rz1 (f64-vec-dot r1 z)))
+                   (pcg-loop mat b d diag ssor x1 r1 (f64-vec-axpy (f64/ rz1 rz) p z) q1 rz1 nb tol j maxit)))))))))
+
+  ;; Validates dimensions and numeric data after the raw CSR shape and payload check.
+  (def- system-valid? ((mat sp/CsrMatrix) (b f64-vec)) -> bool
+    (let ((n (sp/csrmatrix-nrows mat)))
+      (and (fx> n 0) (fx= (sp/csrmatrix-ncols mat) n) (fx= (f64-vec-len b) n) (m/fem-finite-vector-p b)
+           (symmetric? (sp/csrmatrix-indptr mat) (sp/csrmatrix-indices mat) (sp/csrmatrix-data mat) 0 0 n))))
+
+  ;; Initializes PCG on a validated SPD system and checks the true norm before reporting convergence.
+  (def- pcg-checked ((mat sp/CsrMatrix) (b f64-vec) (kind sym) (tol f64) (maxit i64)) -> (r/Result sp/SolveResult str)
+    (let* ((n (f64-vec-len b)) (nb (sc/vec-norm2 b)))
+      (if (not (and (system-valid? mat b) (m/fem-finite-p nb))) (r/Err "fem: invalid symmetric PCG system")
+        (match (diagonal (sp/csrmatrix-indptr mat) (sp/csrmatrix-indices mat) (sp/csrmatrix-data mat) 0
+                 (f64-vec-make n 0.0) (i32-vec-make n 0))
+          ((r/Err why) (r/Err why))
+          ((r/Ok d) (pcg-start mat b (car d) (cdr d) (eq kind 'ssor) (f64-vec-make n 0.0) nb tol 0 maxit))))))
+
+  ;; Solves SPD CSR from zero with Jacobi or omega=1 SSOR, requiring a true relative residual <= tol.
+  (def (fem-solve-pcg a) ((raw a) (b f64-vec) (kind sym) (tol f64) (budget int)) -> (r/Result sp/SolveResult str)
+    (if (and (or (eq kind 'jacobi) (eq kind 'ssor)) (f64> tol 0.0) (f64< tol 1.0) (fixnump budget)
+             (fx> (fx+ budget 0) 0) (fx<= (fx+ budget 0) 33554432) (f/fem-csr-valid-p raw))
+      (pcg-checked (narrow raw) b kind tol (fx+ budget 0))
+      (r/Err "fem: invalid PCG matrix, preconditioner, tolerance or iteration budget")))
+
+  ;; Sparse Cholesky fallback for small symmetric systems. No dense n-by-n matrix is allocated.
+  (def (fem-solve-cholesky a) ((raw a) (b f64-vec)) -> (r/Result f64-vec str)
+    (if (not (and (fx<= (f64-vec-len b) 512) (f/fem-csr-valid-p raw))) (r/Err "fem: invalid or oversized direct system")
+      (let (((mat sp/CsrMatrix) (narrow raw)))
+        (if (not (system-valid? mat b)) (r/Err "fem: invalid symmetric direct system")
+          (match (sd/sparse-chol-factor mat)
+            ((r/Err why) (r/Err why))
+            ((r/Ok factor) (sd/sparse-chol-solve factor b)))))))
+
+  ;; Estimates the L2 and full H1 norms with degree-five Dunavant integration.
+  (def (fem-error-norms a) ((raw a) (u f64-vec) (exact m/FemField) (dx m/FemField) (dy m/FemField))
+      -> (r/Result (pair f64 f64) str)
+    (if (not (m/fem-mesh-valid-p raw)) (r/Err "fem: invalid error mesh")
+      (let (((mesh m/FemMesh) (narrow raw)))
+        (match (m/fem-l2-error mesh u exact)
+          ((r/Err why) (r/Err why))
+          ((r/Ok l2) (match (m/fem-h1-error mesh u exact dx dy)
+                       ((r/Err why) (r/Err why)) ((r/Ok h1) (r/Ok (cons l2 h1)))))))))
+
+  ;; Computes the gradient trace of either element order at a reference point.
+  (def- grad-trace ((mesh m/FemMesh) (u f64-vec) (g m/FemGeom) (base i64) (side i64) (s f64)) -> (pair f64 f64)
+    (let* ((r (cond ((fx= side 0) s) ((fx= side 1) (f64- 1.0 s)) (t 0.0)))
+           (t0 (cond ((fx= side 0) 0.0) ((fx= side 1) s) (t (f64- 1.0 s))))
+           (phi (m/fem-shape g (m/fem-order mesh) r t0)))
+      (grad-sum (m/femmesh-tris mesh) u (at phi 1) (at phi 2) base 0 0.0 0.0)))
+
+  ;; Accumulates physical derivatives against the local nodal coefficients.
+  (def- grad-sum ((tris i32-vec) (u f64-vec) (dx f64-vec) (dy f64-vec) (base i64) (i i64) (x f64) (y f64))
+      -> (pair f64 f64)
+    (if (fx= i (f64-vec-len dx)) (cons x y)
+      (let ((c (f64-vec-ref u (i32-vec-ref tris (fx+ base i)))))
+        (grad-sum tris u dx dy base (fx+ i 1) (f64+ x (f64* c (f64-vec-ref dx i))) (f64+ y (f64* c (f64-vec-ref dy i)))))))
+
+  ;; Integrates half the squared flux jump times edge length. Using the rotated edge vector
+  ;; instead of the unit normal cancels the two factors of edge length in the integral.
+  (def- jump-points ((mesh m/FemMesh) (u f64-vec) (g m/FemGeom) (h m/FemGeom) (s i64) (mate i64)
+                     (nx f64) (ny f64) (q (vec (pair f64 f64))) (i i64) (sum f64)) -> f64
+    (if (fx= i (len q)) sum
+      (let* ((p (at q i)) (z (car p)) (w (m/fem-width mesh))
+             (a (grad-trace mesh u g (fx* w (fx/ s 3)) (fxmod s 3) z))
+             (b (grad-trace mesh u h (fx* w (fx/ mate 3)) (fxmod mate 3) (f64- 1.0 z)))
+             (jump (f64+ (f64* nx (f64- (car a) (car b))) (f64* ny (f64- (cdr a) (cdr b))))))
+        (jump-points mesh u g h s mate nx ny q (fx+ i 1) (f64+ sum (f64* (cdr p) (f64* jump jump)))))))
+
+  ;; Accumulates each interior edge once, attributing half the contribution to each cell.
+  (def- kelly-edges ((mesh m/FemMesh) (u f64-vec) (q (vec (pair f64 f64))) (s i64) (out !f64-vec))
+      -> (r/Result f64-vec str)
+    (let ((mates (m/femmesh-mates mesh)))
+      (if (fx= s (i32-vec-len mates)) (r/Ok out)
+        (let ((mate (i32-vec-ref mates s)))
+          (if (fx<= mate s) (kelly-edges mesh u q (fx+ s 1) out)
+            (let* ((i (fx/ s 3)) (j (fx/ mate 3)) (side (fxmod s 3))
+                   (base (fx* i (m/fem-width mesh))) (tris (m/femmesh-tris mesh))
+                   (a (i32-vec-ref tris (fx+ base side))) (b (i32-vec-ref tris (fx+ base (fxmod (fx+ side 1) 3))))
+                   (x (m/femmesh-x mesh)) (y (m/femmesh-y mesh))
+                   (nx (f64- (f64-vec-ref y b) (f64-vec-ref y a))) (ny (f64- (f64-vec-ref x a) (f64-vec-ref x b))))
+              (match (m/fem-geometry mesh i)
+                ((r/None) (r/Err "fem: invalid jump element"))
+                ((r/Some g)
+                 (match (m/fem-geometry mesh j)
+                   ((r/None) (r/Err "fem: invalid jump neighbor"))
+                   ((r/Some h)
+                    (let* ((v (f64* 0.5 (jump-points mesh u g h s mate nx ny q 0 0.0)))
+                           (vi (f64+ v (f64-vec-ref out i))) (vj (f64+ v (f64-vec-ref out j))))
+                      (if (and (m/fem-finite-p vi) (m/fem-finite-p vj))
+                        (kelly-edges mesh u q (fx+ s 1) (f64-vec-set (f64-vec-set out i vi) j vj))
+                        (r/Err "fem: flux-jump estimator overflow")))))))))))))
+
+  ;; Returns squared interior flux-jump indicators for unit diffusion. Essential boundaries are not jumps.
+  (def (fem-kelly-indicators a) ((raw a) (u f64-vec)) -> (r/Result f64-vec str)
+    (if (not (m/fem-mesh-valid-p raw)) (r/Err "fem: invalid estimator mesh")
+      (let (((mesh m/FemMesh) (narrow raw)))
+        (if (not (and (fx= (f64-vec-len u) (m/fem-node-count mesh)) (m/fem-finite-vector-p u)))
+          (r/Err "fem: invalid estimator coefficients")
+          (kelly-edges mesh u (m/fem-edge-quadrature) 0 (f64-vec-make (m/fem-triangle-count mesh) 0.0))))))
+
+  ;; Ranks a larger indicator first, then the smaller cell index for deterministic ties.
+  (def- higher? ((eta f64-vec) (i i64) (j i64)) -> bool
+    (let ((a (f64-vec-ref eta i)) (b (f64-vec-ref eta j)))
+      (or (f64> a b) (and (f64= a b) (fx< i j)))))
+
+  ;; Repairs one heap path after removing the maximum or inserting a parent.
+  (def- sift ((eta f64-vec) (ids !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (let ((a (fx+ (fx* i 2) 1)))
+      (if (fx>= a n) ids
+        (let* ((b (fx+ a 1)) (j (if (and (fx< b n) (higher? eta (i64-vec-ref ids b) (i64-vec-ref ids a))) b a))
+               (u (i64-vec-ref ids i)) (v (i64-vec-ref ids j)))
+          (if (higher? eta v u) (sift eta (i64-vec-set (i64-vec-set ids i v) j u) j n) ids)))))
+
+  ;; Initializes the packed IDs and builds the maximum heap in linear time.
+  (def- make-heap ((eta f64-vec) (ids !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx< i 0) ids (make-heap eta (sift eta ids i n) (fx- i 1) n)))
+
+  ;; Checks nonnegativity/finiteness, returning the maximum or a negative sentinel.
+  (def- eta-max ((eta f64-vec) (i i64) (mx f64)) -> f64
+    (if (fx= i (f64-vec-len eta)) mx
+      (let ((v (f64-vec-ref eta i)))
+        (if (and (ge? v 0.0) (m/fem-finite-p v)) (eta-max eta (fx+ i 1) (if (f64> v mx) v mx)) -1.0))))
+
+  ;; Normalizes before summing to avoid overflow or underflow in a bulk fraction.
+  (def- eta-sum ((eta f64-vec) (i i64) (mx f64) (sum f64)) -> f64
+    (if (fx= i (f64-vec-len eta)) sum
+      (eta-sum eta (fx+ i 1) mx (f64+ sum (f64/ (f64-vec-ref eta i) mx)))))
+
+  ;; Fills the initial heap permutation with each cell exactly once.
+  (def- iota ((out !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx= i n) out (iota (i64-vec-set out i i) (fx+ i 1) n)))
+
+  ;; Copies the selected suffix back in descending indicator order.
+  (def- marked-copy ((ids i64-vec) (at0 i64) (i i64) (out !i64-vec)) -> i64-vec
+    (if (fx= i (i64-vec-len out)) out
+      (marked-copy ids (fx- at0 1) (fx+ i 1) (i64-vec-set out i (i64-vec-ref ids at0)))))
+
+  ;; Takes only the shortest ranking prefix meeting the bulk criterion.
+  (def- select-prefix ((eta f64-vec) (ids !i64-vec) (n i64) (mx f64) (target f64) (sum f64)) -> i64-vec
+    (let ((len0 (i64-vec-len ids)))
+      (if (or (fx= n 0) (and (fx< n len0) (ge? sum target)))
+        (marked-copy ids (fx- len0 1) 0 (i64-vec-make (fx- len0 n) 0))
+        (let* ((next (fx- n 1)) (top (i64-vec-ref ids 0)) (last (i64-vec-ref ids next))
+               (acc (f64+ sum (f64/ (f64-vec-ref eta top) mx))))
+          (select-prefix eta (sift eta (i64-vec-set (i64-vec-set ids 0 last) next top) 0 next) next mx target acc)))))
+
+  ;; Marks the minimum cardinality set carrying fraction theta of the squared estimate.
+  (def fem-mark-doerfler ((eta f64-vec) (theta f64)) -> (r/Result i64-vec str)
+    (if (not (and (f64> theta 0.0) (le? theta 1.0))) (r/Err "fem: invalid marking fraction")
+      (let ((mx (eta-max eta 0 0.0)) (n (f64-vec-len eta)))
+        (cond
+          ((f64< mx 0.0) (r/Err "fem: non-finite or negative squared indicator"))
+          ((f64= mx 0.0) (r/Ok (i64-vec-make 0 0)))
+          (t (let ((total (eta-sum eta 0 mx 0.0))
+                   ((heap !i64-vec) (make-heap eta (iota (i64-vec-make n 0) 0 n) (fx- (fx/ n 2) 1) n)))
+               (r/Ok (select-prefix eta heap n mx (f64* theta total) 0.0))))))))
+
+  ;; Integrates the P1 unit-diffusion cell residual; its discrete Laplacian is zero on each cell.
+  (def- volume-points ((g m/FemGeom) (rhs m/FemField) (q (vec (tuple f64 f64 f64))) (i i64) (sum f64)) -> f64
+    (if (fx= i (len q)) sum
+      (let* ((p (at q i)) (x (m/fem-point-x g (at p 0) (at p 1))) (y (m/fem-point-y g (at p 0) (at p 1)))
+             (v (funcall rhs x y)))
+        (volume-points g rhs q (fx+ i 1) (f64+ sum (f64* (at p 2) (f64* v v)))))))
+
+  ;; Augments squared flux jumps by h_K^2 times the squared cell residual integral.
+  (def- add-volume ((mesh m/FemMesh) (rhs m/FemField) (q (vec (tuple f64 f64 f64))) (i i64) (out !f64-vec))
+      -> (r/Result f64-vec str)
+    (if (fx= i (f64-vec-len out)) (r/Ok out)
+      (match (m/fem-geometry mesh i)
+        ((r/None) (r/Err "fem: invalid residual cell"))
+        ((r/Some g)
+         (let* ((ax (m/femgeom-xx g)) (ay (m/femgeom-xy g)) (bx (m/femgeom-yx g)) (by (m/femgeom-yy g))
+                (h0 (f/fem-edge-length 0.0 0.0 ax ay)) (h1 (f/fem-edge-length 0.0 0.0 bx by))
+                (h2 (f/fem-edge-length ax ay bx by)) (h01 (if (f64> h0 h1) h0 h1)) (h (if (f64> h01 h2) h01 h2))
+                (vol (f64* (m/femgeom-det g) (volume-points g rhs q 0 0.0)))
+                (v (f64+ (f64-vec-ref out i) (f64* (f64* h h) vol))))
+           (if (m/fem-finite-p v) (add-volume mesh rhs q (fx+ i 1) (f64-vec-set out i v))
+             (r/Err "fem: cell residual estimator overflow")))))))
+
+  ;; Copies the solved estimator history after an early stop.
+  (def- history-copy ((v f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (history-copy v (fx+ i 1) (f64-vec-set out i (f64-vec-ref v i)))))
+
+  ;; Publishes only the solved prefix; unused estimator slots never escape.
+  (def- adaptive-finish ((mesh m/FemMesh) (u f64-vec) (history f64-vec) (levels i64)) -> (r/Result FemAdaptive str)
+    (r/Ok (make-femadaptive mesh u (history-copy history 0 (f64-vec-make levels 0.0)))))
+
+  ;; A later level can fail to solve without invalidating the previous successful level.
+  (def- adaptive-fallback ((previous (r/Option (pair m/FemMesh f64-vec))) (history f64-vec) (levels i64) (why str))
+      -> (r/Result FemAdaptive str)
+    (match previous
+      ((r/None) (r/Err why))
+      ((r/Some pair0) (adaptive-finish (car pair0) (cdr pair0) history levels))))
+
+  ;; Solves one level, retaining only the immediately preceding solved mesh while trying it.
+  (def- adaptive-level ((mesh m/FemMesh) (lim m/FemLimits) (rhs m/FemField) (bc (list f/FemBC)) (theta f64)
+                         (target f64) (round i64) (history !f64-vec) (previous (r/Option (pair m/FemMesh f64-vec))))
+      -> (r/Result FemAdaptive str)
+    (match (a/fem-assemble-poisson mesh lim rhs bc)
+      ((r/Err why)
+       (if (and (fx> round 0) (not (f/fem-layout-valid-p mesh lim 1)))
+         (adaptive-fallback previous history round why) (r/Err why)))
+      ((r/Ok sys)
+       (match (fem-solve-pcg (car sys) (cdr sys) 'ssor 1.0e-11 10000)
+         ((r/Err why) (adaptive-fallback previous history round why))
+         ((r/Ok sol)
+          (let ((u (sp/solveresult-x sol)))
+            (match (fem-kelly-indicators mesh u)
+              ((r/Err why) (r/Err why))
+              ((r/Ok jumps)
+               (match (add-volume mesh rhs (m/fem-quadrature) 0 (f64-vec-scale jumps 1.0))
+                 ((r/Err why) (r/Err why))
+                 ((r/Ok eta) (adaptive-mark mesh lim rhs bc theta target round history u eta)))))))))))
+
+  ;; Uses a normalized sum for the global estimator and exactly one refinement per solved level.
+  (def- adaptive-mark ((mesh m/FemMesh) (lim m/FemLimits) (rhs m/FemField) (bc (list f/FemBC)) (theta f64)
+                        (target f64) (round i64) (history !f64-vec) (u f64-vec) (eta f64-vec)) -> (r/Result FemAdaptive str)
+    (let* ((mx (eta-max eta 0 0.0)) (est (if (f64= mx 0.0) 0.0 (f64* (f64sqrt mx) (f64sqrt (eta-sum eta 0 mx 0.0)))))
+           (next (fx+ round 1)) ((hist !f64-vec) (f64-vec-set history round est)))
+      (cond
+        ((not (m/fem-finite-p est)) (r/Err "fem: global estimator overflow"))
+        ((or (le? est target) (fx= next (f64-vec-len hist)))
+         (adaptive-finish mesh u hist next))
+        (t (match (fem-mark-doerfler eta theta)
+             ((r/Err why) (r/Err why))
+             ((r/Ok marks) (match (m/fem-refine-marked mesh marks lim)
+                             ((r/Err _) (adaptive-finish mesh u hist next))
+                             ((r/Ok finer) (adaptive-level finer lim rhs bc theta target next hist (r/Some (cons mesh u)))))))))))
+
+  ;; Runs unit-diffusion P1 SOLVE/ESTIMATE/MARK/REFINE. max-levels includes the initial solve.
+  ;; The estimator uses cell residuals and interior jumps; nonhomogeneous natural flux errors are not included.
+  (def (fem-solve-adaptive a b) ((mesh a) (lim b) (rhs m/FemField) (bc (list f/FemBC)) (theta f64)
+                                 (target f64) (max-levels int)) -> (r/Result FemAdaptive str)
+    (if (not (and (f64> theta 0.0) (le? theta 1.0) (ge? target 0.0) (m/fem-finite-p target)
+                  (fixnump max-levels) (fx> (fx+ max-levels 0) 0) (fx<= (fx+ max-levels 0) 64)
+                  (f/fem-layout-valid-p mesh lim 1)))
+      (r/Err "fem: invalid adaptive configuration")
+      (let (((p1 m/FemMesh) (narrow mesh)))
+        (if (fx= (m/fem-order p1) 1)
+          (adaptive-level p1 (narrow lim) rhs bc theta target 0 (f64-vec-make (fx+ max-levels 0) 0.0) (r/None))
+          (r/Err "fem: adaptive solve requires P1")))))
+)

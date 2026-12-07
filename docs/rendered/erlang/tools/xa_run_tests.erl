@@ -2843,6 +2843,8 @@ xrt_fmt_check_bench_files() ->
         "bench/nlp_opt/alien_arm.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
+        "bench/fem2d/run.aln",
+        "bench/fem2d/alien.aln",
         "bench/cfd/run.aln",
         "bench/cfd/alien.aln",
         "bench/fvm_euler/run.aln",
@@ -3246,6 +3248,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_scicomp_regress_test.aln",
         "tests/exp_fem_test.aln",
         "tests/exp_fem_edge_test.aln",
+        "tests/exp_fem2d_test.aln",
+        "tests/exp_fem2d_edge_test.aln",
         "tests/exp_raytrace_test.aln",
         "tests/exp_raytrace_hostile_test.aln",
         "tests/exp_raytrace_regress_test.aln",
@@ -4568,7 +4572,7 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
         xrt_cmd_job(
             "exp-fem-test",
             "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fem"]),
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fem", "fem2d"]),
             EnvS,
             Wd,
             nil

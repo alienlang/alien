@@ -1,7 +1,8 @@
 ;;; Pure small-strain isotropic elasticity on straight-sided triangular meshes.
 
 (module exp.fem_elastic
-  (export ElasticBC ClampX ClampY ClampXY Traction ElasticResult elasticresult-solve elasticresult-stress fem-solve-elasticity)
+  (export ElasticBC ClampX ClampY ClampXY Traction ElasticResult elasticresult-solve elasticresult-stress
+          fem-solve-elasticity fem-elasticity-form fem-assemble-elasticity)
 
   (import result :as r)
   (import exp.fem_mesh :as m)
@@ -48,13 +49,20 @@
   (def- tag-of ((b ElasticBC)) -> int
     (match b ((ClampX tag _x) tag) ((ClampY tag _y) tag) ((ClampXY tag _x _y) tag) ((Traction tag _x _y) tag)))
 
+  ;; Checks variant shape and function payloads before calling any boundary data.
+  (def- (elastic-bc-ok? a) ((raw a)) -> bool
+    (and (or (clampx-p raw) (clampy-p raw) (clampxy-p raw) (traction-p raw))
+         (let (((v (vec a)) (narrow raw)))
+           (and (fixnump (at v 1)) (functionp (at v 2))
+                (or (fx= (len v) 3) (functionp (at v 3)))))))
+
   ;; Records a BC independently per tag/component. A traction and a clamp can
   ;; coexist on the same tag; elimination removes the traction on fixed DOFs.
   (def- bcs-table ((bcs (list ElasticBC)) (out (!map i64 m/FemField)) (n i64) (cap i64)) -> (r/Result (map i64 m/FemField) str)
     (if (null bcs) (r/Ok out)
-      (let* ((b (car bcs)) (raw (tag-of b)))
-        (if (not (fixnump raw)) (r/Err "fem: invalid or excess elasticity boundary tag")
-          (let ((tag (fx+ raw 0)))
+      (let ((b (car bcs)))
+        (if (not (elastic-bc-ok? b)) (r/Err "fem: malformed elasticity boundary condition")
+          (let ((tag (lim-i64 (tag-of b))))
             (if (or (fx< tag 0) (fx> tag 2147483647) (fx= n cap)) (r/Err "fem: invalid or excess elasticity boundary tag")
               (let* ((k (fx* tag 4)) (j (fx+ k 1)) (p (fx+ k 2)) (q (fx+ k 3)) (rest (cdr bcs)) (next (fx+ n 1)))
                 (match b
@@ -163,7 +171,7 @@
   ;; Uses the scalar engine's COO compression and exact symmetric elimination.
   (def- assemble-elastic ((mesh m/FemMesh) (lim m/FemLimits) (d Material) (bx m/FemField) (by m/FemField)
                          (table (map i64 m/FemField))) -> (r/Result fem/FemAssembly str)
-    (let* ((order (m/femmesh-order mesh)) (w (fx* 2 (m/fem-width mesh))) (ew (fx* 2 (fx+ order 1)))
+    (let* ((order (m/fem-order mesh)) (w (fx* 2 (m/fem-width mesh))) (ew (fx* 2 (fx+ order 1)))
            (q (m/fem-quadrature)) (qe (m/fem-edge-quadrature)))
       (fem/fem-assemble mesh lim 2
         (lambda ((g m/FemGeom)) -> (r/Result f64-vec str)
@@ -201,7 +209,7 @@
       (match (m/fem-geometry mesh i)
         ((r/None) (r/Err "fem: invalid stress recovery element"))
         ((r/Some g)
-         (let* ((p (m/fem-shape g (m/femmesh-order mesh) 0.33333333333333333 0.33333333333333333))
+         (let* ((p (m/fem-shape g (m/fem-order mesh) 0.33333333333333333 0.33333333333333333))
                 (e (element-strain (m/femmesh-tris mesh) (sp/solveresult-x sol) (fx* i (m/fem-width mesh)) 0
                      (at p 1) (at p 2) 0.0 0.0 0.0))
                 (a (material-d11 d)) (b (material-d12 d)) (ex (at e 0)) (ey (at e 1))
@@ -213,6 +221,58 @@
              (r/Err "fem: stress recovery overflow")
              (recover mesh d sol (fx+ i 1) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out s xx)
                (fx+ s 1) yy) (fx+ s 2) xy) (fx+ s 3) vm))))))))
+
+  ;; Samples the independent essential displacement components on each boundary tag.
+  (def- elastic-clamps ((mesh m/FemMesh) (lim m/FemLimits) (table (map i64 m/FemField))) -> (r/Result fem/FemConstraints str)
+    (fem/fem-constraints mesh lim 2
+      (lambda ((tag i64) (x f64) (y f64) (c i64)) -> (r/Option f64)
+        (let ((k (fx+ (fx* tag 4) c)))
+          (if (has table k) (r/Some (funcall (get-or table k fem/fem-zero) x y)) (r/None))))))
+
+  ;; Tests the constrained traces for all three rigid modes, component by component.
+  (def- rigid-clamped? ((mesh m/FemMesh) (bc fem/FemConstraints)) -> bool
+    (let* ((n (m/fem-triangle-count mesh)) (mask (fem/femconstraints-mask bc))
+           (marks (rigid-marks mesh mask 0 0 (i32-vec-make n -1) (i32-vec-make n -1) (i32-vec-make n 0))))
+      (rigid-fixed-p (m/femmesh-component mesh) marks 0)))
+
+  ;; Refines known representations at the raw-input API boundary.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Assembles material and loads; raw mode deliberately retains the rigid-body nullspace.
+  (def- elastic-system ((mesh m/FemMesh) (lim m/FemLimits) (d Material) (bx m/FemField) (by m/FemField)
+                        (bcs (list ElasticBC)) (constrained bool)) -> (r/Result (pair sp/CsrMatrix f64-vec) str)
+    (match (bcs-table bcs (map) 0 (lim-i64 (m/femlimits-nodes lim)))
+      ((r/Err why) (r/Err why))
+      ((r/Ok table)
+       (if constrained
+         (match (elastic-clamps mesh lim table)
+           ((r/Err why) (r/Err why))
+           ((r/Ok bc)
+            (if (not (rigid-clamped? mesh bc)) (r/Err "fem: unconstrained rigid-body mode")
+              (match (assemble-elastic mesh lim d bx by table)
+                ((r/Err why) (r/Err why))
+                ((r/Ok a) (fem/fem-apply-constraints a bc))))))
+         (match (assemble-elastic mesh lim d bx by table)
+           ((r/Err why) (r/Err why))
+           ((r/Ok a) (r/Ok (cons (fem/femassembly-matrix a) (fem/femassembly-rhs a)))))))))
+
+  ;; Checks geometry, allocation and material before assembly or sampling callbacks.
+  (def- (elastic-form a b) ((mesh a) (lim b) (young f64) (nu f64) (mode sym) (bx m/FemField) (by m/FemField)
+                            (bcs (list ElasticBC)) (constrained bool)) -> (r/Result (pair sp/CsrMatrix f64-vec) str)
+    (if (not (fem/fem-layout-valid-p mesh lim 2)) (r/Err "fem: invalid elasticity mesh or assembly limits")
+      (match (material young nu mode)
+        ((r/Err why) (r/Err why))
+        ((r/Ok d) (elastic-system (narrow mesh) (narrow lim) d bx by bcs constrained)))))
+
+  ;; Returns the unconstrained form for energy and rigid-body checks, ignoring clamp values.
+  (def (fem-elasticity-form a b) ((mesh a) (lim b) (young f64) (nu f64) (mode sym) (bx m/FemField) (by m/FemField)
+                                  (bcs (list ElasticBC))) -> (r/Result (pair sp/CsrMatrix f64-vec) str)
+    (elastic-form mesh lim young nu mode bx by bcs nil))
+
+  ;; Assembles the constrained interleaved SPD form after rejecting floating components.
+  (def (fem-assemble-elasticity a b) ((mesh a) (lim b) (young f64) (nu f64) (mode sym) (bx m/FemField) (by m/FemField)
+                                      (bcs (list ElasticBC))) -> (r/Result (pair sp/CsrMatrix f64-vec) str)
+    (elastic-form mesh lim young nu mode bx by bcs t))
 
   ;; Rejects missing rigid-mode constraints before allocating the global matrix.
   (def- solve-elastic ((mesh m/FemMesh) (lim m/FemLimits) (d Material) (bx m/FemField) (by m/FemField)

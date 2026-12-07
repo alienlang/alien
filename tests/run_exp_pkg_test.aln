@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|ecc|pcloud|sdp|quad_nd|bvp_colloc] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|ecc|pcloud|sdp|quad_nd|bvp_colloc] ...
 ;;;   specfn Pure real special functions, independent numerical oracles, AIR-L and SHA-256 parity, 57,600 edge trials per heap mode.
 ;;;   bvp_colloc Pure 4th-order Lobatto IIIA BVP collocation, O(M*n^3) pivoted ABD, eigenvalue/continuation oracles, SHA-256 parity across all targets, and 51,200 hostile/wide-int/forged-struct trials per heap mode.
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
@@ -4461,6 +4461,61 @@
       (run-pure-a64-marker repo-dir alien tmp-dir "exp_fem_edge" "tests/exp_fem_edge_test.aln"
         "FEM_EDGE_OK 52000 trials, zero raises"))))
 
+;; Emits verified AIR-L for each public FEM2D module without retaining stdout in the runner.
+(def- fem2d-air (repo-dir alien tmp-dir mods tally) (!io !exec)
+  (if (null mods) tally
+    (let ((m (car mods)))
+      (fem2d-air repo-dir alien tmp-dir (cdr mods)
+        (run-marker-check repo-dir (cat "exp." m " --emit-air-l")
+          (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" (cat "lib/exp/" m ".aln")
+            "--emit-air-l" "--out" (sh/path-join tmp-dir (cat m ".air-l"))) nil nil tally)))))
+
+;; Uses a live independent SciPy assembly/solve when NumPy and SciPy are installed.
+(def- fem2d-scipy (repo-dir alien tmp-dir suite tally) (!io !fs-ro !exec)
+  (let* ((python (or (env-nonempty-nil "ALIEN_PYTHON_BIN") (sh/which "python3")))
+         (env (list (cons "OPENBLAS_NUM_THREADS" "1") (cons "OMP_NUM_THREADS" "1")))
+         (bin (sh/path-join tmp-dir "fem2d_scipy")))
+    (cond
+      ((or (null python) (not (sh/exec-p python))) (progn (print "[SKIP] FEM2D SciPy: python3 not found") tally))
+      ((not (fx= (at (sh/exec-in-dir repo-dir env (list python "-c" "import numpy, scipy.sparse.linalg") "") 0) 0))
+       (progn (print "[SKIP] FEM2D SciPy: NumPy or SciPy not available") tally))
+      (t
+       (let* ((compiled (transcript-build repo-dir alien (list "-O2") suite bin))
+              (data (if compiled (sh/exec-in-dir repo-dir nil (list bin "--call" "scipy-input") "") (vec 1 "" "failed to build oracle")))
+              (out (if (fx= (at data 0) 0)
+                     (sh/exec-in-dir repo-dir env (list python "bench/fem2d/baseline.py" "oracle") (at data 1)) data)))
+         (if (and (fx= (at out 0) 0) (s/contains (at out 1) "FEM2D_SCIPY_OK"))
+           (progn (print (cat "[PASS] " (s/trim (at out 1)))) (cons (fx+ (car tally) 1) (cdr tally)))
+           (progn (print (cat "[FAIL] FEM2D SciPy: " (at out 1) (at out 2))) (cons (car tally) (fx+ (cdr tally) 1)))))))))
+
+;; Checks allocation, RSS and deadline bounds in each new heap using GNU time when available.
+(def- fem2d-edges (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "exp_fem2d_edge")) (timer (sh/which "time"))
+         (src "tests/exp_fem2d_edge_test.aln") (marker "FEM2D_EDGE_OK TRIALS=64000 RAISES=0")
+         (built (run-marker-check repo-dir "FEM2D edge strict and pure build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin" bin) nil nil tally))
+         (gnu (and timer (s/contains (at (sh/exec-cmd (list timer "--version") "") 1) "GNU")))
+         (cmd (if gnu (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (lim (mem-limits 16777216 268435456 (if gnu 65536 0))))
+    (if (not gnu) (print "[SKIP] FEM2D edge RSS: GNU time not found") nil)
+    (if (not (sh/exec-p bin)) built
+      (->> built
+        (run-peak-live-case cmd "FEM2D 64,000 edge cases -O2" "main" marker lim)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "FEM2D 64,000 edge cases GC64K" "main" marker lim)))))
+
+;; Gates standalone compilation, AIR-L validation, manufactured solutions and bounded rejection.
+(def- run-fem2d (repo-dir alien tmp-dir tally) (!io !fs !exec)
+  (let ((mods (list "fem_mesh" "fem_assemble" "fem_solve")) (suite "tests/exp_fem2d_test.aln"))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (scicomp-compiles repo-dir alien tmp-dir mods)
+      (fem2d-air repo-dir alien tmp-dir mods)
+      (run-reject-check repo-dir alien tmp-dir "fem2d-private-limits.aln" "FEM2D raw limits constructor is private"
+        "(import exp.fem_mesh :as m)\n(def main () (m/make-femlimits 10 10 10))\n" "not exported")
+      (transcript-parity repo-dir alien tmp-dir "exp_fem2d" suite)
+      (fem2d-edges repo-dir alien tmp-dir)
+      (fem2d-scipy repo-dir alien tmp-dir suite))))
+
 ;; Compiles and hashes the exact printed oracle transcript, retaining diagnostics on a failed run.
 (def- spice-transcript ((repo-dir str) (args (list str)) (sha str) (timeout-bin str)) -> str (!io !exec)
   (let ((res (sh/exec-in-dir repo-dir nil (append (list timeout-bin "30") args) "")))
@@ -5600,7 +5655,8 @@
          (t82gb (if (or all-p (equal section "cas_groebner")) (run-cas-groebner repo-dir alien tmp-dir t82) t82))
          (t83 (if (or all-p (equal section "dsp")) (run-dsp repo-dir alien tmp-dir t82gb) t82gb))
          (t84 (if (or all-p (equal section "fem")) (run-fem repo-dir alien tmp-dir t83) t83))
-         (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir t84) t84))
+         (fem2d (if (or all-p (equal section "fem2d")) (run-fem2d repo-dir alien tmp-dir t84) t84))
+         (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir fem2d) fem2d))
          (tb (if (or all-p (equal section "bayes_nuts")) (run-bayes-nuts repo-dir alien tmp-dir t85) t85))
          (t86 (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir tb) tb))
          (t87 (if (or all-p (equal section "html5")) (run-html5 repo-dir alien tmp-dir t86) t86))
@@ -5936,7 +5992,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
