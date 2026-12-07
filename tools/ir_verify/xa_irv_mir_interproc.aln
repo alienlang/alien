@@ -38,7 +38,9 @@
 ;; Proven SysV argument mask of the dynamic closure dispatch through `treg` at `i + 1`: scanning backward within
 ;; straight-line code, `treg` must be last written by the code-pointer load `(2 treg clo 4)`, and `clo` (followed back
 ;; through plain `mov` copies, never otherwise rewritten) must have passed the exact arity guard
-;; `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments.
+;; `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments. The
+;; guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), or a reload of the frame
+;; slot `clo` was reloaded from (xav-amir-clo-slot-scan).
 ;; Anything else (no guard, no branch, another register, a call or label on the way) fails closed to all six (966).
 (def- xav-amir-clo-arity-mask ((imap xai-inst-vec) (i i64) (treg i64)) -> i64
   (xav-amir-clo-tgt-scan imap i 24 treg))
@@ -55,31 +57,82 @@
          (xav-amir-clo-tgt-scan imap (fx- i 1) (fx- rem 1) treg))
         ((and (fx= op 2) (equal (xav-i1 ins) treg) (equal (xav-i3 ins) 4) (fixnump (xav-i2 ins))
               (not (fx= (xav-i2 ins) treg)))
-         (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) (xav-i2 ins)))
+         (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) (xav-i2 ins) -1 0))
         (t 966)))))
 
-;; Look backward for the arity guard `(2 r clo 12) (10 r K) (5|6 "ne" ...)` of closure register `clo`, following plain
-;; `mov clo, src` copies to `src`; any other write to `clo`, a call or a label fails closed (966).
-(def- xav-amir-clo-chk-scan ((imap xai-inst-vec) (i i64) (rem i64) (clo i64)) -> i64
+;; The exact arity guard `(2 r x 12) (10 r K) (5|6 "ne" ...)` ending at `i`: `(x . K)`, `x` the closure register whose
+;; arity field is tested and `K` its proven argument count (0..6), or nil. Callers check the loaded `r` themselves.
+(def- xav-amir-clo-guard-at ((imap xai-inst-vec) (i i64))
+  (let ((ins (at imap i)))
+    (if (and (fx>= i 2) (or (fx= (car ins) 5) (fx= (car ins) 6)) (equal (xav-i1 ins) "ne"))
+      (let ((cmp (at imap (fx- i 1)))
+            (ld (at imap (fx- i 2))))
+        (if (and (fx= (car cmp) 10) (fx= (car ld) 2) (equal (xav-i1 cmp) (xav-i1 ld)) (equal (xav-i3 ld) 12)
+                 (fixnump (xav-i2 ld)) (fixnump (xav-i2 cmp)) (fx>= (xav-i2 cmp) 0) (fx<= (xav-i2 cmp) 6))
+          (cons (xav-i2 ld) (xav-i2 cmp))
+          nil))
+      nil)))
+
+;; Look backward for the arity guard of closure register `clo`, following plain `mov clo, src` copies to `src`; any
+;; other write to `clo`, a call or a label fails closed (966). A guard on another register `x` stays pending (`px`
+;; with arity `pk`; `px` -1 when none) and proves `pk` when the nearest earlier write to `clo` or `x` is the copy
+;; `mov clo, x` or `mov x, clo`, so `x` held the closure at the guard (any other write to `x` drops it). A reload
+;; `(2 clo 5 off)` from a frame slot continues with that slot's guards (xav-amir-clo-slot-scan).
+(def- xav-amir-clo-chk-scan ((imap xai-inst-vec) (i i64) (rem i64) (clo i64) (px i64) (pk i64)) -> i64
   (if (or (fx< i 2) (fx< rem 0))
     966
     (let* ((ins (at imap i))
-           (op (car ins)))
+           (op (car ins))
+           (w (xav-gpr-write-superset ins))
+           (g (xav-amir-clo-guard-at imap i)))
       (cond
         ((or (fx= op 0) (fx= op 9) (fx= op 59)) 966)
-        ((and (or (fx= op 5) (fx= op 6)) (equal (xav-i1 ins) "ne"))
-         (let ((cmp (at imap (fx- i 1)))
-               (ld (at imap (fx- i 2))))
-           (if (and (fx= (car cmp) 10) (fx= (car ld) 2) (equal (xav-i1 cmp) (xav-i1 ld)) (equal (xav-i2 ld) clo)
-                    (equal (xav-i3 ld) 12) (not (equal (xav-i1 ld) clo))
-                    (fixnump (xav-i2 cmp)) (fx>= (xav-i2 cmp) 0) (fx<= (xav-i2 cmp) 6))
-             (xav-amir-arity-mask (xav-i2 cmp))
-             (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) clo))))
-        ((fx= (fxand (xav-gpr-write-superset ins) (xav-bitm clo)) 0)
-         (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) clo))
+        ((and (fx>= px 0) (fx= op 1)
+              (or (and (equal (xav-i1 ins) clo) (equal (xav-i2 ins) px))
+                  (and (equal (xav-i1 ins) px) (equal (xav-i2 ins) clo))))
+         (xav-amir-arity-mask pk))
+        ((and (pairp g) (equal (car g) clo) (not (equal (xav-i1 (at imap (fx- i 2))) clo)))
+         (xav-amir-arity-mask (cdr g)))
+        ;; A guard on another register: resume before its arity load, which may overwrite that register.
+        ((and (pairp g) (not (equal (car g) clo)) (not (equal (xav-i1 (at imap (fx- i 2))) clo)))
+         (xav-amir-clo-chk-scan imap (fx- i 3) (fx- rem 3) clo (car g) (cdr g)))
+        ((fx= (fxand w (xav-bitm clo)) 0)
+         (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) clo
+           (if (and (fx>= px 0) (not (fx= (fxand w (xav-bitm px)) 0))) -1 px) pk))
         ((and (fx= op 1) (equal (xav-i1 ins) clo) (fixnump (xav-i2 ins)))
-         (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) (xav-i2 ins)))
+         (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) (xav-i2 ins)
+           (if (equal (xav-i2 ins) px) -1 px) pk))
+        ((and (fx= op 2) (equal (xav-i1 ins) clo) (equal (xav-i2 ins) 5) (fixnump (xav-i3 ins)))
+         (xav-amir-clo-slot-scan imap (fx- i 1) (fx- rem 1) (xav-i3 ins)))
         (t 966)))))
+
+;; True when `ins` may write the 8-byte frame slot `[rbp + off]`: a store to an overlapping rbp offset, any store
+;; through another base or a SIB address (a frame address can escape into a register), or a string move or syscall.
+(def- xav-amir-may-write-slot-p ((ins list) (off i64)) -> bool
+  (let ((op (car ins)))
+    (or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 72) (fx= op 73) (fx= op 74)
+        (bind (mk b d w) (xav-amir-mem-info ins)
+          (or (fx= mk 7)
+              (and (or (fx= mk 3) (fx= mk 4) (fx= mk 5))
+                   (or (not (equal b 5)) (not (fixnump d)) (not (fixnump w))
+                       (and (fx< d (fx+ off 8)) (fx< off (fx+ d w))))))))))
+
+;; Look backward for the arity guard of the closure held in frame slot `[rbp + off]`: a guard whose arity load
+;; `(2 r y 12)` follows the reload `(2 y 5 off)` of the same slot proves `K` while nothing between it and the dispatch's
+;; own reload may write the slot (xav-amir-may-write-slot-p); a call or label fails closed (966).
+(def- xav-amir-clo-slot-scan ((imap xai-inst-vec) (i i64) (rem i64) (off i64)) -> i64
+  (if (or (fx< i 3) (fx< rem 0))
+    966
+    (let* ((ins (at imap i))
+           (op (car ins))
+           (g (xav-amir-clo-guard-at imap i))
+           (sl (at imap (fx- i 3))))
+      (cond
+        ((or (fx= op 0) (fx= op 9) (fx= op 59)) 966)
+        ((and (pairp g) (fx= (car sl) 2) (equal (xav-i1 sl) (car g)) (equal (xav-i2 sl) 5) (equal (xav-i3 sl) off))
+         (xav-amir-arity-mask (cdr g)))
+        ((xav-amir-may-write-slot-p ins off) 966)
+        (t (xav-amir-clo-slot-scan imap (fx- i 1) (fx- rem 1) off))))))
 
 ;; True when block `[idx, end)` is a trap-only leaf: it touches no memory and no stack (no load, store, lea, push,
 ;; pop or string move) and ends in a non-returning trap transfer, so frame spills feeding only it are dead.
