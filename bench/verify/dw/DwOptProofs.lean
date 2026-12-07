@@ -1940,9 +1940,108 @@ theorem sql_render_quote_injective (a b : List Char)
           simp only [ieeeLt, ieeeEq, decide_eq_true_eq, beq_iff_eq] at hge
           omega
 
+  -- Abstract byte layout after shape, dtype and extent validation. This model
+  -- does not prove the Alien implementation or C ABI. The cursor is the last
+  -- unpadded end; the empty suffix aligns the final stride for the next slot.
+  private def align256 (n : Nat) : Nat := (n + 255) / 256 * 256
+
+  theorem align256_ge (n : Nat) : n ≤ align256 n := by
+    unfold align256
+    omega
+
+  theorem align256_mod (n : Nat) : align256 n % 256 = 0 := by
+    unfold align256
+    omega
+
+  private def packSlab (cursor : Nat) : List Nat → List (Nat × Nat)
+    | [] => []
+    | size :: rest =>
+        let start := align256 cursor
+        (start, size) :: packSlab (start + size) rest
+
+  private def slabStride (cursor : Nat) : List Nat → Nat
+    | [] => align256 cursor
+    | size :: rest => slabStride (align256 cursor + size) rest
+
+  private theorem packSlab_start_ge (sizes : List Nat) (cursor : Nat) (x : Nat × Nat)
+      (hx : x ∈ packSlab cursor sizes) : cursor ≤ x.1 := by
+    induction sizes generalizing cursor with
+    | nil => simp [packSlab] at hx
+    | cons size rest ih =>
+      simp only [packSlab, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact align256_ge cursor
+      · have h := ih (align256 cursor + size) hx
+        have hbase := align256_ge cursor
+        omega
+
+  theorem packed_slab_aligned (sizes : List Nat) (cursor : Nat) (x : Nat × Nat)
+      (hx : x ∈ packSlab cursor sizes) : x.1 % 256 = 0 := by
+    induction sizes generalizing cursor with
+    | nil => simp [packSlab] at hx
+    | cons size rest ih =>
+      simp only [packSlab, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact align256_mod cursor
+      · exact ih _ hx
+
+  -- Ordered half-open extents, including zero-length slices that may share a start.
+  theorem packed_slab_pairwise_nonoverlap (sizes : List Nat) (cursor : Nat) :
+      (packSlab cursor sizes).Pairwise (fun a b => a.1 + a.2 ≤ b.1) := by
+    induction sizes generalizing cursor with
+    | nil => simp [packSlab]
+    | cons size rest ih =>
+      simp only [packSlab, List.pairwise_cons]
+      exact ⟨fun x hx => packSlab_start_ge rest _ x hx, ih _⟩
+
+  private theorem slabStride_ge (sizes : List Nat) (cursor : Nat) : cursor ≤ slabStride cursor sizes := by
+    induction sizes generalizing cursor with
+    | nil => exact align256_ge cursor
+    | cons size rest ih =>
+      exact Nat.le_trans (Nat.le_trans (align256_ge cursor) (Nat.le_add_right _ _)) (ih _)
+
+  theorem packed_slab_contained (sizes : List Nat) (cursor : Nat) (x : Nat × Nat)
+      (hx : x ∈ packSlab cursor sizes) : x.1 + x.2 ≤ slabStride cursor sizes := by
+    induction sizes generalizing cursor with
+    | nil => simp [packSlab] at hx
+    | cons size rest ih =>
+      simp only [packSlab, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact slabStride_ge rest _
+      · exact ih _ hx
+
+  theorem slab_stride_aligned (sizes : List Nat) (cursor : Nat) : slabStride cursor sizes % 256 = 0 := by
+    induction sizes generalizing cursor with
+    | nil => exact align256_mod cursor
+    | cons size rest ih => exact ih _
+
+  -- Division avoids computing an unchecked product in the budget guard.
+  theorem double_buffer_fits (total budget : Nat) (h : total ≤ budget / 2) : 2 * total ≤ budget := by
+    omega
+
+  -- A chain of validated adjacent offsets is ordered up to the terminal sentinel.
+  theorem csr_offsets_monotone (offset : Nat → Nat) (rows i j : Nat)
+      (step : ∀ k < rows, offset k ≤ offset (k + 1)) (hij : i ≤ j) (hj : j ≤ rows) :
+      offset i ≤ offset j := by
+    induction j with
+    | zero => have : i = 0 := by omega
+              simp [this]
+    | succ j ih =>
+      by_cases h : i ≤ j
+      · exact Nat.le_trans (ih h (by omega)) (step j (by omega))
+      · have : i = j + 1 := by omega
+        simp [this]
+
+  theorem csr_neighbor_bounds (offset : Nat → Nat) (rows nnz i : Nat)
+      (step : ∀ k < rows, offset k ≤ offset (k + 1)) (last : offset rows = nnz) (hi : i < rows) :
+      offset i ≤ offset (i + 1) ∧ offset (i + 1) ≤ nnz := by
+    refine ⟨step i hi, ?_⟩
+    rw [← last]
+    exact csr_offsets_monotone offset rows (i + 1) rows step (by omega) (Nat.le_refl _)
+
 end AlienDwProofs
 
--- Strict axiom audit across all 132 verified theorems (must use ONLY propext, Quot.sound, Classical.choice; 0 sorryAx!)
+-- Strict axiom audit (allowed axioms: propext, Quot.sound, Classical.choice; no sorryAx).
 #print axioms AlienDwProofs.zm_skip_lt_notnull
 #print axioms AlienDwProofs.zm_skip_le_notnull
 #print axioms AlienDwProofs.zm_skip_eq_notnull
@@ -2073,6 +2172,15 @@ end AlienDwProofs
 #print axioms AlienDwProofs.iceberg_schema_match_equiv
 #print axioms AlienDwProofs.iceberg_multi_file_union_rows_conserved
 #print axioms AlienDwProofs.htap_all_chunks_schema_compat_sound
+#print axioms AlienDwProofs.align256_ge
+#print axioms AlienDwProofs.align256_mod
+#print axioms AlienDwProofs.packed_slab_aligned
+#print axioms AlienDwProofs.packed_slab_pairwise_nonoverlap
+#print axioms AlienDwProofs.packed_slab_contained
+#print axioms AlienDwProofs.slab_stride_aligned
+#print axioms AlienDwProofs.double_buffer_fits
+#print axioms AlienDwProofs.csr_offsets_monotone
+#print axioms AlienDwProofs.csr_neighbor_bounds
 #print axioms AlienDwProofs.topn_non_nan_total_order_trichotomy
 #print axioms AlienDwProofs.topn_non_nan_cutoff_pruning_sound
 #print axioms AlienDwProofs.sumCaseInt_fold_shift
