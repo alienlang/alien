@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 45 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3519,8 +3519,1024 @@ function xavPolNegCloCases() {
 }
 
 /**
+ * Positive regressions for x86-64 compact callee-save frames, module-local no-alloc calls, and verifier IPRA.
+ * Every fixture runs under both Tier A and Tier B (`--strict-unpriv`) via `xav-run-pol-pos-loop`.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolPosS1Cases() {
+  const leafOk = ["xfn_s1p_leaf", 0n, 80n, true, [[0n, "xfn_s1p_leaf"], [1n, 0n, 7n], [11n, 0n, 1n], [21n]]];
+  return [
+    [
+      "s1-pos-compact-cs-local-ipra-sib",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p1",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1p1"],
+            [1n, 10n, 7n],
+            [28n, 6n, 6n],
+            [5n, "e", 90n],
+            [18n, 3n],
+            [1n, 3n, 2n],
+            [9n, "xfn_s1p_leaf"],
+            [188n, 10n, 3n, 0n],
+            [19n, 3n],
+            [21n],
+            [0n, 90n],
+            [4n, 0n, -1n],
+            [21n]
+          ]
+        ],
+        leafOk
+      ])
+    ],
+    [
+      "s1-pos-compact-4cs-r12-sub8",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p2",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1p2"],
+            [18n, 3n],
+            [18n, 14n],
+            [18n, 15n],
+            [18n, 12n],
+            [12n, 4n, 8n],
+            [1n, 3n, 7n],
+            [1n, 14n, 6n],
+            [1n, 15n, 2n],
+            [1n, 12n, 1n],
+            [9n, "xfn_s1p_leaf"],
+            [23n, 0n, 12n],
+            [23n, 0n, 3n],
+            [23n, 0n, 14n],
+            [23n, 0n, 15n],
+            [11n, 4n, 8n],
+            [19n, 12n],
+            [19n, 15n],
+            [19n, 14n],
+            [19n, 3n],
+            [21n]
+          ]
+        ],
+        leafOk
+      ])
+    ],
+    [
+      "s1-pos-unframed-sub8-local-call",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p3",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1p3"],
+            [12n, 4n, 8n],
+            [1n, 9n, 6n],
+            [9n, "xfn_s1p_leaf"],
+            [23n, 0n, 9n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        leafOk
+      ])
+    ],
+    [
+      "s1-pos-framed-nhr-calls-compact-r12",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p4",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1p4"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870755n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [3n, 5n, -24n, 13n],
+            [4n, 12n, 40n],
+            [4n, 13n, 8n],
+            [9n, "xfn_s1p4_sub"],
+            [23n, 0n, 12n],
+            [23n, 0n, 13n],
+            [2n, 12n, 5n, -16n],
+            [2n, 13n, 5n, -24n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_s1p4_sub",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1p4_sub"], [18n, 12n], [1n, 12n, 7n], [1n, 0n, 12n], [19n, 12n], [21n]]
+        ]
+      ])
+    ],
+    [
+      "s1-pos-ipra-clean-preserves-r8-load",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p5",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1p5"],
+            [12n, 4n, 8n],
+            [1n, 8n, 7n],
+            [9n, "xfn_s1p5_clean"],
+            [2n, 0n, 8n, 0n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1p5_clean", 0n, 80n, true, [[0n, "xfn_s1p5_clean"], [4n, 0n, 2n], [21n]]]
+      ])
+    ],
+    [
+      "s1-pos-ipra-no-tc-leaf-preserves-r8",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p6",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1p6"],
+            [12n, 4n, 8n],
+            [1n, 8n, 7n],
+            [9n, "xfn_s1p6_leaf"],
+            [2n, 0n, 8n, 0n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1p6_leaf", 0n, 80n, true, [[0n, "xfn_s1p6_leaf"], [4n, 0n, 7n], [21n]]]
+      ])
+    ],
+    [
+      "s1-pos-jtbl-ubnd-without-ipra-call",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p7",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1p7"],
+            [12n, 4n, 8n],
+            [1n, 8n, 7n],
+            [31n, 8n, 1n],
+            [15n, 11n, "xjtbl_s1p7"],
+            [44n, 11n, 11n, 8n],
+            [60n, 11n],
+            [0n, "xjta_s1p7"],
+            [11n, 4n, 8n],
+            [4n, 0n, 1n],
+            [21n],
+            [0n, "xjtd_s1p7"],
+            [11n, 4n, 8n],
+            [4n, 0n, 2n],
+            [21n]
+          ],
+          [["xjtbl_s1p7", "xjta_s1p7", "xjtd_s1p7"]]
+        ]
+      ])
+    ]
+  ];
+}
+
+/**
+ * Negative security regressions attacking compact callee-save frames and unframed local-call rules.
+ * Field 2 (`t`) runs each case in Tier B (`--strict-unpriv`) to match the S1 positive controls (`S1-P1..S1-P7`).
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolNegS1FrameCases() {
+  const leafOk = ["xfn_s1nf_leaf", 0n, 80n, true, [[0n, "xfn_s1nf_leaf"], [4n, 0n, 1n], [21n]]];
+  return [
+    [
+      "s1-neg-compact-mismatched-pop-order",
+      true,
+      xavPolDump("xfn_s1n1", 0n, [[0n, "xfn_s1n1"], [18n, 3n], [18n, 14n], [4n, 3n, 1n], [4n, 14n, 2n], [19n, 3n], [19n, 14n], [21n]]),
+      "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot"
+    ],
+    [
+      "s1-neg-compact-pop-wrong-reg",
+      true,
+      xavPolDump("xfn_s1n2", 0n, [[0n, "xfn_s1n2"], [18n, 3n], [4n, 3n, 1n], [19n, 0n], [21n]]),
+      "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot"
+    ],
+    [
+      "s1-neg-compact-overwrite-save-slot",
+      true,
+      xavPolDump("xfn_s1n3", 0n, [[0n, "xfn_s1n3"], [18n, 3n], [3n, 4n, 0n, 7n], [4n, 3n, 1n], [19n, 3n], [21n]]),
+      "R3/R4 write overwrites saved callee-saved register slot"
+    ],
+    [
+      "s1-neg-compact-add-rsp-skip-save",
+      true,
+      xavPolDump("xfn_s1n4", 0n, [[0n, "xfn_s1n4"], [18n, 3n], [4n, 3n, 1n], [11n, 4n, 8n], [21n]]),
+      "invalid add rsp, 8"
+    ],
+    [
+      "s1-neg-compact-stack-underflow",
+      true,
+      xavPolDump("xfn_s1n5", 0n, [[0n, "xfn_s1n5"], [18n, 3n], [19n, 3n], [19n, 0n], [21n]]),
+      "pop underflow (rsp > 0)"
+    ],
+    [
+      "s1-neg-compact-unpopped-ret",
+      true,
+      xavPolDump("xfn_s1n6", 0n, [[0n, "xfn_s1n6"], [18n, 3n], [4n, 3n, 1n], [21n]]),
+      "R3 violation: ret with non-zero rsp=-8"
+    ],
+    [
+      "s1-neg-compact-write-after-pop",
+      true,
+      xavPolDump("xfn_s1n7", 0n, [[0n, "xfn_s1n7"], [18n, 3n], [19n, 3n], [4n, 3n, 1n], [21n]]),
+      "R3/R4 violation: write to unsaved callee-saved reg rbx"
+    ],
+    [
+      "s1-neg-compact-merge-mismatch",
+      true,
+      xavPolDump("xfn_s1n8", 0n, [
+        [0n, "xfn_s1n8"],
+        [28n, 7n, 7n],
+        [5n, "e", 80n],
+        [18n, 3n],
+        [7n, 81n],
+        [0n, 80n],
+        [18n, 0n],
+        [0n, 81n],
+        [19n, 0n],
+        [21n]
+      ]),
+      "MIR frame state mismatch at merge"
+    ],
+    [
+      "s1-neg-compact-push-rbp-after-cs",
+      true,
+      xavPolDump("xfn_s1n9", 0n, [
+        [0n, "xfn_s1n9"],
+        [18n, 3n],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1515870755n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [19n, 3n],
+        [21n]
+      ]),
+      "non-canonical push rbp"
+    ],
+    [
+      "s1-neg-compact-r12-alloc-before-dirty",
+      true,
+      xavPolDump("xfn_s1n10", 0n, [[0n, "xfn_s1n10"], [18n, 12n], [4n, 12n, 9n], [4n, 7n, 16n], [9n, "rt_alloc"], [19n, 12n], [21n]]),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-framed-nhr-alloc-before-dirty",
+      true,
+      xavPolDump("xfn_s1n10b", 0n, [
+        [0n, "xfn_s1n10b"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1515870755n],
+        [12n, 4n, 24n],
+        [3n, 5n, -16n, 12n],
+        [3n, 5n, -24n, 13n],
+        [4n, 7n, 16n],
+        [9n, "rt_alloc"],
+        [2n, 12n, 5n, -16n],
+        [2n, 13n, 5n, -24n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"
+    ],
+    [
+      "s1-neg-compact-r12-nursery-bump-before-save",
+      true,
+      xavPolFnsDump([["xfn_s1n11", 0n, 80n, true, [[0n, "xfn_s1n11"], [11n, 12n, 16n], [18n, 12n], [19n, 12n], [21n]]]]),
+      "unauthorized write to nursery pointer r12"
+    ],
+    [
+      "s1-neg-unframed-unaligned-call-0",
+      true,
+      xavPolFnsDump([["xfn_s1n12", 0n, 80n, true, [[0n, "xfn_s1n12"], [9n, "xfn_s1nf_leaf"], [21n]]], leafOk]),
+      "unaligned rsp=0 at unframed call"
+    ],
+    [
+      "s1-neg-unframed-unaligned-call-16",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n13",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n13"], [18n, 3n], [18n, 14n], [9n, "xfn_s1nf_leaf"], [19n, 14n], [19n, 3n], [21n]]
+        ],
+        leafOk
+      ]),
+      "unaligned rsp=-16 at unframed call"
+    ],
+    [
+      "s1-neg-unframed-external-call-strict",
+      true,
+      xavPolDump("xfn_s1n14", 0n, [[0n, "xfn_s1n14"], [12n, 4n, 8n], [9n, "xfn_s1n14_ext"], [11n, 4n, 8n], [21n]]),
+      "forbidden cross-unit call/jump under --strict-unpriv: xfn_s1n14_ext"
+    ],
+    [
+      "s1-neg-unframed-alloc-local-call",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n15",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n15"], [12n, 4n, 8n], [9n, "xfn_s1n15_alloc"], [11n, 4n, 8n], [21n]]
+        ],
+        [
+          "xfn_s1n15_alloc",
+          1n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n15_alloc"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1n],
+            [20n, 7n],
+            [4n, 7n, 24n],
+            [9n, "rt_alloc"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ]),
+      "R4 violation: GC-capable call xfn_s1n15_alloc without counted frame header"
+    ]
+  ];
+}
+
+/**
+ * Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
+ * r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolNegS1NhrCases() {
+  return [
+    [
+      "s1-neg-nhr-unordered-write-after-pop",
+      true,
+      xavPolDump("xfn_s1n23", 0n, [[0n, "xfn_s1n23"], [18n, 12n], [19n, 12n], [4n, 12n, 42n], [21n]]),
+      "unauthorized write to nursery pointer r12"
+    ],
+    [
+      "s1-neg-nhr-dead-block-live-read-r12",
+      true,
+      xavPolDump("xfn_s1n24", 0n, [[0n, "xfn_s1n24"], [1n, 0n, 12n], [21n], [0n, 90n], [18n, 12n], [19n, 12n], [21n]]),
+      "R4 violation: read of unsaved/uninitialized heap reg r12"
+    ],
+    [
+      "s1-neg-nhr-pre-init-read-r12",
+      true,
+      xavPolDump("xfn_s1n25", 0n, [[0n, "xfn_s1n25"], [18n, 12n], [1n, 0n, 12n], [19n, 12n], [21n]]),
+      "R4 violation: read of unsaved/uninitialized heap reg r12"
+    ],
+    [
+      "s1-neg-nhr-branch-skipped-restore",
+      true,
+      xavPolDump("xfn_s1n26", 0n, [
+        [0n, "xfn_s1n26"],
+        [18n, 12n],
+        [4n, 12n, 1n],
+        [28n, 7n, 7n],
+        [5n, "e", 80n],
+        [19n, 12n],
+        [21n],
+        [0n, 80n],
+        [21n]
+      ]),
+      "R3 violation: ret with non-zero rsp=-8"
+    ],
+    [
+      "s1-neg-nhr-push-rax-pop-r12",
+      true,
+      xavPolDump("xfn_s1n27", 0n, [[0n, "xfn_s1n27"], [18n, 0n], [19n, 12n], [18n, 12n], [19n, 12n], [21n]]),
+      "unauthorized write to nursery pointer r12"
+    ],
+    [
+      "s1-neg-nhr-midstream-fake-header",
+      true,
+      xavPolDump("xfn_s1n28", 0n, [
+        [0n, "xfn_s1n28"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [20n, 1515870755n],
+        [3n, 5n, -16n, 12n],
+        [4n, 12n, 1n],
+        [2n, 12n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "unauthorized write to nursery pointer r12"
+    ],
+    [
+      "s1-neg-soffs-framed-offset0-save",
+      true,
+      xavPolDump("xfn_s1n29", 0n, [
+        [0n, "xfn_s1n29"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [3n, 5n, 0n, 3n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R3/R4 write overlaps protected frame header/retaddr"
+    ],
+    [
+      "s1-neg-soffs-unframed-offset0-save",
+      true,
+      xavPolDump("xfn_s1n30", 0n, [[0n, "xfn_s1n30"], [3n, 4n, 0n, 3n], [21n]]),
+      "unframed write overlaps saved rbp/caller frame"
+    ],
+    [
+      "s1-neg-compact-r12-calls-unwind-sibling",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n31",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n31"], [18n, 12n], [4n, 12n, 9n], [9n, "xfn_s1n31_uw"], [19n, 12n], [21n]]
+        ],
+        ["xfn_s1n31_uw", 0n, 80n, true, [[0n, "xfn_s1n31_uw"], [4n, 7n, 7n], [7n, "rt_unwind_return"]]]
+      ]),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-framed-nhr-calls-b-error-sibling",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n32",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n32"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870755n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [3n, 5n, -24n, 13n],
+            [4n, 12n, 9n],
+            [9n, "xfn_s1n32_err"],
+            [2n, 12n, 5n, -16n],
+            [2n, 13n, 5n, -24n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_s1n32_err",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n32_err"], [4n, 7n, 0n], [4n, 6n, 0n], [7n, "rt_b_error"]]
+        ]
+      ]),
+      "R4 violation: heap-register-clobbering call xfn_s1n32_err while r12/r13 borrowed"
+    ],
+    [
+      "s1-neg-compact-r12-tierA-calls-prim-oob",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_s1n33",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n33"], [18n, 12n], [4n, 12n, 9n], [9n, "xfn_s1n33_oob"], [19n, 12n], [21n]]
+        ],
+        [
+          "xfn_s1n33_oob",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n33_oob"], [12n, 4n, 8n], [9n, "rt_prim_oob"], [11n, 4n, 8n], [21n]]
+        ]
+      ]),
+      "R4 violation: trap-reaching call xfn_s1n33_oob while r12/r13 compact-saved"
+    ],
+    [
+      "s1-neg-compact-r12-direct-unwind-return",
+      true,
+      xavPolDump("xfn_s1n34", 0n, [
+        [0n, "xfn_s1n34"],
+        [18n, 12n],
+        [4n, 12n, 9n],
+        [4n, 7n, 7n],
+        [9n, "rt_unwind_return"],
+        [19n, 12n],
+        [21n]
+      ]),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-compact-merge-r12-vs-rax",
+      true,
+      xavPolDump("xfn_s1n35", 0n, [
+        [0n, "xfn_s1n35"],
+        [28n, 7n, 7n],
+        [5n, "e", 80n],
+        [18n, 12n],
+        [7n, 81n],
+        [0n, 80n],
+        [18n, 0n],
+        [0n, 81n],
+        [19n, 0n],
+        [21n],
+        [0n, 90n],
+        [19n, 12n],
+        [21n]
+      ]),
+      "MIR saved-root slot offsets mismatch at merge"
+    ],
+    [
+      "s1-neg-compact-lea-rsp-overwrite-r12",
+      true,
+      xavPolDump("xfn_s1n36", 0n, [[0n, "xfn_s1n36"], [18n, 12n], [14n, 0n, 4n, 0n], [3n, 0n, 0n, 1n], [19n, 12n], [21n]]),
+      "R3/R4 write overwrites saved callee-saved register slot"
+    ],
+    [
+      "s1-neg-nhr-shadow-rt-symbol",
+      true,
+      xavPolDump("rt_alloc", 0n, [[0n, "rt_alloc"], [4n, 0n, 1n], [21n]]),
+      "forbidden rt_* label definition in user/std IR: rt_alloc"
+    ],
+    [
+      "s1-neg-nhr-jtbl-skipped-restore",
+      true,
+      xavPolJtblDump("xfn_s1n38", 0n, [
+        [0n, "xfn_s1n38"],
+        [18n, 12n],
+        [4n, 12n, 1n],
+        [31n, 7n, 1n],
+        [15n, 11n, "xjtbl_s1n38"],
+        [44n, 11n, 11n, 7n],
+        [60n, 11n],
+        [0n, "xjta_s1n38"],
+        [19n, 12n],
+        [21n],
+        [0n, "xjtd_s1n38"],
+        [21n]
+      ], [["xjtbl_s1n38", "xjta_s1n38", "xjtd_s1n38"]]),
+      "R3 violation: ret with non-zero rsp=-8"
+    ]
+  ];
+}
+
+/** Negative security regressions attacking IPRA clobber summaries, SIB provenance, and call-clobber soundness. */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolNegS1IpraCases() {
+  return [
+    [
+      "s1-neg-ipra-clobbered-ptr-deref",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n16",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n16"],
+            [12n, 4n, 8n],
+            [1n, 8n, 7n],
+            [9n, "xfn_s1n16_leaf"],
+            [2n, 0n, 8n, 0n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1n16_leaf", 0n, 80n, true, [[0n, "xfn_s1n16_leaf"], [4n, 8n, 0n], [4n, 0n, 1n], [21n]]]
+      ]),
+      "memory access through call-clobbered register r8"
+    ],
+    [
+      "s1-neg-ipra-transitive-clobber-sib",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n17",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n17"],
+            [12n, 4n, 8n],
+            [1n, 10n, 7n],
+            [1n, 8n, 6n],
+            [9n, "xfn_s1n17_a"],
+            [188n, 10n, 8n, 0n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1n17_a", 0n, 80n, true, [[0n, "xfn_s1n17_a"], [7n, "xfn_s1n17_b"]]],
+        ["xfn_s1n17_b", 0n, 80n, true, [[0n, "xfn_s1n17_b"], [4n, 8n, 99n], [4n, 0n, 1n], [21n]]]
+      ]),
+      "SIB store through call-clobbered register"
+    ],
+    [
+      "s1-neg-ipra-implicit-rdx-clobber-sib",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n18",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n18"],
+            [12n, 4n, 8n],
+            [1n, 10n, 7n],
+            [1n, 2n, 6n],
+            [9n, "xfn_s1n18_mul"],
+            [187n, 0n, 10n, 2n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1n18_mul", 0n, 80n, true, [[0n, "xfn_s1n18_mul"], [1n, 0n, 7n], [63n, 7n], [21n]]]
+      ]),
+      "SIB load through call-clobbered register"
+    ],
+    [
+      "s1-neg-ipra-frame-ptr-sib-launder",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n19",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n19"],
+            [18n, 3n],
+            [1n, 3n, 7n],
+            [1n, 10n, 4n],
+            [9n, "xfn_s1n19_leaf"],
+            [188n, 3n, 10n, 0n],
+            [19n, 3n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1n19_leaf", 0n, 80n, true, [[0n, "xfn_s1n19_leaf"], [4n, 0n, 1n], [21n]]]
+      ]),
+      "forbidden SIB store with frame-derived index"
+    ],
+    [
+      "s1-neg-ipra-dead-not-revived-by-leaf",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n20",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n20"],
+            [12n, 4n, 8n],
+            [1n, 8n, 7n],
+            [9n, "xfn_s1n20_clob"],
+            [9n, "xfn_s1n20_clean"],
+            [2n, 0n, 8n, 0n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1n20_clob", 0n, 80n, true, [[0n, "xfn_s1n20_clob"], [4n, 8n, 1n], [4n, 0n, 1n], [21n]]],
+        ["xfn_s1n20_clean", 0n, 80n, true, [[0n, "xfn_s1n20_clean"], [4n, 0n, 2n], [21n]]]
+      ]),
+      "memory access through call-clobbered register r8"
+    ],
+    [
+      "s1-neg-ipra-noop-leaf-rax-frame-launder",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n21",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n21"], [12n, 4n, 8n], [1n, 0n, 4n], [9n, "xfn_s1n21_noop"], [11n, 4n, 8n], [21n]]
+        ],
+        ["xfn_s1n21_noop", 0n, 80n, true, [[0n, "xfn_s1n21_noop"], [21n]]]
+      ]),
+      "frame pointer passed in rax to xfn_s1n21_noop"
+    ],
+    [
+      "s1-neg-ipra-tc-callee-no-narrow",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n22",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n22"],
+            [12n, 4n, 8n],
+            [1n, 8n, 7n],
+            [9n, "xfn_s1n22_tc"],
+            [2n, 0n, 8n, 0n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1n22_tc", 0n, 80n, true, [[0n, "xfn_s1n22_tc"], [70n, 11n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "memory access through call-clobbered register r8"
+    ],
+    [
+      "s1-neg-ipra-vzeroupper-no-narrow",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n39",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n39"],
+            [12n, 4n, 8n],
+            [1n, 8n, 7n],
+            [9n, "xfn_s1n39_vz"],
+            [2n, 0n, 8n, 0n],
+            [11n, 4n, 8n],
+            [21n]
+          ]
+        ],
+        ["xfn_s1n39_vz", 0n, 80n, true, [[0n, "xfn_s1n39_vz"], [105n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "memory access through call-clobbered register r8"
+    ],
+    [
+      "s1-neg-ipra-cross-block-jtbl",
+      true,
+      xavPolJtblDump("xfn_s1n40", 0n, [
+        [0n, "xfn_s1n40"],
+        [31n, 7n, 1n],
+        [15n, 11n, "xjtbl_s1n40"],
+        [44n, 11n, 11n, 7n],
+        [0n, 90n],
+        [60n, 11n],
+        [0n, "xjta_s1n40"],
+        [4n, 0n, 1n],
+        [21n],
+        [0n, "xjtd_s1n40"],
+        [4n, 0n, 2n],
+        [21n]
+      ], [["xjtbl_s1n40", "xjta_s1n40", "xjtd_s1n40"]]),
+      "forbidden indirect jmp-r to local code label"
+    ],
+    [
+      "s1-neg-ipra-ubnds-cleared-across-call",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n41",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n41"],
+            [12n, 4n, 8n],
+            [1n, 8n, 7n],
+            [31n, 8n, 1n],
+            [9n, "xfn_s1n41_leaf"],
+            [15n, 11n, "xjtbl_s1n41"],
+            [44n, 11n, 11n, 8n],
+            [60n, 11n],
+            [0n, "xjta_s1n41"],
+            [11n, 4n, 8n],
+            [4n, 0n, 1n],
+            [21n],
+            [0n, "xjtd_s1n41"],
+            [11n, 4n, 8n],
+            [4n, 0n, 2n],
+            [21n]
+          ],
+          [["xjtbl_s1n41", "xjta_s1n41", "xjtd_s1n41"]]
+        ],
+        ["xfn_s1n41_leaf", 0n, 80n, true, [[0n, "xfn_s1n41_leaf"], [4n, 0n, 7n], [21n]]]
+      ]),
+      "not proven in [0, 2)"
+    ]
+  ];
+}
+
+/**
+ * R2 adversarial hardening negatives covering H-new-1 (compact tk=2 traps), C1 (push/pop/push and dead-block pop),
+ * R2-H1 (compact calling rt-nhr-safe helpers directly/transitively), and R2-M1 (arbitrary framed spill & compact read).
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolNegS1R2Cases() {
+  return [
+    [
+      "s1-neg-r2-compact-direct-tk2-trap",
+      true,
+      xavPolDump("xfn_s1n42", 0n, [[0n, "xfn_s1n42"], [18n, 12n], [4n, 12n, 9n], [9n, "rt_type_err"], [19n, 12n], [21n]]),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-r2-compact-calls-tk2-sibling",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n42b",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n42b"], [18n, 12n], [4n, 12n, 9n], [9n, "xfn_s1n42b_te"], [19n, 12n], [21n]]
+        ],
+        ["xfn_s1n42b_te", 0n, 80n, true, [[0n, "xfn_s1n42b_te"], [7n, "rt_type_err"]]]
+      ]),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-r3-b1-framed-calls-compact-tk2-pruned",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n42c_top",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n42c_top"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870755n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [3n, 5n, -24n, 13n],
+            [4n, 12n, 1n],
+            [9n, "xfn_s1n42c_mid"],
+            [2n, 12n, 5n, -16n],
+            [2n, 13n, 5n, -24n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_s1n42c_mid",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n42c_mid"], [18n, 12n], [4n, 12n, 2n], [9n, "xfn_s1n42c_bot"], [19n, 12n], [21n]]
+        ],
+        [
+          "xfn_s1n42c_bot",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_s1n42c_bot"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870752n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [7n, "rt_type_err"]
+          ]
+        ]
+      ]),
+      "R4 violation: heap-register-clobbering call xfn_s1n42c_mid while r12/r13 borrowed"
+    ],
+    [
+      "s1-neg-r2-compact-push-pop-push-r12",
+      true,
+      xavPolDump("xfn_s1n43", 0n, [[0n, "xfn_s1n43"], [18n, 12n], [19n, 12n], [18n, 12n], [4n, 12n, 1n], [19n, 0n], [21n]]),
+      "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot"
+    ],
+    [
+      "s1-neg-r2-compact-dead-block-pop-r12",
+      true,
+      xavPolDump("xfn_s1n44", 0n, [[0n, "xfn_s1n44"], [18n, 12n], [4n, 12n, 1n], [19n, 0n], [21n], [0n, 90n], [19n, 12n], [21n]]),
+      "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot"
+    ],
+    [
+      "s1-neg-r2-compact-calls-rt-nhr-safe-sibling",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n45",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n45"], [18n, 12n], [4n, 12n, 9n], [9n, "xfn_s1n45_car"], [19n, 12n], [21n]]
+        ],
+        [
+          "xfn_s1n45_car",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_s1n45_car"], [12n, 4n, 8n], [9n, "rt_b_car"], [11n, 4n, 8n], [21n]]
+        ]
+      ]),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-r2-compact-direct-rt-nhr-safe",
+      true,
+      xavPolDump("xfn_s1n45b", 0n, [[0n, "xfn_s1n45b"], [18n, 12n], [4n, 12n, 9n], [9n, "rt_b_car"], [19n, 12n], [21n]]),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-r2-framed-arbitrary-r12-spill",
+      true,
+      xavPolDump("xfn_s1n46", 0n, [
+        [0n, "xfn_s1n46"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1515870752n],
+        [12n, 4n, 40n],
+        [3n, 5n, -32n, 12n],
+        [2n, 0n, 5n, -32n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"
+    ],
+    [
+      "s1-neg-r2-compact-read-saved-r12-slot",
+      true,
+      xavPolDump("xfn_s1n47", 0n, [[0n, "xfn_s1n47"], [18n, 12n], [2n, 0n, 4n, 0n], [19n, 12n], [21n]]),
+      "R4 violation: unframed read of saved heap-register slot"
+    ],
+    [
+      "s1-neg-r3-compact-read-saved-r13-slot-off8",
+      true,
+      xavPolDump("xfn_s1n47b", 0n, [[0n, "xfn_s1n47b"], [18n, 13n], [18n, 3n], [2n, 0n, 4n, 8n], [19n, 3n], [19n, 13n], [21n]]),
+      "R4 violation: unframed read of saved heap-register slot"
+    ],
+    [
+      "s1-neg-r2-unframed-push-r12-pop-rax-leak",
+      true,
+      xavPolDump("xfn_s1n48", 0n, [[0n, "xfn_s1n48"], [18n, 12n], [19n, 0n], [21n]]),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ]
+  ];
+}
+
+/**
  * Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
- * the 160-seed adversarial fuzzer).
+ * the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
  */
 /** @param {readonly unknown[]} rtA */
 function xavRunV1PolicyTests(rtA) {
@@ -3529,7 +4545,10 @@ function xavRunV1PolicyTests(rtA) {
     xavPolPosCases(),
     append(
       xavPolPosV2Cases(),
-      append(xavPolPosV3Cases(), append(xavPolPosArityCases(), xavPolPosCloCases()))
+      append(
+        xavPolPosV3Cases(),
+        append(xavPolPosArityCases(), append(xavPolPosCloCases(), xavPolPosS1Cases()))
+      )
     )
   ));
   const negs = xavPolAcrNeg(xavPolAcrInternal(), append(
@@ -3540,7 +4559,19 @@ function xavRunV1PolicyTests(rtA) {
         xavPolNegV2JtblCases(),
         append(
           xavPolNegV2PolicyCases(),
-          append(xavPolNegV3Cases(), append(xavPolNegArityCases(), xavPolNegCloCases()))
+          append(
+            xavPolNegV3Cases(),
+            append(
+              xavPolNegArityCases(),
+              append(
+                xavPolNegCloCases(),
+                append(
+                  xavPolNegS1FrameCases(),
+                  append(xavPolNegS1NhrCases(), append(xavPolNegS1IpraCases(), xavPolNegS1R2Cases()))
+                )
+              )
+            )
+          )
         )
       )
     )
