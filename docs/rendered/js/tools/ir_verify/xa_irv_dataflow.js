@@ -1216,6 +1216,15 @@ function xavInstRwMasks(ins) {
     case 193n:
     case 194n:
     case 195n:
+    case 198n:
+    case 199n:
+    case 200n:
+    case 201n:
+    case 202n:
+    case 203n:
+    case 204n:
+    case 205n:
+    case 206n:
     {
       const d = xavI1(ins);
       const s = xavI2(ins);
@@ -2426,6 +2435,15 @@ function xavGprWriteSuperset(ins) {
     case 195n:
     case 196n:
     case 197n:
+    case 198n:
+    case 199n:
+    case 200n:
+    case 201n:
+    case 202n:
+    case 203n:
+    case 204n:
+    case 205n:
+    case 206n:
     {
       return 0n;
     }

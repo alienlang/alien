@@ -1,9 +1,9 @@
-% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 44 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_u32_rev/2, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
+-export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_u32_rev/2, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_sha512_k_halves/0, xa_air_rt_w1d_sha512_iv_halves/0, xa_air_rt_w1d_sha384_iv_halves/0, xa_air_rt_w1d_sha512_data/0, xa_air_rt_w1d_rotr64/2, xa_air_rt_w1d_sha512_w/2, xa_air_rt_w1d_sha512_round_form/3, xa_air_rt_w1d_sha512_rounds/4, xa_air_rt_w1d_sha512_block_routine/0, xa_air_rt_w1d_sha512_routines/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
 
-%% Data definitions for AEAD and Keccak: lazy CPUID flag word, public AES Rcon, Keccak iota constants, and error
-%% strings.
+%% Data definitions for AEAD, Keccak and SHA-512: lazy CPUID flag words, public AES Rcon, Keccak iota constants,
+%% SHA-512 round constants and initial values, and error strings.
 xa_air_rt_w1d_aead_data() ->
     xa_append_fast(
         [
@@ -14,7 +14,10 @@ xa_air_rt_w1d_aead_data() ->
             [data, "rt_d_aead_too_long", "string", "AEAD: plaintext exceeds the per-nonce length limit\n"],
             [data, "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
         ],
-        xa_append_fast(xa_air_rt_w1d_keccak_data(), xa_air_rt_w1d_pq_data())
+        xa_append_fast(
+            xa_air_rt_w1d_keccak_data(),
+            xa_append_fast(xa_air_rt_w1d_pq_data(), xa_air_rt_w1d_sha512_data())
+        )
     ).
 
 %% Keccak data: the 24 FIPS 202 iota round constants as little-endian 64-bit slots and the parameter error string.
@@ -1103,9 +1106,10 @@ xa_air_rt_w1d_aead_aes_builtins() ->
             '->',
             [i64],
             [attrs, noguard],
+            [store, i64, ctx, 72, [call, "rt_w1d_aead_hw_flags"]],
             [
                 'if',
-                ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 2], 0],
+                ['!=', ['and', [load, i64, ctx, 72], 2], 0],
                 [
                     'if',
                     ['==', nr, 14],
@@ -1225,7 +1229,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                         [
                             [out, val, [call, "rt_str_alloc", ['+', plen, 16]]],
                             [op, i64, ['+', ['-', ['val->i64', out], 2], 16]],
-                            [ctx, ptr, [alloca, 72]]
+                            [ctx, ptr, [alloca, 80]]
                         ],
                         [store, i64, ctx, 0, ['+', ['-', ['val->i64', key], 2], 16]],
                         [store, i64, ctx, 8, ['+', ['-', ['val->i64', nonce], 2], 16]],
@@ -1300,7 +1304,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                             [
                                 [out, val, [call, "rt_str_alloc", clen]],
                                 [cp, i64, ['+', ['-', ['val->i64', ct], 2], 16]],
-                                [ctx, ptr, [alloca, 72]]
+                                [ctx, ptr, [alloca, 80]]
                             ],
                             [store, i64, ctx, 0, ['+', ['-', ['val->i64', key], 2], 16]],
                             [store, i64, ctx, 8, ['+', ['-', ['val->i64', nonce], 2], 16]],
@@ -1356,23 +1360,47 @@ xa_air_rt_w1d_aead_aes_builtins() ->
         ]
     ].
 
-%% ChaCha20-Poly1305 XOR dispatcher and seal/open builtin entrypoints.
+%% ChaCha20-Poly1305 hardware-leaf adapter and seal/open builtin entrypoints.
 % local
 xa_air_rt_w1d_aead_cc_builtins() ->
     [
         [
             routine,
-            "rt_w1d_chacha20_xor_dispatch",
+            "rt_w1d_cc_aead_hw",
+            [[ctx, ptr], [inp, i64], [ilen, i64], [outp, i64], [isdec, i64], [otk, ptr]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [store, i64, ctx, 32, inp],
+            [store, i64, ctx, 40, ilen],
+            [store, i64, ctx, 48, outp],
+            [store, i64, ctx, 56, ['if', ['==', isdec, 0], ['+', outp, ilen], ['+', inp, ilen]]],
+            [store, i64, ctx, 64, isdec],
+            [store, i64, ctx, 72, ['ptr->i64', otk]],
+            [store, i64, ctx, 80, [call, "rt_w1d_aead_hw_flags"]],
+            [
+                'let',
+                [[rc, i64, [call, "rt_aead_chacha20_avx2", ['ptr->i64', ctx]]]],
+                [store, i64, otk, 0, 0],
+                [store, i64, otk, 8, 0],
+                [store, i64, otk, 16, 0],
+                [store, i64, otk, 24, 0],
+                [ret, rc]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_chacha20_xor_simd",
             [[kp, i64], [np, i64], [inp, i64], [ilen, i64], [outp, i64]],
             '->',
             nil,
             [attrs, noguard],
             [
                 'let',
-                [[done, i64, 0], [ctr, i64, 1]],
+                [[done, i64, 0]],
                 [
                     'if',
-                    ['and', ['>=', ilen, 256], ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 4], 0]],
+                    ['and', ['>=', ilen, 256], ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 32], 0]],
                     [
                         'let',
                         [[ctx, ptr, [alloca, 48]]],
@@ -1382,8 +1410,7 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                         [store, i64, ctx, 24, inp],
                         [store, i64, ctx, 32, ilen],
                         [store, i64, ctx, 40, outp],
-                        ['set!', done, [call, "rt_aead_chacha20_avx2", ['ptr->i64', ctx]]],
-                        ['set!', ctr, ['+', 1, [shr, done, 6]]]
+                        ['set!', done, [call, "rt_aead_chacha20_avx2", ['ptr->i64', ctx]]]
                     ]
                 ],
                 [
@@ -1394,13 +1421,25 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                         "rt_w1d_chacha20_xor_sw",
                         kp,
                         np,
-                        ctr,
+                        ['+', 1, [shr, done, 6]],
                         ['+', inp, done],
                         ['-', ilen, done],
                         ['+', outp, done]
                     ]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_w1d_cc_ctx_init",
+            [[ctx, ptr], [kp, i64], [np, i64], [ap, i64], [alen, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [store, i64, ctx, 0, kp],
+            [store, i64, ctx, 8, np],
+            [store, i64, ctx, 16, ap],
+            [store, i64, ctx, 24, alen]
         ],
         [
             routine,
@@ -1463,7 +1502,17 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                             [otk, ptr, [alloca, 64]]
                         ],
                         ['call-void', "rt_w1d_chacha20_block_sw", kp, np, 0, otk],
-                        ['if', ['>', plen, 0], ['call-void', "rt_w1d_chacha20_xor_dispatch", kp, np, pp, plen, op]],
+                        [
+                            'if',
+                            ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 4], 0],
+                            [
+                                'let',
+                                [[ctx, ptr, [alloca, 88]]],
+                                ['call-void', "rt_w1d_cc_ctx_init", ctx, kp, np, ap, alen],
+                                ['if', ['==', [call, "rt_w1d_cc_aead_hw", ctx, pp, plen, op, 0, otk], 1], [ret, out], [ret, [nil]]]
+                            ]
+                        ],
+                        ['if', ['>', plen, 0], ['call-void', "rt_w1d_chacha20_xor_simd", kp, np, pp, plen, op]],
                         ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, op, plen, ['+', op, plen]],
                         [ret, out]
                     ]
@@ -1532,9 +1581,19 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                                 [tag, ptr, [alloca, 16]]
                             ],
                             ['call-void', "rt_w1d_chacha20_block_sw", kp, np, 0, otk],
+                            [
+                                'if',
+                                ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 4], 0],
+                                [
+                                    'let',
+                                    [[ctx, ptr, [alloca, 88]]],
+                                    ['call-void', "rt_w1d_cc_ctx_init", ctx, kp, np, ap, alen],
+                                    ['if', ['==', [call, "rt_w1d_cc_aead_hw", ctx, cp, clen, op, 1, otk], 1], [ret, out], [ret, [nil]]]
+                                ]
+                            ],
                             ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, cp, clen, ['ptr->i64', tag]],
                             ['if', ['!=', [call, "rt_w1d_aead_tag_eq", ['ptr->i64', tag], ['+', cp, clen]], 1], [ret, [nil]]],
-                            ['if', ['>', clen, 0], ['call-void', "rt_w1d_chacha20_xor_dispatch", kp, np, cp, clen, op]],
+                            ['if', ['>', clen, 0], ['call-void', "rt_w1d_chacha20_xor_simd", kp, np, cp, clen, op]],
                             [ret, out]
                         ]
                     ]
@@ -2837,9 +2896,403 @@ xa_air_rt_w1d_pq_ntt_builtins() ->
 xa_air_rt_w1d_pq_ntt_routines() ->
     xa_append_fast(xa_air_rt_w1d_pq_ntt_sw(), xa_air_rt_w1d_pq_ntt_builtins()).
 
-%% Portable stubs for the 5 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+%% FIPS 180-4 SHA-512 round constants K[0..79] as (low32 high32) halves (Stage-0 never builds a 64-bit literal).
+xa_air_rt_w1d_sha512_k_halves() ->
+    [
+        [3609767458, 1116352408],
+        [602891725, 1899447441],
+        [3964484399, 3049323471],
+        [2173295548, 3921009573],
+        [4081628472, 961987163],
+        [3053834265, 1508970993],
+        [2937671579, 2453635748],
+        [3664609560, 2870763221],
+        [2734883394, 3624381080],
+        [1164996542, 310598401],
+        [1323610764, 607225278],
+        [3590304994, 1426881987],
+        [4068182383, 1925078388],
+        [991336113, 2162078206],
+        [633803317, 2614888103],
+        [3479774868, 3248222580],
+        [2666613458, 3835390401],
+        [944711139, 4022224774],
+        [2341262773, 264347078],
+        [2007800933, 604807628],
+        [1495990901, 770255983],
+        [1856431235, 1249150122],
+        [3175218132, 1555081692],
+        [2198950837, 1996064986],
+        [3999719339, 2554220882],
+        [766784016, 2821834349],
+        [2566594879, 2952996808],
+        [3203337956, 3210313671],
+        [1034457026, 3336571891],
+        [2466948901, 3584528711],
+        [3758326383, 113926993],
+        [168717936, 338241895],
+        [1188179964, 666307205],
+        [1546045734, 773529912],
+        [1522805485, 1294757372],
+        [2643833823, 1396182291],
+        [2343527390, 1695183700],
+        [1014477480, 1986661051],
+        [1206759142, 2177026350],
+        [344077627, 2456956037],
+        [1290863460, 2730485921],
+        [3158454273, 2820302411],
+        [3505952657, 3259730800],
+        [106217008, 3345764771],
+        [3606008344, 3516065817],
+        [1432725776, 3600352804],
+        [1467031594, 4094571909],
+        [851169720, 275423344],
+        [3100823752, 430227734],
+        [1363258195, 506948616],
+        [3750685593, 659060556],
+        [3785050280, 883997877],
+        [3318307427, 958139571],
+        [3812723403, 1322822218],
+        [2003034995, 1537002063],
+        [3602036899, 1747873779],
+        [1575990012, 1955562222],
+        [1125592928, 2024104815],
+        [2716904306, 2227730452],
+        [442776044, 2361852424],
+        [593698344, 2428436474],
+        [3733110249, 2756734187],
+        [2999351573, 3204031479],
+        [3815920427, 3329325298],
+        [3928383900, 3391569614],
+        [566280711, 3515267271],
+        [3454069534, 3940187606],
+        [4000239992, 4118630271],
+        [1914138554, 116418474],
+        [2731055270, 174292421],
+        [3203993006, 289380356],
+        [320620315, 460393269],
+        [587496836, 685471733],
+        [1086792851, 852142971],
+        [365543100, 1017036298],
+        [2618297676, 1126000580],
+        [3409855158, 1288033470],
+        [4234509866, 1501505948],
+        [987167468, 1607167915],
+        [1246189591, 1816402316]
+    ].
+
+%% SHA-512 initial hash value H(0) as (low32 high32) halves.
+xa_air_rt_w1d_sha512_iv_halves() ->
+    [
+        [4089235720, 1779033703],
+        [2227873595, 3144134277],
+        [4271175723, 1013904242],
+        [1595750129, 2773480762],
+        [2917565137, 1359893119],
+        [725511199, 2600822924],
+        [4215389547, 528734635],
+        [327033209, 1541459225]
+    ].
+
+%% SHA-384 initial hash value H(0) as (low32 high32) halves.
+xa_air_rt_w1d_sha384_iv_halves() ->
+    [
+        [3238371032, 3418070365],
+        [914150663, 1654270250],
+        [812702999, 2438529370],
+        [4144912697, 355462360],
+        [4290775857, 1731405415],
+        [1750603025, 2394180231],
+        [1694076839, 3675008525],
+        [3204075428, 1203062813]
+    ].
+
+%% SHA-512 data: round constants, both initial hash values (little-endian u64 slots) and the lazy HW flag word.
+xa_air_rt_w1d_sha512_data() ->
+    [
+        [data, "rt_d_sha512_k", "raw", xa_air_rt_w1d_kk_rc_bytes(xa_air_rt_w1d_sha512_k_halves(), nil)],
+        [data, "rt_d_sha512_iv", "raw", xa_air_rt_w1d_kk_rc_bytes(xa_air_rt_w1d_sha512_iv_halves(), nil)],
+        [data, "rt_d_sha384_iv", "raw", xa_air_rt_w1d_kk_rc_bytes(xa_air_rt_w1d_sha384_iv_halves(), nil)],
+        [data, "rt_d_sha512_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]]
+    ].
+
+%% 64-bit rotate right of the expression `x` by the constant `n`.
+xa_air_rt_w1d_rotr64(X, N) ->
+    ['or', [shr, X, N], [shl, X, (64 - N)]].
+
+%% Bindings producing the message word `w0` for round position `idx` (0..15): a big-endian block load, or with
+%% `is-sched` the schedule W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16] over the rolling 16-word buffer `wp`.
+xa_air_rt_w1d_sha512_w(Idx, IsSched) ->
+    case al_truthy(IsSched) of
+        true ->
+            [
+                [y15, i64, [load, i64, wp, (8 * al_mod((Idx + 1), 16))]],
+                [y2, i64, [load, i64, wp, (8 * al_mod((Idx + 14), 16))]],
+                [
+                    w0,
+                    i64,
+                    [
+                        '+',
+                        [load, i64, wp, (8 * Idx)],
+                        [load, i64, wp, (8 * al_mod((Idx + 9), 16))],
+                        ['xor', xa_air_rt_w1d_rotr64(y15, 1), xa_air_rt_w1d_rotr64(y15, 8), [shr, y15, 7]],
+                        ['xor', xa_air_rt_w1d_rotr64(y2, 19), xa_air_rt_w1d_rotr64(y2, 61), [shr, y2, 6]]
+                    ]
+                ]
+            ];
+        false -> [[w0, i64, [bswap64, [load, i64, bp, (8 * Idx)]]]]
+    end.
+
+%% One unrolled SHA-512 round at position `idx` over the rotating state variable names `sv` (a..h).
+xa_air_rt_w1d_sha512_round_form(Idx, IsSched, Sv) ->
+    Va = al_nth(0, Sv),
+    Vb = al_nth(1, Sv),
+    Vc = al_nth(2, Sv),
+    Vd = al_nth(3, Sv),
+    Ve = al_nth(4, Sv),
+    Vf = al_nth(5, Sv),
+    Vg = al_nth(6, Sv),
+    Vh = al_nth(7, Sv),
+    [
+        'let*',
+        (xa_air_rt_w1d_sha512_w(Idx, IsSched) ++ [
+            [
+                t1,
+                i64,
+                [
+                    '+',
+                    Vh,
+                    ['xor', xa_air_rt_w1d_rotr64(Ve, 14), xa_air_rt_w1d_rotr64(Ve, 18), xa_air_rt_w1d_rotr64(Ve, 41)]
+                ]
+            ]
+        ]),
+        [store, i64, wp, (Idx * 8), w0],
+        ['set!', t1, ['+', t1, ['xor', Vg, ['and', Ve, ['xor', Vf, Vg]]], [load, i64, kp, (Idx * 8)], w0]],
+        ['set!', Vd, ['+', Vd, t1]],
+        [
+            'set!',
+            Vh,
+            [
+                '+',
+                t1,
+                ['xor', xa_air_rt_w1d_rotr64(Va, 28), xa_air_rt_w1d_rotr64(Va, 34), xa_air_rt_w1d_rotr64(Va, 39)],
+                ['or', ['and', Va, Vb], ['and', Vc, ['or', Va, Vb]]]
+            ]
+        ]
+    ].
+
+%% 16 consecutive SHA-512 round forms from position `idx`, rotating the state variable names each round.
+xa_air_rt_w1d_sha512_rounds(Idx, IsSched, Sv, Acc) ->
+    case (Idx >= 16) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_rt_w1d_sha512_rounds(
+                (Idx + 1),
+                IsSched,
+                [
+                    al_nth(7, Sv),
+                    al_nth(0, Sv),
+                    al_nth(1, Sv),
+                    al_nth(2, Sv),
+                    al_nth(3, Sv),
+                    al_nth(4, Sv),
+                    al_nth(5, Sv),
+                    al_nth(6, Sv)
+                ],
+                al_cons(xa_air_rt_w1d_sha512_round_form(Idx, IsSched, Sv), Acc)
+            )
+    end.
+
+%% Portable `rt_w1d_sha512_block_sw(st, blk, kp)`: one 128-byte block, rounds 0..15 from the block then 4 x 16
+%% scheduled rounds, with the round constants at `kp`.
+xa_air_rt_w1d_sha512_block_routine() ->
+    Sv = [a, b, c, d, e, f, g, h],
+    [
+        routine,
+        "rt_w1d_sha512_block_sw",
+        [[st, ptr], [blk, i64], [kp0, ptr]],
+        '->',
+        nil,
+        [attrs, noguard],
+        [
+            'let',
+            [
+                [wp, ptr, [alloca, 128]],
+                [bp, ptr, ['i64->ptr', blk]],
+                [kp, ptr, kp0],
+                [a, i64, [load, i64, st, 0]],
+                [b, i64, [load, i64, st, 8]],
+                [c, i64, [load, i64, st, 16]],
+                [d, i64, [load, i64, st, 24]],
+                [e, i64, [load, i64, st, 32]],
+                [f, i64, [load, i64, st, 40]],
+                [g, i64, [load, i64, st, 48]],
+                [h, i64, [load, i64, st, 56]],
+                ['rem', i64, 4]
+            ],
+            al_cons(progn, xa_air_rt_w1d_sha512_rounds(0, nil, Sv, nil)),
+            [
+                while,
+                ['>', 'rem', 0],
+                [progn | al_cons(['set!', kp, ['ptr+', kp, 128]], (xa_air_rt_w1d_sha512_rounds(0, true, Sv, nil) ++ [['set!', 'rem', ['-', 'rem', 1]]]))]
+            ],
+            [store, i64, st, 0, ['+', [load, i64, st, 0], a]],
+            [store, i64, st, 8, ['+', [load, i64, st, 8], b]],
+            [store, i64, st, 16, ['+', [load, i64, st, 16], c]],
+            [store, i64, st, 24, ['+', [load, i64, st, 24], d]],
+            [store, i64, st, 32, ['+', [load, i64, st, 32], e]],
+            [store, i64, st, 40, ['+', [load, i64, st, 40], f]],
+            [store, i64, st, 48, ['+', [load, i64, st, 48], g]],
+            [store, i64, st, 56, ['+', [load, i64, st, 56], h]]
+        ]
+    ].
+
+%% SHA-512 multi-block driver, padding/finalization and the `bytes-sha512` / `bytes-sha384` builtin entrypoints.
+% local
+xa_air_rt_w1d_sha512_drivers() ->
+    [
+        [
+            routine,
+            "rt_w1d_sha512_hw_flags",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[p, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha512_hw_flags"]]]], [f, i64, [load, i64, p, 0]]],
+                ['if', ['!=', f, 0], [ret, f]],
+                ['let', [[v, i64, [call, "rt_sha512_hw_probe", 0]]], [store, i64, p, 0, v], [ret, v]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_sha512_blocks",
+            [[st, ptr], [blk, i64], [n, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[kp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha512_k"]]]], [i, i64, 0]],
+                [
+                    'if',
+                    ['and', ['>', n, 0], ['!=', ['and', [call, "rt_w1d_sha512_hw_flags"], 2], 0]],
+                    [
+                        'if',
+                        ['==', [call, "rt_sha512_blocks_hw", ['ptr->i64', st], blk, n, ['ptr->i64', kp]], 1],
+                        ['set!', i, n]
+                    ]
+                ],
+                [
+                    while,
+                    ['<', i, n],
+                    ['call-void', "rt_w1d_sha512_block_sw", st, ['+', blk, [shl, i, 7]], kp],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_sha512_raw",
+            [[mp, i64], [mlen, i64], [op, i64], [olen, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [
+                        iv,
+                        ptr,
+                        [
+                            'i64->ptr',
+                            [
+                                'if',
+                                ['==', olen, 48],
+                                ['val->i64', [data, "rt_d_sha384_iv"]],
+                                ['val->i64', [data, "rt_d_sha512_iv"]]
+                            ]
+                        ]
+                    ],
+                    [scr, ptr, [alloca, 320]],
+                    [st, ptr, scr],
+                    [blk, ptr, ['ptr+', scr, 64]],
+                    [nfull, i64, [shr, mlen, 7]],
+                    ['rem', i64, ['and', mlen, 127]],
+                    [i, i64, 0]
+                ],
+                [memcpy, st, iv, 64],
+                ['call-void', "rt_w1d_sha512_blocks", st, mp, nfull],
+                [memset, blk, [trunc, i8, 0], 256],
+                [memcpy, blk, ['i64->ptr', ['+', mp, [shl, nfull, 7]]], 'rem'],
+                [store, i8, blk, 'rem', [trunc, i8, 128]],
+                [
+                    'let',
+                    [[nb, i64, ['if', ['>=', 'rem', 112], 2, 1]]],
+                    [store, i64, blk, ['-', [shl, nb, 7], 16], [bswap64, [shr, mlen, 61]]],
+                    [store, i64, blk, ['-', [shl, nb, 7], 8], [bswap64, [shl, mlen, 3]]],
+                    ['call-void', "rt_w1d_sha512_blocks", st, ['ptr->i64', blk], nb]
+                ],
+                [
+                    'let',
+                    [[o, ptr, ['i64->ptr', op]]],
+                    [while, ['<', i, olen], [store, i64, o, i, [bswap64, [load, i64, st, i]]], ['set!', i, ['+', i, 8]]]
+                ],
+                [memset, scr, [trunc, i8, 0], 320]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_sha512_str",
+            [[s, val], [olen, i64]],
+            '->',
+            [val],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]]],
+                ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
+                [
+                    'if',
+                    ['==', ['tc-load', sandbox], 2],
+                    ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, [load, i64, ['i64->ptr', ['-', ws, 2]], 8], 7]]]
+                ],
+                [
+                    'let*',
+                    [[out, val, [call, "rt_str_alloc", olen]], [os, i64, ['-', ['val->i64', s], 2]]],
+                    [
+                        'call-void',
+                        "rt_w1d_sha512_raw",
+                        ['+', os, 16],
+                        [load, i64, ['i64->ptr', os], 8],
+                        ['+', ['-', ['val->i64', out], 2], 16],
+                        olen
+                    ],
+                    [ret, out]
+                ]
+            ]
+        ],
+        [routine, "rt_b_bytes_sha512", [[s, val]], '->', [val], [tailcall, "rt_w1d_sha512_str", s, 64]],
+        [routine, "rt_b_bytes_sha384", [[s, val]], '->', [val], [tailcall, "rt_w1d_sha512_str", s, 48]]
+    ].
+
+%% Complete SHA-512 / SHA-384 routine list merged into `xa-air-rt-w1d-aead-routines`.
+xa_air_rt_w1d_sha512_routines() ->
+    al_cons(xa_air_rt_w1d_sha512_block_routine(), xa_air_rt_w1d_sha512_drivers()).
+
+%% Portable stubs for the 7 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 xa_air_rt_w1d_aead_nonx64_stubs() ->
     [
+        [routine, "rt_sha512_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
+        [
+            routine,
+            "rt_sha512_blocks_hw",
+            [[st, i64], [blk, i64], [n, i64], [kp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
         [routine, "rt_aead_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
         [routine, "rt_aead_aes128_ecb_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
         [routine, "rt_aead_aes128_gcm_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
@@ -2848,9 +3301,28 @@ xa_air_rt_w1d_aead_nonx64_stubs() ->
     ].
 
 %% Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
-%% hand-written AESE/AESMC + PMULL/PMULL2 leaf from `xa_comp_aead_a64.aln` (tree-shaken with the AEAD builtins).
+%% hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
+%% with the builtins that call them).
 xa_air_rt_w1d_aead_a64_stubs() ->
     [
+        [
+            routine,
+            "rt_sha512_hw_probe",
+            [[dummy, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 1]
+        ],
+        [
+            routine,
+            "rt_sha512_blocks_hw",
+            [[st, i64], [blk, i64], [n, i64], [kp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 0]
+        ],
         [
             routine,
             "rt_aead_hw_probe",
@@ -2887,7 +3359,15 @@ xa_air_rt_w1d_aead_a64_stubs() ->
             [attrs, noguard, noinline, 'a64-aead-hw'],
             [ret, 0]
         ],
-        [routine, "rt_aead_chacha20_avx2", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]]
+        [
+            routine,
+            "rt_aead_chacha20_avx2",
+            [[ctx, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 0]
+        ]
     ].
 
 %% Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.
@@ -2904,7 +3384,10 @@ xa_air_rt_w1d_aead_routines() ->
                         xa_air_rt_w1d_aead_aes_builtins(),
                         xa_append_fast(
                             xa_air_rt_w1d_aead_cc_builtins(),
-                            xa_append_fast(xa_air_rt_w1d_keccak_routines(), xa_air_rt_w1d_pq_ntt_routines())
+                            xa_append_fast(
+                                xa_air_rt_w1d_keccak_routines(),
+                                xa_append_fast(xa_air_rt_w1d_pq_ntt_routines(), xa_air_rt_w1d_sha512_routines())
+                            )
                         )
                     )
                 )
@@ -2913,6 +3396,10 @@ xa_air_rt_w1d_aead_routines() ->
     ).
 
 %% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
 
 al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     Q = A div B,

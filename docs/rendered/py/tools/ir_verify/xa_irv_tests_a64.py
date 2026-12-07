@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 31 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 33 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3420,7 +3420,176 @@ def xav_a64_run_real_dumps(comp: str, td: str, rt_a: list[Any], rt_b: list[Any],
                             )
                             return (True, tot_f, tot_i, logs, None)
 
-# Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
+# Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
+# through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
+# local
+def xav_a64_ct_simd_cases() -> list[Any]:
+    return [
+        [
+            "a64-ct-v-smin-vn",
+            "xfn_ct_smin1",
+            "secret",
+            [
+                [sym("lbl"), "xfn_ct_smin1"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-smin"), sym("s4"), 3, 1, 2],
+                [sym("fmov-xd"), 2, 3],
+                [sym("cbz"), 2, "L1"],
+                [sym("lbl"), "L1"],
+                [sym("ret")]
+            ]
+        ],
+        [
+            "a64-ct-v-smin-vm",
+            "xfn_ct_smin2",
+            "secret",
+            [
+                [sym("lbl"), "xfn_ct_smin2"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-smin"), sym("s4"), 3, 2, 1],
+                [sym("fmov-xd"), 2, 3],
+                [sym("cbz"), 2, "L1"],
+                [sym("lbl"), "L1"],
+                [sym("ret")]
+            ]
+        ],
+        [
+            "a64-ct-v-smax-vn",
+            "xfn_ct_smax1",
+            "secret",
+            [
+                [sym("lbl"), "xfn_ct_smax1"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-smax"), sym("s4"), 3, 1, 2],
+                [sym("fmov-xd"), 2, 3],
+                [sym("cbz"), 2, "L1"],
+                [sym("lbl"), "L1"],
+                [sym("ret")]
+            ]
+        ],
+        [
+            "a64-ct-v-smax-vm",
+            "xfn_ct_smax2",
+            "secret",
+            [
+                [sym("lbl"), "xfn_ct_smax2"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-smax"), sym("s4"), 3, 2, 1],
+                [sym("fmov-xd"), 2, 3],
+                [sym("cbz"), 2, "L1"],
+                [sym("lbl"), "L1"],
+                [sym("ret")]
+            ]
+        ],
+        [
+            "a64-ct-v-sub-vn",
+            "xfn_ct_sub1",
+            "secret",
+            [
+                [sym("lbl"), "xfn_ct_sub1"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-sub"), sym("s4"), 3, 1, 2],
+                [sym("fmov-xd"), 2, 3],
+                [sym("cbz"), 2, "L1"],
+                [sym("lbl"), "L1"],
+                [sym("ret")]
+            ]
+        ],
+        [
+            "a64-ct-v-sub-vm",
+            "xfn_ct_sub2",
+            "secret",
+            [
+                [sym("lbl"), "xfn_ct_sub2"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-sub"), sym("s4"), 3, 2, 1],
+                [sym("fmov-xd"), 2, 3],
+                [sym("cbz"), 2, "L1"],
+                [sym("lbl"), "L1"],
+                [sym("ret")]
+            ]
+        ],
+        [
+            "a64-ct-v-and-vn",
+            "xfn_ct_and1",
+            "secret",
+            [
+                [sym("lbl"), "xfn_ct_and1"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-and"), sym("b16"), 3, 1, 2],
+                [sym("fmov-xd"), 2, 3],
+                [sym("cbz"), 2, "L1"],
+                [sym("lbl"), "L1"],
+                [sym("ret")]
+            ]
+        ],
+        [
+            "a64-ct-v-and-vm",
+            "xfn_ct_and2",
+            "secret",
+            [
+                [sym("lbl"), "xfn_ct_and2"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-and"), sym("b16"), 3, 2, 1],
+                [sym("fmov-xd"), 2, 3],
+                [sym("cbz"), 2, "L1"],
+                [sym("lbl"), "L1"],
+                [sym("ret")]
+            ]
+        ],
+        [
+            "a64-ct-v-fsub-fp-sink",
+            "xfn_ct_fsub1",
+            "floating-point MIR opcode v-fsub",
+            [
+                [sym("lbl"), "xfn_ct_fsub1"],
+                [sym("fmov-dx"), 1, 0],
+                [sym("v-movi0"), 2],
+                [sym("v-movi0"), 3],
+                [sym("v-fsub"), sym("s4"), 3, 1, 2],
+                [sym("ret")]
+            ]
+        ]
+    ]
+
+# Run every AArch64 CT SIMD taint case via `xcb-check-mir`, asserting each rejects with its expected violation substring.
+# local
+def xav_a64_run_ct_simd_loop(cases: list[Any], rt_a: list[Any], cnt: int) -> tuple[bool, int, str | None]:
+    if (cases is None):
+        return (True, cnt, None)
+    else:
+        c = head(cases)
+        nm = nth(0, c)
+        lbl = nth(1, c)
+        want = nth(2, c)
+        insts = nth(3, c)
+        mir = [[lbl, 0, 0, True, insts]]
+        ok, msg, viols = xcb_check_mir(None, mir, lbl, [0], {}, None, rt_a, "a64")
+        joined = bytes_concat(xav_list_fold((lambda acc, v: cons(str(v), cons(" ", acc))), None, viols))
+        if al_truthy(ok):
+            return (None, cnt, ("A64 CT SIMD negative unexpectedly passed: " + nm))
+        elif (not al_truthy(xav_str_contains_p(joined, want))):
+            return (None, cnt, ("A64 CT SIMD wrong reason: " + nm + " (want \"" + want + "\", got \"" + joined + "\" / " + msg + ")"))
+        else:
+            return xav_a64_run_ct_simd_loop(tail(cases), rt_a, al_wrap((cnt + 1)))
+
+# Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 # Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 # !caps: (!fs !exec !try)
 def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[Any]:
@@ -3468,9 +3637,13 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
         if (okn is None):
             return [None, nn, np, None, errn]
         else:
-            okr, rf, ri, logs, errr = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose)
-            if (okr is None):
-                return [None, nn, np, logs, errr]
+            okct, nct, errct = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0)
+            if (okct is None):
+                return [None, nn, np, None, errct]
             else:
-                return [True, nn, np, logs, ("a64_fns=" + str(rf) + " a64_insts=" + str(ri))]
+                okr, rf, ri, logs, errr = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose)
+                if (okr is None):
+                    return [None, nn, np, logs, errr]
+                else:
+                    return [True, al_wrap((nn + nct)), np, logs, ("a64_fns=" + str(rf) + " a64_insts=" + str(ri))]
 

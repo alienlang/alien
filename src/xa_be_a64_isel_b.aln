@@ -1126,6 +1126,8 @@
       ((equal opstr "v.add") (if fl 'v-fadd 'v-add))
       ((equal opstr "v.sub") (if fl 'v-fsub 'v-sub))
       ((equal opstr "v.mul") (cond (fl 'v-fmul) ((equal ety "i64") nil) (t 'v-mul)))
+      ((equal opstr "v.min") (if (or fl (equal ety "i64")) nil 'v-smin))
+      ((equal opstr "v.max") (if (or fl (equal ety "i64")) nil 'v-smax))
       ((equal opstr "v.cmpeq") (if fl 'v-fcmeq 'v-cmeq))
       ((equal opstr "v.cmpgt") (if fl 'v-fcmgt 'v-cmgt))
       ((equal opstr "v.fma") (cond (fl 'v-fmla) ((equal ety "i64") nil) (t 'v-mla)))
@@ -1139,6 +1141,38 @@
   (if (or (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor"))
     (if (fx> (nth 3 (xa-be-a64-vec-info vty)) 8) 'b16 'b8)
     (xa-be-a64-v-arr-of vty)))
+
+;; Lower `v.min`/`v.max` on f32/f64/i64 lanes via NEON `fcmgt`/`cmgt` + `bsl` so float NaN and -0.0/+0.0 match
+;; scalar `(if (< a b) a b)` / `(if (> a b) a b)` and x86-64 SSE `minps`/`minpd`/`maxps`/`maxpd` bit-for-bit.
+(def xa-be-a64-emit-v-neon-minmax (min-p vty d0-xloc op-a op-b loc-map vmap fr data-map st)
+  (let* ((vi (xa-be-a64-vec-info vty))
+         (ety (nth 0 vi))
+         (fl (or (equal ety "f64") (equal ety "f32")))
+         (cmp-mn (if fl 'v-fcmgt 'v-cmgt))
+         (arr (xa-be-a64-v-arr-of vty))
+         (barr (if (fx> (nth 3 vi) 8) 'b16 'b8))
+         (pa (xa-be-a64-v-src op-a 30 loc-map vmap fr data-map st))
+         (pb (xa-be-a64-v-src op-b 31 loc-map vmap fr data-map (cdr pa)))
+         (ra (car pa))
+         (rb (car pb))
+         (dx (xa-be-a64-op-fpr-id d0-xloc))
+         (borrow (and (or (fx< dx 0) (fx= dx ra) (fx= dx rb))
+                      (or (fx= ra 30) (fx= rb 30)) (or (fx= ra 31) (fx= rb 31))))
+         (rm (cond
+               ((and (fx>= dx 0) (not (fx= dx ra)) (not (fx= dx rb))) dx)
+               ((and (not (fx= ra 30)) (not (fx= rb 30))) 30)
+               ((and (not (fx= ra 31)) (not (fx= rb 31))) 31)
+               (t (xa-be-a64-pick-fpr-temp (list dx 30 31)))))
+         (s0 (if borrow
+               (->> (cdr pb) (xa-be-a64-emit (list 'sub-i 31 31 16)) (xa-be-a64-emit (list 'str-q rm 31 0)))
+               (cdr pb)))
+         (s1 (->> s0
+               (xa-be-a64-emit (if min-p (list cmp-mn arr rm rb ra) (list cmp-mn arr rm ra rb)))
+               (xa-be-a64-emit (list 'v-bsl barr rm ra rb))
+               (xa-be-a64-v-put d0-xloc rm fr))))
+    (if borrow
+      (->> s1 (xa-be-a64-emit (list 'ldr-q rm 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16)))
+      s1)))
 
 ;; Lower `v.add`/`v.mul`/`v.cmpeq`/`v.or` as one NEON instruction vD = vA op vB (float lanes keep the a op b order,
 ;; so NaN-payload selection matches the scalar FADD/FMUL path); spilled operands stage in v30/v31.
@@ -1710,15 +1744,19 @@
                  (rem (if has-ty (cdr args) args))
                  (vty (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-op-type (nth 2 rem) valtbl))))
             (xa-be-a64-emit-v-store vty rem loc-map vmap fr data-map st)))
-         ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.cmpeq")
-              (equal opstr "v.cmpgt") (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor"))
+         ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
+              (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or")
+              (equal opstr "v.and") (equal opstr "v.xor"))
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
                  (vty (xa-air-v-op-type op-a valtbl))
                  (mn (xa-be-a64-v-neon-mn opstr (nth 0 (xa-be-a64-vec-info vty)))))
-            (if (null mn)
-              (xa-be-a64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st)
-              (xa-be-a64-emit-v-neon-bin mn (xa-be-a64-v-op-arr opstr vty) d0-xloc op-a op-b loc-map vmap fr data-map st))))
+            (cond
+              ((not (null mn))
+               (xa-be-a64-emit-v-neon-bin mn (xa-be-a64-v-op-arr opstr vty) d0-xloc op-a op-b loc-map vmap fr data-map st))
+              ((or (equal opstr "v.min") (equal opstr "v.max"))
+               (xa-be-a64-emit-v-neon-minmax (equal opstr "v.min") vty d0-xloc op-a op-b loc-map vmap fr data-map st))
+              (t (xa-be-a64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st)))))
          ((equal opstr "v.fma")
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
