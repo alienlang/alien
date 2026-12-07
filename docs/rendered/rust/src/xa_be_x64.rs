@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2672,15 +2672,6 @@ pub fn xa_be_x64_emit(ins: Val, st: Val) -> Val {
     cons(cons(ins, head(st)), tail(st))
 }
 
-/// Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
-pub fn xa_be_x64_emit_if(p: Val, ins: Val, st: Val) -> Val {
-    if al_truthy(&(p)) {
-        xa_be_x64_emit(ins, st)
-    } else {
-        st
-    }
-}
-
 /// Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 pub fn xa_be_x64_emit_cold(ins: Val, st: Val) -> Val {
     vec![nth(0, st), cons(ins, nth(1, st)), nth(2, st)]
@@ -2781,8 +2772,8 @@ pub fn xa_be_x64_store_gpr(xloc: Val, reg: Val, st: Val) -> Val {
     }
 }
 
-/// Load a resolved operand into an XMM register, preserving full 128-bit lanes via tmp3
-/// when the function uses SIMD (since movsd only copies the low 64 bits).
+/// Load a resolved operand into an XMM register, copying all 128 bits with a register `movdqa` when the function
+/// uses SIMD (movsd only copies the low 64 bits; a stack round trip would sit on every loop-carried vector).
 pub fn xa_be_x64_load_xmm(xloc: Val, xreg: Val, fr: Val, st: Val) -> Val {
     let tag = head(xloc);
     let val = tail(xloc);
@@ -2790,10 +2781,7 @@ pub fn xa_be_x64_load_xmm(xloc: Val, xreg: Val, fr: Val, st: Val) -> Val {
         if (val == xreg) {
             st
         } else if al_truthy(&(xa_be_x64_fr_has_simd(fr))) {
-            let tmp3 = xa_be_x64_fr_tmp3(fr);
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![98, 5, tmp3, val], __th_1);
-            xa_be_x64_emit(vec![97, xreg, 5, tmp3], __th_2)
+            xa_be_x64_emit(vec![152, xreg, val], st)
         } else {
             xa_be_x64_emit(vec![94, xreg, val], st)
         }

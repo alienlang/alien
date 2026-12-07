@@ -4565,13 +4565,13 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
     }
 }
 
-/// Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
-/// (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
+/// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
+/// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 pub fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
     if (!al_truthy(&(xa_cmod_o2_p(cmod)))) {
         sd
     } else {
-        let tag = (if al_truthy(&(xa_tgt_wasm_p(xa_cmod_target_desc(cmod)))) { sym("no-vec") } else { (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true }) });
+        let tag = (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true });
         cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), tag, None), tail(tail(sd))))
     }
 }

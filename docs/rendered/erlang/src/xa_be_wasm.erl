@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 242 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 254 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_tc_base/0, xa_be_wasm_shadow_lo/0, xa_be_wasm_shadow_hi/0, xa_be_wasm_outbuf/0, xa_be_wasm_outbuf_cap/0, xa_be_wasm_lasterr/0, xa_be_wasm_scratch/0, xa_be_wasm_data_base/0, xa_be_wasm_ffi_size/0, xa_be_wasm_max_pages/0, xa_be_wasm_g_hp/0, xa_be_wasm_g_hl/0, xa_be_wasm_g_fp/0, xa_be_wasm_g_ssp/0, xa_be_wasm_g_clo/0, xa_be_wasm_g_mvn/0, xa_be_wasm_g_mv/1, xa_be_wasm_g_memlim/0, xa_be_wasm_g_inited/0, xa_be_wasm_g_ffibrk/0, xa_be_wasm_g_ffiend/0, xa_be_wasm_g_gc_stress/0, xa_be_wasm_g_gc_stress_count/0, xa_be_wasm_g_act/0, xa_be_wasm_g_imp_rec/0, xa_be_wasm_g_lim/1, xa_be_wasm_shadow_soft/0, xa_be_wasm_tc_arena_depth/0, xa_be_wasm_tc_ffi_top/0, xa_be_wasm_tc_cstr_top/0, xa_be_wasm_host_rec_size/0, xa_be_wasm_msg_oob/0, xa_be_wasm_msg_stk/0, xa_be_wasm_clo_type/0, xa_be_wasm_void_type/0, xa_be_wasm_exit_tag/0, xa_be_wasm_nlx_tag/0, xa_be_wasm_align/2, xa_be_wasm_mput/3, xa_be_wasm_mg/2, xa_be_wasm_revcat/2, xa_be_wasm_acc_append/2, xa_be_wasm_vt/1, xa_be_wasm_tyname/1, xa_be_wasm_res_vts/1, xa_be_wasm_param_vts/2, xa_be_wasm_repeat/3, xa_be_wasm_addr64/3, xa_be_wasm_addr32/3, xa_be_wasm_resolve_body/3, xa_be_wasm_intrinsic_sigs/1, xa_be_wasm_rt_sys_routines/0, xa_be_wasm_rt_override_routines/0, xa_be_wasm_op_vars/2, xa_be_wasm_ops_vars/2, xa_be_wasm_op_brefs/2, xa_be_wasm_ops_brefs/2, xa_be_wasm_term_succs/1, xa_be_wasm_vty/2, xa_be_wasm_val_p/2, xa_be_wasm_rt_nogc_p/1, xa_be_wasm_safepoint_p/2, xa_be_wasm_gc_scan_fn/2, xa_be_wasm_gc_scan_blks/6, xa_be_wasm_gc_call/5, xa_be_wasm_gc_scan_insts/6, xa_be_wasm_gc_scan_term/4, xa_be_wasm_fn_name_set/2, xa_be_wasm_gc_summaries/4, xa_be_wasm_mg_list/2, xa_be_wasm_gc_add_callers/3, xa_be_wasm_gc_close/3, xa_be_wasm_gc_complement/3, xa_be_wasm_nogc_set/1, xa_be_wasm_post_uses/2, xa_be_wasm_filter_vals/3, xa_be_wasm_set_add_list/2, xa_be_wasm_set_del_list/2, xa_be_wasm_set_union/2, xa_be_wasm_dst_names/2, xa_be_wasm_param_names/2, xa_be_wasm_blk_genkill/2, xa_be_wasm_gen_add/3, xa_be_wasm_genkill_loop/6, xa_be_wasm_cfg_info/2, xa_be_wasm_bidx_loop/4, xa_be_wasm_blk_infos/6, xa_be_wasm_names_to_idx/3, xa_be_wasm_set_of/2, xa_be_wasm_live_out/3, xa_be_wasm_live_sweep/4, xa_be_wasm_live_fix/3, xa_be_wasm_across_blk/7, xa_be_wasm_across_all/8, xa_be_wasm_across_counts/3, xa_be_wasm_slot_mult/3, xa_be_wasm_slot_res_loop/6, xa_be_wasm_slot_res_map/3, xa_be_wasm_assign_slots/4, xa_be_wasm_assign_names/3, xa_be_wasm_kconst_word/1, xa_be_wasm_kconst_uses/4, xa_be_wasm_kconst_uses_insts/4, xa_be_wasm_kconst_count/2, xa_be_wasm_static_const_p/2, xa_be_wasm_kconst_map/4, xa_be_wasm_kconst_blks/7, xa_be_wasm_kconst_insts/7, xa_be_wasm_kconst_valtbl/2, xa_be_wasm_alloc_imm_p/1, xa_be_wasm_ssync_step/4, xa_be_wasm_ssync_insts/7, xa_be_wasm_ssync_inter/3, xa_be_wasm_ssync_meet/4, xa_be_wasm_ssync_in/4, xa_be_wasm_ssync_preds/4, xa_be_wasm_ssync_sweep/8, xa_be_wasm_ssync_fix/6, xa_be_wasm_ssync_record/8, xa_be_wasm_ssync_skip/5, xa_be_wasm_rt_helper_routines/0, xa_be_wasm_override_names/0, xa_be_wasm_routine_names/2, xa_be_wasm_lower_own/1, xa_be_wasm_fidx/2, xa_be_wasm_ld64_specs/0, xa_be_wasm_compact_specs/0, xa_be_wasm_stub_specs/0, xa_be_wasm_buf_append/8, xa_be_wasm_lasterr_append/4, xa_be_wasm_load_clo_index/4, xa_be_wasm_call_vector_body/1, xa_be_wasm_wasi_fd_io/4, xa_be_wasm_sync_memlim/1, xa_be_wasm_sync_lims/2, xa_be_wasm_stub_body/2, xa_be_wasm_chk_body/2, xa_be_wasm_ld64_k_body/2, xa_be_wasm_st64_k_body/2, xa_be_wasm_pro_body/2, xa_be_wasm_pro0_body/2, xa_be_wasm_compact_stub_body/2, xa_be_wasm_fatal_stub_body/3, xa_be_wasm_unwind_arena_to/3, xa_be_wasm_unwind_ffi_to/3, xa_be_wasm_set_cstr_top/2, xa_be_wasm_restore_state_body/1, xa_be_wasm_restore_imp_rec/2, xa_be_wasm_host_return_body/1, xa_be_wasm_reset_state_body/1, xa_be_wasm_thunk_var/4, xa_be_wasm_thunk_body/2, xa_be_wasm_thunk_args/3, xa_be_wasm_thunk_ret/2, xa_be_wasm_rt_ffi_routines/0, xa_be_wasm_gen_fx/2, xa_be_wasm_gen_locals/0, xa_be_wasm_slot_get/3, xa_be_wasm_slot_put/4, xa_be_wasm_q_intern/2, xa_be_wasm_q_intern_list/2, xa_be_wasm_q_intern_all/2, xa_be_wasm_q_pairs/3, xa_be_wasm_q_vector/3, xa_be_wasm_q_atom/2, xa_be_wasm_q_work/4, xa_be_wasm_qbuild/5, xa_be_wasm_init_syms/3, xa_be_wasm_init_bigs/3, xa_be_wasm_init_quotes/4, xa_be_wasm_gen_init_program/2, xa_be_wasm_gen_rt_init/1, xa_be_wasm_enter/2, xa_be_wasm_leave/1, xa_be_wasm_save_state/2, xa_be_wasm_restore_state/3, xa_be_wasm_state_locals/0, xa_be_wasm_gen_main/2, xa_be_wasm_ffi_in/3, xa_be_wasm_ffi_out/3, xa_be_wasm_ffi_zero/2, xa_be_wasm_exp_params/5, xa_be_wasm_push_slots/4, xa_be_wasm_gen_export/2, xa_be_wasm_ffi_pvts/2, xa_be_wasm_helper_guard/5, xa_be_wasm_gen_helpers/2, xa_be_wasm_data_pass1/3, xa_be_wasm_data_pass2/5, xa_be_wasm_segments/2, xa_be_wasm_segments_loop/7, xa_be_wasm_drop_n/2, xa_be_wasm_own_data/0, xa_be_wasm_data_lbls/2, xa_be_wasm_reg_air/3, xa_be_wasm_ptypes/2, xa_be_wasm_reg_named/3, xa_be_wasm_drop_overridden/3, xa_be_wasm_lbl_map/3, xa_be_wasm_rt_lbl_map/3, xa_be_wasm_ext_imports/4, xa_be_wasm_type_idx/3, xa_be_wasm_finish_funcs/5, xa_be_wasm_name_by_new/4, xa_be_wasm_names_in_order/4, xa_be_wasm_keep_names/4, xa_be_wasm_debug_name/1, xa_be_wasm_remap_exports/3, xa_be_wasm_remap_idxs/3, xa_be_wasm_export_fidxs/2, xa_be_wasm_thunk_recs/3, xa_be_wasm_stub_recs/3, xa_be_wasm_exports_for/3, xa_be_wasm_rec_names/2, xa_be_wasm_entry_name/1, xa_be_wasm_gen_specs/2, xa_be_wasm_exp_specs/2, xa_be_wasm_gen_exports/3, xa_be_wasm_collect_body_refs/2, xa_be_wasm_collect_recs_refs/2, xa_be_wasm_used_fnclos/4, xa_be_wasm_collect_data_refs/2, xa_be_wasm_used_strs/4, xa_be_wasm_data_ref_fix/4, xa_be_wasm_user_data_for/2, xa_be_wasm_user_data/1, xa_be_wasm_rt_data/1, xa_be_wasm_wasi_imports/1, xa_be_wasm_layout_data/3, xa_be_wasm_compile_mod/11, xa_be_wasm_import_types/3, xa_be_wasm_import_names/2, xa_be_wasm_iota_from/3, xa_be_wasm_cfg_fixture/0, xa_be_wasm_opt_fixture_fn/4, xa_be_wasm_opt_fixture_bytes/0, xa_be_wasm_opt_selftest_cli/0, xa_be_wasm_globals/3]).
+-export([xa_be_wasm_tc_base/0, xa_be_wasm_shadow_lo/0, xa_be_wasm_shadow_hi/0, xa_be_wasm_outbuf/0, xa_be_wasm_outbuf_cap/0, xa_be_wasm_lasterr/0, xa_be_wasm_scratch/0, xa_be_wasm_data_base/0, xa_be_wasm_ffi_size/0, xa_be_wasm_max_pages/0, xa_be_wasm_g_hp/0, xa_be_wasm_g_hl/0, xa_be_wasm_g_fp/0, xa_be_wasm_g_ssp/0, xa_be_wasm_g_clo/0, xa_be_wasm_g_mvn/0, xa_be_wasm_g_mv/1, xa_be_wasm_g_memlim/0, xa_be_wasm_g_inited/0, xa_be_wasm_g_ffibrk/0, xa_be_wasm_g_ffiend/0, xa_be_wasm_g_gc_stress/0, xa_be_wasm_g_gc_stress_count/0, xa_be_wasm_g_act/0, xa_be_wasm_g_imp_rec/0, xa_be_wasm_g_lim/1, xa_be_wasm_shadow_soft/0, xa_be_wasm_tc_arena_depth/0, xa_be_wasm_tc_ffi_top/0, xa_be_wasm_tc_cstr_top/0, xa_be_wasm_host_rec_size/0, xa_be_wasm_msg_oob/0, xa_be_wasm_msg_stk/0, xa_be_wasm_clo_type/0, xa_be_wasm_void_type/0, xa_be_wasm_exit_tag/0, xa_be_wasm_nlx_tag/0, xa_be_wasm_align/2, xa_be_wasm_mput/3, xa_be_wasm_mg/2, xa_be_wasm_revcat/2, xa_be_wasm_acc_append/2, xa_be_wasm_vt/1, xa_be_wasm_tyname/1, xa_be_wasm_res_vts/1, xa_be_wasm_param_vts/2, xa_be_wasm_repeat/3, xa_be_wasm_addr64/3, xa_be_wasm_addr32/3, xa_be_wasm_resolve_body/3, xa_be_wasm_intrinsic_sigs/1, xa_be_wasm_rt_sys_routines/0, xa_be_wasm_rt_override_routines/0, xa_be_wasm_op_vars/2, xa_be_wasm_ops_vars/2, xa_be_wasm_op_brefs/2, xa_be_wasm_ops_brefs/2, xa_be_wasm_term_succs/1, xa_be_wasm_vty/2, xa_be_wasm_val_p/2, xa_be_wasm_rt_nogc_p/1, xa_be_wasm_safepoint_p/2, xa_be_wasm_gc_scan_fn/2, xa_be_wasm_gc_scan_blks/6, xa_be_wasm_gc_call/5, xa_be_wasm_gc_scan_insts/6, xa_be_wasm_gc_scan_term/4, xa_be_wasm_fn_name_set/2, xa_be_wasm_gc_summaries/4, xa_be_wasm_mg_list/2, xa_be_wasm_gc_add_callers/3, xa_be_wasm_gc_close/3, xa_be_wasm_gc_complement/3, xa_be_wasm_nogc_set/1, xa_be_wasm_post_uses/2, xa_be_wasm_filter_vals/3, xa_be_wasm_set_add_list/2, xa_be_wasm_set_del_list/2, xa_be_wasm_set_union/2, xa_be_wasm_dst_names/2, xa_be_wasm_param_names/2, xa_be_wasm_blk_genkill/2, xa_be_wasm_gen_add/3, xa_be_wasm_genkill_loop/6, xa_be_wasm_cfg_info/2, xa_be_wasm_bidx_loop/4, xa_be_wasm_blk_infos/6, xa_be_wasm_names_to_idx/3, xa_be_wasm_set_of/2, xa_be_wasm_live_out/3, xa_be_wasm_live_sweep/4, xa_be_wasm_live_fix/3, xa_be_wasm_across_blk/7, xa_be_wasm_across_all/8, xa_be_wasm_across_counts/3, xa_be_wasm_slot_mult/3, xa_be_wasm_slot_res_loop/6, xa_be_wasm_slot_res_map/3, xa_be_wasm_assign_slots/4, xa_be_wasm_assign_names/3, xa_be_wasm_kconst_word/1, xa_be_wasm_kconst_uses/4, xa_be_wasm_kconst_uses_insts/4, xa_be_wasm_kconst_count/2, xa_be_wasm_static_const_p/2, xa_be_wasm_kconst_map/4, xa_be_wasm_kconst_blks/7, xa_be_wasm_kconst_insts/7, xa_be_wasm_kconst_valtbl/2, xa_be_wasm_alloc_imm_p/1, xa_be_wasm_ssync_step/4, xa_be_wasm_ssync_insts/7, xa_be_wasm_ssync_inter/3, xa_be_wasm_ssync_meet/4, xa_be_wasm_ssync_in/4, xa_be_wasm_ssync_preds/4, xa_be_wasm_ssync_sweep/8, xa_be_wasm_ssync_fix/6, xa_be_wasm_ssync_record/8, xa_be_wasm_ssync_skip/5, xa_be_wasm_rt_helper_routines/0, xa_be_wasm_override_names/0, xa_be_wasm_routine_names/2, xa_be_wasm_lower_own/1, xa_be_wasm_fidx/2, xa_be_wasm_ld64_specs/0, xa_be_wasm_compact_specs/0, xa_be_wasm_stub_specs/0, xa_be_wasm_buf_append/8, xa_be_wasm_lasterr_append/4, xa_be_wasm_load_clo_index/4, xa_be_wasm_call_vector_body/1, xa_be_wasm_wasi_fd_io/4, xa_be_wasm_sync_memlim/1, xa_be_wasm_sync_lims/2, xa_be_wasm_stub_body/2, xa_be_wasm_chk_body/2, xa_be_wasm_ld64_k_body/2, xa_be_wasm_st64_k_body/2, xa_be_wasm_pro_body/2, xa_be_wasm_pro0_body/2, xa_be_wasm_compact_stub_body/2, xa_be_wasm_fatal_stub_body/3, xa_be_wasm_unwind_arena_to/3, xa_be_wasm_unwind_ffi_to/3, xa_be_wasm_set_cstr_top/2, xa_be_wasm_restore_state_body/1, xa_be_wasm_restore_imp_rec/2, xa_be_wasm_host_return_body/1, xa_be_wasm_reset_state_body/1, xa_be_wasm_thunk_var/4, xa_be_wasm_thunk_body/2, xa_be_wasm_thunk_args/3, xa_be_wasm_thunk_ret/2, xa_be_wasm_rt_ffi_routines/0, xa_be_wasm_gen_fx/2, xa_be_wasm_gen_locals/0, xa_be_wasm_slot_get/3, xa_be_wasm_slot_put/4, xa_be_wasm_q_intern/2, xa_be_wasm_q_intern_list/2, xa_be_wasm_q_intern_all/2, xa_be_wasm_q_pairs/3, xa_be_wasm_q_vector/3, xa_be_wasm_q_atom/2, xa_be_wasm_q_work/4, xa_be_wasm_qbuild/5, xa_be_wasm_init_syms/3, xa_be_wasm_init_bigs/3, xa_be_wasm_init_quotes/4, xa_be_wasm_gen_init_program/2, xa_be_wasm_gen_rt_init/1, xa_be_wasm_enter/2, xa_be_wasm_leave/1, xa_be_wasm_save_state/2, xa_be_wasm_restore_state/3, xa_be_wasm_state_locals/0, xa_be_wasm_gen_main/2, xa_be_wasm_ffi_in/3, xa_be_wasm_ffi_out/3, xa_be_wasm_ffi_zero/2, xa_be_wasm_exp_params/5, xa_be_wasm_push_slots/4, xa_be_wasm_gen_export/2, xa_be_wasm_ffi_pvts/2, xa_be_wasm_helper_guard/5, xa_be_wasm_gen_helpers/2, xa_be_wasm_data_pass1/3, xa_be_wasm_data_pass2/5, xa_be_wasm_segments/2, xa_be_wasm_segments_loop/7, xa_be_wasm_drop_n/2, xa_be_wasm_own_data/0, xa_be_wasm_data_lbls/2, xa_be_wasm_reg_air/3, xa_be_wasm_ptypes/2, xa_be_wasm_reg_named/3, xa_be_wasm_drop_overridden/3, xa_be_wasm_lbl_map/3, xa_be_wasm_rt_lbl_map/3, xa_be_wasm_ext_imports/4, xa_be_wasm_type_idx/3, xa_be_wasm_finish_funcs/5, xa_be_wasm_name_by_new/4, xa_be_wasm_names_in_order/4, xa_be_wasm_keep_names/4, xa_be_wasm_debug_name/1, xa_be_wasm_remap_exports/3, xa_be_wasm_remap_idxs/3, xa_be_wasm_export_fidxs/2, xa_be_wasm_thunk_recs/3, xa_be_wasm_stub_recs/3, xa_be_wasm_exports_for/3, xa_be_wasm_rec_names/2, xa_be_wasm_entry_name/1, xa_be_wasm_gen_specs/2, xa_be_wasm_exp_specs/2, xa_be_wasm_gen_exports/3, xa_be_wasm_collect_body_refs/2, xa_be_wasm_collect_recs_refs/2, xa_be_wasm_used_fnclos/4, xa_be_wasm_collect_data_refs/2, xa_be_wasm_used_strs/4, xa_be_wasm_data_ref_fix/4, xa_be_wasm_user_data_for/2, xa_be_wasm_user_data/1, xa_be_wasm_rt_data/1, xa_be_wasm_wasi_imports/1, xa_be_wasm_layout_data/3, xa_be_wasm_compile_mod/11, xa_be_wasm_import_types/3, xa_be_wasm_import_names/2, xa_be_wasm_iota_from/3, xa_be_wasm_cfg_fixture/0, xa_be_wasm_opt_fixture_fn/4, xa_be_wasm_opt_fixture_bytes/0, xa_be_wasm_opt_selftest_cli/0, xa_be_wasm_simd_fx_tys/0, xa_be_wasm_simd_fx_nm/3, xa_be_wasm_simd_fx_sstore/6, xa_be_wasm_simd_fx_bins/5, xa_be_wasm_simd_fx_group/3, xa_be_wasm_simd_fx_reds/6, xa_be_wasm_simd_fx_misc/3, xa_be_wasm_simd_fx_widen/4, xa_be_wasm_simd_fx_groups/3, xa_be_wasm_simd_fixture/0, xa_be_wasm_simd_fixture_bytes/0, xa_be_wasm_simd_selftest_cli/0, xa_be_wasm_globals/3]).
 
 %% Thread-context base address (TC slots of docs/AIR.md Appendix B, 128 KiB).
 xa_be_wasm_tc_base() ->
@@ -4091,6 +4091,251 @@ xa_be_wasm_opt_selftest_cli() ->
     xa_obj_write_file(al_car(Av), xa_be_wasm_opt_fixture_bytes()),
     0.
 
+%% The six 128-bit lane shapes of the SIMD128 fixture, in slot-group order.
+xa_be_wasm_simd_fx_tys() ->
+    [[vec, i8, 16], [vec, i16, 8], [vec, i32, 4], [vec, i64, 2], [vec, f32, 4], [vec, f64, 2]].
+
+%% Fixture SSA name `<pfx><t>_<k>` for type group t and item k.
+xa_be_wasm_simd_fx_nm(Pfx, T, K) ->
+    al_sym((Pfx ++ (al_str(T) ++ ("_" ++ al_str(K))))).
+
+%% Store a scalar fixture result r of element type ety in slot (integers sign-extended to i64 first).
+xa_be_wasm_simd_fx_sstore(R, Ety, T, K, Slot, Acc) ->
+    case ((Ety =:= "f32") orelse (Ety =:= "f64")) of
+        true -> al_cons(['l.store', [type, al_sym(Ety)], po, [i, al_wrap((16 * Slot))], R], Acc);
+        false ->
+            X = xa_be_wasm_simd_fx_nm("x", T, K),
+            _Th1 = Acc,
+            _Th2 = al_cons(['=', [X, i64], ['l.sext', [type, i64], R]], _Th1),
+            al_cons(['l.store', [type, i64], po, [i, al_wrap((16 * Slot))], X], _Th2)
+    end.
+
+%% Binary ops of one lane shape (slots 16t .. 16t+9), then fma (16t+10, integer lanes or host-fma float lanes).
+xa_be_wasm_simd_fx_bins(T, Vty, Ops, K, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true ->
+            F = xa_be_wasm_simd_fx_nm("r", T, K),
+            A = xa_be_wasm_simd_fx_nm("a", T, 0),
+            _Th1 = Acc,
+            _Th2 = al_cons(['=', [F, Vty], ['v.fma', A, xa_be_wasm_simd_fx_nm("a", T, 1), xa_be_wasm_simd_fx_nm("a", T, 2)]], _Th1),
+            al_cons(['v.store', [type, Vty], po, [i, al_wrap((16 * al_wrap((al_wrap((16 * T)) + K))))], F], _Th2);
+        false ->
+            R = xa_be_wasm_simd_fx_nm("r", T, K),
+            xa_be_wasm_simd_fx_bins(
+                T,
+                Vty,
+                al_cdr(Ops),
+                al_wrap((K + 1)),
+                begin
+                    _Th1_1 = Acc,
+                    _Th2_1 = al_cons(['=', [R, Vty], [al_car(Ops), xa_be_wasm_simd_fx_nm("a", T, 0), xa_be_wasm_simd_fx_nm("a", T, 1)]], _Th1_1),
+                    al_cons(['v.store', [type, Vty], po, [i, al_wrap((16 * al_wrap((al_wrap((16 * T)) + K))))], R], _Th2_1)
+                end
+            )
+    end.
+
+%% Lane-shape group t: loads, binary ops and fma, movemask (16t+11), reduce add/min/max (16t+12..14) and the last
+%% lane's extract (16t+15).
+xa_be_wasm_simd_fx_group(T, Vty, Acc) ->
+    Ety = al_str(al_nth(1, Vty)),
+    Ty = [type, Vty],
+    A = xa_be_wasm_simd_fx_nm("a", T, 0),
+    A0 = begin
+        _Th1 = Acc,
+        _Th2 = al_cons(['=', [A, Vty], ['v.load', Ty, pa, [i, 0]]], _Th1),
+        _Th3 = al_cons(['=', [xa_be_wasm_simd_fx_nm("a", T, 1), Vty], ['v.load', Ty, pa, [i, 16]]], _Th2),
+        al_cons(['=', [xa_be_wasm_simd_fx_nm("a", T, 2), Vty], ['v.load', Ty, pa, [i, 32]]], _Th3)
+    end,
+    A1 = xa_be_wasm_simd_fx_bins(
+        T,
+        Vty,
+        ['v.add', 'v.sub', 'v.mul', 'v.min', 'v.max', 'v.cmpeq', 'v.cmpgt', 'v.and', 'v.or', 'v.xor'],
+        0,
+        A0
+    ),
+    M = xa_be_wasm_simd_fx_nm("m", T, 0),
+    A2 = begin
+        _Th1_1 = A1,
+        _Th2_1 = al_cons(['=', [M, i64], ['v.movemask', Ty, A]], _Th1_1),
+        al_cons(['l.store', [type, i64], po, [i, al_wrap((16 * al_wrap((al_wrap((16 * T)) + 11))))], M], _Th2_1)
+    end,
+    A3 = xa_be_wasm_simd_fx_reds(T, Vty, A, [add, min, max], 12, A2),
+    E = xa_be_wasm_simd_fx_nm("e", T, 0),
+    A4 = al_cons([
+    '=',
+    [E, al_nth(1, Vty)],
+    ['v.extract', [type, al_nth(1, Vty)], A, [i, al_wrap((al_nth(2, Vty) - 1))]]
+], A3),
+    xa_be_wasm_simd_fx_sstore(E, Ety, T, 99, al_wrap((al_wrap((16 * T)) + 15)), A4).
+
+%% v.reduce of vector a with each reduction in rops, results in consecutive slots from 16t + k.
+xa_be_wasm_simd_fx_reds(T, Vty, A, Rops, K, Acc) ->
+    case (Rops =:= nil orelse Rops =:= []) of
+        true -> Acc;
+        false ->
+            R = xa_be_wasm_simd_fx_nm("q", T, K),
+            xa_be_wasm_simd_fx_reds(
+                T,
+                Vty,
+                A,
+                al_cdr(Rops),
+                al_wrap((K + 1)),
+                xa_be_wasm_simd_fx_sstore(
+                    R,
+                    al_str(al_nth(1, Vty)),
+                    T,
+                    K,
+                    case (K < 20) of
+                        true -> al_wrap((al_wrap((16 * T)) + K));
+                        false -> al_wrap((96 + K))
+                    end,
+                    al_cons(['=', [R, al_nth(1, Vty)], ['v.reduce', [sym, al_car(Rops)], [type, Vty], A]], Acc)
+                )
+            )
+    end.
+
+%% Slots 96..: broadcast of a loaded scalar (96+t) and of an immediate (102+t), the two widenings (110, 111) and
+%% integer reduce mul/and/or/xor plus float reduce mul (k 20.. maps to slot 96 + k).
+xa_be_wasm_simd_fx_misc(Tys, T, Acc) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true ->
+            _Th1 = Acc,
+            _Th2 = xa_be_wasm_simd_fx_widen(2, 3, 110, _Th1),
+            xa_be_wasm_simd_fx_widen(4, 5, 111, _Th2);
+        false ->
+            Vty = al_car(Tys),
+            Ety = al_nth(1, Vty),
+            Fl = ((Ety =:= f32) orelse (Ety =:= f64)),
+            S = xa_be_wasm_simd_fx_nm("s", T, 0),
+            B = xa_be_wasm_simd_fx_nm("b", T, 0),
+            C = xa_be_wasm_simd_fx_nm("b", T, 1),
+            Sty = case al_truthy(Fl) of
+                true -> Ety;
+                false -> i64
+            end,
+            _Th1_2 = begin
+                _Th1_1 = Acc,
+                _Th2_1 = al_cons(['=', [S, Sty], ['l.load', [type, Sty], pa, [i, 0]]], _Th1_1),
+                _Th3 = al_cons(['=', [B, Vty], ['v.broadcast', [type, Vty], S]], _Th2_1),
+                _Th4 = al_cons(['v.store', [type, Vty], po, [i, al_wrap((16 * al_wrap((96 + T))))], B], _Th3),
+                _Th5 = al_cons([
+    '=',
+    [C, Vty],
+    [
+        'v.broadcast',
+        [type, Vty],
+        case al_truthy(Fl) of
+            true -> [f, 3];
+            false -> [i, -5]
+        end
+    ]
+], _Th4),
+                al_cons(['v.store', [type, Vty], po, [i, al_wrap((16 * al_wrap((102 + T))))], C], _Th5)
+            end,
+            _Th2_2 = xa_be_wasm_simd_fx_reds(
+                T,
+                Vty,
+                xa_be_wasm_simd_fx_nm("a", T, 0),
+                case al_truthy(Fl) of
+                    true -> [mul];
+                    false -> [mul, 'and', 'or', 'xor']
+                end,
+                al_wrap((20 + al_wrap((4 * T)))),
+                _Th1_2
+            ),
+            xa_be_wasm_simd_fx_misc(al_cdr(Tys), al_wrap((T + 1)), _Th2_2)
+    end.
+
+%% v.widen of group ts's vector a into group td's lane shape, stored in slot.
+xa_be_wasm_simd_fx_widen(Ts, Td, Slot, Acc) ->
+    W = xa_be_wasm_simd_fx_nm("w", Ts, 0),
+    Vty = al_nth(Td, xa_be_wasm_simd_fx_tys()),
+    _Th1 = Acc,
+    _Th2 = al_cons(['=', [W, Vty], ['v.widen', [type, Vty], xa_be_wasm_simd_fx_nm("a", Ts, 0)]], _Th1),
+    al_cons(['v.store', [type, Vty], po, [i, al_wrap((16 * Slot))], W], _Th2).
+
+%% Walk the six lane-shape groups for xa-be-wasm-simd-fixture.
+xa_be_wasm_simd_fx_groups(Tys, T, Acc) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> Acc;
+        false ->
+            xa_be_wasm_simd_fx_groups(
+                al_cdr(Tys),
+                al_wrap((T + 1)),
+                xa_be_wasm_simd_fx_group(T, al_car(Tys), Acc)
+            )
+    end.
+
+%% The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above).
+xa_be_wasm_simd_fixture() ->
+    Pre = [['=', [pa, ptr], ['l.i64.to.ptr', [i, 4096]]], ['=', [po, ptr], ['l.i64.to.ptr', [i, 8192]]]],
+    Body = xa_be_wasm_simd_fx_misc(
+        xa_be_wasm_simd_fx_tys(),
+        0,
+        xa_be_wasm_simd_fx_groups(xa_be_wasm_simd_fx_tys(), 0, lists:reverse(Pre))
+    ),
+    [
+        'air-module',
+        wasmsimd,
+        [attrs, privileged],
+        [
+            func,
+            simd_run,
+            nil,
+            '->',
+            [i64],
+            [attrs, [effects, read, write]],
+            ([block, entry, nil] ++ lists:reverse(al_cons([ret, [i, 0]], Body)))
+        ]
+    ].
+
+%% Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
+%% host.fma (rt_wasm_fma, function 1).
+xa_be_wasm_simd_fixture_bytes() ->
+    Parsed = xa_air_parse_mod(xa_be_wasm_simd_fixture()),
+    M = case al_truthy(xa_air_err_p(Parsed)) of
+        true -> error(al_cdr(Parsed));
+        false -> al_cdr(Parsed)
+    end,
+    Check = xa_air_verify_mod_opts(M, true),
+    Fn = case al_truthy(al_car(Check)) of
+        true -> al_car(xa_air_mod_funcs(M));
+        false -> error(xa_air_drv_join_errs(al_nth(1, Check), ""))
+    end,
+    Mc = al_put(al_put(#{}, "nogc", #{}), "fns", al_put(#{}, "rt_wasm_fma", [1])),
+    Fx = xa_be_wasm_mk_fx(Fn, nil, nil, nil, Mc),
+    R = xa_be_wasm_emit_body(Fn, Fx, Mc),
+    Pp = xa_obj_wasm_pp_body(
+        lists:reverse(al_car(R)),
+        0,
+        lists:reverse(maps:get("ltypes", Fx, nil)),
+        [126],
+        0
+    ),
+    xa_obj_wasm_emit(
+        [
+            [types | [[nil, [126]], [[124, 124, 124], [124]], [nil, nil]]],
+            [imports | [["host", "trap", 2], ["host", "fma", 1]]],
+            [funcs | [
+                [
+                    0,
+                    al_nth(2, Pp),
+                    xa_obj_wasm_pp_fix(al_nth(0, Pp), xa_obj_wasm_pp_imp_map(0, 2, #{}), al_nth(3, Pp), nil)
+                ]
+            ]],
+            [memory | [1, 1]],
+            al_cons(globals, xa_be_wasm_globals(61440, 0, 0)),
+            [exports | [["simd_run", 0, 2], ["memory", 2, 0]]]
+        ]
+    ).
+
+%% Write the SIMD128 fixture from the test driver (`--call xa-be-wasm-simd-selftest-cli -- OUT.wasm`).
+% !caps: (!io !fs)
+xa_be_wasm_simd_selftest_cli() ->
+    Av = xa_obj_cli_after_dd(sys_argv()),
+    xa_obj_write_file(al_car(Av), xa_be_wasm_simd_fixture_bytes()),
+    0.
+
 %% Global declarations (indices match xa-be-wasm-g-*).
 xa_be_wasm_globals(Memlim, FfiBase, FfiLimit) ->
     Z64 = lists:reverse(xa_obj_wasm_i64_const(0, nil)),
@@ -4186,6 +4431,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 206 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2547,14 +2547,23 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
             }
         ),
         "h.arena.exit"(xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc)),
+        ("v.add"("v.sub", "v.mul", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xa_be_wasm_emit_vbin(ins, op, fx, mc, acc)),
+        "v.fma"(xa_be_wasm_emit_vfma(ins, fx, mc, acc)),
+        "v.broadcast"(xa_be_wasm_emit_vbcast(ins, fx, mc, acc)),
+        "v.extract"(xa_be_wasm_emit_vextract(ins, fx, mc, acc)),
+        "v.movemask"(xa_be_wasm_emit_vmovemask(ins, fx, mc, acc)),
+        "v.widen"(xa_be_wasm_emit_vwiden(ins, fx, mc, acc)),
+        "v.reduce"(xa_be_wasm_emit_vreduce(ins, fx, mc, acc)),
         "v.load"(
             {
+                let _vi = xa_be_wasm_vinfo(xa_air_v_dst_type(head(dsts)));
                 let r = xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc);
                 cons(xa_be_wasm_set(d0, 123, fx, xa_be_wasm_load_ty("vec", head(r))), tail(r))
             }
         ),
         "v.store"(
             {
+                let _vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(nth(3, args), fx));
                 let r0 = xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc);
                 let r1 = xa_be_wasm_op(nth(3, args), 123, None, fx, tail(r0), head(r0));
                 cons(xa_be_wasm_store_ty("vec", head(r1)), tail(r1))
@@ -3145,61 +3154,79 @@ pub fn xa_be_wasm_switch_arms(scrut: Val, valp: Val, arms: Val, dflt: Val, bi: V
 
 /// Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 pub fn xa_be_wasm_op_supported_p(op: Val) -> Val {
-    (
-        (op == "h.const") ||
-        (
-            (op == "h.refine") ||
-            (
-                (op == "h.clo.new") ||
-                (
-                    (op == "h.arena.enter") ||
-                    (
-                        (op == "h.arena.exit") ||
-                        (
-                            (op == "h.mv.call") ||
-                            (
-                                (op == "call") ||
-                                (
-                                    (op == "call.u") ||
-                                    (
-                                        (op == "call.rt") ||
-                                        (
-                                            (op == "call.clo") ||
-                                            (
-                                                (op == "call.ext") ||
-                                                (
-                                                    (op == "call.ext.raw") ||
-                                                    (
-                                                        (op == "v.load") ||
-                                                        (
-                                                            (op == "v.store") ||
-                                                            (
-                                                                (op == "v.zeroupper") ||
-                                                                (
-                                                                    (op.len() >= 2) &&
-                                                                    (
-                                                                        ((&op[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "l.") &&
+    if (op == "h.const") {
+        true
+    } else {
+        if (op == "h.refine") {
+            true
+        } else {
+            if (op == "h.clo.new") {
+                true
+            } else {
+                if (op == "h.arena.enter") {
+                    true
+                } else {
+                    if (op == "h.arena.exit") {
+                        true
+                    } else {
+                        if (op == "h.mv.call") {
+                            true
+                        } else {
+                            if (op == "call") {
+                                true
+                            } else {
+                                if (op == "call.u") {
+                                    true
+                                } else {
+                                    if (op == "call.rt") {
+                                        true
+                                    } else {
+                                        if (op == "call.clo") {
+                                            true
+                                        } else {
+                                            if (op == "call.ext") {
+                                                true
+                                            } else {
+                                                if (op == "call.ext.raw") {
+                                                    true
+                                                } else {
+                                                    if (op == "v.load") {
+                                                        true
+                                                    } else {
+                                                        if (op == "v.store") {
+                                                            true
+                                                        } else {
+                                                            if (op == "v.zeroupper") {
+                                                                true
+                                                            } else {
+                                                                al_or(
+                                                                    xa_be_wasm_simd_op_p(op),
+                                                                    || (
+                                                                        (op.len() >= 2) &&
                                                                         (
-                                                                            (!xa_air_op_info(op).is_none()) &&
-                                                                            ((!(op == "l.alloca.dyn")) && ((!(op == "l.load.vol")) && (!(op == "l.store.vol"))))
+                                                                            ((&op[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "l.") &&
+                                                                            (
+                                                                                (!xa_air_op_info(op).is_none()) &&
+                                                                                ((!(op == "l.alloca.dyn")) && ((!(op == "l.load.vol")) && (!(op == "l.store.vol"))))
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
@@ -3246,7 +3273,7 @@ pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
         let ins = xa_air_v_inst_at(insts, i);
         let op = xa_air_inst_op(ins).to_string();
         let args = xa_air_inst_args(ins);
-        let m = (if (!al_truthy(&(xa_be_wasm_op_supported_p(op)))) { concat("AIR-L op ", op) } else { (if ((op == "l.fence") && al_truthy(&(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))))) { "native hardware I/O fence" } else { (if (op == "call.ext.raw") { concat("native-only call.ext.raw ", xa_air_v_op_arg1(head(args)).to_string()) } else { (if (op == "call.ext") { {
+        let m = (if (!al_truthy(&(xa_be_wasm_op_supported_p(op)))) { concat("AIR-L op ", op) } else { (if (((op == "v.load") || (op == "v.store")) && al_truthy(&(xa_be_wasm_v_wide_p(args)))) { concat(op, " of a vector that is not 128 bits wide") } else { (if ((op == "l.fence") && al_truthy(&(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))))) { "native hardware I/O fence" } else { (if (op == "call.ext.raw") { concat("native-only call.ext.raw ", xa_air_v_op_arg1(head(args)).to_string()) } else { (if (op == "call.ext") { {
             let s = xa_air_v_op_arg1(head(args)).to_string();
             let imp = mc.get("imports").get(s);
             if (imp.is_none() ||
@@ -3275,7 +3302,7 @@ pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
             concat("closure of ", xa_air_v_callee_name(args))
         } else {
             None
-        } } else { None }) }) }) }) }) }) });
+        } } else { None }) }) }) }) }) }) }) });
         if (!m.is_none()) {
             m
         } else {
@@ -3878,6 +3905,463 @@ pub fn xa_be_wasm_compile_fns(fns: Val, dm: Val, flm: Val, rt_p: Val, mc: Val, a
     } else {
         let r = xa_be_wasm_compile_fn(head(fns), dm, flm, rt_p, mc);
         xa_be_wasm_compile_fns(tail(fns), dm, flm, rt_p, tail(r), cons(head(r), acc))
+    }
+}
+
+/// (ety lanes lane-bytes bytes) of a 16-byte AIR vector type, failing closed on any other type or width: wasm32
+/// SIMD128 has only 128-bit vectors (256-bit AIR vectors are x86-64 AVX only).
+pub fn xa_be_wasm_vinfo(vty: Val) -> Val {
+    if (pairp(vty) && al_eq(head(vty), sym("vec")) && (nth(3, xa_be_a64_vec_info(vty)) == 16)) {
+        xa_be_a64_vec_info(vty)
+    } else {
+        panic!("{}", concat("unsupported on wasm32: ", concat(format_sexp(vty), " is not a 128-bit vector type")));
+    }
+}
+
+/// Declared AIR type of operand op (a vector variable's (vec T N) type).
+pub fn xa_be_wasm_vop_ty(op: Val, fx: Val) -> Val {
+    xa_air_v_op_type(op, fx.get("valtbl"))
+}
+
+/// Whether a lane element type is f32 or f64.
+pub fn xa_be_wasm_vfl_p(ety: Val) -> Val {
+    ((ety == "f32") || (ety == "f64"))
+}
+
+/// SIMD128 sub-opcode of a lane-wise binary AIR op on element type ety, or nil where the op needs an expansion
+/// (float and i64 min/max, i8 multiply). Integer compares and min/max are signed.
+pub fn xa_be_wasm_vbin_code(op: Val, ety: Val) -> Val {
+    let k = (if (ety == "i8") { 0 } else { (if (ety == "i16") { 1 } else { (if (ety == "i32") { 2 } else { (if (ety == "i64") { 3 } else { (if (ety == "f32") { 4 } else { 5 }) }) }) }) });
+    xa_be_wasm_str_case(
+        op,
+        "v.add"(nth(k, vec![110, 142, 174, 206, 228, 240])),
+        "v.sub"(nth(k, vec![113, 145, 177, 209, 229, 241])),
+        "v.mul"(nth(k, vec![None, 149, 181, 213, 230, 242])),
+        "v.cmpeq"(nth(k, vec![35, 45, 55, 214, 65, 71])),
+        "v.cmpgt"(nth(k, vec![39, 49, 59, 217, 68, 74])),
+        "v.min"(nth(k, vec![118, 150, 182, None, None, None])),
+        "v.max"(nth(k, vec![120, 152, 184, None, None, None])),
+        "v.and"(78),
+        "v.or"(80),
+        "v.xor"(81),
+        else_(None)
+    )
+}
+
+/// Push vector operands x then y and apply SIMD128 sub-opcode code. Returns (acc . mc).
+pub fn xa_be_wasm_vpush2(x: Val, y: Val, code: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r0 = xa_be_wasm_op(x, 123, None, fx, mc, acc);
+    let r1 = xa_be_wasm_op(y, 123, None, fx, tail(r0), head(r0));
+    cons(xa_obj_wasm_simd(code, head(r1)), tail(r1))
+}
+
+/// pmin/pmax sub-opcode for f32/f64 lanes, applied to (b, a): pmin(b, a) = (a < b) ? a : b and pmax(b, a) =
+/// (a > b) ? a : b, exactly AIR float v.min/v.max (b on NaN or equal lanes, like minps/maxps with a as destination).
+pub fn xa_be_wasm_vfmm_code(min_p: Val, ety: Val) -> Val {
+    if (ety == "f32") {
+        if al_truthy(&(min_p)) {
+            234
+        } else {
+            235
+        }
+    } else if al_truthy(&(min_p)) {
+        246
+    } else {
+        247
+    }
+}
+
+/// i64x2 signed min/max: v128.bitselect(a, b, i64x2.gt_s(b, a)) for min, bitselect(a, b, gt_s(a, b)) for max.
+pub fn xa_be_wasm_emit_v_i64mm(min_p: Val, a: Val, b: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r0 = xa_be_wasm_op(a, 123, None, fx, mc, acc);
+    let r1 = xa_be_wasm_op(b, 123, None, fx, tail(r0), head(r0));
+    let r2 = if al_truthy(&(min_p)) {
+        xa_be_wasm_vpush2(b, a, 217, fx, tail(r1), head(r1))
+    } else {
+        xa_be_wasm_vpush2(a, b, 217, fx, tail(r1), head(r1))
+    };
+    cons(xa_obj_wasm_simd(82, head(r2)), tail(r2))
+}
+
+/// i8x16 wrapping multiply: the even (low) bytes of the i16x8.extmul_low/high_i8x16_s products, by one shuffle.
+pub fn xa_be_wasm_emit_v_i8mul(a: Val, b: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r0 = xa_be_wasm_vpush2(a, b, 156, fx, mc, acc);
+    let r1 = xa_be_wasm_vpush2(a, b, 157, fx, tail(r0), head(r0));
+    cons(
+        xa_obj_wasm_simd_bytes(
+            13,
+            vec![0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+            head(r1)
+        ),
+        tail(r1)
+    )
+}
+
+/// Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+/// the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
+pub fn xa_be_wasm_emit_vbin(ins: Val, op: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let a = nth(0, args);
+    let b = nth(1, args);
+    let d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    let ety = nth(0, xa_be_wasm_vinfo(xa_be_wasm_vop_ty(a, fx)));
+    let code = xa_be_wasm_vbin_code(op, ety);
+    let mm = ((op == "v.min") || (op == "v.max"));
+    let r = (if (!code.is_none()) { xa_be_wasm_vpush2(a, b, code, fx, mc, acc) } else { (if (al_truthy(&(mm)) && al_truthy(&(xa_be_wasm_vfl_p(ety)))) { xa_be_wasm_vpush2(b, a, xa_be_wasm_vfmm_code((op == "v.min"), ety), fx, mc, acc) } else { (if (al_truthy(&(mm)) && (ety == "i64")) { xa_be_wasm_emit_v_i64mm((op == "v.min"), a, b, fx, mc, acc) } else { (if ((op == "v.mul") && (ety == "i8")) { xa_be_wasm_emit_v_i8mul(a, b, fx, mc, acc) } else { panic!("{}", concat("unsupported on wasm32: ", concat(op, concat(" on ", ety)))) }) }) }) });
+    cons(xa_be_wasm_set(d0, 123, fx, head(r)), tail(r))
+}
+
+/// Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
+pub fn xa_be_wasm_vlane_f64(op: Val, ety: Val, k: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r = xa_be_wasm_op(op, 123, None, fx, mc, acc);
+    cons(
+        if (ety == "f32") {
+            cons(187, xa_obj_wasm_simd_lane(31, k, head(r)))
+        } else {
+            xa_obj_wasm_simd_lane(33, k, head(r))
+        },
+        tail(r)
+    )
+}
+
+/// Push lane k of integer vector op as an i64, sign-extended from the lane width. Returns (acc . mc).
+pub fn xa_be_wasm_vlane_i64(op: Val, ety: Val, k: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r = xa_be_wasm_op(op, 123, None, fx, mc, acc);
+    cons(
+        xa_be_wasm_str_case(
+            ety,
+            "i8"(cons(172, xa_obj_wasm_simd_lane(21, k, head(r)))),
+            "i16"(cons(172, xa_obj_wasm_simd_lane(24, k, head(r)))),
+            "i32"(cons(172, xa_obj_wasm_simd_lane(27, k, head(r)))),
+            else_(xa_obj_wasm_simd_lane(29, k, head(r)))
+        ),
+        tail(r)
+    )
+}
+
+/// Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
+/// (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
+pub fn xa_be_wasm_vfma_lanes(args: Val, ety: Val, k: Val, n: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if (k >= n) {
+        cons(acc, mc)
+    } else {
+        let f32p = (ety == "f32");
+        let ra = xa_be_wasm_vlane_f64(nth(0, args), ety, k, fx, mc, acc);
+        let rb = xa_be_wasm_vlane_f64(nth(1, args), ety, k, fx, tail(ra), head(ra));
+        let rc = xa_be_wasm_vlane_f64(nth(2, args), ety, k, fx, tail(rb), head(rb));
+        let a1 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_fma", tail(rc))), head(rc));
+        let a2 = xa_obj_wasm_simd_lane(
+            (if al_truthy(&(f32p)) { 32 } else { 34 }),
+            k,
+            (if al_truthy(&(f32p)) { cons(182, a1) } else { a1 })
+        );
+        xa_be_wasm_vfma_lanes(args, ety, al_wrap((k + 1)), n, fx, tail(rc), a2)
+    }
+}
+
+/// Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane.
+pub fn xa_be_wasm_emit_vfma(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    let vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(nth(0, args), fx));
+    let ety = nth(0, vi);
+    let r = if al_truthy(&(xa_be_wasm_vfl_p(ety))) {
+        {
+            let r0 = xa_be_wasm_op(nth(0, args), 123, None, fx, mc, acc);
+            xa_be_wasm_vfma_lanes(args, ety, 0, nth(1, vi), fx, tail(r0), head(r0))
+        }
+    } else {
+        {
+            let r0 = if (ety == "i8") {
+                xa_be_wasm_emit_v_i8mul(nth(0, args), nth(1, args), fx, mc, acc)
+            } else {
+                xa_be_wasm_vpush2(nth(0, args), nth(1, args), xa_be_wasm_vbin_code("v.mul", ety), fx, mc, acc)
+            };
+            let r1 = xa_be_wasm_op(nth(2, args), 123, None, fx, tail(r0), head(r0));
+            cons(xa_obj_wasm_simd(xa_be_wasm_vbin_code("v.add", ety), head(r1)), tail(r1))
+        }
+    };
+    cons(xa_be_wasm_set(d0, 123, fx, head(r)), tail(r))
+}
+
+/// Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes).
+pub fn xa_be_wasm_vconst_rep(v: Val, eb: Val, n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_be_wasm_vconst_rep(v, eb, al_wrap((n - 1)), xa_obj_wasm_le(v, eb, acc))
+    }
+}
+
+/// Lower v.broadcast: an integer immediate on integer lanes becomes v128.const (the low lane bits of the value), any
+/// other source a splat (i64 sources wrapped to i32 for i8/i16/i32 lanes, which keeps the low lane bits exactly).
+pub fn xa_be_wasm_emit_vbcast(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let has_ty = al_eq(xa_air_v_op_tag(head(args)), sym("imm-type"));
+    let src = (if al_truthy(&(has_ty)) { nth(1, args) } else { head(args) });
+    let d = head(xa_air_inst_dsts(ins));
+    let vi = xa_be_wasm_vinfo((if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)) } else { xa_air_v_dst_type(d) }));
+    let ety = nth(0, vi);
+    let fl = xa_be_wasm_vfl_p(ety);
+    let r = if (al_eq(xa_air_v_op_tag(src), sym("imm-i")) && (!al_truthy(&(fl)))) {
+        cons(
+            xa_be_wasm_vconst_rep(xa_air_v_op_arg1(src), nth(2, vi), nth(1, vi), xa_obj_wasm_simd(12, acc)),
+            mc
+        )
+    } else {
+        {
+            let r0 = xa_be_wasm_op(src, (if (ety == "f64") { 124 } else { (if (ety == "f32") { 125 } else { 126 }) }), None, fx, mc, acc);
+            let a0 = (if (al_truthy(&(fl)) || (ety == "i64")) { head(r0) } else { cons(167, head(r0)) });
+            cons(
+                xa_obj_wasm_simd(
+                    xa_be_wasm_str_case(ety, "i8"(15), "i16"(16), "i32"(17), "i64"(18), "f32"(19), else_(20)),
+                    a0
+                ),
+                tail(r0)
+            )
+        }
+    };
+    cons(xa_be_wasm_set(xa_air_v_dst_name(d), 123, fx, head(r)), tail(r))
+}
+
+/// Lower v.extract of scalar lane k: integer lanes sign-extended into the i64 local (the canonical narrow form, as
+/// AArch64 SMOV), float lanes into their f32/f64 local. Vector-part extraction needs a 256-bit source and fails closed.
+pub fn xa_be_wasm_emit_vextract(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let rem = (if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) { tail(args) } else { args });
+    let src = nth(0, rem);
+    let k = xa_air_v_op_arg1(nth(1, rem));
+    let d = head(xa_air_inst_dsts(ins));
+    let vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(src, fx));
+    let ety = nth(0, vi);
+    let chk = if (pairp(xa_air_v_dst_type(d)) || (!numberp(k)) || (k < 0) || (k >= nth(1, vi))) {
+        panic!("{}", concat("unsupported on wasm32: v.extract lane ", format_sexp(nth(1, rem))))
+    } else {
+        true
+    };
+    let r = if al_truthy(&(xa_be_wasm_vfl_p(ety))) {
+        xa_be_wasm_op(src, 123, None, fx, mc, acc)
+    } else {
+        xa_be_wasm_vlane_i64(src, ety, k, fx, mc, acc)
+    };
+    let pr = (if (ety == "f32") { cons(125, xa_obj_wasm_simd_lane(31, k, head(r))) } else { (if (ety == "f64") { cons(124, xa_obj_wasm_simd_lane(33, k, head(r))) } else { cons(126, head(r)) }) });
+    cons(xa_be_wasm_set(xa_air_v_dst_name(d), head(pr), fx, tail(pr)), tail(r))
+}
+
+/// Lower v.movemask: the lane sign bits in lane order (bit i from lane i, like pmovmskb / movmskps) through
+/// i8x16/i16x8/i32x4/i64x2.bitmask, zero-extended to the i64 destination.
+pub fn xa_be_wasm_emit_vmovemask(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let src = (if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) { nth(1, args) } else { head(args) });
+    let ety = nth(0, xa_be_wasm_vinfo(xa_be_wasm_vop_ty(src, fx)));
+    let code = (if (ety == "i8") { 100 } else { (if (ety == "i16") { 132 } else { (if ((ety == "i32") || (ety == "f32")) { 164 } else { 196 }) }) });
+    let r = xa_be_wasm_op(src, 123, None, fx, mc, acc);
+    cons(
+        xa_be_wasm_set(xa_air_v_dst_name(head(xa_air_inst_dsts(ins))), 126, fx, cons(173, xa_obj_wasm_simd(code, head(r)))),
+        tail(r)
+    )
+}
+
+/// Lower v.widen of the low lanes to double width (the verified forms): i64x2.extend_low_i32x4_s for i32 -> i64 and
+/// f64x2.promote_low_f32x4 for f32 -> f64.
+pub fn xa_be_wasm_emit_vwiden(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let has_ty = al_eq(xa_air_v_op_tag(head(args)), sym("imm-type"));
+    let src = (if al_truthy(&(has_ty)) { nth(1, args) } else { head(args) });
+    let d = head(xa_air_inst_dsts(ins));
+    let dety = nth(
+        0,
+        xa_be_wasm_vinfo((if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)) } else { xa_air_v_dst_type(d) }))
+    );
+    let sety = nth(0, xa_be_wasm_vinfo(xa_be_wasm_vop_ty(src, fx)));
+    let code = (if ((dety == "i64") && (sety == "i32")) { 199 } else { (if ((dety == "f64") && (sety == "f32")) { 95 } else { panic!("{}", concat("unsupported on wasm32: v.widen ", concat(sety, concat(" -> ", dety)))) }) });
+    let r = xa_be_wasm_op(src, 123, None, fx, mc, acc);
+    cons(xa_be_wasm_set(xa_air_v_dst_name(d), 123, fx, xa_obj_wasm_simd(code, head(r))), tail(r))
+}
+
+/// Fold integer lanes k..n-1 of src into the i64 accumulator local tb with reduction rop (min/max select the lane
+/// on lane < acc / lane > acc, as the AArch64 csel fold).
+pub fn xa_be_wasm_vred_i(rop: Val, src: Val, ety: Val, k: Val, n: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if (k >= n) {
+        cons(acc, mc)
+    } else {
+        let tb = fx.get("tb");
+        let tc = fx.get("tc");
+        let r = xa_be_wasm_vlane_i64(src, ety, k, fx, mc, acc);
+        let a1 = if ((rop == "min") || (rop == "max")) {
+            xa_be_wasm_asm(
+                head(r),
+                lset(tc),
+                lget(tc),
+                lget(tb),
+                lget(tc),
+                lget(tb),
+                op((if (rop == "min") { 83 } else { 85 })),
+                select(),
+                lset(tb)
+            )
+        } else {
+            xa_be_wasm_asm(
+                head(r),
+                lget(tb),
+                op(
+                    xa_be_wasm_str_case(
+                        rop,
+                        "mul"(126),
+                        "and"(131),
+                        "or"(132),
+                        "xor"(133),
+                        "add"(124),
+                        else_(panic!("{}", concat("unsupported on wasm32: v.reduce ", rop)))
+                    )
+                ),
+                lset(tb)
+            )
+        };
+        xa_be_wasm_vred_i(rop, src, ety, al_wrap((k + 1)), n, fx, tail(r), a1)
+    }
+}
+
+/// Fold float lanes k..n-1 of src into the f64 accumulator local tf: add/mul in lane order, min/max keeping a NaN
+/// accumulator, else taking a NaN lane, else the ordered min/max (the AArch64 kit's fold, bit for bit).
+pub fn xa_be_wasm_vred_f(rop: Val, src: Val, ety: Val, k: Val, n: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if (k >= n) {
+        cons(acc, mc)
+    } else {
+        let tf = fx.get("tf");
+        let tf2 = fx.get("tf2");
+        let r = xa_be_wasm_vlane_f64(src, ety, k, fx, mc, acc);
+        let a1 = if ((rop == "min") || (rop == "max")) {
+            xa_be_wasm_asm(
+                head(r),
+                lset(tf2),
+                lget(tf),
+                lget(tf2),
+                lget(tf),
+                lget(tf),
+                op(98),
+                lget(tf),
+                lget(tf2),
+                op((if (rop == "min") { 101 } else { 102 })),
+                op(114),
+                select(),
+                lset(tf)
+            )
+        } else {
+            xa_be_wasm_asm(
+                head(r),
+                lset(tf2),
+                lget(tf),
+                lget(tf2),
+                op(
+                    xa_be_wasm_str_case(
+                        rop,
+                        "mul"(162),
+                        "add"(160),
+                        else_(panic!("{}", concat("unsupported on wasm32: v.reduce ", rop)))
+                    )
+                ),
+                lset(tf)
+            )
+        };
+        xa_be_wasm_vred_f(rop, src, ety, al_wrap((k + 1)), n, fx, tail(r), a1)
+    }
+}
+
+/// Lower v.reduce (add mul and or xor min max, default add) of all lanes in lane order: integer lanes in i64 then
+/// wrapped to the lane width, float lanes in f64 with one final rounding for f32.
+pub fn xa_be_wasm_emit_vreduce(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let has_rop = al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"));
+    let rop = if al_truthy(&(has_rop)) {
+        string_downcase(xa_air_v_op_arg1(head(args)).to_string())
+    } else {
+        "add"
+    };
+    let rem = (if al_truthy(&(has_rop)) { tail(args) } else { args });
+    let src = (if al_eq(xa_air_v_op_tag(head(rem)), sym("imm-type")) { nth(1, rem) } else { head(rem) });
+    let vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(src, fx));
+    let ety = nth(0, vi);
+    let d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    if al_truthy(&(xa_be_wasm_vfl_p(ety))) {
+        let tf = fx.get("tf");
+        let r0 = xa_be_wasm_vlane_f64(src, ety, 0, fx, mc, acc);
+        let r1 = xa_be_wasm_vred_f(rop, src, ety, 1, nth(1, vi), fx, tail(r0), xa_obj_wasm_local_set(tf, head(r0)));
+        let a2 = xa_obj_wasm_local_get(tf, head(r1));
+        cons(
+            if (ety == "f32") {
+                xa_be_wasm_set(d0, 125, fx, cons(182, a2))
+            } else {
+                xa_be_wasm_set(d0, 124, fx, a2)
+            },
+            tail(r1)
+        )
+    } else {
+        let tb = fx.get("tb");
+        let r0 = xa_be_wasm_vlane_i64(src, ety, 0, fx, mc, acc);
+        let r1 = xa_be_wasm_vred_i(rop, src, ety, 1, nth(1, vi), fx, tail(r0), xa_obj_wasm_local_set(tb, head(r0)));
+        cons(
+            xa_be_wasm_set(d0, 126, fx, xa_be_wasm_wrap(ety, xa_obj_wasm_local_get(tb, head(r1)))),
+            tail(r1)
+        )
+    }
+}
+
+/// SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
+pub fn xa_be_wasm_simd_op_p(op: Val) -> Val {
+    (
+        (op == "v.add") ||
+        (
+            (op == "v.sub") ||
+            (
+                (op == "v.mul") ||
+                (
+                    (op == "v.min") ||
+                    (
+                        (op == "v.max") ||
+                        (
+                            (op == "v.and") ||
+                            (
+                                (op == "v.or") ||
+                                (
+                                    (op == "v.xor") ||
+                                    (
+                                        (op == "v.cmpeq") ||
+                                        (
+                                            (op == "v.cmpgt") ||
+                                            (
+                                                (op == "v.fma") ||
+                                                (
+                                                    (op == "v.broadcast") ||
+                                                    ((op == "v.extract") || ((op == "v.movemask") || ((op == "v.widen") || (op == "v.reduce"))))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
+/// access in one v128 load or store.
+pub fn xa_be_wasm_v_wide_p(args: Val) -> Val {
+    if pairp(args) {
+        if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) {
+            {
+                let ty = xa_air_v_op_arg1(head(args));
+                (!(pairp(ty) && al_eq(head(ty), sym("vec")) && (nth(3, xa_be_a64_vec_info(ty)) == 16)))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 

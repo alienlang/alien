@@ -2186,7 +2186,7 @@
              (cons (xa-air-ok fn) st2))))))))
 
 ;; Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
-;; (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
+;; (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 (def xa-air-l-def-fn-attrs (def-item retcnt)
   (let* ((lo (if (fx> (xa-list-len def-item) 14) (nth 14 def-item) nil))
          (a0 (cond
