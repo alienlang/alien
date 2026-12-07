@@ -790,7 +790,7 @@ It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, A
 - **Clean AQL perimeter, `<102 KiB` edge Wasm & open-format interop:**
   - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB.
   - **`101.8 KiB` raw / `46.1 KiB` gz `AlienDW-Lite`** (`embed_lite_wasm.aln`, **344x** smaller than DuckDB-Wasm), `2.76 MiB` full Wasm, `224 KiB` arm64 C-ABI.
-  - Bidirectional Parquet, Arrow, and Iceberg v2 interop with zero-C direct-on-disk `io_uring` pushdown.
+  - Bidirectional Parquet, Arrow, and Iceberg v2 interop with zero-C direct-on-disk `io_uring` pushdown. The [6M-row Snappy group-by sweep](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw) took **33.51 ms** with bit-exact results.
 
 **Start here:** **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)**
 
