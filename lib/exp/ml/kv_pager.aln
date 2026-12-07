@@ -882,9 +882,9 @@
           (kvpagerstate-hash-override-key st)))))
 
   ;; Collect initial Radix entry IDs matching ns-pred into a set.
-  (def- collect-matching-radix-loop ((eids (list i64)) (rby (map i64 RadixEntry))
-                                     (ns-pred (fn (CacheNamespace) bool))
-                                     (acc (map i64 bool))) -> (map i64 bool)
+  (def- (collect-matching-radix-loop !e) ((eids (list i64)) (rby (map i64 RadixEntry))
+                                          (ns-pred (fn (CacheNamespace) bool !e))
+                                          (acc (map i64 bool))) -> (map i64 bool) !e
     (if (null eids)
       acc
       (let* ((eid (car eids))
@@ -984,9 +984,9 @@
       (t (any-eid-in-set-p (cdr eids) removed))))
 
   ;; Mark active sequences matching ns-pred (or referencing removed nodes) as radix-ineligible with cleared entry IDs.
-  (def- disarm-active-seqs-loop ((sids (list i64)) (stbls (map i64 SeqKvEntry))
-                                 (ns-pred (fn (CacheNamespace) bool))
-                                 (removed (map i64 bool))) -> (map i64 SeqKvEntry)
+  (def- (disarm-active-seqs-loop !e) ((sids (list i64)) (stbls (map i64 SeqKvEntry))
+                                      (ns-pred (fn (CacheNamespace) bool !e))
+                                      (removed (map i64 bool))) -> (map i64 SeqKvEntry) !e
     (if (null sids)
       stbls
       (let* ((sid (car sids))
@@ -1005,7 +1005,7 @@
           (disarm-active-seqs-loop (cdr sids) stbls ns-pred removed)))))
 
   ;; Invalidate matching Radix entries bottom-up, freeing unreferenced blocks and disarming matching active sequences.
-  (def pager-invalidate-namespace ((st KvPagerState) (ns-pred (fn (CacheNamespace) bool))) -> KvPagerState
+  (def (pager-invalidate-namespace !e) ((st KvPagerState) (ns-pred (fn (CacheNamespace) bool !e))) -> KvPagerState !e
     (let* ((rby (kvpagerstate-radix-by-id st))
            (init-rem (collect-matching-radix-loop (map-keys rby) rby ns-pred (map)))
            (full-rem (close-descendants-fixpoint rby init-rem))
