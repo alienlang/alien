@@ -4,7 +4,7 @@
 (module exp.mvc.view
   (export defview deflayout mvc-html mvc__fold-html mvc__with-live-root mvc__dx-loop mvc__dx-no-strs mvc__dx-no-kids
           FlatAcc make-flatacc flatacc-strs flatacc-ints flatacc-docs
-          mvc__flat-init mvc__flat-str mvc__flat-int mvc__flat-doc mvc__flat-loop mvc__flat-render)
+          mvc__flat-init mvc__flat-str mvc__flat-int mvc__flat-doc mvc__flat-pfx mvc__flat-pfx-fwd mvc__flat-loop mvc__flat-loop-rev mvc__flat-render mvc__flat-render-fwd)
   (import exp.web.html :as html)
 
   ;; Sequential operand accumulator for zero-frame flat direct views (strs, ints, docs collected newest-first).
@@ -22,6 +22,18 @@
   ;; Record one embedded SafeHtml document in acc.
   (def mvc__flat-doc ((acc FlatAcc) (d html/SafeHtml)) -> FlatAcc (flatacc-with-docs acc (cons d (flatacc-docs acc))))
 
+  ;; Record one polymorphic (str expr) suffix into reversed FlatAcc: 0-alloc (1, i64) when fixnum, (0 + str) fallback otherwise.
+  (def (mvc__flat-pfx a) ((acc FlatAcc) (v a)) -> FlatAcc
+    (if (fixnump v)
+      (make-flatacc (flatacc-strs acc) (cons v (cons 1 (flatacc-ints acc))) (flatacc-docs acc))
+      (make-flatacc (cons (str v) (flatacc-strs acc)) (cons 0 (flatacc-ints acc)) (flatacc-docs acc))))
+
+  ;; Record one polymorphic (str expr) suffix into forward-built FlatAcc: 0-alloc (1, i64) when fixnum, (0 + str) fallback otherwise.
+  (def (mvc__flat-pfx-fwd a) ((acc FlatAcc) (v a)) -> FlatAcc
+    (if (fixnump v)
+      (make-flatacc (flatacc-strs acc) (cons 1 (cons v (flatacc-ints acc))) (flatacc-docs acc))
+      (make-flatacc (cons (str v) (flatacc-strs acc)) (cons 0 (flatacc-ints acc)) (flatacc-docs acc))))
+
   ;; Fold step over items into acc, recording the exact item count ahead of the body operands.
   (def- (flat-loop-go a !e) ((xs (list a)) (acc FlatAcc) (step (fn (a FlatAcc) FlatAcc !e))) -> FlatAcc !e
     (if (null xs) acc (flat-loop-go (cdr xs) (funcall step (car xs) acc) step)))
@@ -30,10 +42,22 @@
   (def (mvc__flat-loop a !e) ((xs (list a)) (acc FlatAcc) (step (fn (a FlatAcc) FlatAcc !e))) -> FlatAcc !e
     (flat-loop-go xs (mvc__flat-int acc (len xs)) step))
 
+  ;; Reverse-order (:for ...) runner for forward-built FlatAcc: folds (reverse xs) then prepends count (zero strs/ints reverse!).
+  (def (mvc__flat-loop-rev a !e) ((xs (list a)) (acc FlatAcc) (step (fn (a FlatAcc) FlatAcc !e))) -> FlatAcc !e
+    (if (null xs)
+      (mvc__flat-int acc 0)
+      (let* ((rxs (reverse xs))
+             (acc1 (flat-loop-go rxs acc step)))
+        (mvc__flat-int acc1 (len xs)))))
+
   ;; Finalize a FlatAcc and render prog directly into one pre-sized !strbuf.
   (def mvc__flat-render ((prog str) (acc FlatAcc) (cap-hint i64)) -> html/SafeHtml
     (html/html-dx-render-flat prog (reverse (flatacc-strs acc)) (reverse (flatacc-ints acc))
       (reverse (flatacc-docs acc)) cap-hint))
+
+  ;; Finalize an already-forward FlatAcc (zero list reverse allocation!).
+  (def mvc__flat-render-fwd ((prog str) (acc FlatAcc) (cap-hint i64)) -> html/SafeHtml
+    (html/html-dx-render-flat prog (flatacc-strs acc) (flatacc-ints acc) (flatacc-docs acc) cap-hint))
 
   ;; Frames of a direct-program repeat: one per item, in order.
   (def- (dx-map a !e) ((xs (list a)) (f (fn (a) html/DxFrame !e)) (acc (list html/DxFrame))) -> (list html/DxFrame) !e
@@ -298,12 +322,36 @@
                        (if t-sub (cons t (reverse (nth 1 t-sub))) nil)
                        (if e-sub (cons t (reverse (nth 1 e-sub))) nil))))))))
 
-  ;; Compile one attribute step for flat direct rendering (inline constant or sequential string operand).
+  ;; Match (cat "<literal-prefix>" (str <expr>)) for zero-allocation prefix+int attribute streaming.
+  (def- match-cat-str-int (v)
+    (if (and (pairp v) (eq (car v) 'cat) (= (len v) 3)
+             (stringp (nth 1 v)) (<= (len (nth 1 v)) 8280)
+             (pairp (nth 2 v)) (eq (car (nth 2 v)) 'str) (= (len (nth 2 v)) 2))
+      (cons (nth 1 v) (nth 1 (nth 2 v)))
+      nil))
+
+  ;; True iff pfx is a static safe URL prefix whose scheme/safety cannot be invalidated by appending decimal digits.
+  (def- url-int-pfx-ok (pfx)
+    (and (> (len pfx) 0) (not (html/html-url-has-bad-byte-p pfx 0 (len pfx)))
+         (or (html/html-local-single-slash-p pfx) (equal (html/html-safe-url pfx) pfx))))
+
+  ;; Compile one attribute step for flat direct rendering (inline constant, prefix+int, or sequential string operand).
   (def- fx-attr (s op nm v)
-    (let ((code (html/html-prog-attr-code nm)) (lit (dx-inline v)))
-      (cond ((< code 0) nil)
-            (lit (fx-prog s (cat (if (equal op "a") "s" "S") (pc code) lit)))
-            (t (fx-op (fx-prog s (cat op (pc code) "#")) (list ':str v))))))
+    (let* ((code (html/html-prog-attr-code nm))
+           (lit (dx-inline v))
+           (pi (if lit nil (match-cat-str-int v)))
+           (st (nth 2 s))
+           (tag (if (pairp st) (car st) nil)))
+      (cond
+        ((< code 0) nil)
+        (lit (fx-prog s (cat (if (equal op "a") "s" "S") (pc code) lit)))
+        ((and pi (not (eq tag 'meta)) (not (eq tag 'link))
+              (if (html/html-url-attr-p nm)
+                (and (equal op "u") (url-int-pfx-ok (car pi)))
+                (equal op "a")))
+         (fx-op (fx-prog s (cat (if (equal op "a") "p" "P") (pc code) (dx-inline (car pi))))
+           (list ':pfx (cdr pi))))
+        (t (fx-op (fx-prog s (cat op (pc code) "#")) (list ':str v))))))
 
   ;; Compile one builder step into flat direct state s, or nil when unsupported.
   (def- fx-step (s step)
@@ -415,6 +463,7 @@
             (fx-chain-binds (nth 3 run) name seed path (+ i 1) (cons (list name code) rev)))
           (let* ((op (car ops))
                  (code (case k
+                         (:pfx `(exp.mvc.view/mvc__flat-pfx ,prev ,(nth 1 op)))
                          (:bind (list (nth 1 op) (nth 2 op) (fx-emit-chain (nth 3 op) prev seed (cat subpath "b"))))
                          (:loop
                           (let ((la (b-name seed (cat subpath "l") 0)))
@@ -428,6 +477,44 @@
   (def- fx-emit-chain (ops init-sym seed path)
     (if (null ops) init-sym
       (let ((out (fx-chain-binds ops init-sym seed path 1 nil)))
+        `(let* ,(car out) ,(cdr out)))))
+
+  ;; True iff flat ops contain no :bind (:let/:let*) or :branch so pure operands can be pushed right-to-left in forward order.
+  (def- fx-fwd-ok-p (ops)
+    (or (null ops)
+        (let ((k (car (car ops))))
+          (and (or (eq k ':str) (eq k ':int) (eq k ':doc)
+                   (eq k ':pfx)
+                   (and (eq k ':loop) (fx-fwd-ok-p (nth 3 (car ops)))))
+               (fx-fwd-ok-p (cdr ops))))))
+
+  ;; Accumulate forward-order let* bindings from REVERSED ops (zero reverse on strs/ints/docs at runtime!).
+  (def- fx-rev-binds (rops prev seed path i rev)
+    (if (null rops) (cons (reverse rev) prev)
+      (let* ((k (car (car rops)))
+             (name (b-name seed path i))
+             (subpath (cat path "-" (str i))))
+        (if (or (eq k ':str) (eq k ':int) (eq k ':doc))
+          (let* ((run (fx-take-run rops nil nil nil))
+                 (ss (reverse (nth 0 run))) (is (reverse (nth 1 run))) (ds (reverse (nth 2 run)))
+                 (code `(exp.mvc.view/make-flatacc
+                          ,(fx-cons-chain ss `(exp.mvc.view/flatacc-strs ,prev))
+                          ,(fx-cons-chain is `(exp.mvc.view/flatacc-ints ,prev))
+                          ,(fx-cons-chain ds `(exp.mvc.view/flatacc-docs ,prev)))))
+            (fx-rev-binds (nth 3 run) name seed path (+ i 1) (cons (list name code) rev)))
+          (let* ((op (car rops))
+                 (code (if (eq k ':pfx)
+                         `(exp.mvc.view/mvc__flat-pfx-fwd ,prev ,(nth 1 op))
+                         (let ((la (b-name seed (cat subpath "l") 0)))
+                           `(exp.mvc.view/mvc__flat-loop-rev ,(nth 2 op) ,prev
+                              (lambda (,(nth 1 op) (,la exp.mvc.view/FlatAcc)) -> exp.mvc.view/FlatAcc
+                                ,(fx-emit-fwd (nth 3 op) la seed (cat subpath "lb"))))))))
+            (fx-rev-binds (cdr rops) name seed path (+ i 1) (cons (list name code) rev)))))))
+
+  ;; Emit a forward-building let* chain for pure ops (no :bind/:branch).
+  (def- fx-emit-fwd (ops init-sym seed path)
+    (if (null ops) init-sym
+      (let ((out (fx-rev-binds (reverse ops) init-sym seed path 1 nil)))
         `(let* ,(car out) ,(cdr out)))))
 
   ;; True iff steps contain a (:for ...) repeat at any level (sizes the output buffer).
@@ -447,15 +534,21 @@
         (let* ((prog (apply cat (reverse (nth 0 s))))
                (ops (reverse (nth 1 s)))
                (cap (if (dx-loop-p steps) 24576 1024)))
-          (if (fx-simple-p ops)
-            (let ((sp (fx-split-simple ops nil nil nil)))
-              `(exp.web.html/html-dx-render-flat ,prog
-                 ,(if (null (nth 0 sp)) 'nil (cons 'list (nth 0 sp)))
-                 ,(if (null (nth 1 sp)) 'nil (cons 'list (nth 1 sp)))
-                 ,(if (null (nth 2 sp)) 'nil (cons 'list (nth 2 sp)))
-                 ,cap))
-            `(exp.mvc.view/mvc__flat-render ,prog
-               ,(fx-wrap-init '(exp.mvc.view/mvc__flat-init) ops seed "f") ,cap)))
+          (cond
+            ((fx-simple-p ops)
+             (let ((sp (fx-split-simple ops nil nil nil)))
+               `(exp.web.html/html-dx-render-flat ,prog
+                  ,(if (null (nth 0 sp)) 'nil (cons 'list (nth 0 sp)))
+                  ,(if (null (nth 1 sp)) 'nil (cons 'list (nth 1 sp)))
+                  ,(if (null (nth 2 sp)) 'nil (cons 'list (nth 2 sp)))
+                  ,cap)))
+            ((fx-fwd-ok-p ops)
+             (let ((a (b-name seed "f" 0)))
+               `(exp.mvc.view/mvc__flat-render-fwd ,prog
+                  (let ((,a (exp.mvc.view/mvc__flat-init))) ,(fx-emit-fwd ops a seed "f")) ,cap)))
+            (t
+             `(exp.mvc.view/mvc__flat-render ,prog
+                ,(fx-wrap-init '(exp.mvc.view/mvc__flat-init) ops seed "f") ,cap))))
         (document body seed content))))
 
   (def- document (body seed content)
