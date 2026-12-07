@@ -407,6 +407,36 @@
     (chk (cat "gap leaf workload " (str mode))
          (and (fx= bad 0) (fx= bad2 0) (fx= sig (msig ks m 0 0)) (fx= rows (len ks)) (fx= rc1 0) (fx= rc2 0)))))
 
+;; Insert sequential keys i..stop-1 with value i.
+(def- seq-put ((s !i64-vec) (i i64) (stop i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i stop) s (seq-put (pg/pager-put s i i) (fx+ i 1) stop)))
+
+;; Regression checks for pager-mmap-run (FIXMIN singleton after a prior scan, wide ranges exceeding 2^60) and
+;; pager-mmap-scan-mask (sparse mask with limit 1 across a 252-entry mapped leaf, plus negative mask).
+(def- mmap-edge-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((fmin -1152921504606846976)
+         (fmax 1152921504606846975)
+         ((s0 !i64-vec) (pg/pager-put (pg/pager-put (seq-put (pg/pager-open dir 4 0) 0 800) fmin 111) fmax 333))
+         (rc0 (mm/pager-mmap-close (mm/pager-mmap-checkpoint (mm/pager-mmap-attach s0))))
+         ((u0 !i64-vec) (mm/pager-mmap-attach (pg/pager-open dir 4 0)))
+         ;; Warm the root via key 799 (last leaf) so leaf 0 stays mapped and non-resident for the sparse mask check.
+         ((u1 !i64-vec) (mm/pager-mmap-get (mm/pager-mmap-get u0 799) 799))
+         ((u2 !i64-vec) (mm/pager-mmap-scan-mask u1 0 799 1 1023))
+         (ok-sparse (and (fx= (i64-vec-ref u2 (pg/pager-ix-scan-n)) 0) (fx= (i64-vec-ref u2 (mm/pager-ix-mmap-served)) 1)))
+         ((u3 !i64-vec) (mm/pager-mmap-scan u2 0 0 10))
+         ((u4 !i64-vec) (mm/pager-mmap-run u3 fmin fmin))
+         (ok-min (and (fx= (i64-vec-ref u4 (pg/pager-ix-scan-n)) 1) (fx= (i64-vec-ref u4 (pg/pager-ix-scan-key 0)) fmin)
+                      (fx= (i64-vec-ref u4 (pg/pager-ix-scan-val 0)) 111)))
+         ((u5 !i64-vec) (mm/pager-mmap-run u4 -1000000000000000000 1000000000000000000))
+         (ok-wide (fx= (i64-vec-ref u5 (pg/pager-ix-scan-n)) 800))
+         ((u6 !i64-vec) (mm/pager-mmap-scan-mask (pg/pager-put u5 -1 77) -2 10 1 -1))
+         (ok-neg (and (fx= (i64-vec-ref u6 (pg/pager-ix-scan-n)) 1) (fx= (i64-vec-ref u6 (pg/pager-ix-scan-key 0)) -1)))
+         ((u7 !i64-vec) (mm/pager-mmap-checkpoint (pg/pager-del u6 fmin)))
+         ((u8 !i64-vec) (mm/pager-mmap-run (mm/pager-mmap-scan u7 0 5 10) fmin fmin))
+         (ok-miss (fx= (i64-vec-ref u8 (pg/pager-ix-scan-n)) 0))
+         (rc1 (mm/pager-mmap-close u8)))
+    (chk "pager_mmap run/scan-mask edges" (and (fx= rc0 0) (fx= rc1 0) ok-sparse ok-min ok-wide ok-neg ok-miss))))
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Driver
 ;; ---------------------------------------------------------------------------
@@ -425,8 +455,9 @@
                       (g1 (gap-case (cat root "/g1") 1))
                       (g2 (gap-case (cat root "/g2") 2))
                       (g3 (gap-case (cat root "/g3") 3))
-                      (g4 (gap-case (cat root "/g4") 4)))
-                 (and c0 i0 i1 cr jc g0 g1 g2 g3 g4))))
+                      (g4 (gap-case (cat root "/g4") 4))
+                      (me (mmap-edge-case (cat root "/me"))))
+                 (and c0 i0 i1 cr jc g0 g1 g2 g3 g4 me))))
          (_rm (if (fx> (len root) 0) (sys-exec (list "rm" "-rf" "--" root) "") (list 0 "" ""))))
     (if ok
       (let ((_ (print "[PASS] w12_pager_inline_test: inline leaves, heap overflow, crash, jsonb opt-in, gap leaves"))) 0)
