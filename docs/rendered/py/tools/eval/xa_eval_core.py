@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 208 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -293,23 +293,29 @@ def xae_genv_mark_hot_if(sym_2: str, genv: list[Any]) -> list[Any]:
     else:
         return genv
 
-# Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
-def xae_make_clo_tr(params, body, lenv: XaeLenv, genv: list[Any], name, reqs, ens, decs, ptypes, rt, rest_idx: int) -> XaeCallable:
+# Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 14-slot vector
+# whose last slot is the declared capability mask the call narrows the capability context to (-1: no narrowing).
+def xae_make_clo_trc(params, body, lenv: XaeLenv, genv: list[Any], name, reqs, ens, decs, ptypes, rt, rest_idx: int, caps) -> XaeCallable:
     f0 = xae_clo_flags(reqs, ens, decs, ptypes, rt, rest_idx)
     f1 = (
         (f0 | 32)
         if (al_truthy(xae_any_hot_bi_p(params)) or al_truthy(xae_lenv_has_hot_bi_p(lenv, None)))
         else f0
     )
-    desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f1, rest_idx]
+    desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f1, rest_idx, caps]
     return (lambda : desc)
+
+# Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers).
+def xae_make_clo_tr(params, body, lenv: XaeLenv, genv: list[Any], name, reqs, ens, decs, ptypes, rt, rest_idx: int) -> XaeCallable:
+    return xae_make_clo_trc(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, rest_idx, -1)
 
 # Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
 def xae_make_clo_t(params, body, lenv: XaeLenv, genv: list[Any], name, reqs, ens, decs, ptypes, rt) -> XaeCallable:
     return xae_make_clo_tr(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, -1)
 
 # Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
-# code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+# code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart). A lambda
+# keeps the capability context of whoever calls it, as its latent effects are charged to that caller.
 def xae_make_lam_clo(params, body, lenv: XaeLenv, genv: list[Any], ptypes, rt, rest_idx: int) -> XaeCallable:
     f0 = xae_clo_flags(None, None, None, ptypes, rt, rest_idx)
     f1 = (f0 if (ptypes is None) else (f0 | 8))
@@ -318,7 +324,22 @@ def xae_make_lam_clo(params, body, lenv: XaeLenv, genv: list[Any], ptypes, rt, r
         if (al_truthy(xae_any_hot_bi_p(params)) or al_truthy(xae_lenv_has_hot_bi_p(lenv, None)))
         else f1
     )
-    desc = [sym("xae-clo"), params, body, lenv, genv, "<lambda>", None, None, None, ptypes, rt, f2, rest_idx]
+    desc = [
+        sym("xae-clo"),
+        params,
+        body,
+        lenv,
+        genv,
+        "<lambda>",
+        None,
+        None,
+        None,
+        ptypes,
+        rt,
+        f2,
+        rest_idx,
+        -1
+    ]
     return (lambda : desc)
 
 # Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
@@ -365,7 +386,7 @@ def xae_futurep(v) -> bool:
     )
 
 # genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
-# pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
+# pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode, capability context.
 # Reads the global symbol-to-value binding map from evaluator state.
 # local
 def xae_genv_bindings(genv: list[Any]) -> XaeSymMap:
@@ -502,6 +523,16 @@ def xae_genv_with_nest_try(genv: list[Any], nt: int) -> list[Any]:
 # Returns updated evaluator state with the active with-arena nesting depth updated.
 def xae_genv_with_arena_depth(genv: list[Any], nad: int) -> list[Any]:
     return map_put(genv, 15, nad)
+
+# Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
+# of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
+# `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+def xae_genv_caps(genv: list[Any]) -> int:
+    return al_vec_get_or(genv, 18, xae_caps_all())
+
+# Returns updated evaluator state with a replaced capability context.
+def xae_genv_with_caps(genv: list[Any], c: int) -> list[Any]:
+    return map_put(genv, 18, c)
 
 # Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
 def xae_lenv_find[K, V](sym_2: K, lenv: list[tuple[K, V]]) -> Any:
@@ -1940,7 +1971,8 @@ def xae_snap_clo(desc: list[Any], sub: XaeLenv) -> list[Any]:
         al_vec_get_or(desc, 9, None),
         rt_wire,
         is_lam,
-        al_vec_get_or(desc, 12, -1)
+        al_vec_get_or(desc, 12, -1),
+        al_vec_get_or(desc, 13, -1)
     ]
 
 # Snapshots pure values, builtins, futures, and closures (up to bounded depth) from a lexical env for child actors.
@@ -2057,7 +2089,8 @@ def xae_snap_genv(genv: list[Any]) -> list[Any]:
         xae_genv_node(genv),
         xae_genv_peers(genv),
         xae_genv_structs(genv),
-        xae_genv_ctr(genv)
+        xae_genv_ctr(genv),
+        xae_genv_caps(genv)
     ]
 
 # Reconstructs a live lexical environment from a spawned actor's serialized closure snapshot.
@@ -2099,7 +2132,7 @@ def xae_restore_val(sval: list[Any], genv: list[Any]):
         if al_truthy(is_lam):
             return xae_make_lam_clo(al_at(sval, 1), al_at(sval, 2), rlenv, genv, ptypes, rt, rest_idx)
         else:
-            return xae_make_clo_tr(al_at(sval, 1), al_at(sval, 2), rlenv, genv, al_at(sval, 4), reqs, ens, None, ptypes, rt, rest_idx)
+            return xae_make_clo_trc(al_at(sval, 1), al_at(sval, 2), rlenv, genv, al_at(sval, 4), reqs, ens, None, ptypes, rt, rest_idx, al_vec_get_or(sval, 11, -1))
 
 # Populates a newly spawned child actor's global environment from the parent's binding snapshot.
 def xae_restore_genv_loop(snap_map: XaeSymMap, ks: XaeSymList, genv: list[Any]) -> list[Any]:
@@ -2118,7 +2151,7 @@ def xae_actor_entry(fn_snap, args, genv_snap, spawner_pid):
     cg1 = xae_genv_with_node(cg0, al_at(genv_snap, 1))
     cg2 = xae_genv_with_peers(cg1, al_at(genv_snap, 2))
     cg3 = xae_genv_with_structs(cg2, al_at(genv_snap, 3))
-    cg4 = xae_genv_with_ctr(cg3, al_at(genv_snap, 4))
+    cg4 = xae_genv_with_caps(xae_genv_with_ctr(cg3, al_at(genv_snap, 4)), al_vec_get_or(genv_snap, 5, xae_caps_all()))
     smap = al_at(genv_snap, 0)
     cgenv = xae_restore_genv_loop(smap, map_keys(smap), cg4)
     fn = xae_restore_val(fn_snap, cgenv)

@@ -152,7 +152,7 @@
     (xae-assert-err-msg "t15-assoc-namespace-collide"
       "(struct Elem (v i64))
        (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))"
-      "collides with an existing name" (xae-make-env))
+      "collides with type elem" (xae-make-env))
     (xae-assert-err-msg "t15-assoc-outside-constrained-scope"
       "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))
        (def bad ((x (Elem str))) -> i64 0)"

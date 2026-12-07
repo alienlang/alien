@@ -1,0 +1,20 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: flows the alien-eval runtime capability context must keep running. An effect-polymorphic helper runs
+;; its caller's `!io` callback, an `!io` router reaches an `(Router !e)` parameter, the context is restored after a
+;; call into a pure typed function and after a `return-val` unwinds out of one, and a `!dyn` caller runs its effects.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+(def io-fn ((x i64)) -> i64 !io (print "io-fn" x) x)
+(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))
+(def (run-r !e) ((r (Router !e))) -> i64 !e (funcall (Router-h r) 3))
+(def pure-sq ((x i64)) -> i64 (* x x))
+(def unwind ((n i64)) -> i64 (if (= n 0) (return-val 7) (unwind (- n 1))))
+(def dyn-part ((x i64)) -> i64 (!io !dyn) (io-fn x))
+(def main () -> i64 (!io !dyn)
+  (let* ((a (apply-e (lambda ((x i64)) -> i64 (print "lambda" x) x) 1))
+         (b (run-r (make-Router io-fn)))
+         (c (pure-sq 5))
+         (_p (print "after-pure" c))
+         (e (catch-return (unwind 3)))
+         (_q (print "after-unwind" e))
+         (f (dyn-part 9)))
+    (+ a b c e f)))

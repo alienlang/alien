@@ -1918,7 +1918,10 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                                                             (if (mh == "__xa_tgen_meta") { xa_tgx_valid_meta_p(m) } else { None }),
                                                             || al_or(
                                                                 (if (mh == "__xa_tgen_none") { xa_tgx_valid_none_p(m) } else { None }),
-                                                                || ((mh == "__xa_xif_feat") && (tail(m) == vec!["t15"]))
+                                                                || al_or(
+                                                                    (if al_truthy(&(xa_trxu_meta_p(m))) { xa_trxu_valid_meta_p(m) } else { None }),
+                                                                    || ((mh == "__xa_xif_feat") && (tail(m) == vec!["t15"]))
+                                                                )
                                                             )
                                                         )
                                                     )

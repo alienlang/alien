@@ -120,6 +120,7 @@ xac_compiler_modules() ->
         "xa_comp_traits_prepass.aln",
         "xa_comp_traits_mp.aln",
         "xa_comp_traits_at.aln",
+        "xa_comp_traits_xu.aln",
         "xa_comp_types.aln",
         "xa_comp_types_unify.aln",
         "xa_comp_types_join.aln",

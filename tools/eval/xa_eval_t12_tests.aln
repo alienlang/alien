@@ -7,7 +7,8 @@
 (def xae-test-t12 () (!io !fs !net !exec !actors !jit !try)
   (and (xae-test-t12-sing) (xae-test-t12-sing-pos) (xae-test-t12-case) (xae-test-t12-case-bad)
        (xae-test-t12-len) (xae-test-t12-len-bad) (xae-test-t12-refine) (xae-test-t12-refine-bad)
-       (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder)))
+       (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder) (xae-test-t12-static)
+       (xae-test-t12-static-bad)))
 
 ;; Suite 18 part 1: a singleton symbol literal type guards its one inhabitant, widens into `sym`, and never
 ;; accepts a different symbol or a non-symbol (`sym` does not narrow into a singleton).
@@ -28,8 +29,8 @@
       "Type error: expected 'ok" (xae-make-env))
     (xae-assert-run "t12-sing-widen-into-sym"
       "(def narrow ((x 'ok)) -> sym x) (def wide ((s sym)) -> i64 1) (wide (narrow 'ok))" 1 (xae-make-env))
-    (xae-assert-err-msg "t12-sing-no-narrowing-from-sym"
-      "(def wide ((s sym)) -> 'ok s) (wide 'other)"
+    (xae-assert-err-msg "t12-sing-runtime-guard-from-any"
+      "(def wide ((s any)) -> 'ok s) (wide 'other)"
       "Type error: expected 'ok" (xae-make-env))
     (xae-assert-run "t12-sing-union-members"
       "(def f ((m (or 'get 'post 'put 'delete))) -> i64 1) (list (f 'get) (f 'delete))"
@@ -199,7 +200,7 @@
       "(def (eqv E N) ((a (vec E N)) (b (vec E N))) -> i64 1) (eqv (vec 1 2) (vec 1))"
       "Type error: length variable n in eqv: expected 2, got 1" (xae-make-env))
     (xae-assert-err-msg "t12-len-return-mismatch-traps"
-      "(def (grow N) ((a (f64-vec N))) -> (f64-vec N) (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+      "(def mk (xs) (f64-vec-from-list xs)) (def (grow N) ((a (f64-vec N))) -> (f64-vec N) (mk (list 1.0 2.0 3.0 4.0)))
        (grow (f64-vec-from-list (list 1.0 2.0)))"
       "Runtime type error" (xae-make-env))
     (xae-assert-err-msg "t12-len-undeclared-var"
@@ -494,3 +495,81 @@
     (xae-assert-err-msg "t14-ref-bind-violation"
       "(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def f ((x i64)) -> i64 (bind ((p Port) (q Port)) (values x 0) (+ p q))) (f 80)"
       "Contract violation (bind) in bind" (xae-make-env-ct))))
+
+;; Suite 18 part 12: the static singleton and length checks (`xa_eval_t12s.aln`) accept every flow the compiler
+;; accepts: equality narrowing, singleton joins, matching and forwarded lengths, and a header that keeps its length
+;; and value parameters apart. Uncalled definitions are checked too, so each program also defines a bad-free body.
+(def xae-test-t12-static () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-run "t12s-eq-narrow-both-branches"
+      "(def g ((m 'get)) -> i64 1) (def p ((m 'post)) -> i64 2)
+       (def f ((m (or 'get 'post))) -> i64 (if (eq m 'get) (g m) (p m))) (list (f 'get) (f 'post))"
+      (list 1 2) (xae-make-env))
+    (xae-assert-run "t12s-sym-narrowed-by-eq"
+      "(def g ((m 'get)) -> i64 1) (def f ((s sym)) -> i64 (if (equal 'get s) (g s) 0)) (f 'get)" 1 (xae-make-env))
+    (xae-assert-run "t12s-unmodeled-test-forgets"
+      "(def g ((m 'get)) -> i64 1) (def f ((s sym)) -> i64 (if (symbolp s) 0 (g s))) (f 'x)" 0 (xae-make-env))
+    (xae-assert-run "t12s-shadowed-callee"
+      "(def g ((m 'get)) -> i64 1) (def f ((s sym)) -> i64 (let ((g (lambda (x) 7))) (funcall g s))) (f 'x)"
+      7 (xae-make-env))
+    (xae-assert-run "t12s-len-forward-and-keep"
+      "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+       (def (twice N) ((a (f64-vec N))) -> (f64-vec N) (f64-vec-add a a))
+       (def (fwd N) ((a (f64-vec N))) -> f64 (dot (twice a) a))
+       (fwd (f64-vec-from-list (list 1.0 2.0)))" 10.0 (xae-make-env))
+    (xae-assert-run "t12s-router-pure-literal"
+      "(struct (Router !e) (h (fn (i64) i64 !e))) (def inc ((x i64)) -> i64 (+ x 1))
+       (def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+       (pure-run (vec (make-Router inc) (make-Router (lambda ((x i64)) -> i64 (* x 2)))))" 42 (xae-make-env))
+    (xae-assert-run "t12s-runtime-effect-poly-keeps-context"
+      "(def (app !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))
+       (def sq ((x i64)) -> i64 (* x x))
+       (def main () -> i64 !io (+ (sq 2) (app (lambda ((x i64)) -> i64 (print-err x) x) 3)))
+       (main)" 7 (xae-make-env))
+    (xae-assert-run "t12s-roles-separate"
+      "(def (f N E) ((v (vec E N)) (d E)) -> E (if (fx> (len v) 0) (vec-ref v 0) d)) (f (vec 5) 0)" 5 (xae-make-env))))
+
+;; Suite 18 part 13: the static checks reject, before anything runs, the flows the compiler rejects, with the
+;; compiler's wording: a plain `sym` or an extra member into a singleton, a typed actor handle's protocol, an
+;; unindexed vector into a length-indexed parameter (the `!pure` router laundering case), an `!io` router literal
+;; or an untyped (`any`) value into a `!pure` router, length mismatches, and a header parameter used in both roles.
+(def xae-test-t12-static-bad () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t12s-sym-return"
+      "(def wide ((s sym)) -> 'ok s) 1" "Type error in wide: return expected 'ok, got sym" (xae-make-env))
+    (xae-assert-err-msg "t12s-eq-false-branch"
+      "(def g ((m 'get)) -> i64 1) (def f ((m (or 'get 'post))) -> i64 (if (eq m 'get) 0 (g m))) 1"
+      "argument to g expected 'get, got 'post" (xae-make-env))
+    (xae-assert-err-msg "t12s-pid-protocol"
+      "(def f ((p (pid 'get))) -> bool !actors (send (car (list p)) 'post)) 1"
+      "argument to send expected 'get, got 'post" (xae-make-env))
+    (xae-assert-err-msg "t12s-router-laundering"
+      "(struct (Router !e) (h (fn (i64) i64 !e))) (def io-fn ((x i64)) -> i64 !io (print \"PWNED\") x)
+       (def as-vec ((v vec)) -> vec v)
+       (def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+       (def main () -> i64 !io (pure-run (as-vec (vec (make-Router io-fn))))) (main)"
+      "argument to pure-run expected (vec (router ()) _), got vec" (xae-make-env))
+    (xae-assert-err-msg "t12s-router-literal-effect"
+      "(struct (Router !e) (h (fn (i64) i64 !e))) (def io-fn ((x i64)) -> i64 !io (print \"PWNED\") x)
+       (def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+       (def main () -> i64 !io (pure-run (vec (make-Router io-fn)))) (main)"
+      "argument to pure-run expected (vec (router ()) _), got (vec (router !io))" (xae-make-env))
+    (xae-assert-err-msg "t12s-router-any-param"
+      "(struct (Router !e) (h (fn (i64) i64 !e))) (def pure-r ((r (Router !pure))) -> i64 (funcall (Router-h r) 41))
+       (def launder (x) -> i64 (pure-r x)) 1"
+      "Type error in launder: argument to pure-r expected (router ()), got any" (xae-make-env))
+    (xae-assert-err-msg "t12s-runtime-capability-stop"
+      "(struct (Router !e) (h (fn (i64) i64 !e))) (def io-fn ((x i64)) -> i64 !io (print \"PWNED\") x)
+       (def pure-r ((r (Router !pure))) -> i64 (funcall (Router-h r) 41)) (def mk () (make-Router io-fn))
+       (def main () -> i64 !io (pure-r (mk))) (main)"
+      "Capability error: print requires !io" (xae-make-env))
+    (xae-assert-err-msg "t12s-rigid-mismatch"
+      "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+       (def (bad M N) ((a (f64-vec M)) (b (f64-vec N))) -> f64 (dot a b)) 1"
+      "length mismatch: m vs n" (xae-make-env))
+    (xae-assert-err-msg "t12s-rigid-return-literal"
+      "(def (grow N) ((a (f64-vec N))) -> (f64-vec N) (f64-vec-from-list (list 1.0 2.0 3.0 4.0))) 1"
+      "Type error in grow: return expected (f64-vec n), got (f64-vec 4)" (xae-make-env))
+    (xae-assert-err-msg "t12s-role-clash"
+      "(def (bad A) ((a (f64-vec A)) (b A)) -> i64 1) 1"
+      "parameter a is used both as a vector length and as a value type" (xae-make-env))))

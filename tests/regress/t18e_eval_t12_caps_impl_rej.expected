@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in __xat_impl_pure_i64_go: requires !io

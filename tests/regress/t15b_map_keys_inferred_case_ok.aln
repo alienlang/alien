@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: `map-keys` of a literal record is an inferred union of its keys, so a `case` with a
 ;; catch-all over one of them compiles (open dispatch) even with an arm no key reaches.
 (def score (ks) (if (null ks) 0 (+ (case (car ks) ((:a) 1) ((:b) 10) ((:zz) 100) (t 1000)) (score (cdr ks)))))

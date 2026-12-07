@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 108 fns, 0 structs | 25 effectful]
+// [Alien pure view (ts) | 111 fns, 0 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -162,8 +162,9 @@ export function xaeApplyNt(fn: unknown, args: unknown, genv: unknown): unknown {
 export function xaeApplyTask(fn: unknown, args: unknown, genv: unknown): unknown {
   const b0 = xaeGenvBarrier(genv);
   const a0 = xaeGenvArenaDepth(genv);
-  const [v, ng] = xaeApplyTail(fn, args, xaeGenvWithArenaDepth(xaeGenvWithBarrier(genv, true), 0n));
-  return [v, xaeGenvWithArenaDepth(xaeGenvWithBarrier(ng, b0), a0)];
+  const c0 = xaeGenvCaps(genv);
+  const [v, ng] = xaeApplyTail(fn, args, xaeGenvWithCaps(xaeGenvWithArenaDepth(xaeGenvWithBarrier(genv, true), 0n), 0n));
+  return [v, xaeGenvWithCaps(xaeGenvWithArenaDepth(xaeGenvWithBarrier(ng, b0), a0), c0)];
 }
 
 /** Applies a parallel-task body in non-tail position under both the recursion-depth cap and task barrier. */
@@ -397,8 +398,9 @@ export function xaeCondDefaultP(tst: unknown, lenv: unknown, genv: unknown): unk
 export function xaeEvalParLetBndsD(bnds: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   const b0 = xaeGenvBarrier(genv);
   const a0 = xaeGenvArenaDepth(genv);
-  const [bodyEnv, ng] = xaeEvalLetBndsD(bnds, lenv, xaeGenvWithArenaDepth(xaeGenvWithBarrier(genv, true), 0n), d, lenv, null, "par-let");
-  return [bodyEnv, xaeGenvWithArenaDepth(xaeGenvWithBarrier(ng, b0), a0)];
+  const c0 = xaeGenvCaps(genv);
+  const [bodyEnv, ng] = xaeEvalLetBndsD(bnds, lenv, xaeGenvWithCaps(xaeGenvWithArenaDepth(xaeGenvWithBarrier(genv, true), 0n), 0n), d, lenv, null, "par-let");
+  return [bodyEnv, xaeGenvWithCaps(xaeGenvWithArenaDepth(xaeGenvWithBarrier(ng, b0), a0), c0)];
 }
 
 /** Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit. */
@@ -802,36 +804,66 @@ function xaeDispatchBuiltinD(bname: string, argVals: unknown, genv: unknown, d: 
   }
 }
 
+/**
+ * Applies an interpreted closure under its narrowed capability context: when the closure's declared capabilities
+ * narrow the running context, the call runs in the narrowed context and the caller's is restored on return (a
+ * non-tail frame, at most one per distinct narrowing along a call chain since contexts only shrink); otherwise it
+ * stays a tail call.
+ */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeApplyCloCapsD(desc: unknown, argVals: unknown, genv: unknown, d: bigint): unknown {
+  const ctx = xaeGenvCaps(genv);
+  const nctx = xaeCapsNarrow(ctx, xaeCapsResolve(al_vec_get_or(desc, 13n, -1n), argVals, genv));
+  if ((nctx === ctx)) {
+    return xaeApplyCloD(desc, argVals, genv, d);
+  } else {
+    const [res, ng] = xaeApplyCloD(desc, argVals, xaeGenvWithCaps(genv, nctx), d);
+    return [res, xaeGenvWithCaps(ng, ctx)];
+  }
+}
+
 /** Tail-applies a decoded callable descriptor `desc` with explicit unboxed depth `d`. */
 // local
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeApplyDescD(desc: unknown, argVals: unknown, genv: unknown, d: bigint): unknown {
   const kind = al_at(desc, 0n);
   if (al_eq(kind, sym("xae-clo"))) {
-    const params = al_at(desc, 1n);
-    const body = al_at(desc, 2n);
-    const clenv = al_at(desc, 3n);
-    const cgenv = al_at(desc, 4n);
-    const cname = al_at(desc, 5n);
-    const flags = al_at(desc, 11n);
-    const sameEnv = al_eq(xaeGenvId(cgenv), xaeGenvId(genv));
-    if (((flags === 0n) && al_truthy(sameEnv))) {
-      const callLenv = xaeBindParamsFast(params, argVals, clenv, cname);
-      if ((pairp(body) && (tail(body) === null))) {
-        return xaeEvalRawD(head(body), callLenv, genv, d);
-      } else {
-        return xaeEvalSeqD(body, callLenv, genv, d);
-      }
+    return xaeApplyCloCapsD(desc, argVals, genv, d);
+  } else {
+    return xaeApplyDescOtherD(kind, desc, argVals, genv, d);
+  }
+}
+
+/** Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeApplyCloD(desc: unknown, argVals: unknown, genv: unknown, d: bigint): unknown {
+  const params = al_at(desc, 1n);
+  const body = al_at(desc, 2n);
+  const clenv = al_at(desc, 3n);
+  const cgenv = al_at(desc, 4n);
+  const cname = al_at(desc, 5n);
+  const flags = al_at(desc, 11n);
+  const sameEnv = al_eq(xaeGenvId(cgenv), xaeGenvId(genv));
+  if (((flags === 0n) && al_truthy(sameEnv))) {
+    const callLenv = xaeBindParamsFast(params, argVals, clenv, cname);
+    if ((pairp(body) && (tail(body) === null))) {
+      return xaeEvalRawD(head(body), callLenv, genv, d);
     } else {
-      const reqs = al_at(desc, 6n);
-      const ens = al_at(desc, 7n);
-      const decs = al_at(desc, 8n);
-      const ptypes = al_at(desc, 9n);
-      const rt = xaeT12RtLenvar(al_at(desc, 10n), ptypes, argVals);
-      const useGenv0 = (
-        al_truthy(sameEnv)
-          ? genv
-          : xaeGenvWithArenaDepth(
+      return xaeEvalSeqD(body, callLenv, genv, d);
+    }
+  } else {
+    const reqs = al_at(desc, 6n);
+    const ens = al_at(desc, 7n);
+    const decs = al_at(desc, 8n);
+    const ptypes = al_at(desc, 9n);
+    const rt = xaeT12RtLenvar(al_at(desc, 10n), ptypes, argVals);
+    const useGenv0 = (
+      al_truthy(sameEnv)
+        ? genv
+        : xaeGenvWithCaps(
+          xaeGenvWithArenaDepth(
             xaeGenvWithNestTry(
               xaeGenvWithTryDepth(
                 xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, d), xaeGenvBarrier(genv)),
@@ -840,72 +872,80 @@ function xaeApplyDescD(desc: unknown, argVals: unknown, genv: unknown, d: bigint
               xaeGenvNestTry(genv)
             ),
             xaeGenvArenaDepth(genv)
-          )
-      );
-      const useGenv = (
-        ((!((flags & 32n) === 0n)) && (xaeGenvHotRedef(useGenv0) === 0n))
-          ? mapPut(useGenv0, 16n, 1n)
-          : useGenv0
-      );
-      const chkCtr = xaeGenvCtr(useGenv);
-      const hasRt = al_bool((!((flags & 4n) === 0n)));
-      const effArgs = (((flags & 16n) === 0n) ? argVals : xaePackRestArgs(argVals, al_at(desc, 12n), cname));
-      const callLenv = xaeBindParamsFast(params, effArgs, clenv, cname);
-      if ((!((flags & 2n) === 0n))) {
-        if (((flags & 8n) === 0n)) {
-          xaeT12CheckLenvars(ptypes, effArgs, cname);
-          xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname);
-        } else {
-          xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv));
-        }
-      }
-      if ((((chkCtr === null) || ((flags & 1n) === 0n)) && al_truthy(sameEnv))) {
-        if (al_truthy(hasRt)) {
-          return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d);
-        } else {
-          return xaeEvalSeqD(body, callLenv, useGenv, d);
-        }
+          ),
+          xaeGenvCaps(genv)
+        )
+    );
+    const useGenv = (
+      ((!((flags & 32n) === 0n)) && (xaeGenvHotRedef(useGenv0) === 0n))
+        ? mapPut(useGenv0, 16n, 1n)
+        : useGenv0
+    );
+    const chkCtr = xaeGenvCtr(useGenv);
+    const hasRt = al_bool((!((flags & 4n) === 0n)));
+    const effArgs = (((flags & 16n) === 0n) ? argVals : xaePackRestArgs(argVals, al_at(desc, 12n), cname));
+    const callLenv = xaeBindParamsFast(params, effArgs, clenv, cname);
+    if ((!((flags & 2n) === 0n))) {
+      if (((flags & 8n) === 0n)) {
+        xaeT12CheckLenvars(ptypes, effArgs, cname);
+        xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname);
       } else {
-        const gSync = xaeSyncDepth(useGenv, d);
-        const [_rq, ng1] = (
+        xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv));
+      }
+    }
+    if ((((chkCtr === null) || ((flags & 1n) === 0n)) && al_truthy(sameEnv))) {
+      if (al_truthy(hasRt)) {
+        return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d);
+      } else {
+        return xaeEvalSeqD(body, callLenv, useGenv, d);
+      }
+    } else {
+      const gSync = xaeSyncDepth(useGenv, d);
+      const [_rq, ng1] = (
   ((reqs === null) || (chkCtr === null))
     ? [true, gSync]
     : xaeCheckContractList(reqs, callLenv, gSync, "requires", cname)
 );
-        const [_dc, ng2] = (
+      const [_dc, ng2] = (
   ((decs === null) || (chkCtr === null))
     ? [true, ng1]
     : xaeCheckDecreasesList(decs, callLenv, ng1, cname)
 );
-        if (((ens === null) || (chkCtr === null))) {
-          if (al_truthy(sameEnv)) {
-            const ng2u = xaeUnsyncDepth(useGenv, gSync, ng2);
-            if (al_truthy(hasRt)) {
-              return xaeEvalSeqRtD(body, callLenv, ng2u, rt, cname, d);
-            } else {
-              return xaeEvalSeqD(body, callLenv, ng2u, d);
-            }
+      if (((ens === null) || (chkCtr === null))) {
+        if (al_truthy(sameEnv)) {
+          const ng2u = xaeUnsyncDepth(useGenv, gSync, ng2);
+          if (al_truthy(hasRt)) {
+            return xaeEvalSeqRtD(body, callLenv, ng2u, rt, cname, d);
           } else {
-            const [res, _ng3] = (
-  al_truthy(hasRt)
-    ? xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d)
-    : xaeEvalSeqD(body, callLenv, ng2, d)
-);
-            return [res, genv];
+            return xaeEvalSeqD(body, callLenv, ng2u, d);
           }
         } else {
-          const [res, ng3] = (
+          const [res, _ng3] = (
   al_truthy(hasRt)
     ? xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d)
     : xaeEvalSeqD(body, callLenv, ng2, d)
 );
-          const ensLenv = xaeT12BindEnsResults(res, callLenv);
-          const [_en, ng4] = xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname);
-          return [res, (al_truthy(sameEnv) ? xaeUnsyncDepth(useGenv, gSync, ng4) : genv)];
+          return [res, genv];
         }
+      } else {
+        const [res, ng3] = (
+  al_truthy(hasRt)
+    ? xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d)
+    : xaeEvalSeqD(body, callLenv, ng2, d)
+);
+        const ensLenv = xaeT12BindEnsResults(res, callLenv);
+        const [_en, ng4] = xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname);
+        return [res, (al_truthy(sameEnv) ? xaeUnsyncDepth(useGenv, gSync, ng4) : genv)];
       }
     }
-  } else if (al_eq(kind, sym("xae-builtin"))) {
+  }
+}
+
+/** Tail-applies a builtin, raw constructor or trait dispatcher descriptor. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeApplyDescOtherD(kind: unknown, desc: unknown, argVals: unknown, genv: unknown, d: bigint): unknown {
+  if (al_eq(kind, sym("xae-builtin"))) {
     const bname = al_at(desc, 1n);
     if (al_eq(bname, sym("funcall"))) {
       if ((argVals === null)) {
@@ -1071,7 +1111,8 @@ function xaeCallFnDirectD(fn: unknown, args: unknown, lenv: unknown, genv: unkno
     const desc = fn();
     if ((al_eq(al_at(desc, 0n), sym("xae-clo")) &&
       (al_at(desc, 11n) === 0n) &&
-      al_eq(xaeGenvId(al_at(desc, 4n)), xaeGenvId(genv)))) {
+      al_eq(xaeGenvId(al_at(desc, 4n)), xaeGenvId(genv)) &&
+      al_truthy(xaeCapsKeepsP(xaeGenvCaps(genv), al_vec_get_or(desc, 13n, -1n))))) {
       return xaeCallPlainD(desc, args, lenv, genv, d);
     } else {
       return xaeEvalCallArgsD(desc, args, lenv, genv, d);

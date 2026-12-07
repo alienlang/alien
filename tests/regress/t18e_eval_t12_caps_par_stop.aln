@@ -1,0 +1,14 @@
+;; regress: modes=eval
+;; Wave-T18E: parallel tasks (par-let bindings, futures, pfold / pmap-vec / pmap workers) must be pure, so alien-eval
+;; runs them with no capabilities and an effect inside one is stopped before it happens. The compiler refuses these
+;; workers statically ("pmap worker function must be pure"), so this case runs in eval mode only.
+(def stopped (th) (!io !try !actors)
+  (let ((r (xa-try th)))
+    (if (and (eq (at r 0) 'err) (>= (string-find (at r 1) "Capability error: print requires !io" 0) 0)) 'stopped 'ran)))
+(def main () (!io !try !actors)
+  (list
+    (stopped (lambda () (par-let ((a (progn (print "PWNED") 1))) a)))
+    (stopped (lambda () (force (future (progn (print "PWNED") 1)))))
+    (stopped (lambda () (pfold (lambda ((x i64)) -> i64 (print "PWNED") x) + 0 (vec 1 2))))
+    (stopped (lambda () (pmap-vec (lambda ((x i64)) -> i64 (print "PWNED") x) (vec 1))))
+    (stopped (lambda () (pmap (lambda ((x i64)) -> i64 (print "PWNED") x) (list 1))))))

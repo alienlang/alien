@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 246 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 247 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1314,9 +1314,21 @@ pub fn xa_tr_find_method(recs: Val, mlow: Val) -> Val {
     }
 }
 
+/// Lowercase names of a parameterized impl's type parameters, read from its lowered header parameters `hps` (`a` or
+/// `(a Trait ...)`), so the impl's method signatures expand aliases with those variables shadowing same-named aliases.
+pub fn xa_tr_hps_names(hps: Val, acc: Val) -> Val {
+    if pairp(hps).is_none() {
+        reverse(acc)
+    } else if pairp(head(hps)) {
+        xa_tr_hps_names(tail(hps), cons(string_downcase(head(head(hps)).to_string()), acc))
+    } else {
+        xa_tr_hps_names(tail(hps), cons(string_downcase(head(hps).to_string()), acc))
+    }
+}
+
 /// Validates that an impl method's declared parameters match the trait signature at the target type, both sides
-/// compared after type alias expansion.
-pub fn xa_tr_chk_params(ips: Val, tps: Val, tp: Val, tysym: Val, mdisp: Val, tdisp: Val, tydisp: Val, i: Val, ctx: Val) -> Val {
+/// compared after type alias expansion (the impl's type variables `tvs` shadowing aliases of the same name).
+pub fn xa_tr_chk_params(ips: Val, tps: Val, tp: Val, tysym: Val, mdisp: Val, tdisp: Val, tydisp: Val, i: Val, ctx: Val, tvs: Val) -> Val {
     if (ips.is_none() && tps.is_none()) {
         true
     } else if (ips.is_none() || tps.is_none()) {
@@ -1329,12 +1341,12 @@ pub fn xa_tr_chk_params(ips: Val, tps: Val, tp: Val, tysym: Val, mdisp: Val, tdi
         } else {
             panic!("{}", concat("Impl error: method ", concat(mdisp, concat(" of trait ", concat(tdisp, concat(" for ", concat(tydisp, " requires typed parameters")))))))
         };
-        let _ty = if (xa_tr_ty_key(xa_tr_exp_ty(nth(1, ip), None, ctx)) == xa_tr_ty_key(want)) {
+        let _ty = if (xa_tr_ty_key(xa_tr_exp_ty(nth(1, ip), tvs, ctx)) == xa_tr_ty_key(want)) {
             true
         } else {
             panic!("{}", concat("Impl error: parameter ", concat(head(ip).to_string(), concat(" of method ", concat(mdisp, concat(" of trait ", concat(tdisp, concat(" for ", concat(tydisp, concat(" must have type ", xa_tr_ty_show(want)))))))))))
         };
-        xa_tr_chk_params(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1), ctx)
+        xa_tr_chk_params(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1), ctx, tvs)
     }
 }
 
@@ -1408,9 +1420,10 @@ pub fn xa_tr_lower_method(d: Val, trec: Val, tlow: Val, tdisp: Val, tycomp: Val,
     } else {
         true
     };
-    let _p = xa_tr_chk_params(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx);
+    let tvs = xa_tr_hps_names(hps, None);
+    let _p = xa_tr_chk_params(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx, tvs);
     let want = xa_tr_subst_tp(nth(3, mrec), tp, tysym);
-    let _rt = if (xa_tr_ty_key(xa_tr_exp_ty(rawret, None, ctx)) == xa_tr_ty_key(want)) {
+    let _rt = if (xa_tr_ty_key(xa_tr_exp_ty(rawret, tvs, ctx)) == xa_tr_ty_key(want)) {
         true
     } else {
         panic!("{}", concat("Impl error: method ", concat(mdisp, concat(" of trait ", concat(tdisp, concat(" for ", concat(tydisp, concat(" must return ", xa_tr_ty_show(want)))))))))
@@ -1662,7 +1675,7 @@ pub fn xa_tr_inherit_methods(recs: Val, seen: Val, tlow: Val, tp: Val, tdisp: Va
     } else if al_truthy(&(xa_sb_has_p(nth(0, head(recs)), seen))) {
         xa_tr_inherit_methods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, acc)
     } else if (xa_nth_safe(7, head(recs))).is_none() {
-        panic!("{}", concat("Impl error: impl of trait ", concat(tdisp, concat(" for ", concat(tydisp, concat(" is missing method ", nth(1, head(recs))))))));
+        xa_tr_inherit_methods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, cons(xa_trxu_inherit_x(head(recs), tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx), acc))
     } else {
         xa_tr_inherit_methods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, cons(xa_tr_default_def(head(recs), tlow, tp, tycomp, tysym, hps, ctx), acc))
     }
@@ -2352,7 +2365,7 @@ pub fn xa_tr_pass_a(forms: Val, seedctx: Val) -> Val {
     let r = xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None);
     let _sup = xa_tr_chk_supers(xa_tr_impl_notes(tail(r)), tail(r));
     let _msup = xa_trmp_chk_supers(xa_trmp_notes(tail(r)), tail(r));
-    r
+    xa_trxu_pass_a_post(forms, r)
 }
 
 /// Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`, with a
@@ -2807,6 +2820,8 @@ pub fn xa_tr_seed_loop(forms: Val, ctx: Val) -> Val {
                 xa_tr_seed_loop(tail(forms), xa_trmp_seed_trait2(f, ctx))
             } else if (hn == "__xa_impl_meta2") {
                 xa_tr_seed_loop(tail(forms), xa_trmp_seed_impl2(f, ctx))
+            } else if al_truthy(&(xa_trxu_tdef_head_p(hn))) {
+                xa_tr_seed_loop(tail(forms), xa_trxu_seed_tdef(f, ctx))
             } else if ((hn == "__xa_struct_meta") && stringp(nth(1, f))) {
                 let low = string_downcase(nth(1, f));
                 xa_tr_seed_loop(tail(forms), xa_avl_put(concat("mk:make-", low), low, xa_avl_put(concat("ty:", low), low, ctx)))
@@ -3157,18 +3172,21 @@ pub fn xa_tgx_private_fns(ks: Val, dtab: Val, privmap: Val, acc: Val) -> Val {
 /// Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
 /// records, every unit function they call and the private ones among those. Interface derivation and the unit's
 /// own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
-pub fn xa_tgx_plan(forms: Val, privmap: Val) -> Val {
+/// `ctx` is the unit's Pass A trait table, from which the Wave-T18E parameterized impls and default methods are
+/// planned too (`xa-trxu-plan-xu`).
+pub fn xa_tgx_plan(forms: Val, privmap: Val, ctx: Val) -> Val {
     let dtab = xa_tgx_def_table(forms, None);
     let roots = xa_tgx_pub_roots(xa_avl_keys_stk(vec![dtab], None), dtab, privmap, None);
-    if roots.is_none() {
+    let pr = xa_tgx_plan_roots(roots, dtab, privmap, None, None, None);
+    let xu = xa_trxu_plan_xu(forms, dtab, privmap, ctx, nth(0, pr), nth(1, pr));
+    if (roots.is_none() && (nth(0, xu)).is_none()) {
         vec![None, None, None]
     } else {
-        let pr = xa_tgx_plan_roots(roots, dtab, privmap, None, None, None);
-        let fks = xa_avl_keys_stk(vec![nth(1, pr)], None);
+        let fks = xa_avl_keys_stk(vec![nth(2, xu)], None);
         vec![
             xa_append_fast(
-                xa_tgx_records(xa_avl_keys_stk(vec![nth(0, pr)], None), dtab, privmap, None),
-                xa_tgx_none_records(nth(2, pr), None)
+                xa_tgx_records(xa_avl_keys_stk(vec![nth(1, xu)], None), dtab, privmap, None),
+                xa_append_fast(xa_tgx_none_records(nth(2, pr), None), nth(0, xu))
             ),
             fks,
             xa_tgx_private_fns(fks, dtab, privmap, None)
@@ -3184,6 +3202,8 @@ pub fn xa_tgx_maybe_p(forms: Val) -> Val {
         let hn = string_downcase(head(head(forms)).to_string());
         if (al_truthy(&(xa_str_in(hn, "def", "defun"))) &&
             al_truthy(&(xa_tr_cparam_hdr_p(nth(1, head(forms)))))) {
+            true
+        } else if al_truthy(&(xa_trxu_maybe_form_p(hn, head(forms)))) {
             true
         } else if ((hn == "module") && al_truthy(&(xa_proper_list_p(head(forms))))) {
             xa_tgx_maybe_p(xa_append_fast(tail(tail(head(forms))), tail(forms)))
@@ -3206,13 +3226,18 @@ pub fn xa_tgx_expand_plain(forms: Val, privmap: Val, plan_p: Val) -> Val {
         let pre = xa_expand_macros_pre_b(forms, 0);
         cons(
             xa_expand_macros_post_b(pre, 0),
-            (if (nth(1, pre)).is_none() { None } else { tail(xa_tgx_plan(nth(0, pre), privmap)) })
+            if (nth(1, pre)).is_none() {
+                None
+            } else {
+                tail(xa_tgx_plan(nth(0, pre), privmap, tail(nth(1, pre))))
+            }
         )
     }
 }
 
 /// Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
-/// (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+/// (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), paired with its Pass A trait
+/// table as `(forms . ctx)`, or nil when it uses no traits.
 // !caps: !jit
 pub fn xa_tgx_iface_pre_b(forms0: Val, ifm: Val, pins: Val) -> Val {
     let mf0 = xa_expand_program_if(forms0, ifm);
@@ -3225,14 +3250,14 @@ pub fn xa_tgx_iface_pre_b(forms0: Val, ifm: Val, pins: Val) -> Val {
         if (nth(1, pre)).is_none() {
             None
         } else {
-            nth(0, pre)
+            cons(nth(0, pre), tail(nth(1, pre)))
         }
     } else {
         let pre = xa_expand_seeded_pre_b(mf, ifa, None);
         if tail(pre).is_none() {
             None
         } else {
-            head(pre)
+            cons(head(pre), tail(tail(pre)))
         }
     }
 }
@@ -3268,7 +3293,7 @@ pub fn xa_tgx_iface_records_core(forms0: Val, ifm: Val, pins: Val, privmap: Val)
     if pre.is_none() {
         None
     } else {
-        head(xa_tgx_plan(pre, privmap))
+        head(xa_tgx_plan(head(pre), privmap, tail(pre)))
     }
 }
 
@@ -3295,21 +3320,29 @@ pub fn xa_tgx_pick_items(items: Val, acc: Val) -> Val {
         } else {
             None
         };
-        xa_tgx_pick_items(tail(items), (if al_truthy(&(xa_tgx_meta_p(m))) { cons(m, acc) } else { acc }))
+        xa_tgx_pick_items(tail(items), if (al_truthy(&(xa_tgx_meta_p(m))) || al_truthy(&(xa_trxu_tdef_head_p(xa_trxu_head(m))))) {
+            cons(m, acc)
+        } else {
+            acc
+        })
     }
 }
 
 /// Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
-/// `__xa_tgen_retry` marker), case-insensitively.
+/// `__xa_tgen_retry` marker) or a Wave-T18E parameterized-impl record, case-insensitively: the records that reach
+/// Pass B only, never the trait table seeding (`xa-xif-pick-item-metas`).
 pub fn xa_tgx_meta_p(m: Val) -> Val {
     if pairp(m) {
         if symbolp(head(m)) {
             if (!head(m).is_none()) {
-                xa_str_in(
-                    string_downcase(head(m).to_string()),
-                    "__xa_tgen_meta",
-                    "__xa_tgen_none",
-                    "__xa_tgen_retry"
+                al_or(
+                    xa_str_in(
+                        string_downcase(head(m).to_string()),
+                        "__xa_tgen_meta",
+                        "__xa_tgen_none",
+                        "__xa_tgen_retry"
+                    ),
+                    || xa_trxu_pimpl_head_p(string_downcase(head(m).to_string()))
                 )
             } else {
                 None
@@ -3425,13 +3458,15 @@ pub fn xa_tgx_chk_capture_all(names: Val, own: Val) -> Val {
     }
 }
 
-/// Folds one template's link list into the private-name set, rejecting any linked name this unit redefines.
+/// Folds one template's link list into the private-name set, rejecting any linked name this unit redefines and any
+/// entry that claims a module function public which its module does not export (`xa-trxu-chk-pub-link`).
 pub fn xa_tgx_link_privs(ls: Val, own: Val, mods: Val, priv_: Val) -> Val {
     if pairp(ls).is_none() {
         priv_
     } else {
         let e = head(ls);
         let _cap = xa_tgx_chk_capture(nth(0, e), own);
+        let _pub = xa_trxu_chk_pub_link(nth(0, e), nth(4, e), mods);
         xa_tgx_link_privs(tail(ls), own, mods, if al_truthy(&(xa_tgx_priv_p(nth(0, e), nth(4, e), mods))) {
             xa_avl_put(nth(0, e), true, priv_)
         } else {
@@ -3488,7 +3523,7 @@ pub fn xa_tgx_inject(forms: Val, ifm: Val, tgen: Val) -> Val {
         None
     } else {
         let own = xa_tgx_def_table(forms, None);
-        let sp = xa_tgx_split_none(tgen, None, None);
+        let sp = xa_tgx_split_none(xa_trxu_norm_recs(tgen, None), None, None);
         let used = xa_tgx_syms(vec![forms], None);
         let _none = xa_tgx_chk_none(tail(sp), used);
         let r = xa_tgx_imports(head(sp), own, xa_mod_ifm_mods(ifm, None), None, None);
@@ -3978,7 +4013,7 @@ pub fn xa_tgx_chk_stub(nm: Val, g: Val, ctx: Val) -> Val {
 /// lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique
 /// return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
 pub fn xa_tgx_ext_items(items: Val) -> Val {
-    let recs = xa_tgx_pick_items(items, None);
+    let recs = xa_trxu_norm_recs(xa_tgx_pick_items(items, None), None);
     if recs.is_none() {
         items
     } else {

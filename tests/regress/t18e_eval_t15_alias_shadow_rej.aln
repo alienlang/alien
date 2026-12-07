@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15: inside the impl the shadowing variable a is generic, not the alias (type a str): returning an element of
+;; (list a) where str is declared is rejected, even though it would type-check if a still meant str.
+(type a str)
+(trait (Conv q u) (conv ((x q)) -> u))
+(impl (a) (Conv (list a) str)
+  (def conv ((x (list a))) -> str (if (null x) "" (car x))))
+(def main () -> str (conv (list "s")))

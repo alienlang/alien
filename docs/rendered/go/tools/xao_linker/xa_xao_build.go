@@ -2938,7 +2938,8 @@ func xalTgenFreesP(xs any) bool {
 	}
 }
 
-// Parsed `__xa_tgen_meta` records among a list of pulled metadata texts.
+// Parsed `__xa_tgen_meta` records among a list of pulled metadata texts, plus the import shape of the Wave-T18E
+// parameterized-impl and default-method records (`xal-xu-tgen-forms`), whose link and free lists work the same way.
 func xalTgenForms(metas XalStrlist, acc []any) []any {
 	if (metas == nil) {
 		return acc
@@ -2954,7 +2955,7 @@ func xalTgenForms(metas XalStrlist, acc []any) []any {
 						return acc
 					}
 				} else {
-					return acc
+					return xalXuTgenForms(alHead(metas), acc)
 				}
 			}(),
 		)

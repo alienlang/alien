@@ -1748,6 +1748,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_comp_traits_prepass.aln",
     "src/xa_comp_traits_mp.aln",
     "src/xa_comp_traits_at.aln",
+    "src/xa_comp_traits_xu.aln",
     "src/xa_comp_types.aln",
     "src/xa_comp_types_unify.aln",
     "src/xa_comp_types_join.aln",

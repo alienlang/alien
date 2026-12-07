@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 18 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 19 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -600,9 +600,18 @@ fn xae_dispatch_strbuf(bname: Symbol, args: Vec<Val>, genv: Val) -> Val {
     }
 }
 
-/// Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
+/// Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion
+/// unclamped. An effectful builtin first checks the running function's capability context (`xae-caps-check`).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
+    xae_caps_check(bname, arg_vals, genv);
+    xae_dispatch_builtin_go(bname, arg_vals, genv)
+}
+
+/// Builtin dispatch proper, after the capability check.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_dispatch_builtin_go(bname: Val, arg_vals: Val, genv: Val) -> Val {
     let __xar_case_k = bname;
     if __xar_case_k == sym("funcall") {
         xae_b_funcall(arg_vals, genv)
@@ -625,7 +634,8 @@ pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("pmap") {
         xae_b_pmap(arg_vals, genv)
     } else if __xar_case_k == sym("xa-try") {
-        xae_b_xa_try(arg_vals, genv)
+        let (v, ng) = xae_b_xa_try(arg_vals, genv);
+        (v, xae_genv_with_caps(ng, xae_genv_caps(genv)))
     } else if __xar_case_k == sym("pmap-vec") {
         xae_b_pmap_vec(arg_vals, genv)
     } else if __xar_case_k == sym("pfold") {
@@ -992,7 +1002,8 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         0,
         0,
         0,
-        None
+        None,
+        xae_caps_all()
     ]
 }
 

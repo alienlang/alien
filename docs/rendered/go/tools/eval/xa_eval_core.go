@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 205 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 208 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -516,8 +516,9 @@ func xaeGenvMarkHotIf(sym AlSym, genv []any) []any {
 	}
 }
 
-// Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
-func xaeMakeCloTr(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any, restIdx int64) XaeCallable {
+// Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 14-slot vector
+// whose last slot is the declared capability mask the call narrows the capability context to (-1: no narrowing).
+func xaeMakeCloTrc(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any, restIdx int64, caps any) XaeCallable {
 	f0 := xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx)
 	f1 := func() any { if (alTruthy(xaeAnyHotBiP(params)) || alTruthy(xaeLenvHasHotBiP(lenv, nil))) { return (f0 | 32) }; return f0 }()
 	desc := []any{
@@ -534,10 +535,16 @@ func xaeMakeCloTr(params any, body any, lenv XaeLenv, genv []any, name any, reqs
 		rt,
 		f1,
 		restIdx,
+		caps,
 	}
 	return func() any {
 		return desc
 	}
+}
+
+// Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers).
+func xaeMakeCloTr(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any, restIdx int64) XaeCallable {
+	return xaeMakeCloTrc(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, restIdx, -1)
 }
 
 // Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
@@ -546,7 +553,8 @@ func xaeMakeCloT(params any, body any, lenv XaeLenv, genv []any, name any, reqs 
 }
 
 // Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
-// code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+// code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart). A lambda
+// keeps the capability context of whoever calls it, as its latent effects are charged to that caller.
 func xaeMakeLamClo(params any, body any, lenv XaeLenv, genv []any, ptypes any, rt any, restIdx int64) XaeCallable {
 	f0 := xaeCloFlags(nil, nil, nil, ptypes, rt, restIdx)
 	f1 := func() any { if (ptypes == nil) { return f0 }; return (f0 | 8) }()
@@ -565,6 +573,7 @@ func xaeMakeLamClo(params any, body any, lenv XaeLenv, genv []any, ptypes any, r
 		rt,
 		f2,
 		restIdx,
+		-1,
 	}
 	return func() any {
 		return desc
@@ -626,7 +635,7 @@ func xaeFuturep(v any) bool {
 }
 
 // genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
-// pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
+// pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode, capability context.
 // Reads the global symbol-to-value binding map from evaluator state.
 // local
 func xaeGenvBindings(genv []any) XaeSymMap {
@@ -795,6 +804,18 @@ func xaeGenvWithNestTry(genv []any, nt int64) []any {
 // Returns updated evaluator state with the active with-arena nesting depth updated.
 func xaeGenvWithArenaDepth(genv []any, nad int64) []any {
 	return alNarrow[[]any](alPut(genv, 15, nad))
+}
+
+// Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
+// of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
+// `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+func xaeGenvCaps(genv []any) int64 {
+	return alVecGetOr(genv, 18, xaeCapsAll())
+}
+
+// Returns updated evaluator state with a replaced capability context.
+func xaeGenvWithCaps(genv []any, c int64) []any {
+	return alNarrow[[]any](alPut(genv, 18, c))
 }
 
 // Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
@@ -2544,6 +2565,7 @@ func xaeSnapClo(desc []any, sub XaeLenv) []any {
 		rtWire,
 		isLam,
 		alVecGetOr(desc, 12, -1),
+		alVecGetOr(desc, 13, -1),
 	}
 }
 
@@ -2685,6 +2707,7 @@ func xaeSnapGenv(genv []any) []any {
 		xaeGenvPeers(genv),
 		xaeGenvStructs(genv),
 		xaeGenvCtr(genv),
+		xaeGenvCaps(genv),
 	}
 }
 
@@ -2733,7 +2756,7 @@ func xaeRestoreVal(sval []any, genv []any) any {
 		if alTruthy(isLam) {
 			return xaeMakeLamClo(alAt(sval, 1), alAt(sval, 2), rlenv, genv, ptypes, rt, restIdx)
 		} else {
-			return xaeMakeCloTr(
+			return xaeMakeCloTrc(
 				alAt(sval, 1),
 				alAt(sval, 2),
 				rlenv,
@@ -2745,6 +2768,7 @@ func xaeRestoreVal(sval []any, genv []any) any {
 				ptypes,
 				rt,
 				restIdx,
+				alVecGetOr(sval, 11, -1),
 			)
 		}
 	}
@@ -2769,7 +2793,7 @@ func xaeActorEntry(fnSnap any, args any, genvSnap any, spawnerPid any) any {
 	cg1 := xaeGenvWithNode(cg0, alAt(genvSnap, 1))
 	cg2 := xaeGenvWithPeers(cg1, alAt(genvSnap, 2))
 	cg3 := xaeGenvWithStructs(cg2, alAt(genvSnap, 3))
-	cg4 := xaeGenvWithCtr(cg3, alAt(genvSnap, 4))
+	cg4 := xaeGenvWithCaps(xaeGenvWithCtr(cg3, alAt(genvSnap, 4)), alVecGetOr(genvSnap, 5, xaeCapsAll()))
 	smap := alAt(genvSnap, 0)
 	cgenv := xaeRestoreGenvLoop(smap, mapKeys(smap), cg4)
 	fn := xaeRestoreVal(fnSnap, cgenv)

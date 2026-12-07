@@ -1,0 +1,18 @@
+;; regress: modes=eval
+;; Wave-T18E: impl methods, trait default methods and multi-parameter impl methods narrow the capability context to
+;; their declared capabilities (pure here), so a laundered `!io` router reaching one is stopped before it prints. The
+;; compiler refuses the laundering helper statically, so this case runs in eval mode only.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+(struct Holder (r (Router !pure)))
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") x)
+(def hide (x) x)
+(def mk () (make-Holder (hide (make-Router io-fn))))
+(trait (Run a) (go ((x a) (h Holder)) -> i64) (def go2 ((x a) (h Holder)) -> i64 (funcall (Router-h (Holder-r h)) 2)))
+(impl (Run i64) (def go ((x i64) (h Holder)) -> i64 (funcall (Router-h (Holder-r h)) x)))
+(trait (Conv a b) (cv ((x a) (y b)) -> i64))
+(impl (Conv i64 Holder) (def cv ((x i64) (y Holder)) -> i64 (funcall (Router-h (Holder-r y)) x)))
+(def stopped (th) (!io !try)
+  (let ((r (xa-try th)))
+    (if (and (eq (at r 0) 'err) (>= (string-find (at r 1) "Capability error: print requires !io" 0) 0)) 'stopped 'ran)))
+(def main () (!io !try)
+  (list (stopped (lambda () (go 1 (mk)))) (stopped (lambda () (go2 1 (mk)))) (stopped (lambda () (let (((h Holder) (mk))) (cv 1 h))))))

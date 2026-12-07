@@ -1,0 +1,14 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: effect-polymorphic higher-order functions keep running effectful callbacks (a printing lambda, an `!io`
+;; definition) and pure ones, with a pure router at a `(Router !pure)` parameter.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+(def io-fn ((x i64)) -> i64 !io (print "io-fn" x) x)
+(def pure-h ((x i64)) -> i64 (+ x 1))
+(def (app !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))
+(def (poly !e) ((f (fn (i64) i64 !e)) (r (Router !pure))) -> i64 !e (+ (funcall f 1) (funcall (Router-h r) 2)))
+(def main () -> i64 !io
+  (+ (app (lambda ((x i64)) -> i64 (print "lambda" x) x) 3)
+     (app io-fn 4)
+     (app pure-h 5)
+     (poly (lambda ((x i64)) -> i64 x) (make-Router pure-h))
+     (poly io-fn (make-Router pure-h))))

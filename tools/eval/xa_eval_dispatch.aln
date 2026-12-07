@@ -309,8 +309,15 @@
       (xae-raise-nonl (cat prefix (xae-type-name (car args)) "\n"))
       (xae-unwrap-guard-mv r))))
 
-;; Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
+;; Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion
+;; unclamped. An effectful builtin first checks the running function's capability context (`xae-caps-check`).
 (def xae-dispatch-builtin (bname arg-vals genv) (!io !fs !net !exec !actors !jit !try)
+  (progn
+    (xae-caps-check bname arg-vals genv)
+    (xae-dispatch-builtin-go bname arg-vals genv)))
+
+;; Builtin dispatch proper, after the capability check.
+(def- xae-dispatch-builtin-go (bname arg-vals genv) (!io !fs !net !exec !actors !jit !try)
   (case bname
     (funcall (xae-b-funcall arg-vals genv))
     (apply (xae-b-apply arg-vals genv))
@@ -322,7 +329,7 @@
     (sys-time-ns (values (xae-b-sys-time-ns arg-vals genv) genv))
     (xa-jit-call (values (xae-b-xa-jit-call arg-vals genv) genv))
     (pmap (xae-b-pmap arg-vals genv))
-    (xa-try (xae-b-xa-try arg-vals genv))
+    (xa-try (bind (v ng) (xae-b-xa-try arg-vals genv) (values v (xae-genv-with-caps ng (xae-genv-caps genv)))))
     (pmap-vec (xae-b-pmap-vec arg-vals genv))
     (pfold (xae-b-pfold arg-vals genv))
     (map-fold (xae-b-map-fold arg-vals genv))
@@ -416,7 +423,8 @@
                  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize!
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
-    (vec (xae-word-reg-builtins m2) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil)))
+    (vec (xae-word-reg-builtins m2) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil
+         (xae-caps-all))))
 
 ;; Removes a list of keys from a map (used to strip impure builtins from macro environments).
 (def (xae-del-syms k v) ((m (map k v)) (syms (list k))) -> (map k v)

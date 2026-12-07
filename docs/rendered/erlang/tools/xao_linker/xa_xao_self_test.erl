@@ -437,7 +437,11 @@ xal_run_self_test_sigs() ->
                                                                             case xal_run_self_test_t15() of
                                                                                 AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
                                                                                 _ ->
-                                                                                    xal_st_ref_marks()
+                                                                                    case xal_st_ref_marks() of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            xal_run_self_test_xu()
+                                                                                    end
                                                                             end
                                                                     end
                                                             end

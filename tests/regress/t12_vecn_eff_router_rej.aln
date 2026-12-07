@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; Wave-T12 capability safety: a bare `vec` must not flow into `(vec (Router !pure) N)`. Letting it
 ;; through (as an earlier gradual rule did) let a pure function receive and run an `!io` handler, so the
 ;; length-indexed path must reject it exactly as the unindexed `(vec (Router !pure))` path does.

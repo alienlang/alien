@@ -1628,7 +1628,7 @@
     ;; A closed union inside a return type is a type, never a (T pred) return refinement, even under --check-contracts
     (xae-assert-run "t9a-union-in-ret-type-not-refinement"
       "(def f ((xs (list i64))) -> (list (or i64 str)) xs)
-       (def g ((x i64)) -> (pid (tuple i64 str)) (self))
+       (def g ((x i64)) -> (pid (tuple i64 str)) !actors (self))
        (list (len (f '(1 2))) (pidp (g 1)))"
       (list 2 t)
       (xae-make-env-ct))

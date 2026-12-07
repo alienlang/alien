@@ -521,7 +521,10 @@ export function xalRunSelfTestSigs(): string | null {
                 xalStSigsUnique(),
                 () => al_or(
                   xalStSigsEffects(),
-                  () => al_or(xalRunSelfTestT14Tgen(), () => al_or(xalRunSelfTestT15(), () => xalStRefMarks()))
+                  () => al_or(
+                    xalRunSelfTestT14Tgen(),
+                    () => al_or(xalRunSelfTestT15(), () => al_or(xalStRefMarks(), () => xalRunSelfTestXu()))
+                  )
                 )
               )
             )

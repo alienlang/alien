@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: lambda parameter and return record guards are inlined (no predicate reference) and catch a
 ;; forged map at runtime, also under --no-typecheck.
 (def forge (x) x)
