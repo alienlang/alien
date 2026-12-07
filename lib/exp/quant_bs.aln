@@ -83,6 +83,13 @@
        3.19985821950859553908e+03 2.55305040643316442583e+03 4.74528541206955367215e+02
        -2.24409524465858183362e+01))
 
+  ;; Body-only inline fdlibm degree-5 Remez exponential kernel for lo = 0.0 reusing already-computed r and t2 = r*r.
+  (defmacro exp-kern-0-t (tab r t2)
+    `(let* ((ek-p (horner-ip ,t2 (bytes-f64-at ,tab 32)
+                    (bytes-f64-at ,tab 24) (bytes-f64-at ,tab 16) (bytes-f64-at ,tab 8) (bytes-f64-at ,tab 0)))
+            (ek-c (f64- ,r (f64* ,t2 ek-p))))
+       (f64- 1.0 (f64- (f64- 0.0 (f64/ (f64* ,r ek-c) (f64- 2.0 ek-c))) ,r))))
+
   ;; Body-only inline fdlibm degree-5 Remez exponential kernel reading constants from an already-loaded bs-tab.
   (defmacro exp-kern-t (tab hi lo)
     `(let* ((ek-r (f64- ,hi ,lo)) (ek-t2 (f64* ek-r ek-r))
@@ -99,13 +106,17 @@
   (defmacro pow2-win-m (k)
     `(f64* (bits->f64 (fxshl (fx+ ,k 128) 52)) 2.6414726556783262e+269))
 
-  ;; Inline fast-path exp using branchless squared range test |x| < 0.3465 calling bs-exp-reduced only outside.
-  (defmacro bs-exp-inline (x)
+  ;; Inline fast-path exp sharing an already-loaded bs-tab and reusing bx-x2.
+  (defmacro bs-exp-inline-t (tab x)
     `(let* ((bx-x ,x) (bx-x2 (f64* bx-x bx-x)))
        (cond
          ((not (f64< bx-x2 0.12006225)) (bs-exp-reduced bx-x))
          ((f64< bx-x2 1.3877787807814457e-17) (f64+ 1.0 bx-x))
-         (t (exp-kern-v bx-x 0.0)))))
+         (t (exp-kern-0-t ,tab bx-x bx-x2)))))
+
+  ;; Inline fast-path exp using branchless squared range test |x| < 0.3465 calling bs-exp-reduced only outside.
+  (defmacro bs-exp-inline (x)
+    `(let ((bx-t (bs-tab))) (bs-exp-inline-t bx-t ,x)))
 
   ;; Call-free inline fdlibm exp reduction for finite x with |x| <= 80.0 (k in [-116, 116], zero calls, bit-exact).
   (defmacro bs-exp-red-win-m (x)
@@ -159,6 +170,17 @@
         ((not (f64< a 0.3465)) (bs-exp-reduced x))
         ((f64< a 3.725290298461914e-09) (f64+ 1.0 x))
         (t (exp-kern-v x 0.0)))))
+
+  ;; Body-only inline fdlibm log(x) for x in [sqrt(2)/2, sqrt(2)) (dk = 0.0, zero calls, zero bits->f64, bit-exact).
+  (defmacro bs-log-unit-m (x)
+    `(let* ((bl-t (bs-tab)) (bl-f (f64- ,x 1.0)) (bl-s (f64/ bl-f (f64+ 2.0 bl-f)))
+            (bl-s2 (f64* bl-s bl-s)) (bl-s4 (f64* bl-s2 bl-s2))
+            (bl-t1 (f64* bl-s2 (horner-ip bl-s4 (bytes-f64-at bl-t 64)
+                                 (bytes-f64-at bl-t 56) (bytes-f64-at bl-t 48) (bytes-f64-at bl-t 40))))
+            (bl-t2 (f64* bl-s4 (horner-ip bl-s4 (bytes-f64-at bl-t 88)
+                                 (bytes-f64-at bl-t 80) (bytes-f64-at bl-t 72))))
+            (bl-hfsq (f64* (f64* 0.5 bl-f) bl-f)))
+       (f64- 0.0 (f64- (f64- bl-hfsq (f64* bl-s (f64+ bl-hfsq (f64+ bl-t1 bl-t2)))) bl-f))))
 
   ;; Unboxed local fdlibm log(1+f) kernel using in-place Horner and table constants.
   (def- bs-log-poly ((m f64) (dk f64)) -> f64
@@ -217,24 +239,41 @@
                (bytes-f64-at ,tab 264) (bytes-f64-at ,tab 256) (bytes-f64-at ,tab 248)
                (bytes-f64-at ,tab 240) (bytes-f64-at ,tab 232) 1.0))))
 
-  ;; Body-only inline Phi(-a) for 0 <= a < 1.7677669529663689 using an already-loaded bs-tab (zero calls).
+  ;; Body-only inline Phi(-a) for 0 <= a < 1.7677669529663689 sharing one erf-small-ratio-t expansion (zero calls).
   (defmacro lower-tail-near-t (tab a)
     `(let ((lt-x (f64* ,a 0.7071067811865476)))
        (f64* 0.5
          (if (f64< lt-x 0.84375)
-           (if (f64< lt-x 0.25)
-             (if (f64< lt-x 1.3877787807814457e-17)
-               (f64- 1.0 lt-x)
-               (f64- 1.0 (f64+ lt-x (f64* lt-x (erf-small-ratio-t ,tab (f64* lt-x lt-x))))))
-             (f64- 0.5 (f64+ (f64* lt-x (erf-small-ratio-t ,tab (f64* lt-x lt-x))) (f64- lt-x 0.5))))
+           (if (f64< lt-x 1.3877787807814457e-17)
+             (f64- 1.0 lt-x)
+             (let ((lt-tr (f64* lt-x (erf-small-ratio-t ,tab (f64* lt-x lt-x)))))
+               (if (f64< lt-x 0.25)
+                 (f64- 1.0 (f64+ lt-x lt-tr))
+                 (f64- 0.5 (f64+ lt-tr (f64- lt-x 0.5))))))
            (f64- 0.15493708848953247 (erf-mid-ratio-t ,tab (f64- lt-x 1.0)))))))
 
-  ;; Body-only inline Phi(z) for |z| < 1.7677669529663689 using an already-loaded bs-tab (zero calls).
+  ;; Body-only inline Phi(z) for |z| < 1.7677669529663689 sharing one lower-tail-near-t expansion (zero boxing taint).
   (defmacro norm-cdf-near-t (tab z)
-    `(let ((nz-x ,z))
-       (if (f64< nz-x 0.0)
-         (lower-tail-near-t ,tab (f64- 0.0 nz-x))
-         (f64- 1.0 (lower-tail-near-t ,tab nz-x)))))
+    `(let* ((nz-x ,z) (nz-neg (f64< nz-x 0.0))
+            (nz-lt (lower-tail-near-t ,tab (if nz-neg (f64- 0.0 nz-x) (f64+ nz-x 0.0)))))
+       (if nz-neg (f64+ nz-lt 0.0) (f64- 1.0 nz-lt))))
+
+  ;; Body-only inline standard normal PDF for |x| < 1.7677669529663689 sharing bs-tab and x2 = x*x (zero calls).
+  (defmacro norm-pdf-near-t (tab x x2)
+    `(if (f64< ,x2 1.0)
+       (let* ((np-ax (f64* -0.5 ,x2))
+              (np-ex (if (f64< ,x2 0.6931471805599453)
+                       (if (f64< ,x2 7.450580596923828e-09) (f64+ 1.0 np-ax) (exp-kern-0-t ,tab np-ax (f64* np-ax np-ax)))
+                       (f64* (exp-kern-t ,tab (f64+ np-ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5))))
+         (f64* 0.3989422804014327 np-ex))
+       (let* ((np-a (fabs-v ,x)) (np-ah (vhi-v np-a)) (np-al (f64- np-a np-ah))
+              (np-b (f64- 0.0 (f64* np-al (f64+ np-ah (f64* 0.5 np-al)))))
+              (np-eb (f64+ 1.0 (f64* np-b (f64+ 1.0 (f64* np-b (f64+ 0.5 (f64* np-b 0.16666666666666666)))))))
+              (np-ax (f64* (f64* -0.5 np-ah) np-ah))
+              (np-ex (if (f64> (f64* np-ax 1.4426950408889634) -1.5)
+                       (f64* (exp-kern-t ,tab (f64+ np-ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5)
+                       (f64* (exp-kern-t ,tab (f64- np-ax -1.38629436073824763298e+00) -3.81642985854117540004e-10) 0.25))))
+         (f64* (f64* 0.3989422804014327 np-ex) np-eb))))
 
   ;; Body-only inline fdlibm erf small ratio using in-place Horner and table constants.
   (defmacro erf-small-ratio-m (z)
@@ -311,10 +350,9 @@
         ((not (f64= x x)) x)
         ((f64< x2 1.0)
          (let* ((tab (bs-tab)) (ax (f64* -0.5 x2))
-                (ex (cond
-                      ((f64< x2 0.6931471805599453)
-                       (if (f64< x2 7.450580596923828e-09) (f64+ 1.0 ax) (exp-kern-t tab ax 0.0)))
-                      (t (f64* (exp-kern-t tab (f64+ ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5)))))
+                (ex (if (f64< x2 0.6931471805599453)
+                      (if (f64< x2 7.450580596923828e-09) (f64+ 1.0 ax) (exp-kern-0-t tab ax (f64* ax ax)))
+                      (f64* (exp-kern-t tab (f64+ ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5))))
            (f64* 0.3989422804014327 ex)))
         (t (bs-norm-pdf-far (fabs-v x))))))
 
@@ -343,10 +381,14 @@
   (def bs-input-error ((s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64)) -> str
     (input-err s k tau r q sigma))
 
-  ;; log(a / b) for positive finite a, b, falling back to a difference of logs when the ratio leaves the normal range.
+  ;; log(a / b) for positive finite a, b: inline zero-call fast path when a/b in [sqrt(2)/2, sqrt(2)), bit-exact.
   (def- log-ratio ((a f64) (b f64)) -> f64
     (let ((x (f64/ a b)))
-      (if (and (f64> x 2.2250738585072014e-308) (f64< x 1.7976931348623157e+308)) (bs-log x) (f64- (bs-log a) (bs-log b)))))
+      (cond
+        ((f64= x 1.0) 0.0)
+        ((and (not (f64< x 0.7071067811865476)) (f64< x 1.4142135623730951)) (bs-log-unit-m x))
+        ((and (f64> x 2.2250738585072014e-308) (f64< x 1.7976931348623157e+308)) (bs-log x))
+        (t (f64- (bs-log a) (bs-log b))))))
 
   ;; Far-tail fallback for black-d12 when |d1| >= 1.7678 or |d2| >= 1.7678 (tail-called so black-d12 stays a leaf).
   (def- black-d12-far ((call bool) (a f64) (b f64) (d1 f64) (d2 f64)) -> f64
@@ -358,64 +400,59 @@
              (otm (fmax-v v0 0.0)))
         (if call otm (f64+ (f64- b a) otm)))))
 
-  ;; Frameless call-free leaf Black-Scholes pricer when |d1|, |d2| < 1.7678 (~85% of IV evals, parallel d1/d2 erf).
+  ;; Compact unified near-range Black-Scholes price for |d1|, |d2| < 1.7678 keeping all params in direct f64 builtin context.
+  (defmacro black-near-t (tab call a b d1 d2 d1s d2s)
+    `(if (and (f64< ,d1s 0.0625) (f64< ,d2s 0.0625))
+       (let ((c (f64+ (f64* 0.5 (f64- ,a ,b))
+                      (f64* 0.5 (f64- (f64* ,a (erf-small-t ,tab (f64* ,d1 0.7071067811865476)))
+                                      (f64* ,b (erf-small-t ,tab (f64* ,d2 0.7071067811865476))))))))
+         (if ,call
+           (let ((lb (let ((d (f64- ,a ,b))) (fmax-v d 0.0)))) (fmax-v c lb))
+           (let ((p (f64- c (f64- ,a ,b))) (lb (let ((d (f64- ,b ,a))) (fmax-v d 0.0)))) (fmax-v p lb))))
+       (let* ((bn-gt (f64> ,a ,b))
+              (bn-hi (if bn-gt (f64+ ,a 0.0) (f64+ ,b 0.0)))
+              (bn-lo (if bn-gt (f64+ ,b 0.0) (f64+ ,a 0.0)))
+              (bn-s1 (if bn-gt (f64- 0.0 ,d1) (f64+ ,d2 0.0)))
+              (bn-s2 (if bn-gt (f64- 0.0 ,d2) (f64+ ,d1 0.0)))
+              (bn-n2 (norm-cdf-near-t ,tab bn-s2)) (bn-n1 (norm-cdf-near-t ,tab bn-s1))
+              (bn-v0 (f64- (f64* bn-lo bn-n2) (f64* bn-hi bn-n1)))
+              (bn-otm (fmax-v bn-v0 0.0)))
+         (if (eq ,call bn-gt) (f64+ (f64- bn-hi bn-lo) bn-otm) bn-otm))))
+
+  ;; Frameless call-free leaf Black-Scholes pricer when |d1|, |d2| < 1.7678 (8x smaller, unified a > b / a <= b).
   (def- black-d12 ((call bool) (a f64) (b f64) (d1 f64) (d2 f64)) -> f64
     (let ((d1s (f64* d1 d1)) (d2s (f64* d2 d2)))
-      (cond
-        ((and (f64< d1s 0.0625) (f64< d2s 0.0625))
-         (let* ((tab (bs-tab))
-                (c (f64+ (f64* 0.5 (f64- a b))
-                         (f64* 0.5 (f64- (f64* a (erf-small-t tab (f64* d1 0.7071067811865476)))
-                                         (f64* b (erf-small-t tab (f64* d2 0.7071067811865476))))))))
-           (if call
-             (let ((lb (let ((d (f64- a b))) (fmax-v d 0.0)))) (fmax-v c lb))
-             (let ((p (f64- c (f64- a b))) (lb (let ((d (f64- b a))) (fmax-v d 0.0)))) (fmax-v p lb)))))
-        ((not (and (f64< d1s 3.125) (f64< d2s 3.125)))
-         (black-d12-far call a b d1 d2))
-        ((f64> a b)
-         (let* ((tab (bs-tab))
-                (n2 (norm-cdf-near-t tab (f64- 0.0 d2)))
-                (n1 (norm-cdf-near-t tab (f64- 0.0 d1)))
-                (v0 (f64- (f64* b n2) (f64* a n1)))
-                (otm (fmax-v v0 0.0)))
-           (if call (f64+ (f64- a b) otm) otm)))
-        (t
-         (let* ((tab (bs-tab))
-                (n1 (norm-cdf-near-t tab d1))
-                (n2 (norm-cdf-near-t tab d2))
-                (v0 (f64- (f64* a n1) (f64* b n2)))
-                (otm (fmax-v v0 0.0)))
-           (if call otm (f64+ (f64- b a) otm)))))))
+      (if (and (f64< d1s 3.125) (f64< d2s 3.125))
+        (let ((tab (bs-tab))) (black-near-t tab call a b d1 d2 d1s d2s))
+        (black-d12-far call (f64+ a 0.0) (f64+ b 0.0) (f64+ d1 0.0) (f64+ d2 0.0)))))
 
   ;; Black-Scholes value from discounted forward legs a = S e^{-qT}, b = K e^{-rT} and total deviation sd > 0.
   (def- black ((call bool) (a f64) (b f64) (lnfk f64) (sd f64)) -> f64
     (let* ((d1 (f64+ (f64/ lnfk sd) (f64* 0.5 sd)))
            (d2 (f64- d1 sd)))
-      (black-d12 call a b d1 d2)))
+      (black-d12 call (f64+ a 0.0) (f64+ b 0.0) d1 d2)))
 
   ;; Far-tail fallback for reprices-fused? when |d1| >= 1.7678 or |d2| >= 1.7678 (tail-called so hot path is a leaf).
   (def- reprices-fused-far? ((call bool) (a f64) (b f64) (sd f64) (d1 f64) (d2 f64) (target f64)) -> bool
-    (if (f64> a b)
-      (let* ((t2 (f64* b (norm-cdf-m (f64- 0.0 d2))))
-             (t1 (f64* a (norm-cdf-m (f64- 0.0 d1))))
-             (dab (f64- a b)) (v0 (f64- t2 t1)) (otm (fmax-v v0 0.0))
-             (px (if (f64> sd 0.0) (if call (f64+ dab otm) otm) (let ((df (if call dab (f64- b a)))) (fmax-v df 0.0))))
-             (sc (f64+ dab (f64+ t2 t1))) (rerr (f64- px target)))
-        (not (f64> (fabs-v rerr) (f64+ (f64* 1e-9 target) (f64* 1.4210854715202004e-14 sc)))))
-      (let* ((t1 (f64* a (norm-cdf-m d1)))
-             (t2 (f64* b (norm-cdf-m d2)))
-             (dba (f64- b a)) (v0 (f64- t1 t2)) (otm (fmax-v v0 0.0))
-             (px (if (f64> sd 0.0) (if call otm (f64+ dba otm)) (let ((df (if call (f64- a b) dba))) (fmax-v df 0.0))))
-             (sc (f64+ dba (f64+ t1 t2))) (rerr (f64- px target)))
-        (not (f64> (fabs-v rerr) (f64+ (f64* 1e-9 target) (f64* 1.4210854715202004e-14 sc)))))))
+    (let* ((gt (f64> a b))
+           (hi (if gt (f64+ a 0.0) (f64+ b 0.0))) (lo (if gt (f64+ b 0.0) (f64+ a 0.0)))
+           (s1 (if gt (f64- 0.0 d1) (f64+ d2 0.0))) (s2 (if gt (f64- 0.0 d2) (f64+ d1 0.0)))
+           (t-lo (f64* lo (norm-cdf-m s2))) (t-hi (f64* hi (norm-cdf-m s1)))
+           (dhl (f64- hi lo)) (v0 (f64- t-lo t-hi)) (otm (fmax-v v0 0.0))
+           (px (if (f64> sd 0.0) (if (eq call gt) (f64+ dhl otm) otm)
+                 (let ((df (if call (f64- a b) (f64- b a)))) (fmax-v df 0.0))))
+           (sc (f64+ dhl (f64+ t-lo t-hi))) (rerr (f64- px target)))
+      (not (f64> (fabs-v rerr) (f64+ (f64* 1e-9 target) (f64* 1.4210854715202004e-14 sc))))))
 
-  ;; Frameless leaf IV repricing check for |d1|, |d2| < 1.7678 (zero bs-lower-tail calls on hot path, bit-identical).
+  ;; Frameless leaf IV repricing check for |d1|, |d2| < 1.7678 (unified a > b / a <= b, zero boxing taint).
   (def- reprices-fused? ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64) (sigma f64)) -> bool
     (let* ((sd (f64* sigma rt))
            (d1 (f64+ (f64/ lnfk sd) (f64* 0.5 sd)))
            (d2 (f64- d1 sd))
            (d1s (f64* d1 d1)) (d2s (f64* d2 d2)))
       (cond
+        ((not (and (f64< d1s 3.125) (f64< d2s 3.125)))
+         (reprices-fused-far? call (f64+ a 0.0) (f64+ b 0.0) sd d1 d2 (f64+ target 0.0)))
         ((and (f64< d1s 0.0625) (f64< d2s 0.0625))
          (let* ((tab (bs-tab))
                 (t1 (f64* a (erf-small-t tab (f64* d1 0.7071067811865476))))
@@ -430,33 +467,22 @@
                 (sc (f64+ (f64* 0.5 (fabs-v dab)) (f64* 0.5 (f64+ (fabs-v t1) (fabs-v t2)))))
                 (rerr (f64- px target)))
            (not (f64> (fabs-v rerr) (f64+ (f64* 1e-9 target) (f64* 1.4210854715202004e-14 sc))))))
-        ((not (and (f64< d1s 3.125) (f64< d2s 3.125)))
-         (reprices-fused-far? call a b sd d1 d2 target))
-        ((f64> a b)
-         (let* ((tab (bs-tab))
-                (t2 (f64* b (norm-cdf-near-t tab (f64- 0.0 d2))))
-                (t1 (f64* a (norm-cdf-near-t tab (f64- 0.0 d1))))
-                (dab (f64- a b))
-                (v0 (f64- t2 t1)) (otm (fmax-v v0 0.0))
-                (px (if (f64> sd 0.0) (if call (f64+ dab otm) otm) (let ((df (if call dab (f64- b a)))) (fmax-v df 0.0))))
-                (sc (f64+ dab (f64+ t2 t1)))
-                (rerr (f64- px target)))
-           (not (f64> (fabs-v rerr) (f64+ (f64* 1e-9 target) (f64* 1.4210854715202004e-14 sc))))))
         (t
-         (let* ((tab (bs-tab))
-                (t1 (f64* a (norm-cdf-near-t tab d1)))
-                (t2 (f64* b (norm-cdf-near-t tab d2)))
-                (dba (f64- b a))
-                (v0 (f64- t1 t2)) (otm (fmax-v v0 0.0))
-                (px (if (f64> sd 0.0) (if call otm (f64+ dba otm)) (let ((df (if call (f64- a b) dba))) (fmax-v df 0.0))))
-                (sc (f64+ dba (f64+ t1 t2)))
-                (rerr (f64- px target)))
+         (let* ((tab (bs-tab)) (gt (f64> a b))
+                (hi (if gt (f64+ a 0.0) (f64+ b 0.0))) (lo (if gt (f64+ b 0.0) (f64+ a 0.0)))
+                (s1 (if gt (f64- 0.0 d1) (f64+ d2 0.0))) (s2 (if gt (f64- 0.0 d2) (f64+ d1 0.0)))
+                (t-lo (f64* lo (norm-cdf-near-t tab s2))) (t-hi (f64* hi (norm-cdf-near-t tab s1)))
+                (dhl (f64- hi lo)) (v0 (f64- t-lo t-hi)) (otm (fmax-v v0 0.0))
+                (px (if (f64> sd 0.0) (if (eq call gt) (f64+ dhl otm) otm)
+                      (let ((df (if call (f64- a b) (f64- b a)))) (fmax-v df 0.0))))
+                (sc (f64+ dhl (f64+ t-lo t-hi))) (rerr (f64- px target)))
            (not (f64> (fabs-v rerr) (f64+ (f64* 1e-9 target) (f64* 1.4210854715202004e-14 sc)))))))))
 
-  ;; Unboxed private BS pricer shared by bs-price, bs-value and barrier pricing (inlined discount exp).
+  ;; Unboxed private BS pricer shared by bs-price, bs-value and barrier pricing (shared bs-tab for both discount exps).
   (def- bs-value-raw ((call bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64)) -> f64
-    (let* ((a (f64* s (bs-exp-inline (f64- 0.0 (f64* q tau)))))
-           (b (f64* k (bs-exp-inline (f64- 0.0 (f64* r tau)))))
+    (let* ((tab (bs-tab))
+           (a (f64* s (bs-exp-inline-t tab (f64- 0.0 (f64* q tau)))))
+           (b (f64* k (bs-exp-inline-t tab (f64- 0.0 (f64* r tau)))))
            (sd (f64* sigma (f64sqrt tau))))
       (cond
         ((not (f64> tau 0.0)) (let ((d (if call (f64- s k) (f64- k s)))) (fmax-v d 0.0)))
@@ -501,19 +527,31 @@
         (f64- (f64* (f64* q a) wc) (f64* (f64* r b) wc))
         (f64* (f64* (f64* k tau) (f64/ b k)) wc))))
 
-  ;; Analytic Greeks for T > 0 and a positive total deviation sd (the price is the cancellation-free black value).
+  ;; Analytic Greeks for T > 0 and sd > 0: computes lower-tail CDFs once and derives price, n1, n2 without duplicate black-d12.
   (def- live-greeks ((call bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (a f64) (b f64) (sd f64)) -> BsGreeks
     (let* ((lnfk (log-ratio a b))
            (d1 (f64+ (f64/ lnfk sd) (f64* 0.5 sd)))
            (d2 (f64- d1 sd))
+           (d1s (f64* d1 d1)) (d2s (f64* d2 d2))
            (pdf (bs-norm-pdf d1))
-           (n1 (bs-norm-cdf (if call d1 (f64- 0.0 d1))))
-           (n2 (bs-norm-cdf (if call d2 (f64- 0.0 d2))))
+           (lt1 (bs-lower-tail (fabs-v d1)))
+           (lt2 (bs-lower-tail (fabs-v d2)))
+           (p1 (if (f64< d1 0.0) (f64+ lt1 0.0) (f64- 1.0 lt1)))
+           (m1 (if (f64< d1 0.0) (f64- 1.0 lt1) (f64+ lt1 0.0)))
+           (p2 (if (f64< d2 0.0) (f64+ lt2 0.0) (f64- 1.0 lt2)))
+           (m2 (if (f64< d2 0.0) (f64- 1.0 lt2) (f64+ lt2 0.0)))
+           (n1 (if call (f64+ p1 0.0) (f64+ m1 0.0)))
+           (n2 (if call (f64+ p2 0.0) (f64+ m2 0.0)))
+           (px (cond
+                 ((and (f64< d1s 0.0625) (f64< d2s 0.0625)) (black-d12 call a b d1 d2))
+                 ((f64> a b) (let ((otm (let ((v0 (f64- (f64* b m2) (f64* a m1)))) (fmax-v v0 0.0))))
+                               (if call (f64+ (f64- a b) otm) (f64+ otm 0.0))))
+                 (t (let ((otm (let ((v0 (f64- (f64* a p1) (f64* b p2)))) (fmax-v v0 0.0))))
+                      (if call (f64+ otm 0.0) (f64+ (f64- b a) otm))))))
            (sign (if call 1.0 -1.0))
            (rt (f64sqrt tau))
            (decay (f64- 0.0 (f64/ (f64* (f64* a pdf) sigma) (f64* 2.0 rt)))))
-      (make-bsgreeks
-        (black-d12 call a b d1 d2)
+      (make-bsgreeks px
         (f64* sign (f64/ (f64* a n1) s))
         (f64/ (f64* (f64/ a s) pdf) (f64* s sd))
         (f64* (f64* a pdf) rt)
@@ -529,16 +567,17 @@
 
   ;; Price plus analytic Delta, Gamma, Vega, Theta and Rho, with clean T = 0 and sigma = 0 limits.
   (def bs-greeks ((kind OptionKind) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64)) -> (res/Result BsGreeks str)
-    (let ((e (input-err s k tau r q sigma)) (call (eq kind 'call)))
-      (if (fx> (len e) 0) (res/Err e)
-        (let* ((a (f64* s (bs-exp (f64- 0.0 (f64* q tau)))))
-               (b (f64* k (bs-exp (f64- 0.0 (f64* r tau)))))
-               (sd (f64* sigma (f64sqrt tau))))
-          (finite-greeks
-            (cond
-              ((not (f64> tau 0.0)) (expiry-greeks call s k))
-              ((or (not (f64> sd 0.0)) (f64= a 0.0) (f64= b 0.0)) (flat-greeks call s k tau r q a b))
-              (t (live-greeks call s k tau r q sigma a b sd))))))))
+    (if (not (bs-inputs-valid-m s k tau r q sigma))
+      (res/Err (input-err s k tau r q sigma))
+      (let* ((call (eq kind 'call)) (tab (bs-tab))
+             (a (f64* s (bs-exp-inline-t tab (f64- 0.0 (f64* q tau)))))
+             (b (f64* k (bs-exp-inline-t tab (f64- 0.0 (f64* r tau)))))
+             (sd (f64* sigma (f64sqrt tau))))
+        (finite-greeks
+          (cond
+            ((not (f64> tau 0.0)) (expiry-greeks call s k))
+            ((or (not (f64> sd 0.0)) (f64= a 0.0) (f64= b 0.0)) (flat-greeks call s k tau r q a b))
+            (t (live-greeks call s k tau r q sigma a b sd)))))))
 
   ;; ---------------------------------------------------------------------------------------------------------------
   ;; Implied volatility (zero-allocation raw-register Halley + cold Brent fallback)
@@ -611,13 +650,13 @@
   (def- brent-from-raw ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64) (lo f64) (hi f64)) -> f64
     (brent-start (make-ivproblem call a b lnfk rt target) lo hi))
 
-  ;; Unboxed zero-alloc safeguarded Newton-Halley sharing d1/d2 across black price and vega (2 GPRs + 8 XMMs).
-  (def- halley-raw ((call bool) (n i64) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
-                    (sigma f64) (lo f64) (hi f64)) -> f64
+  ;; Cold far-tail Halley step when |d1| >= 1.7678, |d2| >= 1.7678, or sd <= 0, tail-calling back to halley-raw.
+  (def- halley-raw-far ((call bool) (n i64) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
+                        (sigma f64) (lo f64) (hi f64)) -> f64
     (let* ((sd (f64* sigma rt))
            (d1 (f64+ (f64/ lnfk sd) (f64* 0.5 sd)))
            (d2 (f64- d1 sd))
-           (f (f64- (if (f64> sd 0.0) (black-d12 call a b d1 d2) (intrinsic-ab call a b)) target))
+           (f (f64- (if (f64> sd 0.0) (black-d12-far call a b d1 d2) (intrinsic-ab call a b)) target))
            (vega (f64* (f64* a (bs-norm-pdf d1)) rt))
            (lo2 (if (f64< f 0.0) (f64+ sigma 0.0) (f64+ lo 0.0)))
            (hi2 (if (f64> f 0.0) (f64+ sigma 0.0) (f64+ hi 0.0)))
@@ -632,6 +671,32 @@
         ((not (f64> (fabs-v diff) (f64* 1e-15 next))) next)
         ((fx>= n 60) (brent-from-raw call (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) lo2 hi2))
         (t (halley-raw call (fx+ n 1) a b lnfk rt target next lo2 hi2)))))
+
+  ;; Call-free zero-spill Halley loop fusing near-range black-d12 + norm-pdf in raw xmm0..xmm7 (cold far path tail-called).
+  (def- halley-raw ((call bool) (n i64) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
+                    (sigma f64) (lo f64) (hi f64)) -> f64
+    (let* ((sd (f64* sigma rt))
+           (d1 (f64+ (f64/ lnfk sd) (f64* 0.5 sd)))
+           (d2 (f64- d1 sd))
+           (d1s (f64* d1 d1)) (d2s (f64* d2 d2)))
+      (if (not (and (f64> sd 0.0) (f64< d1s 3.125) (f64< d2s 3.125)))
+        (halley-raw-far call n (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) (f64+ sigma 0.0) (f64+ lo 0.0) (f64+ hi 0.0))
+        (let* ((tab (bs-tab))
+               (f (f64- (black-near-t tab call a b d1 d2 d1s d2s) target))
+               (vega (f64* (f64* a (norm-pdf-near-t tab d1 d1s)) rt))
+               (lo2 (if (f64< f 0.0) (f64+ sigma 0.0) (f64+ lo 0.0)))
+               (hi2 (if (f64> f 0.0) (f64+ sigma 0.0) (f64+ hi 0.0)))
+               (dn (f64/ f vega))
+               (corr (f64- 1.0 (f64* (f64* 0.5 dn) (f64/ (f64* d1 d2) sigma))))
+               (step (if (and (f64> corr 0.5) (f64< corr 2.0)) (f64/ dn corr) dn))
+               (cand (f64- sigma step))
+               (next (if (and (f64> cand lo2) (f64< cand hi2)) cand (f64* 0.5 (f64+ lo2 hi2))))
+               (diff (f64- next sigma)))
+          (cond
+            ((f64= f 0.0) (f64+ sigma 0.0))
+            ((not (f64> (fabs-v diff) (f64* 1e-15 next))) next)
+            ((fx>= n 60) (brent-from-raw call (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) lo2 hi2))
+            (t (halley-raw call (fx+ n 1) (f64+ a 0.0) (f64+ b 0.0) (f64+ lnfk 0.0) (f64+ rt 0.0) (f64+ target 0.0) next lo2 hi2)))))))
 
   ;; Executes Halley iteration 0 from already-computed fg = residual(g) to eliminate a duplicate black-d12 call (bit-identical).
   (def- halley-step0 ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
@@ -674,15 +739,27 @@
       (t
        (res/Err "bs-implied-vol: the solution does not reprice the target accurately"))))
 
-  ;; Solves an in-band price without struct or pair allocations and without recomputing residual(g) on iter 0.
+  ;; Solves an in-band price without struct or pair allocations, sharing d1/d2 across initial residual and step 0.
   (def- solve-iv ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64) (tau f64)) -> (res/Result f64 str)
     (let* ((x (fabs-v lnfk))
            (g0 (if (f64> x 1e-12) (f64sqrt (f64/ (f64* 2.0 x) tau))
                  (f64/ target (f64* (f64* 0.3989422804014327 a) rt))))
            (g (clamp-v g0 1e-300 10.0))
-           (fg (residual-raw call a b lnfk rt target g)))
+           (sd (f64* g rt))
+           (d1 (f64+ (f64/ lnfk sd) (f64* 0.5 sd)))
+           (d2 (f64- d1 sd))
+           (fg (f64- (if (f64> sd 0.0) (black-d12 call a b d1 d2) (intrinsic-ab call a b)) target)))
       (if (f64> fg 0.0)
-        (check-iv call a b lnfk rt target (halley-step0 call a b lnfk rt target g fg 0.0 g))
+        (let* ((vega (f64* (f64* a (bs-norm-pdf d1)) rt))
+               (dn (f64/ fg vega))
+               (corr (f64- 1.0 (f64* (f64* 0.5 dn) (f64/ (f64* d1 d2) g))))
+               (step (if (and (f64> corr 0.5) (f64< corr 2.0)) (f64/ dn corr) dn))
+               (cand (f64- g step))
+               (next (if (and (f64> cand 0.0) (f64< cand g)) cand (f64* 0.5 g)))
+               (diff (f64- next g))
+               (sol (if (not (f64> (fabs-v diff) (f64* 1e-15 next))) next
+                      (halley-raw call 1 a b lnfk rt target next 0.0 g))))
+          (check-iv call a b lnfk rt target sol))
         (expand-and-solve call a b lnfk rt target g fg g (f64* 2.0 g)))))
 
   ;; Volatility whose Black-Scholes price equals `price`, to about 1e-15 relative. Prices at or below the
@@ -693,9 +770,9 @@
       ((not (bs-inputs-valid-m s k tau r q 0.0)) (res/Err (input-err s k tau r q 0.0)))
       ((not (f64> tau 0.0)) (res/Err "bs-implied-vol: maturity must be > 0"))
       ((not (fin-v price)) (res/Err "bs-implied-vol: price must be finite"))
-      (t (let* ((call (eq kind 'call))
-                (a (f64* s (bs-exp-inline (f64- 0.0 (f64* q tau)))))
-                (b (f64* k (bs-exp-inline (f64- 0.0 (f64* r tau)))))
+      (t (let* ((call (eq kind 'call)) (tab (bs-tab))
+                (a (f64* s (bs-exp-inline-t tab (f64- 0.0 (f64* q tau)))))
+                (b (f64* k (bs-exp-inline-t tab (f64- 0.0 (f64* r tau)))))
                 (lower (let ((df (if call (f64- a b) (f64- b a)))) (fmax-v df 0.0)))
                 (upper (if call a b)))
            (cond
@@ -709,81 +786,145 @@
   ;; Analytic single-barrier options (Merton, Reiner-Rubinstein; Haug's A-D decomposition, no rebate)
   ;; ---------------------------------------------------------------------------------------------------------------
 
-  ;; c w N(z) for c >= 0 and a log weight lw = ln w: directly while w and N(z) are representable, else in log space.
-  (def- weighted-cdf ((c f64) (lw f64) (z f64)) -> f64
+  ;; Unit-weight c N(z) for ta/tb (skips bs-exp(0.0) while matching weighted-cdf bit-for-bit).
+  (def- weighted-cdf-1 ((c f64) (z f64)) -> f64
     (cond
       ((not (f64> c 0.0)) 0.0)
-      ((and (not (f64> (fabs-v lw) 600.0)) (not (f64< z -35.0))) (f64* c (f64* (bs-exp lw) (bs-norm-cdf z))))
+      ((not (f64< z -35.0)) (f64* c (bs-norm-cdf z)))
+      (t (bs-exp (f64+ (bs-log c) (sb/log-norm-cdf z))))))
+
+  ;; c w N(z) for c >= 0 with pre-evaluated w = exp(lw) when |lw| <= 600, else in log space.
+  (def- weighted-cdf-w ((c f64) (lw f64) (w f64) (z f64)) -> f64
+    (cond
+      ((not (f64> c 0.0)) 0.0)
+      ((and (not (f64> (fabs-v lw) 600.0)) (not (f64< z -35.0))) (f64* c (f64* w (bs-norm-cdf z))))
       (t (bs-exp (f64+ (f64+ (bs-log c) lw) (sb/log-norm-cdf z))))))
 
-  ;; Haug's building block phi (S e^{(b-r)T} w1 N(phi x) - X e^{-rT} w2 N(phi x - phi sd)).
-  (def- barrier-term ((phi f64) (a f64) (b f64) (lw1 f64) (lw2 f64) (x f64) (sd f64)) -> f64
-    (f64* phi (f64- (weighted-cdf a lw1 (f64* phi x)) (weighted-cdf b lw2 (f64* phi (f64- x sd))))))
+  ;; Haug's unit-weight building block for ta and tb (zero exp calls).
+  (def- barrier-term-1 ((phi f64) (a f64) (b f64) (x f64) (sd f64)) -> f64
+    (f64* phi (f64- (weighted-cdf-1 a (f64* phi x)) (weighted-cdf-1 b (f64* phi (f64- x sd))))))
 
-  ;; Combines Haug's A, B, C, D terms for one of the eight call/put x down/up x in/out cases.
-  (def- barrier-combine ((call bool) (down bool) (out bool) (above bool) (ta f64) (tb f64) (tc f64) (td f64)) -> f64
-    (cond
-      ((and call down (not out)) (if above tc (f64+ (f64- ta tb) td)))
-      ((and call (not down) (not out)) (if above ta (f64+ (f64- tb tc) td)))
-      ((and (not call) down (not out)) (if above (f64+ (f64- tb tc) td) ta))
-      ((and (not call) (not down) (not out)) (if above (f64+ (f64- ta tb) td) tc))
-      ((and call down) (if above (f64- ta tc) (f64- tb td)))
-      (call (if above 0.0 (f64- (f64+ (f64- ta tb) tc) td)))
-      (down (if above (f64- (f64+ (f64- ta tb) tc) td) 0.0))
-      (t (if above (f64- tb td) (f64- ta tc)))))
+  ;; Haug's fast reflected building block when |lw1|, |lw2| <= 600 and z >= -35 (7 f64s <= 8 XMMs, zero boxing).
+  (def- barrier-term-fast ((eta f64) (a f64) (b f64) (w1 f64) (w2 f64) (y f64) (sd f64)) -> f64
+    (let* ((z1 (f64* eta y)) (z2 (f64* eta (f64- y sd)))
+           (t1 (if (f64> a 0.0) (f64* a (f64* w1 (bs-norm-cdf z1))) 0.0))
+           (t2 (if (f64> b 0.0) (f64* b (f64* w2 (bs-norm-cdf z2))) 0.0)))
+      (f64* eta (f64- t1 t2))))
 
-  ;; Haug's closed form for a live barrier (spot strictly on the surviving side, T > 0, sigma^2 representable).
-  (def- barrier-live ((call bool) (down bool) (out bool) (s f64) (k f64) (h f64) (tau f64) (r f64) (q f64) (sigma f64)) -> f64
-    (let* ((sd (f64* sigma (f64sqrt tau)))
-           (mu (f64/ (f64- (f64- r q) (f64* 0.5 (f64* sigma sigma))) (f64* sigma sigma)))
-           (shift (f64* (f64+ 1.0 mu) sd))
-           (phi (if call 1.0 -1.0))
-           (eta (if down 1.0 -1.0))
-           (a (f64* s (bs-exp (f64- 0.0 (f64* q tau)))))
-           (b (f64* k (bs-exp (f64- 0.0 (f64* r tau)))))
-           (lhs (log-ratio h s))
-           (lw1 (f64* (f64* 2.0 (f64+ mu 1.0)) lhs))
-           (lw2 (f64* (f64* 2.0 mu) lhs))
-           (x1 (f64+ (f64/ (log-ratio s k) sd) shift))
-           (x2 (f64+ (f64/ (f64- 0.0 lhs) sd) shift))
-           (y1 (f64+ (f64/ (f64+ lhs (log-ratio h k)) sd) shift))
-           (y2 (f64+ (f64/ lhs sd) shift))
-           (ta (barrier-term phi a b 0.0 0.0 x1 sd))
-           (tb (barrier-term phi a b 0.0 0.0 x2 sd))
-           (tc (f64* (f64* phi eta) (barrier-term eta a b lw1 lw2 y1 sd)))
-           (td (f64* (f64* phi eta) (barrier-term eta a b lw1 lw2 y2 sd))))
-      (if (and (f64< (fabs-v lw1) 1e9) (f64< (fabs-v lw2) 1e9))
-        (barrier-combine call down out (f64> k h) ta tb tc td)
-        (barrier-flat call down out s k h tau r q))))
+  ;; Haug's reflected building block with log-space overflow fallback (8 f64s + 1 bool-packed call).
+  (def- barrier-term-w ((down bool) (a f64) (b f64) (lw1 f64) (lw2 f64) (w1 f64) (w2 f64) (y f64) (sd f64)) -> f64
+    (let ((eta (if down 1.0 -1.0)))
+      (if (and (not (f64> (fabs-v lw1) 600.0)) (not (f64> (fabs-v lw2) 600.0))
+               (not (f64< (f64* eta y) -35.0)) (not (f64< (f64* eta (f64- y sd)) -35.0)))
+        (barrier-term-fast eta (f64+ a 0.0) (f64+ b 0.0) (f64+ w1 0.0) (f64+ w2 0.0) (f64+ y 0.0) (f64+ sd 0.0))
+        (f64* eta (f64- (weighted-cdf-w (f64+ a 0.0) (f64+ lw1 0.0) (f64+ w1 0.0) (f64* eta y))
+                        (weighted-cdf-w (f64+ b 0.0) (f64+ lw2 0.0) (f64+ w2 0.0) (f64* eta (f64- y sd))))))))
 
-  ;; sigma -> 0 limit of a live barrier.
-  (def- barrier-flat ((call bool) (down bool) (out bool) (s f64) (k f64) (h f64) (tau f64) (r f64) (q f64)) -> f64
+  ;; Evaluates only the Haug A-D terms required by (call, down, out, above = k > h) with precomputed (a, b, sd).
+  (def- barrier-live-eval ((flags i64) (a f64) (b f64) (lhs f64) (lsk f64) (lhk f64) (sd f64) (mu f64)) -> f64
+    (let* ((lw1 (f64* (f64* 2.0 (f64+ mu 1.0)) lhs))
+           (lw2 (f64* (f64* 2.0 mu) lhs)))
+      (if (not (and (f64< (fabs-v lw1) 1e9) (f64< (fabs-v lw2) 1e9)))
+        (f64/ 0.0 0.0)
+        (let* ((call (fx= (fxand flags 1) 1)) (down (fx= (fxand flags 2) 2))
+               (out (fx= (fxand flags 4) 4)) (above (fx= (fxand flags 8) 8))
+               (shift (f64* (f64+ 1.0 mu) sd))
+               (phi (if call 1.0 -1.0)) (pe (if (eq call down) 1.0 -1.0))
+               (w1 (if (not (f64> (fabs-v lw1) 600.0)) (bs-exp lw1) 0.0))
+               (w2 (if (not (f64> (fabs-v lw2) 600.0)) (bs-exp lw2) 0.0)))
+          (cond
+            ((and call down (not out))
+             (if above
+               (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ (f64+ lhs lhk) sd) shift) sd))
+               (f64+ (f64- (barrier-term-1 phi a b (f64+ (f64/ lsk sd) shift) sd)
+                           (barrier-term-1 phi a b (f64+ (f64/ (f64- 0.0 lhs) sd) shift) sd))
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ lhs sd) shift) sd)))))
+            ((and call (not down) (not out))
+             (if above
+               (barrier-term-1 phi a b (f64+ (f64/ lsk sd) shift) sd)
+               (f64+ (f64- (barrier-term-1 phi a b (f64+ (f64/ (f64- 0.0 lhs) sd) shift) sd)
+                           (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ (f64+ lhs lhk) sd) shift) sd)))
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ lhs sd) shift) sd)))))
+            ((and (not call) down (not out))
+             (if above
+               (f64+ (f64- (barrier-term-1 phi a b (f64+ (f64/ (f64- 0.0 lhs) sd) shift) sd)
+                           (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ (f64+ lhs lhk) sd) shift) sd)))
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ lhs sd) shift) sd)))
+               (barrier-term-1 phi a b (f64+ (f64/ lsk sd) shift) sd)))
+            ((and (not call) (not down) (not out))
+             (if above
+               (f64+ (f64- (barrier-term-1 phi a b (f64+ (f64/ lsk sd) shift) sd)
+                           (barrier-term-1 phi a b (f64+ (f64/ (f64- 0.0 lhs) sd) shift) sd))
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ lhs sd) shift) sd)))
+               (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ (f64+ lhs lhk) sd) shift) sd))))
+            ((and call down)
+             (if above
+               (f64- (barrier-term-1 phi a b (f64+ (f64/ lsk sd) shift) sd)
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ (f64+ lhs lhk) sd) shift) sd)))
+               (f64- (barrier-term-1 phi a b (f64+ (f64/ (f64- 0.0 lhs) sd) shift) sd)
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ lhs sd) shift) sd)))))
+            (call
+             (if above 0.0
+               (f64- (f64+ (f64- (barrier-term-1 phi a b (f64+ (f64/ lsk sd) shift) sd)
+                                 (barrier-term-1 phi a b (f64+ (f64/ (f64- 0.0 lhs) sd) shift) sd))
+                           (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ (f64+ lhs lhk) sd) shift) sd)))
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ lhs sd) shift) sd)))))
+            (down
+             (if above
+               (f64- (f64+ (f64- (barrier-term-1 phi a b (f64+ (f64/ lsk sd) shift) sd)
+                                 (barrier-term-1 phi a b (f64+ (f64/ (f64- 0.0 lhs) sd) shift) sd))
+                           (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ (f64+ lhs lhk) sd) shift) sd)))
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ lhs sd) shift) sd)))
+               0.0))
+            (t
+             (if above
+               (f64- (barrier-term-1 phi a b (f64+ (f64/ (f64- 0.0 lhs) sd) shift) sd)
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ lhs sd) shift) sd)))
+               (f64- (barrier-term-1 phi a b (f64+ (f64/ lsk sd) shift) sd)
+                     (f64* pe (barrier-term-w down a b lw1 lw2 w1 w2 (f64+ (f64/ (f64+ lhs lhk) sd) shift) sd))))))))))
+
+  ;; sigma -> 0 limit of a live barrier reusing precomputed (a, b, lhs).
+  (def- barrier-flat-ab ((call bool) (down bool) (out bool) (a f64) (b f64) (lhs f64) (tau f64) (r f64) (q f64)) -> f64
     (let* ((g (f64* (f64- r q) tau))
-           (lhs (log-ratio h s))
            (hit (if down (not (f64> g lhs)) (not (f64< g lhs))))
-           (a (f64* s (bs-exp (f64- 0.0 (f64* q tau)))))
-           (b (f64* k (bs-exp (f64- 0.0 (f64* r tau)))))
            (pay (let ((df (if call (f64- a b) (f64- b a)))) (fmax-v df 0.0))))
       (if (eq hit out) 0.0 pay)))
 
   ;; Continuously monitored single-barrier European price without rebate (Reiner-Rubinstein closed form).
   (def bs-barrier-price ((kind OptionKind) (bk BarrierKind) (s f64) (k f64) (h f64) (tau f64) (r f64) (q f64) (sigma f64)) -> (res/Result f64 str)
-    (let ((e (input-err s k tau r q sigma))
-          (call (eq kind 'call))
+    (let ((call (eq kind 'call))
           (down (or (eq bk 'down-out) (eq bk 'down-in)))
           (out (or (eq bk 'down-out) (eq bk 'up-out))))
       (cond
-        ((fx> (len e) 0) (res/Err e))
+        ((not (bs-inputs-valid-m s k tau r q sigma)) (res/Err (input-err s k tau r q sigma)))
         ((not (and (fin-v h) (f64> h 0.0))) (res/Err "bs-barrier-price: barrier must be finite and > 0"))
         ((not (f64> sigma 0.0)) (res/Err "bs-barrier-price: volatility must be > 0"))
         ((if down (not (f64> s h)) (not (f64< s h)))
          (if out (res/Ok 0.0) (finite-ok (bs-value-raw call s k tau r q sigma))))
         ((not (f64> tau 0.0)) (res/Ok (if out (intrinsic kind s k) 0.0)))
-        (t (let ((van (bs-value-raw call s k tau r q sigma))
-                 (v (if (f64< (f64* sigma sigma) 1e-290)
-                      (barrier-flat call down out s k h tau r q)
-                      (barrier-live call down out s k h tau r q sigma))))
-             (if (fin-v v) (let ((v0 (fmax-v v 0.0))) (finite-ok (fmin-v v0 van))) (res/Err "bs: non-finite result")))))))
+        (t
+         (let* ((tab (bs-tab))
+                (a (f64* s (bs-exp-inline-t tab (f64- 0.0 (f64* q tau)))))
+                (b (f64* k (bs-exp-inline-t tab (f64- 0.0 (f64* r tau)))))
+                (sd (f64* sigma (f64sqrt tau)))
+                (van (if (or (not (f64> sd 0.0)) (f64= a 0.0) (f64= b 0.0))
+                       (let ((d (if call (f64- a b) (f64- b a)))) (fmax-v d 0.0))
+                       (black call a b (log-ratio a b) sd)))
+                (lhs (log-ratio h s))
+                (s2 (f64* sigma sigma))
+                (v
+                  (if (f64< s2 1e-290)
+                    (barrier-flat-ab call down out a b lhs tau r q)
+                    (let* ((mu (f64/ (f64- (f64- r q) (f64* 0.5 s2)) s2))
+                           (flags (fxor (if call 1 0) (fxor (if down 2 0) (fxor (if out 4 0) (if (f64> k h) 8 0)))))
+                           (v1 (barrier-live-eval flags a b lhs (log-ratio s k) (log-ratio h k) sd mu)))
+                      (cond
+                        ((fin-v v1) v1)
+                        ((and (f64< (fabs-v (f64* (f64* 2.0 (f64+ mu 1.0)) lhs)) 1e9)
+                              (f64< (fabs-v (f64* (f64* 2.0 mu) lhs)) 1e9))
+                         v1)
+                        (t (barrier-flat-ab call down out a b lhs tau r q)))))))
+           (if (fin-v v) (let ((v0 (fmax-v v 0.0))) (finite-ok (fmin-v v0 van))) (res/Err "bs: non-finite result")))))))
 
   ;; Discrete geometric-average fixed-strike Asian price (Kemna-Vorst moments for n fixings at t_i = i T / n).
   (def bs-asian-geometric-price ((kind OptionKind) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64)) -> (res/Result f64 str)
