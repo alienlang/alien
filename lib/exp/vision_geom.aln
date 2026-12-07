@@ -184,20 +184,41 @@
              (r (fx+ l (i32-vec-ref (resampletable-counts tab) i))))
         (find-src-span tab (fx+ i 1) i1 (c/min-i64 s0 l) (c/max-i64 s1 r)))))
 
-  ;; Packs lanes [i, n) of a source column (lane i from byte si, advancing one row of sw bytes per lane) into a
-  ;; 4-lane-aligned f64-vec.
-  (def- rs-pack-col ((src u8-vec) (sw i64) (si i64) (i i64) (n i64) (col !f64-vec)) -> f64-vec
+  ;; Packs one source column with rolling row offset into a 4-lane-aligned f64-vec.
+  (def- rs-pack-col ((src u8-vec) (sw i64) (o i64) (i i64) (n i64) (col !f64-vec)) -> f64-vec
     (if (fx>= i n)
       col
-      (rs-pack-col src sw (fx+ si sw) (fx+ i 1) n (f64-vec-set col i (f64 (u8-vec-ref src si))))))
+      (rs-pack-col src sw (fx+ o sw) (fx+ i 1) n (f64-vec-set col i (f64 (u8-vec-ref src o))))))
 
-  ;; Packs source columns [sx0, sx1) over rows [sy0, sy1) into 4-lane-aligned column vectors of length mh4.
+  ;; Packs four adjacent source columns per pass so each row touches one cache line with no per-row multiply.
+  (def- rs-pack-4cols ((src u8-vec) (sw i64) (o i64) (i i64) (n i64)
+                       (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
+    (if (fx>= i n)
+      (vec c0 c1 c2 c3)
+      (let ((v0 (f64 (u8-vec-ref src o)))
+            (v1 (f64 (u8-vec-ref src (fx+ o 1))))
+            (v2 (f64 (u8-vec-ref src (fx+ o 2))))
+            (v3 (f64 (u8-vec-ref src (fx+ o 3)))))
+        (rs-pack-4cols src sw (fx+ o sw) (fx+ i 1) n
+                       (f64-vec-set c0 i v0) (f64-vec-set c1 i v1)
+                       (f64-vec-set c2 i v2) (f64-vec-set c3 i v3)))))
+
+  ;; Packs source columns [sx0, sx1) over rows [sy0, sy1) four columns at a time into 4-lane-aligned column vectors.
   (def- rs-pack-cols-span ((src u8-vec) (sw i64) (sx0 i64) (sx i64) (sx1 i64) (sy0 i64) (sy1 i64)
                            (mh4 i64) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= sx sx1)
-      dst
-      (let ((col (rs-pack-col src sw (fx+ (fx* sy0 sw) sx) 0 (fx- sy1 sy0) (f64-vec-make mh4 0.0))))
-        (rs-pack-cols-span src sw sx0 (fx+ sx 1) sx1 sy0 sy1 mh4 (vec-set dst (fx- sx sx0) col)))))
+    (cond
+      ((fx>= sx sx1) dst)
+      ((fx<= (fx+ sx 4) sx1)
+       (let* ((q (rs-pack-4cols src sw (fx+ (fx* sy0 sw) sx) 0 (fx- sy1 sy0)
+                                (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)
+                                (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)))
+              (k (fx- sx sx0))
+              ((d1 (!vec f64-vec)) (vec-set dst k (at q 0)))
+              ((d2 (!vec f64-vec)) (vec-set d1 (fx+ k 1) (at q 1)))
+              ((d3 (!vec f64-vec)) (vec-set d2 (fx+ k 2) (at q 2))))
+         (rs-pack-cols-span src sw sx0 (fx+ sx 4) sx1 sy0 sy1 mh4 (vec-set d3 (fx+ k 3) (at q 3)))))
+      (t (let ((col (rs-pack-col src sw (fx+ (fx* sy0 sw) sx) 0 (fx- sy1 sy0) (f64-vec-make mh4 0.0))))
+           (rs-pack-cols-span src sw sx0 (fx+ sx 1) sx1 sy0 sy1 mh4 (vec-set dst (fx- sx sx0) col))))))
 
   ;; Accumulates horizontal resampling taps for one output column using AVX2 f64-vec-axpy.
   (def- rs-hcol-taps ((cols (vec f64-vec)) (left-rel i64) (wt f64-vec) (base i64) (k i64) (cnt i64)
@@ -207,7 +228,7 @@
       (rs-hcol-taps cols left-rel wt base (fx+ k 1) cnt
         (f64-vec-axpy (f64-vec-ref wt (fx+ base k)) (vec-ref cols (fx+ left-rel k)) acc))))
 
-  ;; Runs 4-lane-aligned AVX2 horizontal resampling across output columns [x0, x0+cw) reading cols[left - sx0].
+  ;; Runs 4-lane-aligned AVX2 horizontal resampling across output columns [x0, x0+cw), seeding tap 0 via f64-vec-scale.
   (def- rs-hpass-cols-span ((cols (vec f64-vec)) (xtab ResampleTable) (sx0 i64) (mh4 i64) (x0 i64) (lx i64)
                             (cw i64) (dst (!vec f64-vec))) -> (vec f64-vec)
     (if (fx>= lx cw)
@@ -216,43 +237,52 @@
              (left (i32-vec-ref (resampletable-lefts xtab) x))
              (cnt (i32-vec-ref (resampletable-counts xtab) x))
              (base (fx* x (resampletable-max-taps xtab)))
-             (col (rs-hcol-taps cols (fx- left sx0) (resampletable-weights xtab) base 0 cnt (f64-vec-make mh4 0.0))))
+             (lrel (fx- left sx0))
+             (wt (resampletable-weights xtab))
+             (col (if (fx> cnt 0)
+                    (let (((a0 !f64-vec) (f64-vec-scale (vec-ref cols lrel) (f64-vec-ref wt base))))
+                      (rs-hcol-taps cols lrel wt base 1 cnt a0))
+                    (f64-vec-make mh4 0.0))))
         (rs-hpass-cols-span cols xtab sx0 mh4 x0 (fx+ lx 1) cw (vec-set dst lx col)))))
 
-  ;; Accumulates vertical resampling taps for one output row using AVX2 f64-vec-axpy.
+  ;; Accumulates vertical resampling taps for one output row using AVX2 f64-vec-axpy, returning affine !f64-vec for reuse.
   (def- rs-vrow-taps ((hrows (vec f64-vec)) (left-rel i64) (wt f64-vec) (base i64) (k i64) (cnt i64)
-                      (acc !f64-vec)) -> f64-vec
+                      (acc !f64-vec)) -> !f64-vec
     (if (fx>= k cnt)
       acc
       (rs-vrow-taps hrows left-rel wt base (fx+ k 1) cnt
         (f64-vec-axpy (f64-vec-ref wt (fx+ base k)) (vec-ref hrows (fx+ left-rel k)) acc))))
 
-  ;; Quantization of an f64 to u8 [0, 255] (NaN and x <= 0 to 0, x >= 255 to 255, else round half up), expanded
-  ;; inline so the per-pixel row loop makes no call.
-  (defmacro rs-fast-u8 (x)
-    `(let ((v# ,x)) (cond ((not (f64> v# 0.0)) 0) ((not (f64< v# 255.0)) 255) (t (f64->int (f64+ v# 0.5))))))
+  ;; Zeroes a reusable row accumulator in place (auto-vectorized 2-wide v2f64).
+  (def- rs-zero-row ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (rs-zero-row (f64-vec-set v i 0.0) (fx+ i 1) n)))
 
-  ;; Quantizes one resampled f64 row to u8 [0, 255] inside affine dst at droff.
-  (def- rs-quant-row ((row f64-vec) (dst !u8-vec) (droff i64) (x i64) (cw i64)) -> !u8-vec
+  ;; Quantization of an f64 to u8 [0, 255] with hoisted 0.0/255.0/0.5 constants in XMM registers.
+  (defmacro rs-fast-u8-c (x c0 c255 c05)
+    `(let ((v# ,x)) (cond ((not (f64> v# ,c0)) 0) ((not (f64< v# ,c255)) 255) (t (f64->int (f64+ v# ,c05))))))
+
+  ;; Quantizes one resampled f64 row to u8 [0, 255] inside affine dst at droff with hoisted constants and #505 BCE.
+  (def- rs-quant-row ((row &f64-vec) (dst !u8-vec) (droff i64) (x i64) (cw i64)
+                      (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
     (if (fx>= x cw)
       dst
-      (rs-quant-row row (u8-vec-set dst (fx+ droff x) (rs-fast-u8 (f64-vec-ref row x))) droff (fx+ x 1) cw)))
+      (rs-quant-row row (u8-vec-set dst (fx+ droff x) (rs-fast-u8-c (f64-vec-ref row x) c0 c255 c05))
+                    droff (fx+ x 1) cw c0 c255 c05)))
 
-  ;; Runs 4-lane-aligned AVX2 vertical resampling for output rows [y, yend) of width cw into the strip dst (row
-  ;; y at (y - ybase) dw + dx0).
+  ;; Runs 4-lane-aligned AVX2 vertical resampling for output rows [y, yend) directly into strip dst reusing one row buffer.
   (def- rs-vpass-loop ((hrows (vec f64-vec)) (ytab ResampleTable) (sy0 i64) (y i64) (yend i64) (ybase i64)
-                       (cw i64) (cw4 i64) (dw i64) (dx0 i64) (dst !u8-vec)) -> !u8-vec
+                       (cw i64) (cw4 i64) (dw i64) (dx0 i64) (acc !f64-vec) (dst !u8-vec)) -> !u8-vec
     (if (fx>= y yend)
       dst
       (let* ((left (i32-vec-ref (resampletable-lefts ytab) y))
              (cnt (i32-vec-ref (resampletable-counts ytab) y))
              (base (fx* y (resampletable-max-taps ytab)))
-             (row (rs-vrow-taps hrows (fx- left sy0) (resampletable-weights ytab) base 0 cnt (f64-vec-make cw4 0.0)))
-             ((d1 !u8-vec) (rs-quant-row row dst (fx+ (fx* (fx- y ybase) dw) dx0) 0 cw)))
-        (rs-vpass-loop hrows ytab sy0 (fx+ y 1) yend ybase cw cw4 dw dx0 d1))))
+             ((a0 !f64-vec) (rs-zero-row acc 0 cw4))
+             ((row !f64-vec) (rs-vrow-taps hrows (fx- left sy0) (resampletable-weights ytab) base 0 cnt a0))
+             ((d1 !u8-vec) (rs-quant-row row dst (fx+ (fx* (fx- y ybase) dw) dx0) 0 cw 0.0 255.0 0.5)))
+        (rs-vpass-loop hrows ytab sy0 (fx+ y 1) yend ybase cw cw4 dw dx0 row d1))))
 
-  ;; Computes one 2D resampled block [x0, x0+cw) x [y0, y1) using 4-lane-aligned Dual-AVX2 passes, writing its rows
-  ;; straight into the strip dst of row stride dw.
+  ;; Computes one 2D resampled block [x0, x0+cw) x [y0, y1) writing directly into strip dst (row stride dw).
   (def- resize-block ((src u8-vec) (sw i64) (x0 i64) (cw i64) (xtab ResampleTable) (ytab ResampleTable)
                       (sy0 i64) (sy1 i64) (y0 i64) (y1 i64) (dw i64) (dst !u8-vec)) -> !u8-vec
     (let* ((xsp (find-src-span xtab x0 (fx+ x0 cw) sw 0))
@@ -264,9 +294,9 @@
            (cols (rs-pack-cols-span src sw sx0 sx0 sx1 sy0 sy1 mh4 (vec-make (fx- sx1 sx0) (f64-vec-make 0 0.0))))
            (hcols (rs-hpass-cols-span cols xtab sx0 mh4 x0 0 cw (vec-make cw (f64-vec-make 0 0.0))))
            (hrows (c/trans-cols hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
-      (rs-vpass-loop hrows ytab sy0 y0 y1 y0 cw cw4 dw x0 dst)))
+      (rs-vpass-loop hrows ytab sy0 y0 y1 y0 cw cw4 dw x0 (f64-vec-make cw4 0.0) dst)))
 
-  ;; Column-block loop of resize-strip: output columns [x0, x0 + step) per block, written straight into dst.
+  ;; Column-block loop of resize-strip: output columns [x0, x0 + step) per block written straight into strip dst.
   (def- resize-strip-cols ((src u8-vec) (sw i64) (dw i64) (xtab ResampleTable) (ytab ResampleTable)
                            (sy0 i64) (sy1 i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= x0 dw)
@@ -275,15 +305,14 @@
         (resize-strip-cols src sw dw xtab ytab sy0 sy1 y0 y1 (fx+ x0 cw) step
           (resize-block src sw x0 cw xtab ytab sy0 sy1 y0 y1 dw dst)))))
 
-  ;; Computes one resampled strip [y0, y1) using 4-lane-aligned Dual-AVX2 passes over column blocks of about
-  ;; 65536 / mh4 output columns, so a block's column, H-pass and transposed buffers stay cache resident.
+  ;; Computes one resampled strip [y0, y1) using Dual-AVX2 passes over cache-resident column blocks.
   (def- resize-strip ((src u8-vec) (sw i64) (sh i64) (dw i64) (xtab ResampleTable) (ytab ResampleTable)
                       (y0 i64) (y1 i64)) -> u8-vec
     (let* ((ysp (find-src-span ytab y0 y1 sh 0))
            (sy0 (car ysp))
            (sy1 (cdr ysp))
            (mh4 (c/align4 (fx- sy1 sy0)))
-           (step (c/clamp-i64 (fx/ 65536 (c/max-i64 1 mh4)) 32 dw)))
+           (step (c/clamp-i64 (fx/ 131072 (c/max-i64 1 mh4)) 64 dw)))
       (resize-strip-cols src sw dw xtab ytab sy0 sy1 y0 y1 0 step (u8-vec-make (fx* (fx- y1 y0) dw) 0))))
 
   ;; Sequential L2-tiled loop for Dual-AVX2 separable resampling.
@@ -444,19 +473,44 @@
               (bot (f64+ v01 (f64* dx (f64- v11 v01)))))
          (c/safe-round-u8 (f64+ top (f64* dy (f64- bot top))))))))
 
+  ;; Fast interior bilinear sample for 0 <= sx < w-1 and 0 <= sy < h-1 (bit-exact with sample-bilinear); falls back on edges.
+  (def- sample-bilinear-fast ((src u8-vec) (w i64) (h i64) (maxx f64) (maxy f64)
+                              (sx f64) (sy f64) (border BorderMode)) -> i64
+    (if (and (f64< sx maxx) (not (f64< sx 0.0)) (f64< sy maxy) (not (f64< sy 0.0)))
+      (let* ((ix0 (f64->int sx)) (iy0 (f64->int sy))
+             (dx (f64- sx (f64 ix0))) (dy (f64- sy (f64 iy0)))
+             (o0 (fx+ (fx* iy0 w) ix0)) (o1 (fx+ o0 w))
+             (v00 (f64 (u8-vec-ref src o0))) (v10 (f64 (u8-vec-ref src (fx+ o0 1))))
+             (v01 (f64 (u8-vec-ref src o1))) (v11 (f64 (u8-vec-ref src (fx+ o1 1))))
+             (top (f64+ v00 (f64* dx (f64- v10 v00))))
+             (bot (f64+ v01 (f64* dx (f64- v11 v01)))))
+        (rs-fast-u8-c (f64+ top (f64* dy (f64- bot top))) 0.0 255.0 0.5))
+      (sample-bilinear src w h sx sy border)))
+
+  ;; Single-latch inner row loop for affine warp with hoisted row terms and #505 BCE on dst.
+  (def- warp-affine-row ((src u8-vec) (sw i64) (sh i64) (maxx f64) (maxy f64)
+                         (ia f64) (iby f64) (itx f64) (ic f64) (idy f64) (ity f64)
+                         (border BorderMode) (droff i64) (x i64) (ow i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= x ow)
+      dst
+      (let* ((fx (f64 x))
+             (sx (f64+ (f64+ (f64* ia fx) iby) itx))
+             (sy (f64+ (f64+ (f64* ic fx) idy) ity))
+             (v (sample-bilinear-fast src sw sh maxx maxy sx sy border)))
+        (warp-affine-row src sw sh maxx maxy ia iby itx ic idy ity border droff (fx+ x 1) ow
+                         (u8-vec-set dst (fx+ droff x) v)))))
+
   ;; Warps rows [y, yend) with inverse affine transform inv = [ia, ib, itx, ic, id, ity].
   (def- warp-affine-strip ((src u8-vec) (sw i64) (sh i64) (ow i64) (y i64) (yend i64) (ybase i64) (x i64)
                            (ia f64) (ib f64) (itx f64) (ic f64) (id f64) (ity f64)
                            (border BorderMode) (dst !u8-vec)) -> u8-vec
-    (cond
-      ((fx>= y yend) dst)
-      ((fx>= x ow) (warp-affine-strip src sw sh ow (fx+ y 1) yend ybase 0 ia ib itx ic id ity border dst))
-      (t (let* ((fx (f64 x)) (fy (f64 y))
-                (sx (f64+ (f64+ (f64* ia fx) (f64* ib fy)) itx))
-                (sy (f64+ (f64+ (f64* ic fx) (f64* id fy)) ity))
-                (v (sample-bilinear src sw sh sx sy border)))
-           (warp-affine-strip src sw sh ow y yend ybase (fx+ x 1) ia ib itx ic id ity border
-             (u8-vec-set dst (fx+ (fx* (fx- y ybase) ow) x) v))))))
+    (if (fx>= y yend)
+      dst
+      (let* ((fy (f64 y))
+             (maxx (f64 (fx- sw 1))) (maxy (f64 (fx- sh 1)))
+             ((d1 !u8-vec) (warp-affine-row src sw sh maxx maxy ia (f64* ib fy) itx ic (f64* id fy) ity
+                                            border (fx* (fx- y ybase) ow) x ow dst)))
+        (warp-affine-strip src sw sh ow (fx+ y 1) yend ybase 0 ia ib itx ic id ity border d1))))
 
   ;; Shared validated affine warp: inverts forward 2x3 matrix [a b tx c d ty], rejecting singular matrices.
   (def- warp-affine-impl ((g GrayImg) (m f64-vec) (ow i64) (oh i64) (border BorderMode)
@@ -509,23 +563,37 @@
   (def vision-warp-affine-par ((g GrayImg) (m f64-vec) (ow i64) (oh i64) (border BorderMode)) -> (res/Result GrayImg str)
     (warp-affine-impl g m ow oh border (c/vision-default-limits) t))
 
+  ;; Single-latch inner row loop for perspective homography warp with hoisted matrix terms and #505 BCE on dst.
+  (def- warp-persp-row ((src u8-vec) (sw i64) (sh i64) (maxx f64) (maxy f64)
+                        (h0 f64) (h1y f64) (h2 f64) (h3 f64) (h4y f64) (h5 f64) (h6 f64) (h7y f64) (h8 f64)
+                        (border BorderMode) (droff i64) (x i64) (ow i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= x ow)
+      dst
+      (let* ((fx (f64 x))
+             (dw (f64+ (f64+ (f64* h6 fx) h7y) h8))
+             (adw (if (f64< dw 0.0) (f64- 0.0 dw) dw))
+             (v (if (not (and (f64= (f64- dw dw) 0.0) (f64> adw 1.0e-12)))
+                  0
+                  (let ((sx (f64/ (f64+ (f64+ (f64* h0 fx) h1y) h2) dw))
+                        (sy (f64/ (f64+ (f64+ (f64* h3 fx) h4y) h5) dw)))
+                    (sample-bilinear-fast src sw sh maxx maxy sx sy border)))))
+        (warp-persp-row src sw sh maxx maxy h0 h1y h2 h3 h4y h5 h6 h7y h8 border droff (fx+ x 1) ow
+                        (u8-vec-set dst (fx+ droff x) v)))))
+
   ;; Warps rows [y, yend) with inverse 3x3 homography invh (9 elements).
   (def- warp-persp-strip ((src u8-vec) (sw i64) (sh i64) (ow i64) (y i64) (yend i64) (ybase i64) (x i64)
                           (ih f64-vec) (border BorderMode) (dst !u8-vec)) -> u8-vec
-    (cond
-      ((fx>= y yend) dst)
-      ((fx>= x ow) (warp-persp-strip src sw sh ow (fx+ y 1) yend ybase 0 ih border dst))
-      (t (let* ((fx (f64 x)) (fy (f64 y))
-                (dw (f64+ (f64+ (f64* (f64-vec-ref ih 6) fx) (f64* (f64-vec-ref ih 7) fy)) (f64-vec-ref ih 8)))
-                (v (if (or (not (c/f64-finite? dw)) (c/f64-le (c/f64-abs dw) 1.0e-12))
-                     0
-                     (let ((sx (f64/ (f64+ (f64+ (f64* (f64-vec-ref ih 0) fx) (f64* (f64-vec-ref ih 1) fy))
-                                           (f64-vec-ref ih 2)) dw))
-                           (sy (f64/ (f64+ (f64+ (f64* (f64-vec-ref ih 3) fx) (f64* (f64-vec-ref ih 4) fy))
-                                           (f64-vec-ref ih 5)) dw)))
-                       (sample-bilinear src sw sh sx sy border)))))
-           (warp-persp-strip src sw sh ow y yend ybase (fx+ x 1) ih border
-             (u8-vec-set dst (fx+ (fx* (fx- y ybase) ow) x) v))))))
+    (if (fx>= y yend)
+      dst
+      (let* ((fy (f64 y))
+             (maxx (f64 (fx- sw 1))) (maxy (f64 (fx- sh 1)))
+             ((d1 !u8-vec)
+              (warp-persp-row src sw sh maxx maxy
+                (f64-vec-ref ih 0) (f64* (f64-vec-ref ih 1) fy) (f64-vec-ref ih 2)
+                (f64-vec-ref ih 3) (f64* (f64-vec-ref ih 4) fy) (f64-vec-ref ih 5)
+                (f64-vec-ref ih 6) (f64* (f64-vec-ref ih 7) fy) (f64-vec-ref ih 8)
+                border (fx* (fx- y ybase) ow) x ow dst)))
+        (warp-persp-strip src sw sh ow (fx+ y 1) yend ybase 0 ih border d1))))
 
   ;; Analytically inverts a 3x3 row-major homography matrix using row-norm Hadamard scaling so well-conditioned
   ;; large translations, anisotropic diagonals and homogeneous rescalings never falsely trigger singularity.
@@ -970,6 +1038,16 @@
               (sum-all (hist-weighted-sum hist 0 0.0)))
          (res/Ok (otsu-scan hist (f64 px) sum-all 0 0.0 0.0 0 -1.0))))))
 
+  ;; Four-way unrolled branchless binary threshold (val > tc -> 255, else 0) with #505 BCE.
+  (def- thresh-loop4 ((src u8-vec) (tc i64) (i i64) (n4 i64) (n i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= i n4)
+      (thresh-loop src tc i n dst)
+      (let* (((d1 !u8-vec) (u8-vec-set dst i (fxand (fxshr (fx- tc (u8-vec-ref src i)) 60) 255)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ i 1) (fxand (fxshr (fx- tc (u8-vec-ref src (fx+ i 1))) 60) 255)))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ i 2) (fxand (fxshr (fx- tc (u8-vec-ref src (fx+ i 2))) 60) 255))))
+        (thresh-loop4 src tc (fx+ i 4) n4 n
+                      (u8-vec-set d3 (fx+ i 3) (fxand (fxshr (fx- tc (u8-vec-ref src (fx+ i 3))) 60) 255))))))
+
   ;; Applies binary threshold (val > tc -> 255, else 0) over src[i..n) without a data-dependent branch: tc is the
   ;; threshold clamped to [-1, 255], so tc - val is negative exactly when val > tc and its sign mask selects 255.
   (def- thresh-loop ((src u8-vec) (tc i64) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
@@ -983,4 +1061,5 @@
       ((res/Err e) (res/Err e))
       ((res/Ok px)
        (res/Ok (c/make-grayimg (c/grayimg-w g) (c/grayimg-h g)
-                               (thresh-loop (c/grayimg-data g) (c/clamp-i64 thresh -1 255) 0 px (u8-vec-make px 0))))))))
+                               (thresh-loop4 (c/grayimg-data g) (c/clamp-i64 thresh -1 255) 0
+                                             (fxand px (fx- 0 4)) px (u8-vec-make px 0))))))))

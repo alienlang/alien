@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 2 structs | 0 effectful]
+// [Alien pure view (js) | 74 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -68,9 +68,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
-
-// import exp.crypto_field25519
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import exp.crypto_scalar25519
 
@@ -468,33 +466,6 @@ function acr_tls_crypto__hmacSha384Impl(key, msg) {
   const k = ((al_len(key) > 128n) ? acr_tls_crypto__sha384Impl(key) : key);
   const kb = (k + acr_tls_crypto__zeroBytes(al_wrap((128n - al_len(k)))));
   return acr_tls_crypto__sha384Impl((acr_tls_crypto__xorConstBytes(kb, 92n, 127n, null) + acr_tls_crypto__sha384Impl((acr_tls_crypto__xorConstBytes(kb, 54n, 127n, null) + msg))));
-}
-
-/** Ed25519 identity point. */
-/** @returns {readonly Field[]} */
-function acr_tls_crypto__edIdentity() {
-  return [fpSmall(0n), fpSmall(1n), fpSmall(1n), fpSmall(0n)];
-}
-
-/** Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table. */
-/** @param {bigint[]} tbl @param {readonly Field[]} pt @param {bigint} base @returns {bigint[]} */
-function acr_tls_crypto__edTableStore(tbl, pt, base) {
-  const tbl_2 = edTableStoreField(tbl, nth(0n, pt), base);
-  const tbl_3 = edTableStoreField(tbl_2, nth(1n, pt), al_wrap((base + 5n)));
-  const tbl_4 = edTableStoreField(tbl_3, nth(2n, pt), al_wrap((base + 10n)));
-  return edTableStoreField(tbl_4, nth(3n, pt), al_wrap((base + 15n)));
-}
-
-/** Read [digit]P; secret digits use the full masked scan, public ones a direct index. */
-/** @param {bigint[]} tbl @param {bigint} digit @param {boolean} secret @returns {readonly Field[]} */
-function acr_tls_crypto__edTableEntry(tbl, digit, secret) {
-  const m = edTableMasks(digit, secret);
-  return [
-    edTableCoord(tbl, m, digit, 0n),
-    edTableCoord(tbl, m, digit, 5n),
-    edTableCoord(tbl, m, digit, 10n),
-    edTableCoord(tbl, m, digit, 15n)
-  ];
 }
 
 /** Expand Ed25519 secret: returns (cons scalar prefix). */

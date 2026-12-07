@@ -10,7 +10,8 @@
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
           sdh-check-md-hygiene sdh-check-md-hygiene-with sdh-check-json-lines
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-parse-extra-tokens
-          sdh-ci-contains sdh-has-local-home-leak-p sdh-has-local-users-leak-p)
+          sdh-ci-contains sdh-has-local-home-leak-p sdh-has-local-users-leak-p
+          sdh-step-bench-line)
   (import exp.str :as s)
   (import exp.sh :as sh)
   (import exp.fs_safe :as fs)
@@ -226,7 +227,8 @@
       nil
       (let ((b (byte line i)))
         (cond
-          ((and (fx= b 92) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 96))
+          ((and (fx= b 92) (fx< (fx+ i 1) n)
+                (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
            (sdh-line-prose-mdash-loop line (fx+ i 2) n))
           ((fx= b 96)
            (let* ((end-run (sdh-skip-byte-run line i n 96))
@@ -549,9 +551,8 @@
           (sdh-bench-name-loop name (fx+ i 1) n)
           nil))))
 
-  ;; Applies one parsed <!-- BENCH:<inner> --> marker to bench-open state, returning #(next-open errs-rev).
-  (def- sdh-step-bench-marker ((doc-rel str) (ln i64) (inner str) bench-open
-                               (errs-rev (list str))) -> (vec any)
+  ;; Classifies canonical inner BENCH marker text as #(kind name) with kind 'start, 'end, or 'bad.
+  (def- sdh-parse-bench-inner ((inner str)) -> (vec any)
     (let* ((exact-space (and (fx> (len inner) 1)
                              (fx= (byte inner (fx- (len inner) 1)) 32)
                              (not (fx= (byte inner 0) 32))))
@@ -559,71 +560,143 @@
       (cond
         ((and exact-space (s/ends-with body ":START")
               (sdh-bench-name-loop (sub body 0 (fx- (len body) 6)) 0 (fx- (len body) 6)))
-         (let ((name (sub body 0 (fx- (len body) 6))))
-           (if (null bench-open)
-             (vec (vec name ln) errs-rev)
-             (vec bench-open
-                  (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
-                             ": nested BENCH:START '" name "' inside unclosed '"
-                             (at bench-open 0) "' (line " (str (at bench-open 1)) ")")
-                        errs-rev)))))
+         (vec 'start (sub body 0 (fx- (len body) 6))))
         ((and exact-space (s/ends-with body ":END")
               (sdh-bench-name-loop (sub body 0 (fx- (len body) 4)) 0 (fx- (len body) 4)))
-         (let ((name (sub body 0 (fx- (len body) 4))))
-           (cond
-             ((null bench-open)
-              (vec nil
-                   (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
-                              ": unmatched BENCH:END '" name "' without preceding START")
-                         errs-rev)))
-             ((not (equal (at bench-open 0) name))
-              (vec nil
-                   (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
-                              ": mismatched BENCH:END '" name "' (expected '"
-                              (at bench-open 0) "' from line " (str (at bench-open 1)) ")")
-                         errs-rev)))
-             (t (vec nil errs-rev)))))
+         (vec 'end (sub body 0 (fx- (len body) 4))))
+        (t (vec 'bad "")))))
+
+  ;; Matches an HTML comment prefix "<!--" + optional spaces/tabs + case-insensitive "bench:", returning end offset or -1.
+  (def- sdh-bench-prefix-end ((line str) (i i64) (n i64)) -> i64
+    (if (and (fx<= (fx+ i 10) n) (string-eq-at line i "<!--"))
+      (let ((p (sdh-skip-htab line (fx+ i 4) n)))
+        (if (and (fx<= (fx+ p 6) n) (sdh-ci-match-at line p "bench:" 0 6))
+          (fx+ p 6)
+          -1))
+      -1))
+
+  ;; Applies one parsed <!-- BENCH:<inner> --> marker to bench-open and bench-seen, returning #(next-open next-seen errs-rev).
+  (def- sdh-step-bench-marker ((doc-rel str) (ln i64) (inner str) bench-open (bench-seen (map str i64))
+                               (errs-rev (list str))) -> (vec any)
+    (let* ((parsed (sdh-parse-bench-inner inner))
+           (kind (at parsed 0))
+           (name (at parsed 1)))
+      (cond
+        ((eq kind 'start)
+         (cond
+           ((not (null bench-open))
+            (vec bench-open bench-seen
+                 (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
+                            ": nested BENCH:START '" name "' inside unclosed '"
+                            (at bench-open 0) "' (line " (str (at bench-open 1)) ")")
+                       errs-rev)))
+           ((has bench-seen name)
+            (vec (vec name ln) bench-seen
+                 (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
+                            ": duplicate BENCH block '" name "' (first seen at line "
+                            (str (get bench-seen name)) ")")
+                       errs-rev)))
+           (t (vec (vec name ln) (put bench-seen name ln) errs-rev))))
+        ((eq kind 'end)
+         (cond
+           ((null bench-open)
+            (vec nil bench-seen
+                 (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
+                            ": unmatched BENCH:END '" name "' without preceding START")
+                       errs-rev)))
+           ((not (equal (at bench-open 0) name))
+            (vec nil bench-seen
+                 (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
+                            ": mismatched BENCH:END '" name "' (expected '"
+                            (at bench-open 0) "' from line " (str (at bench-open 1)) ")")
+                       errs-rev)))
+           (t (vec nil bench-seen errs-rev))))
         (t
-         (vec bench-open
+         (vec bench-open bench-seen
               (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
                          ": malformed BENCH marker '" (s/trim inner) "' (expected NAME:START or NAME:END)")
                     errs-rev))))))
 
-  ;; Scans line[i..n) outside inline code spans for <!-- BENCH:... --> markers, returning #(next-open errs-rev).
+  ;; Scans line[i..n) outside inline code spans for BENCH comment markers, returning #(next-open next-seen errs-rev).
   (def- sdh-check-bench-markers-loop ((doc-rel str) (ln i64) (line str) (i i64) (n i64)
-                                      bench-open (errs-rev (list str))) -> (vec any)
+                                      bench-open (bench-seen (map str i64)) (errs-rev (list str))) -> (vec any)
     (if (fx>= i n)
-      (vec bench-open errs-rev)
+      (vec bench-open bench-seen errs-rev)
       (let ((b (byte line i)))
         (cond
-          ((and (fx= b 92) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 96))
-           (sdh-check-bench-markers-loop doc-rel ln line (fx+ i 2) n bench-open errs-rev))
+          ((and (fx= b 92) (fx< (fx+ i 1) n)
+                (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
+           (sdh-check-bench-markers-loop doc-rel ln line (fx+ i 2) n bench-open bench-seen errs-rev))
           ((fx= b 96)
            (let* ((end-run (sdh-skip-byte-run line i n 96))
                   (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
              (sdh-check-bench-markers-loop doc-rel ln line
-               (if (fx>= close-bt 0) close-bt end-run) n bench-open errs-rev)))
+               (if (fx>= close-bt 0) close-bt end-run) n bench-open bench-seen errs-rev)))
+          ((fx= b 60)
+           (let ((after (sdh-bench-prefix-end line i n)))
+             (if (fx< after 0)
+               (sdh-check-bench-markers-loop doc-rel ln line (fx+ i 1) n bench-open bench-seen errs-rev)
+               (let ((close (string-find line "-->" after)))
+                 (cond
+                   ((fx< close 0)
+                    (vec bench-open bench-seen
+                         (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
+                                    ": malformed BENCH marker (missing closing '-->')")
+                               errs-rev)))
+                   ((not (and (fx= after (fx+ i 11)) (string-eq-at line i "<!-- BENCH:")))
+                    (sdh-check-bench-markers-loop doc-rel ln line (fx+ close 3) n bench-open bench-seen
+                      (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
+                                 ": malformed BENCH marker '" (s/trim (sub line (fx+ i 4) close))
+                                 "' (expected '<!-- BENCH:NAME:START -->' or '<!-- BENCH:NAME:END -->')")
+                            errs-rev)))
+                   (t
+                    (let ((st (sdh-step-bench-marker doc-rel ln (sub line after close) bench-open bench-seen errs-rev)))
+                      (sdh-check-bench-markers-loop doc-rel ln line (fx+ close 3) n
+                        (at st 0) (at st 1) (at st 2)))))))))
+          (t (sdh-check-bench-markers-loop doc-rel ln line (fx+ i 1) n bench-open bench-seen errs-rev))))))
+
+  ;; Checks one non-fence line for BENCH markers when "<!--" and case-insensitive "bench:" are present.
+  (def- sdh-check-bench-markers ((doc-rel str) (ln i64) (line str) bench-open (bench-seen (map str i64))
+                                 (errs-rev (list str))) -> (vec any)
+    (if (or (fx< (bytes-find-byte line 0 60) 0)
+            (fx< (string-find line "<!--" 0) 0)
+            (not (sdh-ci-contains line "bench:")))
+      (vec bench-open bench-seen errs-rev)
+      (sdh-check-bench-markers-loop doc-rel ln line 0 (len line) bench-open bench-seen errs-rev)))
+
+  ;; Tracks live BENCH block transitions across line[i..n) outside inline code spans, returning #(line-in-bench next-in-bench).
+  (def- sdh-step-bench-line-loop ((line str) (i i64) (n i64) (cur bool) (touched bool)) -> (vec bool)
+    (if (fx>= i n)
+      (vec (or cur touched) cur)
+      (let ((b (byte line i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n)
+                (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
+           (sdh-step-bench-line-loop line (fx+ i 2) n cur touched))
+          ((fx= b 96)
+           (let* ((end-run (sdh-skip-byte-run line i n 96))
+                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+             (sdh-step-bench-line-loop line (if (fx>= close-bt 0) close-bt end-run) n cur touched)))
           ((and (fx= b 60) (fx<= (fx+ i 11) n) (string-eq-at line i "<!-- BENCH:"))
            (let ((close (string-find line "-->" (fx+ i 11))))
              (if (fx< close 0)
-               (vec bench-open
-                    (cons (cat "[BENCH-MARKER] " doc-rel ":" (str ln)
-                               ": malformed BENCH marker (missing closing '-->')")
-                          errs-rev))
-               (let ((st (sdh-step-bench-marker doc-rel ln (sub line (fx+ i 11) close) bench-open errs-rev)))
-                 (sdh-check-bench-markers-loop doc-rel ln line (fx+ close 3) n (at st 0) (at st 1))))))
-          (t (sdh-check-bench-markers-loop doc-rel ln line (fx+ i 1) n bench-open errs-rev))))))
+               (vec (or cur touched) cur)
+               (let ((kind (at (sdh-parse-bench-inner (sub line (fx+ i 11) close)) 0)))
+                 (cond
+                   ((eq kind 'start) (sdh-step-bench-line-loop line (fx+ close 3) n t t))
+                   ((eq kind 'end) (sdh-step-bench-line-loop line (fx+ close 3) n nil t))
+                   (t (sdh-step-bench-line-loop line (fx+ close 3) n cur touched)))))))
+          (t (sdh-step-bench-line-loop line (fx+ i 1) n cur touched))))))
 
-  ;; Checks one non-fence line for BENCH markers when "<!-- BENCH:" is present, returning #(next-open errs-rev).
-  (def- sdh-check-bench-markers ((doc-rel str) (ln i64) (line str) bench-open
-                                 (errs-rev (list str))) -> (vec any)
-    (if (fx< (string-find line "<!-- BENCH:" 0) 0)
-      (vec bench-open errs-rev)
-      (sdh-check-bench-markers-loop doc-rel ln line 0 (len line) bench-open errs-rev)))
+  ;; Computes #(line-in-bench next-in-bench) for one non-fence line, ignoring inline code mentions of BENCH markers.
+  (def sdh-step-bench-line ((line str) (in-bench bool)) -> (vec bool)
+    (if (or (fx< (bytes-find-byte line 0 60) 0) (fx< (string-find line "<!-- BENCH:" 0) 0))
+      (vec in-bench in-bench)
+      (sdh-step-bench-line-loop line 0 (len line) in-bench in-bench)))
 
   ;; Runs prose em-dash, README table, BENCH marker pairing, OSS IP, and pre-migration path guards over one Markdown file's lines.
   (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state bench-open
-                                 (ip-toks (list str)) (errs-rev (list str))) -> (list str)
+                                 (bench-seen (map str i64)) (ip-toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
       (let ((ef (if (null bench-open)
                   errs-rev
@@ -645,18 +718,19 @@
                          e1)
                    e1))
              (bm (if (not in-fence)
-                   (sdh-check-bench-markers doc-rel ln line bench-open e2)
-                   (vec bench-open e2)))
+                   (sdh-check-bench-markers doc-rel ln line bench-open bench-seen e2)
+                   (vec bench-open bench-seen e2)))
              (next-bench (at bm 0))
-             (e3 (sdh-check-ip-line doc-rel ln line ip-toks (at bm 1)))
+             (next-seen (at bm 1))
+             (e3 (sdh-check-ip-line doc-rel ln line ip-toks (at bm 2)))
              (e4 (if (or (not in-fence) in-shell)
                    (sdh-check-stale-paths doc-rel ln line e3)
                    e3)))
-        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-bench ip-toks e4))))
+        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-bench next-seen ip-toks e4))))
 
   ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
   (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
-    (sdh-check-md-lines-loop doc-rel lines 1 nil nil (append (sdh-md-ip-tokens) extra-toks) nil))
+    (sdh-check-md-lines-loop doc-rel lines 1 nil nil (map) (append (sdh-md-ip-tokens) extra-toks) nil))
 
   ;; Pure entry point auditing one Markdown document for prose em dashes, generic internal tokens, and stale paths.
   (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)

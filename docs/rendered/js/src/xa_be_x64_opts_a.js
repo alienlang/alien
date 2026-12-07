@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 155 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6450,5 +6450,103 @@ function xaBeX64PpDeadAtTgtP(r, lbl, ltM) {
       () => xaBeX64PpOverwritesSoonP(r, (ltM.get(lbl) ?? null), ltM, 36n)
     )
   );
+}
+
+/**
+ * Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`
+ * whose label carries prefix `pfx` (`"xbx_dfk_"` or `"xbx_vb16_"`), returning the existing label or nil.
+ */
+// local
+function xaBeX64FindFpPoolLbl(xs, lo, hi, pfx, lim) {
+  if (((xs === null) || (lim <= 0n))) {
+    return null;
+  } else {
+    const d0 = head(xs);
+    const r1 = tail(xs);
+    if ((pairp(d0) &&
+      al_eq(head(d0), 46n) &&
+      al_equal(head(tail(d0)), hi) &&
+      pairp(r1) &&
+      pairp(head(r1)) &&
+      al_eq(head(head(r1)), 46n) &&
+      al_equal(head(tail(head(r1))), lo))) {
+      const r2 = tail(r1);
+      if ((pairp(r2) &&
+        pairp(head(r2)) &&
+        al_eq(head(head(r2)), 0n) &&
+        stringp(head(tail(head(r2)))) &&
+        al_truthy((() => {
+          const p = stringFind(head(tail(head(r2))), pfx, 0n);
+          return (numberp(p) && al_bool((p >= 0n)));
+        })()) &&
+        pairp(tail(r2)) &&
+        al_equal(head(tail(r2)), [50n]))) {
+        return head(tail(head(r2)));
+      } else {
+        return xaBeX64FindFpPoolLbl(r1, lo, hi, pfx, al_wrap((lim - 1n)));
+      }
+    } else {
+      return xaBeX64FindFpPoolLbl(r1, lo, hi, pfx, al_wrap((lim - 1n)));
+    }
+  }
+}
+
+/**
+ * Load a deduplicated 16-byte static data constant `(lo, hi)` into `xreg` via RIP-relative `movdqu` (op 180),
+ * reusing any matching `pfx` pool slot already emitted in `cmod`.
+ */
+function xaBeX64EmitPoolV16Load(lo, hi, pfx, xreg, st) {
+  const hit = xaBeX64FindFpPoolLbl(xaCmodXcmdata(nth(2n, st)), lo, hi, pfx, 512n);
+  if ((!(hit === null))) {
+    return xaBeX64Emit([180n, xreg, hit], st);
+  } else {
+    const lp = xaBeX64NewDataLbl(pfx, st);
+    const lbl = head(lp);
+    const st1 = tail(lp);
+    const cm1 = (() => {
+      const __th_1 = nth(2n, st1);
+      const __th_2 = xaCmodEmitData([50n], __th_1);
+      const __th_3 = xaCmodEmitData([0n, lbl], __th_2);
+      const __th_4 = xaCmodEmitData([46n, lo], __th_3);
+      return xaCmodEmitData([46n, hi], __th_4);
+    })();
+    return xaBeX64Emit([180n, xreg, lbl], [nth(0n, st1), nth(1n, st1), cm1]);
+  }
+}
+
+/** Materialize 64-bit IEEE-754 bits into `xreg`: `pxor` for +0.0 (never -0.0), else deduplicated RIP-relative `movdqu`. */
+function xaBeX64EmitF64BitsXmm(bits, xreg, st) {
+  if (al_equal(bits, 0n)) {
+    return xaBeX64Emit([168n, xreg, xreg], st);
+  } else {
+    return xaBeX64EmitPoolV16Load(bits, 0n, "xbx_dfk_", xreg, st);
+  }
+}
+
+/**
+ * Load an AIR operand into `xreg`, pooling `imm-f` constants via `xa-be-x64-emit-f64-bits-xmm` and narrowing to f32
+ * via `cvtsd2ss` when `ety` is `"f32"` (skipping `cvtsd2ss` for +0.0).
+ */
+function xaBeX64LoadOpXmmPooled(op, ety, xreg, locMap, vmap, fr, dataMap, st) {
+  if (al_eq(xaAirVOpTag(op), sym("imm-f"))) {
+    const bits = xaBeA64ImmFBits(xaAirVOpArg1(op));
+    if (al_equal(bits, 0n)) {
+      return xaBeX64Emit([168n, xreg, xreg], st);
+    } else {
+      const st1 = xaBeX64EmitPoolV16Load(bits, 0n, "xbx_dfk_", xreg, st);
+      if (al_equal(ety, "f32")) {
+        return xaBeX64Emit([117n, xreg, xreg], st1);
+      } else {
+        return st1;
+      }
+    }
+  } else {
+    const st1 = xaBeX64LoadOpXmm(op, xreg, locMap, vmap, fr, dataMap, st);
+    if ((al_equal(ety, "f32") && (!(al_eq(xaAirVOpTag(op), sym("var")))))) {
+      return xaBeX64Emit([117n, xreg, xreg], st1);
+    } else {
+      return st1;
+    }
+  }
 }
 

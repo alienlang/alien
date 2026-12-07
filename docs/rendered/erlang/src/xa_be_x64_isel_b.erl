@@ -156,13 +156,9 @@ xa_be_x64_emit_clz_clean(DstXloc, OpA, LocMap, Vmap, Fr, DataMap, St) ->
         end
     end.
 
-%% Load an operand into an XMM register, narrowing f64 immediates to f32 via cvtsd2ss when ety is "f32".
+%% Load an operand into an XMM register, pooling `imm-f` constants and narrowing to f32 via cvtsd2ss when ety is "f32".
 xa_be_x64_load_op_xmm_typed(Op, Ety, Xreg, LocMap, Vmap, Fr, DataMap, St) ->
-    St1 = xa_be_x64_load_op_xmm(Op, Xreg, LocMap, Vmap, Fr, DataMap, St),
-    case ((Ety =:= "f32") andalso (not (xa_air_v_op_tag(Op) =:= var))) of
-        true -> xa_be_x64_emit([117, Xreg, Xreg], St1);
-        false -> St1
-    end.
+    xa_be_x64_load_op_xmm_pooled(Op, Ety, Xreg, LocMap, Vmap, Fr, DataMap, St).
 
 %% Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
 %% (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
@@ -1180,21 +1176,11 @@ xa_be_x64_const_bcast_rep64(Ety, Imm) ->
         end
     end.
 
-%% Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+%% Emit a deduplicated 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
 %% avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
 % local
 xa_be_x64_emit_const_v16_load(Rep64, Tx, St) ->
-    Lp = xa_be_x64_new_data_lbl("xbx_vb16_", St),
-    Lbl = al_car(Lp),
-    St1 = al_cdr(Lp),
-    Cm1 = begin
-        _Th1 = al_nth(2, St1),
-        _Th2 = xa_cmod_emit_data([50], _Th1),
-        _Th3 = xa_cmod_emit_data([0, Lbl], _Th2),
-        _Th4 = xa_cmod_emit_data([46, Rep64], _Th3),
-        xa_cmod_emit_data([46, Rep64], _Th4)
-    end,
-    xa_be_x64_emit([180, Tx, Lbl], [al_nth(0, St1), al_nth(1, St1), Cm1]).
+    xa_be_x64_emit_pool_v16_load(Rep64, Rep64, "xbx_vb16_", Tx, St).
 
 %% Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 xa_be_x64_emit_v_broadcast(D0Xloc, D0Ty, SrcOp, LocMap, Vmap, Fr, DataMap, St) ->
@@ -4132,19 +4118,22 @@ xa_be_x64_lower_inst_op_lb(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
         end,
         Dty = al_str(D0Ty),
         case ((Dty =:= "f64") andalso
-            (xa_air_v_op_tag(SrcOp) =:= 'imm-i') andalso
-            (xa_air_v_op_arg1(SrcOp) =:= 0) andalso
-            (xa_be_x64_op_xmm_id(D0Xloc) >= 0)) of
-            true -> Dx = xa_be_x64_op_xmm_id(D0Xloc),
-            xa_be_x64_emit([168, Dx, Dx], St);
+            (xa_be_x64_op_xmm_id(D0Xloc) >= 0) andalso
+            ((xa_air_v_op_tag(SrcOp) =:= 'imm-i') orelse (xa_air_v_op_tag(SrcOp) =:= 'imm-f'))) of
+            true -> A1 = xa_air_v_op_arg1(SrcOp),
+            Bits = case (xa_air_v_op_tag(SrcOp) =:= 'imm-f') of
+                true -> xa_be_a64_imm_f_bits(A1);
+                false -> A1
+            end,
+            xa_be_x64_emit_f64_bits_xmm(Bits, xa_be_x64_op_xmm_id(D0Xloc), St);
             false -> case ((Dty =:= "f32") andalso (xa_air_v_op_tag(SrcOp) =:= 'imm-f')) of
-                true -> Dx_1 = xa_be_x64_op_xmm_id(D0Xloc),
-                Tx = case (Dx_1 >= 0) of
-                    true -> Dx_1;
+                true -> Dx = xa_be_x64_op_xmm_id(D0Xloc),
+                Tx = case (Dx >= 0) of
+                    true -> Dx;
                     false -> xa_be_x64_pick_xmm_temp(nil)
                 end,
                 Tmp0 = xa_be_x64_fr_tmp0(Fr),
-                S0 = case (Dx_1 < 0) of
+                S0 = case (Dx < 0) of
                     true -> xa_be_x64_emit_xmm_tmp_save(Fr, 5, Tmp0, Tx, St);
                     false -> St
                 end,
@@ -4153,7 +4142,7 @@ xa_be_x64_lower_inst_op_lb(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                     _Th2 = xa_be_x64_load_op_xmm_typed(SrcOp, "f32", Tx, LocMap, Vmap, Fr, DataMap, _Th1),
                     xa_be_x64_store_xmm(D0Xloc, Tx, Fr, _Th2)
                 end,
-                case (Dx_1 < 0) of
+                case (Dx < 0) of
                     true -> xa_be_x64_emit_xmm_tmp_rest(Fr, Tx, 5, Tmp0, S1);
                     false -> S1
                 end;

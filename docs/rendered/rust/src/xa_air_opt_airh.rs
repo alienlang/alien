@@ -374,7 +374,9 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_ffi_write_leb128") ||
         (rtn == "rt_ffi_write_zigzag") ||
         (rtn == "rt_ffi_write_zigzag_from") ||
-        (rtn == "rt_ffi_write_zigzag_array")) {
+        (rtn == "rt_ffi_write_zigzag_array") ||
+        (rtn == "rt_ffi_write_bytes") ||
+        (rtn == "rt_ffi_write_i64_dec")) {
         "fix"
     } else if ((rtn == "rt_ffi_write_i64") ||
         (rtn == "rt_ffi_write_i32") ||
@@ -2269,7 +2271,13 @@ pub fn xa_air_opt_h_inline_leaf_rt_p(rt_name: Val) -> Val {
                                                                                                 (rt_name == "rt_ffi_write_leb128") ||
                                                                                                 (
                                                                                                     (rt_name == "rt_ffi_write_zigzag") ||
-                                                                                                    ((rt_name == "rt_ffi_write_zigzag_from") || (rt_name == "rt_ffi_write_zigzag_array"))
+                                                                                                    (
+                                                                                                        (rt_name == "rt_ffi_write_zigzag_from") ||
+                                                                                                        (
+                                                                                                            (rt_name == "rt_ffi_write_zigzag_array") ||
+                                                                                                            ((rt_name == "rt_ffi_write_bytes") || (rt_name == "rt_ffi_write_i64_dec"))
+                                                                                                        )
+                                                                                                    )
                                                                                                 )
                                                                                             )
                                                                                         )

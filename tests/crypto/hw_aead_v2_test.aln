@@ -3,6 +3,7 @@
 ;;;   build/alien --strict-types --lib-dir lib -O2 [--target aarch64-linux] \
 ;;;     --file tests/crypto/hw_aead_v2_test.aln --bin /tmp/hw_aead_v2
 ;;;   [ALIEN_NO_HW_AEAD=1] [qemu-aarch64] /tmp/hw_aead_v2 [--gc-size 65536] --call main
+;;;   build/alien-run tests/crypto/hw_aead_v2_test.aln    # same as --call main (exit 0 on PASS)
 ;;;   /tmp/hw_aead_v2 --call digests      # one `n sha256(seal256) sha256(seal128)` line per full-sweep length
 ;;;
 ;;; main checks FIPS 197 / SP 800-38A AES-128 ECB blocks, NIST SP 800-38D AES-128 test cases 1-4 and AES-256 test
@@ -313,3 +314,19 @@
     (if (null fails)
       (cat "HW_AEAD_V2 PASS checks=" (str (tally-n tl)))
       (error (cat "HW_AEAD_V2 FAIL " (str (len fails)) "/" (str (tally-n tl)) (join-lines fails ""))))))
+
+;; Entry name following `--call` in argv, or "main" (an exported xa-cli-main owns argv, so dispatch here).
+(def- call-target ((a (list str))) -> str
+  (cond
+    ((or (null a) (null (cdr a))) "main")
+    ((equal (car a) "--call") (car (cdr a)))
+    (t (call-target (cdr a)))))
+
+;; alien-run and binary entry: `--call digests|digests-quick` prints digest lines; otherwise run main, print its
+;; PASS marker and exit 0 (a failing check raises, exiting non-zero).
+(def xa-cli-main () -> i64 (!io !try)
+  (let ((fn (call-target (sys-argv))))
+    (cond
+      ((equal fn "digests") (digests))
+      ((equal fn "digests-quick") (digests-quick))
+      (t (progn (print (main)) 0)))))

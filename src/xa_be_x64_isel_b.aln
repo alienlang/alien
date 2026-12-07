@@ -137,12 +137,9 @@
          (xa-be-x64-emit (list 0 ldn))
          (xa-be-x64-store-gpr dst-xloc r-d))))))
 
-;; Load an operand into an XMM register, narrowing f64 immediates to f32 via cvtsd2ss when ety is "f32".
+;; Load an operand into an XMM register, pooling `imm-f` constants and narrowing to f32 via cvtsd2ss when ety is "f32".
 (def xa-be-x64-load-op-xmm-typed (op ety xreg loc-map vmap fr data-map st)
-  (let ((st1 (xa-be-x64-load-op-xmm op xreg loc-map vmap fr data-map st)))
-    (if (and (equal ety "f32") (not (eq (xa-air-v-op-tag op) 'var)))
-      (xa-be-x64-emit (list 117 xreg xreg) st1)
-      st1)))
+  (xa-be-x64-load-op-xmm-pooled op ety xreg loc-map vmap fr data-map st))
 
 ;; Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
 ;; (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
@@ -731,18 +728,10 @@
        (if (= c 0) 0 (xa-be-x64-u64-to-i64 c))))
     (t nil)))
 
-;; Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+;; Emit a deduplicated 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
 ;; avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
 (def- xa-be-x64-emit-const-v16-load (rep64 tx st)
-  (let* ((lp (xa-be-x64-new-data-lbl "xbx_vb16_" st))
-         (lbl (car lp))
-         (st1 (cdr lp))
-         (cm1 (->> (nth 2 st1)
-                (xa-cmod-emit-data (list 50))
-                (xa-cmod-emit-data (list 0 lbl))
-                (xa-cmod-emit-data (list 46 rep64))
-                (xa-cmod-emit-data (list 46 rep64)))))
-    (xa-be-x64-emit (list 180 tx lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
+  (xa-be-x64-emit-pool-v16-load rep64 rep64 "xbx_vb16_" tx st))
 
 ;; Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 (def xa-be-x64-emit-v-broadcast (d0-xloc d0-ty src-op loc-map vmap fr data-map st)
@@ -2209,10 +2198,12 @@
             (src-op (if has-ty (nth 1 args) (car args)))
             (dty (str d0-ty)))
        (cond
-         ((and (equal dty "f64") (eq (xa-air-v-op-tag src-op) 'imm-i) (equal (xa-air-v-op-arg1 src-op) 0)
-               (fx>= (xa-be-x64-op-xmm-id d0-xloc) 0))
-          ;; +0.0 (all bits clear; never -0.0, whose sign bit is set) is the dependency-breaking pxor idiom.
-          (let ((dx (xa-be-x64-op-xmm-id d0-xloc))) (xa-be-x64-emit (list 168 dx dx) st)))
+         ((and (equal dty "f64") (fx>= (xa-be-x64-op-xmm-id d0-xloc) 0)
+               (or (eq (xa-air-v-op-tag src-op) 'imm-i) (eq (xa-air-v-op-tag src-op) 'imm-f)))
+          ;; +0.0 uses dependency-breaking pxor; non-zero f64 constants share deduplicated RIP-relative pool entries.
+          (let* ((a1 (xa-air-v-op-arg1 src-op))
+                 (bits (if (eq (xa-air-v-op-tag src-op) 'imm-f) (xa-be-a64-imm-f-bits a1) a1)))
+            (xa-be-x64-emit-f64-bits-xmm bits (xa-be-x64-op-xmm-id d0-xloc) st)))
          ((and (equal dty "f32") (eq (xa-air-v-op-tag src-op) 'imm-f))
           (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
                  (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))

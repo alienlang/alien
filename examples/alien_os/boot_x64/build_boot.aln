@@ -14,16 +14,26 @@
     (if (= (at r 0) 0) t
       (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
 
+;; Remove a stale artifact if present before regeneration so reused work dirs cannot mask missing dumps.
+(def- rm-if-exists ((path str)) -> bool (!fs-ro !fs)
+  (if (sh/exists-p path) (= (sys-unlink path) 0) t))
+
 ;; Constructs the emitter from checked-in compiler and S1 sources, not a duplicate kernel.
 (def- build-emitter ((work str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((src (cat work "/emitter.aln"))
          (exe (cat work "/emitter"))
          (elf (cat work "/kernel-leaves.elf"))
          (asm (cat work "/kernel-leaves.S"))
-         (args (str (list elf asm (cat work "/user-leaves.elf") (cat work "/user-leaves.S"))))
+         (mkx (cat work "/kernel-leaves-x64.mir"))
+         (mka (cat work "/kernel-leaves-a64.mir"))
+         (mux (cat work "/user-leaves-x64.mir"))
+         (mua (cat work "/user-leaves-a64.mir"))
+         (args (str (list elf asm mkx mka (cat work "/user-leaves.elf") (cat work "/user-leaves.S") mux mua)))
+         (_ (and (rm-if-exists mkx) (rm-if-exists mka) (rm-if-exists mux) (rm-if-exists mua)))
          (_ (write-file src
               (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                 (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                                  (read-file (cat (boot-src) "kernel_emit.aln")) "\n")))))
     (and (boot-command (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                              "--aln-file-arg" src "--out-elf" exe))

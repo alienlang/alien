@@ -24,6 +24,7 @@ typedef struct {
     size_t xsave_size;
     unsigned long xsave_get;
     uint8_t clean_xmm0;
+    uint8_t tsc_direct;
     uint64_t tsc;
     unsigned tsc_khz;
     WarmMsrs msrs;
@@ -105,10 +106,38 @@ static int warm_read_tsc(int fd, uint64_t *tsc) {
     return 0;
 }
 
+static inline uint64_t warm_host_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static int warm_host_has_invariant_tsc(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000000u));
+    if (eax < 0x80000007u) return 0;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000007u));
+    return (edx & (UINT32_C(1) << 8)) != 0u;
+}
+
+static int warm_tsc_matches_host(int fd, uint64_t offset, uint64_t *out_tsc) {
+    uint64_t h0 = warm_host_rdtsc();
+    uint64_t g = 0;
+    if (warm_read_tsc(fd, &g) != 0) return -1;
+    uint64_t h1 = warm_host_rdtsc();
+    if (out_tsc) *out_tsc = g;
+    uint64_t implied = g - offset;
+    return (h1 >= h0 && (h1 - h0) < UINT64_C(1000000) && (implied - h0) <= (h1 - h0)) ? 1 : 0;
+}
+
 static int warm_rewind_tsc(int fd, const WarmCpu *cpu, uint64_t *start_ns) {
-    uint64_t offset, now;
     *start_ns = monotonic_ns();
     if (warm_fault_is(FAULT_TSC)) return 0;
+    if (cpu->tsc_direct) {
+        uint64_t offset = cpu->tsc - warm_host_rdtsc();
+        return warm_tsc_offset(fd, KVM_SET_DEVICE_ATTR, &offset);
+    }
+    uint64_t offset, now;
     if (warm_tsc_offset(fd, KVM_GET_DEVICE_ATTR, &offset) != 0 || warm_read_tsc(fd, &now) != 0) return -1;
     offset += cpu->tsc - now;
     return warm_tsc_offset(fd, KVM_SET_DEVICE_ATTR, &offset);
@@ -138,7 +167,7 @@ static int warm_cpu_capture_fp(const Vm *vm, WarmCpu *cpu) {
 }
 
 /* Once the I/O exit is drained, capture exclusively with GET ioctls. */
-static int warm_cpu_capture(const Vm *vm, WarmCpu *cpu, const WarmMsrs *plan) {
+static int warm_cpu_capture(const Vm *vm, WarmCpu *cpu, const WarmMsrs *plan, int allow_tsc_direct) {
     int fd = vm->vcpu_fd;
     static const int caps[] = {KVM_CAP_VCPU_EVENTS, KVM_CAP_DEBUGREGS, KVM_CAP_XCRS, KVM_CAP_MP_STATE};
     for (size_t i = 0; i < sizeof caps / sizeof caps[0]; ++i) {
@@ -154,13 +183,23 @@ static int warm_cpu_capture(const Vm *vm, WarmCpu *cpu, const WarmMsrs *plan) {
     }
     cpu->tsc_khz = (unsigned)khz;
     cpu->msrs = *plan;
+    int probe_direct = allow_tsc_direct && warm_host_has_invariant_tsc();
+    int tsc_direct_a = probe_direct ? warm_tsc_matches_host(fd, offset, NULL) : 0;
+    if (tsc_direct_a < 0) return -1;
     if (ioctl(fd, KVM_GET_REGS, &cpu->regs) != 0 || ioctl(fd, KVM_GET_SREGS, &cpu->sregs) != 0 ||
         ioctl(fd, KVM_GET_VCPU_EVENTS, &cpu->events) != 0 || ioctl(fd, KVM_GET_DEBUGREGS, &cpu->debug) != 0 ||
         ioctl(fd, KVM_GET_XCRS, &cpu->xcrs) != 0 || ioctl(fd, KVM_GET_MP_STATE, &cpu->mp) != 0 ||
-        warm_cpu_capture_fp(vm, cpu) != 0 || warm_read_tsc(fd, &cpu->tsc) != 0) {
+        warm_cpu_capture_fp(vm, cpu) != 0) {
         perror("kvm_boot: capture warm vCPU state");
         return -1;
     }
+    int tsc_direct_b = probe_direct ? warm_tsc_matches_host(fd, offset, &cpu->tsc) :
+                                      (warm_read_tsc(fd, &cpu->tsc) == 0 ? 0 : -1);
+    if (tsc_direct_b < 0) {
+        perror("kvm_boot: capture warm vCPU TSC");
+        return -1;
+    }
+    cpu->tsc_direct = (uint8_t)(probe_direct && tsc_direct_a == 1 && tsc_direct_b == 1);
     int n = ioctl(fd, KVM_GET_MSRS, &cpu->msrs);
     if (n == (int)plan->nmsrs) return 0;
     fprintf(stderr, "kvm_boot: KVM_GET_MSRS captured %d/%u\n", n, plan->nmsrs);
@@ -256,6 +295,7 @@ static int warm_cpu_verify(const Vm *vm, const WarmCpu *cpu, uint64_t tsc_start_
     struct kvm_regs regs = {0};
     struct kvm_sregs sregs = {0};
     WarmMsrs now = cpu->msrs;
+    for (uint32_t i = 0; i < now.nmsrs; ++i) now.entries[i].data = ~cpu->msrs.entries[i].data;
     if (ioctl(vm->vcpu_fd, KVM_GET_REGS, &regs) != 0 ||
         ioctl(vm->vcpu_fd, KVM_GET_SREGS, &sregs) != 0 ||
         ioctl(vm->vcpu_fd, KVM_GET_MSRS, &now) != (int)now.nmsrs ||

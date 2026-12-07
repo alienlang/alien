@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 35 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -260,6 +260,49 @@ pub fn xa_obj_coff_push_u16_list(xs: Val, acc: Val) -> Val {
     }
 }
 
+/// True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
+pub fn xa_obj_coff_uop_offs_ok_p(ops: Val, pro_sz: Val) -> Val {
+    if ops.is_none() {
+        true
+    } else if al_truthy(&({
+        let o = nth(1, head(ops));
+        (numberp(o) && ((o >= 0) && (o <= pro_sz)))
+    })) {
+        xa_obj_coff_uop_offs_ok_p(tail(ops), pro_sz)
+    } else {
+        None
+    }
+}
+
+/// Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
+/// (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
+/// otherwise make the OS unwinder misread every frame of that function.
+pub fn xa_obj_coff_check_unwind(entries: Val, prev_end: Val, text_sz: Val) -> Val {
+    if entries.is_none() {
+        true
+    } else {
+        let e = head(entries);
+        let st = nth(1, e);
+        let en = nth(2, e);
+        let pro = nth(3, e);
+        let ops = nth(4, e);
+        let nm = (nth(0, e)).to_string();
+        if (!(numberp(st) && numberp(en) && (st >= prev_end) && (st < en) && (en <= text_sz))) {
+            panic!("{}", concat("xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: ", nm));
+        } else if (!(numberp(pro) &&
+            (pro >= 0) &&
+            (pro <= 255) &&
+            (pro <= al_wrap((en - st))) &&
+            al_truthy(&(xa_obj_coff_uop_offs_ok_p(ops, pro))))) {
+            panic!("{}", concat("xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: ", nm));
+        } else if (xa_list_len(xa_obj_coff_encode_uops_loop(reverse(ops), true, None)) > 255) {
+            panic!("{}", concat("xa-obj-coff-emit: Win64 unwind code count exceeds 255: ", nm));
+        } else {
+            xa_obj_coff_check_unwind(tail(entries), en, text_sz)
+        }
+    }
+}
+
 /// Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
 /// Section symbol indices: .text = 0, .xdata = 8.
 pub fn xa_obj_coff_build_unwind_loop(entries: Val, xrev: Val, xoff: Val, prev: Val, poff: Val, prel_rev: Val) -> Val {
@@ -510,6 +553,7 @@ pub fn xa_obj_coff_emit(bundle: Val) -> Val {
     let globals_in = xa_obj_b_globals(bundle);
     let exts_in = xa_obj_b_exts(bundle);
     let unw_in = (if (xa_list_len(bundle) > 15) { nth(15, bundle) } else { None });
+    let _ = xa_obj_coff_check_unwind(unw_in, 0, text_sz);
     let unw_res = xa_obj_coff_build_unwind_loop(unw_in, None, 0, None, 0, None);
     let xdata_bytes = nth(0, unw_res);
     let xdata_sz = nth(1, unw_res);

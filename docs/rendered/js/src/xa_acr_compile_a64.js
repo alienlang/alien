@@ -1156,7 +1156,7 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP, capsStr, contracts, dbg)
     const dataNorm = nth(1n, shaken);
     const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
     const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
-    const optFns0 = xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs);
+    const optFns0 = xaAirRtLowerRoutines(optRforms, nth(3n, shaken), mergedSigs);
     const optFns = xaAirLFixEffectsOpts(optFns0, true);
     const _asmOk = xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man));
     const optLmod = xaAirMkMod(xaAcrManName(man), optData, optFns, ["privileged"]);
@@ -1199,7 +1199,7 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP, capsStr, contracts, dbg)
       const optPl = (al_truthy(xaAirErrP(optRes)) ? (() => { throw new Error(tail(optRes)); })() : tail(optRes));
       const optChunks = nth(0n, optPl);
       const cmod2 = xaBeA64CmodResetCode(nth(1n, optPl));
-      const asmChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(a64AsmIr, 0n, xaBeA64StreamNew(0n, null)));
+      const asmChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(xaAcrShakeAsm(a64AsmIr, sym("lbl"), shaken), 0n, xaBeA64StreamNew(0n, null)));
       const ipr = xaBeA64InitProgramIr(cmod2, topFn, fnLblMap);
       const modf = head(ipr);
       const initIr = tail(ipr);

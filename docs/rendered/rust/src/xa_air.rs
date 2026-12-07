@@ -3680,7 +3680,13 @@ pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
                                                                                             (nm == "rt_ffi_write_leb128") ||
                                                                                             (
                                                                                                 (nm == "rt_ffi_write_zigzag") ||
-                                                                                                ((nm == "rt_ffi_write_zigzag_from") || (nm == "rt_ffi_write_zigzag_array"))
+                                                                                                (
+                                                                                                    (nm == "rt_ffi_write_zigzag_from") ||
+                                                                                                    (
+                                                                                                        (nm == "rt_ffi_write_zigzag_array") ||
+                                                                                                        ((nm == "rt_ffi_write_bytes") || (nm == "rt_ffi_write_i64_dec"))
+                                                                                                    )
+                                                                                                )
                                                                                             )
                                                                                         )
                                                                                     )

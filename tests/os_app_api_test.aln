@@ -1692,6 +1692,126 @@
     (check (and (equal (get (at m 0) "evq") '(0 11 12)) (has frames "f1") (has frames "f3")
                 (not (has frames "f10")) (has frames "f11")) "numeric oldest eviction preserves live frames")))
 
+;; ---------------------------------------------------------------------------
+;; Staged-IPC model correspondence (Lean 4 T22 `StagedInv` in bench/verify/os/KernelInvariants.lean)
+;; ---------------------------------------------------------------------------
+
+;; Park-Miller step for the deterministic staged-IPC trace generator.
+(def- sm-next ((seed i64)) -> i64
+  (fxmod (fx* seed 48271) 2147483647))
+
+;; Trap as `dom` and drain effects so long traces never stall on the 64-entry effect queue.
+(def- sm-tr ((st (map str any)) (dom str) (op str) (args (vec any))) -> (vec any)
+  (let* ((res (tr st dom op args)) (d (l/ref-drain (at res 0))))
+    (vec (at d 0) (at res 1) (at res 2))))
+
+;; Element `seed mod n` of a list, or nil when it is empty.
+(def- sm-pick ((xs (list any)) (seed i64)) -> any
+  (if (null xs) nil (nth (fxmod seed (length xs)) xs)))
+
+;; Current handles of the frames `dom` owns in state `owned`.
+(def- sm-handles ((st (map str any)) (dom str)) -> (list str)
+  (map-fold (lambda ((acc (list str)) (fid str) (f (map str any))) -> (list str)
+              (if (and (equal (get f "owner") dom) (equal (get f "state") "owned"))
+                (cons (y/os-handle-id fid (get f "moves")) acc) acc))
+            nil (get st "frames")))
+
+;; Number of queue entries or reservations (`xs`) naming frame `fid`.
+(def- sm-count-fid ((xs (list any)) (fid str) (n i64)) -> i64
+  (if (null xs) n (sm-count-fid (cdr xs) fid (if (equal (get (car xs) "fid") fid) (fx+ n 1) n))))
+
+;; Every queue entry in every channel, oldest first per channel.
+(def- sm-entries ((st (map str any))) -> (list any)
+  (map-fold (lambda ((acc (list any)) (oid str) (q (vec any))) -> (list any) (append (y/os-vec-list q) acc))
+            nil (get st "queues")))
+
+;; Queue sequence numbers strictly increase below `next_ipc`; each entry names a frame queued for its dst.
+(def- sm-queue-ok ((q (list any)) (prev i64) (nx i64) (fr (map str any))) -> bool
+  (or (null q)
+      (let* ((e (car q)) (f (get-or fr (get e "fid") nil)))
+        (and (fx> (get e "seq") prev) (fx< (get e "seq") nx) (mapp f)
+             (equal (get f "state") "queued") (equal (get f "owner") (get e "dst"))
+             (sm-queue-ok (cdr q) (get e "seq") nx fr)))))
+
+;; Implementation image of T22's `StagedInv`: sequence headroom covers every reservation, issued queue
+;; sequences are ordered below `next_ipc`, reservations hold staged frames of their sender, and every staged or
+;; queued frame is accounted for exactly once.
+(def- sm-inv ((st (map str any)) (tag str)) -> bool
+  (let* ((nx (get st "next_ipc")) (xs (get st "xfers")) (fr (get st "frames"))
+         (xl (map-fold (lambda ((acc (list any)) (k str) (x any)) -> (list any) (cons x acc)) nil xs))
+         (es (sm-entries st)))
+    (check (fx<= (fx+ nx (map-len xs)) (y/os-ctr-max)) (cat tag ": sequence headroom"))
+    (check (map-fold (lambda ((ok bool) (oid str) (q (vec any))) -> bool (and ok (sm-queue-ok (y/os-vec-list q) -1 nx fr)))
+                     t (get st "queues"))
+           (cat tag ": queue order or stale entry"))
+    (check (map-fold (lambda ((ok bool) (k str) (x (map str any))) -> bool
+                       (let ((f (get-or fr (get x "fid") nil)))
+                         (and ok (mapp f) (equal (get f "state") "staged") (equal (get f "owner") (get x "src")))))
+                     t xs)
+           (cat tag ": reservation frame"))
+    (check (map-fold (lambda ((ok bool) (fid str) (f (map str any))) -> bool
+                       (and ok (cond ((equal (get f "state") "staged") (fx= (sm-count-fid xl fid 0) 1))
+                                     ((equal (get f "state") "queued") (fx= (sm-count-fid es fid 0) 1))
+                                     (t t))))
+                     t fr)
+           (cat tag ": staged or queued frame accounting"))))
+
+;; Commit one reservation by its sender; a quarantine must leave every receiver queue and `next_ipc` untouched.
+(def- sm-commit ((st (map str any)) (xid str)) -> (vec any)
+  (let* ((x (get (get st "xfers") xid)) (r (sm-tr st (get x "src") "ipc_commit_detach" (vec xid))))
+    (if (and (at r 1) (equal (get (at r 2) "outcome") "quarantined"))
+      (check (and (equal (get (at r 0) "queues") (get st "queues")) (fx= (get (at r 0) "next_ipc") (get st "next_ipc")))
+             "quarantine touched a receiver queue or the sequence counter")
+      t)
+    (vec (at r 0) (if (at r 1) (get (at r 2) "outcome") "rejected"))))
+
+;; Root IPC slot of a sender in the default manifest.
+(def- sm-root ((dom str)) -> str
+  (cond ((equal dom "shell") "c7") ((equal dom "nic") "c3") (t "c4")))
+
+;; One seeded transition over sends, reservations, commits, aborts, receives, SEND-slot churn and crashes.
+(def- sm-step ((st (map str any)) (seed i64) (sl (map str str))) -> (vec any)
+  (let* ((op (fxmod seed 11)) (s2 (sm-next seed)) (s3 (sm-next s2))
+         (dom (sm-pick (list "shell" "nic" "ramfs") s2)) (dst (sm-pick (list "shell" "nic" "ramfs") s3))
+         (h (sm-pick (sm-handles st dom) s3)) (xid (sm-pick (map-keys (get st "xfers")) s2)) (slot (get sl dom)))
+    (cond
+      ((fx= op 0) (vec (at (sm-tr st dom "mem_alloc_pages" (vec 1 "sm" "d")) 0) sl))
+      ((and (fx<= op 2) (stringp h)) (vec (at (sm-tr st dom "ipc_send_move" (vec slot h dst)) 0) sl))
+      ((and (fx<= op 4) (stringp h)) (vec (at (sm-tr st dom "ipc_reserve_move" (vec slot h dst)) 0) sl))
+      ((and (fx<= op 6) (stringp xid)) (vec (at (sm-commit st xid) 0) sl))
+      ((and (fx= op 7) (stringp xid))
+       (vec (at (sm-tr st (get (get (get st "xfers") xid) "src") "ipc_abort_move" (vec xid)) 0) sl))
+      ((and (fx= op 9) (fx= (fxmod s3 7) 0))
+       (let* ((c (sm-tr st "init" "domain_begin_crash" (vec dom))) (b (sm-tr (at c 0) "init" "domain_begin_recovery" (vec dom))))
+         (vec (at (sm-tr (at b 0) "init" "domain_finish_respawn" (vec dom)) 0) sl)))
+      ((and (fx= op 10) (fx= (fxmod s3 3) 0)) (vec (at (sm-tr st dom "cap_revoke" (vec slot "slot")) 0) sl))
+      ((fx= op 10)
+       (let ((dv (sm-tr st dom "cap_derive" (vec (sm-root dom) dom 24 0 "" ""))))
+         (vec (at dv 0) (if (at dv 1) (put sl dom (at dv 2)) sl))))
+      (t (vec (at (sm-tr st dom "ipc_recv" (vec slot)) 0) sl)))))
+
+;; Run `n` seeded transitions, checking the invariant after each one.
+(def- sm-run ((st (map str any)) (seed i64) (n i64) (sl (map str str))) -> (map str any)
+  (if (fx= n 0) st
+    (let ((r (sm-step st seed sl)))
+      (sm-inv (at r 0) (cat "staged-ipc seed " (str seed)))
+      (sm-run (at r 0) (sm-next seed) (fx- n 1) (at r 1)))))
+
+;; Run `k` seeded 300-step campaigns, alternately at the 52-bit sequence ceiling and with tiny cap, frame and
+;; queue tables, so reservation headroom, eviction and queue-full paths all occur.
+(def- sm-campaigns ((k i64) (seed i64)) -> i64
+  (if (fx= k 0) seed
+    (let* ((b (at (r/ref-boot 1 0 (put (r/ref-default-manifest) "restart_budget" 100000)) 1))
+           (b1 (if (fx= (fxmod k 3) 0) (put b "limits" (map "caps" 40 "frames" 12 "queue" 4)) b))
+           (b2 (if (fx= (fxmod k 2) 0) (put b1 "next_ipc" (fx- (y/os-ctr-max) 6)) b1)))
+      (sm-inv b2 "staged-ipc boot")
+      (sm-run b2 (fx+ seed (fx* k 7919)) 300 (map "shell" "c7" "nic" "c3" "ramfs" "c4"))
+      (sm-campaigns (fx- k 1) (sm-next (fx+ seed k))))))
+
+;; Random traces of the reference kernel keep the implementation image of the Lean T22 `StagedInv`.
+(def- test-staged-ipc-model-invariants () -> any
+  (sm-campaigns 24 777))
+
 ;; Run every suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
@@ -1709,6 +1829,7 @@
     (test-exhausted-revoke-durable) (test-exhausted-revoke-oneshot) (test-retired-live-index)
     (test-spawn-kill-evict-churn) (test-recovery-under-pressure) (test-recovery-ceilings) (test-recovery-slot-pressure)
     (test-ipc-sequence-ceiling) (test-ipc-quarantine-at-ceiling) (test-ipc-recv-stale-fifo) (test-crash-eviction-order)
+    (test-staged-ipc-model-invariants)
     (test-caps-none root) (test-demo-child root) (test-wasm-null-buf-guard root)
     (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")
     0))

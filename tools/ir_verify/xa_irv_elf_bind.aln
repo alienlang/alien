@@ -1,0 +1,140 @@
+;;; Whole-image binding for closed, sectionless x86-64 packed ELF artifacts.
+;;; The encoder is trusted, not the MIR dump producer. A match is not permission to execute in-process.
+
+;; Read a small unsigned ELF field after its enclosing header has been bounds checked.
+(def- xav-elf-le ((s str) (off i64) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx= i n)
+    acc
+    (xav-elf-le s off n (fx+ i 1) (fxor acc (fxshl (at s (fx+ off i)) (fx* 8 i))))))
+
+;; Read an ELF64 address or size restricted to 32 bits, without truncating hostile high words.
+(def- xav-elf-small64 ((s str) (off i64)) -> i64
+  (if (fx= (xav-elf-le s (fx+ off 4) 4 0 0) 0) (xav-elf-le s off 4 0 0) -1))
+
+;; Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+(def- xav-elf-load-p ((s str) (ph i64) (flags i64) (off i64) (size i64)) -> bool
+  (let ((addr (fx+ 4194304 off)))
+    (and (fx>= size 0) (fx<= off (len s)) (fx<= size (fx- (len s) off))
+         (fx= (xav-elf-le s ph 4 0 0) 1) (fx= (xav-elf-le s (fx+ ph 4) 4 0 0) flags)
+         (fx= (xav-elf-small64 s (fx+ ph 8)) off)
+         (fx= (xav-elf-small64 s (fx+ ph 16)) addr) (fx= (xav-elf-small64 s (fx+ ph 24)) addr)
+         (fx= (xav-elf-small64 s (fx+ ph 32)) size) (fx= (xav-elf-small64 s (fx+ ph 40)) size)
+         (fx= (xav-elf-small64 s (fx+ ph 48)) 4096))))
+
+;; Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout.
+(def- xav-elf-packed-layout ((s str)) -> (pair i64 i64)
+  (if (and (fx>= (len s) 4096) (fx<= (len s) 16777216)
+           (fx= (xav-elf-le s 0 4 0 0) 1179403647) (fx= (xav-elf-le s 4 4 0 0) 65794)
+           (fx= (xav-elf-le s 16 4 0 0) 4063234) (fx= (xav-elf-le s 20 4 0 0) 1)
+           (fx= (xav-elf-small64 s 24) 4194496) (fx= (xav-elf-small64 s 32) 64)
+           (fx= (xav-elf-small64 s 40) 0) (fx= (xav-elf-le s 48 4 0 0) 0)
+           (fx= (xav-elf-le s 52 2 0 0) 64) (fx= (xav-elf-le s 54 2 0 0) 56)
+           (fx= (xav-elf-le s 56 2 0 0) 2) (fx= (xav-elf-le s 58 4 0 0) 0)
+           (fx= (xav-elf-le s 62 2 0 0) 0))
+    (let* ((text-end (xav-elf-small64 s 96))
+           (data-off (fxand (fx+ text-end 4095) -4096))
+           (data-size (fx- (len s) data-off)))
+      (if (and (fx> text-end 192) (fx>= data-size 0) (fx= (fxand data-size 7) 0)
+               (xav-elf-load-p s 64 5 0 text-end) (xav-elf-load-p s 120 6 data-off data-size))
+        (cons text-end data-off)
+        (cons 0 0)))
+    (cons 0 0)))
+
+;; Compare the exact mapped code and ordered table bytes, then reject changes in headers or padding too.
+(def xav-elf-bind-bytes ((elf str) (expected str)) -> str
+  (let ((layout (xav-elf-packed-layout elf))
+        (want (xav-elf-packed-layout expected)))
+    (cond
+      ((fx= (car layout) 0) "unsupported ELF layout (expected closed packed x86-64 ELF)")
+      ((not (equal layout want)) "ELF load ranges do not match re-encoded MIR")
+      ((not (equal (sub elf 192 (car layout)) (sub expected 192 (car want)))) "ELF text differs from re-encoded MIR")
+      ((not (equal (sub elf (cdr layout) (len elf)) (sub expected (cdr want) (len expected))))
+       "ELF jump-table data differs from the MIR manifest")
+      ((not (equal elf expected)) "ELF headers or padding differ from the canonical encoding")
+      (t ""))))
+
+;; Restrict strings crossing the encoder subprocess boundary to printable ASCII (then escape quotes and backslashes).
+(def- xav-elf-printable-p ((s str) (i i64)) -> bool
+  (if (fx= i (len s))
+    t
+    (let ((c (at s i)))
+      (and (fx>= c 32) (fx<= c 126) (xav-elf-printable-p s (fx+ i 1))))))
+
+;; Check operands before serializing verified instructions back into the native reader.
+(def- xav-elf-operands-p ((xs list)) -> bool
+  (if (null xs)
+    t
+    (and (or (integerp (car xs)) (and (stringp (car xs)) (xav-elf-printable-p (car xs) 0)))
+         (xav-elf-operands-p (cdr xs)))))
+
+;; Collect code in reverse order. The synthetic entry alias must never shadow a verified code label.
+(def- xav-elf-text-rev ((insts list) (acc list))
+  (if (null insts)
+    acc
+    (let* ((ins (car insts)) (op (car ins)))
+      (if (or (and (fx= op 0) (equal (xav-i1 ins) "_start"))
+              (and (fx>= op 46) (fx<= op 50)) (not (xav-elf-operands-p (cdr ins))))
+        nil
+        (xav-elf-text-rev (cdr insts) (cons ins acc))))))
+
+;; Emit absolute 64-bit relocations in manifest order, including duplicated targets if present.
+(def- xav-elf-slots-rev ((slots list) (acc list)) -> list
+  (if (null slots) acc (xav-elf-slots-rev (cdr slots) (cons (list 47 (car slots)) acc))))
+
+;; Emit only the validated table manifests, never take raw data instructions from the dump.
+(def- xav-elf-tables-rev ((tables list) (acc list)) -> list
+  (if (null tables)
+    acc
+    (let ((jt (car tables)))
+      (xav-elf-tables-rev (cdr tables) (xav-elf-slots-rev (cdr jt) (cons (list 0 (car jt)) acc))))))
+
+;; Reject table names or targets that cannot round trip through the encoder's reader.
+(def- xav-elf-table-names-p ((tables list)) -> bool
+  (or (null tables)
+      (and (xav-elf-operands-p (car tables)) (xav-elf-table-names-p (cdr tables)))))
+
+;; Commit to the complete function list and every table; legacy entries lack a binding manifest.
+(def- xav-elf-plan ((fns list) (code-rev list) (data-rev list)) -> (values bool list list)
+  (if (null fns)
+    (values t (reverse code-rev) (reverse data-rev))
+    (let* ((fe (car fns)) (code (xav-elf-text-rev (nth 4 fe) code-rev)))
+      (if (or (null code) (not (fx= (xav-list-len fe) 6)) (not (xav-elf-table-names-p (nth 5 fe))))
+        (values nil nil nil)
+        (xav-elf-plan (cdr fns) code (xav-elf-tables-rev (nth 5 fe) data-rev))))))
+
+;; Invoke the same native encoder used by the exhaustive oracle check, without running the candidate ELF.
+(def xav-elf-encode ((comp str) (td str) (code list) (data list) (out str)) -> (values bool str) (!fs !exec)
+  (let ((cp (xav-path-join td "elf-bind-code.aln"))
+        (dp (xav-path-join td "elf-bind-data.aln")))
+    (write-file cp (xav-fmt-ir-loop code nil))
+    (write-file dp (xav-fmt-ir-loop data nil))
+    (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--aln-file-arg" cp "--aln-file-arg" dp
+                       "--args" "(0)" "--out-elf" out)
+                 "re-encode MIR")))
+
+;; Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
+(def xav-elf-bind-form ((elf str) form (comp str) (td str)) -> str (!fs !exec)
+  (cond
+    ((fx= (car (xav-elf-packed-layout elf)) 0) "unsupported ELF layout (expected closed packed x86-64 ELF)")
+    ((not (and (pairp form) (fx= (xav-list-len form) 5)
+               (equal (xav-air-id (car form)) "xa-air-mir-dump") (pairp (nth 4 form))))
+     "ELF binding requires a nonempty x86-64 MIR dump")
+    (t
+     (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt form (xav-make-rt-tables-opts t))
+       (if (not ok)
+         msg
+         (bind (planned code data) (xav-elf-plan (nth 4 form) (list '(0 "_start")) nil)
+           (if (not planned)
+             "MIR is not in the closed packed ELF profile"
+             (let ((out (xav-path-join td "elf-bind-expected")))
+               (bind (encoded why) (xav-elf-encode comp td code data out)
+                 (if encoded (xav-elf-bind-bytes elf (read-file out)) why))))))))))
+
+;; Parse a single dump snapshot and bind it to a single candidate snapshot; I/O or reader errors reject.
+(def xav-elf-bind-files ((elf-path str) (mir-path str) (comp str) (td str)) -> str (!fs !exec !try)
+  (let ((r (xa-try (lambda ()
+              (let ((forms (parse-lisp (read-file mir-path))))
+                (if (and (pairp forms) (null (cdr forms)))
+                  (xav-elf-bind-form (read-file elf-path) (car forms) comp td)
+                  "expected exactly one MIR dump form"))))))
+    (if (eq (at r 0) 'ok) (at r 1) (cat "ELF binding error: " (str (at r 1))))))

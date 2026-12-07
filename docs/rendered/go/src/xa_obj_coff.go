@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 35 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -392,6 +392,49 @@ func xaObjCoffPushU16List(xs any, acc any) any {
 	}
 }
 
+// True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
+func xaObjCoffUopOffsOkP(ops any, proSz any) any {
+	if (ops == nil) {
+		return true
+	} else if alTruthy(func() any {
+		o := nth(1, alHead(ops))
+		return (numberp(o) && (o >= 0) && (o <= proSz))
+	}()) {
+		return xaObjCoffUopOffsOkP(alTail(ops), proSz)
+	} else {
+		return nil
+	}
+}
+
+// Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
+// (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
+// otherwise make the OS unwinder misread every frame of that function.
+func xaObjCoffCheckUnwind(entries any, prevEnd any, textSz any) any {
+	if (entries == nil) {
+		return true
+	} else {
+		e := alHead(entries)
+		st := nth(1, e)
+		en := nth(2, e)
+		pro := nth(3, e)
+		ops := nth(4, e)
+		nm := alStr(nth(0, e))
+		if (!(numberp(st) && numberp(en) && (st >= prevEnd) && (st < en) && (en <= textSz))) {
+			panic(alCat("xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: ", nm))
+		} else if (!(numberp(pro) &&
+			(pro >= 0) &&
+			(pro <= 255) &&
+			(pro <= alWrap((en - st))) &&
+			alTruthy(xaObjCoffUopOffsOkP(ops, pro)))) {
+			panic(alCat("xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: ", nm))
+		} else if (xaListLen(xaObjCoffEncodeUopsLoop(reverse(ops), true, nil)) > 255) {
+			panic(alCat("xa-obj-coff-emit: Win64 unwind code count exceeds 255: ", nm))
+		} else {
+			return xaObjCoffCheckUnwind(alTail(entries), en, textSz)
+		}
+	}
+}
+
 // Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
 // Section symbol indices: .text = 0, .xdata = 8.
 func xaObjCoffBuildUnwindLoop(entries any, xrev any, xoff any, prev any, poff any, prelRev any) any {
@@ -684,6 +727,7 @@ func xaObjCoffEmit(bundle any) any {
 	globalsIn := xaObjBGlobals(bundle)
 	extsIn := xaObjBExts(bundle)
 	unwIn := func() any { if (xaListLen(bundle) > 15) { return nth(15, bundle) }; return nil }()
+	_ = xaObjCoffCheckUnwind(unwIn, 0, textSz)
 	unwRes := xaObjCoffBuildUnwindLoop(unwIn, nil, 0, nil, 0, nil)
 	xdataBytes := nth(0, unwRes)
 	xdataSz := nth(1, unwRes)

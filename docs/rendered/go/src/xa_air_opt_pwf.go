@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 202 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -477,19 +477,116 @@ func xaAirPwfAddPreds(edges any, b any, pm any) any {
 	}
 }
 
+// Edges of a `switch` terminator `term` as `(target-index arm args)`, one per `sw-arm` and one for the default in
+// operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
+// scrutinee is not a `sw-arm` or `blk-ref` of a known block.
+func xaAirPwfSwEdges(term any, blkidx any) any {
+	if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "switch") && pairp(xaAirTermArgs(term))) {
+		return xaAirPwfSwOps(alTail(xaAirTermArgs(term)), 3, blkidx, nil)
+	} else {
+		return nil
+	}
+}
+
+// Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges).
+func xaAirPwfSwOps(ops any, k any, blkidx any, acc any) any {
+	if (ops == nil) {
+		return reverse(acc)
+	} else {
+		o := alHead(ops)
+		r := func() any {
+			if (!pairp(o)) {
+				return nil
+			} else if alEq(xaAirVOpTag(o), alSym("blk-ref")) {
+				return o
+			} else if (alEq(xaAirVOpTag(o), alSym("sw-arm")) &&
+				pairp(alTail(o)) &&
+				pairp(alTail(alTail(o))) &&
+				pairp(nth(2, o)) &&
+				alEq(xaAirVOpTag(nth(2, o)), alSym("blk-ref"))) {
+				return nth(2, o)
+			} else {
+				return nil
+			}
+		}()
+		tg := func() any { if (r == nil) { return nil }; return alGet(blkidx, xaAirVOpArg1(r)) }()
+		if (tg == nil) {
+			return nil
+		} else {
+			return xaAirPwfSwOps(alTail(ops), alWrap((k + 1)), blkidx, alCons([]any{tg, k, xaAirVOpArg2(r)}, acc))
+		}
+	}
+}
+
+// True when some in-edge of `es` is a switch edge (arm 3 or more).
+func xaAirPwfSwInP(es any) any {
+	if (es == nil) {
+		return nil
+	} else if (nth(1, alHead(es)) >= 3) {
+		return true
+	} else {
+		return xaAirPwfSwInP(alTail(es))
+	}
+}
+
+// True when every in-edge of `es` is a switch edge from block `s`.
+func xaAirPwfOneSwP(es any, s any) any {
+	if (es == nil) {
+		return true
+	} else if ((nth(0, alHead(es)) == s) && (nth(1, alHead(es)) >= 3)) {
+		return xaAirPwfOneSwP(alTail(es), s)
+	} else {
+		return nil
+	}
+}
+
+// Irregular set `irr` with each block of `ks` (predecessor map `pm`) that a switch edge enters added, unless all its
+// in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
+// every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
+func xaAirPwfSwIrr(ks any, pm any, blocks any, irr any) any {
+	if (ks == nil) {
+		return irr
+	} else {
+		es := alGet(pm, alHead(ks))
+		return xaAirPwfSwIrr(
+			alTail(ks),
+			pm,
+			blocks,
+			func() any {
+				if (alTruthy(xaAirPwfSwInP(es)) &&
+					(!((xaAirBlkParams(alVecRef(blocks, alHead(ks))) == nil) &&
+						alTruthy(xaAirPwfOneSwP(es, nth(0, alHead(es))))))) {
+					return alPut(irr, alHead(ks), true)
+				} else {
+					return irr
+				}
+			}(),
+		)
+	}
+}
+
 // Predecessor map and irregular-target set of the blocks `b..nb-1`: `(preds . irregular)`. Instruction operands that
-// name blocks (case dispatch, catch entry) and terminators other than `jump`/`br` make their targets irregular.
+// name blocks (case dispatch, catch entry) and terminators other than `jump`, `br` and `switch` make their targets
+// irregular, and so does a switch edge into a block with parameters or another predecessor (xa-air-pwf-sw-irr).
 func xaAirPwfCfg(blocks any, b any, nb any, blkidx any, pm any, irr any) any {
 	if (b >= nb) {
-		return alCons(pm, irr)
+		return alCons(pm, xaAirPwfSwIrr(mapKeys(pm), pm, blocks, irr))
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
 		term := xaAirBlkTerm(blk)
 		edges := xaAirPwfEdges(term, b, blkidx)
+		sw := func() any { if ((term == nil) || pairp(edges)) { return nil }; return xaAirPwfSwEdges(term, blkidx) }()
 		irr1 := xaAirPwfIrrInsts(insts, 0, xaAirVNinsts(insts), blkidx, irr)
-		irr2 := func() any { if ((term == nil) || pairp(edges)) { return irr1 }; return xaAirPwfIrrStk(xaAirTermArgs(term), blkidx, irr1) }()
-		return xaAirPwfCfg(blocks, alWrap((b + 1)), nb, blkidx, xaAirPwfAddPreds(edges, b, pm), irr2)
+		irr2 := func() any { if ((term == nil) || pairp(edges) || pairp(sw)) { return irr1 }; return xaAirPwfIrrStk(xaAirTermArgs(term), blkidx, irr1) }()
+		return xaAirPwfCfg(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			blkidx,
+			xaAirPwfAddPreds(func() any { if pairp(edges) { return edges }; return sw }(), b, pm),
+			irr2,
+		)
 	}
 }
 
@@ -1290,19 +1387,161 @@ func xaAirPwfBarrierP(b any, blk any, es any, irr any, rn any) any {
 	)
 }
 
-// True when the second walk may carry proofs into cycle header `blk`: at most 6 parameters. A flag is one more value
-// live around the whole loop, and in a loop that already carries more (bench/tsdb's 13-parameter Gorilla encoder,
-// whose appends run only every few iterations) the extra spill cost more than the skipped checks saved.
-func xaAirPwfCarryOkP(blk any) any {
-	return (xaListLen(xaAirBlkParams(blk)) <= 6)
+// True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
+// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
+// in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
+// every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
+// sandbox, subtag and ownership checks each time, which outweighs that spill.
+func xaAirPwfCarryOkP(blk any, b any, ev any) any {
+	return ((xaListLen(xaAirBlkParams(blk)) <= 6) || alHas(ev, b))
+}
+
+// Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
+func xaAirPwfLatches(es any, rb any, rn any, acc any) any {
+	if (es == nil) {
+		return acc
+	} else {
+		rp := xaAirOptRnGet(rn, nth(0, alHead(es)))
+		return xaAirPwfLatches(
+			alTail(es),
+			rb,
+			rn,
+			func() any { if ((rp == nil) || (rb == nil) || (rp >= rb)) { return alCons(nth(0, alHead(es)), acc) }; return acc }(),
+		)
+	}
+}
+
+// Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`.
+func xaAirPwfSuccMap(ks any, preds any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		return xaAirPwfSuccMap(alTail(ks), preds, xaAirPwfSuccAdd(alGet(preds, alHead(ks)), alHead(ks), m))
+	}
+}
+
+// Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`.
+func xaAirPwfSuccAdd(es any, tg any, m any) any {
+	if (es == nil) {
+		return m
+	} else {
+		old := alGet(m, nth(0, alHead(es)))
+		return xaAirPwfSuccAdd(
+			alTail(es),
+			tg,
+			alPut(m, nth(0, alHead(es)), alCons(tg, func() any { if (old == nil) { return nil }; return old }())),
+		)
+	}
+}
+
+// True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
+// block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
+func xaAirPwfAvoidP(wl any, b any, hs any, ls any, succ any, seen any) any {
+	if (wl == nil) {
+		return nil
+	} else {
+		x := alHead(wl)
+		if (alHas(hs, x) || alHas(seen, x)) {
+			return xaAirPwfAvoidP(alTail(wl), b, hs, ls, succ, seen)
+		} else if alHas(ls, x) {
+			return true
+		} else if (x == b) {
+			return xaAirPwfAvoidP(alTail(wl), b, hs, ls, succ, seen)
+		} else {
+			return xaAirPwfAvoidP(xaRevPrepend(alGet(succ, x), alTail(wl)), b, hs, ls, succ, alPut(seen, x, true))
+		}
+	}
+}
+
+// Set of the check blocks H of the update sites `sites`.
+func xaAirPwfSiteHs(sites any, m any) any {
+	if (sites == nil) {
+		return m
+	} else {
+		return xaAirPwfSiteHs(alTail(sites), alPut(m, nth(0, alHead(sites)), true))
+	}
+}
+
+// Set `m` of the elements of the list `xs`.
+func xaAirPwfSetOf(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		return xaAirPwfSetOf(alTail(xs), alPut(m, alHead(xs), true))
+	}
+}
+
+// True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`).
+func xaAirPwfDispInP(es any, blocks any) any {
+	if (es == nil) {
+		return nil
+	} else if alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(alVecRef(blocks, nth(0, alHead(es)))), "lv-wdisp")) {
+		return true
+	} else {
+		return xaAirPwfDispInP(alTail(es), blocks)
+	}
+}
+
+// True when cycle header `blk` (in-edges `es`) heads a loop of a writable-versioned pair (xa-air-opt-loop-bce-apply):
+// the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
+// checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
+func xaAirPwfVersionedP(blk any, es any, blocks any) any {
+	return alOr(
+		xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-wfh"),
+		func() any {
+			return xaAirPwfDispInP(es, blocks)
+		},
+	)
+}
+
+// Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
+// runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
+// added to `acc`.
+func xaAirPwfEveryHdrs(rpo any, blocks any, preds any, rn any, hs any, succ any, acc any) any {
+	if (rpo == nil) {
+		return acc
+	} else {
+		b := alHead(rpo)
+		blk := alVecRef(blocks, b)
+		es := alGet(preds, b)
+		rb := xaAirOptRnGet(rn, b)
+		return xaAirPwfEveryHdrs(
+			alTail(rpo),
+			blocks,
+			preds,
+			rn,
+			hs,
+			succ,
+			func() any {
+				if ((xaListLen(xaAirBlkParams(blk)) > 6) &&
+					pairp(es) &&
+					alTruthy(xaAirPwfRetreatP(es, rb, rn)) &&
+					(!(alTruthy(xaAirPwfVersionedP(blk, es, blocks)))) &&
+					(alHas(hs, b) ||
+						(!(alTruthy(xaAirPwfAvoidP(
+							alGet(succ, b),
+							b,
+							hs,
+							xaAirPwfSetOf(xaAirPwfLatches(es, rb, rn, nil), map[any]any{}),
+							succ,
+							map[any]any{},
+						)))))) {
+					return alPut(acc, b, true)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
 }
 
 // Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits fl hdrs)`, `exits` mapping each walked
 // block to the proofs at the end of its instructions and `hdrs` the cycle headers that may carry proofs. The first
 // walk (`pass2` nil) starts every cycle header empty; the second (`pass2` its dominance data, see
-// xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p), with the first walk's exits seeded into `exits`
-// (every block's own entry is rewritten before a later block reads it, so only back edges see a seeded state).
-func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, exits any, fl any, pass2 any, hdrs any) any {
+// xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
+// exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
+// a seeded state).
+func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, exits any, fl any, pass2 any, hdrs any, ev any) any {
 	if (rpo == nil) {
 		return []any{exits, fl, hdrs}
 	} else {
@@ -1311,7 +1550,7 @@ func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, ex
 		es := alGet(preds, b)
 		hard := xaAirPwfBarrierP(b, blk, es, irr, rn)
 		cyc := alAnd((!alTruthy(hard)), func() any { return xaAirPwfRetreatP(es, xaAirOptRnGet(rn, b), rn) })
-		carry := alAnd(cyc, func() any { return xaAirPwfCarryOkP(blk) })
+		carry := alAnd(cyc, func() any { return xaAirPwfCarryOkP(blk, b, ev) })
 		jr := func() any {
 			if (alTruthy(hard) || (alTruthy(cyc) && (!(alTruthy(pass2) && alTruthy(carry))))) {
 				return alCons(map[any]any{}, fl)
@@ -1340,6 +1579,7 @@ func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, ex
 			alTail(jr),
 			pass2,
 			func() any { if alTruthy(carry) { return alPut(hdrs, b, true) }; return hdrs }(),
+			ev,
 		)
 	}
 }
@@ -1671,8 +1911,18 @@ func xaAirPwfAssemble(bv any, i any, nb any, hmap any, extra any, acc any) any {
 
 // Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
 // the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
-// dominance data its header joins need. Returns `(exits fl hdrs)`.
-func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any) any {
+// dominance data its header joins need. The cycle headers with more than six parameters that may carry
+// (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, sites any) any {
+	ev := xaAirPwfEveryHdrs(
+		alHead(rr),
+		blocks,
+		preds,
+		alTail(rr),
+		xaAirPwfSiteHs(sites, map[any]any{}),
+		xaAirPwfSuccMap(mapKeys(preds), preds, map[any]any{}),
+		map[any]any{},
+	)
 	w1 := xaAirPwfWalk(
 		alHead(rr),
 		blocks,
@@ -1684,6 +1934,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any) a
 		fl0,
 		nil,
 		map[any]any{},
+		ev,
 	)
 	if (alLen(nth(2, w1)) == 0) {
 		return w1
@@ -1700,6 +1951,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any) a
 			[]any{nth(0, fl1), nil, nth(2, fl1), nth(3, fl1), nth(4, fl1)},
 			xaAirPwfDomInfo(rr, blocks, alLen(blocks), preds),
 			map[any]any{},
+			ev,
 		)
 	}
 }
@@ -1754,6 +2006,7 @@ func xaAirPwfRun(fn any, blocks any, nb any) any {
 				alTail(cfg),
 				xaAirPwfWsite(sites, map[any]any{}),
 				[]any{0, nil, xaAirFnValtbl(fn), blkidx, map[any]any{}},
+				sites,
 			)
 		}
 	}()

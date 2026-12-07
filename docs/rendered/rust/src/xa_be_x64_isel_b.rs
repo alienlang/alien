@@ -181,14 +181,9 @@ pub fn xa_be_x64_emit_clz_clean(dst_xloc: Val, op_a: Val, loc_map: Val, vmap: Va
     }
 }
 
-/// Load an operand into an XMM register, narrowing f64 immediates to f32 via cvtsd2ss when ety is "f32".
+/// Load an operand into an XMM register, pooling `imm-f` constants and narrowing to f32 via cvtsd2ss when ety is "f32".
 pub fn xa_be_x64_load_op_xmm_typed(op: Val, ety: Val, xreg: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
-    let st1 = xa_be_x64_load_op_xmm(op, xreg, loc_map, vmap, fr, data_map, st);
-    if ((ety == "f32") && (!(al_eq(xa_air_v_op_tag(op), sym("var"))))) {
-        xa_be_x64_emit(vec![117, xreg, xreg], st1)
-    } else {
-        st1
-    }
+    xa_be_x64_load_op_xmm_pooled(op, ety, xreg, loc_map, vmap, fr, data_map, st)
 }
 
 /// Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
@@ -972,21 +967,11 @@ pub fn xa_be_x64_const_bcast_rep64(ety: Val, imm: Val) -> Val {
     }
 }
 
-/// Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+/// Emit a deduplicated 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
 /// avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
 // local
 fn xa_be_x64_emit_const_v16_load(rep64: Val, tx: Val, st: Val) -> Val {
-    let lp = xa_be_x64_new_data_lbl("xbx_vb16_", st);
-    let lbl = head(lp);
-    let st1 = tail(lp);
-    let cm1 = {
-        let __th_1 = nth(2, st1);
-        let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
-        let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
-        let __th_4 = xa_cmod_emit_data(vec![46, rep64], __th_3);
-        xa_cmod_emit_data(vec![46, rep64], __th_4)
-    };
-    xa_be_x64_emit(vec![180, tx, lbl], vec![nth(0, st1), nth(1, st1), cm1])
+    xa_be_x64_emit_pool_v16_load(rep64, rep64, "xbx_vb16_", tx, st)
 }
 
 /// Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
@@ -3160,11 +3145,11 @@ pub fn xa_be_x64_lower_inst_op_lb(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
         let src_op = (if al_truthy(&(has_ty)) { nth(1, args) } else { head(args) });
         let dty = d0_ty.to_string();
         if ((dty == "f64") &&
-            al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) &&
-            (xa_air_v_op_arg1(src_op) == 0) &&
-            (xa_be_x64_op_xmm_id(d0_xloc) >= 0)) {
-            let dx = xa_be_x64_op_xmm_id(d0_xloc);
-            xa_be_x64_emit(vec![168, dx, dx], st)
+            (xa_be_x64_op_xmm_id(d0_xloc) >= 0) &&
+            (al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) || al_eq(xa_air_v_op_tag(src_op), sym("imm-f")))) {
+            let a1 = xa_air_v_op_arg1(src_op);
+            let bits = (if al_eq(xa_air_v_op_tag(src_op), sym("imm-f")) { xa_be_a64_imm_f_bits(a1) } else { a1 });
+            xa_be_x64_emit_f64_bits_xmm(bits, xa_be_x64_op_xmm_id(d0_xloc), st)
         } else if ((dty == "f32") && al_eq(xa_air_v_op_tag(src_op), sym("imm-f"))) {
             let dx = xa_be_x64_op_xmm_id(d0_xloc);
             let tx = (if (dx >= 0) { dx } else { xa_be_x64_pick_xmm_temp(None) });
