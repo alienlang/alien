@@ -391,14 +391,18 @@ export function xaAirParCompileFns(funcs: unknown, modData: unknown, fnLblMap: u
   }
 }
 
-/** Compile one native runtime routine on the live path, retaining any module data it emits. */
+/**
+ * Compile one native runtime routine on the live path, keeping the module data it emits. It compiles against an empty
+ * data list, then stacks its items on `mod`'s, so FP pool reuse stays routine-local and matches its runtime template.
+ */
 export function xaAirParRtCompileOne(form: unknown, targetS: unknown, sigs: unknown, fnLblMap: unknown, dataMap: unknown, mod: unknown, target: unknown): unknown {
   const afn = xaAirRtLowerRoutineSigs(form, targetS, sigs);
+  const oldData = xaCmodXcmdata(mod);
   const res = xaBeX64CompileFnWithTgt(
     afn,
     fnLblMap,
     dataMap,
-    mod,
+    xaCmodUpd(mod, _data, null),
     null,
     al_bool((!(xaCmodSandboxP(mod) === null))),
     target
@@ -407,7 +411,8 @@ export function xaAirParRtCompileOne(form: unknown, targetS: unknown, sigs: unkn
     throw new Error(tail(res));
   } else {
     const payload = tail(res);
-    const newMod = nth(1n, payload);
+    const fnMod = nth(1n, payload);
+    const newMod = xaCmodUpd(fnMod, _data, xaAppendFast(xaCmodXcmdata(fnMod), oldData));
     const ir = head(payload);
     const opt = (al_truthy(xaCmodSandboxP(newMod)) ? xaPeepholeForMod(ir, newMod) : xaPeepholeO2(ir));
     return [opt, xaParResetCode(newMod), afn];
