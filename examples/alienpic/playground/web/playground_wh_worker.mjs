@@ -1,11 +1,13 @@
 // examples/alienpic/playground/web/playground_wh_worker.mjs
-// Dedicated ES-module Web Worker hosting alienpic_warehouse.wasm (AlienDW ALNDW1 + Wave 7 AlienQL).
+// Dedicated ES-module Web Worker hosting alienpic_warehouse.wasm (AlienDW ALNDW1 + Wave 9 AlienQL).
 // Echoes (workerGen, resetEpoch, catalogRev) on every response for host 3-tuple admission checks,
 // and supports AlienOS 2-phase staged linear ArrayBuffer transfers (STAGE_TRANSFER -> IPC_RELEASE/IPC_DISCARD).
 
 const TE = new TextEncoder();
 const TD = new TextDecoder();
+const WH_RECYCLE_BYTES = 24 * 1024 * 1024;
 
+let wasmMod = null;
 let exp = null;
 let workerGen = 0;
 let resetEpoch = 0;
@@ -29,16 +31,31 @@ function bytesToB64(bytes) {
   return btoa(bin);
 }
 
+/** Recycle stateless Warehouse Wasm instance from cached WebAssembly.Module (~0.2 ms) so 50K queries never OOM. */
+function ensureFreshInstance(force = false) {
+  if (!wasmMod) throw new Error("Warehouse Wasm not initialized");
+  if (force || !exp || exp.memory.buffer.byteLength >= WH_RECYCLE_BYTES) {
+    exp = new WebAssembly.Instance(wasmMod, {}).exports;
+  }
+}
+
 function callWasm(fnName, inBytes, initCap = 524288) {
-  if (!exp) throw new Error("Warehouse Wasm not initialized");
+  ensureFreshInstance(inBytes.length >= 262144 && exp && exp.memory.buffer.byteLength >= 8 * 1024 * 1024);
   const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;
   const inLen = inBytes.length;
   const inPtr = alloc(Math.max(1, inLen));
-  if (!inPtr) throw new Error("warehouse wasm alloc OOM (in)");
+  if (!inPtr) {
+    exp = new WebAssembly.Instance(wasmMod, {}).exports;
+    throw new Error("warehouse wasm alloc OOM (in)");
+  }
   if (inLen > 0) new Uint8Array(memory.buffer, inPtr, inLen).set(inBytes);
   let cap = initCap;
   let outPtr = alloc(cap);
-  if (!outPtr) { free(inPtr, Math.max(1, inLen)); throw new Error("warehouse wasm alloc OOM (out)"); }
+  if (!outPtr) {
+    exp = new WebAssembly.Instance(wasmMod, {}).exports;
+    throw new Error("warehouse wasm alloc OOM (out)");
+  }
+  let needRecycle = true;
   try {
     let rc = Number(exp[fnName](inPtr, BigInt(inLen), outPtr, BigInt(cap)));
     if (rc <= -2) {
@@ -60,10 +77,21 @@ function callWasm(fnName, inBytes, initCap = 524288) {
       }
       return { ok: false, error: errMsg };
     }
-    return JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
+    const parsed = JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
+    needRecycle = false;
+    return parsed;
   } finally {
-    free(inPtr, Math.max(1, inLen));
-    free(outPtr, cap);
+    if (!needRecycle) {
+      try {
+        free(inPtr, Math.max(1, inLen));
+        free(outPtr, cap);
+      } catch {
+        needRecycle = true;
+      }
+    }
+    if (needRecycle || (exp && exp.memory.buffer.byteLength >= WH_RECYCLE_BYTES)) {
+      exp = new WebAssembly.Instance(wasmMod, {}).exports;
+    }
   }
 }
 
@@ -89,17 +117,16 @@ async function handleMsg(msg) {
     resetEpoch = Number(msg.resetEpoch || 0);
     catalogRev = Number(msg.catalogRev || 0);
     stagedTransfers.clear();
-    let inst;
     if (msg.wasmModule instanceof WebAssembly.Module) {
-      inst = await WebAssembly.instantiate(msg.wasmModule, {});
+      wasmMod = msg.wasmModule;
     } else if (msg.wasmBytes) {
-      ({ instance: inst } = await WebAssembly.instantiate(msg.wasmBytes, {}));
+      wasmMod = await WebAssembly.compile(msg.wasmBytes);
     } else {
       const resp = await fetch(msg.wasmUrl || "./alienpic_warehouse.wasm");
       if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching warehouse wasm`);
-      ({ instance: inst } = await WebAssembly.instantiate(await resp.arrayBuffer(), {}));
+      wasmMod = await WebAssembly.compile(await resp.arrayBuffer());
     }
-    exp = inst.exports;
+    exp = new WebAssembly.Instance(wasmMod, {}).exports;
     return { id, type, workerGen, resetEpoch, catalogRev, ok: true, ms: performance.now() - t0 };
   }
 
