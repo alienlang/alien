@@ -2893,6 +2893,7 @@ function xrtFmtCheckTestFiles() {
     "tests/compiler/p10_phi_clo_sroa_test.aln",
     "tests/multi_target/p10_a64_codegen_w2_test.aln",
     "tests/multi_target/p10_mt_apple_android_ml_test.aln",
+    "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
     "tests/act2_oom_check.aln",
@@ -3264,7 +3265,10 @@ function xrtMtMlJobs(cfg) {
   const repo = (cfg.get("repo") ?? null);
   const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
   const env = [cons("PATH", (cfg.get("script-path") ?? null))];
-  return [xrtCmdJob("p10-mt-apple-android-ml", "", xrtAlnScript(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", null), env, wd, 300n)];
+  return [
+    xrtCmdJob("p10-mt-apple-android-ml", "", xrtAlnScript(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", null), env, wd, 300n),
+    xrtCmdJob("p11-mt-gpu-fp16-wasm", "", xrtAlnScript(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", null), env, wd, 300n)
+  ];
 }
 
 /** Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order. */
