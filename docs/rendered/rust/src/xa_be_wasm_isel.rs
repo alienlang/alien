@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3418,6 +3418,8 @@ pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
         let op = xa_air_inst_op(ins).to_string();
         let args = xa_air_inst_args(ins);
         let m = (if (!al_truthy(&(xa_be_wasm_op_supported_p(op)))) { concat("AIR-L op ", op) } else { (if (al_truthy(&(xa_be_wasm_vop_p(op))) &&
+            (!(op == "v.zeroupper")) &&
+            al_truthy(&(xa_be_wasm_o(mc, "no-simd")))) { concat("SIMD op ", op, " under --wasm-no-simd") } else { (if (al_truthy(&(xa_be_wasm_vop_p(op))) &&
             al_truthy(&(xa_be_wasm_v_wide_p(op, args, xa_air_inst_dsts(ins))))) { concat(op, " of a vector that is not 128 bits wide") } else { (if ((op == "l.fence") && al_truthy(&(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))))) { "native hardware I/O fence" } else { (if (op == "call.ext.raw") { concat("native-only call.ext.raw ", xa_air_v_op_arg1(head(args)).to_string()) } else { (if (op == "call.ext") { {
             let s = xa_air_v_op_arg1(head(args)).to_string();
             let imp = mc.get("imports").get(s);
@@ -3447,7 +3449,7 @@ pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
             concat("closure of ", xa_air_v_callee_name(args))
         } else {
             None
-        } } else { None }) }) }) }) }) }) }) });
+        } } else { None }) }) }) }) }) }) }) }) });
         if (!m.is_none()) {
             m
         } else {
@@ -4039,8 +4041,11 @@ pub fn xa_be_wasm_emit_body(fn_: Val, fx: Val, mc: Val) -> Val {
     cons(xa_obj_wasm_unreachable(a2), tail(r))
 }
 
-/// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.
-pub fn xa_be_wasm_compile_fn(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val {
+/// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+/// --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
+pub fn xa_be_wasm_compile_fn(fn0: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val {
+    let ns = xa_be_wasm_o(mc, "no-simd");
+    let fn_ = (if al_truthy(&(ns)) { xa_be_wasm_nosimd_fn(fn0) } else { fn0 });
     let nm = xa_air_fn_name(fn_);
     let pv = xa_be_wasm_param_vts(xa_air_fn_params(fn_), None);
     let msg = xa_be_wasm_fn_unsup(fn_, mc);
@@ -4048,8 +4053,199 @@ pub fn xa_be_wasm_compile_fn(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) ->
         panic!("{}", concat("unsupported on wasm32: ", msg, " in ", nm.to_string()));
     } else {
         let fx = xa_be_wasm_mk_fx(fn_, dm, flm, rt_p, mc);
+        let _ = if (al_truthy(&(ns)) &&
+                (al_truthy(&(xa_air_v_in_list_p(123, pv))) ||
+                    al_truthy(&(xa_air_v_in_list_p(123, fx.get("res")))) ||
+                    al_truthy(&(xa_air_v_in_list_p(123, fx.get("ltypes")))))) {
+            panic!("{}", concat("unsupported on wasm32 with --wasm-no-simd: v128 value in ", nm.to_string()))
+        } else {
+            true
+        };
         let r = xa_be_wasm_emit_body(fn_, fx, mc);
         cons(vec![nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], tail(r))
+    }
+}
+
+/// Add one reference to each of names in the count map m.
+pub fn xa_be_wasm_ns_bump(names: Val, m: Val) -> Val {
+    if names.is_none() {
+        m
+    } else {
+        let c = m.get(head(names));
+        xa_be_wasm_ns_bump(tail(names), map_put(m, head(names), (if c.is_none() { 1 } else { al_wrap((c + 1)) })))
+    }
+}
+
+/// --wasm-no-simd use counts of a block's instructions, threading (all references, v.store value references, names
+/// defined by 128-bit v.load).
+pub fn xa_be_wasm_ns_count_insts(insts: Val, i: Val, n: Val, c: Val) -> Val {
+    if (i >= n) {
+        c
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let d = head(xa_air_inst_dsts(ins));
+        let v = (if (op == "v.store") { nth(3, args) } else { None });
+        xa_be_wasm_ns_count_insts(insts, al_wrap((i + 1)), n, vec![
+            xa_be_wasm_ns_bump(xa_be_wasm_ops_vars(args, None), nth(0, c)),
+            if al_eq(xa_air_v_op_tag(v), sym("var")) {
+                xa_be_wasm_ns_bump(vec![nth(1, v)], nth(1, c))
+            } else {
+                nth(1, c)
+            },
+            if ((op == "v.load") && al_truthy(&(xa_be_wasm_v128_ty_p(xa_air_v_dst_type(d))))) {
+                map_put(nth(2, c), xa_air_v_dst_name(d), true)
+            } else {
+                nth(2, c)
+            }
+        ])
+    }
+}
+
+/// Use counts of all blocks, terminator operands included.
+pub fn xa_be_wasm_ns_count(blks: Val, i: Val, n: Val, c: Val) -> Val {
+    if (i >= n) {
+        c
+    } else {
+        let b = xa_air_v_blk_at(blks, i);
+        let insts = xa_air_blk_insts(b);
+        let c1 = xa_be_wasm_ns_count_insts(insts, 0, xa_air_v_ninsts(insts), c);
+        let tm = xa_air_blk_term(b);
+        xa_be_wasm_ns_count(blks, al_wrap((i + 1)), n, if tm.is_none() {
+            c1
+        } else {
+            cons(xa_be_wasm_ns_bump(xa_be_wasm_ops_vars(xa_air_term_args(tm), None), head(c1)), tail(c1))
+        })
+    }
+}
+
+/// Whether 128-bit value nm is scalarized: a v.load result whose every reference is a v.store value.
+pub fn xa_be_wasm_ns_p(nm: Val, c: Val) -> Val {
+    if (!nm.is_none()) {
+        if al_truthy(&((nth(2, c)).get(nm))) {
+            ((nth(0, c)).get(nm) == (nth(1, c)).get(nm))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Rewrite a scalarized v.load (v.store) into two i64 l.load (l.store) at off and off + 8, adding the offset in a
+/// fresh i64 when it is not an immediate. Returns (insts-rev . valtbl).
+pub fn xa_be_wasm_ns_split(ins: Val, nm: Val, bi: Val, i: Val, vt: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let ld = (xa_air_inst_op(ins).to_string() == "v.load");
+    let off = nth(2, args);
+    let imm = al_eq(xa_air_v_op_tag(off), sym("imm-i"));
+    let tmp = concat(nm.to_string(), concat("%o", concat(bi.to_string(), concat("_", i.to_string()))));
+    let off8 = (if al_truthy(&(imm)) { vec![sym("imm-i"), (nth(1, off) + 8)] } else { vec![sym("var"), tmp] });
+    let pre = if al_truthy(&(imm)) {
+        acc
+    } else {
+        cons(
+            xa_air_mk_inst(vec![vec![tmp, "i64"]], "l.add", vec![off, vec![sym("imm-i"), 8]], None, None, None),
+            acc
+        )
+    };
+    let lo = concat(nm.to_string(), "%lo");
+    let hi = concat(nm.to_string(), "%hi");
+    let ty = vec![sym("imm-type"), "i64"];
+    let base = nth(1, args);
+    let vt1 = {
+        let __th_1 = vt;
+        let __th_2 = xa_be_wasm_mput(tmp, vec![tmp, "i64", None], __th_1);
+        let __th_3 = xa_be_wasm_mput(lo, vec![lo, "i64", None], __th_2);
+        xa_be_wasm_mput(hi, vec![hi, "i64", None], __th_3)
+    };
+    cons(
+        if al_truthy(&(ld)) {
+            cons(
+                xa_air_mk_inst(vec![vec![hi, "i64"]], "l.load", vec![ty, base, off8], None, None, None),
+                cons(xa_air_mk_inst(vec![vec![lo, "i64"]], "l.load", vec![ty, base, off], None, None, None), pre)
+            )
+        } else {
+            cons(
+                xa_air_mk_inst(None, "l.store", vec![ty, base, off8, vec![sym("var"), hi]], None, None, None),
+                cons(
+                    xa_air_mk_inst(None, "l.store", vec![ty, base, off, vec![sym("var"), lo]], None, None, None),
+                    pre
+                )
+            )
+        },
+        vt1
+    )
+}
+
+/// Scalarize one block's instructions. Returns (insts-rev . valtbl).
+pub fn xa_be_wasm_ns_insts(insts: Val, i: Val, n: Val, bi: Val, c: Val, vt: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(acc, vt)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let v = nth(3, xa_air_inst_args(ins));
+        let nm = (if (op == "v.load") { xa_air_v_dst_name(head(xa_air_inst_dsts(ins))) } else { (if ((op == "v.store") && al_eq(xa_air_v_op_tag(v), sym("var"))) { nth(1, v) } else { None }) });
+        let r = if al_truthy(&(xa_be_wasm_ns_p(nm, c))) {
+            xa_be_wasm_ns_split(ins, nm, bi, i, vt, acc)
+        } else {
+            cons(cons(ins, acc), vt)
+        };
+        xa_be_wasm_ns_insts(insts, al_wrap((i + 1)), n, bi, c, tail(r), head(r))
+    }
+}
+
+/// Scalarize every block. Returns (blocks-rev . valtbl).
+pub fn xa_be_wasm_ns_blks(blks: Val, i: Val, n: Val, c: Val, vt: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(acc, vt)
+    } else {
+        let b = xa_air_v_blk_at(blks, i);
+        let insts = xa_air_blk_insts(b);
+        let r = xa_be_wasm_ns_insts(insts, 0, xa_air_v_ninsts(insts), i, c, vt, None);
+        let b1 = xa_air_mk_blk(
+            xa_air_blk_id(b),
+            xa_air_blk_name(b),
+            xa_air_blk_params(b),
+            xa_air_list_to_vec(reverse(head(r))),
+            xa_air_blk_term(b),
+            xa_air_blk_attrs(b)
+        );
+        xa_be_wasm_ns_blks(blks, al_wrap((i + 1)), n, c, tail(r), cons(b1, acc))
+    }
+}
+
+/// --wasm-no-simd: lower the 128-bit copies of the runtime (a v.load feeding only v.stores, as in the GC's object
+/// moves) to scalar i64 loads and stores; any other vector code is left for the fail-closed pre-scan.
+pub fn xa_be_wasm_nosimd_fn(fn_: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = xa_air_v_nblks(blks);
+    let c = xa_be_wasm_ns_count(blks, 0, nb, vec![HashMap::new(), HashMap::new(), HashMap::new()]);
+    if ((nth(2, c)).len() == 0) {
+        fn_
+    } else {
+        let r = xa_be_wasm_ns_blks(blks, 0, nb, c, {
+            let vt = xa_air_fn_valtbl(fn_);
+            if vt.is_none() {
+                HashMap::new()
+            } else {
+                vt
+            }
+        }, None);
+        xa_air_mk_fn(
+            xa_air_fn_name(fn_),
+            xa_air_fn_params(fn_),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            xa_air_list_to_vec(reverse(head(r))),
+            tail(r),
+            xa_air_fn_valord(fn_),
+            xa_air_fn_blkidx(fn_),
+            xa_air_fn_attrs(fn_)
+        )
     }
 }
 

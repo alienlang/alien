@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 50 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1927,6 +1927,7 @@ func xacPrintHelp() int64 {
 	print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
 	print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
 	print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+	xacPrintHelpWasm()
 	print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
 	print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
 	print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)")
@@ -1988,6 +1989,26 @@ func xacPrintHelp() int64 {
 	print("  --workers <N>             Parallel compile workers for --xao-cache")
 	print("  --compiler, --native-compiler <path>")
 	print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
+	xacPrintHelpRun()
+	print("  --help, -h                Show this help message")
+	return 0
+}
+
+// Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
+// !caps: !io
+func xacPrintHelpWasm() int64 {
+	print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)")
+	print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)")
+	print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery")
+	print("  --wasm-strip              wasm32: omit the custom name section")
+	print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)")
+	print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-compact --wasm-strip --wasm-min-pages 1")
+	return 0
+}
+
+// Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
+// !caps: !io
+func xacPrintHelpRun() int64 {
 	print("")
 	print("Execution (--run / --call / --jit-aln):")
 	print("  --run, --call <fn>        Exported function to invoke on compiled binary or JIT")
@@ -1999,7 +2020,6 @@ func xacPrintHelp() int64 {
 	print("  --bench <N>               Run benchmark loop N iterations")
 	print("  --gc-stats                Print GC statistics")
 	print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
-	print("  --help, -h                Show this help message")
 	return 0
 }
 
@@ -2254,6 +2274,16 @@ func xacWindowsTargetP(opts XacOpts) bool {
 func xacWasmTargetP(opts XacOpts) bool {
 	return (alEqual(alGet(opts, "target"), "wasm32-unknown-unknown") ||
 		alEqual(alGet(opts, "target"), "wasm32-wasi"))
+}
+
+// Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-compact/-strip/-embedded/-min-pages) is set.
+func xacWasmFlagsP(opts XacOpts) bool {
+	return (alTruthy(alGet(opts, "wasm-no-eh")) ||
+		alTruthy(alGet(opts, "wasm-no-simd")) ||
+		alTruthy(alGet(opts, "wasm-compact")) ||
+		alTruthy(alGet(opts, "wasm-strip")) ||
+		alTruthy(alGet(opts, "wasm-embedded")) ||
+		(!(alGet(opts, "wasm-min-pages") == nil)))
 }
 
 // Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -2568,6 +2598,16 @@ func xacBoolFlagKey(a string) any {
 		return "no-actor-fastpath"
 	} else if alEqual(a, "--lib") {
 		return "lib"
+	} else if alEqual(a, "--wasm-no-eh") {
+		return "wasm-no-eh"
+	} else if alEqual(a, "--wasm-no-simd") {
+		return "wasm-no-simd"
+	} else if alEqual(a, "--wasm-compact") {
+		return "wasm-compact"
+	} else if alEqual(a, "--wasm-strip") {
+		return "wasm-strip"
+	} else if alEqual(a, "--wasm-embedded") {
+		return "wasm-embedded"
 	} else if alEqual(a, "--auto-xao") {
 		return "auto-xao"
 	} else if alEqual(a, "--raw") {
@@ -2688,6 +2728,8 @@ func xacUintFlagKey(a string) any {
 		return "workers"
 	} else if alEqual(a, "--bench") {
 		return "bench"
+	} else if alEqual(a, "--wasm-min-pages") {
+		return "wasm-min-pages"
 	} else {
 		return nil
 	}

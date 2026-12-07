@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 0 structs | 64 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 62 effectful]
 # effects: sys-exec=14
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -232,21 +232,7 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
                                                                                                                         )
                                                                                                                         if al_truthy(opts.get("json"))
                                                                                                                         else (xac_forward_io(out, err), xac_err(("xao linker produced no output: " + bin_path)))[-1]
-                                                                                                                    ) if (not al_truthy(xac_regular_file_p(bin_path))) else (
-                                                                                                                        lambda gcsz_s:
-                                                                                                                            (
-                                                                                                                                lambda pr:
-                                                                                                                                    (
-                                                                                                                                        xac_err_opts(opts, "compile", tail(pr), 1, t0)
-                                                                                                                                        if (head(pr) is None)
-                                                                                                                                        else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
-                                                                                                                                    )
-                                                                                                                            )((
-                                                                                                                                    xac_patch_elf_gc_size(bin_path, gcsz_s)
-                                                                                                                                    if al_truthy(xac_pos_uint_str(gcsz_s))
-                                                                                                                                    else cons(True, "")
-                                                                                                                                ))
-                                                                                                                    )(opts.get("gc-size"))))))[-1]
+                                                                                                                    ) if (not al_truthy(xac_regular_file_p(bin_path))) else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1]))))[-1]
                                                                                                             )(nth(2, ex))
                                                                                                     )(nth(1, ex))
                                                                                             )(nth(0, ex))
@@ -536,7 +522,12 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
             )
         )
         in_flags = xac_input_flags(opts)
-        tail0 = ["--out-elf", bin_path]
+        gcsz_s = opts.get("gc-size")
+        tail0 = (
+            ["--out-elf", bin_path, "--gc-size", gcsz_s]
+            if al_truthy(xac_pos_uint_str(gcsz_s))
+            else ["--out-elf", bin_path]
+        )
         tail1 = (append(tail0, ["--no-typecheck"]) if al_truthy(opts.get("no-typecheck")) else (append(tail0, ["--strict-types"]) if al_truthy(opts.get("strict-types")) else tail0))
         lse_f = (xac_a64_lse_flag(opts) if al_truthy(is_a64) else None)
         tail_2 = (append(tail1, ["--", lse_f]) if (not (lse_f is None)) else tail1)
@@ -606,233 +597,6 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
         )))))
         return sys_exec(cmd, "")
 
-# Read a little-endian unsigned 16-bit integer from byte string `s` at `off`.
-# local
-def xac_elf_u16(s: str, off: int) -> int:
-    return (al_at(s, off) | al_wrap((al_at(s, al_wrap((off + 1))) << 8)))
-
-# Read a little-endian unsigned 32-bit integer from byte string `s` at `off`.
-# local
-def xac_elf_u32(s: str, off: int) -> int:
-    return ((al_at(s, off) | al_wrap((al_at(s, al_wrap((off + 1))) << 8))) | (al_wrap((al_at(s, al_wrap((off + 2))) << 16)) | al_wrap((al_at(s, al_wrap((off + 3))) << 24))))
-
-# Read a little-endian 64-bit integer from byte string `s` at `off` (valid for file offsets, sizes, and user vaddrs).
-# local
-def xac_elf_u64_lo(s: str, off: int) -> int:
-    return (xac_elf_u32(s, off) + (xac_elf_u32(s, al_wrap((off + 4))) * 4294967296))
-
-# Return true when `rem` consecutive bytes of `s` starting at `off` are all zero.
-# local
-def xac_elf_zeros_p(s: str, off: int, rem: int) -> bool:
-    if (rem <= 0):
-        return True
-    elif (not al_num_eq(al_at(s, off), 0)):
-        return None
-    else:
-        return xac_elf_zeros_p(s, al_wrap((off + 1)), al_wrap((rem - 1)))
-
-# Return true when `rem` consecutive bytes of `s` starting at `off` are all 0xFF.
-# local
-def xac_elf_ff8_p(s: str, off: int, rem: int) -> bool:
-    if (rem <= 0):
-        return True
-    elif (not al_num_eq(al_at(s, off), 255)):
-        return None
-    else:
-        return xac_elf_ff8_p(s, al_wrap((off + 1)), al_wrap((rem - 1)))
-
-# Match the exact 424-byte runtime global scalar layout centered at `rt_semi_size` (`33554432`) in RW PT_LOAD.
-# local
-def xac_elf_semi_match_p(seg: str, pos: int) -> bool:
-    return (
-        (
-            (
-                (
-                    (
-                        (
-                            (
-                                (
-                                    (
-                                        xac_elf_ff8_p(seg, al_wrap((pos + 336)), 8)
-                                        if al_truthy(xac_elf_zeros_p(seg, al_wrap((pos + 40)), 296))
-                                        else None
-                                    )
-                                    if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 36))), 0)
-                                    else None
-                                )
-                                if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 32))), 2)
-                                else None
-                            )
-                            if al_truthy(xac_elf_zeros_p(seg, al_wrap((pos + 8)), 24))
-                            else None
-                        )
-                        if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 4))), 0)
-                        else None
-                    )
-                    if al_num_eq(xac_elf_u32(seg, pos), 33554432)
-                    else None
-                )
-                if al_truthy(xac_elf_zeros_p(seg, al_wrap((pos - 80)), 80))
-                else None
-            )
-            if (al_wrap((pos + 344)) <= al_len(seg))
-            else None
-        )
-        if (pos >= 80)
-        else None
-    )
-
-# Scan 8-byte aligned offsets in RW PT_LOAD for a unique `rt_semi_size` structural match; returns offset or -1.
-# local
-def xac_elf_find_semi_loop(seg: str, pos: int, lim: int, found: int) -> int:
-    if (pos > lim):
-        return found
-    elif al_truthy(xac_elf_semi_match_p(seg, pos)):
-        if (found >= 0):
-            return -1
-        else:
-            return xac_elf_find_semi_loop(seg, al_wrap((pos + 8)), lim, pos)
-    else:
-        return xac_elf_find_semi_loop(seg, al_wrap((pos + 8)), lim, found)
-
-# Locate `rt_semi_size` within the RW PT_LOAD prefix (fast path at canonical offset, else unique scan).
-# local
-def xac_elf_find_semi(seg: str, is_a64: bool) -> int:
-    fast = (1040 if al_truthy(is_a64) else 456)
-    if al_truthy(xac_elf_semi_match_p(seg, fast)):
-        return fast
-    else:
-        return xac_elf_find_semi_loop(seg, 80, al_wrap((al_len(seg) - 344)), -1)
-
-# Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
-# local
-def xac_elf_find_a64_movz(chunk: str, pos: int) -> int:
-    if (al_wrap((pos + 16)) > al_len(chunk)):
-        return -1
-    elif (al_num_eq(xac_elf_u32(chunk, pos), 3533703189) and
-        al_num_eq(xac_elf_u32(chunk, al_wrap((pos + 4))), 3531603991) and
-        al_num_eq(xac_elf_u32(chunk, al_wrap((pos + 8))), 3531604022) and
-        al_num_eq(xac_elf_u32(chunk, al_wrap((pos + 12))), 3943891679)):
-        return pos
-    else:
-        return xac_elf_find_a64_movz(chunk, al_wrap((pos + 4)))
-
-# Scan ELF64 program headers to find the RX PT_LOAD `(p_offset . p_vaddr)` and RW PT_LOAD `(p_offset . p_filesz)`.
-# local
-def xac_elf_scan_phdrs(ph: str, idx: int, phnum: int, phent: int, rx: Any, rw: Any) -> tuple[Any, Any]:
-    if (idx >= phnum):
-        return cons(rx, rw)
-    else:
-        off = al_wrap((idx * phent))
-        ptype = xac_elf_u32(ph, off)
-        pflags = xac_elf_u32(ph, al_wrap((off + 4)))
-        poff = xac_elf_u64_lo(ph, al_wrap((off + 8)))
-        pvaddr = xac_elf_u64_lo(ph, al_wrap((off + 16)))
-        pfsz = xac_elf_u64_lo(ph, al_wrap((off + 32)))
-        rx1 = (
-            cons(poff, pvaddr)
-            if ((rx is None) and al_num_eq(ptype, 1) and (not al_num_eq((pflags & 1), 0)))
-            else rx
-        )
-        rw1 = (
-            cons(poff, pfsz)
-            if ((rw is None) and al_num_eq(ptype, 1) and (not al_num_eq((pflags & 2), 0)))
-            else rw
-        )
-        return xac_elf_scan_phdrs(ph, al_wrap((idx + 1)), phnum, phent, rx1, rw1)
-
-# Clamp and align compile-time `--gc-size` into `[65536, 1073741824]` (4 KiB on x86-64, 64 KiB on AArch64).
-# local
-def xac_clamp_elf_gc_size(raw: str, is_a64: bool) -> int:
-    v0 = xac_parse_uint(raw)
-    v1 = (65536 if (v0 is None) else (65536 if (v0 < 65536) else (1073741824 if (v0 > 1073741824) else v0)))
-    v2 = ((al_wrap((v1 + 65535)) & -65536) if al_truthy(is_a64) else (al_wrap((v1 + 4095)) & -4096))
-    if (v2 > 1073741824):
-        return 1073741824
-    else:
-        return v2
-
-# Patch an open ELF64 executable fd in place with compile-time `--gc-size` (x86-64 `rt_semi_size`, AArch64 `rt_semi_size` + `_start` x21).
-# local
-# !caps: !fs
-def xac_patch_elf_gc_size_fd(fd: int, gcsz_s: str) -> XacResult[str]:
-    hdr = fd_pread(fd, 64, 0)
-    if ((al_len(hdr) < 64) or
-        (not al_num_eq(al_at(hdr, 0), 127)) or
-        (not al_num_eq(al_at(hdr, 1), 69)) or
-        (not al_num_eq(al_at(hdr, 2), 76)) or
-        (not al_num_eq(al_at(hdr, 3), 70)) or
-        (not al_num_eq(al_at(hdr, 4), 2))):
-        return cons(None, "cannot apply --gc-size: output is not an ELF64 executable")
-    else:
-        mach = xac_elf_u16(hdr, 18)
-        is_a64 = al_bool(al_num_eq(mach, 183))
-        e_entry = xac_elf_u64_lo(hdr, 24)
-        phoff = xac_elf_u64_lo(hdr, 32)
-        phent = xac_elf_u16(hdr, 54)
-        phnum = xac_elf_u16(hdr, 56)
-        if (((not al_num_eq(mach, 62)) and (not al_truthy(is_a64))) or
-            (phent < 56) or
-            (phnum <= 0) or
-            (phnum > 64)):
-            return cons(None, "cannot apply --gc-size: unsupported ELF64 header layout")
-        else:
-            ph = fd_pread(fd, al_wrap((phent * phnum)), phoff)
-            segs = (
-                cons(None, None)
-                if (al_len(ph) < al_wrap((phent * phnum)))
-                else xac_elf_scan_phdrs(ph, 0, phnum, phent, None, None)
-            )
-            rx = head(segs)
-            rw = tail(segs)
-            if ((rx is None) or (rw is None)):
-                return cons(None, "cannot apply --gc-size: missing ELF64 PT_LOAD segments")
-            else:
-                rw_off = head(rw)
-                rw_sz = tail(rw)
-                scan_sz = (4096 if (rw_sz > 4096) else rw_sz)
-                seg = fd_pread(fd, scan_sz, rw_off)
-                semi_rel = xac_elf_find_semi(seg, is_a64)
-                if (semi_rel < 0):
-                    return cons(None, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image")
-                else:
-                    sz = xac_clamp_elf_gc_size(gcsz_s, is_a64)
-                    sz_bytes = bytes_concat([bytes_u32((sz & 4294967295)), bytes_u32(0)])
-                    w1 = fd_pwrite(fd, sz_bytes, al_wrap((rw_off + semi_rel)))
-                    if (not al_num_eq(w1, 8)):
-                        return cons(None, "cannot apply --gc-size: failed writing rt_semi_size")
-                    elif (not al_truthy(is_a64)):
-                        return cons(True, "")
-                    else:
-                        entry_off = al_wrap((head(rx) + al_wrap((e_entry - tail(rx)))))
-                        chunk = fd_pread(fd, 256, entry_off)
-                        mrel = (56 if al_num_eq(xac_elf_find_a64_movz(chunk, 56), 56) else xac_elf_find_a64_movz(chunk, 0))
-                        if (mrel < 0):
-                            return cons(None, "cannot apply --gc-size: AArch64 _start nursery immediate not found")
-                        else:
-                            k = (sz >> 16)
-                            insn = (3533701141 | al_wrap(((k & 65535) << 5)))
-                            w2 = fd_pwrite(fd, bytes_u32(insn), al_wrap((entry_off + mrel)))
-                            if al_num_eq(w2, 4):
-                                return cons(True, "")
-                            else:
-                                return cons(None, "cannot apply --gc-size: failed writing AArch64 _start nursery immediate")
-
-# Propagate compile-time `--gc-size` into a staged ELF64 executable without altering file permissions.
-# Uses portable `fd-open` flags 66 = O_RDWR (2) | O_NOFOLLOW (64) (`O_CREAT` is bit 4 in `rt_w1f_flags`).
-# !caps: (!fs !try)
-def xac_patch_elf_gc_size(bin_path: str, gcsz_s: str) -> XacResult[str]:
-    fd = fd_open(bin_path, 66, 0)
-    if (fd < 0):
-        return cons(None, ("cannot open staged ELF for --gc-size propagation: " + bin_path))
-    else:
-        tr = xa_try((lambda : xac_patch_elf_gc_size_fd(fd, gcsz_s)))
-        _cl = fd_close(fd)
-        if al_eq(al_at(tr, 0), sym("ok")):
-            return al_at(tr, 1)
-        else:
-            return cons(None, ("failed applying --gc-size to ELF64 output: " + str(al_at(tr, 1))))
-
 # Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 # !caps: (!io !fs !exec !try)
 def xac_build_elf_as(opts: XacOpts, compiler: str, bin_path: str, bname: str, t0: int, emit_ok: bool) -> int:
@@ -858,16 +622,7 @@ def xac_build_elf_as(opts: XacOpts, compiler: str, bin_path: str, bname: str, t0
                 xac_forward_io(out, err)
                 return xac_err("compiler produced no output")
         else:
-            gcsz_s = opts.get("gc-size")
-            pr = (
-                xac_patch_elf_gc_size(bin_path, gcsz_s)
-                if al_truthy(xac_pos_uint_str(gcsz_s))
-                else cons(True, "")
-            )
-            if (head(pr) is None):
-                return xac_err_opts(opts, "compile", tail(pr), 1, t0)
-            else:
-                return xac_finish_build_sized(opts, bin_path, bname, err, t0, emit_ok, nth(0, st))
+            return xac_finish_build_sized(opts, bin_path, bname, err, t0, emit_ok, nth(0, st))
 
 # Compile an Alien source or manifest to an x86-64 ELF64 binary under the `x86-64` backend label.
 # !caps: (!io !fs !exec !try)
@@ -1152,7 +907,7 @@ def xac_stock_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> X
     r9 = cons(("--no-shake" if al_truthy(opts.get("no-shake")) else "--shake"), r8)
     r10 = xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts"))
     lse_f = xac_a64_lse_flag(opts)
-    r10a = (cons(lse_f, r10) if (not (lse_f is None)) else r10)
+    r10a = xac_push_wasm_flags(opts, (cons(lse_f, r10) if (not (lse_f is None)) else r10))
     man = opts.get("manifest")
     r11 = (
         xac_push_opt_kv(r10a, "--aln-manifest", man)
@@ -2628,6 +2383,9 @@ def xac_validate_obj_outputs(opts: XacOpts, compiler: str) -> Any:
     e6 = (e5 if al_truthy(e5) else xac_validate_out_path(opts, "--emit-modulemap", mm, compiler))
     if (not (e6 is None)):
         return e6
+    elif (al_truthy(xac_wasm_flags_p(opts)) and
+        (not (al_truthy(xac_wasm_target_p(opts)) and (not (out_obj is None))))):
+        return "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>"
     elif (not (xac_soname_err(opts) is None)):
         return xac_soname_err(opts)
     elif ((not (hdr is None)) and
@@ -3123,4 +2881,14 @@ def xac_skip_str_bytes(s: str, idx: int, n: int) -> int:
             return xac_skip_str_bytes(s, al_wrap((idx + 2)), n)
         else:
             return xac_skip_str_bytes(s, al_wrap((idx + 1)), n)
+
+# Forward the opt-in embedded wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+# --wasm-min-pages after it still overrides its page floor.
+def xac_push_wasm_flags(opts: XacOpts, rev: XacStrlist) -> XacStrlist:
+    r0 = xac_push_opt_flag(rev, "--wasm-embedded", opts.get("wasm-embedded"))
+    r1 = xac_push_opt_flag(r0, "--wasm-no-eh", opts.get("wasm-no-eh"))
+    r2 = xac_push_opt_flag(r1, "--wasm-no-simd", opts.get("wasm-no-simd"))
+    r3 = xac_push_opt_flag(r2, "--wasm-compact", opts.get("wasm-compact"))
+    r4 = xac_push_opt_flag(r3, "--wasm-strip", opts.get("wasm-strip"))
+    return xac_push_opt_kv(r4, "--wasm-min-pages", opts.get("wasm-min-pages"))
 

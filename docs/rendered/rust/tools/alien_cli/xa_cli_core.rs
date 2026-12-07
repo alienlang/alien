@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 50 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1775,6 +1775,7 @@ pub fn xac_print_help() -> i64 {
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools");
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)");
     print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports");
+    xac_print_help_wasm();
     print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols");
     print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header");
     print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)");
@@ -1836,6 +1837,26 @@ pub fn xac_print_help() -> i64 {
     print("  --workers <N>             Parallel compile workers for --xao-cache");
     print("  --compiler, --native-compiler <path>");
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)");
+    xac_print_help_run();
+    print("  --help, -h                Show this help message");
+    0
+}
+
+/// Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
+// !caps: !io
+pub fn xac_print_help_wasm() -> i64 {
+    print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)");
+    print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)");
+    print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery");
+    print("  --wasm-strip              wasm32: omit the custom name section");
+    print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)");
+    print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-compact --wasm-strip --wasm-min-pages 1");
+    0
+}
+
+/// Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
+// !caps: !io
+pub fn xac_print_help_run() -> i64 {
     print("");
     print("Execution (--run / --call / --jit-aln):");
     print("  --run, --call <fn>        Exported function to invoke on compiled binary or JIT");
@@ -1847,7 +1868,6 @@ pub fn xac_print_help() -> i64 {
     print("  --bench <N>               Run benchmark loop N iterations");
     print("  --gc-stats                Print GC statistics");
     print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)");
-    print("  --help, -h                Show this help message");
     0
 }
 
@@ -2115,6 +2135,23 @@ pub fn xac_windows_target_p(opts: XacOpts) -> bool {
 /// Check whether the parsed CLI options target WebAssembly (wasm32-unknown-unknown or wasm32-wasi).
 pub fn xac_wasm_target_p(opts: XacOpts) -> bool {
     ((opts.get("target") == "wasm32-unknown-unknown") || (opts.get("target") == "wasm32-wasi"))
+}
+
+/// Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-compact/-strip/-embedded/-min-pages) is set.
+pub fn xac_wasm_flags_p(opts: XacOpts) -> bool {
+    al_or(
+        opts.get("wasm-no-eh"),
+        || al_or(
+            opts.get("wasm-no-simd"),
+            || al_or(
+                opts.get("wasm-compact"),
+                || al_or(
+                    opts.get("wasm-strip"),
+                    || al_or(opts.get("wasm-embedded"), || (!opts.get("wasm-min-pages").is_none()))
+                )
+            )
+        )
+    )
 }
 
 /// Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -2491,6 +2528,16 @@ fn xac_bool_flag_key(a: String) -> Val {
         "no-actor-fastpath"
     } else if (a == "--lib") {
         "lib"
+    } else if (a == "--wasm-no-eh") {
+        "wasm-no-eh"
+    } else if (a == "--wasm-no-simd") {
+        "wasm-no-simd"
+    } else if (a == "--wasm-compact") {
+        "wasm-compact"
+    } else if (a == "--wasm-strip") {
+        "wasm-strip"
+    } else if (a == "--wasm-embedded") {
+        "wasm-embedded"
     } else if (a == "--auto-xao") {
         "auto-xao"
     } else if (a == "--raw") {
@@ -2611,6 +2658,8 @@ fn xac_uint_flag_key(a: String) -> Val {
         "workers"
     } else if (a == "--bench") {
         "bench"
+    } else if (a == "--wasm-min-pages") {
+        "wasm-min-pages"
     } else {
         None
     }
