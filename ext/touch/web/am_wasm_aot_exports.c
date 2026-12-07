@@ -20,6 +20,8 @@
 /* Pin wasm32 AmExecCtx & AmArena field offsets used by lib/touch/aot_wasm32.aln. */
 _Static_assert(sizeof(void *) == 4U, "wasm32 pointer size");
 _Static_assert(offsetof(AmExecCtx, arena) == 4U, "AmExecCtx.arena offset changed (sync aot_wasm32.aln)");
+_Static_assert(offsetof(AmExecCtx, spaces) == 8U, "AmExecCtx.spaces offset changed (sync aot_wasm32_stubs.aln)");
+_Static_assert(offsetof(AmExecCtx, nspaces) == 40U, "AmExecCtx.nspaces offset changed (sync aot_wasm32_stubs.aln)");
 _Static_assert(offsetof(AmExecCtx, depth) == 44U, "AmExecCtx.depth offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmExecCtx, fuel) == 48U, "AmExecCtx.fuel offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmExecCtx, work) == 56U, "AmExecCtx.work offset changed (sync aot_wasm32.aln)");
