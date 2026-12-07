@@ -289,6 +289,8 @@
     (if (fx>= si ns) acc
       (let ((zm (pvec-ref (c/dwstripe-zones (pvec-ref sts si)) ci)))
         (stripe-col-zone-lp sts ci (fx+ si 1) ns (if (null acc) zm (c/dw-zone-merge acc zm))))))
+  ;; One aggregate answered from merged zone maps alone, or nil when the zones cannot answer it exactly: COUNT(col)
+  ;; is rows minus NULLs, and MIN/MAX decline on possible +/-Inf, NaN (MAX) or an unknown string bound.
   (def- meta-agg-one ((tbl c/DwTable) (sp p/DwAggSpec)) -> (? s/DwVal)
     (let ((sc (c/dwtable-schema tbl))
           (sts (c/dwtable-stripes tbl))
@@ -305,7 +307,7 @@
                     (if (null zm) (s/DwValI64 0)
                       (match zm
                         ((c/IntZone _ _ nn _ _) (s/DwValI64 nn))
-                        ((c/FltZone _ _ fc _ nanc _) (s/DwValI64 (fx+ fc nanc)))
+                        ((c/FltZone _ _ _ nl _ _) (s/DwValI64 (fx- (c/dwtable-total-rows tbl) nl)))
                         ((c/StrZone _ _ _ _ _ nn _ _) (s/DwValI64 nn))))))))))
         (p/AggMin
          (if (or (not (null ex)) (fx< ci 0)) nil
@@ -318,12 +320,12 @@
                       ((c/IntZone mn _ nn _ _)
                        (if (fx= nn 0) (s/DwValNull)
                          (match ty (s/DwI32 (s/DwValI32 mn)) (s/DwDate32 (s/DwValI32 mn)) (_ (s/DwValI64 mn)))))
-                      ((c/FltZone mn _ fc _ nanc _)
-                       (cond ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull)) ((fx= fc 0) nil)
+                      ((c/FltZone mn _ fc _ nanc fl)
+                       (cond ((c/dw-zone-flt-inf-p fl) nil) ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull)) ((fx= fc 0) nil)
                              (t (match ty (s/DwF32 (s/DwValF32 mn)) (_ (s/DwValF64 mn))))))
-                      ((c/StrZone _ _ mns _ _ nn _ _)
-                       (if (fx= nn 0) (s/DwValNull)
-                         (match ty (s/DwBytes (s/DwValBytes mns)) (_ (s/DwValStr mns))))))))))))
+                      ((c/StrZone _ _ mns _ hm nn _ _)
+                       (cond ((fx= nn 0) (s/DwValNull)) ((not hm) nil)
+                             (t (match ty (s/DwBytes (s/DwValBytes mns)) (_ (s/DwValStr mns)))))))))))))
         (p/AggMax
           (if (or (not (null ex)) (fx< ci 0))
             nil
@@ -341,8 +343,8 @@
                       ((c/IntZone _ mx nn _ _)
                        (if (fx= nn 0) (s/DwValNull)
                          (match ty (s/DwI32 (s/DwValI32 mx)) (s/DwDate32 (s/DwValI32 mx)) (_ (s/DwValI64 mx)))))
-                      ((c/FltZone _ mx fc _ nanc _)
-                       (cond ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull)) ((fx> nanc 0) nil)
+                      ((c/FltZone _ mx fc _ nanc fl)
+                       (cond ((c/dw-zone-flt-inf-p fl) nil) ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull)) ((fx> nanc 0) nil)
                              (t (match ty (s/DwF32 (s/DwValF32 mx)) (_ (s/DwValF64 mx))))))
                       ((c/StrZone _ _ _ mxs hm nn _ _)
                         (cond
@@ -874,7 +876,7 @@
       (if (null zm) nil
         (match zm
           ((c/IntZone mn mx nn _ _)
-           (if (and (fx> nn 0) (fx>= mx mn) (fx< (fx- mx mn) max-span)) (cons mn (fx+ (fx- mx mn) 1)) nil))
+           (if (and (fx> nn 0) (fx>= mx mn) (c/dw-zone-span-below-p mn mx max-span)) (cons mn (fx+ (fx- mx mn) 1)) nil))
           (_ nil)))))
 
   (def dw-vec-plan-grp ((tbl c/DwTable) (gcs (pvec i64)) (specs (pvec p/DwAggSpec))) -> (? DwGrpPlan)
