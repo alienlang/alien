@@ -96,30 +96,25 @@
       (let ((x (f64-vec-ref keys i)))
         (if (f64= x x) (key-bytes keys (fx+ i 1) n (strbuf-push-f64! sb (f64+ x 0.0))) sb))))
 
-  ;; Stores [index, hi32, lo32] triples of the order-preserving unsigned image of every key (sign bit set for
-  ;; non-negative keys, all bits flipped for negative ones) at the start of the radix workspace.
-  (def- radix-load ((s str) (i i64) (n i64) (w !i64-vec)) -> !i64-vec
-    (if (fx>= i n) w
-      (let* ((lo (bytes-u32-at s (fx* 8 i))) (hi (bytes-u32-at s (fx+ (fx* 8 i) 4)))
-             (neg (fx>= hi 2147483648)) (j (fx* 3 i))
-             ((a !i64-vec) (i64-vec-set (i64-vec-set w j i) (fx+ j 1) (if neg (fxxor hi 4294967295) (fx+ hi 2147483648)))))
-        (radix-load s (fx+ i 1) n (i64-vec-set a (fx+ j 2) (if neg (fxxor lo 4294967295) lo))))))
-
   ;; Increments histogram lane k of the radix workspace w (a variable) in place.
   (defmacro radix-bump (w k)
     `(let ((rb-k ,k)) (i64-vec-set ,w rb-k (fx+ (i64-vec-ref ,w rb-k) 1))))
 
-  ;; Counts the six digits (11, 11 and 10 bits of lo32, then of hi32) of every key in one pass into six
-  ;; 2048-lane histograms starting at lane c.
-  (def- radix-count ((w !i64-vec) (i i64) (n i64) (c i64)) -> !i64-vec
+  ;; Loads the order-preserving unsigned image of every key (sign bit set for non-negative keys, all bits flipped
+  ;; for negative ones): its high half to lane hb + i and the packed word (lo32 << 23) | i to lane p + i (rows are
+  ;; below 2^23), while counting the six digits (11, 11 and 10 bits of lo32, then of hi32) into the six 2048-lane
+  ;; histograms from lane c.
+  (def- radix-load ((s str) (i i64) (n i64) (hb i64) (p i64) (c i64) (w !i64-vec)) -> !i64-vec
     (if (fx>= i n) w
-      (let* ((j (fx* 3 i)) (h (i64-vec-ref w (fx+ j 1))) (l (i64-vec-ref w (fx+ j 2)))
-             ((w1 !i64-vec) (radix-bump w (fx+ c (fxand l 2047))))
+      (let* ((lo (bytes-u32-at s (fx* 8 i))) (hi (bytes-u32-at s (fx+ (fx* 8 i) 4))) (neg (fx>= hi 2147483648))
+             (h (if neg (fxxor hi 4294967295) (fx+ hi 2147483648))) (l (if neg (fxxor lo 4294967295) lo))
+             ((a !i64-vec) (i64-vec-set (i64-vec-set w (fx+ hb i) h) (fx+ p i) (fxor (fxshl l 23) i)))
+             ((w1 !i64-vec) (radix-bump a (fx+ c (fxand l 2047))))
              ((w2 !i64-vec) (radix-bump w1 (fx+ c (fx+ 2048 (fxand (fxshr l 11) 2047)))))
              ((w3 !i64-vec) (radix-bump w2 (fx+ c (fx+ 4096 (fxshr l 22)))))
              ((w4 !i64-vec) (radix-bump w3 (fx+ c (fx+ 6144 (fxand h 2047)))))
              ((w5 !i64-vec) (radix-bump w4 (fx+ c (fx+ 8192 (fxand (fxshr h 11) 2047))))))
-        (radix-count (radix-bump w5 (fx+ c (fx+ 10240 (fxshr h 22)))) (fx+ i 1) n c))))
+        (radix-load s (fx+ i 1) n hb p c (radix-bump w5 (fx+ c (fx+ 10240 (fxshr h 22))))))))
 
   ;; Turns one histogram into exclusive bucket offsets in place.
   (def- radix-scan ((w !i64-vec) (k i64) (end i64) (acc i64)) -> !i64-vec
@@ -127,43 +122,46 @@
       (let ((v (i64-vec-ref w k)))
         (radix-scan (i64-vec-set w k acc) (fx+ k 1) end (fx+ acc v)))))
 
-  ;; Stable scatter of the n triples at lane so into lane dst, bucketed by the digit (key >> shift) & mask of
-  ;; hi32 (lane 1) or lo32 (lane 2) through the offsets at lane cb.
-  (def- radix-move ((w !i64-vec) (so i64) (dst i64) (cb i64) (lane i64) (shift i64) (mask i64) (i i64) (n i64)) -> !i64-vec
+  ;; Stable scatter of the n packed words at lane so into lane dst, bucketed by the digit (word >> shift) & mask
+  ;; through the offsets at lane cb: one word per row, with its key half above the row bits.
+  (def- radix-move ((w !i64-vec) (so i64) (dst i64) (cb i64) (shift i64) (mask i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) w
-      (let* ((j (fx+ so (fx* 3 i))) (idx (i64-vec-ref w j)) (h (i64-vec-ref w (fx+ j 1))) (l (i64-vec-ref w (fx+ j 2)))
-             (slot (fx+ cb (fxand (fxshr (if (fx= lane 1) h l) shift) mask))) (pos (i64-vec-ref w slot))
-             (d (fx+ dst (fx* 3 pos)))
-             ((a !i64-vec) (i64-vec-set (i64-vec-set w slot (fx+ pos 1)) d idx)))
-        (radix-move (i64-vec-set (i64-vec-set a (fx+ d 1) h) (fx+ d 2) l) so dst cb lane shift mask (fx+ i 1) n))))
+      (let* ((x (i64-vec-ref w (fx+ so i))) (slot (fx+ cb (fxand (fxshr x shift) mask))) (pos (i64-vec-ref w slot)))
+        (radix-move (i64-vec-set (i64-vec-set w slot (fx+ pos 1)) (fx+ dst pos) x) so dst cb shift mask (fx+ i 1) n))))
 
-  ;; Runs the LSD passes for digits k..5 (lo32 first), skipping any digit that every key shares, and returns
-  ;; the workspace with the sorted triples at lane so.
-  (def- radix-passes ((w !i64-vec) (so i64) (dst i64) (c i64) (k i64) (n i64)) -> (pair i64 i64-vec)
+  ;; Rekeys the n packed words at lane so in place from their low key halves to the high halves at lane hb + row.
+  (def- radix-rekey ((w !i64-vec) (so i64) (hb i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) w
+      (let* ((j (fx+ so i)) (r (fxand (i64-vec-ref w j) 8388607)))
+        (radix-rekey (i64-vec-set w j (fxor (fxshl (i64-vec-ref w (fx+ hb r)) 23) r)) so hb (fx+ i 1) n))))
+
+  ;; Runs the LSD passes for digits k..5 (lo32 first), skipping any digit that every key shares; the words switch
+  ;; to their high key halves before digit 3. Returns the lane of the sorted words and the workspace.
+  (def- radix-passes ((w !i64-vec) (so i64) (dst i64) (hb i64) (c i64) (k i64) (n i64)) -> (pair i64 i64-vec)
     (if (fx>= k 6) (cons so w)
-      (let* ((lane (if (fx< k 3) 2 1)) (shift (fx* 11 (fxmod k 3))) (mask (if (fx= (fxmod k 3) 2) 1023 2047))
-             (cb (fx+ c (fx* 2048 k)))
-             (first (fxand (fxshr (i64-vec-ref w (fx+ so lane)) shift) mask)))
-        (if (fx= (i64-vec-ref w (fx+ cb first)) n)
-          (radix-passes w so dst c (fx+ k 1) n)
-          (radix-passes (radix-move (radix-scan w cb (fx+ cb 2048) 0) so dst cb lane shift mask 0 n)
-                        dst so c (fx+ k 1) n)))))
+      (let* (((v !i64-vec) (if (fx= k 3) (radix-rekey w so hb 0 n) w))
+             (shift (fx+ 23 (fx* 11 (fxmod k 3)))) (mask (if (fx= (fxmod k 3) 2) 1023 2047)) (cb (fx+ c (fx* 2048 k)))
+             (first (fxand (fxshr (i64-vec-ref v so) shift) mask)))
+        (if (fx= (i64-vec-ref v (fx+ cb first)) n)
+          (radix-passes v so dst hb c (fx+ k 1) n)
+          (radix-passes (radix-move (radix-scan v cb (fx+ cb 2048) 0) so dst cb shift mask 0 n) dst so hb c (fx+ k 1) n)))))
 
-  ;; Copies the sorted indices out of the final triple region.
+  ;; Copies the sorted row indices out of the final word region.
   (def- radix-indices ((w i64-vec) (so i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i n) out
-      (radix-indices w so (fx+ i 1) n (i64-vec-set out i (i64-vec-ref w (fx+ so (fx* 3 i)))))))
+      (radix-indices w so (fx+ i 1) n (i64-vec-set out i (fxand (i64-vec-ref w (fx+ so i)) 8388607)))))
 
-  ;; Stable LSD radix argsort of n >= 2 NaN-free keys given as IEEE-754 bytes: the same permutation as the
-  ;; stable comparison merge sort, since both order by key and then by index.
+  ;; Stable LSD radix argsort of 2 <= n < 2^23 NaN-free keys given as IEEE-754 bytes: the same permutation as the
+  ;; stable comparison merge sort, since both order by key and then by index. The 3 n + 12288 lane workspace
+  ;; holds two word regions, the high key halves and the histograms.
   (def- radix-order ((s str) (n i64)) -> i64-vec
-    (let* ((c (fx* 6 n))
-           (r (radix-passes (radix-count (radix-load s 0 n (i64-vec-make (fx+ c 12288) 0)) 0 n c) 0 (fx* 3 n) c 0 n)))
+    (let* ((hb (fx* 2 n)) (c (fx* 3 n))
+           (r (radix-passes (radix-load s 0 n hb 0 c (i64-vec-make (fx+ c 12288) 0)) 0 n hb c 0 n)))
       (radix-indices (cdr r) (car r) 0 n (i64-vec-make n 0))))
 
   ;; Sorts indices of already validated keys in O(n log n) time and O(n) live space: a radix sort on the key
-  ;; bits for 64 or more NaN-free keys whose 6 n + 12288 lane workspace fits the per-vector cap (so never past
-  ;; the 33,554,432-lane vector limit), otherwise the stable merge sort it reproduces.
+  ;; bits for 64 or more NaN-free keys when 6 n + 12288 lanes fit the per-vector cap (its workspace takes
+  ;; 3 n + 12288, so never past the 33,554,432-lane vector limit), otherwise the stable merge sort it reproduces.
   (def time-order ((keys f64-vec) (cap i64)) -> i64-vec
     (let ((n (f64-vec-len keys)))
       (if (or (fx< n 64) (fx> n 5590357) (fx> (fx+ (fx* 6 n) 12288) cap))
