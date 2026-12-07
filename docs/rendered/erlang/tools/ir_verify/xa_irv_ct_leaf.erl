@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 126 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 128 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_syms/8, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
+-export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/4, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_syms/8, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
 
 %% Public value with unsigned upper bound ub (-1 = unbounded; bounds past 2^32 widen to unbounded).
 % -spec xcl_pv(integer()) -> integer().
@@ -2837,53 +2837,169 @@ xcl_vex_build(N, F, Mr, O, L, V, Wq, Zp) ->
         end
     end.
 
-%% EVEX (62 at q): only the register-form VL <= 256 unmasked immediate shift / rotate group 0F 72 (vprold, vprord,
-%% vpsrld, vpsrad, vpslld) is modeled; everything else fails closed.
+%% EVEX (62 at q): unmasked, no broadcast / rounding, L'L <= 2 (xmm, ymm, zmm) and registers 0..31; the high key of a
+%% vector register covers all of its bits above 127. Only the opcodes of `xcl-evex-form` are modeled (fail closed).
 % -spec xcl_x86_evex(string(), integer(), integer(), integer()) -> any().
 xcl_x86_evex(Code, P0, Q, End) ->
-    case (al_wrap((Q + 6)) >= End) of
+    case (al_wrap((Q + 5)) >= End) of
         true -> xcl_bad(0, "truncated");
         false ->
             E0 = al_at(Code, al_wrap((Q + 1))),
             E1 = al_at(Code, al_wrap((Q + 2))),
             E2 = al_at(Code, al_wrap((Q + 3))),
-            O = al_at(Code, al_wrap((Q + 4))),
-            M = al_at(Code, al_wrap((Q + 5))),
+            W = (E1 bsr 7),
             Ll = ((E2 bsr 5) band 3),
-            Ext = ((M bsr 3) band 7),
-            Dst = ((((E1 bsr 3) band 15) bxor 15) bor case ((E2 band 8) =:= 0) of
+            V = ((((E1 bsr 3) band 15) bxor 15) bor case ((E2 band 8) =:= 0) of
     true -> 16;
     false -> 0
 end),
-            Src = ((M band 7) bor (case ((E0 band 32) =:= 0) of
-    true -> 8;
+            Rx = (320 bor (al_wrap((W bsl 3)) bor (case ((E0 band 128) =:= 0) of
+    true -> 4;
     false -> 0
-end bor case ((E0 band 64) =:= 0) of
-    true -> 16;
+end bor (case ((E0 band 64) =:= 0) of
+    true -> 2;
     false -> 0
-end)),
-            L = case (Ll =:= 1) of
+end bor case ((E0 band 32) =:= 0) of
+    true -> 1;
+    false -> 0
+end)))),
+            case ((not ((E0 band 12) =:= 0)) orelse
+                ((E1 band 4) =:= 0) orelse
+                (not ((E2 band 151) =:= 0)) orelse
+                (Ll > 2)) of
+                true ->
+                    xcl_bad(
+                        al_wrap((al_wrap((Q - P0)) + 5)),
+                        "unmodeled EVEX instruction (masking, broadcast, rounding or reserved bits)"
+                    );
+                false -> xcl_evex_op(Code, P0, al_wrap((Q + 4)), End, Rx, (E0 band 3), (E1 band 3), Ll, V, E0)
+            end
+    end.
+
+%% EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+%% size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
+%% 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
+% -spec xcl_evex_form(integer(), integer(), integer(), integer()) -> {integer(), integer()}.
+xcl_evex_form(Mm, Pp, O, Ll) ->
+    Fv = al_wrap((16 bsl (Ll band 63))),
+    case ((Mm =:= 1) andalso (Pp =:= 1)) of
+        true -> case al_truthy(member(O, [239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251])) of
+            true -> al_cons(1, Fv);
+            false -> case ((O =:= 111) orelse (O =:= 112)) of
+                true -> al_cons(2, Fv);
+                false -> case al_truthy(member(O, [113, 114, 115])) of
+                    true -> al_cons(3, Fv);
+                    false -> case (O =:= 127) of
+                        true -> al_cons(4, Fv);
+                        false -> al_cons(0, 0)
+                    end
+                end
+            end
+        end;
+        false -> case ((Mm =:= 1) andalso (Pp =:= 2)) of
+            true -> case (O =:= 111) of
+                true -> al_cons(2, Fv);
+                false -> case (O =:= 127) of
+                    true -> al_cons(4, Fv);
+                    false -> al_cons(0, 0)
+                end
+            end;
+            false -> case ((Mm =:= 2) andalso (Pp =:= 1)) of
+                true -> case al_truthy(member(O, [0, 220, 221, 222, 223, 64])) of
+                    true -> al_cons(1, Fv);
+                    false -> case ((O =:= 90) andalso (Ll > 0)) of
+                        true -> al_cons(2, 16);
+                        false -> al_cons(0, 0)
+                    end
+                end;
+                false -> case ((Mm =:= 3) andalso (Pp =:= 1)) of
+                    true -> case al_truthy(member(O, [68, 37, 67, 3, 15])) of
+                        true -> al_cons(1, Fv);
+                        false -> case (O =:= 56) of
+                            true -> al_cons(1, 16);
+                            false -> case (O =:= 58) of
+                                true -> al_cons(1, 32);
+                                false -> case (O =:= 57) of
+                                    true -> al_cons(4, 16);
+                                    false -> case (O =:= 59) of
+                                        true -> al_cons(4, 32);
+                                        false -> al_cons(0, 0)
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> al_cons(0, 0)
+                end
+            end
+        end
+    end.
+
+%% EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
+%% memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
+%% destination.
+% -spec xcl_evex_op(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> any().
+xcl_evex_op(Code, P0, Q, End, Rx, Mm, Pp, Ll, V, E0) ->
+    O = al_at(Code, Q),
+    N1 = al_wrap((al_wrap((Q - P0)) + 1)),
+    Fs = xcl_evex_form(Mm, Pp, O, Ll),
+    F = al_car(Fs),
+    Nm = al_cdr(Fs),
+    Mr0 = xcl_modrm(Code, al_wrap((Q + 1)), End, Rx),
+    case ((F =:= 0) orelse
+        (Mr0 =:= nil orelse Mr0 =:= []) orelse
+        ((Mm =:= 2) andalso (O =:= 90) andalso (al_at(Mr0, 1) =:= 3))) of
+        true -> xcl_bad(N1, ("unmodeled EVEX opcode map " ++ al_str(Mm) ++ " 0x" ++ xcl_hex(O)));
+        false ->
+            R3 = (al_at(Mr0, 1) =:= 3),
+            M0 = al_at(Mr0, 4),
+            L = case (Ll > 0) of
                 true -> 1;
                 false -> 0
             end,
-            N = al_wrap((al_wrap((Q - P0)) + 7)),
-            case (((E0 band 15) =:= 1) andalso
-                ((E1 band 7) =:= 5) andalso
-                ((E2 band 151) =:= 0) andalso
-                (Ll =< 1) andalso
-                (O =:= 114) andalso
-                ((M bsr 6) =:= 3) andalso
-                al_truthy(member(Ext, [0, 1, 2, 4, 6]))) of
+            G = (al_at(Mr0, 2) bor case ((E0 band 16) =:= 0) of
+    true -> 16;
+    false -> 0
+end),
+            E = case al_truthy(R3) of
                 true ->
-                    vec_set(
-                        xcl_ins(N, 0, xcl_vk(Dst, L), xcl_vk(Src, L), nil, -1, "evex shift/rotate"),
-                        8,
-                        case (L =:= 1) of
-                            true -> nil;
-                            false -> [al_wrap((48 + Dst))]
-                        end
-                    );
-                false -> xcl_bad(al_wrap((al_wrap((Q - P0)) + 5)), "unmodeled EVEX instruction")
+                    (al_at(Mr0, 3) bor case ((E0 band 64) =:= 0) of
+    true -> 16;
+    false -> 0
+end);
+                false -> al_at(Mr0, 3)
+            end,
+            Mem = case ((not al_truthy(R3)) andalso (al_at(Mr0, 1) =:= 1)) of
+                true -> vec_set(M0, 2, al_wrap((al_at(M0, 2) * Nm)));
+                false -> M0
+            end,
+            Isz = case ((Mm =:= 3) orelse ((Mm =:= 1) andalso (O >= 112) andalso (O =< 115))) of
+                true -> 1;
+                false -> 0
+            end,
+            N = al_wrap((N1 + al_wrap((al_at(Mr0, 0) + Isz)))),
+            case (al_wrap((P0 + N)) > End) of
+                true -> xcl_bad(0, "truncated");
+                false ->
+                    Ins = xcl_vex_build(
+                        N,
+                        F,
+                        al_vec([al_at(Mr0, 0), al_at(Mr0, 1), G, E, Mem]),
+                        O,
+                        L,
+                        V,
+                        4,
+                        ((F =:= 1) andalso (Mm =:= 1) andalso (O =:= 239))
+                    ),
+                    Im = al_at(Ins, 4),
+                    Ins1 = case (Im =:= nil orelse Im =:= []) of
+                        true -> Ins;
+                        false -> vec_set(Ins, 4, xcl_memw(Im, Nm, al_at(Im, 4)))
+                    end,
+                    case ((Mm =:= 3) andalso (O =:= 37)) of
+                        true -> vec_set(Ins1, 3, xav_append_fast(xcl_vk(G, L), al_at(Ins1, 3)));
+                        false -> Ins1
+                    end
             end
     end.
 
