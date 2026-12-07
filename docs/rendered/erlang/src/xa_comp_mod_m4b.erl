@@ -791,7 +791,7 @@ xa_air_m4b_par_fused_lower_loop(Hfuncs, DataKinds, BcloTbl, JitP, BcloSeen, Bclo
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
         true -> [lists:reverse(Acc), JitP, BcloSeen, BcloAcc, RtAcc];
         false ->
-            Afn1 = xa_air_opt_h_fn(al_car(Hfuncs)),
+            Afn1 = xa_air_opt_h_fn_dk(al_car(Hfuncs), DataKinds),
             Afn2 = xa_air_h2l_fn_with_data(Afn1, DataKinds),
             Afn3 = xa_air_opt_l_fn(Afn2),
             Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of
@@ -895,7 +895,7 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
         true -> [Mod, Sst, Sdefs, JitP, BcloSeen, BcloAcc, RtAcc];
         false ->
-            Afn1 = xa_air_opt_h_fn(al_car(Hfuncs)),
+            Afn1 = xa_air_opt_h_fn_dk(al_car(Hfuncs), DataKinds),
             Afn2 = xa_air_h2l_fn_with_data(Afn1, DataKinds),
             Afn3 = xa_air_opt_l_fn(Afn2),
             Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of

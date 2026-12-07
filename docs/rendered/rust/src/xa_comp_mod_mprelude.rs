@@ -2323,7 +2323,10 @@ pub fn xa_air_opt_hl_fns_loop(fns: Val, data_kinds: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
-        xa_air_opt_hl_fns_loop(tail(fns), data_kinds, cons(xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn(head(fns)), data_kinds)), acc))
+        xa_air_opt_hl_fns_loop(tail(fns), data_kinds, cons(
+            xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds)),
+            acc
+        ))
     }
 }
 

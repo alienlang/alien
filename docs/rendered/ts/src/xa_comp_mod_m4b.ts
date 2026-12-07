@@ -872,7 +872,7 @@ function xaAirM4bParFusedLowerLoop(hfuncs: unknown, dataKinds: unknown, bcloTbl:
   if ((hfuncs === null)) {
     return [reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
-    const afn1 = xaAirOptHFn(head(hfuncs));
+    const afn1 = xaAirOptHFnDk(head(hfuncs), dataKinds);
     const afn2 = xaAirH2lFnWithData(afn1, dataKinds);
     const afn3 = xaAirOptLFn(afn2);
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
@@ -943,7 +943,7 @@ function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMa
   if ((hfuncs === null)) {
     return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
-    const afn1 = xaAirOptHFn(head(hfuncs));
+    const afn1 = xaAirOptHFnDk(head(hfuncs), dataKinds);
     const afn2 = xaAirH2lFnWithData(afn1, dataKinds);
     const afn3 = xaAirOptLFn(afn2);
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));

@@ -774,7 +774,7 @@ def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_se
     if (hfuncs is None):
         return [reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc]
     else:
-        afn1 = xa_air_opt_h_fn(head(hfuncs))
+        afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds)
         afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds)
         afn3 = xa_air_opt_l_fn(afn2)
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
@@ -845,7 +845,7 @@ def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, b
     if (hfuncs is None):
         return [mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
     else:
-        afn1 = xa_air_opt_h_fn(head(hfuncs))
+        afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds)
         afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds)
         afn3 = xa_air_opt_l_fn(afn2)
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))

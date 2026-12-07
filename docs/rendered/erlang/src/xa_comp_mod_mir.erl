@@ -1144,7 +1144,7 @@ xa_air_par_vhl_list(Fns, DataKinds, Vctx, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false ->
-            Afn1 = xa_air_opt_h_fn(al_car(Fns)),
+            Afn1 = xa_air_opt_h_fn_dk(al_car(Fns), DataKinds),
             _Vr1 = case (Vctx =:= nil orelse Vctx =:= []) of
                 true -> nil;
                 false ->

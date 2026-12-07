@@ -1216,7 +1216,7 @@ func xaAirParVhlList(fns any, dataKinds any, vctx any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
-		afn1 := xaAirOptHFn(alHead(fns))
+		afn1 := xaAirOptHFnDk(alHead(fns), dataKinds)
 		_vr1 := func() any {
 			if (vctx == nil) {
 				return nil

@@ -4952,7 +4952,7 @@ xa_be_a64_par_fused_chunk_loop(Hfuncs, DataKinds, Funs, TopFn, Prof, SvM, FnLblM
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
         true -> [Mod, Sst, JitP, BcloSeen, BcloAcc, RtAcc];
         false ->
-            Afn1 = xa_air_opt_h_fn(al_car(Hfuncs)),
+            Afn1 = xa_air_opt_h_fn_dk(al_car(Hfuncs), DataKinds),
             Afn2 = xa_air_h2l_fn_with_data(Afn1, DataKinds),
             Afn3 = xa_air_opt_l_fn(Afn2),
             Afn4 = case (Prof =:= nil orelse Prof =:= []) of

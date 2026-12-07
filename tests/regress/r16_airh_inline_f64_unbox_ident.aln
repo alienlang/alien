@@ -1,0 +1,42 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Box identity across inlined `def-` f64 helpers: a value re-boxed by a raw f64 identity helper is a new box in every
+;; compiled tier, so the -O2 AIR-H box forwarding may replace a re-box only when no use can observe its identity. Every
+;; re-box below meets an `eq` (directly, through a join, a loop parameter or a cons), is consed or listed, or is
+;; returned, and must stay a distinct box (`alien-eval` keeps the operand itself, so it is not a mode here).
+;; Identity on the raw f64 calling convention.
+(def- keep ((a f64)) -> f64 a)
+;; Select on the raw f64 calling convention.
+(def- sel ((c bool) (a f64) (b f64)) -> f64 (if c a b))
+;; The re-box of `v` compared with `v`, and with itself.
+(def- direct ((v any)) -> list
+  (let ((w (keep v)))
+    (list (eq w v) (eq w w) (equal w v) (f64+ w 1.0))))
+;; A re-box merged with another value at a join, then compared with the original.
+(def- joined ((v any) (u any) (c bool)) -> list
+  (let ((w (if c (keep v) (keep u))))
+    (list (eq w v) (eq w u) (f64* w 2.0))))
+;; Re-boxes consed next to their source and listed twice.
+(def- consed ((v any)) -> list
+  (let ((c (cons (keep v) v))
+        (l (list (keep v) (keep v))))
+    (list (eq (car c) (cdr c)) (eq (car l) (car (cdr l))) c l)))
+;; A re-box carried through a loop parameter, compared with the original at the exit.
+(def- carried ((i i64) (n i64) (v any) (w any)) -> list
+  (if (fx>= i n)
+    (list (eq w v) w)
+    (carried (fx+ i 1) n v (keep (sel (fx= i 0) v w)))))
+;; A re-box returned to the caller, which compares it.
+(def- ret-box ((v any)) -> any (keep v))
+;; Values used by f64 arithmetic only (replaceable) next to one also compared (kept).
+(def- mixed ((v any)) -> list
+  (let* ((a (keep v))
+         (b (keep v))
+         (s (f64+ a (f64* b 3.0))))
+    (list s (eq b v))))
+
+;; Every identity check of the file, as one list.
+(def main ()
+  (let ((v (car (list 1.5 2)))
+        (u (car (list -2.25 3))))
+    (list (direct v) (joined v u t) (joined v u nil) (consed v) (carried 0 5 v v) (eq (ret-box v) v) (mixed v)
+          (eq v v))))

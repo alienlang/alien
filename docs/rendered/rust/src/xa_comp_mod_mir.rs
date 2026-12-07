@@ -954,7 +954,7 @@ pub fn xa_air_par_vhl_list(fns: Val, data_kinds: Val, vctx: Val, acc: Val) -> Va
     if fns.is_none() {
         reverse(acc)
     } else {
-        let afn1 = xa_air_opt_h_fn(head(fns));
+        let afn1 = xa_air_opt_h_fn_dk(head(fns), data_kinds);
         let _vr1 = if vctx.is_none() {
             None
         } else {

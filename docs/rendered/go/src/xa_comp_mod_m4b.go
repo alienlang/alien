@@ -934,7 +934,7 @@ func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any,
 	if (hfuncs == nil) {
 		return []any{reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
-		afn1 := xaAirOptHFn(alHead(hfuncs))
+		afn1 := xaAirOptHFnDk(alHead(hfuncs), dataKinds)
 		afn2 := xaAirH2lFnWithData(afn1, dataKinds)
 		afn3 := xaAirOptLFn(afn2)
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
@@ -1028,7 +1028,7 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 	if (hfuncs == nil) {
 		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
-		afn1 := xaAirOptHFn(alHead(hfuncs))
+		afn1 := xaAirOptHFnDk(alHead(hfuncs), dataKinds)
 		afn2 := xaAirH2lFnWithData(afn1, dataKinds)
 		afn3 := xaAirOptLFn(afn2)
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
