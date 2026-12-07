@@ -103,5 +103,5 @@ Run `make verify-mvc` to re-extract `PrivacyPolicyExtracted.lean` byte-for-byte,
 - **No differential privacy or statistical re-identification defense** on public aggregate sums or counts.
 - **No hermetic OS / side-channel / timing / compromised-root defense**.
 - **Logical deletion vs physical reclamation**: Tombstones and `ALNDVD1` delete vectors immediately exclude erased subjects from live queries, sync, and ML; physical reclamation of historical stripes, WAL segments, backups, already-downloaded client copies, and already-trained model weights is out of scope.
-- **AI free-text inputs**: `mvc-ai-build-chat-prompt` certifies structured record-field projection only; arbitrary free-text `system-prompt` and `user-instruction` strings remain caller-controlled.
+- **AI free-text inputs**: `mvc-ai-build-chat-prompt` certifies structured record-field projection only; arbitrary free-text `system-prompt` and `user-instruction` strings remain caller-controlled. Record-field names and values are neutralized before templating (every `<|` special-token opener is broken and CR/LF fold to spaces), so stored record text cannot open or close a Llama-3/ChatML turn or forge another `field: value` context line.
 - **Policy certificates prove the decision rules** over the extracted kernel; sink audits and integration tests verify controllers invoke the gates.
