@@ -1,0 +1,13 @@
+;; regress: modes=eval
+;; R96 HIGH-1: alien-eval enforcement never looked inside a top-level `progn`, which the evaluator runs as top-level
+;; declarations, so `(struct mb/s ...)` silently replaced module mb's private constructor `make-s` (main printed
+;; (#(__struct_mb/s 0))). Enforcement splices every `progn` body now. (The compiler never declares from a hand-written
+;; top-level `progn` in a program without macros: it reports `Unbound variable: struct` here.)
+(module mb
+  (export s b-get)
+  (def s () 0)
+  (def make-s (x) 1)
+  (def b-get () (make-s 0)))
+(import mb)
+(progn (struct mb/s (x i64)))
+(def main () (list (b-get)))

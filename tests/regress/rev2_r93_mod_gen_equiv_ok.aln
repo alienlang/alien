@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; What the R93 guard still accepts: identical expansions of hygienic macros whose `var#` gensyms differ only in their
+;; expansion ids (R92 M2: rejected before), several such definitions from one call, alias heads (R92 L2: `def-` vs
+;; `defun-local`, `def` vs `defun`), a name shared by two modules and repeated identically at top level, and a generated
+;; definition named like a struct's field type or type parameter, which generates no helper of that name.
+(module mk
+  (export defhelper defpair defloc1 defloc2 defpub1 defpub2 defwrap defbox defnear)
+  (defmacro defhelper (v)
+    `(def- helper (x#) (+ x# ,v)))
+  (defmacro defpair (v)
+    `(progn (def- p1 (x#) (+ x# ,v)) (def- p2 (y# z#) (let ((w# (* y# z#))) (+ w# ,v)))))
+  (defmacro defloc1 () '(def- loc () 7))
+  (defmacro defloc2 () '(defun-local loc () 7))
+  (defmacro defpub1 () '(def pub () 8))
+  (defmacro defpub2 () '(defun pub () 8))
+  (defmacro defwrap () '(struct wrap (v int)))
+  (defmacro defbox () '(struct (box elt) (x elt)))
+  (defmacro defnear () '(progn (def- wrap-int (n) (+ n 1)) (def- box-elt (n) (+ n 2)))))
+
+(module ma
+  (export a-get)
+  (import mk)
+  (defhelper 1)
+  (defpair 1)
+  (defloc1)
+  (defpub1)
+  (defwrap)
+  (defbox)
+  (def a-get () (list (helper 10) (p1 1) (p2 2 3) (loc) (pub) (wrap-v (make-wrap 5)) (box-x (make-box 6)))))
+
+(module mb
+  (export b-get)
+  (import mk)
+  (defhelper 1)
+  (defpair 1)
+  (defloc2)
+  (defpub2)
+  (defnear)
+  (def b-get () (list (helper 20) (p1 10) (p2 20 30) (loc) (pub) (wrap-int 1) (box-elt 1))))
+
+(import mk)
+(import ma)
+(import mb)
+(defhelper 1)
+(def main () (list (a-get) (b-get) (helper 30)))
