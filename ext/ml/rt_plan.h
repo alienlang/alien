@@ -64,7 +64,9 @@ typedef enum {
     POP_ALLOC,
     POP_TOPK_F32,
     /* CR3-W1 end */
-    POP_QGATHER
+    POP_QGATHER,
+    /* CR10-W1: cuBLASLt / fused mma GEMM + bias + activation (LT_GEMM inside PLAN_BEGIN ... PLAN_END). */
+    POP_LT_GEMM
 } RtPlanOpKind;
 
 typedef enum {
@@ -153,6 +155,9 @@ typedef struct {
      * (TBE_BWD_ADAGRAD hash / gradient rows); NULL on the CPU backend. */
     RtCudaScratch *dscratch;
     /* CR2-W3 end */
+    /* CR10-W1: POP_LT_GEMM route memo, decided by eager runs (the pre-capture warm-up included) and
+     * replayed verbatim inside capture: 0 unknown, 1 cuBLASLt / fused mma, 2 cuBLAS + epilogue kernels. */
+    int *lt_route;
 } RtPlanOp;
 
 typedef struct {
@@ -598,6 +603,7 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
             free(pl->ops[i].cpu_fused);
             /* CR2-W3 begin */
             free(pl->ops[i].dscratch);
+            free(pl->ops[i].lt_route); /* CR10-W1 */
             /* CR2-W3 end */
         }
         free(pl->ops);
@@ -1088,6 +1094,119 @@ static bool rt_plan_exec_topk(RtState *st, const RtPlanOp *op, const uint64_t *r
     return rt_op_topk_f32(st, sx, op->dims[0], op->dims[1], op->dims[2], si, out_h, errcode, errbuf, errsz);
 }
 /* CR3-W1 end */
+
+/* CR10-W1 begin */
+/* Parses "LT_GEMM ep A B bias|none M N K ta tb [odt]": the forward cuBLASLt epilogues (none, bias, relu,
+ * relu_bias, gelu, gelu_bias, silu, silu_bias, each optionally _tf32 for f32 operands) and an optional
+ * f32 / bf16 / f16 result dtype (default A's). The aux and bias-gradient epilogues stay top-level
+ * LT_GEMM verbs: their extra outputs are not plan registers. */
+static bool rt_plan_parse_lt_gemm(RtState *st, char **toks, int ntoks, int n_inputs, int cur_op, int *last_use,
+                                  RtPlanOp *op, char *errbuf, size_t errsz) {
+    int tf32 = 0;
+    RtLtEpilogue ep = (ntoks == 10 || ntoks == 11) ? rt_lt_parse_epilogue_ex(toks[1], &tf32) : (RtLtEpilogue)0;
+    bool fwd = ep == RT_LT_NONE || ep == RT_LT_BIAS || ep == RT_LT_RELU || ep == RT_LT_RELU_BIAS ||
+               ep == RT_LT_GELU || ep == RT_LT_GELU_BIAS || ep == RT_LT_SILU || ep == RT_LT_SILU_BIAS;
+    if (!fwd || strlen(toks[1]) >= sizeof(op->sub_op) ||
+        !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+        !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+        !rt_plan_parse_opt_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+        !rt_parse_i64(toks[5], &op->dims[0]) || !rt_parse_i64(toks[6], &op->dims[1]) ||
+        !rt_parse_i64(toks[7], &op->dims[2]) || !rt_parse_i64(toks[8], &op->dims[3]) ||
+        !rt_parse_i64(toks[9], &op->dims[4]) || (ntoks == 11 && !rt_parse_dtype(toks[10], &op->dtype)) ||
+        (ntoks == 11 && op->dtype != DT_F32 && op->dtype != DT_BF16 && op->dtype != DT_F16)) {
+        if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan LT_GEMM (expects ep A B bias|none M N K ta tb [f32|bf16|f16])");
+        return false;
+    }
+    if (op->dims[0] <= 0 || op->dims[1] <= 0 || op->dims[2] <= 0 || op->dims[0] > INT_MAX ||
+        op->dims[1] > INT_MAX || op->dims[2] > INT_MAX || (op->dims[3] & ~INT64_C(1)) || (op->dims[4] & ~INT64_C(1)) ||
+        rt_lt_ep_takes_bias(ep) != (op->refs[2].kind != REF_NONE)) {
+        snprintf(errbuf, errsz, "bad plan LT_GEMM: positive M/N/K, 0/1 transposes, bias iff the epilogue takes one");
+        return false;
+    }
+    if (!(op->lt_route = (int *)calloc(1, sizeof(int))) ||
+        (st->is_cuda && !(op->dscratch = (RtCudaScratch *)calloc(1, sizeof(RtCudaScratch))))) {
+        free(op->lt_route);
+        op->lt_route = NULL;
+        snprintf(errbuf, errsz, "plan LT_GEMM state allocation failed");
+        return false;
+    }
+    op->kind = POP_LT_GEMM;
+    op->dims[5] = (int64_t)ep;
+    op->dims[6] = tf32;
+    op->dims[7] = ntoks == 11;
+    strcpy(op->sub_op, toks[1]);
+    return true;
+}
+
+/* Widens element i of a host f32 / bf16 / f16 buffer. */
+static inline float rt_plan_lt_widen(const RtSlot *s, int64_t i) {
+    if (s->dtype == DT_BF16) return rt_bf16_to_f32(((const uint16_t *)s->host_ptr)[i]);
+    if (s->dtype == DT_F16) return rt_f16_to_f32(((const uint16_t *)s->host_ptr)[i]);
+    return ((const float *)s->host_ptr)[i];
+}
+
+/* Exact CPU reference of POP_LT_GEMM: the GEMM verb's product G in A's dtype, then per element
+ * act(f32(G) + f32(bias[j])) with one f32 add and the lane-wise eager activations (GELU is the tanh form,
+ * like cuBLASLt), rounded once to the result dtype. Bit for bit equal to GEMM -> ADD bias -> act on f32 and to
+ * GEMM -> CAST f32 -> ADD bias -> act -> CAST on bf16 / f16, the sequences the plan fusion pass rewrites. */
+static bool rt_plan_lt_gemm_cpu(RtState *st, RtLtEpilogue ep, const RtSlot *a, const RtSlot *b, const RtSlot *bias,
+                                RtDtype odt, int64_t M, int64_t N, int64_t K, bool ta, bool tb, uint64_t *out_h,
+                                char *errcode, char *errbuf, size_t errsz) {
+    int64_t mn = 0;
+    if (!a || !b || a->is_cuda || b->is_cuda || a->dtype != b->dtype ||
+        (a->dtype != DT_F32 && a->dtype != DT_BF16 && a->dtype != DT_F16) ||
+        (bias && (bias->is_cuda || (bias->dtype != DT_F32 && bias->dtype != DT_BF16 && bias->dtype != DT_F16))))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "LT_GEMM needs matching f32 / bf16 / f16 host A and B");
+    if (rt_lt_ep_takes_bias(ep) != (bias != NULL) || (bias && bias->numel < N) || __builtin_mul_overflow(M, N, &mn))
+        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "LT_GEMM bias / shape mismatch");
+    /* The result is allocated first so it takes this op's plan-arena block; G is a heap temporary. */
+    int oslot = rt_alloc_slot_ex(st, odt, mn, false, out_h, errbuf, errsz);
+    if (oslot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    uint64_t g_h = 0;
+    if (!rt_gemm2_op(st, a, b, M, N, K, ta, tb, &g_h, errcode, errbuf, errsz)) {
+        rt_free_slot_idx(st, oslot);
+        *out_h = 0;
+        return false;
+    }
+    const RtSlot *g = &st->slots[rt_handle_slot(g_h)];
+    RtSlot *out = &st->slots[oslot];
+    RtGemmEpiAct act = rt_pr_lt_epi_act(ep);
+    for (int64_t r = 0; r < M; ++r) {
+        for (int64_t c = 0; c < N; ++c) {
+            int64_t i = r * N + c;
+            float x = rt_plan_lt_widen(g, i);
+            if (bias) x = x + rt_plan_lt_widen(bias, c);
+            if (act == RT_EPI_RELU) x = rt_relu_f32(x);
+            else if (act == RT_EPI_SILU) x = rt_silu_f32(x);
+            else if (act == RT_EPI_GELU_TANH) x = rt_gelu_tanh_f32(x);
+            if (out->dtype == DT_BF16) ((uint16_t *)out->host_ptr)[i] = rt_f32_to_bf16(x);
+            else if (out->dtype == DT_F16) ((uint16_t *)out->host_ptr)[i] = rt_f32_to_f16(x);
+            else ((float *)out->host_ptr)[i] = x;
+        }
+    }
+    rt_free_slot_idx(st, rt_handle_slot(g_h));
+    return true;
+}
+
+/* Runs one POP_LT_GEMM op on the session backend. */
+static bool rt_plan_exec_lt_gemm(RtState *st, const RtPlanOp *op, const uint64_t *reg_h, RtSlot *const *in_slots,
+                                 uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+    RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+    RtSlot *sbias = op->refs[2].kind == REF_NONE ? NULL : rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+    if (!sa || !sb || (op->refs[2].kind != REF_NONE && !sbias)) {
+        strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+    }
+    RtLtEpilogue ep = (RtLtEpilogue)op->dims[5];
+    if (st->is_cuda)
+        return rt_cuda_op_lt_gemm(st, ep, (int)op->dims[6], op->dtype, sa, sb, sbias, op->dims[7] != 0, op->dims[0],
+                                  op->dims[1], op->dims[2], op->dims[3] != 0, op->dims[4] != 0, op->lt_route,
+                                  op->dscratch, out_h, errcode, errbuf, errsz);
+    return rt_plan_lt_gemm_cpu(st, ep, sa, sb, sbias, op->dims[7] ? op->dtype : sa->dtype, op->dims[0], op->dims[1], op->dims[2],
+                               op->dims[3] != 0, op->dims[4] != 0, out_h, errcode, errbuf, errsz);
+}
+/* CR10-W1 end */
+
 
 static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
                              int n_inputs, int cur_op, int *last_use,
@@ -1613,6 +1732,8 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         strcpy(op->sub_op, toks[1]);
         return true;
     }
+    if (strcmp(v, "LT_GEMM") == 0) /* CR10-W1 */
+        return rt_plan_parse_lt_gemm(st, toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
     if (strcmp(v, "GEMM_EPI") == 0) {
         RtGemmEpiAct act_chk;
         if (ntoks != 11 || strlen(toks[1]) >= sizeof(op->sub_op) ||
@@ -2862,6 +2983,8 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             return rt_dispatch_qgemm(st, op->sub_op, sa, sqw, ssc, op->dims[0], op->dims[1], op->dims[2],
                                      out_h, errcode, errbuf, errsz);
         }
+        case POP_LT_GEMM: /* CR10-W1 */
+            return rt_plan_exec_lt_gemm(st, op, reg_h, in_slots, out_h, errcode, errbuf, errsz);
         case POP_GEMM_EPI: {
             RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
@@ -3452,7 +3575,7 @@ cg_replay_fail:
             if (k == POP_TOPK_F32 || k == POP_TBE_FWD || k == POP_TBE_BWD_ADAGRAD ||
                 k == POP_TBE_QUANT_FWD || k == POP_HSTU_ATTN_FWD || k == POP_HSTU_ATTN_BWD ||
                 k == POP_INTERACT_DOT_FWD || k == POP_INTERACT_DOT_BWD ||
-                k == POP_GEMM_EPI || k == POP_PADDED_TO_JAGGED) {
+                k == POP_GEMM_EPI || k == POP_PADDED_TO_JAGGED || k == POP_LT_GEMM) {
                 need_plan_recsys = true;
             }
         }
