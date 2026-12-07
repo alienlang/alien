@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -67,7 +67,7 @@ func xaAcrDioConcat(groups any) any {
 	return reverse(xaAcrDioConcatRev(groups, nil))
 }
 
-// Emit forward normalized x86-64 .data IR for dirty I/O pool state and 8 FS closures.
+// Emit forward normalized .data IR for dirty I/O pool state and first-class builtin closures.
 func xaAcrDioDataIr() any {
 	return reverse(
 		func() any {
@@ -87,6 +87,18 @@ func xaAcrDioDataIr() any {
 				label("acr_dio_q_tail"),
 				quadData(0),
 				label("acr_dio_q_futex"),
+				quadData(0),
+				label("acr_dio_d_head"),
+				quadData(0),
+				label("acr_dio_d_tail"),
+				quadData(0),
+				label("acr_dio_d_backoff_head"),
+				quadData(0),
+				label("acr_dio_d_backoff_tail"),
+				quadData(0),
+				label("acr_dio_deferred"),
+				quadData(0),
+				label("acr_dio_retry_owner"),
 				quadData(0),
 				label("acr_dio_base"),
 				quadData(0),
@@ -208,7 +220,10 @@ func xaAcrDioDataIr() any {
 			__th_17 := xaRtDataBclo("rt_acr_clo_io_sys_readlink", "rt_acr_io_sys_readlink", 1, __th_16)
 			__th_18 := xaRtDataBclo("rt_acr_clo_io_sys_getcwd", "rt_acr_io_sys_getcwd", 0, __th_17)
 			__th_19 := xaRtDataBclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1, __th_18)
-			return xaRtDataBclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3, __th_19)
+			__th_20 := xaRtDataBclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3, __th_19)
+			__th_21 := xaRtDataBclo("rt_acr_clo_io_fd_flock", "rt_acr_io_fd_flock", 2, __th_20)
+			__th_22 := xaRtDataBclo("rt_acr_clo_io_fd_fdatasync", "rt_acr_io_fd_fdatasync", 1, __th_21)
+			return xaRtDataBclo("rt_acr_clo_io_fd_fsync_dir", "rt_acr_io_fd_fsync_dir", 1, __th_22)
 		}(),
 	)
 }
@@ -223,6 +238,12 @@ func xaAcrDioDataLabels() any {
 		"acr_dio_q_head",
 		"acr_dio_q_tail",
 		"acr_dio_q_futex",
+		"acr_dio_d_head",
+		"acr_dio_d_tail",
+		"acr_dio_d_backoff_head",
+		"acr_dio_d_backoff_tail",
+		"acr_dio_deferred",
+		"acr_dio_retry_owner",
 		"acr_dio_base",
 		"acr_dio_queued",
 		"acr_dio_running",
@@ -261,6 +282,9 @@ func xaAcrDioDataLabels() any {
 		"rt_acr_clo_io_sys_getcwd",
 		"rt_acr_clo_io_sys_readdir",
 		"rt_acr_clo_io_shm_ring_call",
+		"rt_acr_clo_io_fd_flock",
+		"rt_acr_clo_io_fd_fdatasync",
+		"rt_acr_clo_io_fd_fsync_dir",
 	}
 }
 
@@ -286,6 +310,9 @@ func xaAcrDioRelocTargets() any {
 		"rt_acr_io_sys_getcwd",
 		"rt_acr_io_sys_readdir",
 		"rt_acr_io_shm_ring_call",
+		"rt_acr_io_fd_flock",
+		"rt_acr_io_fd_fdatasync",
+		"rt_acr_io_fd_fsync_dir",
 	}
 }
 
@@ -2866,33 +2893,284 @@ func xaAcrDioAbiShm() any {
 	}
 }
 
-// Collect actor-side wrappers in their original declaration order.
+// Emit the fd job submission helper and actor-side fast paths.
+// local
+func xaAcrDioAbiFd() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_acr_dio_fd_job",
+			[]any{
+				[]any{alSym("act"), alSym("i64")},
+				[]any{alSym("op"), alSym("i64")},
+				[]any{alSym("arg0"), alSym("i64")},
+				[]any{alSym("arg1"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("job"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 128}}}},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 16, alSym("op")},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 24, alSym("arg0")},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 32, alSym("arg1")},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("op"), 23},
+					[]any{
+						alSym("progn"),
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("!="),
+								[]any{alSym("call"), "rt_acr_dio_flock_identity", alSym("job"), alSym("arg0"), 1},
+								0,
+							},
+							[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), -9, 3}}},
+						},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 104, 0},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 40, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 48, 0},
+					},
+				},
+				[]any{alSym("call-void"), "rt_acr_dio_submit_and_wait", alSym("act"), alSym("job")},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("=="), alSym("op"), 23},
+						[]any{
+							alSym("=="),
+							[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 192},
+							2,
+						},
+					},
+					[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_msg_killed"}},
+				},
+				[]any{
+					alSym("ret"),
+					[]any{
+						alSym("fix-word"),
+						[]any{
+							alSym("shl"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56},
+							3,
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_io_fd_flock",
+			[]any{[]any{alSym("fd_v"), alSym("val")}, []any{alSym("op_v"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("act"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 122888}},
+							0,
+						},
+					},
+					[]any{alSym("opw"), alSym("i64"), []any{alSym("val->i64"), alSym("op_v")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("=="), alSym("act"), 0},
+						[]any{alSym("and"), []any{alSym("!="), alSym("opw"), 8}, []any{alSym("!="), alSym("opw"), 16}},
+					},
+					[]any{alSym("tailcall"), "rt_b_fd_flock", alSym("fd_v"), alSym("op_v")},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{alSym("nb"), alSym("i64"), []any{alSym("or"), alSym("opw"), 32}},
+						[]any{
+							alSym("probe"),
+							alSym("val"),
+							[]any{alSym("call"), "rt_b_fd_flock", alSym("fd_v"), []any{alSym("fix-word"), alSym("nb")}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), []any{alSym("val->i64"), alSym("probe")}, []any{alSym("shl"), -11, 3}},
+						[]any{alSym("ret"), alSym("probe")},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_acr_dio_fd_job",
+						alSym("act"),
+						23,
+						[]any{alSym("sar"), []any{alSym("val->i64"), alSym("fd_v")}, 3},
+						[]any{alSym("sar"), alSym("nb"), 3},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_io_fd_fdatasync",
+			[]any{[]any{alSym("fd_v"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("apple"), []any{alSym("tailcall"), "rt_b_fd_fdatasync", alSym("fd_v")}},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("act"),
+								alSym("i64"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 122888}},
+									0,
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("act"), 0},
+							[]any{alSym("tailcall"), "rt_b_fd_fdatasync", alSym("fd_v")},
+						},
+						[]any{alSym("call-void"), "rt_w1s_chk_cap", 4},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("fd_v")}, 7}, 0},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_err_not_num"},
+								[]any{alSym("ret"), []any{nil}},
+							},
+						},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("fd"),
+									alSym("i64"),
+									[]any{alSym("sar"), []any{alSym("val->i64"), alSym("fd_v")}, 3},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("u>"), alSym("fd"), 2147483647},
+								[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), -9, 3}}},
+							},
+							[]any{alSym("tailcall"), "rt_acr_dio_fd_job", alSym("act"), 24, alSym("fd"), 0},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_io_fd_fsync_dir",
+			[]any{[]any{alSym("path"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("apple"), []any{alSym("tailcall"), "rt_b_fd_fsync_dir", alSym("path")}},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("act"),
+								alSym("i64"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 122888}},
+									0,
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("act"), 0},
+							[]any{alSym("tailcall"), "rt_b_fd_fsync_dir", alSym("path")},
+						},
+						[]any{alSym("call-void"), "rt_w1s_chk_cap", 4},
+						[]any{alSym("call-void"), "rt_w1s_str_check_no_nul", alSym("path")},
+						[]any{
+							alSym("let*"),
+							[]any{
+								[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("path")}, 2}},
+								[]any{alSym("scratch"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 4096}}},
+							},
+							[]any{
+								alSym("let-mv"),
+								[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("cap"), alSym("i64")}},
+								[]any{
+									alSym("call"),
+									"rt_acr_dio_detach_cstr",
+									[]any{alSym("+"), alSym("obj"), 16},
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8},
+									alSym("scratch"),
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("buf"), 0},
+									[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), -12, 3}}},
+								},
+								[]any{
+									alSym("let"),
+									[]any{
+										[]any{
+											alSym("res"),
+											alSym("val"),
+											[]any{alSym("call"), "rt_acr_dio_fd_job", alSym("act"), 25, alSym("buf"), 0},
+										},
+									},
+									[]any{alSym("call-void"), "rt_acr_dio_free_buf", alSym("buf"), alSym("cap")},
+									[]any{alSym("ret"), alSym("res")},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Collect actor-side wrappers in declaration order for both runtime manifests.
 // local
 func xaAcrDioAbiRoutines() any {
-	return xaAppendFast(
-		xaAcrDioAbiRead(),
-		xaAppendFast(
+	return xaAcrDioConcat(
+		[]any{
+			xaAcrDioAbiRead(),
 			xaAcrDioAbiWrite(),
-			xaAppendFast(
-				xaAcrDioAbiBytesWrite(),
-				xaAppendFast(
-					xaAcrDioAbiMetadata(),
-					xaAppendFast(
-						xaAcrDioAbiPaths(),
-						xaAppendFast(
-							xaAcrDioAbiDirectory(),
-							xaAppendFast(
-								xaAcrDioAbiReadLine(),
-								xaAppendFast(
-									xaAcrDioAbiExec(),
-									xaAppendFast(xaAcrDioAbiProcInput(), xaAppendFast(xaAcrDioAbiProcOutput(), xaAcrDioAbiShm())),
-								),
-							),
-						),
-					),
-				),
-			),
-		),
+			xaAcrDioAbiBytesWrite(),
+			xaAcrDioAbiMetadata(),
+			xaAcrDioAbiPaths(),
+			xaAcrDioAbiDirectory(),
+			xaAcrDioAbiReadLine(),
+			xaAcrDioAbiExec(),
+			xaAcrDioAbiProcInput(),
+			xaAcrDioAbiProcOutput(),
+			xaAcrDioAbiShm(),
+			xaAcrDioAbiFd(),
+		},
 	)
 }
 
@@ -2945,18 +3223,28 @@ func xaAcrDioExpectedSigs() any {
 		[]any{"rt_acr_dio_exec_proc_read_line", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_exec_proc_wait", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_exec_write_slow", []any{"i64"}, nil},
+		[]any{"rt_acr_dio_flock_identity", []any{"i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_dio_flock_wait", []any{"i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_dio_sync_dir", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_dio_exec_fd", []any{"i64", "i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_dio_exec_job", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_op_is_fast", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_dio_spawn_worker", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_dio_maybe_grow", nil, nil},
+		[]any{"rt_acr_dio_blocked_maybe_grow", nil, nil},
 		[]any{"rt_acr_dio_fast_maybe_grow", nil, nil},
 		[]any{"rt_acr_dio_job_blocking", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_dio_cancel_job", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_worker_loop", []any{"i64"}, nil},
+		[]any{"rt_acr_dio_append_locked", []any{"i64", "i64", "i64"}, nil},
+		[]any{"rt_acr_dio_unlink_locked", []any{"i64", "i64", "i64", "i64"}, nil},
+		[]any{"rt_acr_dio_retry_head_locked", nil, []any{"i64", "i64", "i64"}},
+		[]any{"rt_acr_dio_defer_flock", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_dio_worker_loop", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_dio_worker_entry", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_fast_worker_entry", []any{"i64"}, nil},
 		[]any{"rt_acr_dio_ensure", nil, nil},
 		[]any{"rt_acr_dio_fast_ensure", nil, nil},
+		[]any{"rt_acr_dio_enqueue", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_dio_submit_and_wait", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_epoll_wait_fd", []any{"i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_io_read_file", []any{"val"}, []any{"val"}},
@@ -2980,6 +3268,10 @@ func xaAcrDioExpectedSigs() any {
 		[]any{"rt_acr_io_proc_read_line", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_io_proc_wait", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_io_shm_ring_call", []any{"val", "val", "val"}, []any{"val"}},
+		[]any{"rt_acr_dio_fd_job", []any{"i64", "i64", "i64", "i64"}, []any{"val"}},
+		[]any{"rt_acr_io_fd_flock", []any{"val", "val"}, []any{"val"}},
+		[]any{"rt_acr_io_fd_fdatasync", []any{"val"}, []any{"val"}},
+		[]any{"rt_acr_io_fd_fsync_dir", []any{"val"}, []any{"val"}},
 	}
 }
 
@@ -3056,10 +3348,21 @@ func xaAcrDioBcloFnLbls(fnLblMap any) any {
 		[]any{"rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1},
 		__th_18,
 	)
-	return xaSbPut(
+	__th_20 := xaSbPut(
 		"__acr_b_shm_ring_call",
 		[]any{"rt_acr_io_shm_ring_call", "rt_acr_clo_io_shm_ring_call", 3},
 		__th_19,
+	)
+	__th_21 := xaSbPut("__acr_b_fd_flock", []any{"rt_acr_io_fd_flock", "rt_acr_clo_io_fd_flock", 2}, __th_20)
+	__th_22 := xaSbPut(
+		"__acr_b_fd_fdatasync",
+		[]any{"rt_acr_io_fd_fdatasync", "rt_acr_clo_io_fd_fdatasync", 1},
+		__th_21,
+	)
+	return xaSbPut(
+		"__acr_b_fd_fsync_dir",
+		[]any{"rt_acr_io_fd_fsync_dir", "rt_acr_clo_io_fd_fsync_dir", 1},
+		__th_22,
 	)
 }
 

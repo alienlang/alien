@@ -516,6 +516,12 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_io_append_file"
 	} else if alEqual(nm, "rt_b_bytes_write_file") {
 		return "rt_acr_io_bytes_write_file"
+	} else if alEqual(nm, "rt_b_fd_flock") {
+		return "rt_acr_io_fd_flock"
+	} else if alEqual(nm, "rt_b_fd_fdatasync") {
+		return "rt_acr_io_fd_fdatasync"
+	} else if alEqual(nm, "rt_b_fd_fsync_dir") {
+		return "rt_acr_io_fd_fsync_dir"
 	} else if alEqual(nm, "rt_b_sys_stat") {
 		return "rt_acr_io_sys_stat"
 	} else if alEqual(nm, "rt_b_sys_mkdir") {
@@ -630,6 +636,21 @@ func xaAcrPRewriteActorClo(nm any) any {
 		alEqual(s, "rt_b_bytes_write_file") ||
 		alEqual(s, "rt_clo_bytes_write_file")) {
 		return "__acr_b_bytes_write_file"
+	} else if (alEqual(s, "fd-flock") ||
+		alEqual(s, "fd_flock") ||
+		alEqual(s, "rt_b_fd_flock") ||
+		alEqual(s, "rt_clo_fd_flock")) {
+		return "__acr_b_fd_flock"
+	} else if (alEqual(s, "fd-fdatasync") ||
+		alEqual(s, "fd_fdatasync") ||
+		alEqual(s, "rt_b_fd_fdatasync") ||
+		alEqual(s, "rt_clo_fd_fdatasync")) {
+		return "__acr_b_fd_fdatasync"
+	} else if (alEqual(s, "fd-fsync-dir") ||
+		alEqual(s, "fd_fsync_dir") ||
+		alEqual(s, "rt_b_fd_fsync_dir") ||
+		alEqual(s, "rt_clo_fd_fsync_dir")) {
+		return "__acr_b_fd_fsync_dir"
 	} else if (alEqual(s, "sys-stat") ||
 		alEqual(s, "sys_stat") ||
 		alEqual(s, "rt_b_sys_stat") ||
