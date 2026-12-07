@@ -599,13 +599,18 @@ and impl keeps emitting today's records byte-for-byte, including the fifth const
   (module-flattened, alias- and macro-expanded), with the targets, the impl variables and their constraints, the
   owning module and the Wave-T14 link and free lists, so the caller's Pass B instantiates the impl at its own types
   (unit-local structs included) and checks every instance like local code; Wave-T11 traits register the impl as a
-  `p:` record and Wave-T15 traits complete the seeded `pp:` record with its mangled component. Every trait default
-  is published as a constrained generic `__xat_tdef_<trait>_<m>` over the trait's own parameters (synthesized in
-  Pass A, expanded with the unit, never compiled by the declaring unit), and an impl in unit B of a trait from unit
+  `p:` record and Wave-T15 traits complete the seeded `pp:` record with its mangled component. A pure impl whose unit
+  does not see its trait as a Wave-T15 trait (a trait of a sibling unit) publishes the 5-slot Wave-T11
+  `__xa_impl_meta` record instead, which seeds no `pp:` record, so the caller builds that record from the transport
+  itself (`xa-trxu-seed-pp-old`, with no `pe:` record: every instance is pure). Every trait default
+  is published as a constrained generic `__xat_tdef_<trait>_<m>` over the trait's own parameters, effect parameters
+  included (`s !e :where (Store s !e)`, as Wave-T18 rule 10 requires), synthesized in Pass A, expanded with the
+  unit and never compiled by the declaring unit, and an impl in unit B of a trait from unit
   A that omits a defaulted method inherits it: Pass A of B generates the impl helper as a forwarding call of that
   template, which Pass B instantiates at the impl's types. This holds for `meta2` traits and for single-parameter
   traits in the old `__xa_trait_meta` shape alike, and the interface of B (and of a unit whose impl inherits a
-  default of its own trait) now lists the inherited helper in its impl record and as an `S` stub, so a third unit
+  default of its own trait) now lists the inherited helper in its impl record and as an `S` stub (its effect clause
+  and the effects in its parameter and result types instantiated at the impl's effect arguments), so a third unit
   calls it. Privacy follows Wave-T14: private module helpers the templates call become linkable non-exported
   symbols, a caller may neither name them nor define them (or privately define a free name a template calls), and a
   template whose closure calls a private top-level helper, or a variadic or effect-polymorphic one, is published as
