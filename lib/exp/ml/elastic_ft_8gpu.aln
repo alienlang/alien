@@ -347,19 +347,26 @@
                 (fxor (fxshl (byte s (fx+ off 2)) 16)
                       (fxshl (byte s (fx+ off 3)) 24)))))
 
+  ;; Returns t iff raw IEEE-754 f32 bits represent Inf or NaN (exponent == 255).
+  (def- f32-bits-nonfinite-p ((u i64)) -> bool
+    (fx= (fxand (fxshr u 23) 255) 255))
+
   ;; Computes exact max absolute float32 diff between two raw little-endian f32 byte strings.
   (def- f32-bytes-diff-go ((a str) (b str) (off i64) (n i64) (mx f64)) -> f64
     (if (fx>= off n)
       mx
       (let* ((ua (read-u32-le a off))
              (ub (read-u32-le b off)))
-        (if (fx= ua ub)
-          (f32-bytes-diff-go a b (fx+ off 4) n mx)
-          (let* ((fa (f64-from-f32-bits ua))
-                 (fb (f64-from-f32-bits ub))
-                 (d (f64- fa fb))
-                 (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-            (f32-bytes-diff-go a b (fx+ off 4) n (cond ((f64> ad mx) ad) ((f64= ad ad) mx) (t 1e308))))))))
+        (cond
+          ((fx= ua ub) (f32-bytes-diff-go a b (fx+ off 4) n mx))
+          ((or (f32-bits-nonfinite-p ua) (f32-bits-nonfinite-p ub))
+           (f32-bytes-diff-go a b (fx+ off 4) n 1e308))
+          (t
+           (let* ((fa (f64-from-f32-bits ua))
+                  (fb (f64-from-f32-bits ub))
+                  (d (f64- fa fb))
+                  (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+             (f32-bytes-diff-go a b (fx+ off 4) n (cond ((f64> ad mx) ad) ((f64= ad ad) mx) (t 1e308)))))))))
 
   ;; Computes exact 2^e in IEEE-754 f64 by repeated doubling/halving.
   (def- pow2-f64 ((e i64) (acc f64)) -> f64
@@ -379,8 +386,9 @@
         (t (f64* sign (f64* (f64+ 1.0 (f64/ (f64 frac) 8388608.0)) (pow2-f64 (fx- exp 127) 1.0)))))))
 
   ;; Returns exact max absolute difference between two equal-length raw f32 byte buffers (0.0 when bit-identical).
+  ;; Fails closed with 1e308 when lengths differ or are not a multiple of 4 bytes.
   (def eft-f32-bytes-max-diff ((a str) (b str)) -> f64
-    (if (not (fx= (len a) (len b)))
+    (if (or (not (fx= (len a) (len b))) (not (fx= (fxand (len a) 3) 0)))
       1e308
       (f32-bytes-diff-go a b 0 (len a) 0.0)))
 
