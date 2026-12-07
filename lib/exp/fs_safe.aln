@@ -40,10 +40,7 @@
   ;; Tagged path resolution result: `(t . resolved-path)` on success, `(nil . err-msg)` on failure.
   (type PathResult (pair bool str))
 
-  ;; Tagged directory-walk result: `(t . file-list)` on success, `(nil . err-msg)` on failure. The payload
-  ;; stays gradual rather than the closed union `(or PathList str)`: callers read it with a bare
-  ;; `(cdr result)` and then `car`/`len` the file list, which a union would reject until every one of them
-  ;; narrows first.
+  ;; Tagged directory-walk result: `(t . file-list)` or `(nil . err-msg)`; callers interpret the payload by tag.
   (type WalkResult (pair bool any))
 
   ;; Resolution state 4-tuple carrying ok flag, canonical stack or error message, pending segments or error
@@ -444,15 +441,11 @@
   ;; or unsearchable directories fail with (cons nil err); returns (cons t paths) in discovery order. Advisory (TOCTOU): a concurrent writer can still
   ;; swap components mid-walk, so treat the result as a hint, not a sandbox.
   (def walk-files-safe ((dir str) (workspace str)) -> WalkResult (!fs-ro !try)
-    (let ((v (confine-vec workspace dir)))
-      (cond
-        ((not (at v 0)) (cons nil (rv-msg v)))
-        ((not (eq (at v 3) 'dir)) (cons nil (cat "not a directory: " dir)))
-        (t
-         (let* ((stk (rv-stk v))
-                (root (car stk))
-                (r (walk-dir root stk root (if (equal root "/") "/" (cat root "/")) nil))
-                (err (at r 0)))
-           (if (null err)
-             (cons t (reverse (at r 1)))
-             (cons nil err))))))))
+    (let* ((v (confine-vec workspace dir))
+           (r (cond ((not (at v 0)) (vec (rv-msg v) nil))
+                    ((not (eq (at v 3) 'dir)) (vec (cat "not a directory: " dir) nil))
+                    (t (let* ((stk (rv-stk v)) (root (car stk)))
+                         (walk-dir root stk root (if (equal root "/") "/" (cat root "/")) nil)))))
+           (err (at r 0))
+           ((payload (or PathList str)) (if (null err) (reverse (at r 1)) err)))
+      (cons (null err) payload))))
