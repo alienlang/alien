@@ -29,7 +29,9 @@
   (export make-ext with-pw6 with-stores ext-cuda-p ext-pw-node-p ext-op-p ext-op-expr ext-rt-expr
           node-elem-ty read-through-op-p free-part-p slice-store-info store-member-p ext-store
           ext-input-class ext-mode-p ext-var ext-entries ext-bind ext-wrap ext-key
-          insert-asc sort-idxs push-entries)
+          insert-asc sort-idxs push-entries
+          topk-op-p topk-dims topk-memo-key kernel-out-alloc-line
+          param-elem-ty slice-store-p concat-store-info add-concat-stores)
 
   ;; Largest element count or source extent addressed with 32-bit index arithmetic.
   (def- i32-max () -> i64 2147483647)
@@ -52,9 +54,9 @@
   (def- view-op-p ((op sym)) -> bool
     (or (eq op 'slice) (eq op 'transpose) (eq op 'permute) (eq op 'expand)))
 
-  ;; True for the ops a pointwise kernel can read through instead of materializing them.
+  ;; True for the ops a pointwise kernel can read through instead of materializing them (CR8 adds gather).
   (def read-through-op-p ((op sym)) -> bool
-    (or (view-op-p op) (eq op 'concat)))
+    (or (view-op-p op) (eq op 'concat) (eq op 'gather)))
 
   ;; True for the elementwise ops this module adds to pointwise clusters.
   (def ext-op-p ((op sym)) -> bool
@@ -316,6 +318,7 @@
         ((store-member-p ext idx) nil)
         ((view-op-p (gr/mlnode-op n)) (view-class n nmap target-sh))
         ((eq (gr/mlnode-op n) 'concat) (concat-class n nmap target-sh))
+        ((eq (gr/mlnode-op n) 'gather) (gather-class n nmap target-sh))
         ((and (has ext idx) (equal (gr/mlnode-shape n) target-sh))
          (let* ((src (car (gr/mlnode-input-idxs n))) (d (rsum-dims n (at nmap src))))
            (if (pairp d) (list src (list 'rsum idx (cadr d) (at d 2))) nil)))
@@ -346,10 +349,15 @@
               (prod (nthcdr-i (fx+ ax 1) ssh) 1) (cadr a) (at a 2))
         nil)))
 
+  ;; Writes a store member's value(s) into its output parameter p: the source value (first of syms) into a
+  ;; slice when in range, or each concat part value (syms in part order) at its offset in the concat.
+  (def ext-store ((ext any) (idx i64) (p sym) (syms (list any))) -> any
+    (let ((info (get (get ext "stored") idx)))
+      (if (eq (car info) 'concat) (concat-store info p syms) (slice-store info p (car syms)))))
+
   ;; Writes the source value vsym at this thread's element into the slice parameter p when in range.
-  (def ext-store ((ext any) (idx i64) (p sym) (vsym sym)) -> any
-    (let* ((info (get (get ext "stored") idx))
-           (outer (at info 1)) (alen (at info 2)) (inner (at info 3)) (s0 (at info 4)) (e0 (at info 5))
+  (def- slice-store ((info any) (p sym) (vsym any)) -> any
+    (let* ((outer (at info 1)) (alen (at info 2)) (inner (at info 3)) (s0 (at info 4)) (e0 (at info 5))
            (q (if (fx= inner 1) 'li32 (list '/ 'li32 inner)))
            (w (fx- e0 s0))
            (rel (if (fx= s0 0) 'sa (list '- 'sa s0)))
@@ -388,9 +396,11 @@
 
   ;; Parameter entries (src mode dtype) of one read-through input; a concat binds one per part.
   (def ext-entries ((real-idx i64) (mode any) (nmap vec)) -> (list any)
-    (if (eq (car mode) 'concat)
-      (concat-entries (at mode 5) (cadr mode) mode nmap nil)
-      (list (list real-idx mode (gr/mlnode-dtype (at nmap real-idx))))))
+    (cond
+      ((eq (car mode) 'concat) (concat-entries (at mode 5) (cadr mode) mode nmap nil))
+      ;; CR8 gather: the index buffer (gpart) then the table, which carries the full mode.
+      ((eq (car mode) 'gather) (list (list (at mode 2) (list 'gpart (cadr mode)) (at mode 5)) (list real-idx mode 'f32)))
+      (t (list (list real-idx mode (gr/mlnode-dtype (at nmap real-idx)))))))
 
   ;; Buffer and scalar parts get a parameter; the last parameter carries the full concat mode.
   (def- concat-entries ((parts (list any)) (cidx i64) (mode any) (nmap vec) (acc (list any))) -> (list any)
@@ -443,7 +453,8 @@
   (def ext-bind ((mode any) (i i64) (elem-ty sym)) -> any
     (let ((k (car mode)))
       (cond
-        ((eq k 'cpart) nil)
+        ((or (eq k 'cpart) (eq k 'gpart)) nil)
+        ((eq k 'gather) (list (ext-var mode) elem-ty (gather-load mode i)))
         ((eq k 'rsum) (list (ext-var mode) elem-ty (list 'cast 'f32 (sym (cat "acc_" (str (cadr mode)))))))
         ((eq k 'concat) (list (ext-var mode) elem-ty (concat-load mode i)))
         (t (list (ext-var mode) elem-ty (view-load mode (pname i)))))))
@@ -467,4 +478,151 @@
   (def ext-wrap ((modes (list any)) (i i64) (body any)) -> any
     (if (null modes) body
       (let ((m (car modes)) (rest (ext-wrap (cdr modes) (fx+ i 1) body)))
-        (if (and (pairp m) (eq (car m) 'rsum)) (rsum-loop m (sym (cat "in" (str i))) rest) rest)))))
+        (if (and (pairp m) (eq (car m) 'rsum)) (rsum-loop m (sym (cat "in" (str i))) rest) rest))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CR8: graph-level top-K as a fusion boundary
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for the paired outputs of gr/op-topk. Pointwise clusters never absorb them (they stay rt-ops that
+  ;; read one materialized score buffer), and lowering emits one TOPK_F32 shared by both siblings.
+  (def topk-op-p ((op sym)) -> bool
+    (or (eq op 'topk-values) (eq op 'topk-indices)))
+
+  ;; Returns (ok b . n) for a top-K of k over f32 scores of shape (rows flattened, last dim n), or (err . msg)
+  ;; when the scores are not f32, rank 0, or k is outside 0 <= k <= n < 2^31 (the TOPK_F32 contract).
+  (def topk-dims ((dt sym) (shape (list i64)) (k any)) -> (pair sym any)
+    (cond
+      ((not (eq dt 'f32)) (cons 'err "ml-exec-compiled!: op-topk requires f32 scores"))
+      ((null shape) (cons 'err "ml-exec-compiled!: op-topk requires rank >= 1 scores"))
+      (t
+       (let* ((n (car (reverse shape))) (total (prod shape 1)))
+         (if (or (not (fixnump k)) (fx< k 0) (fx> k n) (fx> n (i32-max)))
+           (cons 'err "ml-exec-compiled!: op-topk requires 0 <= k <= last_dim < 2^31")
+           (cons 'ok (cons (if (fx= n 0) 0 (fx/ total n)) n)))))))
+
+  ;; Lowering memo key of the TOPK_F32 that serves every topk-values / topk-indices node over the same
+  ;; score ref and k, so a plan consuming both outputs (in any order) runs the selection exactly once.
+  (def topk-memo-key ((sref str) (k i64)) -> str
+    (cat "__topk:" sref ":" (str k)))
+
+  ;; Every CUDA fused kernel (pointwise cluster, slice store, RMSNorm, Softmax) writes each element of each
+  ;; fresh output, so its "FILL dt n 0" output buffer becomes an uninitialized "ALLOC dt n": one memset
+  ;; launch (and CUDA Graph node) fewer per kernel output. CPU plans keep the FILL line unchanged.
+  (def kernel-out-alloc-line ((cuda-p bool) (fill-line str)) -> str
+    (let* ((sp1 (index-from fill-line 32 0))
+           (sp2 (if (fx< sp1 0) -1 (index-from fill-line 32 (fx+ sp1 1))))
+           (sp3 (if (fx< sp2 0) -1 (index-from fill-line 32 (fx+ sp2 1)))))
+      (if (and cuda-p (fx= sp1 4) (fx> sp3 0) (equal (sub fill-line 0 4) "FILL"))
+        (cat "ALLOC" (sub fill-line sp1 sp3))
+        fill-line)))
+
+  ;; Index of the first byte b in line at or after i, or -1.
+  (def- index-from ((line str) (b i64) (i i64)) -> i64
+    (cond
+      ((fx>= i (len line)) -1)
+      ((fx= (byte line i) b) i)
+      (t (index-from line b (fx+ i 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CR8: gather read-through and concat stores
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel slice element type of a cluster input of dtype dt (gather index buffers are integer slices).
+  (def param-elem-ty ((dt sym)) -> sym
+    (cond ((eq dt 'bool) 'bool) ((eq dt 'i64) 'i64) ((eq dt 'i32) 'i32) (t 'f32)))
+
+  ;; Returns (table (gather gidx ids rows cols idx-dt)) for an f32 row gather (t-embedding) whose output is
+  ;; the cluster shape, read in place as table[ids[e / cols] * cols + e % cols] (0.0 for an out-of-range id,
+  ;; as the gather kernel writes), so a gather feeding pointwise consumers costs no launch of its own.
+  (def- gather-class ((n gr/MlNode) (nmap vec) (target-sh (list i64))) -> any
+    (let* ((ins (gr/mlnode-input-idxs n))
+           (two (and (pairp ins) (pairp (cdr ins)) (null (cddr ins))))
+           (tb (if two (at nmap (car ins)) nil))
+           (ix (if two (at nmap (cadr ins)) nil))
+           (tsh (if two (gr/mlnode-shape tb) nil))
+           (cols (if (pairp tsh) (prod (cdr tsh) 1) 0)))
+      (if (and two (eq (gr/mlnode-dtype n) 'f32) (eq (gr/mlnode-dtype tb) 'f32) (materialized-p tb) (materialized-p ix)
+               (or (eq (gr/mlnode-dtype ix) 'i64) (eq (gr/mlnode-dtype ix) 'i32)) (null (gr/mlnode-attrs n))
+               (pairp (cdr tsh)) (fx> (car tsh) 0) (fx> cols 0) (equal (gr/mlnode-shape n) target-sh)
+               (equal target-sh (append (gr/mlnode-shape ix) (cdr tsh)))
+               (fx> (prod target-sh 1) 0) (fx<= (prod target-sh 1) (i32-max)) (fx<= (prod tsh 1) (i32-max)))
+        (list (car ins) (list 'gather (gr/mlnode-idx n) (cadr ins) (car tsh) cols (gr/mlnode-dtype ix)))
+        nil)))
+
+  ;; Value of a gathered element; the index buffer is parameter last-i - 1 and the table parameter last-i.
+  (def- gather-load ((mode any) (last-i i64)) -> any
+    (let* ((rows (at mode 3)) (cols (at mode 4))
+           (raw (list 'at (pname (fx- last-i 1)) (list 'cast 'i64 (if (fx= cols 1) 'li32 (list '/ 'li32 cols)))))
+           (kx (if (eq (at mode 5) 'i64) raw (list 'cast 'i64 raw)))
+           (col (if (fx= cols 1) '(cast i64 0) (list 'cast 'i64 (list '% 'li32 cols)))))
+      (list 'let* (list '(li32 i32 (cast i32 idx64)) (list 'gk 'i64 kx))
+            (list 'if (list 'and '(>= gk (cast i64 0)) (list '< 'gk (list 'cast 'i64 rows)))
+                  (list 'at (pname last-i) (list '+ (list '* 'gk (list 'cast 'i64 cols)) col))
+                  0.0))))
+
+  ;; True for a slice written by its source's cluster kernel (concat stores join a cluster only when complete).
+  (def slice-store-p ((ext any) (idx i64)) -> bool
+    (and (store-member-p ext idx) (fixnump (car (get (get ext "stored") idx)))))
+
+  ;; True when every node of ns has dtype f32 and exactly shape psh.
+  (def- same-parts-p ((ns (list i64)) (nmap vec) (psh (list i64))) -> bool
+    (or (null ns)
+        (and (eq (gr/mlnode-dtype (at nmap (car ns))) 'f32) (equal (gr/mlnode-shape (at nmap (car ns))) psh)
+             (same-parts-p (cdr ns) nmap psh))))
+
+  ;; Returns (concat outer alen inner total-alen) for an f32 concat of two or more nonempty parts of one
+  ;; shape, which the kernel computing those parts can write directly (no concat launch), else nil.
+  (def concat-store-info ((n gr/MlNode) (nmap vec)) -> any
+    (let* ((ins (gr/mlnode-input-idxs n)) (shape (gr/mlnode-shape n)) (rank (length shape)) (a (gr/mlnode-attrs n))
+           (ax (if (and (pairp a) (fixnump (car a))) (if (fx< (car a) 0) (fx+ (car a) rank) (car a)) -1))
+           (psh (if (pairp ins) (gr/mlnode-shape (at nmap (car ins))) nil)))
+      (if (and (eq (gr/mlnode-dtype n) 'f32) (pairp ins) (pairp (cdr ins)) (fx>= ax 0) (fx< ax rank)
+               (fx= (length psh) rank) (same-parts-p ins nmap psh) (fx> (prod psh 1) 0)
+               (fx<= (prod shape 1) (i32-max)))
+        (list 'concat (prod (take ax psh nil) 1) (nth ax psh) (prod (nthcdr-i (fx+ ax 1) psh) 1) (nth ax shape))
+        nil)))
+
+  ;; Writes part value j of syms at its concat offset: part element e lands at
+  ;; (e / blk) * total + j * blk + e % blk, blk = alen * inner, total = total-alen * inner.
+  (def- concat-store ((info any) (p sym) (syms (list any))) -> any
+    (let* ((outer (at info 1)) (blk (fx* (at info 2) (at info 3))) (total (fx* (at info 4) (at info 3)))
+           (base (if (fx= outer 1) 'li32 (list '+ (list '* (list '/ 'li32 blk) total) (list '% 'li32 blk)))))
+      (cons 'let* (cons (list '(li32 i32 (cast i32 idx64)) (list 'cbase 'i32 base))
+                        (concat-puts syms p blk 0 nil)))))
+
+  ;; One put! per concat part, in part order.
+  (def- concat-puts ((syms (list any)) (p sym) (blk i64) (j i64) (acc (list any))) -> (list any)
+    (if (null syms) (reverse acc)
+      (concat-puts (cdr syms) p blk (fx+ j 1)
+                   (cons (list 'put! p (list 'cast 'i64 (if (fx= j 0) 'cbase (list '+ 'cbase (fx* j blk)))) (car syms)) acc))))
+
+  ;; Adds to a formed cluster (c-nodes ascending, element shape target-sh) every unclaimed concat store
+  ;; candidate among its members' users whose parts have the cluster shape and are all computed members
+  ;; (not stores) or precede the first member. A part claimed by (or reading) an earlier group can still reach the
+  ;; cluster through the quotient graph, so fuse.aln re-checks every absorbed concat (drop-cyclic-concats).
+  ;; walk is the member list still to scan; returns (c-nodes c-set).
+  (def add-concat-stores ((ext any) (walk (list i64)) (c-nodes (list i64)) (c-set any) (users any) (claimed any)
+                          (nmap vec) (target-sh (list i64))) -> any
+    (if (null walk)
+      (list c-nodes c-set)
+      (let ((r (concat-users ext (get-or users (car walk) nil) c-nodes c-set claimed nmap target-sh)))
+        (add-concat-stores ext (cdr walk) (car r) (cdr r) users claimed nmap target-sh))))
+
+  ;; Absorbs each ready concat candidate of us into the cluster.
+  (def- concat-users ((ext any) (us (list i64)) (c-nodes (list i64)) (c-set any) (claimed any) (nmap vec)
+                      (target-sh (list i64))) -> (pair (list i64) any)
+    (cond
+      ((null us) (cons c-nodes c-set))
+      ((and (store-member-p ext (car us)) (not (slice-store-p ext (car us))) (not (has c-set (car us)))
+            (not (has claimed (car us)))
+            (parts-ready-p ext (gr/mlnode-input-idxs (at nmap (car us))) c-set (car c-nodes) nmap target-sh))
+       (concat-users ext (cdr us) (insert-asc (car us) c-nodes nil) (put c-set (car us) t) claimed nmap target-sh))
+      (t (concat-users ext (cdr us) c-nodes c-set claimed nmap target-sh))))
+
+  ;; True when every part has the cluster shape and is a computed member or a node before the first member.
+  (def- parts-ready-p ((ext any) (ps (list i64)) (c-set any) (lo i64) (nmap vec) (target-sh (list i64))) -> bool
+    (or (null ps)
+        (and (equal (gr/mlnode-shape (at nmap (car ps))) target-sh)
+             (if (has c-set (car ps)) (not (store-member-p ext (car ps))) (fx< (car ps) lo))
+             (parts-ready-p ext (cdr ps) c-set lo nmap target-sh)))))
