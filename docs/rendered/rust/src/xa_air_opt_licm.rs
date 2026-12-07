@@ -3206,7 +3206,8 @@ fn xa_air_opt_l_hdr_clone_insts(insts: Val, i: Val, n: Val, dpfx: Val, sm: Val, 
     }
 }
 
-/// Checks if block `b-body` (with 0 params) is a 2-inst Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`.
+/// Checks if block `b-body` (with 0 params) ends with a Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`
+/// preceded only by pure trap-free scalar ops (`xa-air-opt-l-hdr-pure-insts-p`).
 // local
 fn xa_air_opt_l_hdr_sb_body_p(blocks: Val, blkidx: Val, b_body: Val) -> Val {
     if (b_body.is_none() || (b_body <= 0)) {
@@ -3214,15 +3215,18 @@ fn xa_air_opt_l_hdr_sb_body_p(blocks: Val, blkidx: Val, b_body: Val) -> Val {
     } else {
         let blk = al_vec_ref(blocks, b_body);
         let insts = xa_air_blk_insts(blk);
+        let ni = insts.len();
         let term = xa_air_blk_term(blk);
         if ((!xa_air_blk_params(blk).is_none()) ||
-            (!(insts.len() == 2)) ||
+            (ni < 2) ||
+            (ni > 8) ||
             term.is_none() ||
-            (!(xa_air_term_op(term).to_string() == "br"))) {
+            (!(xa_air_term_op(term).to_string() == "br")) ||
+            (!(al_truthy(&(xa_air_opt_l_hdr_pure_insts_p(insts, 0, al_wrap((ni - 2)))))))) {
             None
         } else {
-            let i0 = insts[0];
-            let i1 = insts[1];
+            let i0 = al_vec_ref(insts, al_wrap((ni - 2)));
+            let i1 = al_vec_ref(insts, al_wrap((ni - 1)));
             let d0s = xa_air_inst_dsts(i0);
             let d1s = xa_air_inst_dsts(i1);
             let vsb = (if (pairp(d0s) && tail(d0s).is_none()) { xa_air_v_dst_name(head(d0s)) } else { None });

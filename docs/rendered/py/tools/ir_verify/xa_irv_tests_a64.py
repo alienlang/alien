@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 46 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 54 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1372,9 +1372,9 @@ def xav_a64_neg_b4_cases_b() -> list[Any]:
                 [sym("lbl"), "xfn_b4n36"],
                 [sym("stp-pre"), 29, 30, 31, -2],
                 [sym("mov-rr"), 29, 31],
-                [sym("b"), "xfn_other"]
+                [sym("b"), "xfn:other"]
             ]),
-            "tail branch to xfn_other with unbalanced x29/x30 frame still active"
+            "tail branch to xfn:other with unbalanced x29/x30 frame still active"
         ],
         [
             "a64-neg-b4-nested-frame",
@@ -2276,8 +2276,8 @@ def xav_a64_neg_w6_a6_cases() -> list[Any]:
         [
             "a64-neg-w6-a6-tail-dirty",
             None,
-            xav_a64_dump("xfn_w6c16", [[sym("lbl"), "xfn_w6c16"], [sym("fmov-dd"), 8, 0], [sym("b"), "xfn_other"]]),
-            "tail branch to xfn_other with unrestored callee-saved register(s) mask=128"
+            xav_a64_dump("xfn_w6c16", [[sym("lbl"), "xfn_w6c16"], [sym("fmov-dd"), 8, 0], [sym("b"), "xfn:other"]]),
+            "tail branch to xfn:other with unrestored callee-saved register(s) mask=128"
         ],
         [
             "a64-neg-w6-a6-cond-tail-dirty",
@@ -2285,11 +2285,11 @@ def xav_a64_neg_w6_a6_cases() -> list[Any]:
             xav_a64_dump("xfn_w6c17", [
                 [sym("lbl"), "xfn_w6c17"],
                 [sym("fsqrt-d"), 14, 0],
-                [sym("cbz"), 0, "xfn_other"],
+                [sym("cbz"), 0, "xfn:other"],
                 [sym("fmov-dd"), 14, 0],
                 [sym("ret")]
             ]),
-            "conditional tail branch to xfn_other with unrestored callee-saved register(s) mask=8192"
+            "conditional tail branch to xfn:other with unrestored callee-saved register(s) mask=8192"
         ]
     ]
 
@@ -2626,8 +2626,8 @@ def xav_a64_neg_w6_catch_cases() -> list[Any]:
         [
             "a64-neg-w6-tail-record-installed",
             None,
-            xav_a64_w6_install_then("xfn_w6e10", [[sym("mov-rr"), 31, 29], [sym("ldp-post"), 29, 30, 31, 2], [sym("b"), "xfn_other"]]),
-            "tail branch to xfn_other with own catch record still installed"
+            xav_a64_w6_install_then("xfn_w6e10", [[sym("mov-rr"), 31, 29], [sym("ldp-post"), 29, 30, 31, 2], [sym("b"), "xfn:other"]]),
+            "tail branch to xfn:other with own catch record still installed"
         ],
         [
             "a64-neg-w6-unwind-tail-record-installed",
@@ -3539,8 +3539,8 @@ def xav_a64_neg_w7_fuel_cases() -> list[Any]:
     ]
 
 # Negative W7-4 fixtures (closure environments, the AArch64 X8 port): a function that reads x9 on entry (its closure
-# environment, an inter-procedural summary) is entered by a direct, conditional or rt_tail_guard transfer only with
-# a guarded closure in x9.
+# environment, an inter-procedural summary) is never entered by a direct, conditional or rt_tail_guard transfer with a
+# forged x9 (since W9-3 such a transfer is refused unless it is the reader's own, keeping its entry x9).
 # local
 def xav_a64_neg_w7_env_cases() -> list[Any]:
     return [
@@ -3939,7 +3939,7 @@ def xav_a64_neg_w7_env_cases() -> list[Any]:
     ]
 
 # Positive W7-4 fixtures: the compiler fuel tick at an entry, at a loop header, through a copy and through an exact
-# TC pointer copy, and closure bodies entered with a guarded x9 (Tier A and Tier B).
+# TC pointer copy, and closure bodies re-entering themselves with their unmodified entry x9 (Tier A and Tier B).
 # local
 def xav_a64_w7_fuel_pos_cases() -> list[Any]:
     return [
@@ -4025,39 +4025,34 @@ def xav_a64_w7_fuel_pos_cases() -> list[Any]:
             ]
         ],
         [
-            "a64-pos-w7-env-guarded-call",
+            "a64-pos-w9-env-self-call",
             True,
-            [
-                sym("xa-air-a64-mir-dump"),
-                "a64-test",
-                None,
-                None,
+            xav_a64_w87_call("xfn_w7ap6", [
+                [sym("adr-lbl"), 0, "xfn_lam_w7ap6"],
+                [sym("movz"), 1, 8, 0],
+                [sym("movz"), 2, 1, 0],
+                [sym("movz"), 3, 7, 0],
+                [sym("bl"), "rt_alloc_clo"]
+            ], [
                 [
+                    "xfn_lam_w7ap6",
+                    0,
+                    32,
+                    True,
                     [
-                        "xfn_w7ap6",
-                        0,
-                        32,
-                        True,
-                        [
-                            [sym("lbl"), "xfn_w7ap6"],
-                            [sym("and-bm"), 17, 0, 0, 2],
-                            [sym("cmp-i"), 17, 4],
-                            [sym("bcond"), "ne", ".Lq"],
-                            [sym("mov-rr"), 9, 0],
-                            [sym("b"), "xfn_lam_w7ap6"],
-                            [sym("lbl"), ".Lq"],
-                            [sym("ret")]
-                        ]
-                    ],
-                    [
-                        "xfn_lam_w7ap6",
-                        0,
-                        32,
-                        True,
-                        [[sym("lbl"), "xfn_lam_w7ap6"], [sym("ldur-x"), 0, 9, 36], [sym("ret")]]
+                        [sym("lbl"), "xfn_lam_w7ap6"],
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("ldur-x"), 0, 9, 36],
+                        [sym("cbz"), 0, ".Lq"],
+                        [sym("bl"), "xfn_lam_w7ap6"],
+                        [sym("lbl"), ".Lq"],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
                     ]
                 ]
-            ]
+            ])
         ],
         [
             "a64-pos-w7-env-spill-slowpath",
@@ -4234,7 +4229,7 @@ def xav_a64_neg_w8_cases() -> list[Any]:
                     ]
                 ]
             ],
-            "root entrypoint reads x9 as its closure environment"
+            "xfn_w8a7@1: function xfn_lam_w8a7 reads x9 as its closure environment but is entered directly"
         ],
         [
             "a64-neg-w8-root-top-init",
@@ -4342,7 +4337,8 @@ def xav_a64_neg_w8r2_cases() -> list[Any]:
                             [sym("cmp-i"), 17, 4],
                             [sym("bcond"), "ne", ".Lx"],
                             [sym("mov-rr"), 9, 0],
-                            [sym("b"), "xfn_w8a11f"],
+                            [sym("ldur-x"), 16, 0, 4],
+                            [sym("br"), 16],
                             [sym("lbl"), ".Lx"],
                             [sym("ret")]
                         ]
@@ -4398,9 +4394,7 @@ def xav_a64_neg_w8r2_cases() -> list[Any]:
                         [
                             [sym("lbl"), "xfn_w8a13a"],
                             [sym("ldur-x"), 0, 9, 36],
-                            [sym("cbz"), 0, ".Lqa"],
-                            [sym("b"), "xfn_w8a13b"],
-                            [sym("lbl"), ".Lqa"],
+                            [sym("adr-lbl"), 1, "xfn_w8a13b"],
                             [sym("ret")]
                         ]
                     ],
@@ -4412,9 +4406,7 @@ def xav_a64_neg_w8r2_cases() -> list[Any]:
                         [
                             [sym("lbl"), "xfn_w8a13b"],
                             [sym("ldur-x"), 0, 9, 36],
-                            [sym("cbz"), 0, ".Lqb"],
-                            [sym("b"), "xfn_w8a13a"],
-                            [sym("lbl"), ".Lqb"],
+                            [sym("adr-lbl"), 1, "xfn_w8a13a"],
                             [sym("ret")]
                         ]
                     ]
@@ -4761,7 +4753,8 @@ def xav_a64_neg_w87_cases() -> list[Any]:
                             [sym("cmp-i"), 17, 4],
                             [sym("bcond"), "ne", ".Ly"],
                             [sym("mov-rr"), 9, 0],
-                            [sym("bl"), "xfn_lam_8756"],
+                            [sym("ldur-x"), 16, 0, 4],
+                            [sym("blr"), 16],
                             [sym("lbl"), ".Ly"],
                             [sym("mov-rr"), 31, 29],
                             [sym("ldp-post"), 29, 30, 31, 2],
@@ -4881,6 +4874,344 @@ def xav_a64_neg_w87_cases() -> list[Any]:
             True,
             xav_a64_dump("xfn_w87a12", [[sym("lbl"), "xfn_w87a12"], [sym("adr-lbl-add"), 0, "xclo:w87ext", 4], [sym("ret")]]),
             "xfn_w87a12: static closure record xclo:w87ext of a function this dump does not define"
+        ],
+        [
+            "a64-neg-r85-ext-xfn-colon-reader",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn:r85g1",
+                        0,
+                        32,
+                        True,
+                        [[sym("lbl"), "xfn:r85g1"], [sym("adr-lbl"), 11, "xfn:r85e1"], [sym("ret")]]
+                    ],
+                    xav_a64_w87_reader("xfn:r85e1")
+                ]
+            ],
+            "xfn:r85e1: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment"
+        ],
+        [
+            "a64-neg-r85-ext-objpfx-reader",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "o5a1_xfn_r85g2",
+                        0,
+                        32,
+                        True,
+                        [[sym("lbl"), "o5a1_xfn_r85g2"], [sym("adr-lbl"), 11, "o5a1_xfn_r85e2"], [sym("ret")]]
+                    ],
+                    xav_a64_w87_reader("o5a1_xfn_r85e2")
+                ]
+            ],
+            "o5a1_xfn_r85e2: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment"
+        ],
+        [
+            "a64-neg-r85-ext-alien-reader",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r85g3",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r85g3"],
+                            [sym("and-bm"), 17, 0, 0, 2],
+                            [sym("cmp-i"), 17, 4],
+                            [sym("bcond"), "ne", ".Lx"],
+                            [sym("mov-rr"), 9, 0],
+                            [sym("b"), "alien_r85e3"],
+                            [sym("lbl"), ".Lx"],
+                            [sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("alien_r85e3")
+                ]
+            ],
+            "forbidden AArch64 MIR function label outside the user code namespaces: alien_r85e3"
+        ],
+        [
+            "a64-neg-r85-cross-unit-xfn-colon-tier-b",
+            True,
+            xav_a64_dump("xfn_r85a4", [[sym("lbl"), "xfn_r85a4"], [sym("adr-lbl"), 0, "xfn:r85ext"], [sym("ret")]]),
+            "xfn_r85a4@1: forbidden cross-unit code address under --strict-unpriv: xfn:r85ext"
+        ]
+    ]
+
+# Negative R85b fixtures (HIGH-1, MED-1, LOW-1): caller-side cross-unit non-exported targets (`b`/`adr-lbl`/
+# `rt_tail_guard`), AArch64 function-label namespace checks, non-canonical `<pfx>xclo_lam_*` unit-private records,
+# and `adr-ldr-x` namespace-aware rejections.
+# local
+def xav_a64_neg_r85b_cases() -> list[Any]:
+    return [
+        [
+            "a64-neg-r85b-b-plain-evil",
+            None,
+            xav_a64_dump("xfn_r85b1", [[sym("lbl"), "xfn_r85b1"], [sym("movz"), 9, 42, 0], [sym("b"), "evil"]]),
+            "xfn_r85b1@2: forbidden cross-unit call/jump to non-exported label: evil"
+        ],
+        [
+            "a64-neg-r85b-b-pfxlam",
+            None,
+            xav_a64_dump("xfn_r85b2", [[sym("lbl"), "xfn_r85b2"], [sym("movz"), 9, 42, 0], [sym("b"), "o5a1_xfn_lam_0"]]),
+            "xfn_r85b2@2: forbidden cross-unit call/jump to non-exported label: o5a1_xfn_lam_0"
+        ],
+        [
+            "a64-neg-r85b-b-bare-xfn",
+            None,
+            xav_a64_dump("xfn_r85b3", [[sym("lbl"), "xfn_r85b3"], [sym("movz"), 9, 42, 0], [sym("b"), "xfn_evil"]]),
+            "xfn_r85b3@2: forbidden cross-unit call/jump to non-exported label: xfn_evil"
+        ],
+        [
+            "a64-neg-r85b-b-deadlam",
+            None,
+            xav_a64_dump("xfn_r85b4", [[sym("lbl"), "xfn_r85b4"], [sym("movz"), 9, 42, 0], [sym("b"), "xfn_lam_78"]]),
+            "xfn_r85b4@2: forbidden cross-unit call/jump to non-exported label: xfn_lam_78"
+        ],
+        [
+            "a64-neg-r85b-tg-plain-evil",
+            None,
+            xav_a64_dump("xfn_r85b5", [
+                [sym("lbl"), "xfn_r85b5"],
+                [sym("adr-lbl"), 10, "evil"],
+                [sym("movz"), 9, 42, 0],
+                [sym("b"), "rt_tail_guard"]
+            ]),
+            "xfn_r85b5@3: rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        [
+            "a64-neg-r85b-adr-pfxlam",
+            None,
+            xav_a64_dump("xfn_r85b6", [
+                [sym("lbl"), "xfn_r85b6"],
+                [sym("adr-lbl"), 10, "o5a1_xfn_lam_0"],
+                [sym("movz"), 9, 42, 0],
+                [sym("b"), "rt_tail_guard"]
+            ]),
+            "xfn_r85b6@1: forbidden cross-unit adr-lbl of non-exported code label: o5a1_xfn_lam_0"
+        ],
+        [
+            "a64-neg-r85b-fn-lbl-plain",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "ground",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "ground"],
+                            [sym("and-bm"), 17, 0, 0, 2],
+                            [sym("cmp-i"), 17, 4],
+                            [sym("bcond"), "ne", ".Lx"],
+                            [sym("mov-rr"), 9, 0],
+                            [sym("b"), "evil"],
+                            [sym("lbl"), ".Lx"],
+                            [sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("evil")
+                ]
+            ],
+            "forbidden AArch64 MIR function label outside the user code namespaces: ground"
+        ],
+        [
+            "a64-neg-r85b-fn-lbl-dash",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "o-5_xfn:g",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "o-5_xfn:g"],
+                            [sym("and-bm"), 17, 0, 0, 2],
+                            [sym("cmp-i"), 17, 4],
+                            [sym("bcond"), "ne", ".Lx"],
+                            [sym("mov-rr"), 9, 0],
+                            [sym("b"), "o-5_xfn:evil"],
+                            [sym("lbl"), ".Lx"],
+                            [sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("o-5_xfn:evil")
+                ]
+            ],
+            "forbidden AArch64 MIR function label outside the user code namespaces: o-5_xfn:g"
+        ],
+        [
+            "a64-neg-r85b-ext-pfx-colon-reader",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "o5a1_xfn:r85g3",
+                        0,
+                        32,
+                        True,
+                        [[sym("lbl"), "o5a1_xfn:r85g3"], [sym("adr-lbl"), 11, "o5a1_xfn:r85e3"], [sym("ret")]]
+                    ],
+                    xav_a64_w87_reader("o5a1_xfn:r85e3")
+                ]
+            ],
+            "o5a1_xfn:r85e3: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment"
+        ],
+        [
+            "a64-neg-r85b-sclo-pfxlam-noncanon",
+            None,
+            xav_a64_dump("xfn_r85b10", [
+                [sym("lbl"), "xfn_r85b10"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("adr-lbl-add"), 0, "o5a1_xclo_lam_foo", 4],
+                [sym("and-bm"), 17, 0, 0, 2],
+                [sym("cmp-i"), 17, 4],
+                [sym("bcond"), "ne", ".Lx"],
+                [sym("mov-rr"), 9, 0],
+                [sym("ldur-x"), 16, 0, 4],
+                [sym("blr"), 16],
+                [sym("lbl"), ".Lx"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "xfn_r85b10: static closure record o5a1_xclo_lam_foo of a function this dump does not define"
+        ],
+        [
+            "a64-neg-r85b-adr-ldr-xfn-colon",
+            None,
+            xav_a64_dump("xfn_r85b11", [[sym("lbl"), "xfn_r85b11"], [sym("adr-ldr-x"), 0, "xfn:foo"], [sym("ret")]]),
+            "xfn_r85b11@1: forbidden adr-ldr-x of code or jump-table label: xfn:foo"
+        ],
+        [
+            "a64-neg-r85b-adr-ldr-pfx-xfn",
+            None,
+            xav_a64_dump("xfn_r85b12", [[sym("lbl"), "xfn_r85b12"], [sym("adr-ldr-x"), 0, "o5a1_xfn_foo"], [sym("ret")]]),
+            "xfn_r85b12@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xfn_foo"
+        ],
+        [
+            "a64-neg-r85b-adr-ldr-pfx-jtbl",
+            None,
+            xav_a64_dump("xfn_r85b13", [[sym("lbl"), "xfn_r85b13"], [sym("adr-ldr-x"), 0, "o5a1_xjtbl_3"], [sym("ret")]]),
+            "xfn_r85b13@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xjtbl_3"
+        ],
+        [
+            "a64-neg-r85b-adr-ldr-alien",
+            None,
+            xav_a64_dump("xfn_r85b14", [[sym("lbl"), "xfn_r85b14"], [sym("adr-ldr-x"), 0, "alien_foo"], [sym("ret")]]),
+            "xfn_r85b14@1: forbidden adr-ldr-x of code or jump-table label: alien_foo"
+        ],
+        [
+            "a64-neg-r85c-xaotop-reader",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r85c1",
+                        0,
+                        32,
+                        True,
+                        [[sym("lbl"), "xfn_r85c1"], [sym("adr-lbl"), 11, "xfn_xa_top_o9c3_"], [sym("ret")]]
+                    ],
+                    xav_a64_w87_reader("xfn_xa_top_o9c3_")
+                ]
+            ],
+            "xfn_xa_top_o9c3_: root entrypoint reads x9 as its closure environment on entry, but no verified caller in this dump passes it one"
+        ],
+        [
+            "a64-neg-r85c-mid-xfn-colon-lbl",
+            None,
+            xav_a64_dump("xfn:r85cg", [
+                [sym("lbl"), "xfn:r85cg"],
+                [sym("and-bm"), 17, 0, 0, 2],
+                [sym("cmp-i"), 17, 4],
+                [sym("bcond"), "ne", ".Lx"],
+                [sym("mov-rr"), 9, 0],
+                [sym("lbl"), "xfn:mid"],
+                [sym("ldur-x"), 0, 9, 36],
+                [sym("lbl"), ".Lx"],
+                [sym("ret")]
+            ]),
+            "xfn:r85cg@5: forbidden AArch64 label definition outside local code namespaces: xfn:mid"
+        ],
+        [
+            "a64-neg-r85d-wp-top-reader",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r85d1",
+                        0,
+                        32,
+                        True,
+                        [[sym("lbl"), "xfn_r85d1"], [sym("adr-lbl"), 11, "xfn_r85d1e"], [sym("ret")]]
+                    ],
+                    xav_a64_w87_reader("xfn_r85d1e")
+                ]
+            ],
+            "xfn_r85d1e: top-level function reads x9 as its closure environment on entry; the host enters it through its static closure record"
+        ],
+        [
+            "a64-neg-r85d-wp-top-fwd",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r85d2",
+                        0,
+                        32,
+                        True,
+                        [[sym("lbl"), "xfn_r85d2"], [sym("adr-lbl"), 11, "xfn_r85d2e"], [sym("ret")]]
+                    ],
+                    ["xfn_r85d2e", 0, 32, True, [[sym("lbl"), "xfn_r85d2e"], [sym("b"), "xfn_lam_85d2"]]],
+                    xav_a64_w87_reader("xfn_lam_85d2")
+                ]
+            ],
+            "xfn_r85d2e@1: function xfn_lam_85d2 reads x9 as its closure environment but is entered directly, not through the code word of its own closure (another closure may hold fewer captured slots)"
         ]
     ]
 
@@ -4944,6 +5275,659 @@ def xav_a64_w87_pos_cases() -> list[Any]:
             "a64-pos-w87-sclo-cross-unit-export",
             None,
             xav_a64_dump("xfn_w87ap4", [[sym("lbl"), "xfn_w87ap4"], [sym("adr-lbl-add"), 0, "xclo:w87ext", 4], [sym("ret")]])
+        ],
+        [
+            "a64-pos-r85-sclo-xclo-colon-call",
+            True,
+            xav_a64_w87_call("xfn:r85ap5", [[sym("adr-lbl-add"), 0, "xclo:r85h5", 4]], [["xfn:r85h5", 0, 32, True, [[sym("lbl"), "xfn:r85h5"], [sym("movz"), 0, 7, 0], [sym("ret")]]]])
+        ]
+    ]
+
+# W9-3 AArch64 dump: function `fname` allocating a heap closure for `code` with `nenv` captured slots (rt_alloc_clo),
+# guarding it into x9 and then running `tail` (the transfer under test, from instruction 12) inside its frame, plus
+# the extra function entries `more`.
+# local
+def xav_a64_w93_heap(fname: str, code: str, nenv: int, tail_2: list[Any], more: list[Any]) -> list[Any]:
+    return [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        None,
+        None,
+        cons(
+            [
+                fname,
+                0,
+                32,
+                True,
+                append(
+                    [
+                        [sym("lbl"), fname],
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("adr-lbl"), 0, code],
+                        [sym("movz"), 1, 8, 0],
+                        [sym("movz"), 2, nenv, 0],
+                        [sym("movz"), 3, 7, 0],
+                        [sym("bl"), "rt_alloc_clo"],
+                        [sym("and-bm"), 17, 0, 0, 2],
+                        [sym("cmp-i"), 17, 4],
+                        [sym("bcond"), "ne", ".Lw93x"],
+                        [sym("mov-rr"), 9, 0]
+                    ],
+                    append(
+                        tail_2,
+                        [[sym("lbl"), ".Lw93x"], [sym("mov-rr"), 31, 29], [sym("ldp-post"), 29, 30, 31, 2], [sym("ret")]]
+                    )
+                )
+            ],
+            more
+        )
+    ]
+
+# W9-3 AArch64 function entry `fname` whose body is `insts` after its entry label.
+# local
+def xav_a64_w93_fn(fname: str, insts: list[Any]) -> list[Any]:
+    return [fname, 0, 32, True, cons([sym("lbl"), fname], insts)]
+
+# W9-3 AArch64 closure body `fname` that copies x9 into x4 (as compiled lambdas do), calls its first captured slot as a
+# closure after an arity-`k` guard and dereferences the result: x4 is an argument of that call only when `k` is at
+# least 5 (xav-env-a-clo-use).
+# local
+def xav_a64_w93_clo_reader(fname: str, k: int) -> list[Any]:
+    return xav_a64_w93_fn(fname, [
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("mov-rr"), 4, 9],
+        [sym("ldur-x"), 1, 9, 36],
+        [sym("and-bm"), 17, 1, 0, 2],
+        [sym("cmp-i"), 17, 4],
+        [sym("bcond"), "ne", ".Lq"],
+        [sym("ldur-x"), 17, 1, 12],
+        [sym("cmp-i"), 17, k],
+        [sym("bcond"), "ne", ".Lq"],
+        [sym("mov-rr"), 9, 1],
+        [sym("ldur-x"), 16, 1, 4],
+        [sym("blr"), 16],
+        [sym("ldur-x"), 2, 0, 7],
+        [sym("lbl"), ".Lq"],
+        [sym("mov-rr"), 31, 29],
+        [sym("ldp-post"), 29, 30, 31, 2],
+        [sym("ret")]
+    ])
+
+# The closure call through x0's own code word (x9 its closure) that ends most W9-3 capture-count fixtures.
+# local
+def xav_a64_w93_own_call() -> list[Any]:
+    return [[sym("ldur-x"), 16, 0, 4], [sym("blr"), 16]]
+
+# Negative W9-3 fixtures (direct entry): a function that reads x9 on entry is entered only through the code word of
+# its own closure or by itself with its unmodified entry x9, so another function's guarded heap closure (a direct,
+# conditional or rt_tail_guard transfer), a guarded parameter, a static record laundered through a call return or
+# the heap, and a branch or call back to its own entry with another closure are refused.
+# local
+def xav_a64_neg_w93_entry_cases() -> list[Any]:
+    rd = "reads x9 as its closure environment but is entered directly, not through the code word of its own closure"
+    other = (lambda nm: xav_a64_w93_fn(nm, [[sym("movz"), 0, 7, 0], [sym("ret")]]))
+    return [
+        [
+            "a64-neg-w93-heap-other-direct-b",
+            None,
+            xav_a64_w93_heap("xfn_w93a1", "xfn_lam_9381o", 0, [[sym("mov-rr"), 31, 29], [sym("ldp-post"), 29, 30, 31, 2], [sym("b"), "xfn_lam_9381"]], [other("xfn_lam_9381o"), xav_a64_w87_reader("xfn_lam_9381")]),
+            ("xfn_w93a1@14: function xfn_lam_9381 " + rd)
+        ],
+        [
+            "a64-neg-w93-heap-other-direct-bl",
+            None,
+            xav_a64_w93_heap("xfn_w93a2", "xfn_lam_9382o", 0, [[sym("bl"), "xfn_lam_9382"]], [other("xfn_lam_9382o"), xav_a64_w87_reader("xfn_lam_9382")]),
+            ("xfn_w93a2@12: function xfn_lam_9382 " + rd)
+        ],
+        [
+            "a64-neg-w93-heap-other-tailguard-entry",
+            None,
+            xav_a64_w93_heap("xfn_w93a3", "xfn_lam_9383o", 0, [
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("adr-lbl"), 10, "xfn_lam_9383"],
+                [sym("movz"), 11, 1, 0],
+                [sym("b"), "rt_tail_guard"]
+            ], [other("xfn_lam_9383o"), xav_a64_w87_reader("xfn_lam_9383")]),
+            "xfn_w93a3@16: rt_tail_guard target x10 is the entry of another function that reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-w93-heap-other-cond-branch",
+            None,
+            xav_a64_w93_heap("xfn_w93a4", "xfn_lam_9384o", 0, [
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("cbz"), 1, "xfn_lam_9384"],
+                [sym("ret")]
+            ], [other("xfn_lam_9384o"), xav_a64_w87_reader("xfn_lam_9384")]),
+            ("xfn_w93a4@14: function xfn_lam_9384 " + rd)
+        ],
+        [
+            "a64-neg-w93-param-direct-b",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93a5", [
+                        [sym("and-bm"), 17, 0, 0, 2],
+                        [sym("cmp-i"), 17, 4],
+                        [sym("bcond"), "ne", ".Lq"],
+                        [sym("mov-rr"), 9, 0],
+                        [sym("b"), "xfn_lam_9385"],
+                        [sym("lbl"), ".Lq"],
+                        [sym("ret")]
+                    ]),
+                    xav_a64_w87_reader("xfn_lam_9385")
+                ]
+            ],
+            ("xfn_w93a5@5: function xfn_lam_9385 " + rd)
+        ],
+        [
+            "a64-neg-w93-launder-call-return",
+            None,
+            xav_a64_w87_call("xfn_w93a6", [
+                [sym("bl"), "xfn_w93a6r"],
+                [sym("and-bm"), 17, 0, 0, 2],
+                [sym("cmp-i"), 17, 4],
+                [sym("bcond"), "ne", ".Lx"],
+                [sym("mov-rr"), 9, 0],
+                [sym("bl"), "xfn_lam_9386"]
+            ], [
+                xav_a64_w93_fn("xfn_w93a6r", [[sym("adr-lbl-add"), 0, "xclo_w93a6r", 4], [sym("ret")]]),
+                xav_a64_w87_reader("xfn_lam_9386")
+            ]),
+            ("xfn_w93a6@8: function xfn_lam_9386 " + rd)
+        ],
+        [
+            "a64-neg-w93-launder-heap-store",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93a7", [
+                        [sym("adr-lbl-add"), 0, "xclo_w93a7", 4],
+                        [sym("stur-x"), 0, 1, 7],
+                        [sym("ldur-x"), 2, 1, 7],
+                        [sym("and-bm"), 17, 2, 0, 2],
+                        [sym("cmp-i"), 17, 4],
+                        [sym("bcond"), "ne", ".Lq"],
+                        [sym("mov-rr"), 9, 2],
+                        [sym("b"), "xfn_lam_9387"],
+                        [sym("lbl"), ".Lq"],
+                        [sym("ret")]
+                    ]),
+                    xav_a64_w87_reader("xfn_lam_9387")
+                ]
+            ],
+            ("xfn_w93a7@8: function xfn_lam_9387 " + rd)
+        ],
+        [
+            "a64-neg-w93-back-edge-other-closure",
+            None,
+            xav_a64_dump("xfn_lam_9388", [
+                [sym("lbl"), "xfn_lam_9388"],
+                [sym("ldur-x"), 0, 9, 36],
+                [sym("and-bm"), 17, 1, 0, 2],
+                [sym("cmp-i"), 17, 4],
+                [sym("bcond"), "ne", ".Lq"],
+                [sym("mov-rr"), 9, 1],
+                [sym("b"), "xfn_lam_9388"],
+                [sym("lbl"), ".Lq"],
+                [sym("ret")]
+            ]),
+            "xfn_lam_9388@6: branch back to the entry of a function that reads x9 as its closure environment with an x9 other than its unmodified entry closure"
+        ],
+        [
+            "a64-neg-w93-self-call-other-closure",
+            None,
+            xav_a64_dump("xfn_lam_9389", [
+                [sym("lbl"), "xfn_lam_9389"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("ldur-x"), 0, 9, 36],
+                [sym("and-bm"), 17, 1, 0, 2],
+                [sym("cmp-i"), 17, 4],
+                [sym("bcond"), "ne", ".Lq"],
+                [sym("mov-rr"), 9, 1],
+                [sym("bl"), "xfn_lam_9389"],
+                [sym("lbl"), ".Lq"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "xfn_lam_9389@8: function xfn_lam_9389 reads x9 as its closure environment but is entered again with an x9 other than its unmodified entry closure"
+        ],
+        [
+            "a64-neg-w93-self-tailguard-other-closure",
+            None,
+            xav_a64_dump("xfn_lam_9390", [
+                [sym("lbl"), "xfn_lam_9390"],
+                [sym("ldur-x"), 0, 9, 36],
+                [sym("and-bm"), 17, 1, 0, 2],
+                [sym("cmp-i"), 17, 4],
+                [sym("bcond"), "ne", ".Lq"],
+                [sym("mov-rr"), 9, 1],
+                [sym("adr-lbl"), 10, "xfn_lam_9390"],
+                [sym("movz"), 11, 1, 0],
+                [sym("b"), "rt_tail_guard"],
+                [sym("lbl"), ".Lq"],
+                [sym("ret")]
+            ]),
+            "xfn_lam_9390@8: rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ]
+    ]
+
+# Negative W9-3 fixtures (capture count, and the fxxor / movk audit of xa_irv_a64.aln): rt_alloc_clo must allocate
+# at least the captured slots its closure body reads (a short or zero count, a count that is no constant, an
+# unbounded extent, an undefined body, a tail transfer); a movk on a code-address marker is no exact constant (it made
+# an `sub-ext sp` move sp by a whole code address while the verifier counted 16 bytes); a register in both unk-m and
+# ctop-m stays in the pointer mask (`fxor` is bitwise OR there).
+# local
+def xav_a64_neg_w93_alloc_cases() -> list[Any]:
+    wd = ", whose closure environment escapes or is read at an unknown offset"
+    return [
+        [
+            "a64-neg-w93-alloc-short",
+            None,
+            xav_a64_w93_heap("xfn_w93a11", "xfn_lam_9391", 1, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9391", [[sym("ldur-x"), 0, 9, 44], [sym("ret")]])]),
+            "xfn_w93a11@7: rt_alloc_clo of xfn_lam_9391 allocates 1 captured slots, but its body reads 2"
+        ],
+        [
+            "a64-neg-w93-alloc-zero",
+            None,
+            xav_a64_w93_heap("xfn_w93a12", "xfn_lam_9392", 0, xav_a64_w93_own_call(), [xav_a64_w87_reader("xfn_lam_9392")]),
+            "xfn_w93a12@7: rt_alloc_clo of xfn_lam_9392 allocates 0 captured slots, but its body reads 1"
+        ],
+        [
+            "a64-neg-w93-alloc-nonconst-nenv",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93a13", [
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("adr-lbl"), 0, "xfn_lam_9393"],
+                        [sym("movz"), 1, 8, 0],
+                        [sym("mov-rr"), 2, 5],
+                        [sym("movz"), 3, 7, 0],
+                        [sym("bl"), "rt_alloc_clo"],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
+                    ]),
+                    xav_a64_w87_reader("xfn_lam_9393")
+                ]
+            ],
+            "xfn_w93a13@7: rt_alloc_clo of xfn_lam_9393 (its body reads 1 captured slots) with no same-block constant nenv in x2"
+        ],
+        [
+            "a64-neg-w93-alloc-indexed-env",
+            None,
+            xav_a64_w93_heap("xfn_w93a14", "xfn_lam_9394", 8, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9394", [[sym("movz"), 1, 0, 0], [sym("ldr-rx"), 0, 9, 1, 1], [sym("ret")]])]),
+            ("xfn_w93a14@7: rt_alloc_clo of xfn_lam_9394" + wd)
+        ],
+        [
+            "a64-neg-w93-alloc-env-escape",
+            None,
+            xav_a64_w93_heap("xfn_w93a15", "xfn_lam_9395", 8, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9395", [[sym("stur-x"), 9, 1, 7], [sym("ldur-x"), 0, 9, 36], [sym("ret")]])]),
+            ("xfn_w93a15@7: rt_alloc_clo of xfn_lam_9395" + wd)
+        ],
+        [
+            "a64-neg-w93-alloc-env-launder-call",
+            None,
+            xav_a64_w93_heap("xfn_w93a16", "xfn_lam_9396", 8, xav_a64_w93_own_call(), [
+                xav_a64_w93_fn("xfn_lam_9396", [
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("mov-rr"), 0, 9],
+                    [sym("bl"), "xfn_w93a16i"],
+                    [sym("ldur-x"), 1, 0, 44],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ]),
+                xav_a64_w93_fn("xfn_w93a16i", [[sym("ret")]])
+            ]),
+            ("xfn_w93a16@7: rt_alloc_clo of xfn_lam_9396" + wd)
+        ],
+        [
+            "a64-neg-w93-alloc-derived-offset",
+            None,
+            xav_a64_w93_heap("xfn_w93a17", "xfn_lam_9397", 1, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9397", [[sym("add-i"), 1, 9, 8], [sym("ldur-x"), 0, 1, 36], [sym("ret")]])]),
+            "xfn_w93a17@7: rt_alloc_clo of xfn_lam_9397 allocates 1 captured slots, but its body reads 2"
+        ],
+        [
+            "a64-neg-w93-alloc-copy-read",
+            None,
+            xav_a64_w93_heap("xfn_w93a18", "xfn_lam_9398", 2, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9398", [[sym("mov-rr"), 1, 9], [sym("ldur-x"), 0, 1, 52], [sym("ret")]])]),
+            "xfn_w93a18@7: rt_alloc_clo of xfn_lam_9398 allocates 2 captured slots, but its body reads 3"
+        ],
+        [
+            "a64-neg-w93-alloc-loop-pointer",
+            None,
+            xav_a64_w93_heap("xfn_w93a19", "xfn_lam_9399", 8, xav_a64_w93_own_call(), [
+                xav_a64_w93_fn("xfn_lam_9399", [
+                    [sym("add-i"), 1, 9, 36],
+                    [sym("lbl"), ".Lw93l"],
+                    [sym("ldur-x"), 0, 1, 0],
+                    [sym("add-i"), 1, 1, 8],
+                    [sym("cbnz"), 0, ".Lw93l"],
+                    [sym("ret")]
+                ])
+            ]),
+            ("xfn_w93a19@7: rt_alloc_clo of xfn_lam_9399" + wd)
+        ],
+        [
+            "a64-neg-w93-alloc-env-closure-arg",
+            None,
+            xav_a64_w93_heap("xfn_w93a25", "xfn_lam_9402", 8, xav_a64_w93_own_call(), [xav_a64_w93_clo_reader("xfn_lam_9402", 5)]),
+            ("xfn_w93a25@7: rt_alloc_clo of xfn_lam_9402" + wd)
+        ],
+        [
+            "a64-neg-w93-alloc-env-self-store",
+            None,
+            xav_a64_w93_heap("xfn_w93a26", "xfn_lam_9403", 1, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9403", [[sym("stur-x"), 9, 9, 36], [sym("ldur-x"), 1, 9, 36], [sym("ldur-x"), 0, 1, 44], [sym("ret")]])]),
+            ("xfn_w93a26@7: rt_alloc_clo of xfn_lam_9403" + wd)
+        ],
+        [
+            "a64-neg-w93-alloc-arity-short",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93a27", [
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("adr-lbl"), 0, "xfn_lam_9404"],
+                        [sym("movz"), 1, 1, 0],
+                        [sym("movz"), 2, 0, 0],
+                        [sym("movz"), 3, 7, 0],
+                        [sym("bl"), "rt_alloc_clo"],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9404", [[sym("mov-rr"), 0, 4], [sym("ret")]])
+                ]
+            ],
+            "xfn_w93a27@7: rt_alloc_clo of xfn_lam_9404 declares arity 1 in x1, but its body reads 5 argument registers"
+        ],
+        [
+            "a64-neg-w93-alloc-arity-nonconst",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93a28", [
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("adr-lbl"), 0, "xfn_lam_9405"],
+                        [sym("mov-rr"), 1, 5],
+                        [sym("movz"), 2, 0, 0],
+                        [sym("movz"), 3, 7, 0],
+                        [sym("bl"), "rt_alloc_clo"],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9405", [[sym("add-i"), 0, 0, 8], [sym("ret")]])
+                ]
+            ],
+            "xfn_w93a28@7: rt_alloc_clo of xfn_lam_9405 declares arity <no same-block constant> in x1, but its body reads 1 argument registers"
+        ],
+        [
+            "a64-neg-w93-alloc-undefined",
+            None,
+            xav_a64_w93_heap("xfn_w93a20", "xfn_lam_9400", 8, xav_a64_w93_own_call(), None),
+            "xfn_w93a20@3: forbidden cross-unit adr-lbl of non-exported code label: xfn_lam_9400"
+        ],
+        [
+            "a64-neg-w93-alloc-tail-short",
+            None,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93a21", [
+                        [sym("adr-lbl"), 0, "xfn_lam_9401"],
+                        [sym("movz"), 1, 8, 0],
+                        [sym("movz"), 2, 0, 0],
+                        [sym("movz"), 3, 7, 0],
+                        [sym("b"), "rt_alloc_clo"]
+                    ]),
+                    xav_a64_w87_reader("xfn_lam_9401")
+                ]
+            ],
+            "xfn_w93a21@5: rt_alloc_clo of xfn_lam_9401 allocates 0 captured slots, but its body reads 1"
+        ],
+        [
+            "a64-neg-w93-movk-mark-sp",
+            None,
+            xav_a64_dump("xfn_w93a22", [
+                [sym("lbl"), "xfn_w93a22"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("adr-lbl"), 1, "xfn_w93a22"],
+                [sym("movk"), 1, 16, 0],
+                [sym("sub-ext"), 31, 31, 1],
+                [sym("movz"), 2, 7, 0],
+                [sym("stur-x"), 2, 31, 0],
+                [sym("add-ext"), 31, 31, 1],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "xfn_w93a22@5: unknown dynamic sp adjustment"
+        ],
+        [
+            "a64-neg-w93-ptrmask-overlap-adr-str",
+            None,
+            xav_a64_dump("xfn_w93a23", [
+                [sym("lbl"), "xfn_w93a23"],
+                [sym("ldr-x"), 1, 28, 208],
+                [sym("adr-str-x"), 1, 16, "xglb_w93a23"],
+                [sym("ret")]
+            ]),
+            "xfn_w93a23@2: forbidden adr-str-x escaping TC/frame/stack pointer to global"
+        ],
+        [
+            "a64-neg-w93-ptrmask-overlap-fmov",
+            None,
+            xav_a64_dump("xfn_w93a24", [[sym("lbl"), "xfn_w93a24"], [sym("ldr-x"), 1, 28, 208], [sym("fmov-dx"), 0, 1], [sym("ret")]]),
+            "xfn_w93a24@2: forbidden move of TC/frame/stack pointer into FP/SIMD register"
+        ]
+    ]
+
+# Positive W9-3 fixtures: rt_alloc_clo covering every captured slot the body reads (exactly, through a derived pointer,
+# or none beyond the closure head), a body re-entering itself with its unmodified entry x9 (rt_tail_guard, a branch
+# after a copy round trip), and a movk on a tracked constant that stays exact.
+# local
+def xav_a64_w93_pos_cases() -> list[Any]:
+    return [
+        [
+            "a64-pos-w93-alloc-exact",
+            True,
+            xav_a64_w93_heap("xfn_w93ap1", "xfn_lam_9411", 3, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9411", [[sym("ldur-x"), 0, 9, 36], [sym("ldur-x"), 1, 9, 44], [sym("ldur-x"), 2, 9, 52], [sym("ret")]])])
+        ],
+        [
+            "a64-pos-w93-alloc-head-only",
+            True,
+            xav_a64_w93_heap("xfn_w93ap2", "xfn_lam_9412", 0, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9412", [[sym("ldur-x"), 0, 9, 4], [sym("ldur-x"), 1, 9, 28], [sym("ret")]])])
+        ],
+        [
+            "a64-pos-w93-alloc-derived",
+            True,
+            xav_a64_w93_heap("xfn_w93ap3", "xfn_lam_9413", 2, xav_a64_w93_own_call(), [xav_a64_w93_fn("xfn_lam_9413", [[sym("add-i"), 1, 9, 8], [sym("ldur-x"), 0, 1, 36], [sym("ret")]])])
+        ],
+        [
+            "a64-pos-w93-self-tailguard",
+            True,
+            xav_a64_dump("xfn_lam_9414", [
+                [sym("lbl"), "xfn_lam_9414"],
+                [sym("ldur-x"), 0, 9, 36],
+                [sym("cbz"), 0, ".Lq"],
+                [sym("adr-lbl"), 10, "xfn_lam_9414"],
+                [sym("movz"), 11, 1, 0],
+                [sym("b"), "rt_tail_guard"],
+                [sym("lbl"), ".Lq"],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-pos-w93-copy-round-trip-back-edge",
+            True,
+            xav_a64_dump("xfn_lam_9415", [
+                [sym("lbl"), "xfn_lam_9415"],
+                [sym("mov-rr"), 1, 9],
+                [sym("ldur-x"), 0, 9, 36],
+                [sym("mov-rr"), 9, 1],
+                [sym("cbz"), 0, ".Lq"],
+                [sym("b"), "xfn_lam_9415"],
+                [sym("lbl"), ".Lq"],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-pos-w93-stale-env-copy-closure-call",
+            True,
+            xav_a64_w93_heap("xfn_w93ap7", "xfn_lam_9416", 1, xav_a64_w93_own_call(), [xav_a64_w93_clo_reader("xfn_lam_9416", 1)])
+        ],
+        [
+            "a64-pos-w93-alloc-arity-exact",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93ap8", [
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("adr-lbl"), 0, "xfn_lam_9417"],
+                        [sym("movz"), 1, 2, 0],
+                        [sym("movz"), 2, 0, 0],
+                        [sym("movz"), 3, 7, 0],
+                        [sym("bl"), "rt_alloc_clo"],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9417", [[sym("add-r"), 0, 0, 1], [sym("ret")]])
+                ]
+            ]
+        ],
+        [
+            "a64-pos-w93-arity0-funcall-tail",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93ap9", [
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("adr-lbl"), 0, "xfn_lam_9418"],
+                        [sym("movz"), 1, 0, 0],
+                        [sym("movz"), 2, 1, 0],
+                        [sym("movz"), 3, 7, 0],
+                        [sym("bl"), "rt_alloc_clo"],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9418", [[sym("ldur-x"), 0, 9, 36], [sym("b"), "xfn_w93ap9f"]]),
+                    xav_a64_w93_fn("xfn_w93ap9f", [
+                        [sym("and-bm"), 1, 0, 0, 2],
+                        [sym("cmp-i"), 1, 4],
+                        [sym("bcond"), "ne", ".Lq"],
+                        [sym("ldur-x"), 17, 0, 12],
+                        [sym("cbnz"), 17, ".Lq"],
+                        [sym("mov-rr"), 9, 0],
+                        [sym("ldur-x"), 16, 9, 4],
+                        [sym("br"), 16],
+                        [sym("lbl"), ".Lq"],
+                        [sym("ret")]
+                    ])
+                ]
+            ]
+        ],
+        [
+            "a64-pos-w93-mv2-return-arity0",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    xav_a64_w93_fn("xfn_w93ap10", [
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("adr-lbl"), 0, "xfn_lam_9419"],
+                        [sym("movz"), 1, 0, 0],
+                        [sym("movz"), 2, 1, 0],
+                        [sym("movz"), 3, 7, 0],
+                        [sym("bl"), "rt_alloc_clo"],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9419", [
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("ldur-x"), 0, 9, 36],
+                        [sym("mov-rr"), 1, 0],
+                        [sym("movz"), 16, 2, 0],
+                        [sym("str-x"), 16, 28, 216],
+                        [sym("ldr-x"), 16, 29, 0],
+                        [sym("str-x"), 16, 28, 224],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
+                    ])
+                ]
+            ]
+        ],
+        [
+            "a64-pos-w93-movk-const-sp",
+            True,
+            xav_a64_dump("xfn_w93ap6", [
+                [sym("lbl"), "xfn_w93ap6"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("movz"), 1, 16, 0],
+                [sym("movk"), 1, 0, 1],
+                [sym("sub-ext"), 31, 31, 1],
+                [sym("movz"), 2, 7, 0],
+                [sym("stur-x"), 2, 31, 0],
+                [sym("add-ext"), 31, 31, 1],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
         ]
     ]
 
@@ -5300,7 +6284,19 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                 xav_a64_neg_w7_fuel_cases(),
                                                                 append(
                                                                     xav_a64_neg_w7_env_cases(),
-                                                                    append(xav_a64_neg_w8_cases(), append(xav_a64_neg_w8r2_cases(), xav_a64_neg_w87_cases()))
+                                                                    append(
+                                                                        xav_a64_neg_w8_cases(),
+                                                                        append(
+                                                                            xav_a64_neg_w8r2_cases(),
+                                                                            append(
+                                                                                xav_a64_neg_w87_cases(),
+                                                                                append(
+                                                                                    xav_a64_neg_r85b_cases(),
+                                                                                    append(xav_a64_neg_w93_entry_cases(), xav_a64_neg_w93_alloc_cases())
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -5323,7 +6319,10 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
             xav_a64_b4_pos_cases(),
             append(
                 xav_a64_w6_pos_cases(),
-                append(xav_a64_w7_fuel_pos_cases(), append(xav_a64_w8_pos_cases(), xav_a64_w87_pos_cases()))
+                append(
+                    xav_a64_w7_fuel_pos_cases(),
+                    append(xav_a64_w8_pos_cases(), append(xav_a64_w87_pos_cases(), xav_a64_w93_pos_cases()))
+                )
             )
         )
     ))

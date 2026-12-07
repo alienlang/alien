@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 118 fns, 0 structs | 28 effectful]
+% [Alien pure view (erlang) | 127 fns, 0 structs | 28 effectful]
 -module(alien_mod).
--export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0, xa_acr_rt_qos_flag_p/1, xa_acr_rt_qos_strip_flag/2, xa_acr_rt_qos_entry/1, xa_acr_rt_qos_env_knobs/0, xa_acr_rt_qos_syscall_nr/2, xa_acr_rt_qos_stamp_forms/1, xa_acr_compile_elf_rt_qos_packed/1, xa_acr_compile_elf_o2_rt_qos_packed/1, xa_acr_compile_elf_coop_rt_qos_packed/1, xa_acr_compile_a64_elf_rt_qos_packed/1, xa_acr_compile_a64_elf_o2_rt_qos_packed/1, xa_acr_compile_a64_elf_coop_rt_qos_packed/1, xa_acr_selftest_rt_qos/0, xa_acr_selftest_pass/0]).
+-export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_shake_asm/3, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0, xa_acr_rt_qos_flag_p/1, xa_acr_rt_qos_strip_flag/2, xa_acr_rt_qos_entry/1, xa_acr_rt_qos_env_knobs/0, xa_acr_rt_qos_syscall_nr/2, xa_acr_rt_qos_stamp_forms/1, xa_acr_compile_elf_rt_qos_packed/1, xa_acr_compile_elf_o2_rt_qos_packed/1, xa_acr_compile_elf_coop_rt_qos_packed/1, xa_acr_compile_a64_elf_rt_qos_packed/1, xa_acr_compile_a64_elf_o2_rt_qos_packed/1, xa_acr_compile_a64_elf_coop_rt_qos_packed/1, xa_acr_selftest_rt_qos/0, xa_acr_selftest_pass/0]).
 
 %% Construct a checked P0 optional runtime manifest record bundling trusted forms, signatures,
 %% bridges, handwritten assembly stubs, static data IR, declared data labels, and relocations.
@@ -1026,9 +1026,175 @@ xa_acr_scan_a64_asm_refs(Insts, Acc) ->
             end
     end.
 
-%% Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
-%% Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
-%% bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+%% Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+% local
+xa_acr_feature_target(Target, NodeP, ReactorP) ->
+    case (al_truthy(NodeP) andalso al_truthy(ReactorP)) of
+        true -> Target;
+        false ->
+            Td = case is_list(Target) of
+                true -> xa_tgt_lookup(Target);
+                false -> Target
+            end,
+            Chain = xa_air_rt_target_chain(Target),
+            R = case al_truthy(ReactorP) of
+                true -> Chain;
+                false -> al_cons("acr-no-reactor", Chain)
+            end,
+            [
+                al_nth(0, Td),
+                al_nth(1, Td),
+                al_nth(2, Td),
+                al_nth(3, Td),
+                al_nth(4, Td),
+                al_nth(5, Td),
+                al_nth(6, Td),
+                case al_truthy(NodeP) of
+                    true -> R;
+                    false -> al_cons("acr-no-node", R)
+                end
+            ]
+    end.
+
+%% Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
+% local
+xa_acr_reached_reactor_p(Sigs, Visited) ->
+    case (is_list(Sigs) andalso Sigs =/= []) of
+        true ->
+            case xa_sb_has_p(al_car(al_car(Sigs)), Visited) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_acr_reached_reactor_p(al_cdr(Sigs), Visited)
+            end;
+        false -> nil
+    end.
+
+%% Stock node builtin labels may also be roots (e.g. address-taken aliases).
+% local
+xa_acr_stock_node_ref_p(Refs) ->
+    case (is_list(Refs) andalso Refs =/= []) of
+        true ->
+            case (al_car(Refs) =:= "rt_b_node_listen") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (al_car(Refs) =:= "rt_b_node_connect") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (al_car(Refs) =:= "rt_clo_node_listen") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (al_car(Refs) =:= "rt_clo_node_connect") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            xa_acr_stock_node_ref_p(al_cdr(Refs))
+                                    end
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Recognize any node routine or remote registration endpoint, even without a node builtin root.
+% local
+xa_acr_reached_node_p(Names) ->
+    case (is_list(Names) andalso Names =/= []) of
+        true ->
+            case xa_acr_p_starts_with_p(al_car(Names), "rt_acr_node_") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (al_car(Names) =:= "rt_acr_rmon_add") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (al_car(Names) =:= "rt_acr_rwatch_attach") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    xa_acr_reached_node_p(al_cdr(Names))
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
+%% independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
+% local
+xa_acr_feature_reach(Roots, Aliases, Bodies, Target, NodeP, ReactorP) ->
+    Td = xa_acr_feature_target(Target, NodeP, ReactorP),
+    Seen = xa_air_rt_raw_worklist(Roots, #{}, Aliases, Bodies, Td, #{}),
+    Node1 = case NodeP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_acr_reached_node_p(maps:keys(Seen))
+    end,
+    Reactor1 = case ReactorP of
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        _ ->
+            case Node1 of
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                _ ->
+                    xa_acr_reached_reactor_p(xa_acr_reactor_expected_sigs(), Seen)
+            end
+    end,
+    case ((Node1 =:= NodeP) andalso (Reactor1 =:= ReactorP)) of
+        true -> al_cons(Seen, Td);
+        false -> xa_acr_feature_reach(Roots, Aliases, Bodies, Target, Node1, Reactor1)
+    end.
+
+%% Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
+% local
+xa_acr_reactor_asm_leaves(Roots, M) ->
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> M;
+        false ->
+            Nm = al_car(al_car(Roots)),
+            xa_acr_reactor_asm_leaves(al_cdr(Roots), xa_sb_put(Nm, Nm, M))
+    end.
+
+%% Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+% local
+xa_acr_optional_asm_leaves(M) ->
+    xa_acr_reactor_asm_leaves(
+        xa_acr_reactor_asm_roots(true),
+        xa_sb_put("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", M)
+    ).
+
+%% Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
+% local
+xa_acr_prune_asm_leaves(Ir, LblOp, Leaves, Visited, Keep, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Ir),
+            Label = case (al_car(Ins) =:= LblOp) of
+                true -> al_nth(1, Ins);
+                false -> nil
+            end,
+            Keep1 = case ((Label =:= nil orelse Label =:= []) orelse (Label =:= "rt_acr_signal_return_failed")) of
+                true -> Keep;
+                false -> case al_truthy(xa_sb_has_p(Label, Leaves)) of
+                    true -> xa_sb_has_p(Label, Visited);
+                    false -> true
+                end
+            end,
+            xa_acr_prune_asm_leaves(
+                al_cdr(Ir),
+                LblOp,
+                Leaves,
+                Visited,
+                Keep1,
+                case al_truthy(Keep1) of
+                    true -> al_cons(Ins, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Closed ELF images retain only reachable optional syscall stubs.
+xa_acr_shake_asm(Ir, LblOp, Shaken) ->
+    xa_acr_prune_asm_leaves(Ir, LblOp, xa_acr_optional_asm_leaves(#{}), al_nth(2, Shaken), true, nil).
+
+%% Pre-shake optional ACR routines and builtin closure records from lowered AIR, ASM and relocations.
+%% Return (kept-rforms kept-data-norm visited optional-target); stock lowering keeps its original target.
 xa_acr_shake_opt_bundle(OptRforms, DataNorm, AsmRefs, UserRefs, FnLblMap, Target) ->
     Ds = xa_acr_scan_data_bclos(DataNorm, #{}, nil),
     BcloM = al_car(Ds),
@@ -1037,12 +1203,18 @@ xa_acr_shake_opt_bundle(OptRforms, DataNorm, AsmRefs, UserRefs, FnLblMap, Target
     BodyM = al_nth(0, Maps),
     AliasM0 = al_nth(1, Maps),
     AliasM1 = xa_acr_add_bclo_aliases(maps:keys(BcloM), BcloM, AliasM0, AliasM0),
-    AliasM = xa_acr_add_fnlbl_aliases(maps:keys(FnLblMap), FnLblMap, AliasM0, AliasM1),
+    AliasM = xa_acr_optional_asm_leaves(xa_acr_add_fnlbl_aliases(maps:keys(FnLblMap), FnLblMap, AliasM0, AliasM1)),
     Wl0 = xa_rev_prepend(AsmRefs, xa_rev_prepend(ExtraRelocs, UserRefs)),
-    Visited = xa_air_rt_raw_worklist(Wl0, #{}, AliasM, BodyM, Target, #{}),
+    NodeP = case (is_list(Target) andalso Target =/= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_acr_stock_node_ref_p(Wl0)
+    end,
+    Reach = xa_acr_feature_reach(Wl0, AliasM, BodyM, Target, NodeP, NodeP),
+    Visited = al_car(Reach),
     KeptRforms = xa_air_rt_raw_filter_forms(OptRforms, Visited, nil),
     KeptData = xa_acr_shake_data_norm(DataNorm, Visited, AliasM0, nil),
-    [KeptRforms, KeptData, Visited].
+    [KeptRforms, KeptData, Visited, al_cdr(Reach)].
 
 %% Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,
 %% live-lowered optional routines (zero x64 template lookup), Stage 3 user emission, and extended .data ELF finish.

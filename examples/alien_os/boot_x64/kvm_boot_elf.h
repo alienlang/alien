@@ -25,6 +25,9 @@ static int pread_exact(int fd, void *buf, size_t len, uint64_t off) {
 typedef struct {
     uint64_t start;
     uint64_t end;
+    uint64_t pg_start;
+    uint64_t pg_end;
+    uint32_t flags;
 } MemSpan;
 
 static uint64_t align_up_u64(uint64_t n, uint64_t al) { return (n + al - 1u) & ~(al - 1u); }
@@ -175,19 +178,41 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD file range out of bounds in '%s'\n", path);
             goto fail;
         }
+        if ((ph->p_flags & ~UINT32_C(7)) != 0u) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD has unsupported flags %#x in '%s'\n",
+                    (unsigned)ph->p_flags, path);
+            goto fail;
+        }
         if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD is both writable and executable in '%s'\n", path);
             goto fail;
         }
         if (ph->p_memsz == 0) continue;
+        if ((ph->p_flags & PF_R) == 0u) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD missing PF_R in '%s'\n", path);
+            goto fail;
+        }
 
         uint64_t addr = (ph->p_paddr != 0u) ? ph->p_paddr : ph->p_vaddr;
+        if (ph->p_align > 1u) {
+            if ((ph->p_align & (ph->p_align - 1u)) != 0u) {
+                fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment is not a power of two in '%s'\n", path);
+                goto fail;
+            }
+            if (((ph->p_offset ^ addr) & (ph->p_align - 1u)) != 0u ||
+                ((ph->p_offset ^ ph->p_vaddr) & (ph->p_align - 1u)) != 0u) {
+                fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment mismatch in '%s'\n", path);
+                goto fail;
+            }
+        }
         if (addr < GUEST_PAGE_SIZE || addr >= ram_size || ph->p_memsz > ram_size - addr) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD [%#" PRIx64 ", +%#" PRIx64 ") outside usable 8 MiB RAM\n",
                     addr, (uint64_t)ph->p_memsz);
             goto fail;
         }
         uint64_t end = addr + ph->p_memsz;
+        uint64_t pg_start = addr & ~(GUEST_PAGE_SIZE - 1u);
+        uint64_t pg_end = align_up_u64(end, GUEST_PAGE_SIZE);
         if (img && (vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_LOW_GPA, GUEST_PAGE_SIZE) ||
                     vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_HIGH_GPA, 2u * GUEST_PAGE_SIZE))) {
             fprintf(stderr, "kvm_boot: warm ELF PT_LOAD overlaps a benchmark witness page\n");
@@ -202,9 +227,18 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
                 fprintf(stderr, "kvm_boot: overlapping ELF64 PT_LOAD segments in '%s'\n", path);
                 goto fail;
             }
+            if (pg_start < spans[j].pg_end && spans[j].pg_start < pg_end &&
+                ((ph->p_flags ^ spans[j].flags) & (PF_W | PF_X)) != 0u) {
+                fprintf(stderr, "kvm_boot: ELF64 PT_LOAD segments with conflicting W/X share a 4 KiB page in '%s'\n",
+                        path);
+                goto fail;
+            }
         }
         spans[nspans].start = addr;
         spans[nspans].end = end;
+        spans[nspans].pg_start = pg_start;
+        spans[nspans].pg_end = pg_end;
+        spans[nspans].flags = ph->p_flags;
         ++nspans;
 
         if (ram != NULL) {
@@ -218,9 +252,13 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
                     fprintf(stderr, "kvm_boot: warm ELF needs non-executable read/write data\n");
                     goto fail;
                 }
-                ++img->rw_segments;
-                img->rw_start = addr & ~(GUEST_PAGE_SIZE - 1u);
-                img->rw_end = align_up_u64(end, GUEST_PAGE_SIZE);
+                /* File-backed RW PT_LOAD (.data + hot .bss) defines unlogged Slot 0;
+                 * pure NOBITS RW PT_LOAD (.bss.cold, p_filesz == 0) stays dirty-logged in Slot 2. */
+                if (ph->p_filesz > 0u) {
+                    ++img->rw_segments;
+                    img->rw_start = pg_start;
+                    img->rw_end = pg_end;
+                }
             }
             ElfSeg *seg = &img->segs[img->nsegs];
             seg->addr = addr;

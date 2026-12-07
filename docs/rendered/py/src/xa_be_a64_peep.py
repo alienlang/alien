@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -59,8 +59,30 @@ def xa_be_a64_imm_f_bits(a1):
     else:
         return xa_be_a64_f64_to_bits(f64(a1))
 
-# Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a data-pool
-# `adrp`+`add`+`ldr d` through GPR `tmp` when the move-wide form needs >= 3 insns, else move-wide into `tmp` + `fmov`.
+# Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 8B `xba_dfk_` pool entry matching `bits`.
+# local
+def xa_be_a64_find_f64_pool_lbl(xs, bits, lim):
+    if ((xs is None) or (lim <= 0)):
+        return None
+    else:
+        d0 = head(xs)
+        r1 = tail(xs)
+        if (pairp(d0) and
+            al_eq(head(d0), 46) and
+            al_equal(head(tail(d0)), bits) and
+            pairp(r1) and
+            pairp(head(r1)) and
+            al_eq(head(head(r1)), 0) and
+            stringp(head(tail(head(r1)))) and
+            al_truthy((lambda p: (numberp(p) and al_bool((p >= 0))))(string_find(head(tail(head(r1))), "xba_dfk_", 0))) and
+            pairp(tail(r1)) and
+            al_equal(head(tail(r1)), [50])):
+            return head(tail(head(r1)))
+        else:
+            return xa_be_a64_find_f64_pool_lbl(r1, bits, al_wrap((lim - 1)))
+
+# Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
+# data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
 def xa_be_a64_emit_f64_bits_fpr(bits, freg, tmp, st):
     imm8 = xa_be_a64_fmov_imm8(bits)
     if al_equal(bits, 0):
@@ -68,19 +90,25 @@ def xa_be_a64_emit_f64_bits_fpr(bits, freg, tmp, st):
     elif (imm8 >= 0):
         return xa_be_a64_emit([sym("fmov-di"), freg, imm8], st)
     elif (xa_list_len(xa_be_a64_emit_imm64_onto(tmp, bits, None)) >= 3):
-        lp = xa_be_a64_new_data_lbl("xba_dfk_", st)
-        lbl = head(lp)
-        st1 = tail(lp)
-        cm1 = (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (lambda __th_3: xa_cmod_emit_data([46, bits], __th_3))(xa_cmod_emit_data([0, lbl], __th_2))
-                )(xa_cmod_emit_data([50], __th_1))
-        )(nth(2, st1))
-        __th_1 = [nth(0, st1), nth(1, st1), cm1]
-        __th_2 = xa_be_a64_emit([sym("adr-lbl"), tmp, lbl], __th_1)
-        return xa_be_a64_emit_load_off(sym("d"), freg, tmp, 0, 17, __th_2)
+        hit = xa_be_a64_find_f64_pool_lbl(xa_cmod_xcmdata(nth(2, st)), bits, 512)
+        if (not (hit is None)):
+            __th_1 = st
+            __th_2 = xa_be_a64_emit([sym("adr-lbl"), tmp, hit], __th_1)
+            return xa_be_a64_emit_load_off(sym("d"), freg, tmp, 0, 17, __th_2)
+        else:
+            lp = xa_be_a64_new_data_lbl("xba_dfk_", st)
+            lbl = head(lp)
+            st1 = tail(lp)
+            cm1 = (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (lambda __th_3: xa_cmod_emit_data([46, bits], __th_3))(xa_cmod_emit_data([0, lbl], __th_2))
+                    )(xa_cmod_emit_data([50], __th_1))
+            )(nth(2, st1))
+            __th_1 = [nth(0, st1), nth(1, st1), cm1]
+            __th_2 = xa_be_a64_emit([sym("adr-lbl"), tmp, lbl], __th_1)
+            return xa_be_a64_emit_load_off(sym("d"), freg, tmp, 0, 17, __th_2)
     else:
         __th_1 = st
         __th_2 = xa_be_a64_emit_imm64(tmp, bits, __th_1)

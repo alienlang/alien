@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 118 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 127 fns, 0 structs | 28 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1087,9 +1087,176 @@ func xaAcrScanA64AsmRefs(insts any, acc any) any {
 	}
 }
 
-// Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
-// Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
-// bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
+// Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+// local
+func xaAcrFeatureTarget(target any, nodeP any, reactorP any) any {
+	if (alTruthy(nodeP) && alTruthy(reactorP)) {
+		return target
+	} else {
+		td := func() any { if stringp(target) { return xaTgtLookup(target) }; return target }()
+		chain := xaAirRtTargetChain(target)
+		r := func() any { if alTruthy(reactorP) { return chain }; return alCons("acr-no-reactor", chain) }()
+		return []any{
+			nth(0, td),
+			nth(1, td),
+			nth(2, td),
+			nth(3, td),
+			nth(4, td),
+			nth(5, td),
+			nth(6, td),
+			func() any { if alTruthy(nodeP) { return r }; return alCons("acr-no-node", r) }(),
+		}
+	}
+}
+
+// Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
+// local
+func xaAcrReachedReactorP(sigs any, visited any) any {
+	return alAnd(
+		pairp(sigs),
+		func() any {
+			return alOr(
+				xaSbHasP(alHead(alHead(sigs)), visited),
+				func() any {
+					return xaAcrReachedReactorP(alTail(sigs), visited)
+				},
+			)
+		},
+	)
+}
+
+// Stock node builtin labels may also be roots (e.g. address-taken aliases).
+// local
+func xaAcrStockNodeRefP(refs any) any {
+	return alAnd(
+		pairp(refs),
+		func() any {
+			return alOr(
+				alEqual(alHead(refs), "rt_b_node_listen"),
+				func() any {
+					return alOr(
+						alEqual(alHead(refs), "rt_b_node_connect"),
+						func() any {
+							return alOr(
+								alEqual(alHead(refs), "rt_clo_node_listen"),
+								func() any {
+									return alOr(
+										alEqual(alHead(refs), "rt_clo_node_connect"),
+										func() any {
+											return xaAcrStockNodeRefP(alTail(refs))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Recognize any node routine or remote registration endpoint, even without a node builtin root.
+// local
+func xaAcrReachedNodeP(names any) any {
+	return alAnd(
+		pairp(names),
+		func() any {
+			return alOr(
+				xaAcrPStartsWithP(alHead(names), "rt_acr_node_"),
+				func() any {
+					return alOr(
+						alEqual(alHead(names), "rt_acr_rmon_add"),
+						func() any {
+							return alOr(
+								alEqual(alHead(names), "rt_acr_rwatch_attach"),
+								func() any {
+									return xaAcrReachedNodeP(alTail(names))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
+// independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
+// local
+func xaAcrFeatureReach(roots any, aliases any, bodies any, target any, nodeP any, reactorP any) any {
+	td := xaAcrFeatureTarget(target, nodeP, reactorP)
+	seen := xaAirRtRawWorklist(roots, map[any]any{}, aliases, bodies, td, map[any]any{})
+	node1 := alOr(nodeP, func() any { return xaAcrReachedNodeP(mapKeys(seen)) })
+	reactor1 := alOr(
+		reactorP,
+		func() any {
+			return alOr(node1, func() any { return xaAcrReachedReactorP(xaAcrReactorExpectedSigs(), seen) })
+		},
+	)
+	if (alEqual(node1, nodeP) && alEqual(reactor1, reactorP)) {
+		return alCons(seen, td)
+	} else {
+		return xaAcrFeatureReach(roots, aliases, bodies, target, node1, reactor1)
+	}
+}
+
+// Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
+// local
+func xaAcrReactorAsmLeaves(roots any, m any) any {
+	if (roots == nil) {
+		return m
+	} else {
+		nm := alHead(alHead(roots))
+		return xaAcrReactorAsmLeaves(alTail(roots), xaSbPut(nm, nm, m))
+	}
+}
+
+// Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+// local
+func xaAcrOptionalAsmLeaves(m any) any {
+	return xaAcrReactorAsmLeaves(
+		xaAcrReactorAsmRoots(true),
+		xaSbPut("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m),
+	)
+}
+
+// Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
+// local
+func xaAcrPruneAsmLeaves(ir any, lblOp any, leaves any, visited any, keep any, acc any) any {
+	if (ir == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(ir)
+		label := func() any { if alEqual(alHead(ins), lblOp) { return nth(1, ins) }; return nil }()
+		keep1 := func() any {
+			if ((label == nil) || alEqual(label, "rt_acr_signal_return_failed")) {
+				return keep
+			} else if alTruthy(xaSbHasP(label, leaves)) {
+				return xaSbHasP(label, visited)
+			} else {
+				return true
+			}
+		}()
+		return xaAcrPruneAsmLeaves(
+			alTail(ir),
+			lblOp,
+			leaves,
+			visited,
+			keep1,
+			func() any { if alTruthy(keep1) { return alCons(ins, acc) }; return acc }(),
+		)
+	}
+}
+
+// Closed ELF images retain only reachable optional syscall stubs.
+func xaAcrShakeAsm(ir any, lblOp any, shaken any) any {
+	return xaAcrPruneAsmLeaves(ir, lblOp, xaAcrOptionalAsmLeaves(map[any]any{}), nth(2, shaken), true, nil)
+}
+
+// Pre-shake optional ACR routines and builtin closure records from lowered AIR, ASM and relocations.
+// Return (kept-rforms kept-data-norm visited optional-target); stock lowering keeps its original target.
 func xaAcrShakeOptBundle(optRforms any, dataNorm any, asmRefs any, userRefs any, fnLblMap any, target any) any {
 	ds := xaAcrScanDataBclos(dataNorm, map[any]any{}, nil)
 	bcloM := alHead(ds)
@@ -1105,12 +1272,14 @@ func xaAcrShakeOptBundle(optRforms any, dataNorm any, asmRefs any, userRefs any,
 	bodyM := nth(0, maps)
 	aliasM0 := nth(1, maps)
 	aliasM1 := xaAcrAddBcloAliases(mapKeys(bcloM), bcloM, aliasM0, aliasM0)
-	aliasM := xaAcrAddFnlblAliases(mapKeys(fnLblMap), fnLblMap, aliasM0, aliasM1)
+	aliasM := xaAcrOptionalAsmLeaves(xaAcrAddFnlblAliases(mapKeys(fnLblMap), fnLblMap, aliasM0, aliasM1))
 	wl0 := xaRevPrepend(asmRefs, xaRevPrepend(extraRelocs, userRefs))
-	visited := xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, map[any]any{})
+	nodeP := alOr(pairp(target), func() any { return xaAcrStockNodeRefP(wl0) })
+	reach := xaAcrFeatureReach(wl0, aliasM, bodyM, target, nodeP, nodeP)
+	visited := alHead(reach)
 	keptRforms := xaAirRtRawFilterForms(optRforms, visited, nil)
 	keptData := xaAcrShakeDataNorm(dataNorm, visited, aliasM0, nil)
-	return []any{keptRforms, keptData, visited}
+	return []any{keptRforms, keptData, visited, alTail(reach)}
 }
 
 // Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,

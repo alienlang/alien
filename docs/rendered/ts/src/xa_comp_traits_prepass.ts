@@ -2139,6 +2139,7 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-write-zigzag") ||
           al_equal(nm, "ffi-write-zigzag-from") ||
           al_equal(nm, "ffi-write-zigzag-array") ||
+          al_equal(nm, "ffi-write-i64-dec") ||
           al_equal(nm, "ffi-read-f64-vec") ||
           al_equal(nm, "ffi-read-f64-vec-into!") ||
           al_equal(nm, "ffi-write-f64-vec") ||

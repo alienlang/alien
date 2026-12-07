@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5416,5 +5416,97 @@ func xaBeX64PpDeadAtTgtP(r any, lbl any, ltM any) any {
 			)
 		},
 	)
+}
+
+// Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`
+// whose label carries prefix `pfx` (`"xbx_dfk_"` or `"xbx_vb16_"`), returning the existing label or nil.
+// local
+func xaBeX64FindFpPoolLbl(xs any, lo any, hi any, pfx any, lim any) any {
+	if ((xs == nil) || (lim <= 0)) {
+		return nil
+	} else {
+		d0 := alHead(xs)
+		r1 := alTail(xs)
+		if (pairp(d0) &&
+			alEq(alHead(d0), 46) &&
+			alEqual(alHead(alTail(d0)), hi) &&
+			pairp(r1) &&
+			pairp(alHead(r1)) &&
+			alEq(alHead(alHead(r1)), 46) &&
+			alEqual(alHead(alTail(alHead(r1))), lo)) {
+			r2 := alTail(r1)
+			if (pairp(r2) &&
+				pairp(alHead(r2)) &&
+				alEq(alHead(alHead(r2)), 0) &&
+				stringp(alHead(alTail(alHead(r2)))) &&
+				alTruthy(func() any {
+					p := stringFind(alHead(alTail(alHead(r2))), pfx, 0)
+					return (numberp(p) && (p >= 0))
+				}()) &&
+				pairp(alTail(r2)) &&
+				alEqual(alHead(alTail(r2)), []any{50})) {
+				return alHead(alTail(alHead(r2)))
+			} else {
+				return xaBeX64FindFpPoolLbl(r1, lo, hi, pfx, alWrap((lim - 1)))
+			}
+		} else {
+			return xaBeX64FindFpPoolLbl(r1, lo, hi, pfx, alWrap((lim - 1)))
+		}
+	}
+}
+
+// Load a deduplicated 16-byte static data constant `(lo, hi)` into `xreg` via RIP-relative `movdqu` (op 180),
+// reusing any matching `pfx` pool slot already emitted in `cmod`.
+func xaBeX64EmitPoolV16Load(lo any, hi any, pfx any, xreg any, st any) any {
+	hit := xaBeX64FindFpPoolLbl(xaCmodXcmdata(nth(2, st)), lo, hi, pfx, 512)
+	if (!(hit == nil)) {
+		return xaBeX64Emit([]any{180, xreg, hit}, st)
+	} else {
+		lp := xaBeX64NewDataLbl(pfx, st)
+		lbl := alHead(lp)
+		st1 := alTail(lp)
+		cm1 := func() any {
+			__th_1 := nth(2, st1)
+			__th_2 := xaCmodEmitData([]any{50}, __th_1)
+			__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
+			__th_4 := xaCmodEmitData([]any{46, lo}, __th_3)
+			return xaCmodEmitData([]any{46, hi}, __th_4)
+		}()
+		return xaBeX64Emit([]any{180, xreg, lbl}, []any{nth(0, st1), nth(1, st1), cm1})
+	}
+}
+
+// Materialize 64-bit IEEE-754 bits into `xreg`: `pxor` for +0.0 (never -0.0), else deduplicated RIP-relative `movdqu`.
+func xaBeX64EmitF64BitsXmm(bits any, xreg any, st any) any {
+	if alEqual(bits, 0) {
+		return xaBeX64Emit([]any{168, xreg, xreg}, st)
+	} else {
+		return xaBeX64EmitPoolV16Load(bits, 0, "xbx_dfk_", xreg, st)
+	}
+}
+
+// Load an AIR operand into `xreg`, pooling `imm-f` constants via `xa-be-x64-emit-f64-bits-xmm` and narrowing to f32
+// via `cvtsd2ss` when `ety` is `"f32"` (skipping `cvtsd2ss` for +0.0).
+func xaBeX64LoadOpXmmPooled(op any, ety any, xreg any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	if alEq(xaAirVOpTag(op), alSym("imm-f")) {
+		bits := xaBeA64ImmFBits(xaAirVOpArg1(op))
+		if alEqual(bits, 0) {
+			return xaBeX64Emit([]any{168, xreg, xreg}, st)
+		} else {
+			st1 := xaBeX64EmitPoolV16Load(bits, 0, "xbx_dfk_", xreg, st)
+			if alEqual(ety, "f32") {
+				return xaBeX64Emit([]any{117, xreg, xreg}, st1)
+			} else {
+				return st1
+			}
+		}
+	} else {
+		st1 := xaBeX64LoadOpXmm(op, xreg, locMap, vmap, fr, dataMap, st)
+		if (alEqual(ety, "f32") && (!(alEq(xaAirVOpTag(op), alSym("var"))))) {
+			return xaBeX64Emit([]any{117, xreg, xreg}, st1)
+		} else {
+			return st1
+		}
+	}
 }
 

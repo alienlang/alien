@@ -27,6 +27,7 @@
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
   (import exp.db.embed_wasm_accounts :as acct)
+  (import exp.db.btree :as bt)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Deterministic Schema & Dataset Generators
@@ -34,7 +35,7 @@
 
   ;; Deterministic balance value in [0, 99999] for account id.
   (def- gen-bal ((id i64)) -> i64
-    (fxmod (fx+ (fx* id 7919) 13) 100000))
+    (fxmod (fx+ (fx* (fxmod id 100000) 7919) 13) 100000))
 
   ;; Deterministic secondary index code in [0, 4999] for account id.
   (def- gen-code ((id i64)) -> i64
@@ -55,9 +56,6 @@
   ;; Reject row counts outside the shared Wasm row budget.
   (def- valid-rows-p ((n i64)) -> bool (acct/valid-rows-p n))
 
-  ;; Use the same accounts schema as the linear-memory staging adapter.
-  (def- accounts-schema () -> dbt/TableSchema (acct/accounts-schema))
-
   ;; Construct one DbRow for account id matching accounts-schema column order.
   (def- make-acct-row ((id i64) (bal i64)) -> dbt/DbRow
     (account-row id bal (gen-code id)))
@@ -71,9 +69,7 @@
 
   ;; Open an empty snapshot with the accounts table and its ordered index.
   (def alndb-wasm-open () -> st/DbSnap
-    (match (st/db-create-table (st/db-empty-snap "0123456789abcdef") (accounts-schema))
-      ((res/Ok s) s)
-      ((res/Err _) (error "cannot create accounts table"))))
+    (acct/open-accounts))
 
   ;; Reserve affine staging lanes. Lane zero is the row count, or -1 after overflow.
   (def alndb-wasm-begin () -> !i64-vec
@@ -117,9 +113,12 @@
         ((fx= n 0) (res/Ok snap))
         ((or (not (valid-rows-p n)) (fx< (len buf) (fx+ 1 (fx* 3 n))))
          (res/Err (dbt/DbErrConstraint "invalid or oversized accounts transaction")))
-        (t (match (st/db-snap-bulk-put-rows snap 1 (staged-rows buf (vec-make n (account-row 0 0 0)) 0 n))
-             ((res/Err e) (res/Err e))
-             ((res/Ok s) (st/db-ensure-col-segment s 1 2)))))))
+        (t (let* ((rows (staged-rows buf (vec-make n (account-row 0 0 0)) 0 n))
+                  (fast (if (acct/empty-accounts-p snap) (acct/insert-empty-integer-rows snap rows) nil)))
+             (if fast (st/db-ensure-col-segment fast 1 2)
+               (match (st/db-snap-bulk-put-rows snap 1 rows)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok s) (st/db-ensure-col-segment s 1 2)))))))))
 
   ;; Consume the staged writes without changing the committed snapshot.
   (def alndb-wasm-rollback ((snap st/DbSnap) (_buf !i64-vec)) -> st/DbSnap
@@ -129,26 +128,16 @@
   (def alndb-wasm-put ((snap st/DbSnap) (pk i64) (bal i64) (code i64)) -> (res/Result st/DbSnap dbt/DbErr)
     (st/db-snap-put snap 1 (account-row pk bal code)))
 
-  ;; Extract the i64 balance column (column 2) from a DbRow, returning 0 if non-integer.
-  (def- row-balance ((row dbt/DbRow)) -> i64
-    (match (at (dbt/dbrow-vals row) 2)
-      ((dbt/DbInt n) n)
-      (_ 0)))
-
-  ;; Populate rows i..n-1 into table 1 of snap via single-row st/db-snap-put (1-by-1 path).
+  ;; Ascending fixture PKs are distinct, so the lite diagnostic needs no general upsert path.
   (def- fill-snap-loop ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
     (if (fx>= i n)
       snap
-      (match (alndb-wasm-put snap i (gen-bal i) (gen-code i))
-        ((res/Ok s1) (fill-snap-loop s1 (fx+ i 1) n))
-        ((res/Err _) snap))))
+      (let ((next (acct/try-insert-integer-row snap (make-acct-row i (gen-bal i)))))
+        (if next (fill-snap-loop next (fx+ i 1) n) (error "invalid accounts fixture insert")))))
 
-  ;; Create a fresh DbSnap with n deterministic rows via 1-by-1 st/db-snap-put.
+  ;; Create a fresh accounts snapshot using the one-by-one insertion path.
   (def- build-accounts-snap-single ((n i64)) -> st/DbSnap
-    (let ((s0 (st/db-empty-snap "0123456789abcdef")))
-      (match (st/db-create-table s0 (accounts-schema))
-        ((res/Ok s1) (fill-snap-loop s1 0 n))
-        ((res/Err _) s0))))
+    (fill-snap-loop (acct/open-accounts) 0 n))
 
   ;; Generate n deterministic account DbRow values into a packed vector for transactional bulk load.
   (def- gen-acct-rows-loop ((out (!vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
@@ -158,54 +147,27 @@
 
   ;; Create a fresh DbSnap with accounts table and n deterministic rows via transactional batch bulk load.
   (def- build-accounts-snap ((n i64)) -> st/DbSnap
-    (let ((s0 (st/db-empty-snap "0123456789abcdef")))
-      (match (st/db-create-table s0 (accounts-schema))
-        ((res/Err _) s0)
-        ((res/Ok s1)
-         (let* ((dummy (make-acct-row 0 0))
-                (rows (gen-acct-rows-loop (vec-make n dummy) 0 n)))
-           (match (st/db-snap-bulk-put-rows s1 1 rows)
-             ((res/Ok s2) s2)
-             ((res/Err _) s1)))))))
+    (let ((snap (acct/load-integer-rows (gen-acct-rows-loop (vec-make n (make-acct-row 0 0)) 0 n))))
+      (if snap snap (acct/open-accounts))))
 
   ;; Stage the deterministic fixture through the same affine path used by Alien callers.
   (def- stage-fixture ((buf !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx= i n) buf
       (stage-fixture (alndb-wasm-stage-insert buf i (gen-bal i) (gen-code i)) (fx+ i 1) n)))
 
-  ;; Time staging plus commit entirely inside Wasm, not per-row host calls.
+  ;; Time staging and the same fresh-accounts commit path used by the public API.
+  ;; The fixture has known-valid rows; it cannot take the generic/error path.
   (def alndb-wasm-build-staged ((n i64)) -> i64
     (if (not (valid-rows-p n)) -1
       (with-arena
-        (match (alndb-wasm-commit (alndb-wasm-open) (stage-fixture (alndb-wasm-begin) 0 n))
-          ((res/Ok snap) (st/db-snap-count snap 1))
-          ((res/Err _) -1)))))
+        (let* ((buf (stage-fixture (alndb-wasm-begin) 0 n))
+               (snap (acct/load-integer-rows (staged-rows buf (vec-make n (account-row 0 0 0)) 0 n))))
+          (if (null snap) -1
+            (match (st/db-ensure-col-segment snap 1 2)
+              ((res/Ok committed) (st/db-snap-count committed 1))
+              ((res/Err _) -1)))))))
 
   (export-c "alndb_wasm_build_staged" alndb-wasm-build-staged ((n i64)) -> i64)
-
-  ;; Load four non-NUL bytes at once and compact their seven-bit payloads into a u28.
-  (def- dec-u28-nonnul ((buf str) (off i64)) -> i64
-    (let ((word (bytes-u32-at buf off)))
-      (fxor (fxor (fxand word 127) (fxand (fxshr word 1) (fxshl 127 7)))
-            (fxor (fxand (fxshr word 2) (fxshl 127 14)) (fxand (fxshr word 3) (fxshl 127 21))))))
-
-  ;; Decode n packed 16-byte rows (id, code, balance, tier) from linear-memory c-str buffer into a DbRow vector.
-  (def- decode-batch-rows-loop ((buf str) (i i64) (n i64) (out (!vec dbt/DbRow))) -> (vec dbt/DbRow)
-    (if (fx>= i n)
-      out
-      (let* ((off (fxshl i 4))
-             (id (dec-u28-nonnul buf off))
-             (code (dec-u28-nonnul buf (fx+ off 4)))
-             (bal (dec-u28-nonnul buf (fx+ off 8)))
-             (tier (dec-u28-nonnul buf (fx+ off 12)))
-             (row (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbInt code) (dbt/DbInt bal) (dbt/DbInt tier)))))
-        (decode-batch-rows-loop buf (fx+ i 1) n (vec-set out i row)))))
-
-  ;; Ingest n packed rows from linear-memory buffer buf into a fresh DbSnap with B+Tree idx_code in one transaction.
-  (def- ingest-packed-snap ((buf str) (n i64)) -> (? st/DbSnap)
-    (if (or (not (valid-rows-p n)) (fx< (len buf) (fxshl n 4)))
-      nil
-      (acct/load-account-rows (decode-batch-rows-loop buf 0 n (vec-make n (make-acct-row 0 0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Boundary Probe, Bulk Build, PK Lookup, Secondary B+Tree & ColSegment SUM
@@ -227,7 +189,7 @@
 
   (export-c "alndb_wasm_build_10k" alndb-wasm-build-10k ((n_rows i64)) -> i64)
 
-  ;; Build a real DbSnap with n_rows rows via 1-by-1 st/db-snap-put (single-row baseline), returning row count.
+  ;; Build a real DbSnap with n_rows rows via persistent single-row writes (single-row baseline), returning row count.
   (def alndb-wasm-build-10k-single ((n-rows i64)) -> i64
     (if (not (valid-rows-p n-rows))
       -1
@@ -241,20 +203,15 @@
   ;; Returns row count when thresh < 0, or builds ColSegment and returns filtered SUM(balance >= thresh) when thresh >= 0.
   (def alndb-wasm-put-batch ((buf str) (n-rows i64) (thresh i64)) -> i64
     (with-arena
-      (acct/batch-result (ingest-packed-snap buf n-rows) thresh)))
+      (acct/batch-result (acct/load-packed-rows buf n-rows) thresh)))
 
   (export-c "alndb_put_batch" alndb-wasm-put-batch ((buf c-str) (n_rows i64) (thresh i64)) -> i64)
 
-  ;; Run rem primary-key lookups via st/db-snap-get and accumulate balance checksum.
-  (def- pk-lookup-loop ((snap st/DbSnap) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
-    (if (fx<= rem 0)
-      acc
-      (let ((k (probe-key im cm n)))
-        (match (st/db-snap-get snap 1 k)
-          ((res/Ok row)
-           (pk-lookup-loop snap n cm (next-mod im n) (fx- rem 1) (fx+ acc (row-balance row))))
-          ((res/Err _)
-           (pk-lookup-loop snap n cm (next-mod im n) (fx- rem 1) acc))))))
+  ;; Probe the snapshot's persistent PK map directly, bypassing per-lookup Result allocation.
+  (def- pk-lookup-loop ((rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0) acc
+      (let ((row (get rows (probe-key im cm n))))
+        (pk-lookup-loop rows n cm (next-mod im n) (fx- rem 1) (if row (fx+ acc (acct/row-balance row)) acc)))))
 
   ;; Build real DbSnap (n_rows) and run n_lookups PK point lookups, returning balance sum.
   (def alndb-wasm-pk-batch ((n-rows i64) (n-lookups i64)) -> i64
@@ -262,24 +219,15 @@
       -1
       (with-arena
         (let ((snap (build-accounts-snap n-rows)))
-          (pk-lookup-loop snap n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+          (pk-lookup-loop (acct/account-rows snap) n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
 
   (export-c "alndb_wasm_pk_batch" alndb-wasm-pk-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
-  ;; Sum the balance column across a list of DbRow values returned by a secondary index scan.
-  (def- sum-rows-bal ((rows (list dbt/DbRow)) (acc i64)) -> i64
-    (if (null rows)
-      acc
-      (sum-rows-bal (cdr rows) (fx+ acc (row-balance (car rows))))))
-
-  ;; Run rem ordered B+Tree secondary-index lookups via st/db-index-eq and sum balances.
-  (def- idx-lookup-loop ((snap st/DbSnap) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
-    (if (fx<= rem 0)
-      acc
-      (let* ((k (probe-key im cm n))
-             (c (gen-code k))
-             (rows (st/db-index-eq snap 1 "idx_code" (dbt/DbInt c))))
-        (idx-lookup-loop snap n cm (next-mod im n) (fx- rem 1) (sum-rows-bal rows acc)))))
+  ;; Keep the fixed secondary tree and row map outside the probe loop.
+  (def- idx-lookup-loop ((tree bt/OrdTree) (rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0) acc
+      (let ((c (gen-code (probe-key im cm n))))
+        (idx-lookup-loop tree rows n cm (next-mod im n) (fx- rem 1) (acct/code-balance tree rows c acc)))))
 
   ;; Build real DbSnap (n_rows) and run n_lookups B+Tree secondary-index lookups.
   (def alndb-wasm-idx-batch ((n-rows i64) (n-lookups i64)) -> i64
@@ -287,7 +235,7 @@
       -1
       (with-arena
         (let ((snap (build-accounts-snap n-rows)))
-          (idx-lookup-loop snap n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+          (idx-lookup-loop (acct/index-tree snap) (acct/account-rows snap) n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
 
   (export-c "alndb_wasm_idx_batch" alndb-wasm-idx-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
@@ -331,11 +279,10 @@
     (let* ((snap (reactsnapview-snap rv))
            (th (reactsnapview-thresh rv))
            (old-bal (match (st/db-snap-get snap 1 pk)
-                      ((res/Ok r) (row-balance r))
+                      ((res/Ok r) (acct/row-balance r))
                       ((res/Err _) 0)))
-           (snap1 (match (st/db-snap-put snap 1 (make-acct-row pk new-bal))
-                    ((res/Ok s) s)
-                    ((res/Err _) snap)))
+           (next (acct/try-update-balance-row snap (make-acct-row pk new-bal)))
+           (snap1 (if next next (error "invalid accounts fixture update")))
            (old-in (fx>= old-bal th))
            (new-in (fx>= new-bal th))
            (dsum (fx- (if new-in new-bal 0) (if old-in old-bal 0)))

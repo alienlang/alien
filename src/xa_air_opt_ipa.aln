@@ -1336,3 +1336,20 @@
                                            (not (null (xa-air-v-get-attr bm "pure"))))
               "ipa-drop-bmask"))
           nil)))))
+
+;; Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+;; `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+;; skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+(def xa-air-opt-l-sbpos-split-cands (rpo blocks preds in-m out-m blkidx info acc)
+  (if (null rpo)
+    (reverse acc)
+    (let* ((b (car rpo))
+           (st (get in-m b))
+           (ps (get preds b))
+           (blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (ok (and (not (fx= b 0)) (not (null st)) (not (nth 0 st)) (not (eq ps 'handler)) (pairp ps) (pairp (cdr ps))
+                    (fx<= (vec-len (xa-air-blk-insts blk)) 8) (not (null term)) (equal (str (xa-air-term-op term)) "br")
+                    (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))))
+      (xa-air-opt-l-sbpos-split-cands (cdr rpo) blocks preds in-m out-m blkidx info (if ok (cons b acc) acc)))))
+

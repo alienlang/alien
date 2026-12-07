@@ -527,12 +527,17 @@
   ;; Harris Corner Detector (Sobel Structure Tensor + 2D-Tiled Dual-AVX2 + Min-Heap)
   ;; ---------------------------------------------------------------------------
 
+  ;; Writes the Sobel structure-tensor products of gradient integers gx, gy (scaled by sc = 1/2040) into planes
+  ;; 0, m4, and m2 = 2*m4 of a combined three-plane column.
+  (defmacro h3-put-s (col i m4 m2 sc gx gy)
+    `(let* ((ix# (f64* (f64 ,gx) ,sc)) (iy# (f64* (f64 ,gy) ,sc)) (i# ,i))
+       (f64-vec-set (f64-vec-set (f64-vec-set ,col i# (f64* ix# ix#)) (fx+ i# ,m4) (f64* iy# iy#)) (fx+ i# ,m2)
+                    (f64* ix# iy#))))
+
   ;; Writes the Sobel structure-tensor products of gradient integers gx, gy (scaled by 1/2040) into lanes i (Ixx),
   ;; i + m4 (Iyy) and i + 2 m4 (Ixy) of a combined three-plane column.
   (defmacro h3-put (col i m4 gx gy)
-    `(let* ((ix# (f64* (f64 ,gx) 4.901960784313726e-4)) (iy# (f64* (f64 ,gy) 4.901960784313726e-4)) (i# ,i) (m# ,m4))
-       (f64-vec-set (f64-vec-set (f64-vec-set ,col i# (f64* ix# ix#)) (fx+ i# m#) (f64* iy# iy#)) (fx+ i# (fxshl m# 1))
-                    (f64* ix# iy#))))
+    `(h3-put-s ,col ,i ,m4 (fxshl ,m4 1) 4.901960784313726e-4 ,gx ,gy))
 
   ;; Tensor lanes [i, iend) of halo column sx (halo row hy0 + i) from the fully clamped 3x3 Sobel: border rows and
   ;; columns of the image and every lane of images narrower or shorter than three pixels.
@@ -551,18 +556,15 @@
                  (h3-put col i m4 (fx+ (fx+ (fx- tr tl) (fx- br bl)) (fxshl (fx- mr ml) 1))
                          (fx+ (fx+ (fx- bl tl) (fx- br tr)) (fxshl (fx- bc tc) 1)))))))
 
-  ;; Tensor lanes [i, iend) of an interior column for interior rows: o is the offset of the pixel left of the column
-  ;; in row y + 1, (da, sa) and (db, sb) hold dx = right - left and s = left + 2 center + right of rows y - 1 and y,
-  ;; so each lane loads one new row and slides the window (gx = da + 2 db + dc, gy = sc - sa, exactly the integers
-  ;; of h3-slow).
-  (def- h3-run ((src u8-vec) (w i64) (o i64) (i i64) (iend i64) (m4 i64) (da i64) (sa i64) (db i64) (sb i64)
-                (col !f64-vec)) -> !f64-vec
+  ;; Tensor lanes [i, iend) of an interior column for interior rows with hoisted 1/2040 scale and 2*m4 offset.
+  (def- h3-run ((src u8-vec) (w i64) (o i64) (i i64) (iend i64) (m4 i64) (m2 i64) (sc f64)
+                (da i64) (sa i64) (db i64) (sb i64) (col !f64-vec)) -> !f64-vec
     (if (fx>= i iend)
       col
       (let* ((l (u8-vec-ref src o)) (cc (u8-vec-ref src (fx+ o 1))) (rr (u8-vec-ref src (fx+ o 2)))
-             (dc (fx- rr l)) (sc (fx+ (fx+ l (fxshl cc 1)) rr)))
-        (h3-run src w (fx+ o w) (fx+ i 1) iend m4 db sb dc sc
-                (h3-put col i m4 (fx+ (fx+ da dc) (fxshl db 1)) (fx- sc sa))))))
+             (dc (fx- rr l)) (sc2 (fx+ (fx+ l (fxshl cc 1)) rr)))
+        (h3-run src w (fx+ o w) (fx+ i 1) iend m4 m2 sc db sb dc sc2
+                (h3-put-s col i m4 m2 sc (fx+ (fx+ da dc) (fxshl db 1)) (fx- sc2 sa))))))
 
   ;; Combined Ixx/Iyy/Ixy halo column (three planes of m4 lanes; lanes past mh = hy1 - hy0 stay zero) of image column
   ;; sx over halo rows [hy0, hy1): h3-run covers the interior rows of interior columns, h3-slow everything else.
@@ -580,7 +582,8 @@
                (om (fx+ ot w))
                (tl (u8-vec-ref src ot)) (tc (u8-vec-ref src (fx+ ot 1))) (tr (u8-vec-ref src (fx+ ot 2)))
                (ml (u8-vec-ref src om)) (mc (u8-vec-ref src (fx+ om 1))) (mr (u8-vec-ref src (fx+ om 2)))
-               ((c2 !f64-vec) (h3-run src w (fx+ om w) ia ib m4 (fx- tr tl) (fx+ (fx+ tl (fxshl tc 1)) tr)
+               ((c2 !f64-vec) (h3-run src w (fx+ om w) ia ib m4 (fxshl m4 1) 4.901960784313726e-4
+                                      (fx- tr tl) (fx+ (fx+ tl (fxshl tc 1)) tr)
                                       (fx- mr ml) (fx+ (fx+ ml (fxshl mc 1)) mr) c1)))
           (h3-slow src w h sx hy0 ib mh m4 c2)))))
 
@@ -595,25 +598,26 @@
              (col (if (fx= sx ps) pc (h3-col src w h sx hy0 hy1 m4))))
         (h3-halo src w h hx0 mw hy0 hy1 m4 (fx+ k 1) sx col (vec-set dst k col)))))
 
-  ;; Transposes halo rows ry and ry + 1 of all three planes from the combined H-pass columns hc (plane p of row y at
-  ;; lane p m4 + y) into combined rows ra and rb (plane p of column x at lane p c4 + x) for columns [x, cw).
-  (def- h3-trans2 ((hc (vec f64-vec)) (ry i64) (m4 i64) (c4 i64) (x i64) (cw i64) (ra !f64-vec) (rb !f64-vec))
-      -> (pair f64-vec f64-vec)
+  ;; Transposes halo rows ry and ry + 1 of all three planes, loading all 6 lanes before setters to elide tag rechecks.
+  (def- h3-trans2 ((hc (vec f64-vec)) (ry i64) (y2 i64) (y3 i64) (c4 i64) (c42 i64) (x i64) (cw i64)
+                   (ra !f64-vec) (rb !f64-vec)) -> (pair f64-vec f64-vec)
     (if (fx>= x cw)
       (cons ra rb)
-      (let* ((col (vec-ref hc x)) (y2 (fx+ ry m4)) (y3 (fx+ y2 m4)) (x2 (fx+ x c4)) (x3 (fx+ x2 c4)))
-        (h3-trans2 hc ry m4 c4 (fx+ x 1) cw
-                   (f64-vec-set (f64-vec-set (f64-vec-set ra x (f64-vec-ref col ry)) x2 (f64-vec-ref col y2))
-                                x3 (f64-vec-ref col y3))
-                   (f64-vec-set (f64-vec-set (f64-vec-set rb x (f64-vec-ref col (fx+ ry 1))) x2 (f64-vec-ref col (fx+ y2 1)))
-                                x3 (f64-vec-ref col (fx+ y3 1)))))))
+      (let* ((col (vec-ref hc x))
+             (a0 (f64-vec-ref col ry)) (a1 (f64-vec-ref col y2)) (a2 (f64-vec-ref col y3))
+             (b0 (f64-vec-ref col (fx+ ry 1))) (b1 (f64-vec-ref col (fx+ y2 1))) (b2 (f64-vec-ref col (fx+ y3 1)))
+             (x2 (fx+ x c4)) (x3 (fx+ x c42)))
+        (h3-trans2 hc ry y2 y3 c4 c42 (fx+ x 1) cw
+                   (f64-vec-set (f64-vec-set (f64-vec-set ra x a0) x2 a1) x3 a2)
+                   (f64-vec-set (f64-vec-set (f64-vec-set rb x b0) x2 b1) x3 b2)))))
 
   ;; Transposes halo rows [ry, mh) of the combined H-pass columns into combined rows of 3 c4 lanes (two rows per
   ;; pass; an odd last row is paired with a scratch row that is dropped).
   (def- h3-trans ((hc (vec f64-vec)) (cw i64) (m4 i64) (c4 i64) (ry i64) (mh i64) (dst (!vec f64-vec))) -> (vec f64-vec)
     (if (fx>= ry mh)
       dst
-      (let* ((pr (h3-trans2 hc ry m4 c4 0 cw (f64-vec-make (fx* 3 c4) 0.0) (f64-vec-make (fx* 3 c4) 0.0)))
+      (let* ((y2 (fx+ ry m4)) (y3 (fx+ y2 m4)) (c42 (fxshl c4 1))
+             (pr (h3-trans2 hc ry y2 y3 c4 c42 0 cw (f64-vec-make (fx* 3 c4) 0.0) (f64-vec-make (fx* 3 c4) 0.0)))
              ((d1 (!vec f64-vec)) (vec-set dst ry (car pr))))
         (h3-trans hc cw m4 c4 (fx+ ry 2) mh (if (fx< (fx+ ry 1) mh) (vec-set d1 (fx+ ry 1) (cdr pr)) d1)))))
 
@@ -627,33 +631,30 @@
 
   ;; Harris responses R = (Sxx Syy - Sxy^2) - k (Sxx + Syy)^2 of smoothed combined row s (planes at 0, c4, 2 c4) for
   ;; columns [x, cw) into dst from offset o.
-  (def- h3-resp-row ((s f64-vec) (c4 i64) (k f64) (x i64) (cw i64) (o i64) (dst !f64-vec)) -> !f64-vec
+  (def- h3-resp-row ((s f64-vec) (c4 i64) (c42 i64) (k f64) (x i64) (cw i64) (o i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= x cw)
       dst
       (let* ((a (f64-vec-ref s x))
              (b (f64-vec-ref s (fx+ x c4)))
-             (d (f64-vec-ref s (fx+ x (fxshl c4 1))))
+             (d (f64-vec-ref s (fx+ x c42)))
              (det (f64- (f64* a b) (f64* d d)))
              (tr (f64+ a b)))
-        (h3-resp-row s c4 k (fx+ x 1) cw o (f64-vec-set dst (fx+ o x) (f64- det (f64* k (f64* tr tr))))))))
+        (h3-resp-row s c4 c42 k (fx+ x 1) cw o (f64-vec-set dst (fx+ o x) (f64- det (f64* k (f64* tr tr))))))))
 
-  ;; Vertical pass and response for output rows [y, y1) of a block whose halo rows start at hy0: row y lands at
-  ;; offset (y - y0) w + x0 of the strip dst.
-  (def- h3-vpass ((hr (vec f64-vec)) (kh f64-vec) (r i64) (k f64) (c4 i64) (cw i64) (y i64) (y1 i64) (y0 i64) (hy0 i64)
-                  (w i64) (x0 i64) (dst !f64-vec)) -> !f64-vec
+  ;; Vertical pass writing rows [y, y1) directly into strip dst (row stride dw, column offset x0) without tile scatter.
+  (def- h3-vpass-into ((hr (vec f64-vec)) (kh f64-vec) (k0 f64) (r i64) (k f64) (c4 i64) (c42 i64) (cw i64)
+                       (y i64) (y1 i64) (y0 i64) (hy0 i64) (dw i64) (x0 i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= y y1)
       dst
       (let* ((cy (fx- y hy0))
-             ((a0 !f64-vec) (f64-vec-axpy (f64-vec-ref kh 0) (vec-ref hr cy) (f64-vec-make (fx* 3 c4) 0.0)))
+             ((a0 !f64-vec) (f64-vec-scale (vec-ref hr cy) k0))
              (s (h3-vtaps hr cy kh 1 r a0)))
-        (h3-vpass hr kh r k c4 cw (fx+ y 1) y1 y0 hy0 w x0
-                  (h3-resp-row s c4 k 0 cw (fx+ (fx* (fx- y y0) w) x0) dst)))))
+        (h3-vpass-into hr kh k0 r k c4 c42 cw (fx+ y 1) y1 y0 hy0 dw x0
+                       (h3-resp-row s c4 c42 k 0 cw (fx+ (fx* (fx- y y0) dw) x0) dst)))))
 
-  ;; Harris responses of the block [x0, x0 + cw) x [ry0, ry1) into the strip dst (row stride w): the three
-  ;; structure-tensor planes travel together in combined columns and rows, so each f64-vec-axpy smooths all of them
-  ;; and every lane gets exactly the operations of a one-plane-at-a-time pipeline (bit-identical values).
-  (def- harris-resp-block ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (ry0 i64) (ry1 i64)
-                           (kh f64-vec) (r i64) (k f64) (dst !f64-vec)) -> !f64-vec
+  ;; Computes one Harris response block directly into strip dst without a nested arena.
+  (def- harris-resp-block-into ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (ry0 i64) (ry1 i64)
+                                (kh f64-vec) (r i64) (k f64) (dst !f64-vec)) -> !f64-vec
     (let* ((hy0 (fx- ry0 r))
            (hy1 (fx+ ry1 r))
            (mh (fx- hy1 hy0))
@@ -664,23 +665,23 @@
       (match (vc/vision-hpass-cols-f64 cols cw (fx* 3 m4) kh)
         ((res/Err _) dst)
         ((res/Ok hc)
-         (h3-vpass (h3-trans hc cw m4 c4 0 mh (vec-make mh (f64-vec-make 0 0.0))) kh r k c4 cw ry0 ry1 ry0 hy0 w x0
-                   dst)))))
+         (h3-vpass-into (h3-trans hc cw m4 c4 0 mh (vec-make mh (f64-vec-make 0 0.0)))
+                        kh (f64-vec-ref kh 0) r k c4 (fxshl c4 1) cw ry0 ry1 ry0 hy0 w x0 dst)))))
 
-  ;; Column-block loop of harris-resp-strip: blocks [x0, x0 + step) write straight into the strip.
-  (def- harris-resp-cols ((src u8-vec) (w i64) (h i64) (ry0 i64) (ry1 i64) (x0 i64) (step i64)
-                          (kh f64-vec) (r i64) (k f64) (dst !f64-vec)) -> f64-vec
+  ;; Column-block loop writing directly into strip dst without extra tile copies.
+  (def- harris-resp-cols-into ((src u8-vec) (w i64) (h i64) (ry0 i64) (ry1 i64) (x0 i64) (step i64)
+                               (kh f64-vec) (r i64) (k f64) (dst !f64-vec)) -> f64-vec
     (if (fx>= x0 w)
       dst
       (let ((cw (c/min-i64 step (fx- w x0))))
-        (harris-resp-cols src w h ry0 ry1 (fx+ x0 cw) step kh r k (harris-resp-block src w h x0 cw ry0 ry1 kh r k dst)))))
+        (harris-resp-cols-into src w h ry0 ry1 (fx+ x0 cw) step kh r k
+          (harris-resp-block-into src w h x0 cw ry0 ry1 kh r k dst)))))
 
-  ;; Harris response strip R for rows [ry0, ry1): column blocks of about 32768 / m4 columns keep the
-  ;; combined columns, H-pass columns and transposed rows of a block cache resident.
+  ;; Harris response strip R for rows [ry0, ry1): column blocks of about 65536 / m4 columns stay cache resident.
   (def- harris-resp-strip ((src u8-vec) (w i64) (h i64) (ry0 i64) (ry1 i64) (kh f64-vec) (r i64) (k f64)) -> f64-vec
     (let* ((m4 (c/align4 (fx+ (fx- ry1 ry0) (fxshl r 1))))
-           (step (c/clamp-i64 (fx/ 32768 (c/max-i64 1 m4)) 64 w)))
-      (harris-resp-cols src w h ry0 ry1 0 step kh r k (f64-vec-make (fx* (fx- ry1 ry0) w) 0.0))))
+           (step (c/clamp-i64 (fx/ 65536 (c/max-i64 1 m4)) 64 w)))
+      (harris-resp-cols-into src w h ry0 ry1 0 step kh r k (f64-vec-make (fx* (fx- ry1 ry0) w) 0.0))))
 
   ;; Sequential tiled loop computing dense Harris response map R[0..w*h).
   (def- harris-resp-seq-tiles ((src u8-vec) (w i64) (h i64) (y i64) (tile-h i64) (kh f64-vec) (r i64)
@@ -734,29 +735,49 @@
              nil
              (nms-max-p rmap w x ly v r dy (fx+ dx 1)))))))
 
+  ;; Evaluates one candidate pixel (x, y) against threshold, heap floor, and NMS before advancing the row scan.
+  (def- harris-collect-one ((rmap f64-vec) (ry0 i64) (w i64) (r i64) (thresh f64)
+                            (y i64) (yend i64) (ly i64) (ro i64) (x i64) (xe i64)
+                            (hp !f64-vec) (sz i64) (cap i64)) -> f64-vec
+    (let ((v (f64-vec-ref rmap (fx+ ro x))))
+      (if (and (f64> v thresh)
+               (or (fx< sz cap) (not (f64< v (f64-vec-ref hp 0))))
+               (or (fx= r 0) (nms-max-p rmap w x ly v r (fx- 0 r) (fx- 0 r))))
+        (let ((xy (f64 (fxor (fxshl y 16) x))))
+          (cond
+            ((fx< sz cap)
+             (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 1) xe
+                                 (heap-insert-grow hp sz v xy) (fx+ sz 1) cap))
+            ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) v xy)
+             (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 1) xe
+                                 (heap-replace-root hp cap v xy) sz cap))
+            (t (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 1) xe hp sz cap))))
+        (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 1) xe hp sz cap))))
+
+  ;; Single-latch inner row scan with #505 BCE and 4-wide fast skip over sub-threshold Harris responses.
+  (def- harris-collect-row ((rmap f64-vec) (ry0 i64) (w i64) (r i64) (thresh f64)
+                            (y i64) (yend i64) (ly i64) (ro i64) (x i64) (xe i64)
+                            (hp !f64-vec) (sz i64) (cap i64)) -> f64-vec
+    (cond
+      ((fx>= x xe) (harris-collect-heap rmap ry0 w r thresh (fx+ y 1) yend r hp sz cap))
+      ((fx<= (fx+ x 4) xe)
+       (let ((v0 (f64-vec-ref rmap (fx+ ro x)))
+             (v1 (f64-vec-ref rmap (fx+ ro (fx+ x 1))))
+             (v2 (f64-vec-ref rmap (fx+ ro (fx+ x 2))))
+             (v3 (f64-vec-ref rmap (fx+ ro (fx+ x 3)))))
+         (if (and (not (f64> v0 thresh)) (not (f64> v1 thresh))
+                  (not (f64> v2 thresh)) (not (f64> v3 thresh)))
+           (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 4) xe hp sz cap)
+           (harris-collect-one rmap ry0 w r thresh y yend ly ro x xe hp sz cap))))
+      (t (harris-collect-one rmap ry0 w r thresh y yend ly ro x xe hp sz cap))))
+
   ;; Streams local-maximum Harris corners above thresh into bounded affine min-heap hp, returning compact f64-vec.
   (def- harris-collect-heap ((rmap f64-vec) (ry0 i64) (w i64) (r i64) (thresh f64)
                              (y i64) (yend i64) (x i64) (hp !f64-vec) (sz i64) (cap i64)) -> f64-vec
-    (cond
-      ((fx>= y yend) (heap-pack-compact hp sz))
-      ((fx>= x (fx- w r)) (harris-collect-heap rmap ry0 w r thresh (fx+ y 1) yend r hp sz cap))
-      (t
-       (let* ((ly (fx- y ry0))
-              (v (f64-vec-ref rmap (fx+ (fx* ly w) x))))
-         (if (and (f64> v thresh)
-                  (or (fx< sz cap) (not (f64< v (f64-vec-ref hp 0))))
-                  (or (fx= r 0) (nms-max-p rmap w x ly v r (fx- 0 r) (fx- 0 r))))
-           (let ((xy (f64 (fxor (fxshl y 16) x))))
-             (cond
-               ((fx< sz cap)
-                (harris-collect-heap rmap ry0 w r thresh y yend (fx+ x 1)
-                  (heap-insert-grow hp sz v xy) (fx+ sz 1) cap))
-               ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) v xy)
-                (harris-collect-heap rmap ry0 w r thresh y yend (fx+ x 1)
-                  (heap-replace-root hp cap v xy) sz cap))
-               (t
-                (harris-collect-heap rmap ry0 w r thresh y yend (fx+ x 1) hp sz cap))))
-           (harris-collect-heap rmap ry0 w r thresh y yend (fx+ x 1) hp sz cap))))))
+    (if (fx>= y yend)
+      (heap-pack-compact hp sz)
+      (let* ((ly (fx- y ry0)) (ro (fx* ly w)))
+        (harris-collect-row rmap ry0 w r thresh y yend ly ro x (fx- w r) hp sz cap))))
 
   ;; Fused single-strip Harris corner detector returning compact top-cap candidates from rows [y0, y1).
   (def- harris-corners-tile ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
@@ -892,16 +913,21 @@
         0
         (fast9-arc-scan src c offs hi lo p 0 0 0 nil 0))))
 
+  ;; Single-latch inner row FAST-9 score loop with #505 BCE on scores[ro + x].
+  (def- fast9-score-row ((src u8-vec) (offs i32-vec) (thresh i64) (ro i64) (x i64) (xend i64)
+                         (scores !i32-vec)) -> !i32-vec
+    (if (fx>= x xend)
+      scores
+      (let* ((c (fx+ ro x)) (sc (fast9-score-at src c offs thresh)))
+        (fast9-score-row src offs thresh ro (fx+ x 1) xend (if (fx> sc 0) (i32-vec-set scores c sc) scores)))))
+
   ;; Populates dense FAST-9 integer score map over interior [3..w-4] x [3..h-4].
   (def- fast9-score-map ((src u8-vec) (w i64) (h i64) (offs i32-vec) (thresh i64) (y i64) (x i64)
                          (scores !i32-vec)) -> i32-vec
-    (cond
-      ((fx>= y (fx- h 3)) scores)
-      ((fx>= x (fx- w 3)) (fast9-score-map src w h offs thresh (fx+ y 1) 3 scores))
-      (t (let* ((c (fx+ (fx* y w) x))
-                (sc (fast9-score-at src c offs thresh)))
-           (fast9-score-map src w h offs thresh y (fx+ x 1)
-             (if (fx> sc 0) (i32-vec-set scores c sc) scores))))))
+    (if (fx>= y (fx- h 3))
+      scores
+      (fast9-score-map src w h offs thresh (fx+ y 1) 3
+        (fast9-score-row src offs thresh (fx* y w) x (fx- w 3) scores))))
 
   ;; True iff (x, y) is a 3x3 local maximum in integer FAST-9 score map with raster tie-break.
   (def- fast9-nms-ok? ((sc i32-vec) (w i64) (c i64) (v i64)) -> bool

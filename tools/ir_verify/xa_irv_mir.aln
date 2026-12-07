@@ -19,15 +19,15 @@
            (xav-str-starts-with-p lbl ".Ljit_") (xav-str-starts-with-p lbl ".Lswd_")
            (xav-str-starts-with-p lbl ".Lswdr_") (xav-str-starts-with-p lbl ".Lctbl_"))))
 
-;; True when a dump may define the string label `lbl` in .text: the AIR x86-64 backend names user code only with
-;; function entries (`xfn_<id>`, `xfn_lam_<id>`, `xfn___air_top_init`, `xfn:<name>`), the jump-table arm and default
-;; labels (`xjta_*`, `xjtd_*`) and numeric block labels, and hand-written MIR may add local `.L*` labels outside the
-;; runtime's dot namespaces (xav-amir-rt-reserved-lbl-p) that do not spell a numeric label's `.L#<n>` key; every other
-;; name (`main`, `alien_*`, and the .data objects `xstr_*`, `xclo_*`, `xjtbl_*`, `xsym_*`, `xq_*`, `xbig_*`, `xbx_*`,
-;; `xpc_*`, ...) would share the one assembler label table with a definition outside the dump.
-(def- xav-amir-text-lbl-ok-p (lbl) -> bool
+;; True when a dump may define the string label `lbl` in .text: function entries (`xfn_*`, `xfn:*`, bare or behind an
+;; XAO object prefix, xav-amir-user-ns-p) are admitted only as a function's first label (`entry-p`); later labels must
+;; be jump-table arm/default labels (`xjta_*`, `xjtd_*`), local `.L*` labels outside the runtime's dot namespaces
+;; (xav-amir-rt-reserved-lbl-p) without `#`, or numeric block labels. Disallowing mid-function `xfn_*` / `xfn:*`
+;; definitions prevents another unit from entering mid-body via `lea-rip` + `jmp-r` past entry guards.
+(def- xav-amir-text-lbl-ok-p (lbl (entry-p bool)) -> bool
   (and (stringp lbl)
-       (or (xav-str-starts-with-p lbl "xfn_") (xav-str-starts-with-p lbl "xfn:") (xav-str-starts-with-p lbl "xjta_")
+       (or (and entry-p (or (xav-amir-user-ns-p lbl "xfn_") (xav-amir-user-ns-p lbl "xfn:")))
+           (xav-str-starts-with-p lbl "xjta_")
            (xav-str-starts-with-p lbl "xjtd_")
            (and (xav-str-starts-with-p lbl ".L") (not (xav-str-contains-p lbl "#"))))))
 
@@ -190,7 +190,8 @@
 
 ;; True when lea-rip (op 15) may materialize label `lbl`, the classes AIR MIR takes the address of: a label of the
 ;; current function (local-lbls: a catch handler, jump-table arm or the own entry), a function entry of the dump or, by
-;; name, of another unit (`xfn_*` / `xfn:*`), a jump table (`xjtbl_*`), a static data object
+;; name, an externally callable entry of another unit (xav-env-ext-call-p: `xfn:*`, `<pfx>xfn:*`, non-lambda
+;; `<pfx>xfn_*`; never bare `xfn_*` or any `xfn_lam_*`), a jump table (`xjtbl_*`), a static data object
 ;; (xav-amir-static-obj-lbl-p) and the two dispatchers a ret-guarded `tailcall.rt` hands rt_tail_guard in r11
 ;; (rt_b_apply, rt_b_funcall). Never any other runtime routine or data word (`rt_sa_main_tc`, `rt_val_t`,
 ;; `rt_has_fsgsbase`, `rt_b_cons`, ...), a value slot or counter (`xsym_*`, `xq_*`, `xpc_*`), a runtime-reserved
@@ -204,7 +205,7 @@
     ((or (equal lbl "rt_b_apply") (equal lbl "rt_b_funcall")) t)
     ((xav-amir-static-obj-lbl-p lbl code-lbls) t)
     ((or (xav-str-starts-with-p lbl "rt_") (xav-str-starts-with-p lbl ".") (xav-amir-rt-reserved-lbl-p lbl)) nil)
-    (t (or (xav-amir-user-ns-p lbl "xfn_") (xav-amir-user-ns-p lbl "xfn:") (xav-amir-user-ns-p lbl "xjtbl_")))))
+    (t (or (xav-env-ext-call-p lbl) (xav-amir-user-ns-p lbl "xjtbl_")))))
 
 ;; True when string `s` is an element of the string list `xs`.
 (def- xav-amir-str-in-p ((s str) (xs list)) -> bool
@@ -419,7 +420,7 @@
        ((and (fx= alen 2) (xav-amir-rt-reserved-lbl-p (xav-i1 ins)))
         (cat fn-name "@" (str idx) ": forbidden label definition in a runtime-reserved namespace: " (str (xav-i1 ins))))
        ((and (fx= alen 2) (stringp (xav-i1 ins)) (not (string-eq-at (xav-i1 ins) 0 "rt_"))
-             (not (xav-amir-text-lbl-ok-p (xav-i1 ins))))
+             (not (xav-amir-text-lbl-ok-p (xav-i1 ins) (fx= idx 0))))
         (cat fn-name "@" (str idx) ": forbidden label definition outside the user code namespaces: " (str (xav-i1 ins))))
        (t (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries))))
     ((5 6)

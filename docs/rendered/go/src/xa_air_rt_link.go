@@ -730,6 +730,7 @@ func xaAirRtBcloTable() any {
 			[]any{"ffi_write_zigzag", 4, "rt_ffi_write_zigzag"},
 			[]any{"ffi_write_zigzag_from", 5, "rt_ffi_write_zigzag_from"},
 			[]any{"ffi_write_zigzag_array", 5, "rt_ffi_write_zigzag_array"},
+			[]any{"ffi_write_i64_dec", 4, "rt_ffi_write_i64_dec"},
 			[]any{"ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"},
 			[]any{"ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"},
 			[]any{"ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"},

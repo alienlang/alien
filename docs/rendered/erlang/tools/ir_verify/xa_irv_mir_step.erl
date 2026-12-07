@@ -2787,10 +2787,12 @@ xav_amir_jtbl_lrip_p(Lrip, R) ->
 
 %% Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 %% still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
-%% transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
-%% a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+%% transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a closure body
+%% is entered only through its own closure or a self transfer keeping its entry r10 (xav-amir-cfi-env-err), rt_alloc_clo
+%% allocates at least the captured slots its closure body reads (xav-amir-alloc-clo-err), and a decremented fuel store
 %% has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
-%% Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) the closure-environment check cannot fire.
+%% Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) neither closure check can fire: every transfer to
+%% rt_alloc_clo is a static CFI sink (xav-inst-needs-cfi-p).
 % local
 % -spec xav_amir_pre_step_err(list(), integer(), xai_amir_st(), xai_inst_vec(), list(), xai_str_int_map(), list(), string(), integer(), boolean()) -> string().
 xav_amir_pre_step_err(Ins, Op, St, Imap, Lrip, JspanMap, RtTbls, FnName, Idx, CfiP) ->
@@ -2817,16 +2819,22 @@ xav_amir_pre_step_err(Ins, Op, St, Imap, Lrip, JspanMap, RtTbls, FnName, Idx, Cf
                 (not (xav_cd_dead(al_at(St, 13)) =:= 0)) andalso
                 (not (xav_amir_tg_clob_err(St, Imap, RtTbls, FnName, Idx) =:= ""))) of
                 true -> xav_amir_tg_clob_err(St, Imap, RtTbls, FnName, Idx);
-                false -> case (al_truthy(CfiP) andalso
-                    ((Op =:= 5) orelse
-                        (Op =:= 6) orelse
-                        (Op =:= 7) orelse
-                        (Op =:= 8) orelse
-                        (Op =:= 9) orelse
-                        (Op =:= 59) orelse
-                        (Op =:= 60)) andalso
-                    (not (xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx) =:= ""))) of
-                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": " ++ xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx));
+                false -> case (al_truthy(CfiP) andalso (((Op >= 5) andalso (Op =< 9)) orelse (Op =:= 59) orelse (Op =:= 60))) of
+                    true -> Ce = xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx, FnName),
+                    case (not (Ce =:= "")) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": " ++ Ce);
+                        false -> case (not (case ((Op =:= 5) orelse (Op =:= 6)) of
+                            true -> xav_i2(Ins);
+                            false -> xav_i1(Ins)
+                        end =:= "rt_alloc_clo")) of
+                            true -> "";
+                            false -> Ae = xav_amir_alloc_clo_err(St, Imap, Idx, RtTbls),
+                            case (Ae =:= "") of
+                                true -> "";
+                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": " ++ Ae)
+                            end
+                        end
+                    end;
                     false -> case ((Op =:= 71) andalso
                         (xav_i1(Ins) =:= 328) andalso
                         al_truthy(xav_cfi_has_p(al_at(St, 15), 48, xav_i2(Ins))) andalso
@@ -3553,9 +3561,15 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                                         false -> xav_append_fast(Ce2, Cedges)
                                     end
                             end,
-                            {values, OkP, Is2, Wl2, ErrP} = case ((not ((Need band 4) =:= 0)) andalso (not al_truthy(xav_amir_entry_edges_ok_p(AllEdges)))) of
-                                true -> {values, nil, InStates, Rem, (FnName ++ "@" ++ al_str(al_wrap((E - 1))) ++ ": jump back to the entry of a function that reads r10 as its closure" ++ " environment with an r10 that is not a guarded closure (or is a static closure record)")};
-                                false -> xav_amir_prop_edges(AllEdges, InStates, Rem, FnName)
+                            {values, OkP, Is2, Wl2, ErrP} = begin
+                                Ee = case ((Need band 4) =:= 0) of
+                                    true -> "";
+                                    false -> xav_amir_entry_edges_err(AllEdges)
+                                end,
+                                case (Ee =:= "") of
+                                    true -> xav_amir_prop_edges(AllEdges, InStates, Rem, FnName);
+                                    false -> {values, nil, InStates, Rem, (FnName ++ "@" ++ al_str(al_wrap((E - 1))) ++ ": " ++ Ee)}
+                                end
                             end,
                             case (OkP =:= nil orelse OkP =:= []) of
                                 true -> {values, nil, ErrP};
@@ -3707,7 +3721,9 @@ xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP) ->
 %% or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
 %% once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
 %% (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
-%% runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
+%% runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
+%% with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
+%% (xav-cfe-en-p; only a reader's self transfers consult it).
 % -spec xav_amir_verify_fn(any(), xai_str_set(), list(), xai_str_set()) -> any().
 xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
     Flen = case (is_list(Fent) andalso Fent =/= []) of
@@ -3737,23 +3753,28 @@ xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
             end,
             CfiP = ((not al_null(al_nth(8, IdxRes))) orelse maps:is_key(FnName, xav_rt_tbl(RtTbls, 10, #{}))),
             RootV = al_map_get_or(xav_rt_tbl(RtTbls, 11, #{}), FnName, nil),
+            ReaderP = xav_amir_env_reader_p(FnName, RtTbls),
             Need = ((case al_truthy(al_nth(6, IdxRes)) of
     true -> 1;
     false -> 0
 end bor case al_truthy(CfiP) of
     true -> 2;
     false -> 0
-end) bor case al_truthy(xav_amir_env_reader_p(FnName, RtTbls)) of
+end) bor case al_truthy(ReaderP) of
     true -> 4;
     false -> 0
 end),
             In0 = al_put(#{}, 0, case al_truthy(CfiP) of
     true ->
-        xav_amir_st_cfi(
+        xav_amir_st_cfie(
             xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, Cd0),
             2049,
             1024,
-            nil
+            nil,
+            case al_truthy(ReaderP) of
+                true -> 4294967296;
+                false -> 0
+            end
         );
     false -> xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, Cd0)
 end),
@@ -3826,7 +3847,13 @@ end),
                 true -> {values, Vok, Vmsg, Vn};
                 false -> case is_list(RootV) of
                     true -> {values, nil, (FnName ++ RootV), Vn};
-                    false -> {values, nil, (FnName ++ ": root entrypoint reads r10 as its closure environment on entry, but no verified" ++ " caller in this dump passes it one (no function that does not read r10 itself reaches it" ++ " through direct transfers or entry addresses)"), Vn}
+                    false -> case al_truthy(xav_env_ext_entry_p(FnName)) of
+                        true -> {values, nil, (FnName ++ ": externally callable entry reads r10 as its closure environment on entry;" ++ " another unit can enter it without a verified environment"), Vn};
+                        false -> case (RootV =:= 'wp-top') of
+                            true -> {values, nil, (FnName ++ ": top-level function reads r10 as its closure environment on entry;" ++ " the host enters it through its static closure record"), Vn};
+                            false -> {values, nil, (FnName ++ ": root entrypoint reads r10 as its closure environment on entry, but no verified" ++ " caller in this dump passes it one (no function that does not read r10 itself reaches it" ++ " through direct transfers or entry addresses)"), Vn}
+                        end
+                    end
                 end
             end
     end.
@@ -4101,8 +4128,8 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                         true -> {values, nil, ("[" ++ al_str(Mode) ++ " MIR] malformed mir-fns list (dotted tail)"), al_wrap((NfH + NfL)), 0, 0};
                                         false -> FnEntries = xav_amir_collect_entries(MirFns, #{}),
                                         StrictP = xav_rt_strict_unpriv_p(RtTbls),
-                                        {values, BErr, FnAmasks, FnMvmin, Icache, EnvCallers, EnvRoots} = case ((MirFns =:= nil orelse MirFns =:= []) orelse (not (DupErr =:= nil orelse DupErr =:= []))) of
-                                            true -> {values, nil, #{}, #{}, #{}, #{}, #{}};
+                                        {values, BErr, FnAmasks, FnMvmin, Icache, EnvCallers, EnvRoots, EnvExt} = case ((MirFns =:= nil orelse MirFns =:= []) orelse (not (DupErr =:= nil orelse DupErr =:= []))) of
+                                            true -> {values, nil, #{}, #{}, #{}, #{}, #{}, #{}};
                                             false -> xav_amir_compute_interproc(MirFns, Llmaps, [FnEntries, CodeLbls, StrictP])
                                         end,
                                         MirNhr = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
@@ -4132,7 +4159,8 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                                             FnMvmin,
                                                             Icache,
                                                             EnvCallers,
-                                                            EnvRoots
+                                                            EnvRoots,
+                                                            EnvExt
                                                         ],
                                                         CodeLbls,
                                                         0,

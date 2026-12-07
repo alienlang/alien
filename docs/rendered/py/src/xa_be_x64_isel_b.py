@@ -193,13 +193,9 @@ def xa_be_x64_emit_clz_clean(dst_xloc, op_a, loc_map, vmap, fr, data_map, st):
         __th_9 = xa_be_x64_emit([0, ldn], __th_8)
         return xa_be_x64_store_gpr(dst_xloc, r_d, __th_9)
 
-# Load an operand into an XMM register, narrowing f64 immediates to f32 via cvtsd2ss when ety is "f32".
+# Load an operand into an XMM register, pooling `imm-f` constants and narrowing to f32 via cvtsd2ss when ety is "f32".
 def xa_be_x64_load_op_xmm_typed(op, ety, xreg, loc_map, vmap, fr, data_map, st):
-    st1 = xa_be_x64_load_op_xmm(op, xreg, loc_map, vmap, fr, data_map, st)
-    if (al_equal(ety, "f32") and (not al_eq(xa_air_v_op_tag(op), sym("var")))):
-        return xa_be_x64_emit([117, xreg, xreg], st1)
-    else:
-        return st1
+    return xa_be_x64_load_op_xmm_pooled(op, ety, xreg, loc_map, vmap, fr, data_map, st)
 
 # Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
 # (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
@@ -1066,24 +1062,11 @@ def xa_be_x64_const_bcast_rep64(ety, imm):
     else:
         return None
 
-# Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+# Emit a deduplicated 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
 # avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
 # local
 def xa_be_x64_emit_const_v16_load(rep64, tx, st):
-    lp = xa_be_x64_new_data_lbl("xbx_vb16_", st)
-    lbl = head(lp)
-    st1 = tail(lp)
-    cm1 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (lambda __th_4: xa_cmod_emit_data([46, rep64], __th_4))(xa_cmod_emit_data([46, rep64], __th_3))
-                    )(xa_cmod_emit_data([0, lbl], __th_2))
-            )(xa_cmod_emit_data([50], __th_1))
-    )(nth(2, st1))
-    return xa_be_x64_emit([180, tx, lbl], [nth(0, st1), nth(1, st1), cm1])
+    return xa_be_x64_emit_pool_v16_load(rep64, rep64, "xbx_vb16_", tx, st)
 
 # Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 def xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st):
@@ -3335,11 +3318,11 @@ def xa_be_x64_lower_inst_op_lb(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
         src_op = (nth(1, args) if al_truthy(has_ty) else head(args))
         dty = str(d0_ty)
         if (al_equal(dty, "f64") and
-            al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) and
-            al_equal(xa_air_v_op_arg1(src_op), 0) and
-            (xa_be_x64_op_xmm_id(d0_xloc) >= 0)):
-            dx = xa_be_x64_op_xmm_id(d0_xloc)
-            return xa_be_x64_emit([168, dx, dx], st)
+            (xa_be_x64_op_xmm_id(d0_xloc) >= 0) and
+            (al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) or al_eq(xa_air_v_op_tag(src_op), sym("imm-f")))):
+            a1 = xa_air_v_op_arg1(src_op)
+            bits = (xa_be_a64_imm_f_bits(a1) if al_eq(xa_air_v_op_tag(src_op), sym("imm-f")) else a1)
+            return xa_be_x64_emit_f64_bits_xmm(bits, xa_be_x64_op_xmm_id(d0_xloc), st)
         elif (al_equal(dty, "f32") and al_eq(xa_air_v_op_tag(src_op), sym("imm-f"))):
             dx = xa_be_x64_op_xmm_id(d0_xloc)
             tx = (dx if (dx >= 0) else xa_be_x64_pick_xmm_temp(None))

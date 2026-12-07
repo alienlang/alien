@@ -4,7 +4,7 @@
   (import result :as res)
   (export mldsa-q montgomery-reduce reduce32 caddq freeze zeta ntt-at invntt-at
           product-at power2-round high-bits low-bits decompose decompose-ct make-hint use-hint
-          sign-mask eq-mask select-mask norm-mask z-norm-mask reject-mask pack unpack hint-pack hint-unpack
+          sign-mask eq-mask select-mask norm-accumulate norm-mask z-norm-mask reject-mask pack unpack hint-pack hint-unpack
           Parts parts-hi parts-lo)
 
   ;; Return the FIPS 204 prime modulus 2^23 - 2^13 + 1.
@@ -98,7 +98,7 @@
     (i64-vec-ntt v 1 o 1))
 
   ;; Write or accumulate count pointwise products (each scaled by 1/R), one coefficient at a time.
-  (def- product-loop ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b i64-vec) (bi i64) (count i64) (acc bool))
+  (def- product-loop ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b &i64-vec) (bi i64) (count i64) (acc bool))
                      -> !i64-vec
     (if (fx= count 0)
       v
@@ -112,7 +112,7 @@
 
   ;; Write or accumulate count pointwise products (each scaled by 1/R). A whole aligned polynomial runs in the
   ;; `i64-vec-pqmul` runtime builtin (spec mode 0 or 1), bit-identical to the coefficient loop.
-  (def product-at ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b i64-vec) (bi i64) (count i64) (acc bool))
+  (def product-at ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b &i64-vec) (bi i64) (count i64) (acc bool))
                   -> !i64-vec
     (let ((po (poly-index o))
           (pa (poly-index ai))
@@ -161,7 +161,7 @@
     (make-parts (high-bits r gamma2) (low-bits r gamma2)))
 
   ;; Allocation-free FIPS 204 Decompose: (values r1 r0) in registers with one shared quotient, equal to
-  ;; (high-bits r gamma2) and (low-bits r gamma2); the signing loop extracts w1 and r0 through it.
+  ;; (high-bits r gamma2) and (low-bits r gamma2); signing uses both parts of w - c*s2.
   (def decompose-ct ((r i64) (gamma2 i64)) -> (values i64 i64)
     (let* ((h (raw-high r gamma2))
            (w (eq-mask h (high-modulus gamma2))))
@@ -183,6 +183,9 @@
     (let* ((s (sign-mask x))
            (ax (fx- (fxxor x s) s)))
       (fxor m (sign-mask (fx- (fx- b 1) ax)))))
+
+  ;; Reuse the proof-extracted norm step in signing loops that already visit each coefficient.
+  (def norm-accumulate ((m i64) (x i64) (b i64)) -> i64 (norm-step m x b))
 
   ;; Accumulate all norm violations without branching on coefficient values.
   (def- norm-loop ((v i64-vec) (i i64) (end i64) (b i64) (m i64)) -> i64
@@ -214,16 +217,18 @@
                       (weight h 0 kn 0) omega)))
 
   ;; Pack coefficients with offset representation (top - x) or direct representation via public mul=1, top=0.
-  (def- emit-bits ((v i64-vec) (i i64) (end i64) (d i64) (mul i64) (top i64) (a i64) (n i64) (s !strbuf))
+  (def- emit-bits ((v &i64-vec) (i i64) (end i64) (d i64) (mul i64) (top i64) (a i64) (n i64) (s !strbuf))
                   -> !strbuf
     (cond
-      ((fx>= n 8) (emit-bits v i end d mul top (fxshr a 8) (fx- n 8) (strbuf-push-byte! s (fxand a 255))))
+      ((fx>= n 32) (emit-bits v i end d mul top (fxshr a 32) (fx- n 32) (strbuf-push-u32! s a)))
+      ((and (fx>= n 8) (or (fx= i end) (fx> d 29)))
+       (emit-bits v i end d mul top (fxshr a 8) (fx- n 8) (strbuf-push-byte! s (fxand a 255))))
       ((fx= i end) s)
       (t (let ((x (fx+ top (fx* mul (i64-vec-ref v i)))))
            (emit-bits v (fx+ i 1) end d mul top (fxor a (fxshl x n)) (fx+ n d) s)))))
 
   ;; Unified FIPS packer for t1/t0/eta/z/w1 (count*d must be a multiple of eight).
-  (def pack ((v i64-vec) (count i64) (d i64) (mul i64) (top i64)) -> str
+  (def pack ((v &i64-vec) (count i64) (d i64) (mul i64) (top i64)) -> str
     (strbuf-to-str (emit-bits v 0 count d mul top 0 0 (strbuf-new (fxshr (fx* count d) 3)))))
 
   ;; Refill the bit reservoir or decode one coefficient into an affine vector.
@@ -231,6 +236,8 @@
                    (a i64) (n i64)) -> !i64-vec
     (cond
       ((fx= i end) v)
+      ((fx>= (fx- d n) 16)
+       (read-bits s (fx+ pos 2) v i end d mask mul top (fxor a (fxshl (bytes-u16-at s pos) n)) (fx+ n 16)))
       ((fx< n d) (read-bits s (fx+ pos 1) v i end d mask mul top (fxor a (fxshl (byte s pos) n)) (fx+ n 8)))
       (t (let ((x (fx+ top (fx* mul (fxand a mask)))))
            (read-bits s pos (put v i x) (fx+ i 1) end d mask mul top (fxshr a d) (fx- n d))))))
