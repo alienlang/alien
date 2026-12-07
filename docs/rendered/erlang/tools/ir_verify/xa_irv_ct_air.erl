@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 210 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 214 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/3, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_word/4, xct_rg_write_loop/5, xct_rg_join_loop/5, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_load/3, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_rt_read/5, xct_rt_write/6, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_keccak/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/3, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/4, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_noret_check/3, xct_check_air/5]).
+-export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/3, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_word/4, xct_rg_write_loop/5, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_load/3, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_rt_read/5, xct_rt_write/6, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_keccak/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/4, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_noret_check/3, xct_check_air/5]).
 -export_type([xct_amap/0]).
 
 %% Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -982,7 +982,8 @@ xct_base_ids(Base) ->
         false -> maps:keys(xct_rs(Base))
     end.
 
-%% Read through base: returns (values s fx). Unattributed regions read as secret.
+%% Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
+%% bump object ("hp@...") also reads the shared "hp" region, which absorbs stores made through the heap pointer.
 % -spec xct_rg_read_loop(xai_cfg_map(), xai_str_list(), any(), any(), any()) -> any().
 xct_rg_read_loop(C, Ids, Objrel, S, Fx) ->
     case (Ids =:= nil orelse Ids =:= []) of
@@ -990,10 +991,14 @@ xct_rg_read_loop(C, Ids, Objrel, S, Fx) ->
         false ->
             R = xct_rg_get(C, al_car(Ids)),
             K = xct_cls(al_at(R, 3), Objrel),
+            Ids_1 = case al_truthy(xav_str_starts_with_p(al_car(Ids), "hp@")) of
+                true -> [al_car(Ids) | al_cons("hp", al_cdr(Ids))];
+                false -> Ids
+            end,
             case (K =:= 0) of
                 true -> xct_rg_read_loop(
                     C,
-                    al_cdr(Ids),
+                    al_cdr(Ids_1),
                     Objrel,
                     case S of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_at(R, 0) end,
                     Fx
@@ -1001,14 +1006,14 @@ xct_rg_read_loop(C, Ids, Objrel, S, Fx) ->
                 false -> case (K =:= 1) of
                     true -> xct_rg_read_loop(
                         C,
-                        al_cdr(Ids),
+                        al_cdr(Ids_1),
                         Objrel,
                         case S of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> al_at(R, 1) end,
                         case al_truthy(Fx) of true -> al_at(R, 2); false -> nil end
                     );
                     false -> xct_rg_read_loop(
                         C,
-                        al_cdr(Ids),
+                        al_cdr(Ids_1),
                         Objrel,
                         case S of
                             AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
@@ -1056,7 +1061,8 @@ xct_rg_write_loop(C, Ids, Objrel, S, Fx) ->
     ).
 
 %% Region-wide weak join of a store into every region of ids (field slots untouched). A store into an inline-bump
-%% object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound.
+%% object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound;
+%% a store through the heap pointer itself ("hp") may reach any bump object, so it kills and joins into every one.
 % -spec xct_rg_join_loop(xai_cfg_map(), xai_str_list(), any(), any(), any()) -> xai_cfg_map().
 xct_rg_join_loop(C, Ids, Objrel, S, Fx) ->
     case (Ids =:= nil orelse Ids =:= []) of
@@ -1067,7 +1073,10 @@ xct_rg_join_loop(C, Ids, Objrel, S, Fx) ->
             K = xct_cls(al_at(R, 3), Objrel),
             C1 = case al_truthy(xav_str_starts_with_p(Id, "hp@")) of
                 true -> xct_rg_put(C, "hp", S, S, Fx, "obj");
-                false -> C
+                false -> case (Id =:= "hp") of
+                    true -> xct_hp_join_all(C, S, Fx);
+                    false -> C
+                end
             end,
             C2 = case (Id =:= "unk") of
                 true -> xct_rg_write_all(C1, maps:keys(maps:get("store", C1, nil)), S, Fx);
@@ -1081,6 +1090,18 @@ xct_rg_join_loop(C, Ids, Objrel, S, Fx) ->
             end,
             xct_rg_join_loop(C2, al_cdr(Ids), Objrel, S, Fx)
     end.
+
+%% Join a store through the heap pointer into every inline bump object region, dropping their field slots.
+% -spec xct_hp_join_all(xai_cfg_map(), any(), any()) -> xai_cfg_map().
+xct_hp_join_all(C, S, Fx) ->
+    xav_list_fold(
+        fun(Acc, Id) -> case al_truthy(xav_str_starts_with_p(Id, "hp@")) of
+                true -> xct_rg_put(xct_fld_kill(Acc, Id), Id, S, S, Fx, "obj");
+                false -> Acc
+            end end,
+        C,
+        maps:keys(maps:get("store", C, nil))
+    ).
 
 %% A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
 % -spec xct_rg_write_all(xai_cfg_map(), xai_str_list(), any(), any()) -> xai_cfg_map().
@@ -2263,13 +2284,50 @@ xct_parse_blocks_loop(Bs, Acc, Bm, Name, Params) ->
         true ->
             case (Acc =:= nil orelse Acc =:= []) of
                 true -> (Name ++ ": function has no blocks");
-                false -> al_vec([Name, Params, lists:reverse(Acc), Bm])
+                false -> case al_truthy(xct_ssa_err(lists:reverse(Acc))) of
+                    true -> (Name ++ ": " ++ xct_ssa_err(lists:reverse(Acc)));
+                    false -> al_vec([Name, Params, lists:reverse(Acc), Bm])
+                end
             end;
         false ->
             B = xct_parse_block(al_car(Bs)),
             case is_list(B) of
                 true -> (Name ++ ": " ++ B);
                 false -> xct_parse_blocks_loop(al_cdr(Bs), al_cons(B, Acc), al_put(Bm, al_at(B, 0), B), Name, Params)
+            end
+    end.
+
+%% SSA precondition of the persistent identity map: every block parameter and instruction destination is defined
+%% once, and no name contains "@" or ":" (reserved for synthesized "root@+k" identities and map key prefixes).
+%% Returns the first error string, or nil.
+% -spec xct_ssa_err(list()) -> any().
+xct_ssa_err(Blocks) ->
+    xct_ssa_names_err(
+        xav_list_fold(
+            fun(Acc, B) -> xav_list_fold(
+                    fun(L, Ins) -> (xct_cars(al_nth(0, Ins), nil) ++ L) end,
+                    (al_at(B, 1) ++ Acc),
+                    al_at(B, 2)
+                ) end,
+            nil,
+            Blocks
+        ),
+        #{}
+    ).
+
+%% First duplicate or reserved-character name of names (seen holds the names already defined), or nil.
+% -spec xct_ssa_names_err(list(), xct_amap()) -> any().
+xct_ssa_names_err(Names, Seen) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> nil;
+        false ->
+            Nm = al_str(al_car(Names)),
+            case maps:is_key(Nm, Seen) of
+                true -> ("duplicate SSA definition of '" ++ Nm ++ "' (CT check needs SSA)");
+                false -> case ((string_find(Nm, "@", 0) >= 0) orelse (string_find(Nm, ":", 0) >= 0)) of
+                    true -> ("value name '" ++ Nm ++ "' contains a reserved character (@ or :)");
+                    false -> xct_ssa_names_err(al_cdr(Names), al_put(Seen, Nm, true))
+                end
             end
     end.
 
@@ -2370,13 +2428,21 @@ xct_tag0_refine(C, N, V) ->
             end
     end.
 
-%% Identity of an operand within the current block: aliases recorded by xct-loc-alias, else its own name.
+%% Identity of an operand: its block-local alias (an "al:" cdefs entry valid only under this block's abstract state),
+%% else its SSA-wide alias recorded by xct-loc-alias, else its own name.
 % -spec xct_vn(xai_cfg_map(), any()) -> any().
 xct_vn(C, X) ->
     case (is_atom(X) andalso (not (X =:= nil orelse X =:= [])) andalso (not (X =:= true))) of
-        true -> al_map_get_or(maps:get("loc", C, nil), al_str(X), al_str(X));
+        true -> al_map_get_or(maps:get("cdefs", C, nil), ("al:" ++ al_str(X)), al_map_get_or(maps:get("loc", C, nil), al_str(X), al_str(X)));
         false -> nil
     end.
+
+%% True when operand x's identity is block-local (derived from the current abstract state, not from SSA structure).
+% -spec xct_vn_local_p(xai_cfg_map(), any()) -> boolean().
+xct_vn_local_p(C, X) ->
+    (is_atom(X) andalso
+        (not (X =:= nil orelse X =:= [])) andalso
+        maps:is_key(("al:" ++ al_str(X)), maps:get("cdefs", C, nil))).
 
 %% Join av into SSA value name, flagging a change.
 % -spec xct_def(xai_cfg_map(), string(), any()) -> xai_cfg_map().
@@ -2396,12 +2462,16 @@ xct_def_dsts(C, Dsts, Av) ->
         false -> xct_def_dsts(xct_def(C, al_car(al_car(Dsts)), Av), al_cdr(Dsts), Av)
     end.
 
-%% Record a block-local identity fact: name is the same dynamic value as vn.
-% -spec xct_loc_alias(xai_cfg_map(), string(), any()) -> xai_cfg_map().
-xct_loc_alias(C, Name, Vn) ->
+%% Record an identity fact name == vn: SSA-wide in "loc" (it persists across blocks and fixpoint passes, so it may
+%% only follow from SSA structure), or block-local in "cdefs" when local-p (it depends on the current abstract state).
+% -spec xct_loc_alias(xai_cfg_map(), string(), any(), boolean()) -> xai_cfg_map().
+xct_loc_alias(C, Name, Vn, LocalP) ->
     case (Vn =:= nil orelse Vn =:= []) of
         true -> C;
-        false -> al_put(C, "loc", al_put(maps:get("loc", C, nil), Name, Vn))
+        false -> case al_truthy(LocalP) of
+            true -> al_put(C, "cdefs", al_put(maps:get("cdefs", C, nil), ("al:" ++ Name), Vn));
+            false -> al_put(C, "loc", al_put(maps:get("loc", C, nil), Name, Vn))
+        end
     end.
 
 %% Location string for violation messages.
@@ -2667,7 +2737,8 @@ xct_store_taint(C, V) ->
             case (not al_null(xct_rs(V))) of true -> xct_reach_secret_p(C, V); false -> nil end
     end.
 
-%% Shift transfer: constant counts keep known bits and the shl/sar fixnum identity; secret variable counts are sinks.
+%% Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
+%% the operand is currently a fixnum, which a later pass may widen); secret variable counts are sinks.
 % -spec xct_eval_shift(xai_cfg_map(), string(), string(), list()) -> any().
 xct_eval_shift(C, Op, Dst, Args) ->
     A = xct_opnd(C, al_nth(0, Args)),
@@ -2686,7 +2757,7 @@ xct_eval_shift(C, Op, Dst, Args) ->
             );
             false -> case (Op =:= "l.shl") of
                 true -> C1 = case al_truthy(xct_fx(A)) of
-                    true -> al_put(C, "loc", al_put(maps:get("loc", C, nil), ("sh3:" ++ Dst), xct_vn(C, al_nth(0, Args))));
+                    true -> al_put(C, "cdefs", al_put(maps:get("cdefs", C, nil), ("sh3:" ++ Dst), xct_vn(C, al_nth(0, Args))));
                     false -> C
                 end,
                 xct_def(
@@ -2699,12 +2770,12 @@ xct_eval_shift(C, Op, Dst, Args) ->
                 );
                 false -> Src = xct_vn(C, al_nth(0, Args)),
                 Orig = case ((Op =:= "l.sar") andalso (K =:= 3) andalso (not (Src =:= nil orelse Src =:= []))) of
-                    true -> maps:get(("sh3:" ++ Src), maps:get("loc", C, nil), nil);
+                    true -> maps:get(("sh3:" ++ Src), maps:get("cdefs", C, nil), nil);
                     false -> nil
                 end,
                 C1_1 = case (Orig =:= nil orelse Orig =:= []) of
                     true -> C;
-                    false -> xct_loc_alias(C, Dst, Orig)
+                    false -> xct_loc_alias(C, Dst, Orig, true)
                 end,
                 xct_def(C1_1, Dst, xct_shr_k(A, K, (Op =:= "l.sar")))
             end
@@ -2765,14 +2836,15 @@ end))
                 case (O =:= nil orelse O =:= []) of
                     true -> Vn;
                     false -> al_car(O)
-                end
+                end,
+                xct_vn_local_p(C, X)
             );
             false -> Root = case (O =:= nil orelse O =:= []) of
                 true -> Vn;
                 false -> al_car(O)
             end,
             Nv = (Root ++ "@+" ++ al_str(K2)),
-            C1 = xct_loc_alias(C, Dst, Nv),
+            C1 = xct_loc_alias(C, Dst, Nv, xct_vn_local_p(C, X)),
             al_put(C1, "loc", al_put(maps:get("loc", C1, nil), ("o:" ++ Nv), al_cons(Root, K2)))
         end
     end.
@@ -2915,7 +2987,7 @@ xct_eval_unop(C, Op, Dst, Args) ->
             (Op =:= "h.refine") orelse
             (Op =:= "l.addr") orelse
             (Op =:= "l.bitcast")) of
-            true -> xct_def(xct_loc_alias(C, Dst, xct_vn(C, al_car(Args))), Dst, A);
+            true -> xct_def(xct_loc_alias(C, Dst, xct_vn(C, al_car(Args)), xct_vn_local_p(C, al_car(Args))), Dst, A);
             false -> case (Op =:= "l.tag") of
                 true -> Tg = (case al_null(xct_imm(al_nth(1, Args))) of
     true -> 0;
