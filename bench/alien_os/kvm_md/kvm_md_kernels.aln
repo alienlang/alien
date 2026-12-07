@@ -1,9 +1,8 @@
 ;;; AlienOS multi-domain KVM microkernel: Typed Alien-S S1 + S2 Ring-0 handlers.
 ;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln, bench/alien_os/kvm/kvm_os_inline.aln
 ;;; and bench/alien_os/kvm/kvm_os_kernels.aln by bench/alien_os/run_kvm_md_bench.aln.
-;;; The handlers reuse the S1 Layer-0 leaves (phys_alloc_frame, phys_free_frame, pte_encode, pte_phys,
-;;; ipc_ring_push, ipc_ring_pop) and the CapSlot layout with its cap_revoke_slot rule, and add the
-;;; cross-address-space IPC, demand paging, domain respawn, virtio-mmio driver and SMP IPI protocols.
+;;; The handlers share the S1 CapSlot layout and implement cross-address-space IPC, demand paging,
+;;; domain respawn, the virtio-mmio driver and SMP IPI protocols.
 ;;; Layout constants mirror kvm_md/kvm_md.h: frame pool 0x2000000, demand window 0x40100000..0x40140000,
 ;;; user PTE flags P|W|U|A|D|OWN = 0x267.
 
@@ -77,9 +76,9 @@
           (set! off (+ off 8)))
         (return -1)))
 
-    ;; Returns frame `fid` to the fixed bitmap; 0, or -1 for a frame outside the pool.
+    ;; Returns a dynamic frame to the fixed bitmap; static frames are never reclaimed.
     (def kmd_free ((bm (slice u8 mut)) (fid i64)) -> i64
-      (if (or (!= (len bm) 1024) (u>= fid 8192)) (return -1))
+      (if (or (!= (len bm) 1024) (u>= (- fid 8) 8184)) (return -1))
       (let ((off i64 (bit-and (shr fid 3) 1016)))
         (put-u64! bm off (bit-and (load-u64 bm off) (bit-not (shl 1 fid))))
         (return 0)))
@@ -105,27 +104,35 @@
              (pte i64 (load-u64 pt off)))
         (if (!= (bit-and pte 513) 513) (return -2))
         (let ((fid i64 (shr (- (bit-and pte 4503599627366400) 33554432) 12)))
-          (if (or (!= (len bm) 1024) (u>= fid 8192)) (return -3))
+          (if (or (!= (len bm) 1024) (u>= (- fid 8) 8184)) (return -3))
           (put-u64! pt off 0)
           (return (call-leaf kmd_free bm fid)))))
 
-    ;; Reclaim every owned page and clear all 512 entries of the quiescent domain's user PT. An owned
-    ;; entry's frame number is its PTE bits 12..51 minus the pool's first frame.
+    ;; Reclaim owned pages and clear every nonzero PTE in the quiescent user PT. Group four inspected
+    ;; PTEs to skip empty regions. The pool starts on an 8192-page boundary, so the bitmap uses the low 13 bits.
     (def kmd_dom_teardown ((bm (slice u8 mut)) (dom (slice u8 mut))) -> i64
       (if (or (< (len dom) 4096) (!= (len bm) 1024)) (return -2))
-      (let ((i i64 0) (bad i64 0))
-        (while (<= i 4088)
-          (let ((pte i64 (load-u64 dom i)))
-            (if (!= pte 0)
-              (progn
-                (put-u64! dom i 0)
-                (if (= (bit-and pte 513) 513)
-                  (let ((fid i64 (- (shr (shl pte 12) 24) 8192)))
-                    (if (u>= fid 8192)
-                      (set! bad -2)
-                      (let ((off i64 (bit-and (shr fid 3) 1016)))
-                        (put-u64! bm off (bit-and (load-u64 bm off) (bit-not (shl 1 fid)))))))))))
-          (set! i (+ i 8)))
+      (let ((g i64 0) (bad i64 0))
+        (while (<= g 4064)
+          (while (and (<= g 4064)
+                      (= (bit-or (bit-or (load-u64 dom g) (load-u64 dom (+ g 8)))
+                                 (bit-or (load-u64 dom (+ g 16)) (load-u64 dom (+ g 24)))) 0))
+            (set! g (+ g 32)))
+          (if (<= g 4064)
+            (let ((i i64 g) (end i64 (+ g 32)))
+              (while (< i end)
+                (let ((pte i64 (load-u64 dom i)))
+                  (if (!= pte 0)
+                    (progn
+                      (put-u64! dom i 0)
+                      (if (= (bit-and pte 513) 513)
+                        (let ((pg i64 (shr (shl pte 12) 24)))
+                          (if (u>= (- pg 8200) 8184)
+                            (set! bad -2)
+                            (let ((off i64 (bit-and (shr pg 3) 1016)))
+                              (put-u64! bm off (bit-and (load-u64 bm off) (bit-not (shl 1 pg)))))))))))
+                (set! i (+ i 8)))
+              (set! g end))))
         (return bad)))
 
     ;; Reserve all three replacement pages or restore the post-teardown bitmap on failure.
@@ -358,18 +365,213 @@
             (return 0))))
       (return -1))))
 
-;; Emits the multi-domain kernel image (S1 leaves + handlers) in build `mode` (see xa-os-kvm-mode-p) and
-;; the routine offsets file the VMM binds descriptors with; "opt" modes also apply the Layer-0 image's
-;; tail-return inlining and jcc..ret spacing (xa-os-kvm-opt-ret-all).
-(def xa-os-kmd-emit (out offsets mode) !fs-rw
-  (let* ((src (append (xa-os-s-kernel-mod-src) (xa-os-kmd-handlers)))
+;; Remove a previous output or MIR dump before emitting so a failed build never leaves stale files.
+(def xa-os-kmd-clear-file ((path str)) -> nil (!fs-ro !fs-rw)
+  (if (sys-lstat path)
+    (progn
+      (sys-unlink path)
+      (if (sys-lstat path) (error (cat "cannot remove stale file: " path)))))
+  nil)
+
+;; Fail unless the bounded strict verifier checks every routine in the freshly emitted target dump.
+(def xa-os-kmd-verify-dump ((path str) (count i64)) -> nil !exec
+  (let* ((r (sys-exec (list "timeout" "-k" "2" "120" "./build/alien-ir-verify" "--air-file" path "--strict-unpriv") ""))
+         (marker (cat " air-file=" path " air_fns=0 mir_fns=" (str count) " mir_insts=")))
+    (if (or (not (= (at r 0) 0)) (not (= (string-find (at r 1) "IR-VERIFY PASS (" 0) 0))
+          (< (string-find (at r 1) marker 0) 0))
+      (error (cat "K3 strict MIR failed: " path "\n" (at r 1) (at r 2)))))
+  nil)
+
+;; Collect one compact callee-save prologue as (register . rbp offset) pairs and its unmodified suffix.
+(def xa-os-kmd-raw-saves (ir off saves)
+  (cond
+    ((and (pairp ir) (= (caar ir) 18))
+     (let ((r (nth 1 (car ir))))
+       (if (and (or (= r 3) (and (>= r 12) (<= r 15))) (not (assoc r saves)))
+         (xa-os-kmd-raw-saves (cdr ir) (- off 8) (cons (cons r off) saves))
+         nil)))
+    ((null saves) nil)
+    (t (cons saves ir))))
+
+;; Match an exact LIFO pop sequence; the only supported exit from the compact frame is RET.
+(def xa-os-kmd-raw-pops (ir saves)
+  (cond
+    ((null ir) nil)
+    ((null saves) (if (equal (car ir) '(21)) ir nil))
+    ((equal (car ir) (list 19 (caar saves))) (xa-os-kmd-raw-pops (cdr ir) (cdr saves)))
+    (t nil)))
+
+;; Admit only supported, stack-independent instructions and relaxable branches.
+(def xa-os-kmd-raw-op-p (ins)
+  (let ((op (car ins)))
+    (cond
+      ((or (= op 6) (= op 8)) nil)
+      ((or (= op 21) (= op 75) (= op 186)) t)
+      ;; Variable shifts read CL and write the explicit destination.
+      ((or (= op 57) (= op 58) (= op 67)) (not (or (= (nth 1 ins) 4) (= (nth 1 ins) 5))))
+      (t (let ((mask (xa-be-x64-ccw-ins-gpr-mask ins)))
+           (and (>= mask 0) (= (fxand mask 48) 0)))))))
+
+;; Replace matched epilogues and keep a bounds trap's optional alignment pad with its call.
+(def xa-os-kmd-raw-body (ir saves epi acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((= (caar ir) 19)
+     (let ((rest (xa-os-kmd-raw-pops ir saves)))
+       (if (null rest) nil (xa-os-kmd-raw-body (cdr rest) saves epi (append epi acc)))))
+    ((and (equal (car ir) '(12 4 8)) (equal (cadr ir) '(9 "rt_prim_oob")) (equal (nth 2 ir) '(75)))
+     (xa-os-kmd-raw-body (cdr (cddr ir)) saves epi (cons '(75) (cons (cadr ir) (cons (car ir) acc)))))
+    ((and (equal (car ir) '(9 "rt_prim_oob")) (equal (cadr ir) '(75)))
+     (xa-os-kmd-raw-body (cddr ir) saves epi (cons '(75) (cons (car ir) acc))))
+    ((xa-os-kmd-raw-op-p (car ir)) (xa-os-kmd-raw-body (cdr ir) saves epi (cons (car ir) acc)))
+    (t nil)))
+
+;; Apply an emission pass in order without changing function or register order.
+(def xa-os-kmd-map (f xs acc)
+  (if (null xs) (reverse acc) (xa-os-kmd-map f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Use a canonical uncounted frame for compact leaves with saves that the strict verifier cannot model.
+;; Keep the same stack alignment, branches and register values; this pass feeds both MIR and the ELF.
+(def xa-os-kmd-raw-frame (ir prefix)
+  (cond
+    ((null ir) nil)
+    ((= (caar ir) 18)
+     (let ((rec (xa-os-kmd-raw-saves ir -16 nil)))
+       (if (null rec) nil
+         (let* ((saves (car rec))
+                (named (xa-os-kmd-map (lambda (p) (cons (cat "r" (str (car p))) (cdr p))) saves nil))
+                (slots (xa-os-kmd-map (lambda (p) '(20 0)) saves nil))
+                (epi (append '((21) (19 5) (1 4 5))
+                       (xa-os-kmd-map (lambda (p) (list 2 (car p) 5 (cdr p))) saves nil)))
+                (body (xa-os-kmd-raw-body (cdr rec) saves epi nil)))
+           (if (null body) nil
+             (append (reverse prefix)
+                     (list '(18 5) '(1 5 4) (list 20 (xa-be-x64-nhr-hdr-tag named))) slots
+                     (xa-os-kmd-map (lambda (p) (list 3 5 (cdr p) (car p))) (reverse saves) nil) body))))))
+    ;; Do not shift an existing frame or other prior stack use.
+    ((xa-os-kmd-raw-op-p (car ir)) (xa-os-kmd-raw-frame (cdr ir) (cons (car ir) prefix)))
+    (t nil)))
+
+;; Leave nonmatching functions unchanged: the strict verifier still checks their complete MIR.
+(def xa-os-kmd-frame-fn (ir)
+  (or (xa-os-kmd-raw-frame ir nil) ir))
+
+;; Keep the existing raw peepholes before imposing the verifier's frame convention.
+(def xa-os-kmd-opt-fn (ir)
+  (xa-os-kmd-frame-fn (xa-os-kvm-opt-ret-fn ir)))
+
+;; Strip leading non-executed align32 directives before a routine's entry label.
+(def xa-os-kmd-strip-align (ir)
+  (if (and (pairp ir) (equal (car ir) '(191))) (xa-os-kmd-strip-align (cdr ir)) ir))
+
+;; True when one MIR instruction matches its ELF counterpart up to xfn_ prefixing of module-local labels.
+(def xa-os-kmd-relabel-inst-p (elf-ins mir-ins fset)
+  (cond
+    ((equal elf-ins mir-ins) t)
+    ((or (not (pairp elf-ins)) (not (pairp mir-ins)) (not (equal (car elf-ins) (car mir-ins)))) nil)
+    (t (let ((op (car elf-ins)))
+         (cond
+           ((and (or (= op 0) (= op 7) (= op 9)) (stringp (nth 1 elf-ins)) (has fset (nth 1 elf-ins)))
+            (equal mir-ins (list op (cat "xfn_" (nth 1 elf-ins)))))
+           ((and (or (= op 5) (= op 6)) (stringp (nth 2 elf-ins)) (has fset (nth 2 elf-ins)))
+            (equal mir-ins (list op (nth 1 elf-ins) (cat "xfn_" (nth 2 elf-ins)))))
+           (t nil))))))
+
+;; Assert every verified MIR instruction matches the ELF stream 1-to-1 except for xfn_ label relabeling.
+(def xa-os-kmd-check-relabel (elf-ir mir-ir fset)
+  (cond
+    ((and (null elf-ir) (null mir-ir)) t)
+    ((or (null elf-ir) (null mir-ir)) (error "K3 MIR and ELF instruction counts differ"))
+    ((not (xa-os-kmd-relabel-inst-p (car elf-ir) (car mir-ir) fset))
+     (error (cat "K3 MIR and ELF instruction mismatch: " (str (car elf-ir)) " vs " (str (car mir-ir)))))
+    (t (xa-os-kmd-check-relabel (cdr elf-ir) (cdr mir-ir) fset))))
+
+;; Serialize the emitted x86-64 instructions, verifying 1-to-1 identity with the ELF instruction stream.
+(def xa-os-kmd-dump-entry (fn ir meta ctx)
+  (let* ((body (xa-os-kmd-strip-align ir))
+         (flbl (xa-be-x64-fn-lbl (xa-air-fn-name fn) (at ctx 0)))
+         (fset (at ctx 6))
+         (insts (xa-os-s-xfn-ir body fset nil)))
+    (if (or (null body) (not (equal (car body) (list 0 flbl))))
+      (error (cat "K3 x86-64 routine missing expected entry label: " flbl)))
+    (if (or (xa-has-str-op-p body) (xa-has-str-op-p insts))
+      (error (cat "K3 x86-64 routine contains unnormalized opcodes: " flbl)))
+    (xa-os-kmd-check-relabel body insts fset)
+    (cat "(" (xa-ir-sexp-esc (cat "xfn_" flbl)) " " (str (nth 1 meta)) " " (str (nth 2 meta)) " t\n"
+         (xa-ir-sexp-list insts) " nil)\n")))
+
+;; Compile once, retaining both normalized machine instructions and their frame metadata for strict MIR.
+(def xa-os-kmd-compile-loop (fns ctx cm ipra irs dumps)
+  (if (null fns)
+    (cons (reverse irs) (xa-join-rev (cons "))\n" dumps)))
+    (let* ((fn (car fns))
+           (res (xa-be-x64-compile-fn-with-facts-ipra fn (at ctx 0) (at ctx 1) cm nil t (at ctx 2)
+                  (at ctx 3) (at ctx 4) (at ctx 5) (if (null ipra) nil (at ipra 1)))))
+      (if (xa-air-err-p res) (error (cdr res))
+        (let* ((payload (cdr res))
+               (raw (nth 0 payload))
+               (cm1 (nth 1 payload))
+               (ir (xa-norm-insts (xa-os-kmd-opt-fn (xa-be-x64-ipra-align ipra fn raw)))))
+          (if (not (equal (xa-cmod-xcmdata cm) (xa-cmod-xcmdata cm1)))
+            (error "K3 x86-64 image does not support generated data or jump tables"))
+          (if (not (equal ir (xa-x64-compact-tc-stores ir)))
+            (error "K3 x86-64 ELF assembly must not rewrite verified IR"))
+          (xa-os-kmd-compile-loop (cdr fns) ctx cm1 (xa-be-x64-ipra-record ipra fn raw)
+            (cons ir irs) (cons (xa-os-kmd-dump-entry fn ir (nth 2 payload) ctx) dumps)))))))
+
+;; Hoist module backend facts for the one x86-64 compile shared by the verifier and the assembler.
+(def xa-os-kmd-compile-x64 (m labels)
+  (let* ((fns (xa-air-mod-funcs m))
+         (target (xa-air-ra-target-x64))
+         (nhr (xa-be-x64-mk-nhr-ctx fns target))
+         (ctx (vec labels (xa-be-x64-build-data-map-loop (xa-air-mod-data m) (map)) target
+                (xa-be-x64-compute-sv-lbls fns labels) (xa-be-x64-compute-nogc-fns fns) nhr
+                (xa-os-s-fn-name-set fns (map)))))
+    (xa-os-kmd-compile-loop fns ctx (xa-cmod-new) (xa-be-x64-ipra-init fns nhr) nil
+      (list "(xa-air-mir-dump \"x64-alien-s\" nil nil\n(\n"))))
+
+;; Check the post-optimization AArch64 module with the AArch64 safepoint builder before dumping it.
+(def xa-os-kmd-opt-a64 (routines)
+  (let* ((m (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "aarch64") 64)))
+         (v (xa-air-verify-mod-opts m t)))
+    (if (null (car v)) (error (cat "K3 AArch64 AIR verify failed: " (str (cdr v)))))
+    (xa-os-s-verify-fns (xa-air-mod-funcs m) "aarch64")
+    m))
+
+;; Gate the executable on every routine from its own MIR and the corresponding AArch64 module.
+(def xa-os-kmd-check-mir (out routines labels dump) (!fs-ro !fs-rw !exec)
+  (let* ((x64 (cat out ".x64.mir"))
+         (a64 (cat out ".a64.mir"))
+         (n (xa-list-len routines)))
+    (xa-os-kmd-clear-file x64)
+    (xa-os-kmd-clear-file a64)
+    (if (not (sys-stat "./build/alien-ir-verify")) (error "build/alien-ir-verify not found"))
+    (write-file x64 dump)
+    (xa-os-s-dump-a64-mir (xa-os-kmd-opt-a64 routines) labels a64)
+    (xa-os-kmd-verify-dump x64 n)
+    (xa-os-kmd-verify-dump a64 n)))
+
+;; Import the shared CapSlot declaration, not the unrelated S1 self-test routines.
+(def xa-os-kmd-cap-layout (forms)
+  (cond
+    ((null forms) (error "K3 CapSlot layout not found"))
+    ((and (eq (caar forms) 'struct-layout) (eq (cadr (car forms)) 'CapSlot)) (car forms))
+    (t (xa-os-kmd-cap-layout (cdr forms)))))
+
+;; Emit the verified multi-domain kernel image and the offsets used to bind its handlers.
+(def xa-os-kmd-emit (out offsets mode) (!fs-ro !fs-rw !exec)
+  (if (not (equal mode "inline-opt-align")) (error "K3 requires the inline-opt-align runner mode"))
+  (xa-os-kmd-clear-file out)
+  (xa-os-kmd-clear-file offsets)
+  (xa-os-kmd-clear-file (cat out ".x64.mir"))
+  (xa-os-kmd-clear-file (cat out ".a64.mir"))
+  (let* ((src (cons (xa-os-kmd-cap-layout (xa-os-s-kernel-mod-src)) (xa-os-kmd-handlers)))
          (routines (xa-air-rt-s-expand-mod src))
          (m (xa-os-kvm-build-mod routines mode))
          (labels (xa-os-s-build-labels routines (map)))
-         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
-         (fn-irs0 (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
-         (fn-irs (if (xa-os-kvm-mode-p mode "opt") (xa-os-kvm-opt-ret-all fn-irs0 nil) fn-irs0))
-         (ir (xa-os-kvm-flatten fn-irs (xa-os-kvm-mode-p mode "align") nil))
+         (compiled (xa-os-kmd-compile-x64 m labels))
+         (_ (xa-os-kmd-check-mir out routines labels (cdr compiled)))
+         (ir (xa-os-kvm-flatten (car compiled) t nil))
          (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
          (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
          (core (xa-emit-elf-core (append entry ir trap) nil 0)))
