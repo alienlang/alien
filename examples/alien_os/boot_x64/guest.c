@@ -31,9 +31,9 @@ extern int64_t boot_blk_read8k(void *, size_t, void *, size_t, uintptr_t, uint64
 extern int64_t boot_blk_ack_isr(void *, size_t);
 extern uint64_t boot_blk_capacity(const void *, size_t);
 extern int alienfs_crc_selftest(void);
-extern void enter_probe(void), isr_ud(void), isr_gp(void), isr_pf(void), isr_df(void), isr_bad(void);
-extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_7(void),
-            isr_10(void), isr_11(void), isr_12(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void), isr_21(void);
+extern void enter_probe(void), isr_bad(void);
+extern void (*const boot_exception_vectors[32])(void);
+static const uint8_t exception_ist[32] = {[14] = 1, [8] = 2, [1] = 3, [2] = 4, [18] = 5};
 extern _Noreturn void kernel_stack_fault(uintptr_t sp);
 extern uint8_t probe_pf[], probe_gp[], probe_ud[], probe_end[], exception_stack_top[];
 extern uint8_t pf_ist_top[], df_ist_top[], db_ist_top[], nmi_ist_top[], mc_ist_top[], __image_end[];
@@ -227,13 +227,8 @@ static void init_traps(void) {
     tss_descriptor[0] = (sizeof(tss) - 1) | ((base & 0xffffffu) << 16)
                         | UINT64_C(0x890000000000) | ((base & 0xff000000u) << 32);
     tss_descriptor[1] = base >> 32;
-    for (unsigned i = 0; i < 256; ++i) set_gate(i, isr_bad, 0);
-    set_gate(0, isr_0, 0); set_gate(1, isr_1, 3); set_gate(2, isr_2, 4); set_gate(3, isr_3, 0);
-    set_gate(4, isr_4, 0); set_gate(5, isr_5, 0); set_gate(6, isr_ud, 0);
-    set_gate(7, isr_7, 0); set_gate(8, isr_df, 2); set_gate(10, isr_10, 0);
-    set_gate(11, isr_11, 0); set_gate(12, isr_12, 0); set_gate(13, isr_gp, 0);
-    set_gate(14, isr_pf, 1); set_gate(16, isr_16, 0); set_gate(17, isr_17, 0);
-    set_gate(18, isr_18, 5); set_gate(19, isr_19, 0); set_gate(21, isr_21, 0);
+    for (unsigned i = 0; i < 32; ++i) set_gate(i, boot_exception_vectors[i], exception_ist[i]);
+    for (unsigned i = 32; i < 256; ++i) set_gate(i, isr_bad, 0);
     __asm__ volatile("ltr %0; lidt %1" :: "r"(selector), "m"(idtr) : "memory");
 }
 
@@ -281,6 +276,18 @@ static _Noreturn void kernel_trap(uint64_t vector, uint64_t error, uintptr_t fau
 static int debug_at_syscall_entry(uint64_t vector, uint64_t cs, uintptr_t rip) {
     return vector == 1 && (uint16_t)cs == 0x18 && rip == (uintptr_t)os_syscall_entry;
 }
+/* Verify the full exception table, not only the entries with dedicated ISTs. */
+static int exception_gates_ok(void) {
+    for (unsigned i = 0; i < 32; ++i) {
+        const struct gate64 *g = &idt[i];
+        uintptr_t address = (uintptr_t)g->lo | ((uintptr_t)g->mid << 16) | ((uintptr_t)g->hi << 32);
+        if (address != (uintptr_t)boot_exception_vectors[i] || g->ist != exception_ist[i] ||
+            g->selector != 0x18 || g->type != 0x8e || g->reserved != 0u) return 0;
+        for (unsigned j = 0; j < i; ++j)
+            if (boot_exception_vectors[j] == boot_exception_vectors[i]) return 0;
+    }
+    return 1;
+}
 int os_debug_gate_ok(void) {
     static const unsigned vectors[] = {14, 8, 1, 2, 18};
     const uintptr_t tops[] = {(uintptr_t)pf_ist_top, (uintptr_t)df_ist_top, (uintptr_t)db_ist_top,
@@ -293,7 +300,7 @@ int os_debug_gate_ok(void) {
             (tops[i] & 15u) || tops[i] < prior + PAGE) return 0;
         prior = tops[i];
     }
-    return tr == 0x38 && tss.rsp[0] == (uintptr_t)exception_stack_top &&
+    return exception_gates_ok() && tr == 0x38 && tss.rsp[0] == (uintptr_t)exception_stack_top &&
            boot_pte_map(BUF_ARGS(user_pt), UINT64_C(1) << 52) == -1 &&
            boot_pte_map(BUF_ARGS(user_pt), 1) == -1 &&
            alienfs_crc_selftest() &&
@@ -301,10 +308,27 @@ int os_debug_gate_ok(void) {
            !debug_at_syscall_entry(14, 0x18, entry);
 }
 
+/* Only exceptions implemented by the process ABI can retire a user process. */
+static int user_fault_vector(uint64_t vector) {
+    switch (vector) {
+    case 0: case 1: case 3: case 4: case 5: case 6: case 7:
+    case 10: case 11: case 12: case 13: case 14: case 16: case 17: case 19: case 21:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* User traps use the TSS or a dedicated IST, never an untrusted or shell stack. */
-int kernel_fault(uint64_t vector, uint64_t error, uint64_t cs, uintptr_t fault_addr, uintptr_t rip) {
+int kernel_fault(uint64_t vector, uint64_t error, uint64_t cs, uintptr_t fault_addr, uintptr_t rip,
+                 uint64_t saved_rflags) {
+    if (!os_supervisor_flags_ok()) {
+        os_note_entry_flag_leak();
+        panic("trap entry flags");
+    }
+    if ((cs & 3) == 3) os_note_dirty_trap(saved_rflags);
     if (vector == 8) panic("double fault"); /* #DF leaves the saved CS:RIP undefined. */
-    if (vector == 2 || vector == 18) kernel_trap(vector, error, fault_addr);
+    if (!user_fault_vector(vector)) kernel_trap(vector, error, fault_addr);
     /* Neither branch uses GS. Only the exact pre-SWAPGS boundary is a user #DB. */
     if (debug_at_syscall_entry(vector, cs, rip)) return os_user_debug_entry_fault();
     if ((cs & 3) != 3) kernel_trap(vector, error, fault_addr);
@@ -707,6 +731,7 @@ static void check_boot_info(void) {
 _Noreturn void kernel_main(void) {
     char line[256];
     uart_init();
+    if (!os_bootstrap_flags_ok()) panic("bootstrap entry flags");
     check_boot_info();
     /* Reset persistent kernel control pages, but not idle frames or the DMA payload. */
     zero(&tss, sizeof(tss));

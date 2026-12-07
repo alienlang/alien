@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
 ;; Build the freestanding ELF, its Linux KVM launcher, and the static timing probe.
+;; Usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER]
 
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -14,9 +15,122 @@
     (if (= (at r 0) 0) t
       (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
 
-;; Remove a stale artifact if present before regeneration so reused work dirs cannot mask missing dumps.
-(def- rm-if-exists ((path str)) -> bool (!fs-ro !fs)
-  (if (sh/exists-p path) (= (sys-unlink path) 0) t))
+;; Enumerate every generated file so a reused directory never supplies an old artifact.
+(def- boot-outputs () -> (list str)
+  (list "emitter.aln" "emitter" "kernel-leaves.elf" "kernel-leaves.elf.map" "kernel-leaves.S"
+        "user-leaves.elf" "user-leaves.elf.map" "user-leaves.S"
+        "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
+        "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
+        "rogue-fault.o" "rogue-fault.elf" "guest.o" "user-domain.o" "alienfs.o" "boot_entry.o"
+        "user-entry.o" "user-images.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot" "boot_probe"))
+
+;; Unlink symlinks as well as regular files and attempt every cleanup even if one is blocked.
+;; sys-unlink returns t on success and nil on failure (rt_b_sys_unlink).
+(def- rm-stale ((work str) (names (list str)) (ok bool)) -> bool (!fs-ro !fs !io)
+  (if (null names) ok
+    (let* ((path (cat work "/" (car names)))
+           (removed (or (null (sys-lstat path)) (eq (sys-unlink path) t))))
+      (if (not removed) (print-err (cat "FAIL: cannot remove stale build output " path)))
+      (rm-stale work (cdr names) (and ok removed)))))
+
+;; Keep the wrapper's public ABI independent of the rest of the verified MIR functions.
+(def- expected-exports ((stem str)) -> (list str)
+  (if (equal stem "kernel")
+    (list "phys_alloc_frame" "phys_free_frame" "cap_check" "boot_mint" "boot_revoke" "boot_ipc"
+          "boot_pte_map" "boot_blk_init" "boot_blk_request" "boot_blk_read8k" "boot_blk_ack_isr" "boot_blk_capacity")
+    (list "user_word" "user_pattern" "user_key")))
+
+;; Read function names from actual dump entries, not from instruction or comment text.
+(def- mir-names ((entries any) (prefix str) (acc (list str))) -> (list str)
+  (cond
+    ((null entries) (s/sort-strings acc))
+    ((not (pairp entries)) nil)
+    (t
+     (let ((entry (car entries)))
+       (if (and (pairp entry) (stringp (car entry)) (s/starts-with (car entry) prefix))
+         (let ((name (sub (car entry) (len prefix) (len (car entry)))))
+           (if (or (equal name "") (member name acc)) nil
+             (mir-names (cdr entries) prefix (cons name acc))))
+         nil)))))
+
+;; Check a fixed header length without assuming arbitrary parsed input is a proper list.
+(def- list-size-p ((value any) (n i64)) -> bool
+  (if (= n 0) (null value) (and (pairp value) (list-size-p (cdr value) (- n 1)))))
+
+;; Require one correctly tagged MIR dump and reject duplicate or missing function names.
+(def- dump-names ((path str) (x64 bool)) -> (list str) !fs-ro
+  (if (not (sh/file-p path)) nil
+    (let* ((parsed (try-parse-lisp (read-file path)))
+           (forms (at parsed 1))
+           (form (if (pairp forms) (car forms) nil)))
+      (if (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
+               (eq (car form) (if x64 'xa-air-mir-dump 'xa-air-a64-mir-dump))
+               (list-size-p form 5))
+        (mir-names (nth 4 form) (if x64 "xfn_" "") nil)
+        nil))))
+
+;; Extract wrapper declarations without silently dropping duplicate exports or aliases.
+(def- wrapper-fields ((lines (list str)) (prefix str) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((ln (s/trim (car lines))))
+      (wrapper-fields (cdr lines) prefix
+        (if (s/starts-with ln prefix) (cons (s/trim (sub ln (len prefix) (len ln))) acc) acc)))))
+
+;; Reconstruct only the expected exports, each with one in-blob alias and a MIR function.
+(def- wrapper-aliases ((exports (list str)) (lines (list str)) (names (list str)) (size i64) (acc str)) -> (? str)
+  (if (null exports) acc
+    (let* ((name (car exports))
+           (prefix (cat ".set " name ", boot_leaves+"))
+           (fields (wrapper-fields lines prefix nil))
+           (off (if (= (length fields) 1) (s/parse-uint (car fields)) nil)))
+      (if (and off (< off size) (member name names))
+        (wrapper-aliases (cdr exports) lines names size (cat acc ".globl " name "\n" prefix (str off) "\n"))
+        nil))))
+
+;; Accept only the emitted assembler grammar, not extra directives that could change the ABI.
+(def- wrapper-valid-p ((wrapper str) (stem str) (file-size i64) (names (list str))) -> bool
+  (let* ((lines (s/split-lines wrapper))
+         (fields (wrapper-fields lines ".incbin " nil))
+         (parts (if (= (length fields) 1) (s/split-char (car fields) ",") nil))
+         (off (if (= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
+         (size (if (= (length parts) 3) (s/parse-uint (nth 2 parts)) nil))
+         (kernel (equal stem "kernel")))
+    (and off size (or (= off 176) (= off 192)) (> size 0) (<= off file-size) (<= size (- file-size off))
+         (let* ((aliases (wrapper-aliases (expected-exports stem) lines names size ""))
+                (vma (if kernel (cat ".globl __alien_leaves_vma\n.set __alien_leaves_vma, " (str (+ 4194304 off)) "\n") ""))
+                (section (if kernel ".alien.leaves" ".user.leaves")))
+           (and aliases (equal wrapper (cat vma ".section " section ",\"ax\",@progbits\nboot_leaves:\n"
+                     ".incbin \"" stem "-leaves.elf\"," (str off) "," (str size) "\n"
+                     ".section .note.GNU-stack,\"\",@progbits\n" aliases)))))))
+
+;; Verify the dump with the strict policy and require a complete, exact function-count field.
+(def- verify-dump ((verifier str) (path str) (count i64)) -> bool (!fs-ro !exec !io)
+  (let* ((res (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (out (at res 1)))
+    (if (and (= (at res 0) 0) (s/contains out "IR-VERIFY PASS")
+             (s/contains out (cat " mir_fns=" (str count) " mir_insts="))) t
+      (progn (print-err (cat "FAIL: MIR --strict-unpriv rejected " path "\n" out (at res 2))) nil))))
+
+;; Gate both architectures and the assembler ABI before any guest links against the leaves.
+(def- gate-module ((work str) (verifier str) (stem str) (count i64)) -> bool (!fs-ro !exec !io)
+  (let* ((base (cat work "/" stem "-leaves"))
+         (xp (cat base "-x64.mir")) (ap (cat base "-a64.mir"))
+         (xs (dump-names xp t)) (as (dump-names ap nil))
+         (wrapper (cat base ".S")) (elf (cat base ".elf")))
+    (cond
+      ((not (and (= (length xs) count) (equal xs as)))
+       (print-err (cat "FAIL: " stem " MIR function count or x64/AArch64 parity")) nil)
+      ((not (and (sh/file-p wrapper) (sh/file-p elf) (wrapper-valid-p (read-file wrapper) stem (sh/file-size elf) xs)))
+       (print-err (cat "FAIL: " stem " wrapper export parity or in-blob alias")) nil)
+      (t (and (verify-dump verifier xp count) (verify-dump verifier ap count))))))
+
+;; Missing verifier is a build failure, not an optional-tool skip.
+(def- mir-gate ((work str) (verifier str)) -> bool (!fs-ro !exec !io)
+  (cond
+    ((not (sh/exec-p verifier)) (print-err (cat "FAIL: MIR gate verifier not found: " verifier)) nil)
+    ((and (gate-module work verifier "kernel" 33) (gate-module work verifier "user" 3))
+     (print "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 export parity=ok") t)
+    (t nil)))
 
 ;; Constructs the emitter from checked-in compiler and S1 sources, not a duplicate kernel.
 (def- build-emitter ((work str)) -> bool (!fs-ro !fs !io !exec)
@@ -29,7 +143,6 @@
          (mux (cat work "/user-leaves-x64.mir"))
          (mua (cat work "/user-leaves-a64.mir"))
          (args (str (list elf asm mkx mka (cat work "/user-leaves.elf") (cat work "/user-leaves.S") mux mua)))
-         (_ (and (rm-if-exists mkx) (rm-if-exists mka) (rm-if-exists mux) (rm-if-exists mua)))
          (_ (write-file src
               (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
@@ -90,23 +203,32 @@
        (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
                            (cat (boot-src) "boot_probe.S") "-o" (cat work "/boot_probe")))))
 
-;; Prints a skip only for a missing build prerequisite; assembly or verification failures are errors.
-(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
-  (let* ((args (cdr (sys-argv)))
-         (cc (sh/which "cc"))
-         (as (sh/which "as"))
-         (ld (sh/which "ld")))
+;; Compile only after every stale output has been cleared, including on missing prerequisites.
+(def- build-clean ((work str) (verifier str)) -> i64 (!fs-ro !fs !io !exec)
+  (let ((cc (sh/which "cc")) (as (sh/which "as")) (ld (sh/which "ld")))
     (cond
-      ((or (null args) (not (null (cdr args))))
-       (print-err "usage: build_boot.aln WORKDIR") 2)
+      ((not (rm-stale work (boot-outputs) t)) 1)
       ((not (sh/exec-p "build/alien-compiler"))
        (print "[SKIP] boot build: build/alien-compiler not found") 77)
+      ((not (sh/exec-p verifier)) (print-err (cat "FAIL: MIR gate verifier not found: " verifier)) 1)
       ((not cc) (print "[SKIP] boot build: cc not found") 77)
       ((not as) (print "[SKIP] boot build: as not found") 77)
       ((not ld) (print "[SKIP] boot build: ld not found") 77)
+      ((and (build-emitter work) (mir-gate work verifier) (build-users work cc as ld)
+            (build-guest work cc as ld) (build-host work cc)) 0)
+      (t (rm-stale work (boot-outputs) t) 1))))
+
+;; Use absolute output paths when invoking the emitter or checking existing artifacts.
+(def- abs-work ((path str)) -> str !fs-ro
+  (if (s/starts-with path "/") path (cat (sys-getcwd) "/" path)))
+
+;; Check existing artifacts without rewriting them, or perform a clean, gated build.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((args (cdr (sys-argv))) (n (length args)) (verifier "build/alien-ir-verify"))
+    (cond
+      ((and (or (= n 2) (= n 3)) (equal (car args) "--check-mir"))
+       (if (mir-gate (abs-work (cadr args)) (if (= n 3) (nth 2 args) verifier)) 0 1))
+      ((or (not (= n 1)) (s/starts-with (car args) "--") (equal (car args) ""))
+       (print-err "usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER]") 2)
       ((not (sh/mkdir-p (car args))) (print-err "FAIL: cannot create work directory") 1)
-      (t
-       (let ((work (if (equal (sub (car args) 0 1) "/") (car args)
-                     (cat (sys-getcwd) "/" (car args)))))
-         (if (and (build-emitter work) (build-users work cc as ld) (build-guest work cc as ld)
-                  (build-host work cc)) 0 1))))))
+      (t (build-clean (abs-work (car args)) verifier)))))
