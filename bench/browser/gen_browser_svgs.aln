@@ -72,26 +72,26 @@
                  ((f64< raw 6.0) 6.0)
                  ((f64> raw 354.0) 354.0)
                  (t raw))))
-           (a1 (cons (cat "  <text x=\"16.0\" y=\"" ys "\" font-size=\"11\" font-weight=\"" lbl-wt
+           (a1 (cons (cat "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14\" font-weight=\"" lbl-wt
                           "\" fill=\"" lbl-col "\">" (xesc lbl) "</text>") acc))
-           (a2 (cons (cat "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"11\" font-weight=\"700\" fill=\""
+           (a2 (cons (cat "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14\" font-weight=\"700\" fill=\""
                           val-col "\">" (xesc (funcall fmt-fn val)) "</text>") a1))
            (a3 (if note-only
-                 (cons (cat "  <text x=\"16.0\" y=\"" (fmt-f1 (f64+ y 13.5))
-                            "\" font-size=\"11\" font-style=\"italic\" fill=\""
+                 (cons (cat "  <text x=\"16.0\" y=\"" (fmt-f1 (f64+ y 16.0))
+                            "\" font-size=\"13\" font-style=\"italic\" fill=\""
                             (if dark? "#8b949e" "#6e7781") "\">" (xesc note-txt) "</text>") a2)
                  (cons (cat "  <rect x=\"16.0\" y=\"" by "\" width=\"" (fmt-f1 bw)
-                            "\" height=\"9.5\" rx=\"3\" fill=\"" col "\"/>")
-                   (cons (cat "  <rect x=\"16.0\" y=\"" by "\" width=\"354.0\" height=\"9.5\" rx=\"3\" fill=\"" track "\"/>")
+                            "\" height=\"10.0\" rx=\"3\" fill=\"" col "\"/>")
+                   (cons (cat "  <rect x=\"16.0\" y=\"" by "\" width=\"354.0\" height=\"10.0\" rx=\"3\" fill=\"" track "\"/>")
                          a2)))))
       (emit-rows (cdr rows) (f64+ y stride) stride max-v fmt-fn dark? a3))))
 
 (def- render-card (title sub desc rows fmt-fn badge dark?)
   (let* ((n (len rows))
-         (stride 29.0)
-         (y0 58.0)
-         (badge-y (f64+ y0 (f64+ (f64* (f64 n) stride) 2.0)))
-         (ph (f64+ badge-y 30.0))
+         (stride 35.0)
+         (y0 68.0)
+         (badge-y (f64+ y0 (f64+ (f64* (f64 n) stride) 4.0)))
+         (ph (f64+ badge-y 34.0))
          (h-int (f64->int (f64+ ph 4.5)))
          (bg (if dark? "#161b22" "#f6f8fa"))
          (brd (if dark? "#30363d" "#d0d7de"))
@@ -102,8 +102,8 @@
          (bfg (if dark? "#2dd4bf" "#0f766e"))
          (max-v (max-bar-val rows 0.0))
          (head (list
-                 (cat "  <text x=\"16.0\" y=\"39.0\" font-size=\"11\" fill=\"" muted "\">" (xesc sub) "</text>")
-                 (cat "  <text x=\"16.0\" y=\"24.0\" font-size=\"13.5\" font-weight=\"700\" fill=\"" fg "\">" (xesc title) "</text>")
+                 (cat "  <text x=\"16.0\" y=\"45.0\" font-size=\"13\" fill=\"" muted "\">" (xesc sub) "</text>")
+                 (cat "  <text x=\"16.0\" y=\"26.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" fg "\">" (xesc title) "</text>")
                  (cat "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (fmt-f1 ph)
                       "\" rx=\"8\" fill=\"" bg "\" stroke=\"" brd "\" stroke-width=\"1\"/>")
                  "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>"
@@ -113,11 +113,11 @@
                       "\" width=\"390\" height=\"" (str h-int) "\" role=\"img\" aria-label=\"" (xesc title) "\">")))
          (body (emit-rows rows y0 stride max-v fmt-fn dark? head))
          (foot (cons "</svg>\n"
-                 (cons (cat "  <text x=\"193.0\" y=\"" (fmt-f1 (f64+ badge-y 15.0))
-                            "\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"700\" fill=\""
+                 (cons (cat "  <text x=\"193.0\" y=\"" (fmt-f1 (f64+ badge-y 17.5))
+                            "\" text-anchor=\"middle\" font-size=\"13\" font-weight=\"700\" fill=\""
                             bfg "\">" (xesc badge) "</text>")
                    (cons (cat "  <rect x=\"16.0\" y=\"" (fmt-f1 badge-y)
-                              "\" width=\"354.0\" height=\"22\" rx=\"4\" fill=\"" bbg
+                              "\" width=\"354.0\" height=\"26\" rx=\"4\" fill=\"" bbg
                               "\" stroke=\"" bstr "\" stroke-width=\"0.8\"/>")
                          body)))))
     (string-join (reverse foot) "\n")))
@@ -169,8 +169,7 @@
          (v-jbc (jnum rx "alien_js_jbc"))
          (v-ast (jnum rx "alien_js_ast"))
          (b1 (cat "#1: " (fmt-f1 (f64/ v-c-p v-al-p)) "x C11 | "
-                  (fmt-f1 (f64/ v-rs-p v-al-p)) "x Rust | "
-                  (fmt-f1 (f64/ v-v8-p v-al-p)) "x V8 | Tile " (fmt-us (jnum dt "alien"))))
+                  (fmt-f1 (f64/ v-rs-p v-al-p)) "x Rust | Tile " (fmt-us (jnum dt "alien"))))
          (b2 (cat ".amlb v2: " (fmt-f1 (f64/ v-leg-pa v-amlb-pa)) "x parse | "
                   (fmt-f1 (f64/ v-leg-cf v-amlb-cf)) "x cold 720p"))
          (b3 (cat "#1: " (fmt-f1 (f64/ v-bn-tr v-al-tr)) "x Bun | "
@@ -178,7 +177,7 @@
          (b4 (cat "#1 vs VMs (" (fmt-ns v-amlv1) ") | JBC "
                   (fmt-f1 (f64/ v-ast v-jbc)) "x over AST"))
          (ast-note (cat (str (f64->int (f64+ (f64/ v-ast v-amlv1) 0.5)))
-                        "x slower than AMLV1 (text-only outlier)")))
+                        "x slower than AMLV1 (outlier)")))
     (append
       (pair-entry out-dir "browser-1"
         "AlienBrowser: 720p Full-Fidelity Paint"

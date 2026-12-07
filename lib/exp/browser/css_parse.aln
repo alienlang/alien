@@ -575,6 +575,29 @@
             (resolve-css-var (get vars vname) vars (+ depth 1))
             (resolve-css-var fb vars (+ depth 1)))))))
 
+  ;; Set only top or left margin/offset without clobbering all 4 margins (fixes top/left CSS override!).
+  (def- style-with-margin-t ((st ast/ComputedStyle) (mt i64)) -> ast/ComputedStyle
+    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
+      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
+      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
+      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) mt
+      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
+      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
+      (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
+      (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
+      (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
+
+  (def- style-with-margin-l ((st ast/ComputedStyle) (ml i64)) -> ast/ComputedStyle
+    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
+      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
+      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
+      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
+      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) ml
+      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
+      (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
+      (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
+      (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
+
   ;; Apply resolved CSS declarations onto ComputedStyle + display-none flag (returns (pair ComputedStyle display-none?)).
   (def- apply-decls ((ds (list CssDecl)) (vars (map str str)) (cs ast/ComputedStyle) (disp-none bool))
       -> (pair ast/ComputedStyle bool)
@@ -620,10 +643,40 @@
              ((res/Ok c) (apply-decls (cdr ds) vars (st/style-with-fg cs c) disp-none))
              ((res/Err _) (apply-decls (cdr ds) vars cs disp-none))))
           ((equal p "font-weight")
-           (let ((bold? (or (equal (bytes-ascii-downcase v) "bold") (>= (extract-first-px v 0 (len v)) 600))))
-             (apply-decls (cdr ds) vars
-               (st/style-with-text-flags cs (if bold? (fxor (ast/computedstyle-text-weight-flags cs) 4)
-                                              (ast/computedstyle-text-weight-flags cs))) disp-none)))
+           (let* ((bold? (or (equal (bytes-ascii-downcase v) "bold") (>= (extract-first-px v 0 (len v)) 600)))
+                  (twf (ast/computedstyle-text-weight-flags cs))
+                  ;; Bit 2 (4) strictly for bold (uses fx- -1 4 so bits >= 6 are never clobbered!).
+                  (nw (if bold? (fxor (fxand twf (fx- -1 4)) 4) (fxand twf (fx- -1 4)))))
+             (apply-decls (cdr ds) vars (st/style-with-text-flags cs nw) disp-none)))
+          ((equal p "flex-wrap")
+           (let* ((lv (bytes-ascii-downcase v))
+                  (twf (ast/computedstyle-text-weight-flags cs))
+                  ;; Bit 3 (8) strictly for flex-wrap (idempotent set/clear, preserves bits >= 6!).
+                  (nw (if (or (equal lv "wrap") (equal lv "wrap-reverse"))
+                        (fxor (fxand twf (fx- -1 8)) 8)
+                        (fxand twf (fx- -1 8)))))
+             (apply-decls (cdr ds) vars (st/style-with-text-flags cs nw) disp-none)))
+          ((equal p "overflow")
+           (let* ((lv (bytes-ascii-downcase v))
+                  (twf (ast/computedstyle-text-weight-flags cs))
+                  ;; Bit 4 (16) strictly for overflow clip/scroll (disjoint from bit 5 sticky & bits >= 6!).
+                  (nw (cond
+                        ((or (equal lv "scroll") (equal lv "auto") (equal lv "hidden")) (fxor (fxand twf (fx- -1 16)) 16))
+                        ((equal lv "visible") (fxand twf (fx- -1 16)))
+                        (t twf))))
+             (apply-decls (cdr ds) vars (st/style-with-text-flags cs nw) disp-none)))
+          ((equal p "position")
+           (let* ((lv (bytes-ascii-downcase v))
+                  (twf (ast/computedstyle-text-weight-flags cs))
+                  ;; Bit 5 (32) strictly for position: sticky (disjoint from bit 4 overflow & bits >= 6!).
+                  (nw (if (equal lv "sticky") (fxor (fxand twf (fx- -1 32)) 32) (fxand twf (fx- -1 32)))))
+             (apply-decls (cdr ds) vars (st/style-with-text-flags cs nw) disp-none)))
+          ((equal p "top")
+           (let ((q (parse-css-len-q4 v)))
+             (apply-decls (cdr ds) vars (if (>= q 0) (style-with-margin-t cs q) cs) disp-none)))
+          ((equal p "left")
+           (let ((q (parse-css-len-q4 v)))
+             (apply-decls (cdr ds) vars (if (>= q 0) (style-with-margin-l cs q) cs) disp-none)))
           (t (apply-decls (cdr ds) vars cs disp-none))))))
 
   ;; Sort matched CssRules ascending by (specificity, order) so higher-specificity rules always win (M1 fix).

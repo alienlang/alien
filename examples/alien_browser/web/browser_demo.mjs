@@ -202,9 +202,11 @@ async function boot() {
     let a11yInfo = null;
     let findInfo = null;
     let cspInfo = null;
+    let shellInfo = null;
+    let storageInfo = null;
     if (mode === "aml" && exp.browser_a11y_tree_json) {
       const ab = callBytes(exp, exp.browser_a11y_tree_json, srcBytes, 16384);
-      if (ab) a11yInfo = JSON.parse(TD.decode(ab));
+      if (ab) { try { a11yInfo = JSON.parse(TD.decode(ab)); } catch {} }
     }
     const findQ = (document.getElementById("find-input")?.value || "").trim();
     if (mode === "aml" && findQ.length > 0 && exp.browser_find_in_page_json) {
@@ -221,7 +223,7 @@ async function boot() {
             if (srcBytes.length > 0) new Uint8Array(exp.memory.buffer, sp, srcBytes.length).set(srcBytes);
             new Uint8Array(exp.memory.buffer, qp, qBytesRaw.length).set(qBytesRaw);
             const n = Number(exp.browser_find_in_page_json(sp, BigInt(srcBytes.length), qp, BigInt(qBytesRaw.length), op, 8192n));
-            if (n >= 0 && n <= 8192) findInfo = JSON.parse(TD.decode(new Uint8Array(exp.memory.buffer, op, n)));
+            if (n >= 0 && n <= 8192) { try { findInfo = JSON.parse(TD.decode(new Uint8Array(exp.memory.buffer, op, n))); } catch {} }
           }
         } finally {
           if (op !== 0) exp.alien_wasm_free(op, 8192);
@@ -233,7 +235,31 @@ async function boot() {
     if (exp.browser_audit_csp_json) {
       const cb = callBytes(exp, exp.browser_audit_csp_json,
         TE.encode("default-src 'self'; script-src 'none'; frame-ancestors 'none'"), 4096);
-      if (cb) cspInfo = JSON.parse(TD.decode(cb));
+      if (cb) { try { cspInfo = JSON.parse(TD.decode(cb)); } catch {} }
+    }
+    if (exp.browser_shell_demo_json) {
+      let op = 0;
+      try {
+        op = exp.alien_wasm_alloc(8192);
+        if (op !== 0) {
+          const n = Number(exp.browser_shell_demo_json(op, 8192n));
+          if (n >= 0 && n <= 8192) { try { shellInfo = JSON.parse(TD.decode(new Uint8Array(exp.memory.buffer, op, n))); } catch {} }
+        }
+      } finally {
+        if (op !== 0) exp.alien_wasm_free(op, 8192);
+      }
+    }
+    if (exp.browser_storage_roundtrip_json) {
+      let op = 0;
+      try {
+        op = exp.alien_wasm_alloc(4096);
+        if (op !== 0) {
+          const n = Number(exp.browser_storage_roundtrip_json(op, 4096n));
+          if (n >= 0 && n <= 4096) { try { storageInfo = JSON.parse(TD.decode(new Uint8Array(exp.memory.buffer, op, n))); } catch {} }
+        }
+      } finally {
+        if (op !== 0) exp.alien_wasm_free(op, 4096);
+      }
     }
 
     const dt = (performance.now() - t0).toFixed(2);
@@ -244,6 +270,8 @@ async function boot() {
       a11y: a11yInfo ? { node_count: a11yInfo.tree?.node_count, focus_count: a11yInfo.tree?.focus_count, contrast_x100: a11yInfo.contrast_x100, wcag_aaa: a11yInfo.wcag_aaa } : null,
       find_in_page: findInfo,
       csp_level3: cspInfo?.policy || null,
+      multi_tab_shell: shellInfo ? { tab_count: shellInfo.shell?.tab_count, drain_count: shellInfo.shell?.drain_count, png_bytes: shellInfo.png_bytes } : null,
+      partitioned_storage: storageInfo,
       interactive_session: {
         state_n: session.stateN,
         scroll_y: session.scrollY,
