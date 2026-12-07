@@ -1026,6 +1026,7 @@
                                     "t_w11e_http_pool_psk"
                                     "t_w13e_browser_pool"
                                     "t_w12e_grpc_h3_psk"
+                                    "t_w13h_h3_browser_echo"
                                     "t_w11e_raft_wal_membership"
                                     "t_w12c_raft_perf"
                                     "t_r98_acr_jtbl_restore" "t_w65_peer_signal"))
