@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 76 fns, 13 structs | 47 effectful]
+// [Alien pure view (js) | 83 fns, 14 structs | 50 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -62,7 +62,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_pool
 
-// export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-stats, http-pool-close
+// export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close
 
 // import acr_net as net
 
@@ -104,6 +104,22 @@ class AcrHttpPool__HttpPoolResp {
     this.reused = reused;
     this.resumed = resumed;
     this.protocol = protocol;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * Opt-in pinned dial target: dial-ip (IPv4 literal) is dialed verbatim, authority ("host[:port]") is sent as
+ * Host / :authority with its host as TLS SNI, partition-key isolates per top-level site, tls-opts overlays the
+ * pool TLS options, and max-response-bytes > 0 caps the returned body (0 keeps the 16 MiB reader bound).
+ */
+class AcrHttpPool__HttpPoolDial {
+  constructor(dialIp, authority, partitionKey, tlsOpts, maxResponseBytes) {
+    this.dialIp = dialIp;
+    this.authority = authority;
+    this.partitionKey = partitionKey;
+    this.tlsOpts = tlsOpts;
+    this.maxResponseBytes = maxResponseBytes;
     Object.freeze(this);
   }
 }
@@ -311,6 +327,59 @@ function acr_http_pool__originKeyFor(scheme, host, port, topts) {
   } else {
     return (scheme + "://" + host + ":" + al_str(port));
   }
+}
+
+/** True when s[i, n) holds no control byte, space or DEL (partition keys are opaque visible strings). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_http_pool__visibleP(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (((al_at(s, i) <= 32n) || (al_at(s, i) === 127n))) {
+    return null;
+  } else {
+    return acr_http_pool__visibleP(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Drop every caller header whose OWS-trimmed name is "host" (any case) so only the pinned authority is sent. */
+// local
+/** @param {ReadonlyMap<string, string>} hdrs @param {readonly string[]} ks @param {ReadonlyMap<string, string>} acc @returns {ReadonlyMap<string, string>} */
+function acr_http_pool__stripHostHeaders(hdrs, ks, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return acr_http_pool__stripHostHeaders(hdrs, tail(ks), (
+      al_equal(hp.httpAsciiLower(hp.httpTrimOws(k)), "host")
+        ? acc
+        : mapPut(acc, k, (hdrs.get(k) ?? null))
+    ));
+  }
+}
+
+/**
+ * Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
+ * for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
+ */
+// local
+/** @param {string} scheme @param {string} ip @param {bigint} port @param {string} auth @param {string} part @param {ReadonlyMap<string, string>} topts @param {bigint} cap @returns {string} */
+function acr_http_pool__dialOriginKey(scheme, ip, port, auth, part, topts, cap) {
+  const tlsD = (al_equal(scheme, "https") ? acr_http_pool__tlsScopeDigest("https", ip, port, topts, "http/1.1") : (al_equal(scheme, "h2") ? acr_http_pool__tlsScopeDigest("h2", ip, port, topts, "h2") : ""));
+  return ("dial:" + scheme + "://" + ip + ":" + al_str(port) + "#" + sha256(
+    bytesConcat(
+      [
+        "alien-http-pool-dial-v1",
+        sha256(scheme),
+        sha256(ip),
+        sha256(al_str(port)),
+        sha256(auth),
+        sha256(part),
+        sha256(tlsD),
+        sha256(al_str(cap))
+      ]
+    )
+  ));
 }
 
 /** One idle HTTP/1.1 or HTTPS connection awaiting reuse before its expiry deadline. */
@@ -1571,8 +1640,8 @@ function acr_http_pool__sendReleaseH1(coord, origin, conn, connected, resumed, s
  * Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
  */
 // local
-/** @param {bigint} fd @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {boolean} reused @caps !io @returns {[(AcrHttpPool__HttpPoolResp | null), boolean, boolean]} */
-function acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, reused) {
+/** @param {bigint} fd @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} cap @param {boolean} reused @caps !io @returns {[(AcrHttpPool__HttpPoolResp | null), boolean, boolean]} */
+function acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, cap, reused) {
   const wMs = acr_http_pool__msLeft(deadlineNs);
   if ((wMs <= 0n)) {
     return [null, null, null];
@@ -1593,7 +1662,7 @@ function acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body
           return [null, null, (al_truthy(reused) ? al_bool((acr_http_pool__msLeft(deadlineNs) > 5n)) : null)];
         } else {
           const rem2 = acr_http_pool__msLeft(deadlineNs);
-          const res = hc.readHttpResponseLoop(fd, first, method, ((rem2 > 0n) ? rem2 : 1n), 16n);
+          const res = hc.readHttpResponseCap(fd, first, method, ((rem2 > 0n) ? rem2 : 1n), 16n, cap);
           const rm = head(res);
           if ((rm === null)) {
             return [null, null, null];
@@ -1608,8 +1677,8 @@ function acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body
 
 /** Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof). */
 // local
-/** @param {tls.Tlsconnection} conn @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {boolean} reused @param {boolean} resumed @caps !io @returns {[(AcrHttpPool__HttpPoolResp | null), boolean, tls.Tlsconnection, string, boolean]} */
-function acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, reused, resumed) {
+/** @param {tls.Tlsconnection} conn @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} cap @param {boolean} reused @param {boolean} resumed @caps !io @returns {[(AcrHttpPool__HttpPoolResp | null), boolean, tls.Tlsconnection, string, boolean]} */
+function acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, cap, reused, resumed) {
   if ((acr_http_pool__msLeft(deadlineNs) <= 0n)) {
     return [null, null, conn, "", null];
   } else {
@@ -1637,7 +1706,7 @@ function acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, b
           return [null, null, head(rd), tls.acrTlsTakeTicket(head(rd)), null];
         } else {
           const rem2 = acr_http_pool__msLeft(deadlineNs);
-          const rr = hc.tlsReadHttpResponseLoop(head(rd), tail(rd), method, ((rem2 > 0n) ? rem2 : 1n), 16n);
+          const rr = hc.tlsReadHttpResponseCap(head(rd), tail(rd), method, ((rem2 > 0n) ? rem2 : 1n), 16n, cap);
           const c3 = al_at(rr, 3n);
           const rm = al_at(rr, 1n);
           const tkt = tls.acrTlsTakeTicket(c3);
@@ -1655,15 +1724,15 @@ function acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, b
 
 /** Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool. */
 // local
-/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} idleNs @param {boolean} staleRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
-function acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, staleRetry, me, tok) {
+/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} cap @param {bigint} idleNs @param {boolean} staleRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, cap, idleNs, staleRetry, me, tok) {
   const cMs = acr_http_pool__msLeft(deadlineNs);
   const fd = ((cMs > 0n) ? net.acrTcpConnectOpt(host, port, cMs) : null);
   if ((fd === null)) {
     acr_http_pool__sendReleaseH1(coord, origin, null, null, null, staleRetry, "", me, tok);
     return null;
   } else {
-    const ex = acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, null);
+    const ex = acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, cap, null);
     const resp = al_at(ex, 0n);
     const ka = al_at(ex, 1n);
     const retConn = (
@@ -1681,19 +1750,19 @@ function acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, he
 
 /** Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release. */
 // local
-/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} idleNs @param {ReadonlyMap<string, string>} topts @param {string} ticket @param {boolean} staleRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
-function acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, topts, ticket, staleRetry, me, tok) {
+/** @param {Pid<AcrHttpPool__PoolCmd>} coord @param {string} origin @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} cap @param {bigint} idleNs @param {ReadonlyMap<string, string>} topts @param {string} ticket @param {boolean} staleRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, cap, idleNs, topts, ticket, staleRetry, me, tok) {
   const cMs = acr_http_pool__msLeft(deadlineNs);
   const sni = al_map_get_or(topts, sym("sni"), host);
   const copts0 = acr_http_pool__buildTlsOpts(topts, null, ticket, "http/1.1");
   const copts = mapPut(copts0, sym("timeout-ms"), al_str(((cMs > 0n) ? cMs : 1n)));
-  const conn = ((cMs > 0n) ? tls.acrTlsConnectOpts(host, port, sni, copts) : null);
+  const conn = ((cMs > 0n) ? hc.tlsConnectSafe(host, port, sni, copts) : null);
   if ((conn === null)) {
     acr_http_pool__sendReleaseH1(coord, origin, null, null, null, staleRetry, "", me, tok);
     return null;
   } else {
     const resumed = tls.acrTlsResumed(conn);
-    const ex = acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, null, resumed);
+    const ex = acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, cap, null, resumed);
     const resp = al_at(ex, 0n);
     const ka = al_at(ex, 1n);
     const c3 = al_at(ex, 2n);
@@ -1766,8 +1835,8 @@ function acr_http_pool__drainCancelH1(coord, origin, idleNs, me, tok) {
 
 /** Execute an HTTP/1.1 or HTTPS request under deadline-ns, retrying strictly on 0-byte stale keep-alive EOF/reset. */
 // local
-/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} httpsP @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {ReadonlyMap<string, string>} topts @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
-function acr_http_pool__execH1(pool, origin, httpsP, host, port, method, path, headers, body, deadlineNs, topts) {
+/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} httpsP @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} cap @param {ReadonlyMap<string, string>} topts @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__execH1(pool, origin, httpsP, host, port, method, path, headers, body, deadlineNs, cap, topts) {
   const coord = acr_http_pool__httppoolCoord(pool);
   const idleNs = al_wrap((acr_http_pool__httppooloptsMaxIdleMs(acr_http_pool__httppoolOpts(pool)) * 1000000n));
   const tok = acr_http_pool__nextTok(pool);
@@ -1822,14 +1891,14 @@ function acr_http_pool__execH1(pool, origin, httpsP, host, port, method, path, h
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutFresh")) {
       const tkt = __xar_m.ticket;
       if (al_truthy(httpsP)) {
-        return acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, topts, tkt, null, me, tok);
+        return acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, cap, idleNs, topts, tkt, null, me, tok);
       } else {
-        return acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, null, me, tok);
+        return acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, cap, idleNs, null, me, tok);
       }
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutTcp")) {
       const fd = __xar_m.fd;
-      const ex = acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, true);
+      const ex = acr_http_pool__exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, cap, true);
       const resp = al_at(ex, 0n);
       const ka = al_at(ex, 1n);
       const stale = al_at(ex, 2n);
@@ -1844,7 +1913,7 @@ function acr_http_pool__execH1(pool, origin, httpsP, host, port, method, path, h
         al_truthy(acr_http_pool__idempotentMethodP(method)) &&
         (acr_http_pool__msLeft(deadlineNs) > 0n))) {
         net.acrTcpClose(fd);
-        return acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, true, me, tok);
+        return acr_http_pool__runFreshHttp(coord, origin, host, port, method, path, headers, body, deadlineNs, cap, idleNs, true, me, tok);
       } else {
         net.acrTcpClose(fd);
         acr_http_pool__sendReleaseH1(coord, origin, null, null, null, null, "", me, tok);
@@ -1854,7 +1923,7 @@ function acr_http_pool__execH1(pool, origin, httpsP, host, port, method, path, h
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutTls")) {
       const conn = __xar_m.conn;
       const cachedTkt = __xar_m.ticket;
-      const ex = acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, true, null);
+      const ex = acr_http_pool__exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, cap, true, null);
       const resp = al_at(ex, 0n);
       const ka = al_at(ex, 1n);
       const c3 = al_at(ex, 2n);
@@ -1880,7 +1949,7 @@ function acr_http_pool__execH1(pool, origin, httpsP, host, port, method, path, h
             return tls.acrTlsClose(c3);
           })
         );
-        return acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, idleNs, topts, bestTkt, true, me, tok);
+        return acr_http_pool__runFreshHttps(coord, origin, host, port, method, path, headers, body, deadlineNs, cap, idleNs, topts, bestTkt, true, me, tok);
       } else {
         xaTry(
           (() => {
@@ -1895,10 +1964,13 @@ function acr_http_pool__execH1(pool, origin, httpsP, host, port, method, path, h
   }
 }
 
-/** Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns. */
+/**
+ * Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns; a non-empty auth is the
+ * RFC 9113 :authority (else host:port for h2c, sni:port for h2).
+ */
 // local
-/** @param {boolean} tlsP @param {string} host @param {bigint} port @param {ReadonlyMap<string, string>} topts @param {string} ticket @param {bigint} deadlineNs @caps (!io !fs-ro !actors !try) @returns {[(h2.H2client | null), boolean, string]} */
-function acr_http_pool__connectH2One(tlsP, host, port, topts, ticket, deadlineNs) {
+/** @param {boolean} tlsP @param {string} host @param {string} auth @param {bigint} port @param {ReadonlyMap<string, string>} topts @param {string} ticket @param {bigint} deadlineNs @param {bigint} cap @caps (!io !fs-ro !actors !try) @returns {[(h2.H2client | null), boolean, string]} */
+function acr_http_pool__connectH2One(tlsP, host, auth, port, topts, ticket, deadlineNs, cap) {
   const cMs = acr_http_pool__msLeft(deadlineNs);
   if ((cMs <= 0n)) {
     return [null, null, ""];
@@ -1910,9 +1982,9 @@ function acr_http_pool__connectH2One(tlsP, host, port, topts, ticket, deadlineNs
       return [
         h2.acrH2ConnectTransportOpts(
           h2.acrH2TcpTransport(fd),
-          (host + ":" + al_str(port)),
+          ((al_len(auth) > 0n) ? auth : (host + ":" + al_str(port))),
           "http",
-          16777216n
+          cap
         ),
         null,
         ""
@@ -1922,21 +1994,30 @@ function acr_http_pool__connectH2One(tlsP, host, port, topts, ticket, deadlineNs
     const sni = al_map_get_or(topts, sym("sni"), host);
     const copts0 = acr_http_pool__buildTlsOpts(topts, null, ticket, "h2");
     const copts = mapPut(copts0, sym("timeout-ms"), al_str(cMs));
-    const conn = tls.acrTlsConnectOpts(host, port, sni, copts);
+    const conn = hc.tlsConnectSafe(host, port, sni, copts);
     if ((conn === null)) {
       return [null, null, ""];
     } else if ((!(al_equal(tls.acrTlsAlpn(conn), "h2")))) {
-      tls.acrTlsClose(conn);
+      xaTry(
+        (() => {
+          return tls.acrTlsClose(conn);
+        })
+      );
       return [null, null, ""];
     } else {
       const resumed = tls.acrTlsResumed(conn);
       const tkt = tls.acrTlsTakeTicket(conn);
       const sp = gt.tlsSplit(conn);
       if ((sp === null)) {
+        xaTry(
+          (() => {
+            return tls.acrTlsClose(conn);
+          })
+        );
         return [null, resumed, tkt];
       } else {
-        const auth = (((al_len(sni) > 0n) ? sni : host) + ":" + al_str(port));
-        const cli = h2.acrH2ConnectTransportOpts(head(sp), auth, "https", 16777216n);
+        const a1 = ((al_len(auth) > 0n) ? auth : (((al_len(sni) > 0n) ? sni : host) + ":" + al_str(port)));
+        const cli = h2.acrH2ConnectTransportOpts(head(sp), a1, "https", cap);
         return [cli, resumed, tkt];
       }
     }
@@ -1985,8 +2066,8 @@ function acr_http_pool__drainCancelH2(coord, origin, me, tok) {
 
 /** Execute an HTTP/2 request under one overall deadline-ns, with stream-isolated timeouts and GOAWAY drain. */
 // local
-/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} tlsP @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {ReadonlyMap<string, string>} topts @param {boolean} canRetry @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
-function acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, canRetry) {
+/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} tlsP @param {string} host @param {string} auth @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} cap @param {ReadonlyMap<string, string>} topts @param {boolean} canRetry @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__execH2(pool, origin, tlsP, host, auth, port, method, path, headers, body, deadlineNs, cap, topts, canRetry) {
   const coord = acr_http_pool__httppoolCoord(pool);
   const tok = acr_http_pool__nextTok(pool);
   const wMs = acr_http_pool__msLeft(deadlineNs);
@@ -2033,7 +2114,7 @@ function acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, hea
     const __xar_m = co;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpPool__CheckoutH2Connect")) {
       const tkt = __xar_m.ticket;
-      const cr = acr_http_pool__connectH2One(tlsP, host, port, topts, tkt, deadlineNs);
+      const cr = acr_http_pool__connectH2One(tlsP, host, auth, port, topts, tkt, deadlineNs, cap);
       const cli = al_at(cr, 0n);
       const resumed = al_at(cr, 1n);
       const tkt1 = al_at(cr, 2n);
@@ -2076,7 +2157,7 @@ function acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, hea
           const sid = __xar_m_2.slotId;
           const c0 = __xar_m_2.client;
           const reused = __xar_m_2.reused;
-          return acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, sid, c0, reused, resumed, canRetry, me, tok2);
+          return acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, auth, port, method, path, headers, body, deadlineNs, cap, topts, sid, c0, reused, resumed, canRetry, me, tok2);
         }
         return null;
       }
@@ -2085,7 +2166,7 @@ function acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, hea
       const sid = __xar_m.slotId;
       const cli = __xar_m.client;
       const reused = __xar_m.reused;
-      return acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, sid, cli, reused, null, canRetry, me, tok);
+      return acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, auth, port, method, path, headers, body, deadlineNs, cap, topts, sid, cli, reused, null, canRetry, me, tok);
     }
     return null;
   }
@@ -2125,8 +2206,8 @@ function acr_http_pool__h2RequestUntil(cli, method, path, headers, body, deadlin
  *   - fatal transport/protocol errors evict & close immediately ('dead)
  */
 // local
-/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} tlsP @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {ReadonlyMap<string, string>} topts @param {bigint} slotId @param {h2.H2client} cli @param {boolean} reused @param {boolean} resumed @param {boolean} canRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
-function acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, slotId, cli, reused, resumed, canRetry, me, tok) {
+/** @param {AcrHttpPool__HttpPool} pool @param {string} origin @param {boolean} tlsP @param {string} host @param {string} auth @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} deadlineNs @param {bigint} cap @param {ReadonlyMap<string, string>} topts @param {bigint} slotId @param {h2.H2client} cli @param {boolean} reused @param {boolean} resumed @param {boolean} canRetry @param {Pid<AcrHttpPool__PoolReply>} me @param {bigint} tok @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, auth, port, method, path, headers, body, deadlineNs, cap, topts, slotId, cli, reused, resumed, canRetry, me, tok) {
   const coord = acr_http_pool__httppoolCoord(pool);
   const res = acr_http_pool__h2RequestUntil(cli, method, path, headers, body, deadlineNs);
   const __xar_m = res;
@@ -2154,20 +2235,20 @@ function acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, port, method, path
     );
     acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("drain"), retry, me, tok));
     if (al_truthy(retry)) {
-      return acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, null);
+      return acr_http_pool__execH2(pool, origin, tlsP, host, auth, port, method, path, headers, body, deadlineNs, cap, topts, null);
     } else {
       return null;
     }
   }
   if (false) {
-    if (al_equal(detail, "request timeout")) {
+    if ((al_equal(detail, "request timeout") || al_equal(detail, "response body exceeds max-body"))) {
       acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("ok"), null, me, tok));
       return null;
     } else if (al_equal(detail, "stream failed to start")) {
       const retry = (al_truthy(canRetry) ? al_bool((acr_http_pool__msLeft(deadlineNs) > 0n)) : null);
       acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("drain"), retry, me, tok));
       if (al_truthy(retry)) {
-        return acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, null);
+        return acr_http_pool__execH2(pool, origin, tlsP, host, auth, port, method, path, headers, body, deadlineNs, cap, topts, null);
       } else {
         return null;
       }
@@ -2187,7 +2268,7 @@ function acr_http_pool__runH2OnSlot(pool, origin, tlsP, host, port, method, path
       );
       acr_http_pool__safeSend(coord, AcrHttpPool__PoolH2Done(origin, slotId, sym("dead"), retry, me, tok));
       if (al_truthy(retry)) {
-        return acr_http_pool__execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, null);
+        return acr_http_pool__execH2(pool, origin, tlsP, host, auth, port, method, path, headers, body, deadlineNs, cap, topts, null);
       } else {
         return null;
       }
@@ -2229,32 +2310,120 @@ function acr_http_pool__httpPoolNew(opts) {
 }
 
 /**
- * Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
- * Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+ * Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
+ * host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
  */
-/** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} timeoutMs @param {(ReadonlyMap<string, string> | null)} tlsOverride @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
-function acr_http_pool__httpPoolRequestOpts(pool, scheme, host, port, method, path, headers, body, timeoutMs, tlsOverride) {
+// local
+/** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {string} origin @param {string} host @param {string} auth @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} timeoutMs @param {ReadonlyMap<string, string>} topts @param {bigint} cap @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__poolDispatch(pool, scheme, origin, host, auth, port, method, path, headers, body, timeoutMs, topts, cap) {
   const reqPath = ((al_len(path) > 0n) ? path : "/");
-  const o = acr_http_pool__httppoolOpts(pool);
-  const tmo = ((timeoutMs > 0n) ? timeoutMs : acr_http_pool__httppooloptsRequestTimeoutMs(o));
+  const tmo = (
+    (timeoutMs > 0n)
+      ? timeoutMs
+      : acr_http_pool__httppooloptsRequestTimeoutMs(acr_http_pool__httppoolOpts(pool))
+  );
   const deadlineNs = al_wrap((net.acrMonotonicNs() + al_wrap((tmo * 1000000n))));
-  const topts = acr_http_pool__buildTlsOpts(acr_http_pool__httppooloptsTlsOpts(o), tlsOverride, "", "");
-  const origin = acr_http_pool__originKeyFor(scheme, host, port, topts);
   if ((!(al_truthy(hp.httpTokenRangeP(method, 0n, al_len(method))) &&
     al_truthy(hp.wireAtomP(reqPath)) &&
     al_truthy(hp.wireAtomP(host)) &&
     (port > 0n)))) {
     return null;
   } else if (al_equal(scheme, "http")) {
-    return acr_http_pool__execH1(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, topts);
+    return acr_http_pool__execH1(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
   } else if (al_equal(scheme, "https")) {
-    return acr_http_pool__execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, topts);
+    return acr_http_pool__execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, cap, topts);
   } else if (al_equal(scheme, "h2c")) {
-    return acr_http_pool__execH2(pool, origin, null, host, port, method, reqPath, headers, body, deadlineNs, topts, true);
+    return acr_http_pool__execH2(pool, origin, null, host, auth, port, method, reqPath, headers, body, deadlineNs, cap, topts, true);
   } else if (al_equal(scheme, "h2")) {
-    return acr_http_pool__execH2(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, topts, true);
+    return acr_http_pool__execH2(pool, origin, true, host, auth, port, method, reqPath, headers, body, deadlineNs, cap, topts, true);
   } else {
     return null;
+  }
+}
+
+/**
+ * Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
+ * Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+ */
+/** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {string} host @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} timeoutMs @param {(ReadonlyMap<string, string> | null)} tlsOverride @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__httpPoolRequestOpts(pool, scheme, host, port, method, path, headers, body, timeoutMs, tlsOverride) {
+  const topts = acr_http_pool__buildTlsOpts(acr_http_pool__httppooloptsTlsOpts(acr_http_pool__httppoolOpts(pool)), tlsOverride, "", "");
+  return acr_http_pool__poolDispatch(pool, scheme, acr_http_pool__originKeyFor(scheme, host, port, topts), host, "", port, method, path, headers, body, timeoutMs, topts, 16777216n);
+}
+
+/** Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics). */
+/** @param {string} dialIp @param {string} authority @param {string} partitionKey @param {ReadonlyMap<string, string>} tlsOpts @returns {AcrHttpPool__HttpPoolDial} */
+function acr_http_pool__httpPoolDial(dialIp, authority, partitionKey, tlsOpts) {
+  return acr_http_pool__makeHttppooldial(dialIp, authority, partitionKey, tlsOpts, 0n);
+}
+
+/**
+ * Fail-closed check of a pinned request: "" when valid, else the first defect as a stable ERR_POOL_* code. An
+ * authority port must equal port. TLS schemes need a DNS-name or IPv4 authority (no bracketed IPv6 SNI), a 32-byte
+ * 'pin or a 'ca-pem after merging pool defaults (CA contents are verified at connect), never
+ * 'insecure-skip-verify, and any explicit 'sni must equal the authority host.
+ */
+/** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {AcrHttpPool__HttpPoolDial} d @param {bigint} port @caps !io @returns {string} */
+function acr_http_pool__httpPoolDialError(pool, scheme, d, port) {
+  const ip = acr_http_pool__httppooldialDialIp(d);
+  const asp = hc.httpAuthoritySplit(acr_http_pool__httppooldialAuthority(d));
+  const ah = head(asp);
+  const pk = acr_http_pool__httppooldialPartitionKey(d);
+  const to_2 = acr_http_pool__buildTlsOpts(acr_http_pool__httppooloptsTlsOpts(acr_http_pool__httppoolOpts(pool)), acr_http_pool__httppooldialTlsOpts(d), "", "");
+  const pin = al_map_get_or(to_2, sym("pin"), "");
+  if ((!(al_equal(scheme, "http") ||
+    al_equal(scheme, "https") ||
+    al_equal(scheme, "h2c") ||
+    al_equal(scheme, "h2")))) {
+    return "ERR_POOL_SCHEME";
+  } else if ((!((port > 0n) && (port <= 65535n)))) {
+    return "ERR_POOL_PORT";
+  } else if ((!al_truthy(hc.httpIpv4LiteralP(ip)))) {
+    return "ERR_POOL_DIAL_IP";
+  } else if ((al_equal(ah, "") || (!((tail(asp) === 0n) || (tail(asp) === port))))) {
+    return "ERR_POOL_AUTHORITY";
+  } else if ((!((al_len(pk) <= 2048n) && al_truthy(acr_http_pool__visibleP(pk, 0n, al_len(pk)))))) {
+    return "ERR_POOL_PARTITION";
+  } else if ((acr_http_pool__httppooldialMaxResponseBytes(d) < 0n)) {
+    return "ERR_POOL_LIMIT";
+  } else if ((al_equal(scheme, "http") || al_equal(scheme, "h2c"))) {
+    return "";
+  } else if (((al_at(acr_http_pool__httppooldialAuthority(d), 0n) === 91n) ||
+    (!(al_equal(al_map_get_or(to_2, sym("sni"), ah), ah))))) {
+    return "ERR_POOL_SNI";
+  } else if ((!(al_equal(al_map_get_or(to_2, sym("insecure-skip-verify"), "false"), "false")))) {
+    return "ERR_POOL_TLS_INSECURE";
+  } else if ((!((al_len(pin) === 32n) ||
+    (al_equal(pin, "") && (al_len(al_map_get_or(to_2, sym("ca-pem"), "")) > 0n))))) {
+    return "ERR_POOL_TLS_TRUST";
+  } else {
+    return "";
+  }
+}
+
+/**
+ * DNS-rebind-safe pooled request: dials the validated dial-ip verbatim while sending the authority as the only
+ * HTTP/1.1 Host (caller host headers are dropped) or as HTTP/2 :authority, and its host as TLS SNI. Connections,
+ * H2 streams and PSK tickets are keyed by (partition-key, scheme, dial-ip, port, authority, cap, TLS scope), so
+ * distinct sites, vhosts or pins never share one (a caller or pool-default 'session-ticket is dropped). Returns nil
+ * on invalid input (before any I/O), on an unloadable 'ca-pem or client identity, on failure, or once a body exceeds
+ * max-response-bytes (the read stops there and that HTTP/1.1 connection is not pooled).
+ */
+/** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {AcrHttpPool__HttpPoolDial} d @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} timeoutMs @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
+function acr_http_pool__httpPoolRequestPinned(pool, scheme, d, port, method, path, headers, body, timeoutMs) {
+  if ((!(al_equal(acr_http_pool__httpPoolDialError(pool, scheme, d, port), "")))) {
+    return null;
+  } else {
+    const auth = acr_http_pool__httppooldialAuthority(d);
+    const ip = acr_http_pool__httppooldialDialIp(d);
+    const to_2 = mapDel(acr_http_pool__buildTlsOpts(acr_http_pool__httppooloptsTlsOpts(acr_http_pool__httppoolOpts(pool)), acr_http_pool__httppooldialTlsOpts(d), "", ""), sym("session-ticket"));
+    const topts = mapPut(to_2, sym("sni"), head(hc.httpAuthoritySplit(auth)));
+    const h1P = (al_equal(scheme, "http") || al_equal(scheme, "https"));
+    const hdrs0 = acr_http_pool__stripHostHeaders(headers, mapKeys(headers), new Map());
+    const cap0 = acr_http_pool__httppooldialMaxResponseBytes(d);
+    const cap = (((cap0 > 0n) && (cap0 < 16777216n)) ? cap0 : 16777216n);
+    const origin = acr_http_pool__dialOriginKey(scheme, ip, port, auth, acr_http_pool__httppooldialPartitionKey(d), topts, cap);
+    return acr_http_pool__poolDispatch(pool, scheme, origin, ip, (al_truthy(h1P) ? "" : auth), port, method, path, (al_truthy(h1P) ? mapPut(hdrs0, "Host", auth) : hdrs0), body, timeoutMs, topts, cap);
   }
 }
 
