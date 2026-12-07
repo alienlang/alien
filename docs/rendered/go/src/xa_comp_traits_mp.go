@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2913,9 +2913,35 @@ func xaTrmpChkGconsEq(eqs any, benv any, tps any, ctx any, fname any) any {
 	}
 }
 
+// True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
+func xaTrmpSkolemsBoundP(stk any, tps any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xaTrmpSkolemsBoundP(rem, tps)
+		} else if symbolp(x) {
+			nm := stringDowncase(alStr(x))
+			if (alTruthy(stringEqAt(nm, 0, xaTratSkolemPfx())) && (xaSbHasP(nm, tps) == nil)) {
+				return nil
+			} else {
+				return xaTrmpSkolemsBoundP(rem, tps)
+			}
+		} else if pairp(x) {
+			return xaTrmpSkolemsBoundP(alCons(alHead(x), alCons(alTail(x), rem)), tps)
+		} else {
+			return xaTrmpSkolemsBoundP(rem, tps)
+		}
+	}
+}
+
 // Resolves a call of a constrained generic to its monomorphized instance (or, inside a check copy, to the
 // callee's check copy): Wave-T11 unification, or checked matching when the generic carries `:where`
 // multi-parameter or equality constraints; then the expected type fixes still-unbound (return-only) parameters.
+// In abstract mode (`__xat__chk`), preserves associated-type and return-only return types via `__xa_uniq` so `gtyp`
+// never erases unbound callee Skolem or return-only parameters to gradual `any`.
 func xaTrmpRwGeneric(hn any, args any, tys any, tps any, ctx any, st any) any {
 	g := alTail(xaAvlGet(alCat("g:", hn), ctx))
 	ps := nth(2, g)
@@ -2937,7 +2963,38 @@ func xaTrmpRwGeneric(hn any, args any, tys any, tps any, ctx any, st any) any {
 	if alTruthy(xaTrAbsP(tps)) {
 		_en := xaTrChkEntail(cps, tyargs, tps, ctx, hn)
 		_mu := xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
-		return []any{alCons(alSym(xaTrChkName(hn)), args), rty, st}
+		call := alCons(alSym(xaTrChkName(hn)), args)
+		needTy := alAnd(
+			rty,
+			func() any {
+				return alAnd(
+					nth(3, g),
+					func() any {
+						return alAnd(
+							(!(pairp(rty) && symbolp(alHead(rty)) && alEqual(stringDowncase(alStr(alHead(rty))), "values"))),
+							func() any {
+								return alAnd(
+									xaTrmpSkolemsBoundP([]any{rty}, tps),
+									func() any {
+										return alOr(
+											xaTratHasProjP(nth(4, g), ctx),
+											func() any {
+												return (!(xaTrmpRetOnlySet(nth(10, g), xaTrmpPtys(ps, nil), ctx, nil) == nil))
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return []any{
+			func() any { if alTruthy(needTy) { return []any{alSym("__xa_uniq"), nil, call, []any{alSym("quote"), rty}} }; return call }(),
+			rty,
+			st,
+		}
 	} else {
 		idents := xaTrCpIdents(tyargs, cps, hn, nil)
 		_im := xaTrChkImpls(cps, tyargs, ctx)

@@ -3268,7 +3268,8 @@ def xal_t15_rounds(forms, gt, n: int):
     return xal_let_ok(
         (_o(xal_t15_chk_overlap(map_keys(al_at(gt, 0)), gt)))(
             _i(xal_t15_chk_all_insts(map_keys(al_at(gt, 2)), gt)),
-            gens(xal_t15_collect_gens(forms, gt, {}))
+            gens(xal_t15_collect_gens(forms, gt, {})),
+            _a((xat9_audit_t15_gens(forms, gens) if al_num_eq(n, 0) else cons(True, None)))
         ),
         (
             lambda gt2:

@@ -1588,6 +1588,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_u8_vec_len") ||
 			alEqual(nm, "rt_b_u8_vec_sum")) {
 			return 1
+		} else if (alEqual(nm, "rt_b_u8_vec_adc_rows") || alEqual(nm, "rt_b_u8_vec_hamming_rows")) {
+			return 6
 		} else {
 			return -1
 		}
@@ -1640,7 +1642,7 @@ func xavAmirRtArityFfi(nm string) int64 {
 		case 98:
 			if alEqual(nm, "rt_ffi_box_f64") {
 				return 0
-			} else if alEqual(nm, "rt_ffi_bool_to_val") {
+			} else if (alEqual(nm, "rt_ffi_bool_to_val") || alEqual(nm, "rt_ffi_bmi2_probe")) {
 				return 1
 			} else {
 				return -1
@@ -1668,6 +1670,12 @@ func xavAmirRtArityFfi(nm string) int64 {
 		case 105:
 			if alEqual(nm, "rt_ffi_i64_to_val") {
 				return 1
+			} else {
+				return -1
+			}
+		case 108:
+			if (alEqual(nm, "rt_ffi_leb128_dec_bmi2") || alEqual(nm, "rt_ffi_leb128_enc_bmi2")) {
+				return 5
 			} else {
 				return -1
 			}
@@ -1966,7 +1974,13 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_val_to_i64") ||
 		alEqual(tgt, "rt_val_to_raw_i64") ||
 		alEqual(tgt, "rt_neg") ||
-		alEqual(tgt, "rt_fbip_reverse")) {
+		alEqual(tgt, "rt_fbip_reverse") ||
+		alEqual(tgt, "rt_sb_longjmp") ||
+		alEqual(tgt, "rt_aead_hw_probe") ||
+		alEqual(tgt, "rt_aead_aes128_ecb_hw") ||
+		alEqual(tgt, "rt_aead_aes128_gcm_hw") ||
+		alEqual(tgt, "rt_aead_aes256_gcm_hw") ||
+		alEqual(tgt, "rt_aead_chacha20_avx2")) {
 		return 1
 	} else if (alEqual(tgt, "rt_add2") ||
 		alEqual(tgt, "rt_add2_fold") ||
@@ -1982,13 +1996,21 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_str_append2") ||
 		alEqual(tgt, "rt_rem_slot") ||
 		alEqual(tgt, "rt_f64_both") ||
-		alEqual(tgt, "rt_arena_unwind_to_depth")) {
+		alEqual(tgt, "rt_arena_unwind_to_depth") ||
+		alEqual(tgt, "rt_cstr_to_num") ||
+		alEqual(tgt, "rt_vref_f64s") ||
+		alEqual(tgt, "rt_vref_i64s") ||
+		alEqual(tgt, "rt_fbip_f64_beam_pop")) {
 		return 2
 	} else if (alEqual(tgt, "rt_slice_chk") ||
 		alEqual(tgt, "rt_str_range_to_str") ||
-		alEqual(tgt, "rt_str_range_to_sym")) {
+		alEqual(tgt, "rt_str_range_to_sym") ||
+		alEqual(tgt, "rt_crc32c_hw") ||
+		alEqual(tgt, "rt_sha256_blocks_shani")) {
 		return 3
-	} else if (alEqual(tgt, "rt_map_get_str_range") || alEqual(tgt, "rt_str_range_eq")) {
+	} else if (alEqual(tgt, "rt_map_get_str_range") ||
+		alEqual(tgt, "rt_str_range_eq") ||
+		alEqual(tgt, "rt_clone_thread")) {
 		return 4
 	} else {
 		return 6

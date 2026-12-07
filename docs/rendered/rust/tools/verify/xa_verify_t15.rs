@@ -5358,7 +5358,8 @@ fn xan_t15_rounds(forms: Val, gt: Val, n: i64) -> Val {
     xan_let_ok(
         (_o(xan_t15_chk_overlap(map_keys(al_at(gt, 0)), gt)))(
             _i(xan_t15_chk_all_insts(map_keys(al_at(gt, 2)), gt)),
-            gens(xan_t15_collect_gens(forms, gt, HashMap::new()))
+            gens(xan_t15_collect_gens(forms, gt, HashMap::new())),
+            _a((if (n == 0) { xat9_audit_t15_gens(forms, gens) } else { cons(true, None) }))
         ),
         {
             let gt2 = xan_t15_gt(al_at(gt, 0), al_at(gt, 1), al_at(gt, 2), al_at(gt, 3), gens, al_at(gt, 5), al_at(gt, 6), al_at(gt, 7));
