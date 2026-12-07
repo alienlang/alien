@@ -4755,6 +4755,46 @@
       (fem2d-edges repo-dir alien tmp-dir)
       (fem2d-scipy repo-dir alien tmp-dir suite))))
 
+;; Emits and independently verifies strict, capability-free AIR-L for each BEM module.
+(def- bem-air ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null mods) tally
+    (let* ((m (car mods)) (dump (sh/path-join tmp-dir (cat m ".air-l")))
+           (verifier (sh/path-join repo-dir "build/alien-ir-verify"))
+           (t1 (run-marker-check repo-dir (cat "exp." m " strict AIR-L")
+                 (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                   (cat "lib/exp/" m ".aln") "--emit-air-l" "--out" dump) nil nil tally)))
+      (bem-air repo-dir alien tmp-dir (cdr mods)
+        (if (sh/exec-p verifier)
+          (run-marker-check repo-dir (cat "exp." m " IR verification") (list verifier "--air-file" dump) nil "IR-VERIFY PASS" t1)
+          (progn (print "[SKIP] BEM IR verification: alien-ir-verify not found") t1))))))
+
+;; Runs the malformed corpus at both heap sizes and checks RSS when GNU time is available.
+(def- bem-edges ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "bem_edge")) (tm (sh/find-gnu-time))
+         (built (run-marker-check repo-dir "BEM edge strict build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/exp_bem_hmatrix_edge_test.aln" "--bin" bin) nil nil tally))
+         (cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (mem-limits 8388608 536870912 (if tm 65536 0))) (marker "BEM_EDGE_OK trials=52800 raises=0 nonfinite-ok=0"))
+    (if (not tm) (print "[SKIP] BEM edge RSS: GNU time not found") nil)
+    (if (sh/exec-p bin)
+      (->> built
+        (run-peak-live-case cmd "BEM 52,800 edge trials -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "BEM 52,800 edge trials GC64K" "main" marker bounds))
+      built)))
+
+;; Runs strict compilation, an independent verifier, numerical parity, and the bounded edge corpus.
+(def- run-bem-hmatrix ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((mods (list "bem_panel" "bem_laplace" "bem_hmatrix")))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (scicomp-compiles repo-dir alien tmp-dir mods)
+      (bem-air repo-dir alien tmp-dir mods)
+      (transcript-parity repo-dir alien tmp-dir "exp_bem_hmatrix" "tests/exp_bem_hmatrix_test.aln")
+      (transcript-parity repo-dir alien tmp-dir "exp_bem_hmatrix_review" "tests/exp_bem_hmatrix_review_test.aln")
+      (bem-edges repo-dir alien tmp-dir))))
+
 ;; Compiles and hashes the exact printed oracle transcript, retaining diagnostics on a failed run.
 (def- spice-transcript ((repo-dir str) (args (list str)) (sha str) (timeout-bin str)) -> str (!io !exec)
   (let ((res (sh/exec-in-dir repo-dir nil (append (list timeout-bin "30") args) "")))
@@ -6191,7 +6231,8 @@
          (t83 (if (or all-p (equal section "dsp")) (run-dsp repo-dir alien tmp-dir t82gb) t82gb))
          (t84 (if (or all-p (equal section "fem")) (run-fem repo-dir alien tmp-dir t83) t83))
          (fem2d (if (or all-p (equal section "fem2d")) (run-fem2d repo-dir alien tmp-dir t84) t84))
-         (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir fem2d) fem2d))
+         (bem (if (or all-p (equal section "bem_hmatrix")) (run-bem-hmatrix repo-dir alien tmp-dir fem2d) fem2d))
+         (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir bem) bem))
          (tb (if (or all-p (equal section "bayes_nuts")) (run-bayes-nuts repo-dir alien tmp-dir t85) t85))
          (t86 (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir tb) tb))
          (t87 (if (or all-p (equal section "html5")) (run-html5 repo-dir alien tmp-dir t86) t86))
@@ -6527,7 +6568,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
