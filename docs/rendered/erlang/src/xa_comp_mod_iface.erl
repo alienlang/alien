@@ -1600,7 +1600,7 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
     end,
     Udefs0 = xa_xif_pick(Mforms, ["def", "defun"], nil),
     ImplDefs0 = xa_xif_pick(
-        xa_trmp_iface_add_inherited(Mforms, xa_trm_lower_impls(Mforms, nil)),
+        xa_trxu_iface_inh(Mforms, Ifm, xa_trmp_iface_add_inherited(Mforms, xa_trm_lower_impls(Mforms, nil))),
         ["def", "defun"],
         nil
     ),
@@ -1612,13 +1612,19 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
         true -> Udefs0;
         false -> xa_append_fast(Udefs0, ImplDefs)
     end,
-    Tgen = xa_tgx_iface_records(Forms0b, Ifm, Pins, Privmap, Partial),
+    Tgen0 = xa_tgx_iface_records(Forms0b, Ifm, Pins, Privmap, Partial),
+    Tgen = xa_trxu_pub_recs(Tgen0, Privmap, xa_xif_udefs_sig_types(Udefs, nil), nil),
     SigTypes = case (Privmap =:= nil orelse Privmap =:= []) of
         true -> nil;
         false -> xa_xif_collect_type_syms([Tgen], xa_xif_udefs_sig_types(Udefs, nil))
     end,
     PubMetas = xa_mod_filter_pub_metas(xa_append_fast(Tmetas, Sdmetas), Privmap, GpubSet, GpubKeys, SigTypes, nil),
-    Trmetas = xa_xif_pub_trait_metas(xa_tr_metas(Mforms), Privmap, SigTypes, nil),
+    Trmetas = xa_xif_pub_trait_metas(
+        xa_trxu_metas_inh(xa_tr_metas(Mforms), Mforms, Ifm, nil),
+        Privmap,
+        SigTypes,
+        nil
+    ),
     Metas0 = xa_append_fast(ModMetas, xa_append_fast(PubMetas, xa_append_fast(Trmetas, Tgen))),
     Feat = case (al_truthy(xa_trmp_has_meta2_p(Trmetas)) orelse
         al_truthy(xa_rec_forms_use_p([Udefs, Gdefs, Metas0]))) of

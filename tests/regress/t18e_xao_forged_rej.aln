@@ -1,0 +1,152 @@
+;; regress: modes=o1,noa64
+;; Wave-T18E live: forged transport records are rejected at both ends, and two units generating different bodies
+;; under one instance name never fold. The compiler refuses a malformed or forged `__xa_pimpl_meta` /
+;; `__xa_tdef_meta` / refusal record an interface hands it (`xa-trxu-valid-meta-p`: wrong component or owner,
+;; targets that do not mangle to the component, an unused impl variable, an invalid constraint name), accepting the
+;; well-formed ones (the compiler's reader folds symbol case, so a capitalized head is the linker's to refuse, as
+;; its self-test checks);
+;; the linker refuses a unit interface whose transport record was hand-edited after the compiler wrote it
+;; (`xal-xu-valid-p`, through a wrapper compiler that edits the interface it emits); and when a wrapper edits the
+;; template text one unit's compile receives, that unit's instance of `(Ord (list i64))` differs from its sibling's
+;; and the link fails on the `__xat_gid:` generated-body identity instead of folding; and when a wrapper flips a link
+;; entry of the template text unit C's compile receives to public, that compile refuses the forged claim.
+
+;; Unit A: a trait with a default and a parameterized impl.
+(def- t18-a () -> str
+  (string-join
+    (list "(module ta (export Ord cmp gt)"
+      "  (trait (Ord a) (cmp ((x a) (y a)) -> i64) (def gt ((x a) (y a)) -> bool (> (cmp x y) 0)))"
+      "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))"
+      "  (impl ((a Ord)) (Ord (list a))"
+      "    (def cmp ((x (list a)) (y (list a))) -> i64"
+      "      (cond ((null x) (if (null y) 0 -1)) ((null y) 1)"
+      "            (t (let ((c (cmp (car x) (car y)))) (if (= c 0) (cmp (cdr x) (cdr y)) (sgn c)))))))"
+      "  (def- sgn ((n i64)) -> i64 (cond ((< n 0) -1) ((> n 0) 1) (t 0))))"
+      "")
+    "\n"))
+
+;; Unit C: the entry point; unit D: the same `(list i64)` instance as C.
+(def- t18-c () -> str
+  "(import ta :as a)\n(def main () !io (progn (print (list (a/cmp (list 1 2) (list 1 3)) (d-run))) 0))\n")
+
+;; Unit D.
+(def- t18-d () -> str
+  "(import ta :as a)\n(def d-run () -> i64 (a/cmp (list 4 5) (list 4 5)))\n")
+
+;; True when `needle` occurs in `hay`.
+(def- t18-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t18-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Absolute path of the live compiler (the regress runner starts in the repository root).
+(def- t18-real-cc () -> str !exec
+  (let ((r (sys-exec (list "/bin/pwd") "")))
+    (cat (sub (cadr r) 0 (- (len (cadr r)) 1)) "/build/alien-compiler")))
+
+;; A wrapper compiler: `mm` edits the template text unit D's compile receives, `lf` / `lt` edit the transport
+;; record unit A's interface derivation writes; every compile then runs the real compiler.
+(def- t18-wrapper ((real str) (mode str)) -> str
+  (string-join
+    (list "#!/bin/sh"
+      (cat "real=" real) (cat "mode=" mode)
+      "out=''; prev=''"
+      "for a in \"$@\"; do"
+      "  if [ \"$prev\" = --out ]; then out=$a; fi"
+      "  case $a in *_ext_*_d.aln) if [ \"$mode\" = mm ]; then sed -i 's/(if (= c 0)/(if (= c 1)/' \"$a\"; fi;; esac"
+      "  case $a in *_ext_*_c.aln) if [ \"$mode\" = pc ]; then sed -i 's/(\"ta\\/sgn\" 1 0 0 nil/(\"ta\\/sgn\" 1 0 0 t/' \"$a\"; fi;; esac"
+      "  prev=$a"
+      "done"
+      "\"$real\" \"$@\"; rc=$?"
+      "if [ -n \"$out\" ] && [ -f \"$out\" ]; then"
+      "  if [ \"$mode\" = lf ]; then sed -i 's/(__xa_pimpl_meta \"ta\\/ord\" \"list\"/(__xa_pimpl_meta \"ta\\/ord\" \"LIST\"/' \"$out\"; fi"
+      "  if [ \"$mode\" = lt ]; then sed -i 's/(__xa_tdef_meta \"ta\\/ord\" \"gt\" \"ta\"/(__xa_tdef_meta \"ta\\/ord\" \"gt\" \"tb\"/' \"$out\"; fi"
+      "fi"
+      "exit $rc"
+      "")
+    "\n"))
+
+;; Builds units A, C and D with the wrapper compiler of `mode` and runs `main`, returning stdout + stderr.
+(def- t18-run ((tag str) (mode str)) -> str (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t18e_forged_" (cat tag (str (sys-time-ns)))))
+         (_md (t18-mkpriv dir))
+         (_w1 (write-file (cat dir "/a.aln") (t18-a)))
+         (_w2 (write-file (cat dir "/c.aln") (t18-c)))
+         (_w3 (write-file (cat dir "/d.aln") (t18-d)))
+         (cc (cat dir "/cc.sh"))
+         (_wc (write-file cc (t18-wrapper (t18-real-cc) mode)))
+         (_cm (sys-exec (list "/bin/chmod" "700" cc) ""))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (cat dir (cat "/a.aln\n" (cat dir (cat "/c.aln\n" (cat dir "/d.aln\n")))))))
+         (cache (cat dir "/cache"))
+         (_mc (t18-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--compiler" cc "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    out))
+
+;; Interface phase 2 of a trivial unit with one `(xif-meta <rec>)` items file, returning stdout + stderr.
+(def- t18-iface ((dir str) (tag str) (rec str)) -> str (!io !fs !exec)
+  (let* ((src (cat dir "/u.aln"))
+         (itm (cat dir (cat "/" (cat tag ".itm"))))
+         (_w (write-file itm (cat "((xif-meta " (cat rec "))\n"))))
+         (r (sys-exec (list "./build/alien-compiler" "--call" "xa-xao-iface-with" "--aln-file-arg" src "--aln-file-arg" itm "--raw") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; A transport record of `m/ord` at component `comp` with owner `own` and one template `def`.
+(def- t18-pm ((comp str) (own str) (def str)) -> str
+  (cat "(__xa_pimpl_meta \"m/ord\" \"" (cat comp (cat "\" ((list a)) ((\"a\" \"m/ord\")) \"" (cat own (cat "\" (" (cat def
+    ") ((\"m/count\" 2 0 0 nil (defun (m/count a) ((xs (list a)) (n i64)) -> i64 nil))) (\"null\"))")))))))
+
+;; The well-formed template of `t18-pm`.
+(def- t18-def () -> str
+  "(defun (__xat_bimpl_mz2ford_list_cmp (a m/ord)) ((x (list a)) (y (list a))) -> i64 (m/count x 0))")
+
+;; A transport record of `m/ord` at component `list` with the given targets and impl variables.
+(def- t18-pmx ((targets str) (ivars str)) -> str
+  (cat "(__xa_pimpl_meta \"m/ord\" \"list\" " (cat targets (cat " " (cat ivars (cat " \"m\" (" (cat (t18-def)
+    ") ((\"m/count\" 2 0 0 nil (defun (m/count a) ((xs (list a)) (n i64)) -> i64 nil))) (\"null\"))")))))))
+
+;; A default-method record of `m/ord` method `m` with owner `own`.
+(def- t18-td ((m str) (own str)) -> str
+  (cat "(__xa_tdef_meta \"m/ord\" \"" (cat m (cat "\" \"" (cat own
+    "\" (defun (__xat_tdef_mz2ford_gt (a m/ord)) ((x a) (y a)) -> bool (> (m/cmp x y) 0)) () (\">\"))")))))
+
+;; Compiler verdicts: the well-formed records accepted, every forged one refused.
+(def- t18-compiler-side () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t18e_forged_c" (str (sys-time-ns))))
+         (_md (t18-mkpriv dir))
+         (_ws (write-file (cat dir "/u.aln") "(def f ((x i64)) -> i64 x)\n"))
+         (bad "Malformed XAO interface meta item")
+         (res (list (t18-has (t18-iface dir "ok1" (t18-pm "list" "m" (t18-def))) "XIF1")
+                    (t18-has (t18-iface dir "ok2" (t18-td "gt" "m")) "XIF1")
+                    (t18-has (t18-iface dir "ok3" "(__xa_pimpl_none \"m/ord\" \"list\" \"it calls hid\")") "XIF1")
+                    (t18-has (t18-iface dir "b1" (t18-pm "vec" "m" (t18-def))) bad)
+                    (t18-has (t18-iface dir "b2" (t18-pm "list" "" (t18-def))) bad)
+                    (t18-has (t18-iface dir "b3" (t18-pm "List" "m" (t18-def))) bad)
+                    (t18-has (t18-iface dir "b4" (t18-pm "list" "m" "(defun (__xat_bimpl_mz2ford_list_cmp (a m/ord)) ((x (list a))) -> i64)")) bad)
+                    (t18-has (t18-iface dir "b5" (t18-td "gt" "")) bad)
+                    (t18-has (t18-iface dir "b6" (t18-td "lt" "m")) bad)
+                    (t18-has (t18-iface dir "b7" "(__xa_tdef_none \"m/ord\" \"gt\" \"\")") bad)
+                    (t18-has (t18-iface dir "b9" (t18-pmx "((vec a))" "((\"a\" \"m/ord\"))")) bad)
+                    (t18-has (t18-iface dir "b10" (t18-pmx "((list a))" "((\"a\" \"not a trait\" \"///\"))")) bad)
+                    (t18-has (t18-iface dir "b11" (t18-pmx "((list a))" "((\"a\" \"m/ord\") (\"b\"))")) bad)
+                    (t18-has (t18-iface dir "ok4" (t18-pmx "((list a))" "((\"a\" \"m/ord\"))")) "XIF1")))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    res))
+
+;; Compiler verdicts, then the two hand-edited interfaces and the differing instance bodies at link.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((ok (t18-run "ok" "none"))
+         (lf (t18-run "lf" "lf"))
+         (lt (t18-run "lt" "lt"))
+         (mm (t18-run "mm" "mm"))
+         (pc (t18-run "pc" "pc")))
+    (list (t18-compiler-side)
+      (t18-has ok "(-1 0)")
+      (t18-has lf "malformed interface")
+      (t18-has lt "malformed interface")
+      (t18-has mm "Link error: generated symbol xfn:__xat_impl_taz2ford_list_i64_cmp differs between")
+      (t18-has pc "ta/sgn is linked as a public function by a template of a separately compiled unit"))))

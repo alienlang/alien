@@ -1058,17 +1058,10 @@ def xae_t15_parse_assocs(aes, tname: str, tps, tpset, smap, seen, acc):
             bnds = xae_t15_parse_assoc_bounds(tail(tail(a)), anm, tname, smap, None)
             if (al_truthy(xae_sym_bang_p(head(tail(a)))) or
                 al_truthy(xae_t15_kw_sym_p(base)) or
-                (not al_truthy(xae_qual_name_ok_p(anm))) or
-                al_truthy(xae_user_type_name_clash_p(string_to_symbol(base))) or
-                (anm in tpset)):
+                (not al_truthy(xae_qual_name_ok_p(anm)))):
                 return xae_raise(("Trait error: invalid associated type name " + anm + " in trait " + tname))
-            elif ((anm in seen) or
-                (not (xae_trait_of_method(anm, smap) is None)) or
-                (not (smap.get(string_to_symbol(("__trait_at:" + anm))) is None)) or
-                (not (smap.get(string_to_symbol(("__stype:" + anm))) is None)) or
-                (not (smap.get(string_to_symbol(("__dtype:" + anm))) is None)) or
-                (not (xae_lookup_alias(anm, smap) is None))):
-                return xae_raise(("Trait error: associated type " + anm + " of trait " + tname + " collides with an existing name"))
+            elif (not al_truthy(xae_t15r_assoc_clash(anm, tname, tpset, smap, seen))):
+                return None
             else:
                 return xae_t15_parse_assocs(tail(aes), tname, tps, tpset, smap, map_put(seen, anm, True), cons([anm, bnds], acc))
 
@@ -1431,7 +1424,7 @@ def xae_t15_parse_impl_assocs(bs, trec, tname: str, key: str, tpset, smap, acc):
                 return xae_raise(("Impl error: trait " + tname + " has no associated type " + anm))
             elif (anm in acc):
                 return xae_raise(("Impl error: duplicate binding for associated type " + anm + " in impl " + tname))
-            elif al_truthy(xae_t15_has_uniq_bang_p(ty)):
+            elif (al_truthy(xae_t15r_chk_binding(ty, ty, smap)) and al_truthy(xae_t15_has_uniq_bang_p(ty))):
                 return xae_raise(("Type error: associated type " + anm + " cannot be bound to a unique type"))
             else:
                 xae_validate_type_expr(ty, smap, tpset, {}, None, None)
@@ -1576,7 +1569,8 @@ def xae_t15_pat_tuple_overlap_p(ts1, ts2) -> bool:
     else:
         return None
 
-# Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname`.
+# Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname` (`key` is the
+# new impl's target display, used only in the diagnostic).
 # local
 def xae_t15_chk_overlap(pats, key: str, tname: str, smap) -> bool:
     return xae_t15_chk_overlap_loop(al_map_get_or(smap, string_to_symbol(("__impl_pats:" + tname)), None), pats, key, tname)
@@ -1589,7 +1583,7 @@ def xae_t15_chk_overlap_loop(entries, pats, key: str, tname: str) -> bool:
     else:
         e = head(entries)
         if al_truthy(xae_t15_pat_tuple_overlap_p(pats, al_at(e, 1))):
-            return xae_raise(("Impl error: overlapping impls of trait " + tname + " for " + al_at(e, 0) + " and " + key))
+            return xae_raise(("Impl error: overlapping impls of trait " + tname + " for " + xae_t15r_tgt_disp(al_at(e, 4)) + " and " + key))
         else:
             return xae_t15_chk_overlap_loop(tail(entries), pats, key, tname)
 
@@ -1690,7 +1684,7 @@ def xae_t15_install_impl_defs(dfs, trec, tname: str, key: str, btp, abinds, genv
                 pinfo = xae_parse_params_with_reqs(params_raw, "impl", smap, btp, {})
                 params = al_at(pinfo, 0)
                 preqs = append(al_at(pinfo, 1), al_at(cinfo, 0))
-                clo = xae_make_clo_tr(
+                clo = xae_make_clo_trc(
                     params,
                     body,
                     None,
@@ -1701,7 +1695,14 @@ def xae_t15_install_impl_defs(dfs, trec, tname: str, key: str, btp, abinds, genv
                     al_at(cinfo, 2),
                     xae_opt_pts(xae_params_ptypes(params_raw, btp, smap)),
                     (xae_ret_marker(rawret, btp, smap) if al_truthy(has_ret) else None),
-                    al_at(pinfo, 2)
+                    al_at(pinfo, 2),
+                    xae_caps_of_def(
+                        after1,
+                        {},
+                        None,
+                        (has_ret if al_truthy(has_ret) else xae_caps_typed_params_p(params_raw)),
+                        params_raw
+                    )
                 )
                 ng = xae_env_define_global(xae_impl_fn_sym(tname, key, mnm), clo, genv)
                 return xae_t15_install_impl_defs(tail(dfs), trec, tname, key, btp, abinds, ng, map_put(tbl, string_to_symbol(mnm), True))
@@ -1724,7 +1725,7 @@ def xae_t15_fill_defaults(ms, tname: str, key: str, submap, btp, genv, tbl):
             ret_raw = xae_t15_subst_many(al_at(rec, 2), submap)
             smap = xae_genv_structs(genv)
             pinfo = xae_parse_params_with_reqs(params_raw, "impl", smap, btp, {})
-            clo = xae_make_clo_tr(
+            clo = xae_make_clo_trc(
                 al_at(pinfo, 0),
                 al_at(dvec, 1),
                 None,
@@ -1735,7 +1736,8 @@ def xae_t15_fill_defaults(ms, tname: str, key: str, submap, btp, genv, tbl):
                 None,
                 xae_opt_pts(xae_params_ptypes(params_raw, btp, smap)),
                 xae_ret_marker(ret_raw, btp, smap),
-                al_at(pinfo, 2)
+                al_at(pinfo, 2),
+                xae_caps_spec_mask((head(al_at(dvec, 0)) if pairp(al_at(dvec, 0)) else None), {}, True)
             )
             ng = xae_env_define_global(xae_impl_fn_sym(tname, key, mnm), clo, genv)
             return xae_t15_fill_defaults(tail(ms), tname, key, submap, btp, ng, map_put(tbl, string_to_symbol(mnm), True))
@@ -1777,10 +1779,11 @@ def xae_t15_eval_impl_conc(targets, items, trec, tname: str, smap, genv):
     tys = xae_t15_chk_conc_targets(targets, tname, smap, None)
     key = xae_t15_tuple_key(tys)
     pats = xae_t15_conc_pats(tys, None)
-    _ov = xae_t15_chk_overlap(pats, key, tname, smap)
+    _ov = xae_t15_chk_overlap(pats, xae_t15r_tgt_disp(targets), tname, smap)
     abs_2, dfs = xae_t15_split_impl_items(items, None, None)
     abinds = xae_t15_parse_impl_assocs(abs_2, trec, tname, key, {}, smap, {})
     submap = xae_t15_build_submap(xae_t15_trec_tps(trec), targets, abinds, {})
+    _sg = xae_t15r_chk_mp_sigs(dfs, trec, tname, xae_t15r_tgt_disp(targets), submap, {}, smap)
     tbl1, g1 = xae_t15_install_impl_defs(dfs, trec, tname, key, {}, abinds, genv, {})
     tbl2, g2 = xae_t15_fill_defaults(al_at(trec, 2), tname, key, submap, {}, g1, tbl1)
     _cm = xae_impl_chk_complete(al_at(trec, 2), tbl2, tname, key)
@@ -1811,11 +1814,12 @@ def xae_t15_eval_impl_par(tpdecls, targets, items, trec, tname: str, smap, genv)
         tpset = xae_tparam_set(tps, {})
         pats, _seen = xae_t15_parse_pat_tuple(targets, tpset, tname, smap, {}, None, None)
         key = xae_t15_pat_key(pats, None)
-        _ov = xae_t15_chk_overlap(pats, key, tname, smap)
+        _ov = xae_t15_chk_overlap(pats, xae_t15r_tgt_disp(targets), tname, smap)
         _cv = xae_impl_par_chk_cons(cns, tname, key, smap)
         abs_2, dfs = xae_t15_split_impl_items(items, None, None)
-        abinds = xae_t15_parse_impl_assocs(abs_2, trec, tname, key, tpset, smap, {})
+        abinds = xae_t15_parse_impl_assocs(abs_2, trec, tname, xae_t15r_tgt_disp(targets), tpset, smap, {})
         submap = xae_t15_build_submap(xae_t15_trec_tps(trec), targets, abinds, {})
+        _sg = xae_t15r_chk_mp_sigs(dfs, trec, tname, xae_t15r_tgt_disp(targets), submap, tpset, smap)
         tbl1, g1 = xae_t15_install_impl_defs(dfs, trec, tname, key, tpset, abinds, genv, {})
         tbl2, g2 = xae_t15_fill_defaults(al_at(trec, 2), tname, key, submap, tpset, g1, tbl1)
         _cm = xae_impl_chk_complete(al_at(trec, 2), tbl2, tname, key)
@@ -2067,7 +2071,7 @@ def xae_t15_collect_loop(forms, smap, traits, impls, methods, fsigs):
             mm2 = xae_t15_reg_method_sigs(ms, tnm, methods)
             return xae_t15_collect_loop(tail(forms), smap, map_put(traits, tnm, [tnm, tps, ms, sup_es, dflts]), impls, mm2, fsigs)
         elif (al_equal(h, "impl") and pairp(tail(f))):
-            ni = xae_t15_scan_impl_rec(tail(f), smap, impls)
+            ni = xae_t15_scan_impl_rec(xae_t15r_chk_rec_targets(tail(f), smap), smap, impls)
             return xae_t15_collect_loop(tail(forms), smap, traits, ni, methods, fsigs)
         elif ((al_equal(h, "struct") or al_equal(h, "defstruct")) and
             pairp(tail(f)) and
@@ -2076,7 +2080,11 @@ def xae_t15_collect_loop(forms, smap, traits, impls, methods, fsigs):
             sn = string_downcase(str(head(tail(f))))
             mp = xae_split_mod_prefix(sn)
             mk = (head(mp) + "make-" + tail(mp))
-            return xae_t15_collect_loop(tail(forms), map_put(smap, string_to_symbol(("__t15_ctor:" + mk)), string_to_symbol(sn)), traits, impls, methods, fsigs)
+            return xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, map_put(smap, string_to_symbol(("__t15_ctor:" + mk)), string_to_symbol(sn))), traits, impls, methods, fsigs)
+        elif ((al_equal(h, "struct") or al_equal(h, "defstruct")) and
+            pairp(tail(f)) and
+            pairp(head(tail(f)))):
+            return xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, smap), traits, impls, methods, fsigs)
         elif (al_equal(h, "data") and
             pairp(tail(f)) and
             symbolp(head(tail(f))) and
@@ -2267,7 +2275,7 @@ def xae_t15_rec_audit_top(f, ctx) -> bool:
         elif al_equal(h, "impl"):
             isp = xae_t15_impl_par_form_p(tail(f))
             items = (tail(tail(tail(f))) if al_truthy(isp) else tail(tail(f)))
-            return xae_t15_rec_audit_impl_items(items, ctx)
+            return xae_t15_rec_audit_impl_items(items, xae_t15r_ctx_ivs(ctx, (head(tail(f)) if al_truthy(isp) else None)))
         elif al_truthy(xae_impl_def_head_p(head(f))):
             return xae_t15_rec_audit_def(f, ctx)
         else:
@@ -2410,8 +2418,8 @@ def xae_t15_chk_flow(act, exp, ctx_kind: str) -> bool:
         elif (vecp(act) and al_eq(al_at(act, 0), sym("map"))):
             return xae_raise("Type error: (map ...) does not prove the keys of (record ...)")
         elif (al_eq(act, sym("any")) or al_eq(act, sym("bare-map"))):
-            if (al_eq(ctx_kind, sym("let")) or al_eq(ctx_kind, sym("setq"))):
-                return xae_raise("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter")
+            if (al_eq(ctx_kind, sym("let")) or al_eq(ctx_kind, sym("setq")) or al_eq(ctx_kind, sym("bind"))):
+                return xae_raise(("Type error: cannot cast an untyped value into (record ...) at a " + xae_t15r_binder_word(ctx_kind) + "; pass it through a typed function parameter"))
             elif (not (al_at(exp, 3) is None)):
                 return xae_raise("Type error: cannot cast an untyped value into a record with a named row variable")
             elif al_truthy(xae_t15_ty_has_eff_claim_p(exp)):
@@ -2431,21 +2439,26 @@ def xae_t15_chk_flow(act, exp, ctx_kind: str) -> bool:
     else:
         return True
 
-# Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance).
+# Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance), raising
+# the first failure in the compiler's order (`xa-gtrec-why-rr`): optional-for-required, missing or open-ambiguous keys,
+# extra keys of a closed expectation, an open actual into a closed expectation, then field types.
 # local
 def xae_t15_chk_rec_sub(act, exp) -> bool:
     a_cl = al_at(act, 1)
     a_fm = al_at(act, 2)
     e_cl = al_at(exp, 1)
     e_fm = al_at(exp, 2)
-    if ((not al_truthy(a_cl)) and al_truthy(e_cl)):
-        return xae_raise("Type error: closed record does not accept an open record")
+    xae_t15r_chk_optreq(map_keys(e_fm), a_fm, e_fm)
+    xae_t15r_chk_missing(map_keys(e_fm), a_cl, a_fm, e_fm)
+    if al_truthy(e_cl):
+        xae_t15_chk_rec_no_extra(map_keys(a_fm), e_fm)
     else:
-        xae_t15_chk_rec_exp_keys(map_keys(e_fm), a_cl, a_fm, e_fm)
-        if al_truthy(e_cl):
-            return xae_t15_chk_rec_no_extra(map_keys(a_fm), e_fm)
-        else:
-            return True
+        True
+    if (al_truthy(e_cl) and (not al_truthy(a_cl))):
+        xae_raise("Type error: open record does not fit a closed record")
+    else:
+        True
+    return xae_t15_chk_rec_exp_keys(map_keys(e_fm), a_cl, a_fm, e_fm)
 
 # Checks every expected key against actual record `a-fm` (requiredness, optional absent-on-open, field types).
 # local
@@ -2537,7 +2550,7 @@ def xae_t15_infer_map_lit_loop(args, env, wfmap, ctx, acc):
 def xae_t15_rec_audit_def(f, ctx) -> bool:
     smap = al_at(ctx, 0)
     hinfo = xae_parse_fn_hdr(head(tail(f)))
-    tpset = al_at(hinfo, 2)
+    tpset = xae_t15r_def_tpset(al_at(hinfo, 2), ctx)
     ps = nth(2, f)
     env0 = xae_t15_bind_rec_params(ps, smap, tpset, {})
     after = tail(tail(tail(f)))
@@ -2551,7 +2564,7 @@ def xae_t15_rec_audit_def(f, ctx) -> bool:
     if (al_truthy(xae_t15_rec_ty_p(want)) and al_truthy(xae_t15_rec_ty_p(bty))):
         xae_t15_chk_flow(bty, want, sym("boundary"))
     else:
-        True
+        xae_t15r_chk_rigid_ret(want, body, env0, tpset, ctx)
     return True
 
 # Records `vn -> rty` (or deletes `vn` when `rty` is nil) in the shadow-safe raw-type map stored inside `env`.
@@ -2721,6 +2734,8 @@ def xae_t15_rec_expr_ty(e, env, want, ctx):
             al_truthy(xae_t15_rec_ty_p(al_at(want, 2))) and
             al_truthy(xae_t15_builtin_head_p(h, env, ctx))):
             return xae_t15_rec_cont_lit(args, env, want, ctx)
+        elif al_truthy(xae_t15r_static_hook_p(h, env, ctx)):
+            return xae_t15r_static_hook(h, args, env, ctx)
         else:
             return xae_t15_rec_audit_call(h, args, env, ctx)
 
@@ -2774,7 +2789,7 @@ def xae_t15_rec_bind_vars(vs, ptys, env, ctx):
         if (pairp(v) and symbolp(head(v)) and pairp(tail(v))):
             vn = string_downcase(str(head(v)))
             want = xae_t15_static_ty(head(tail(v)), al_at(ctx, 0), {})
-            xae_t15_chk_flow(pty, want, sym("let"))
+            xae_t15_chk_flow(pty, want, sym("bind"))
             return xae_t15_rec_bind_vars(tail(vs), rest_ptys, xae_t15_env_put_raw(map_put(env, vn, want), vn, head(tail(v))), ctx)
         else:
             vn = (string_downcase(str(v)) if (symbolp(v) and (not (v is None))) else "")

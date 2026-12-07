@@ -2294,7 +2294,7 @@ fn xae_parity_t7_types_unions_and_pids() -> Val {
         ))) {
         if al_truthy(&(xae_assert_run(
                 "t9a-union-in-ret-type-not-refinement",
-                "(def f ((xs (list i64))) -> (list (or i64 str)) xs)\n       (def g ((x i64)) -> (pid (tuple i64 str)) (self))\n       (list (len (f '(1 2))) (pidp (g 1)))",
+                "(def f ((xs (list i64))) -> (list (or i64 str)) xs)\n       (def g ((x i64)) -> (pid (tuple i64 str)) !actors (self))\n       (list (len (f '(1 2))) (pidp (g 1)))",
                 vec![2, true],
                 xae_make_env_ct()
             ))) {

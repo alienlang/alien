@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 205 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 208 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_lam_ret_tag/0, xae_future_sentinel/0, xae_raw_struct_tag/0, xae_nan_map_tag/0, xae_make_raw_struct/2, xae_raw_struct_p/1, xae_raw_struct_rkind/1, xae_raw_struct_inner/1, xae_make_nan_map/2, xae_nan_map_p/1, xae_nan_map_base/1, xae_nan_map_entries/1, xae_mapp/1, xae_vecp/1, xae_plain_vec_p/1, xae_map_len_val/1, xae_vec_unwrap/1, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/6, xae_make_clo_tr/11, xae_make_clo_t/10, xae_make_lam_clo/7, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_raw_ctor/7, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_cidx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_unesc_char/2, xae_scan_str/6, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_skip_shebang/2, xae_parse_lisp/1, xae_assq/2, xae_eqt_new/0, xae_eqt_has/2, xae_eqt_add/2, xae_eqt_get/2, xae_eqt_put/3, xae_push_vec_work/3, xae_push_map_work/3, xae_push_entries_work/2, xae_pure_loop/2, xae_is_pure_p/1, xae_check_pure/2, xae_wire_needs_pack_loop/2, xae_wire_needs_pack_p/1, xae_wp_take/3, xae_wp_split/3, xae_wp_pair_slots/2, xae_wp_push_vec/3, xae_wp_push_map/3, xae_wp_push_entries/2, xae_wp_build/2, xae_wire_pack_loop/5, xae_wire_pack_go/4, xae_wire_pack/1, xae_dag_resolve/2, xae_dag_resolve_list/3, xae_dag_resolve_map/3, xae_dag_resolve_entries/3, xae_wire_unpack_dag_loop/4, xae_wire_unpack/1, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2]).
+-export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_lam_ret_tag/0, xae_future_sentinel/0, xae_raw_struct_tag/0, xae_nan_map_tag/0, xae_make_raw_struct/2, xae_raw_struct_p/1, xae_raw_struct_rkind/1, xae_raw_struct_inner/1, xae_make_nan_map/2, xae_nan_map_p/1, xae_nan_map_base/1, xae_nan_map_entries/1, xae_mapp/1, xae_vecp/1, xae_plain_vec_p/1, xae_map_len_val/1, xae_vec_unwrap/1, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/6, xae_make_clo_trc/12, xae_make_clo_tr/11, xae_make_clo_t/10, xae_make_lam_clo/7, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_raw_ctor/7, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_genv_caps/1, xae_genv_with_caps/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_cidx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_unesc_char/2, xae_scan_str/6, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_skip_shebang/2, xae_parse_lisp/1, xae_assq/2, xae_eqt_new/0, xae_eqt_has/2, xae_eqt_add/2, xae_eqt_get/2, xae_eqt_put/3, xae_push_vec_work/3, xae_push_map_work/3, xae_push_entries_work/2, xae_pure_loop/2, xae_is_pure_p/1, xae_check_pure/2, xae_wire_needs_pack_loop/2, xae_wire_needs_pack_p/1, xae_wp_take/3, xae_wp_split/3, xae_wp_pair_slots/2, xae_wp_push_vec/3, xae_wp_push_map/3, xae_wp_push_entries/2, xae_wp_build/2, xae_wire_pack_loop/5, xae_wire_pack_go/4, xae_wire_pack/1, xae_dag_resolve/2, xae_dag_resolve_list/3, xae_dag_resolve_map/3, xae_dag_resolve_entries/3, xae_wire_unpack_dag_loop/4, xae_wire_unpack/1, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2]).
 -export_type([xae_str_list/0, xae_sym_list/0, xae_str_set/0, xae_str_map/0, xae_str_int_map/0, xae_sym_map/0, xae_str_pair/0, xae_lenv/0, xae_tagged_list/0, xae_callable/0, xae_try_res/0, xae_pred/1]).
 
 %% List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
@@ -261,16 +261,22 @@ xae_genv_mark_hot_if(Sym, Genv) ->
         false -> Genv
     end.
 
-%% Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 13-slot vector.
-% -spec xae_make_clo_tr(any(), any(), xae_lenv(), list(), any(), any(), any(), any(), any(), any(), integer()) -> xae_callable().
-xae_make_clo_tr(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, RestIdx) ->
+%% Builds an interpreted closure carrying contracts, type guards, and optional &rest index in a uniform 14-slot vector
+%% whose last slot is the declared capability mask the call narrows the capability context to (-1: no narrowing).
+% -spec xae_make_clo_trc(any(), any(), xae_lenv(), list(), any(), any(), any(), any(), any(), any(), integer(), any()) -> xae_callable().
+xae_make_clo_trc(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, RestIdx, Caps) ->
     F0 = xae_clo_flags(Reqs, Ens, Decs, Ptypes, Rt, RestIdx),
     F1 = case (al_truthy(xae_any_hot_bi_p(Params)) orelse al_truthy(xae_lenv_has_hot_bi_p(Lenv, nil))) of
         true -> (F0 bor 32);
         false -> F0
     end,
-    Desc = al_vec(['xae-clo', Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, F1, RestIdx]),
+    Desc = al_vec(['xae-clo', Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, F1, RestIdx, Caps]),
     fun() -> Desc end.
+
+%% Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers).
+% -spec xae_make_clo_tr(any(), any(), xae_lenv(), list(), any(), any(), any(), any(), any(), any(), integer()) -> xae_callable().
+xae_make_clo_tr(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, RestIdx) ->
+    xae_make_clo_trc(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, RestIdx, -1).
 
 %% Builds a non-variadic interpreted closure carrying contracts plus parameter/return runtime type guards.
 % -spec xae_make_clo_t(any(), any(), xae_lenv(), list(), any(), any(), any(), any(), any(), any()) -> xae_callable().
@@ -278,7 +284,8 @@ xae_make_clo_t(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt) ->
     xae_make_clo_tr(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, -1).
 
 %% Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
-%% code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+%% code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart). A lambda
+%% keeps the capability context of whoever calls it, as its latent effects are charged to that caller.
 % -spec xae_make_lam_clo(any(), any(), xae_lenv(), list(), any(), any(), integer()) -> xae_callable().
 xae_make_lam_clo(Params, Body, Lenv, Genv, Ptypes, Rt, RestIdx) ->
     F0 = xae_clo_flags(nil, nil, nil, Ptypes, Rt, RestIdx),
@@ -290,7 +297,22 @@ xae_make_lam_clo(Params, Body, Lenv, Genv, Ptypes, Rt, RestIdx) ->
         true -> (F1 bor 32);
         false -> F1
     end,
-    Desc = al_vec(['xae-clo', Params, Body, Lenv, Genv, "<lambda>", nil, nil, nil, Ptypes, Rt, F2, RestIdx]),
+    Desc = al_vec([
+        'xae-clo',
+        Params,
+        Body,
+        Lenv,
+        Genv,
+        "<lambda>",
+        nil,
+        nil,
+        nil,
+        Ptypes,
+        Rt,
+        F2,
+        RestIdx,
+        -1
+    ]),
     fun() -> Desc end.
 
 %% Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
@@ -347,7 +369,7 @@ xae_futurep(V) ->
     end.
 
 %% genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
-%% pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
+%% pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode, capability context.
 %% Reads the global symbol-to-value binding map from evaluator state.
 % local
 % -spec xae_genv_bindings(list()) -> xae_sym_map().
@@ -517,6 +539,18 @@ xae_genv_with_nest_try(Genv, Nt) ->
 % -spec xae_genv_with_arena_depth(list(), integer()) -> list().
 xae_genv_with_arena_depth(Genv, Nad) ->
     al_put(Genv, 15, Nad).
+
+%% Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
+%% of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
+%% `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+% -spec xae_genv_caps(list()) -> integer().
+xae_genv_caps(Genv) ->
+    al_vec_get_or(Genv, 18, xae_caps_all()).
+
+%% Returns updated evaluator state with a replaced capability context.
+% -spec xae_genv_with_caps(list(), integer()) -> list().
+xae_genv_with_caps(Genv, C) ->
+    al_put(Genv, 18, C).
 
 %% Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
 % -spec xae_lenv_find(K, list({K, V})) -> any().
@@ -2327,7 +2361,8 @@ xae_snap_clo(Desc, Sub) ->
         al_vec_get_or(Desc, 9, nil),
         RtWire,
         IsLam,
-        al_vec_get_or(Desc, 12, -1)
+        al_vec_get_or(Desc, 12, -1),
+        al_vec_get_or(Desc, 13, -1)
     ]).
 
 %% Snapshots pure values, builtins, futures, and closures (up to bounded depth) from a lexical env for child actors.
@@ -2473,7 +2508,8 @@ xae_snap_genv(Genv) ->
         xae_genv_node(Genv),
         xae_genv_peers(Genv),
         xae_genv_structs(Genv),
-        xae_genv_ctr(Genv)
+        xae_genv_ctr(Genv),
+        xae_genv_caps(Genv)
     ]).
 
 %% Reconstructs a live lexical environment from a spawned actor's serialized closure snapshot.
@@ -2524,7 +2560,7 @@ xae_restore_val(Sval, Genv) ->
                         case al_truthy(IsLam) of
                             true -> xae_make_lam_clo(al_at(Sval, 1), al_at(Sval, 2), Rlenv, Genv, Ptypes, Rt, RestIdx);
                             false ->
-                                xae_make_clo_tr(
+                                xae_make_clo_trc(
                                     al_at(Sval, 1),
                                     al_at(Sval, 2),
                                     Rlenv,
@@ -2535,7 +2571,8 @@ xae_restore_val(Sval, Genv) ->
                                     nil,
                                     Ptypes,
                                     Rt,
-                                    RestIdx
+                                    RestIdx,
+                                    al_vec_get_or(Sval, 11, -1)
                                 )
                         end
                     end
@@ -2563,7 +2600,10 @@ xae_actor_entry(FnSnap, Args, GenvSnap, SpawnerPid) ->
     Cg1 = xae_genv_with_node(Cg0, al_at(GenvSnap, 1)),
     Cg2 = xae_genv_with_peers(Cg1, al_at(GenvSnap, 2)),
     Cg3 = xae_genv_with_structs(Cg2, al_at(GenvSnap, 3)),
-    Cg4 = xae_genv_with_ctr(Cg3, al_at(GenvSnap, 4)),
+    Cg4 = xae_genv_with_caps(
+        xae_genv_with_ctr(Cg3, al_at(GenvSnap, 4)),
+        al_vec_get_or(GenvSnap, 5, xae_caps_all())
+    ),
     Smap = al_at(GenvSnap, 0),
     Cgenv = xae_restore_genv_loop(Smap, maps:keys(Smap), Cg4),
     Fn = xae_restore_val(FnSnap, Cgenv),

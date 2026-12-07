@@ -1136,11 +1136,7 @@ def xa_tr_rw_method_1(hn, args, tys, tps, ctx, st):
 def xa_tr_rw_bmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, dty, rty):
     head_2 = (xa_tr_ty_head(dty) if (pairp(dty) and al_truthy(xa_proper_list_p(dty))) else None)
     pr = (None if (head_2 is None) else xa_avl_get(("p:" + (tlow + ("|" + head_2))), ctx))
-    _im = (
-        raise_err(("Type error: type " + (xa_tr_ty_disp_of(dty, ctx) + (" does not implement trait " + tdisp))))
-        if (pr is None)
-        else True
-    )
+    _im = (True if al_truthy(pr) else (xa_trxu_refused(tdisp, xa_tr_ty_show(dty), xa_trxu_pimpl_refusal(tlow, xa_tr_zenc(head_2), ctx)) if (al_truthy(head_2) and al_truthy(xa_trxu_pimpl_refusal(tlow, xa_tr_zenc(head_2), ctx))) else raise_err(("Type error: type " + (xa_tr_ty_disp_of(dty, ctx) + (" does not implement trait " + tdisp))))))
     rec = tail(pr)
     targs = nth(1, rec)
     tas = tail(dty)
@@ -1994,7 +1990,8 @@ def xa_tr_pass_b(forms, ctx0):
 # Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
 # table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
 # defining unit checked them), and only the instances reached from this unit's code are emitted.
-def xa_tr_pass_b_x(forms, extra, ctx0):
+def xa_tr_pass_b_x(forms00, extra, ctx0):
+    forms = xa_trxu_strip_tdefs(forms00)
     ctx = xa_tr_collect_sigs((forms if (extra is None) else xa_append_fast(forms, extra)), xa_tr_collect_dmetas(forms, ctx0))
     _col = xa_tr_chk_collisions(xa_avl_keys_stk([ctx], None), ctx)
     _atc = xa_trat_chk_def_collisions(xa_avl_keys_stk([ctx], None), ctx)
@@ -2161,10 +2158,13 @@ def xa_expand_macros_seeded_x(forms0, ifm, tgen, privmap, plan_p):
         pre = xa_expand_seeded_pre_b(forms0, ifm, al_bool((not (tgen is None))))
         res0 = head(pre)
         pa = tail(pre)
-        lk = (tail(xa_tgx_plan(res0, privmap)) if (al_truthy(plan_p) and al_truthy(pa)) else None)
+        lk = (tail(xa_tgx_plan(res0, privmap, tail(pa))) if (al_truthy(plan_p) and al_truthy(pa)) else None)
         imp = (None if (pa is None) else xa_tgx_inject(res0, ifm, tgen))
         return cons(
-            xa_mod_enforce_privs_opts((res0 if (pa is None) else xa_tr_pass_b_x(res0, imp, tail(pa))), None),
+            xa_mod_enforce_privs_opts(
+                (res0 if (pa is None) else xa_tr_pass_b_x(res0, imp, xa_trxu_seed_b(tgen, tail(pa)))),
+                None
+            ),
             lk
         )
 

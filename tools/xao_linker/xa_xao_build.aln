@@ -1728,7 +1728,8 @@
     ((and (pairp xs) (xal-tgen-name-p (car xs))) (xal-tgen-frees-p (cdr xs)))
     (t nil)))
 
-;; Parsed `__xa_tgen_meta` records among a list of pulled metadata texts.
+;; Parsed `__xa_tgen_meta` records among a list of pulled metadata texts, plus the import shape of the Wave-T18E
+;; parameterized-impl and default-method records (`xal-xu-tgen-forms`), whose link and free lists work the same way.
 (def xal-tgen-forms ((metas xal-StrList) (acc (list any))) -> (list any)
   (if (null metas)
     acc
@@ -1736,7 +1737,7 @@
       (if (string-eq-at (car metas) 0 "(__xa_tgen_meta")
         (let ((r (try-parse-lisp (car metas))))
           (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (cons (car (at r 1)) acc) acc))
-        acc))))
+        (xal-xu-tgen-forms (car metas) acc)))))
 
 ;; Adds every string of a list to a set unless `self` (the caller's own definitions) holds it.
 (def xal-tgen-add-names (xs (self xal-StrSet) (acc xal-StrSet)) -> xal-StrSet

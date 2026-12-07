@@ -214,7 +214,7 @@ def xae_test_t15_assoc():
                         if al_truthy(xae_assert_err_msg(
                             "t15-assoc-namespace-collide",
                             "(struct Elem (v i64))\n       (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))",
-                            "collides with an existing name",
+                            "collides with type elem",
                             xae_make_env()
                         ))
                         else None

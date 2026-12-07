@@ -2265,7 +2265,11 @@ xa_xao_chk_ifitems(Xs) ->
                                                                                                     case case (Mh =:= "__xa_tgen_none") of true -> xa_tgx_valid_none_p(M); false -> nil end of
                                                                                                         AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                                                         _ ->
-                                                                                                            ((Mh =:= "__xa_xif_feat") andalso (al_cdr(M) =:= ["t15"]))
+                                                                                                            case case al_truthy(xa_trxu_meta_p(M)) of true -> xa_trxu_valid_meta_p(M); false -> nil end of
+                                                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                                                _ ->
+                                                                                                                    ((Mh =:= "__xa_xif_feat") andalso (al_cdr(M) =:= ["t15"]))
+                                                                                                            end
                                                                                                     end
                                                                                             end
                                                                                     end

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: a field typed by a closed singleton union is a declared union for exhaustive `case`, and its
 ;; runtime guard is the union guard.
 (type Method (or 'get 'post))

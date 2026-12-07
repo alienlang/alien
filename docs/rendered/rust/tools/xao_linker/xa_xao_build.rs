@@ -2760,7 +2760,8 @@ pub fn xal_tgen_frees_p(xs: Val) -> bool {
     }
 }
 
-/// Parsed `__xa_tgen_meta` records among a list of pulled metadata texts.
+/// Parsed `__xa_tgen_meta` records among a list of pulled metadata texts, plus the import shape of the Wave-T18E
+/// parameterized-impl and default-method records (`xal-xu-tgen-forms`), whose link and free lists work the same way.
 pub fn xal_tgen_forms(metas: XalStrlist, acc: Vec<Val>) -> Vec<Val> {
     if metas.is_none() {
         acc
@@ -2775,7 +2776,7 @@ pub fn xal_tgen_forms(metas: XalStrlist, acc: Vec<Val>) -> Vec<Val> {
                 }
             }
         } else {
-            acc
+            xal_xu_tgen_forms(head(metas), acc)
         })
     }
 }

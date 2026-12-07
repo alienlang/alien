@@ -528,10 +528,11 @@
            (clenv (if (or (not (fx= (len tpset) 0)) (not (fx= (len effset) 0)))
                     (cons (cons '__xa_tscope (cons tpset effset)) lenv)
                     lenv))
-           (clo (xae-make-clo-tr params cbody clenv genv (str fname) reqs ens decs
+           (clo (xae-make-clo-trc params cbody clenv genv (str fname) reqs ens decs
                   (xae-opt-pts (xae-params-ptypes (cadr args) tpset smap))
                   (if has-ret (xae-ret-marker (car rpair) tpset smap) nil)
-                  rest-idx))
+                  rest-idx (xae-caps-of-def after1 effset (at hinfo 3) (or has-ret (xae-caps-typed-params-p (cadr args)))
+                             (cadr args))))
            (ng0 (xae-env-define-global fname clo genv))
            (ng (xae-xat-register-def fname cns (cadr args) tpset has-ret (car rpair) reqs ens decs body ng0)))
       (values fname ng))))
@@ -747,11 +748,12 @@
        (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
          (xae-eval-thread-steps-d (cdr args) v0 lenv ng1 d))))))
 
-;; Run the evaluator catch boundary with synchronized depth and restore it on return.
+;; Run the evaluator catch boundary with synchronized depth and restore it on return, together with the capability
+;; context (a `return-val` may unwind out of a callee that narrowed it).
 (def- xae-eval-catch-return-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let ((g-sync (xae-sync-depth genv d)))
     (bind (v ng1) (xae-eval-catch args lenv g-sync)
-      (values v (xae-unsync-depth genv g-sync ng1)))))
+      (values v (xae-genv-with-caps (xae-unsync-depth genv g-sync ng1) (xae-genv-caps genv))))))
 
 ;; Declare an extern-c binding whose body reports unsupported foreign execution.
 (def- xae-eval-extern-c (args genv)

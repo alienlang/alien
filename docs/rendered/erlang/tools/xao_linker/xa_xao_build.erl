@@ -3032,7 +3032,8 @@ xal_tgen_frees_p(Xs) ->
         end
     end.
 
-%% Parsed `__xa_tgen_meta` records among a list of pulled metadata texts.
+%% Parsed `__xa_tgen_meta` records among a list of pulled metadata texts, plus the import shape of the Wave-T18E
+%% parameterized-impl and default-method records (`xal-xu-tgen-forms`), whose link and free lists work the same way.
 % -spec xal_tgen_forms(xal_strlist(), list(any())) -> list(any()).
 xal_tgen_forms(Metas, Acc) ->
     case (Metas =:= nil orelse Metas =:= []) of
@@ -3047,7 +3048,7 @@ xal_tgen_forms(Metas, Acc) ->
                             true -> al_cons(al_car(al_at(R, 1)), Acc);
                             false -> Acc
                         end;
-                    false -> Acc
+                    false -> xal_xu_tgen_forms(al_car(Metas), Acc)
                 end
             )
     end.

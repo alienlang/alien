@@ -422,7 +422,10 @@ pub fn xal_run_self_test_sigs() -> Option<String> {
                                 xal_st_sigs_unique(),
                                 || al_or(
                                     xal_st_sigs_effects(),
-                                    || al_or(xal_run_self_test_t14_tgen(), || al_or(xal_run_self_test_t15(), || xal_st_ref_marks()))
+                                    || al_or(
+                                        xal_run_self_test_t14_tgen(),
+                                        || al_or(xal_run_self_test_t15(), || al_or(xal_st_ref_marks(), || xal_run_self_test_xu()))
+                                    )
                                 )
                             )
                         )

@@ -2182,6 +2182,8 @@ function xalXifValidMetaP(m) {
                               );
                             } else if (al_truthy(xalT15MemberP(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"]))) {
                               return xalXifValidMeta2P(h, m, f);
+                            } else if (al_truthy(xalXuHeadP(h))) {
+                              return xalXuValidP(h, m, f);
                             } else {
                               return null;
                             }
@@ -3920,6 +3922,8 @@ function xalXifMetaName(m) {
 function xalXifMetaDupKey(m) {
   if (al_truthy(xalT15MemberP(xalT15MetaHead(m), ["__xa_impl_meta2", "__xa_xif_feat"]))) {
     return null;
+  } else if (al_truthy(xalXuHeadP(xalT15MetaHead(m)))) {
+    return xalXuDupKey(m);
   } else {
     return xalXifMetaDupKey1(m);
   }
@@ -3967,6 +3971,10 @@ function xalXifDupKindMsg(kind) {
     return "Link error: duplicate impl of trait ";
   } else if (al_equal(kind, "tgen")) {
     return "Link error: duplicate constrained generic template ";
+  } else if (al_equal(kind, "pimpl")) {
+    return "Link error: duplicate parameterized impl template transport of trait ";
+  } else if (al_equal(kind, "tdef")) {
+    return "Link error: duplicate default method template of trait ";
   } else {
     return "Link error: duplicate struct/data type ";
   }
@@ -4482,7 +4490,7 @@ function xalImportedDescs(names, tname, acc) {
 /** @param {bigint} i @param {bigint} n @param {XalIdxvecmap} imap @param {XalStrlist} paths @param {XalIntmap} seen */
 function xalXifDupCheck(i, n, imap, paths, seen) {
   if ((i >= n)) {
-    return xalT15OverlapCheck(0n, n, imap, paths, null);
+    return xalXuCoherence(n, imap, paths);
   } else {
     const r = xalXifDupMetas(al_at((imap.get(i) ?? null), 1n), i, paths, seen);
     if (al_truthy(head(r))) {

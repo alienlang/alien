@@ -1,0 +1,17 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: an untyped definition parameter is gradual `any`, so it never flows into `(vec (Router !pure) N)`.
+;; Router / Wrap / Holder / Cb: effect-parameterized and effect-claiming structs shared by the T18E effect cases.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+(struct (Wrap !e) (r (Router !e)))
+(struct Holder (r (Router !pure)))
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") x)
+(def pure-h ((x i64)) -> i64 (+ x 1))
+(def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+(def pure-run1 ((rs (vec (Router !pure)))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+(def pure-runl ((rs (list (Router !pure)))) -> i64 (funcall (Router-h (car rs)) 41))
+(def pure-r ((r (Router !pure))) -> i64 (funcall (Router-h r) 41))
+(def pure-w ((w (Wrap !pure))) -> i64 (funcall (Router-h (Wrap-r w)) 41))
+(def pure-cb ((f (fn (i64) i64 !pure))) -> i64 (funcall f 41))
+(def take-h ((h Holder)) -> i64 (funcall (Router-h (Holder-r h)) 41))
+(def launder (rs) -> i64 (pure-run rs))
+(def main () -> i64 !io (launder (vec (make-Router io-fn))))

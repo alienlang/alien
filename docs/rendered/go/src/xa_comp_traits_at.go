@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -917,21 +917,29 @@ func xaTratCollectProjs(stk any, tps any, ctx any, seen any, acc any) any {
 }
 
 // Adds each synthetic parameter of `projs` (not fixed by an equality constraint) to the abstract mode map with the
-// bounds its associated type declares, returning `(mode-map . header-symbols)`.
+// bounds its associated type declares, returning `(mode-map . header-symbols)`. A projection that normalized to a
+// plain type (the binding of the parameterized impl a default method's check copy belongs to) needs none.
 func xaTratAddSkolems(projs any, tps any, ctx any, hs any) any {
 	if (projs == nil) {
 		return alCons(tps, reverse(hs))
+	} else if (pairp(alHead(projs)) == nil) {
+		return xaTratAddSkolems(alTail(projs), tps, ctx, hs)
 	} else {
-		p := alHead(projs)
-		eh := xaAvlGet(" ?eqs", tps)
-		fixed := alAnd(eh, func() any { return xaTratEqLookup(xaTrTyKey(p), alTail(eh)) })
-		nm := xaTratSkolemName(p)
-		bs := xaTratAssocBounds(stringDowncase(alStr(alHead(p))), ctx)
-		if (alTruthy(fixed) || alTruthy(xaStrInListP(nm, xaTratSymNames(hs, nil)))) {
-			return xaTratAddSkolems(alTail(projs), tps, ctx, hs)
-		} else {
-			return xaTratAddSkolems(alTail(projs), xaAvlPut(nm, bs, tps), ctx, alCons(alSym(nm), hs))
-		}
+		return xaTratAddSkolems1(projs, tps, ctx, hs)
+	}
+}
+
+// One projection of `xa-trat-add-skolems`.
+func xaTratAddSkolems1(projs any, tps any, ctx any, hs any) any {
+	p := alHead(projs)
+	eh := xaAvlGet(" ?eqs", tps)
+	fixed := alAnd(eh, func() any { return xaTratEqLookup(xaTrTyKey(p), alTail(eh)) })
+	nm := xaTratSkolemName(p)
+	bs := xaTratAssocBounds(stringDowncase(alStr(alHead(p))), ctx)
+	if (alTruthy(fixed) || alTruthy(xaStrInListP(nm, xaTratSymNames(hs, nil)))) {
+		return xaTratAddSkolems(alTail(projs), tps, ctx, hs)
+	} else {
+		return xaTratAddSkolems(alTail(projs), xaAvlPut(nm, bs, tps), ctx, alCons(alSym(nm), hs))
 	}
 }
 
@@ -1837,8 +1845,9 @@ func xaTrmpGenIdent(txt any) any {
 
 // `CAP_EXPORT __xat_gid:<fn> <identity>` object lines for every compiler-generated (`__xat_`) function of a unit:
 // the generated-body identity the linker requires to agree before it folds two units' definitions of one
-// generated symbol (carried in the CAP_EXPORT table under a name no function can take).
-func xaTrmpFmtGenIdents(names any, funs any, sigs any, objid any, acc any) any {
+// generated symbol (carried in the CAP_EXPORT table under a name no function can take). `gctx` is the identity
+// context of `xa-trxu-gid-ctx`, which gives the members of a recursive generated group their group identity.
+func xaTrmpFmtGenIdents(names any, funs any, gctx any, objid any, acc any) any {
 	if (names == nil) {
 		return acc
 	} else {
@@ -1848,7 +1857,7 @@ func xaTrmpFmtGenIdents(names any, funs any, sigs any, objid any, acc any) any {
 		return xaTrmpFmtGenIdents(
 			alTail(names),
 			funs,
-			sigs,
+			gctx,
 			objid,
 			func() any {
 				if (hit == nil) {
@@ -1858,7 +1867,7 @@ func xaTrmpFmtGenIdents(names any, funs any, sigs any, objid any, acc any) any {
 						"CAP_EXPORT ",
 						xaXaoEsc(alCat("__xat_gid:", low)),
 						" ",
-						alStr(xaTrmpGidOf(nm, hit, sigs, objid)),
+						alStr(xaTrxuGid(nm, hit, gctx, objid)),
 						"\n",
 					), acc)
 				}
@@ -1892,7 +1901,7 @@ func xaTrmpFmtCapGid(pubs any, mod any, objid any, acc any) any {
 	return xaTrmpFmtGenIdents(
 		xaCmodXcmfunord(mod),
 		xaCmodXcmfuns(mod),
-		xaTrmpGidSigs(mod),
+		xaTrxuGidCtx(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), xaTrmpGidSigs(mod), objid),
 		objid,
 		xaXaoFmtCapExports(pubs, mod, acc),
 	)
@@ -1913,7 +1922,7 @@ func xaTrmpCexpGid(pubs any, mod any, objid any) any {
 	return xaTrmpGenIdentPut(
 		xaCmodXcmfunord(mod),
 		xaCmodXcmfuns(mod),
-		xaTrmpGidSigs(mod),
+		xaTrxuGidCtx(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), xaTrmpGidSigs(mod), objid),
 		objid,
 		xaXao6CollectCexp(pubs, mod, map[any]any{}),
 	)
@@ -1921,7 +1930,7 @@ func xaTrmpCexpGid(pubs any, mod any, objid any) any {
 
 // Puts the generated-body identity of every compiler-generated (`__xat_`) function of a unit into an XAO7
 // CAP_EXPORT map under `__xat_gid:<fn>` (the binary-object twin of `xa-trmp-fmt-gen-idents`).
-func xaTrmpGenIdentPut(names any, funs any, sigs any, objid any, mp any) any {
+func xaTrmpGenIdentPut(names any, funs any, gctx any, objid any, mp any) any {
 	if (names == nil) {
 		return mp
 	} else {
@@ -1931,9 +1940,9 @@ func xaTrmpGenIdentPut(names any, funs any, sigs any, objid any, mp any) any {
 		return xaTrmpGenIdentPut(
 			alTail(names),
 			funs,
-			sigs,
+			gctx,
 			objid,
-			func() any { if (hit == nil) { return mp }; return alPut(mp, alCat("__xat_gid:", low), xaTrmpGidOf(nm, hit, sigs, objid)) }(),
+			func() any { if (hit == nil) { return mp }; return alPut(mp, alCat("__xat_gid:", low), xaTrxuGid(nm, hit, gctx, objid)) }(),
 		)
 	}
 }

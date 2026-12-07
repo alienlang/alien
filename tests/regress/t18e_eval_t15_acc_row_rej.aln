@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: an accessor result whose record field has the wrong type is rejected at a row-polymorphic
+;; parameter by alien-eval exactly as by the compiler (it used to be treated as an untyped value).
+(struct Pt (pos (record (:x str) (:y i64))) (tag str))
+(def (get-x r) ((p (record (:x i64) &open r))) -> i64 (get p (quote :x)))
+(def main () -> i64
+  (let ((p (make-pt (map (quote :x) "s" (quote :y) 4) "a")))
+    (get-x (pt-pos p))))
