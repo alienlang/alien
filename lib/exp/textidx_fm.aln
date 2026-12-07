@@ -44,8 +44,8 @@
       ((r/Err msg) (r/Err msg)) ((r/Ok sa) (r/Ok (column (packed x) sa)))))
 
   ;; Ordered symbol zero exists only at the primary row; all literal bytes are shifted up.
-  (def- symbol-at ((x u8-vec) (primary i64) (row i64)) -> i64
-    (if (fx= primary row) 0 (fx+ 1 (u8-vec-ref x row))))
+  (defmacro symbol-at (x primary row)
+    `(let ((row# ,row)) (if (fx= ,primary row#) 0 (fx+ 1 (u8-vec-ref ,x row#)))))
 
   ;; Count occurrences of the augmented alphabet.
   (def- counts ((x u8-vec) (p i64) (i i64) (out !i32-vec)) -> i32-vec
@@ -106,40 +106,65 @@
   (def- count-tail ((x str) (b i64) (i i64) (end i64) (n i64)) -> i64
     (if (fx= i end) n (count-tail x b (fx+ i 1) end (fx+ n (if (fx= (byte x i) b) 1 0)))))
 
-  ;; Seven 7-bit additions independently set a high bit when the XOR byte is nonzero.
+  ;; One flag bit (bit 0 of each byte) for every zero byte of a 56-bit word; seven 7-bit additions set a
+  ;; high bit exactly when the byte is nonzero.
+  (defmacro zero-flags (d)
+    `(let* ((d# ,d) (nonzero# (fxor d# (fx+ (fxand d# 35887507618889599) 35887507618889599))))
+       (fxshr (fxand (fxxor nonzero# 36170086419038336) 36170086419038336) 7)))
+
   ;; Each byte accumulator stays below 19 over one 128-row block, so there is no carry across lanes.
+  ;; The last partial word is read as the seven bytes ending at end with the already counted low bytes
+  ;; masked off, so a residual of 1 to 6 bytes costs one load and no per-byte branch.
   (def- count-words ((x str) (b i64) (broadcast i64) (i i64) (end i64) (n i64) (acc i64)) -> i64
-    (if (fx> (fx+ i 7) end)
-      (count-tail x b i end (fx+ n (fxand (fxshr (fx* acc 282578800148737) 48) 255)))
-      (let* ((d (fxxor (bytes-u56-at x i) broadcast))
-             (nonzero (fxor d (fx+ (fxand d 35887507618889599) 35887507618889599)))
-             (zero-bits (fxshr (fxand (fxxor nonzero 36170086419038336) 36170086419038336) 7)))
-        (count-words x b broadcast (fx+ i 7) end n (fx+ acc zero-bits)))))
+    (cond
+      ((fx<= (fx+ i 7) end)
+       (count-words x b broadcast (fx+ i 7) end n (fx+ acc (zero-flags (fxxor (bytes-u56-at x i) broadcast)))))
+      ((or (fx= i end) (fx< end 7))
+       (count-tail x b i end (fx+ n (fxand (fxshr (fx* acc 282578800148737) 48) 255))))
+      (t (let* ((flags (zero-flags (fxxor (bytes-u56-at x (fx- end 7)) broadcast)))
+                (live (fxand flags (fxshl 72057594037927935 (fxshl (fx- (fx+ i 7) end) 3)))))
+           (fx+ n (fxand (fxshr (fx* (fx+ acc live) 282578800148737) 48) 255))))))
 
-  ;; Exclusive occurrence rank scans at most 127 bytes, seven at a time where possible.
+  ;; Count bytes equal to b in [i, end): the loop shape the optimizer runs as a 16-lane byte compare.
+  (def- count-groups ((x str) (b i64) (i i64) (end i64) (n i64)) -> i64
+    (if (fx< i end) (count-groups x b (fx+ i 1) end (if (fx= (byte x i) b) (fx+ n 1) n)) n))
+
+  ;; Exclusive occurrence rank of byte b (checkpoint lane slot) below row end: the 128-row checkpoint plus at most
+  ;; 127 bytes, whole 16-byte groups by vector compare and then at most 15 bytes by 7-byte SWAR. The sentinel
+  ;; placeholder at row p is never a byte occurrence.
+  (defmacro occ-at (x cps width p slot b end)
+    `(let* ((end# ,end) (b# ,b) (x# ,x) (p# ,p) (block# (fxshr end# 7)) (base# (fxshl block# 7))
+            (mid# (fx- end# (fxand (fx- end# base#) 15)))
+            (partial# (count-words x# b# (fx* b# 282578800148737) mid# end#
+                                   (count-groups x# b# base# mid# (lane ,cps (fx+ (fx* block# ,width) ,slot))) 0)))
+       (if (and (fx= b# 0) (fx>= p# base#) (fx< p# end#)) (fx- partial# 1) partial#)))
+
+  ;; Exclusive occurrence rank of augmented symbol sym (lane slot) below row end.
   (def- occ ((rank Rank) (sym i64) (slot i64) (end i64)) -> i64
-    (let* ((block (fxshr end 7)) (base (fxshl block 7)) (p (rank-primary rank))
-           (offset (fx+ (fx* block (rank-width rank)) slot)) (b (fx- sym 1))
-           (partial (count-words (rank-column rank) b (fx* b 282578800148737) base end (lane (rank-checkpoints rank) offset) 0)))
-      (if (and (fx= b 0) (fx>= p base) (fx< p end)) (fx- partial 1) partial)))
+    (occ-at (rank-column rank) (rank-checkpoints rank) (rank-width rank) (rank-primary rank) slot (fx- sym 1) end))
 
-  ;; Narrow the half-open interval from the final pattern byte back to the first.
-  (def- backward ((r Rank) (q u8-vec) (i i64) (lo i64) (hi i64)) -> (pair i64 i64)
+  ;; Narrow the half-open interval from the final pattern byte back to the first; the index fields stay
+  ;; unpacked across the whole search.
+  (def- backward ((x str) (cps i32-vec) (width i64) (p i64) (starts i32-vec) (lanes i32-vec) (q u8-vec)
+                  (i i64) (lo i64) (hi i64)) -> (pair i64 i64)
     (if (or (fx< i 0) (fx= lo hi)) (cons lo hi)
-      (let* ((c (fx+ 1 (u8-vec-ref q i))) (slot (lane (rank-lanes r) c)))
+      (let* ((c (fx+ 1 (u8-vec-ref q i))) (slot (lane lanes c)))
         (if (fx< slot 0) (cons 0 0)
-          (let ((start (lane (rank-starts r) c)))
-            (backward r q (fx- i 1) (fx+ start (occ r c slot lo)) (fx+ start (occ r c slot hi))))))))
+          (let ((start (lane starts c)) (b (fx- c 1)))
+            (backward x cps width p starts lanes q (fx- i 1) (fx+ start (occ-at x cps width p slot b lo))
+                      (fx+ start (occ-at x cps width p slot b hi))))))))
 
   ;; The first row in the augmented SA is the virtual empty suffix at text length.
   (def- suffix-pos ((sa i32-vec) (row i64)) -> i64
     (if (fx= row 0) (len sa) (lane sa (fx- row 1))))
 
-  ;; Record samples by suffix value, not by row, so LF reaches one in fewer than stride steps.
+  ;; Record samples by suffix value, not by row, so LF reaches one in fewer than stride steps. A power-of-two
+  ;; stride tests the nonnegative position with a mask instead of a division.
   (def- build-samples ((sa i32-vec) (stride i64) (row i64) (j i64) (mask i64)
                        (bits !i64-vec) (before !i32-vec) (pos !i32-vec)) -> Samples
     (if (fx> row (len sa)) (make-samples bits before pos)
-      (let* ((block (fxshr row 5)) (bit (fxand row 31)) (p (suffix-pos sa row)) (keep (fx= (fxmod p stride) 0))
+      (let* ((block (fxshr row 5)) (bit (fxand row 31)) (p (suffix-pos sa row))
+             (keep (fx= (if (fx= (fxand stride (fx- stride 1)) 0) (fxand p (fx- stride 1)) (fxmod p stride)) 0))
              (head (if (fx= bit 0) 0 mask)) (next (if keep (fxor head (fxshl 1 bit)) head))
              ((before !i32-vec) (if (fx= bit 0) (put before block j) before))
              ((bits !i64-vec) (if (or (fx= bit 31) (fx= row (len sa))) (put bits block next) bits))
@@ -183,7 +208,9 @@
     (let ((m (len pattern)) (n (len (rank-column rank))))
       (cond ((not (s/textidx-budget? lim m m)) (r/Err "textidx: FM pattern exceeds limits"))
             ((fx= m 0) (r/Ok (if find (boundaries (i32-vec-make n 0) 0) n)))
-            (t (let* ((range (backward rank (packed pattern) (fx- m 1) 0 n)) (size (fx- (cdr range) (car range))))
+            (t (let* ((range (backward (rank-column rank) (rank-checkpoints rank) (rank-width rank) (rank-primary rank)
+                                       (rank-starts rank) (rank-lanes rank) (packed pattern) (fx- m 1) 0 n))
+                      (size (fx- (cdr range) (car range))))
                  (r/Ok (if find (s/textidx-sort-positions (locate rank samples (car range) 0 (i32-vec-make size 0))) size)))))))
 
   ;; Assemble only after the caller checks all alphabet-dependent packed extents.
