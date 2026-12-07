@@ -1993,7 +1993,7 @@ func onAck(c QConn, i int64, rs []struct{ Head int64; Tail int64 }, now int64) Q
 			if (acked == nil) {
 				return c
 			} else {
-				af := qtx.ackFold(sent, qconnCc(c), acked, now)
+				af := qtx.ackFold(sent, qconnCc(c), acked, rs, now)
 				lp := snGet(sent, largest)
 				cc1 := func() any { if (lp == nil) { return alTail(af) }; return qcc.cubicRttUpdate(alTail(af), alWrap((now - qsentTime(lp)))) }()
 				sp2 := qspaceWithLargestAcked(qspaceWithSent(sp, alHead(af)), imax(largest, qspaceLargestAcked(sp)))
@@ -2186,7 +2186,7 @@ func resetLocal(c QConn, sid int64, code int64) QConn {
 		} else {
 			return maybeGc(
 				queueFrame(
-					putStream(c, qstreamWithTxPos(qstreamWithTxBuf(qstreamWithTxReset(st, true), ""), 0)),
+					putStream(c, qtx.streamResetTx(st)),
 					2,
 					FResetStream{Sid: sid, Code: code, Final: qstreamTxOff(st)},
 				),
@@ -2212,7 +2212,7 @@ func abortStream(c QConn, sid int64, code int64) QConn {
 				return queueFrame(putStream(c, qstreamWithRxReset(st, -2)), 2, FStopSending{Sid: sid, Code: code})
 			}
 		}()
-		if (alTruthy(qstreamTxFinSent(st)) && (qstreamTxPos(st) >= alLen(qstreamTxBuf(st)))) {
+		if alTruthy(streamTxDone(st)) {
 			return c1
 		} else {
 			return resetLocal(c1, sid, code)
@@ -2907,7 +2907,7 @@ func quicDebugAbort(cfg QuicConfig, sent bool, abort bool, n int64) []QFrame {
 	st := qstreamWithTxFin(newStream(0, 65536, 65536), true)
 	c0 := putStream(
 		qconnWithState(debugConn(true, "", 0, cfg, sha256("acr_quic debug")), 1),
-		func() any { if alTruthy(sent) { return qstreamWithTxFinSent(qstreamWithTxOff(st, 3), true) }; return qstreamWithTxBuf(st, "GET") }(),
+		func() any { if alTruthy(sent) { return qstreamWithTxFinSent(qstreamWithTxOff(st, 3), true) }; return qtx.streamAppendTx(st, "GET", true) }(),
 	)
 	c1 := func() any {
 		if alTruthy(abort) {

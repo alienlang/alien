@@ -942,7 +942,8 @@
               (t152 (run-a64-tree-shake t151 acr-comp alien-cli qemu))
               (t153 (run-a64-w13e t152 acr-comp alien-cli qemu verbose))
               (t154 (run-a64-w13d t153 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w13h t154 acr-comp alien-cli qemu verbose)))
+              (t155 (run-a64-w13h t154 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t155 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -966,6 +967,16 @@
                  " W=1")))
       (run-a64-lib-case-flags-env w1 acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types" "-O2") nil " W=4"))
     (record-skip tly "t_w13h_h3_browser_echo [aarch64]: build/alien CLI not found")))
+
+;; Wave 14B: the O(1) chunked QUIC send queue (frame carving, RESET_STREAM, flow credit, linear scaling) and multi-MiB
+;; live QUIC and HTTP/3 streams, strict at O2 on four workers and one.
+(def- run-a64-w14b ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t_w14b_quic_tx_chunked")
+           (w4 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types" "-O2") nil
+                 " W=4")))
+      (run-a64-lib-case-flags-env w4 acr-comp alien-cli qemu name "1" 240 verbose (list "--strict-types" "-O2") nil " W=1"))
+    (record-skip tly "t_w14b_quic_tx_chunked [aarch64]: build/alien CLI not found")))
 
 ;; Wave 13A: keep-alive response reuse by identity, legacy and typed routers, varied heads and RFC 9112 rejections,
 ;; strict at both tiers, on one worker and four.

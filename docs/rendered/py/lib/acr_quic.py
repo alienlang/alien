@@ -1450,7 +1450,7 @@ def acr_quic__on_ack(c: AcrQuic__QConn, i: int, rs: list[tuple[int, int]], now: 
             if (acked is None):
                 return c
             else:
-                af = qtx.ack_fold(sent, acr_quic__qconn_cc(c), acked, now)
+                af = qtx.ack_fold(sent, acr_quic__qconn_cc(c), acked, rs, now)
                 lp = sn_get(sent, largest)
                 cc1 = (tail(af) if (lp is None) else qcc.cubic_rtt_update(tail(af), al_wrap((now - qsent_time(lp)))))
                 sp2 = acr_quic__qspace_with_largest_acked(
@@ -1635,7 +1635,7 @@ def acr_quic__reset_local(c: AcrQuic__QConn, sid: int, code: int) -> AcrQuic__QC
             (al_truthy(uni_sid(sid)) and (not al_truthy(acr_quic__local_sid(c, sid))))):
             return c
         else:
-            return acr_quic__maybe_gc(acr_quic__queue_frame(acr_quic__put_stream(c, qstream_with_tx_pos(qstream_with_tx_buf(qstream_with_tx_reset(st, True), ""), 0)), 2, AcrQuic__FResetStream(sid, code, qstream_tx_off(st))), sid)
+            return acr_quic__maybe_gc(acr_quic__queue_frame(acr_quic__put_stream(c, qtx.stream_reset_tx(st)), 2, AcrQuic__FResetStream(sid, code, qstream_tx_off(st))), sid)
 
 # Abandon sid (RFC 9000 Section 3.5): STOP_SENDING once (rx-reset -2 marks it), RESET_STREAM only while bytes or FIN are unsent.
 # local
@@ -1651,7 +1651,7 @@ def acr_quic__abort_stream(c: AcrQuic__QConn, sid: int, code: int) -> AcrQuic__Q
                 (al_truthy(uni_sid(sid)) and al_truthy(acr_quic__local_sid(c, sid))))
             else acr_quic__queue_frame(acr_quic__put_stream(c, qstream_with_rx_reset(st, -2)), 2, AcrQuic__FStopSending(sid, code))
         )
-        if (al_truthy(qstream_tx_fin_sent(st)) and (qstream_tx_pos(st) >= al_len(qstream_tx_buf(st)))):
+        if al_truthy(stream_tx_done(st)):
             return c1
         else:
             return acr_quic__reset_local(c1, sid, code)
@@ -2194,7 +2194,7 @@ def acr_quic__quic_debug_abort(cfg: AcrQuic__QuicConfig, sent: bool, abort: bool
     c0 = acr_quic__put_stream(acr_quic__qconn_with_state(acr_quic__debug_conn(True, "", 0, cfg, sha256("acr_quic debug")), 1), (
         qstream_with_tx_fin_sent(qstream_with_tx_off(st, 3), True)
         if al_truthy(sent)
-        else qstream_with_tx_buf(st, "GET")
+        else qtx.stream_append_tx(st, "GET", True)
     ))
     c1 = (
         acr_quic__abort_stream(acr_quic__stream_rx(acr_quic__stream_rx(acr_quic__abort_stream(c0, 0, 268), 0, 0, "ab", None), 0, 10, "xy", None), 0, 268)
