@@ -293,13 +293,8 @@ function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems,
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
-  const mod1 = xaRstlLowerCmod(
-    (
-      (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
-        ? mod1a
-        : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a)
-    )
-  );
+  const genRefs = xaXaoGenStdRefs(xaCmodXcmfuns(mod1a));
+  const mod1 = xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(xaTrmKeepImpls(mod1u), null);
   const mod1s = (
@@ -310,11 +305,7 @@ function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems,
   const mod1f = xaInferFixparams(mod1s);
   const mod1ty = xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f));
   const localSet = xaBuildNameSet(xaCmodXcmfunord(mod1ty), null);
-  const extalist1 = (
-    (!(xaSbGet("xa-std-proper-list-p", localSet) === null))
-      ? extalist
-      : cons(cons("xa-std-proper-list-p", 1n), extalist)
-  );
+  const extalist1 = xaXaoGenRefExterns(genRefs, localSet, extalist);
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
   const mvRetMap = xaXaoA64MvRetMap(xaTgxExtItems(ifitems), aliasMetas, new Map());
   const extSigs = xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, new Map());
