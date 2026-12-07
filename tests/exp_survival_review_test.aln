@@ -265,6 +265,67 @@
                  (_3 (same-lanes (cdr s0) (cdr s1) 0 1.0e-10 "translated PH tests")))
       (r/Ok (list (ieee-word (f64-vec-ref v0 2)) (ieee-word (f64-vec-ref n0 0)) (ieee-word (f64-vec-ref (cdr s0) 0)))))))
 
+;; Fills twenty rows from lane k0: x = k / 10 at time k + 1, every fourth row censored starting with the first.
+(def- bulk-fill ((ts !f64-vec) (es !i64-vec) (xs !f64-vec) (k i64) (k0 i64)) -> (pair f64-vec (pair i64-vec f64-vec))
+  (if (fx= k 20) (cons ts (cons es xs))
+    (bulk-fill (f64-vec-set ts (fx+ k0 k) (f64 (fx+ k 1))) (i64-vec-set es (fx+ k0 k) (if (fx= (fxmod k 4) 0) 0 1))
+               (f64-vec-set xs (fx+ k0 k) (f64/ (f64 k) 10.0)) (fx+ k 1) k0)))
+
+;; The twenty-row bulk alone (t0 = 0), or after one censored row at time t0 with covariate x0.
+(def- outlier-rows ((t0 f64) (x0 f64)) -> (pair f64-vec (pair i64-vec f64-vec))
+  (if (f64= t0 0.0) (bulk-fill (f64-vec-make 20 0.0) (i64-vec-make 20 0) (f64-vec-make 20 0.0) 0 0)
+    (bulk-fill (f64-vec-set (f64-vec-make 21 0.0) 0 t0) (i64-vec-make 21 0) (f64-vec-set (f64-vec-make 21 0.0) 0 x0) 0 1)))
+
+;; Evaluates the Efron likelihood of outlier-rows at slope b.
+(def- outlier-eval ((t0 f64) (x0 f64) (b f64) (label str)) -> (r/Result f64-vec str)
+  (let ((d (outlier-rows t0 x0)))
+    (named (cx/surv-cox-evaluate (car d) (car (cdr d)) (cdr (cdr d)) (f64-vec-make 1 b) 'efron 0.0 (c/surv-default-limits))
+           label)))
+
+;; Runs three fixed Efron Newton sweeps on outlier-rows from slope b.
+(def- outlier-newton ((t0 f64) (x0 f64) (b f64) (label str)) -> (r/Result f64-vec str)
+  (let ((d (outlier-rows t0 x0)))
+    (named (cx/surv-cox-newton (car d) (car (cdr d)) (cdr (cdr d)) (f64-vec-make 1 b) 'efron 0.0 3 (c/surv-default-limits))
+           label)))
+
+;; Checks a relative tolerance against a nonzero reference, naming the violated property with both values.
+(def- near ((x f64) (y f64) (tol f64) (label str)) -> (r/Result bool str)
+  (if (f64< (n/abs (f64- x y)) (f64* tol (n/abs y))) (r/Ok t) (r/Err (cat label ": actual " (str x) ", expected " (str y)))))
+
+;; Checks [log likelihood, score, information] against 60-digit Decimal oracle values to 1e-13.
+(def- oracle-lanes ((v f64-vec) (ll f64) (u f64) (info f64) (label str)) -> (r/Result bool str)
+  (let-result ((_0 (near (f64-vec-ref v 0) ll 1.0e-13 (cat label " log likelihood")))
+               (_1 (near (f64-vec-ref v 1) u 1.0e-13 (cat label " score"))))
+    (near (f64-vec-ref v 2) info 1.0e-13 (cat label " information"))))
+
+;; R75: centering by the unweighted column mean let one outlier M (censored before every failure, or in every risk
+;; set with weight e^-100) drag the bulk on [0, 1.9] to about -M/21, so E[x^2] - E[x]^2 cancelled: at M = 1e10 the
+;; information came out -256 and -736 (exact 1.598 and 1.646) and fixed Newton failed. The outlier rows change
+;; nothing (early) or less than 1e-19 (late), so the results must match the oracles and the bulk alone.
+(def- outlier-case () -> (r/Result (list int) str)
+  (let-result ((e6 (outlier-eval 0.5 1.0e6 0.5 "early outlier 1e6"))
+               (e10 (outlier-eval 0.5 1.0e10 0.5 "early outlier 1e10"))
+               (e16 (outlier-eval 0.5 1.0e16 0.5 "early outlier 1e16"))
+               (l8 (outlier-eval 100.0 1.0e8 -1.0e-6 "late outlier 1e8"))
+               (l10 (outlier-eval 100.0 1.0e10 -1.0e-8 "late outlier 1e10"))
+               (l12 (outlier-eval 100.0 1.0e12 -1.0e-10 "late outlier 1e12"))
+               (_0 (oracle-lanes e6 -34.19636895928571 -7.564856057429963 1.5979969120700643 "early outlier 1e6"))
+               (_1 (oracle-lanes e10 -34.19636895928571 -7.564856057429963 1.5979969120700643 "early outlier 1e10"))
+               (_2 (oracle-lanes e16 -34.19636895928571 -7.564856057429963 1.5979969120700643 "early outlier 1e16"))
+               (_3 (oracle-lanes l8 -30.61664616237281 -6.749998354166666 1.6458333333331365 "late outlier 1e8"))
+               (_4 (oracle-lanes l10 -30.616652844871986 -6.749999983541667 1.6458333333333333 "late outlier 1e10"))
+               (_5 (oracle-lanes l12 -30.616652911696985 -6.749999999835417 1.6458333333333333 "late outlier 1e12"))
+               (n0 (outlier-newton 0.0 0.0 0.5 "Newton bulk"))
+               (n1 (outlier-newton 0.5 1.0e10 0.5 "Newton early outlier 1e10"))
+               (m0 (outlier-newton 0.0 0.0 -1.0e-8 "Newton bulk from -1e-8"))
+               (m1 (outlier-newton 100.0 1.0e10 -1.0e-8 "Newton late outlier 1e10"))
+               (_6 (near (f64-vec-ref n1 0) (f64-vec-ref n0 0) 1.0e-12 "early outlier fixed Newton vs bulk"))
+               (_7 (near (f64-vec-ref m1 0) (f64-vec-ref m0 0) 1.0e-12 "late outlier fixed Newton vs bulk"))
+               (_8 (near (f64-vec-ref n0 0) -14.777717778795783 1.0e-12 "bulk fixed Newton vs oracle"))
+               (_9 (near (f64-vec-ref m0 0) -14.510984115282264 1.0e-12 "bulk fixed Newton from -1e-8 vs oracle")))
+    (r/Ok (list (ieee-word (f64-vec-ref e10 2)) (ieee-word (f64-vec-ref l10 2)) (ieee-word (f64-vec-ref n1 0))
+                (ieee-word (f64-vec-ref m1 0))))))
+
 ;; Folds the scale sections into H3_PASS with their exact transcript words, or the first failure of each section.
 (def- scale-report ((names (list str)) (outs (list (r/Result (list int) str))) (ok bool) (acc str)) -> str
   (if (null names) (cat (if ok "H3_PASS" "H3_FAIL") acc)
@@ -274,9 +335,9 @@
 
 ;; Runs each scale section independently, so every reproduction stays visible on the pre-fix revision.
 (def scale-regression () -> str
-  (scale-report (list "cox" "tight" "weibull" "shift-ll" "shift-wb" "shift-ln" "damped" "offset")
+  (scale-report (list "cox" "tight" "weibull" "shift-ll" "shift-wb" "shift-ln" "damped" "offset" "outlier")
                 (list (cox-mid-n) (tight-all) (weibull-oracle) (shift-case 'loglogistic) (shift-case 'weibull)
-                      (shift-case 'lognormal) (damped-case) (offset-case))
+                      (shift-case 'lognormal) (damped-case) (offset-case) (outlier-case))
                 t ""))
 
 ;; Keeps the outcome of all three reproductions visible even on the pre-fix revision.

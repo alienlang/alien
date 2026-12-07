@@ -267,14 +267,11 @@
     (and (tie-mode? ties) (n/finite? ridge) (ieee/f64-ge ridge 0.0) (c/fit-budget? p limits)
          (c/valid-data? ts e 1 t limits) (c/valid-design? x (f64-vec-len ts) p limits)))
 
-  ;; Centers each column first: the partial likelihood is translation invariant, and raw offsets cancel.
-  (def- centered ((x f64-vec) (size i64) (p i64)) -> f64-vec (c/center-design x (c/column-means x size p) p))
-
   ;; Evaluates raw supplied coefficients for derivative checking or independent optimizers.
   (def (surv-cox-evaluate a) ((ts f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (ties sym) (ridge f64) (limits a)) -> (r/Result f64-vec str)
     (let ((p (f64-vec-len b)))
       (if (and (cox-valid? ts e x p ties ridge limits) (n/finite-vector? b))
-        (let ((v (eval-cox (make-coxdata ts e (centered x (f64-vec-len ts) p) (c/time-order ts (c/limits-cap limits)) p)
+        (let ((v (eval-cox (make-coxdata ts e (c/anchor-design ts e x p) (c/time-order ts (c/limits-cap limits)) p)
                            b ties ridge (c/limits-cap limits))))
           (if (n/finite-vector? v) (r/Ok v) (r/Err "survival: non-finite Cox likelihood")))
         (r/Err "survival: invalid Cox evaluation inputs"))))
@@ -286,7 +283,7 @@
       (if (not (and (fixnump sweeps) (fx>= sweeps 1) (fx<= sweeps (c/limits-iterations limits))
                     (cox-valid? ts e x p ties ridge limits) (n/finite-vector? start)))
         (r/Err "survival: invalid fixed Cox fit inputs")
-        (let ((dat (make-coxdata ts e (centered x (f64-vec-len ts) p) (c/time-order ts (c/limits-cap limits)) p)))
+        (let ((dat (make-coxdata ts e (c/anchor-design ts e x p) (c/time-order ts (c/limits-cap limits)) p)))
           (c/fixed-newton (lambda ((b f64-vec)) -> f64-vec (eval-cox dat b ties ridge (c/limits-cap limits))) start sweeps limits)))))
 
   ;; Copies one span from a finite derivative slab or design summary.
