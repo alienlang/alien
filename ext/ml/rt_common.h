@@ -711,6 +711,24 @@ typedef struct {
     void (*sampling_teardown)(void *st);
     CUmodule w4t_mod;
     CUfunction fn_w4t_pack, fn_w4t_gemv[3]; /* f16 fast, bf16 fast, general */
+    /* W4T v2 layout (W4T_PACK_V2 / W4T_GEMV_V2; reads weight bytes once for all M rows). */
+    CUmodule w4t_v2_mod;
+    CUfunction fn_w4t_v2_pack, fn_w4t_v2_gemv[3];
+    /* Native W8A8 SmoothQuant INT8 Tensor Core state (rt_cuda_w8a8.h): opaque ctx + teardown hook */
+    void *w8a8;
+    void (*w8a8_teardown)(void *st);
+    /* Hardware 2:4 structured sparse tensor core engine (rt_cuda_sparse24.h) */
+    void *sparse24;
+    void (*sparse24_teardown)(void *st);
+    /* Universal quantizer & calibrated pruning suite (rt_cuda_quant_suite.h) */
+    void *qs_state;
+    void (*qs_teardown)(void *st);
+    /* Native AWQ & GPTQ W4A16 kernels (rt_cuda_awq_gptq.h) */
+    CUmodule awq_mod;
+    CUfunction awq_fn[16];
+    /* Native NVFP4 (E2M1 + FP8-E4M3) kernels (rt_cuda_nvfp4.h) */
+    CUmodule nvfp4_mod;
+    CUfunction nvfp4_fn[36];
     /* Serving PTX modules have the same lifetime as the session's CUDA graphs. */
     CUmodule l3_mod, sv_mod;
     CUfunction l3_fn[16], sv_fn[13];
@@ -930,6 +948,7 @@ typedef struct {
     /* ALIEN_ML_DETERMINISTIC=1 or SET_DETERMINISTIC 1: fixed-order (atomic-free) TBE backward and
      * bias-grad reductions, so identical CUDA Graph replays are bitwise identical. */
     bool deterministic;
+    bool tf32;                  /* ALIEN_ML_TF32=1 or SET_TF32 1 */
     /* CR2-W3: set while handle_plan_run's pre-capture warm-up pass runs. Ops that mutate
      * caller-visible state (in-place TBE backward) then only reserve their buffers, so the
      * capture run applies each update exactly once (in the first graph launch). */
@@ -987,6 +1006,10 @@ typedef struct {
     RtPlanMmapCache plan_mmap[RT_MAX_PLANS];
     void *streams_state;
     struct HtState *hybrid_tbe_state;
+    struct RtCudaProfile *profile;
+    bool prof_enabled;
+    void *mxfp4_state; /* RtMxfp4State* (rt_cuda_mxfp4.h): native MXFP4 + sink-attn + MoE module */
+    int ext_multi_depth;
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;
     size_t shm_size;
@@ -1089,6 +1112,46 @@ static inline CUresult rt_cuda_sync(RtState *st) {
     return r;
 }
 
+static inline CUresult rt_cu_htod(RtState *st, CUdeviceptr dst, const void *src, size_t n) {
+    return st->cu.cuMemcpyHtoD_v2(dst, src, n);
+}
+static inline CUresult rt_cu_dtoh(RtState *st, void *dst, CUdeviceptr src, size_t n) {
+    return st->cu.cuMemcpyDtoH_v2(dst, src, n);
+}
+static inline CUresult rt_cu_dtod(RtState *st, CUdeviceptr dst, CUdeviceptr src, size_t n) {
+    return st->cu.cuMemcpyDtoD_v2(dst, src, n);
+}
+
+static inline const char *rt_cuda_sync_errcode(const RtState *st, CUresult r) {
+    (void)r;
+    return st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA";
+}
+
+static inline CUresult rt_cuda_free_quiesced(RtState *st, CUdeviceptr p) {
+    return st->cu.cuMemFree_v2(p);
+}
+
+#define RT_CUDA_ERROR_OUT_OF_MEMORY 2
+
+static const RtSlot *g_rt_l3_sem_slot;
+static bool g_rt_l3_sem_dirty = true;
+
+static inline CUresult rt_cuda_retry_oom(RtState *st, CUdeviceptr *p, size_t alloc, CUresult r) {
+    if (r != RT_CUDA_ERROR_OUT_OF_MEMORY || st->cu.is_capturing || st->cu_pool_len == 0) return r;
+    for (int i = 0; i < st->cu_pool_len; ++i) {
+        if (st->cu_pool[i].dev_ptr) (void)st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
+    }
+    st->cu_pool_len = 0;
+    st->cu_pool_bytes = 0;
+    return st->cu.cuMemAlloc_v2(p, alloc);
+}
+
+static inline uint64_t rt_fast_now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
 static inline uint64_t rt_advance_gen(uint64_t gen) {
     gen = (gen + 1) & RT_HANDLE_GEN_MASK;
     return gen == 0 ? 1 : gen;
@@ -1106,13 +1169,17 @@ static inline uint64_t rt_handle_gen(uint64_t h) {
     return h >> RT_HANDLE_SLOT_BITS;
 }
 
-static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
+static inline RtSlot *rt_lookup_handle_peek(RtState *st, uint64_t h) {
     int slot = rt_handle_slot(h);
     uint64_t gen = rt_handle_gen(h);
     if (slot <= 0 || slot >= RT_MAX_SLOTS || gen == 0) return NULL;
     RtSlot *s = &st->slots[slot];
     if (!s->in_use || s->gen != gen) return NULL;
     return s;
+}
+
+static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
+    return rt_lookup_handle_peek(st, h);
 }
 
 /* Protocol integers are ASCII digits, without locale, separators, or a '+'. */

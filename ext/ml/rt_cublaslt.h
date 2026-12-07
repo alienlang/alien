@@ -50,6 +50,7 @@ typedef struct {
     int m, n, k, ta, tb, lda, ldb, ldc;
     RtDtype dtype;
     RtLtEpilogue ep;
+    int tf32; /* f32 only: "<epilogue>_tf32" selects CUBLAS_COMPUTE_32F_FAST_TF32 */
 } RtLtKey;
 
 /* Plan epilogue callers predate explicit leading dimensions and use packed rows. */
@@ -71,7 +72,7 @@ typedef struct {
     unsigned int hot_calls, tune_tries;
 } RtLtEntry;
 
-#define RT_LT_CACHE_SIZE 64
+#define RT_LT_CACHE_SIZE 256
 #define RT_LT_PLAIN_CACHE_SIZE 512
 #define RT_LT_GRAPH_RESERVES 4
 #define RT_LT_WORKSPACE_BYTES (32 * 1024 * 1024)
@@ -384,6 +385,13 @@ static RtLtStreamBufs *rt_lt_stream_bufs(RtState *st, char *errbuf, size_t errsz
     bufs->stream = st->cu.stream;
     bufs->workspace = workspace;
     bufs->scratch = NULL;
+    return bufs;
+}
+
+typedef RtLtStreamBufs RtLtStreamWs;
+static RtLtStreamWs *rt_lt_stream_ws(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    RtLtStreamBufs *bufs = rt_lt_stream_bufs(st, errbuf, errsz);
+    if (!bufs && errcode) strcpy(errcode, st->cu.is_capturing ? "ERR_CAPTURE" : "ERR_CUDA");
     return bufs;
 }
 
@@ -727,8 +735,9 @@ static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLt
     uint64_t first_cols = trans_first == CUBLAS_OP_T ? key.n : key.k;
     uint64_t second_rows = key.ta ? key.m : key.k;
     uint64_t second_cols = key.ta ? key.k : key.m;
-    /* Use full FP32 inputs/intermediates, never COMPUTE_32F_FAST_TF32. */
-    cublasStatus_t status = lt->op_create(&fresh.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    /* Use full FP32 inputs/intermediates unless explicitly opted into TF32 ("<ep>_tf32"). */
+    cublasComputeType_t compute = (key.tf32 && key.dtype == DT_F32) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+    cublasStatus_t status = lt->op_create(&fresh.op, compute, CUDA_R_32F);
     if (status == CUBLAS_STATUS_SUCCESS)
         status = lt->op_set(fresh.op, RT_LT_DESC_TRANSA, &trans_first, sizeof(trans_first));
     if (status == CUBLAS_STATUS_SUCCESS)
@@ -795,7 +804,8 @@ static bool rt_lt_entry_prepare(RtState *st, const RtLtStreamBufs *bufs, RtLtEnt
 static bool rt_lt_key_equal(RtLtKey a, RtLtKey b) {
     b = rt_lt_packed_defaults(b);
     return a.m == b.m && a.n == b.n && a.k == b.k && a.ta == b.ta && a.tb == b.tb &&
-           a.lda == b.lda && a.ldb == b.ldb && a.ldc == b.ldc && a.dtype == b.dtype && a.ep == b.ep;
+           a.lda == b.lda && a.ldb == b.ldb && a.ldc == b.ldc && a.dtype == b.dtype &&
+           a.ep == b.ep && a.tf32 == b.tf32;
 }
 
 /* Find the exact descriptor or the least recently used eviction candidate.
@@ -815,7 +825,17 @@ static RtLtEntry *rt_lt_cache_lookup(struct RtCublasLt *lt, RtLtKey key, RtLtEnt
     return rt_lt_find_entry(lt->entries, RT_LT_CACHE_SIZE, RT_LT_CACHE_SIZE, key, oldest);
 }
 
-static RtLtEpilogue rt_lt_parse_epilogue(const char *name) {
+static RtLtEpilogue rt_lt_parse_epilogue_ex(const char *name, int *tf32_out) {
+    char base[32];
+    size_t n = strlen(name);
+    *tf32_out = 0;
+    if (n > 5 && strcmp(name + n - 5, "_tf32") == 0) {
+        if (n - 5 >= sizeof(base)) return 0;
+        memcpy(base, name, n - 5);
+        base[n - 5] = '\0';
+        name = base;
+        *tf32_out = 1;
+    }
     static const struct { const char *name; RtLtEpilogue ep; } epilogues[] = {
         {"none", RT_LT_NONE}, {"bias", RT_LT_BIAS},
         {"relu_bias", RT_LT_RELU_BIAS}, {"relu_aux_bias", RT_LT_RELU_AUX_BIAS},
@@ -1030,9 +1050,9 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
     bool prepare = strcmp(verb, "LT_GEMM_PREPARE") == 0;
     if (!prepare && strcmp(verb, "LT_GEMM") != 0) return 0;
 
-    RtLtKey key;
+    RtLtKey key = {0};
     uint64_t ah, bh, dh, biash, auxh;
-    if (ntoks != 14 || !(key.ep = rt_lt_parse_epilogue(toks[3])) ||
+    if (ntoks != 14 || !(key.ep = rt_lt_parse_epilogue_ex(toks[3], &key.tf32)) ||
         !rt_parse_u64(toks[4], &ah) || !rt_parse_u64(toks[5], &bh) || !rt_parse_u64(toks[6], &dh) ||
         !rt_parse_int(toks[7], &key.m) || !rt_parse_int(toks[8], &key.n) || !rt_parse_int(toks[9], &key.k) ||
         !rt_parse_int(toks[10], &key.ta) || !rt_parse_int(toks[11], &key.tb) ||
