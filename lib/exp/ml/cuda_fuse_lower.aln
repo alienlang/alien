@@ -25,11 +25,12 @@
   (import exp.ml.gpu_fe :as fe)
   (import exp.ml.gpu_verify :as gv)
   (import exp.ml.cuda_ops :as cops)
+  (import exp.ml.bf16_fuse :as bf)
   (export fz-env-read fz-env-lookup fz-env-flag-on-p
           fz-batch-histogram fz-stats-append! fz-dump-ops!
           fz-use-counts fz-alias-fold fz-view-plan fz-plan-group fz-kernel-budget-ok-p
           FzPlan fzplan-p fzplan-name fzplan-out-dt fzplan-numel fzplan-block fzplan-leaves fzplan-stored
-          fz-plan-launch-args fz-build-kernel fz-kernel-ast)
+          fz-plan-launch-args fz-plan-nthreads fz-build-kernel fz-kernel-ast)
 
   ;; ---------------------------------------------------------------------------
   ;; Environment switches (read once per ml-run! from /proc/self/environ, zero fork)
@@ -211,31 +212,35 @@
       nil
       (let* ((op (node-op tn))
              (dt (ten/tensor-dtype tn))
+             (wdt (bf/bf16-wide-dt dt))
              (ins (node-inputs tn)))
         (cond
           ((unary-op-p op)
-           (and (gir-dt-p dt) (cops/cuda-op-unary-supported-p op dt)
+           (and (leaf-dt-p dt) (cops/cuda-op-unary-supported-p op wdt)
                 (fx= (length ins) 1) (eq (ten/tensor-dtype (car ins)) dt)))
           ((binary-op-p op)
            (and (fx= (length ins) 2)
-                (let ((in-dt (ten/tensor-dtype (car ins))))
-                  (and (gir-dt-p in-dt) (gir-dt-p dt)
+                (let* ((in-dt (ten/tensor-dtype (car ins)))
+                       (win-dt (bf/bf16-wide-dt in-dt))
+                       (exp-dt (cops/cuda-op-binary-out-dtype op win-dt)))
+                  (and (leaf-dt-p in-dt) (leaf-dt-p dt)
                        (eq (ten/tensor-dtype (car (cdr ins))) in-dt)
-                       (cops/cuda-op-binary-supported-p op in-dt)
-                       (eq (cops/cuda-op-binary-out-dtype op in-dt) dt)))))
+                       (cops/cuda-op-binary-supported-p op win-dt)
+                       (if (eq exp-dt 'bool) (eq dt 'bool) (eq dt in-dt))))))
           ((eq op 'where)
-           (and (fx= (length ins) 3) (gir-dt-p dt) (cops/cuda-op-where-supported-p dt)
+           (and (fx= (length ins) 3) (leaf-dt-p dt) (cops/cuda-op-where-supported-p wdt)
                 (eq (ten/tensor-dtype (car ins)) 'bool)
                 (eq (ten/tensor-dtype (car (cdr ins))) dt)
                 (eq (ten/tensor-dtype (car (cdr (cdr ins)))) dt)))
           ((eq op 'cast)
            (and (fx= (length ins) 1)
                 (let ((src-dt (ten/tensor-dtype (car ins))))
-                  (or (and (gir-dt-p src-dt) (gir-dt-p dt)
-                           (not (eq src-dt dt))
-                           (cops/cuda-op-cast-supported-p src-dt dt))
-                      ;; Half -> f32 widening reads the 16-bit source in place (bit-identical to native CAST).
-                      (and (half-dt-p src-dt) (eq dt 'f32))))))
+                  (and (not (eq src-dt dt))
+                       (or (and (gir-dt-p src-dt) (gir-dt-p dt)
+                                (cops/cuda-op-cast-supported-p src-dt dt))
+                           ;; Native 16-bit casts fuse in place (widening to f32 or narrowing to bf16/f16).
+                           (and (half-dt-p src-dt) (or (eq dt 'f32) (half-dt-p dt)))
+                           (and (eq src-dt 'f32) (half-dt-p dt)))))))
           (t nil)))))
 
   ;; ---------------------------------------------------------------------------
@@ -559,6 +564,8 @@
   (def- fmt-const-val ((dt sym) (v any)) -> str
     (cond
       ((eq dt 'f32) (cat "0x" (u32-to-hex8 (bc/f32-to-bits (to-f64 v)))))
+      ((eq dt 'bf16) (cat "0x" (u32-to-hex8 (bc/f32-to-bits (bc/bits-to-bf16 (bc/bf16-to-bits (to-f64 v)))))))
+      ((eq dt 'f16) (cat "0x" (u32-to-hex8 (bc/f32-to-bits (bc/bits-to-f16 (bc/f16-to-bits (to-f64 v)))))))
       ((eq dt 'f64)
        (let ((bits (bc/f64-to-bits (to-f64 v))))
          (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))
@@ -568,7 +575,7 @@
 
   ;; Returns t iff a constant of dtype dt can be passed as a scalar kernel parameter.
   (def- const-dt-ok-p ((dt sym)) -> bool
-    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)))
+    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64) (half-dt-p dt)))
 
   ;; Planning accumulator threaded through operand classification. Leaves and constants are kept as
   ;; reversed ((key . desc) ...) lists with explicit counts; plain records whether every leaf is a same-shape
@@ -837,11 +844,44 @@
       h
       (hash-codes (num/hash120-mix-int (num/hash120-mix-int h (sym-code (car (car cs)))) (cdr (car cs))) (cdr cs))))
 
+  ;; Plans a paired-u32 strided copy kernel for a non-contiguous 16-bit view op (PLAN_RUN COPY_STRIDED is f32-only).
+  (def- plan-half-view ((root ten/Tensor) (memo any)) -> (? FzPlan)
+    (let ((dt (ten/tensor-dtype root))
+          (op (node-op root)))
+      (if (not (and (not (null op)) (half-dt-p dt) (view-op-p op)
+                    (fx= (length (node-inputs root)) 1) (not (uploaded-leaf-p root))))
+        nil
+        (let ((d (resolve-view root memo)))
+          (if (or (null d) (desc-identity-p d) (not (eq (ten/tensor-dtype (car d)) dt)))
+            nil
+            (let* ((root-shape (ten/tensor-shape root))
+                   (numel (sh/shape-numel root-shape))
+                   (descs0 (list d))
+                   (sts0 (strides-of descs0 nil))
+                   (du (drop-unit-dims root-shape sts0 nil (nils-like sts0 nil)))
+                   (mg (merge-dims (car du) (cdr du)))
+                   (lm (leaf-modes-loop (cdr mg) (offsets-of descs0 nil) (car mg) nil nil))
+                   (dims (car mg))
+                   (modes (car lm))
+                   (vals (cdr lm))
+                   (rank (length dims))
+                   (kmin (min-needed-dim modes rank rank))
+                   (ity (if (and (fx< numel 2147483647) (fx< (max-leaf-numel descs0 0) 2147483647)) 'i32 'i64))
+                   (members (list (list 'cast dt dt (list (cons 'l 0)))))
+                   (leaf-dts (list dt))
+                   (h0 (hash-ints (num/hash120-init)
+                                  (list 3 (sym-code dt) (sym-code ity) rank kmin (fused-block) 1 0 1 0)))
+                   (h1 (hash-leaves h0 leaf-dts modes))
+                   (h (hash-members h1 members))
+                   (name (cat "fz_" (str (car h)) "_" (str (cdr h)))))
+              (make-fzplan name dt numel (fused-block) nil (list (car d)) leaf-dts modes vals
+                           ity rank dims kmin nil members)))))))
+
   ;; Plans a fused elementwise group rooted at root, returning an FzPlan or nil when fusion does not apply.
   (def fz-plan-group ((root ten/Tensor) (ctx any) (memo any)) -> (? FzPlan)
-    (if (not (elementwise-p root))
-      nil
-      (plan-with-budget root (ten/tensor-shape root) ctx memo (max-members))))
+    (cond
+      ((elementwise-p root) (plan-with-budget root (ten/tensor-shape root) ctx memo (max-members)))
+      (t (plan-half-view root memo))))
 
   ;; Grows and plans the group under a member budget, halving the budget while the kernel exceeds
   ;; its parameter/buffer limits (so oversized regions split into several fused kernels).
@@ -849,7 +889,8 @@
     (let* ((items (grow-members (list (cons root 'root)) root-shape ctx memo (map)
                                 (put (map) (ten/tensor-id root) t) nil 0 budget))
            (single (null (cdr items))))
-      (if (and single (not (any-const-or-view-p (node-inputs root))))
+      (if (or (and single (eq (node-op root) 'cast) (half-dt-p (ten/tensor-dtype root)))
+              (and single (not (half-dt-p (ten/tensor-dtype root))) (not (any-const-or-view-p (node-inputs root)))))
         nil
         (let ((p (plan-members root root-shape (topo-items root items) memo)))
           (cond
@@ -923,7 +964,8 @@
                    (t (fx- rank kmin))))
                (ity (if (and (fx< numel 2147483647) (fx< (max-leaf-numel descs0 0) 2147483647)) 'i32 'i64))
                (n-params (fx+ (length stored) (count-params n-leaves vals n-dims n-consts)))
-               (benefit (or (not (null (cdr members))) (fx> n-consts 0) (any-noncontig-p modes))))
+               (benefit (or (not (null (cdr members))) (fx> n-consts 0) (any-noncontig-p modes)
+                            (and (half-dt-p (ten/tensor-dtype root)) (not (eq (node-op root) 'cast))))))
           (cond
             ((not benefit) nil)
             ((or (fx> n-params (max-params)) (fx> (fx+ n-leaves (fx+ 1 (length stored))) (max-buffers))) 'too-big)
@@ -931,7 +973,7 @@
             (let* ((leaf-dts (leaf-dtypes descs0 nil))
                    (consts (const-vals-in-order (fzacc-consts acc) nil))
                    (h0 (hash-ints (num/hash120-init)
-                                  (list 2 (sym-code (ten/tensor-dtype root)) (sym-code ity) rank kmin (fused-block)
+                                  (list 3 (sym-code (ten/tensor-dtype root)) (sym-code ity) rank kmin (fused-block)
                                         n-leaves n-consts (length members) (length stored))))
                    (h1 (hash-leaves h0 leaf-dts modes))
                    (h2 (hash-consts h1 consts))
@@ -1005,7 +1047,7 @@
                        nil
                        (fmt-int-toks ity (needed-dims (fzplan-dims p) (fzplan-kmin p) 0))))
            (val-toks (fmt-int-toks ity (concat-lists (fzplan-leaf-vals p) nil)))
-           (const-toks (map-list (lambda (c) (cat "s:" (str (car c)) ":" (fmt-const-val (car c) (car (cdr c)))))
+           (const-toks (map-list (lambda (c) (cat "s:" (str (bf/bf16-wide-dt (car c))) ":" (fmt-const-val (car c) (car (cdr c)))))
                                  (fzplan-consts p))))
       (append leaf-toks (cons out-tok (append stored-toks (cons n-tok (append dim-toks (append val-toks const-toks))))))))
 
@@ -1093,9 +1135,9 @@
                            (cons (list (ksym (list "s" (str j) "_" (str k))) ity) acc)
                            acc))))
 
-  ;; Builds (k<q> dt) constant params.
+  ;; Builds (k<q> dt) constant params (16-bit constants are passed as rounded f32 scalars).
   (def- const-param-loop ((cs (list any)) (q i64) (acc (list any))) -> (list any)
-    (fz-indexed-form const-param-loop cs q acc (list (kvar "k" q) (car (car cs)))))
+    (fz-indexed-form const-param-loop cs q acc (list (kvar "k" q) (bf/bf16-wide-dt (car (car cs))))))
 
   ;; Builds coordinate bindings c<k> (k >= kmin) from the linear index via a div/mod chain.
   (def- coord-binds ((p FzPlan)) -> (list any)
@@ -1157,40 +1199,41 @@
 
   ;; Builds the DSL expression of one member record using cuda_ops' exact per-op builders.
   (def- member-expr ((m any)) -> any
-    (let* ((op (car m))
-           (dt (car (cdr m)))
-           (in-dt (car (cdr (cdr m))))
-           (codes (car (cdr (cdr (cdr m)))))
-           (a (operand-sym (car codes))))
-      (cond
-        ((unary-op-p op) (cops/unary-body-expr op dt a))
-        ((binary-op-p op) (cops/binary-body-expr op in-dt a (operand-sym (car (cdr codes)))))
-        ((eq op 'where) (list 'if a (operand-sym (car (cdr codes))) (operand-sym (car (cdr (cdr codes))))))
-        ((half-dt-p in-dt) (cops/cast-body-expr 'f32 dt a))
-        (t (cops/cast-body-expr in-dt dt a)))))
+    (bf/bf16-member-expr-lane m ""))
 
   ;; Builds member bindings v<i> = expr in producer-first order.
   (def- member-binds ((ms (list any)) (i i64) (acc (list any))) -> (list any)
     (if (null ms)
       (reverse acc)
       (member-binds (cdr ms) (fx+ i 1)
-                    (cons (list (kvar "v" i) (car (cdr (car ms))) (member-expr (car ms))) acc))))
+                    (cons (list (kvar "v" i) (bf/bf16-wide-dt (car (cdr (car ms)))) (member-expr (car ms))) acc))))
 
   ;; Returns the complete (def-kernel ...) Alien-S-GPU AST for plan p.
   (def fz-kernel-ast ((p FzPlan)) -> any
-    (let* ((n-m (length (fzplan-members p)))
-           (binds (append (coord-binds p)
-                          (append (leaf-load-binds (fzplan-leaf-dts p) (fzplan-leaf-modes p) 0 (fzplan-ity p) nil)
-                                  (member-binds (fzplan-members p) 0 nil))))
-           (last-v (kvar "v" (fx- n-m 1))))
-      (list 'def-kernel (sym (fzplan-name p))
-            (kernel-params p)
-            (list ':block (list (fzplan-block p) 1 1))
-            (list 'let '((idx i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x)))))
-                  (list 'if '(< idx n)
-                        (cons 'let* (cons binds
-                                          (cons (list 'put! 'out 'idx last-v)
-                                                (stored-put-loop (fzplan-stored p) 1 nil)))))))))
+    (if (bf/bf16-any-half-out-p (fzplan-out-dt p) (fzplan-stored p))
+      (bf/bf16-fused-kernel-ast (fzplan-name p) (fzplan-out-dt p) (fzplan-block p) (fzplan-ity p)
+                                (fzplan-rank p) (fzplan-kmin p) (fzplan-leaf-dts p) (fzplan-leaf-modes p)
+                                (fzplan-stored p) (fzplan-consts p) (fzplan-members p))
+      (let* ((n-m (length (fzplan-members p)))
+             (binds (append (coord-binds p)
+                            (append (leaf-load-binds (fzplan-leaf-dts p) (fzplan-leaf-modes p) 0 (fzplan-ity p) nil)
+                                    (member-binds (fzplan-members p) 0 nil))))
+             (last-v (kvar "v" (fx- n-m 1))))
+        (list 'def-kernel (sym (fzplan-name p))
+              (kernel-params p)
+              (list ':block (list (fzplan-block p) 1 1))
+              (list 'let '((idx i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x)))))
+                    (list 'if '(< idx n)
+                          (cons 'let* (cons binds
+                                            (cons (list 'put! 'out 'idx last-v)
+                                                  (stored-put-loop (fzplan-stored p) 1 nil))))))))))
+
+  ;; Active thread count for plan p: ceil(numel / 2) for paired-u32 16-bit output kernels, else numel.
+  (def fz-plan-nthreads ((p FzPlan)) -> i64
+    (let ((n (fzplan-numel p)))
+      (if (bf/bf16-any-half-out-p (fzplan-out-dt p) (fzplan-stored p))
+        (fx/ (fx+ n 1) 2)
+        n)))
 
   ;; Parses and statically verifies the fused kernel for plan p, returning (ok . GirKernel) or (err . msg).
   (def fz-build-kernel ((p FzPlan)) -> (pair sym any)
