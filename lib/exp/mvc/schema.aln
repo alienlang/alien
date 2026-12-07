@@ -154,8 +154,8 @@
   (def mvc__jv-str! ((sb !strbuf) (prefix str) (v str)) -> !strbuf
     (strbuf-push-byte! (push-json-body! (strbuf-push-byte! (strbuf-push-str! sb prefix) 34) v 0 (len v)) 34))
 
-  ;; Initial capacity for the JSON array of n serialized records, so typical pages are written without regrowth.
-  (def mvc__json-cap ((n i64)) -> i64 (if (fx> n 4096) 1048576 (fx+ 64 (fx* 256 n))))
+  ;; Initial capacity for the JSON array of n serialized records, sized to avoid regrowth while staying nursery-friendly.
+  (def mvc__json-cap ((n i64)) -> i64 (if (fx> n 6144) 1048576 (fx+ 64 (fx* 160 n))))
 
   ;; Append a pre-rendered JSON member prefix and a boolean value.
   (def mvc__jv-bool! ((sb !strbuf) (prefix str) (v bool)) -> !strbuf

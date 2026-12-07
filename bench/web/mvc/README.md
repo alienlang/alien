@@ -34,45 +34,45 @@ Every arm seeds **50 `Post` rows** (every 5th title contains adversarial `<scrip
 5. `POST /posts` with empty `title` and `<script>xss422</script>` in `body` returns `422` HTML containing `.field-error` and escaped `&lt;script&gt;xss422&lt;/script&gt;`, and `GET /posts/51` still returns `404`.
 6. `POST /posts` with valid `title` (`Created <script>ok</script>`), `body`, and an unauthorized `internal-note=hacked` field returns `303` with `Location: /posts/51`, and `GET /posts/51` returns `200` with escaped `&lt;script&gt;ok&lt;/script&gt;` and zero `hacked` leakage.
 
-All 6 arms passed 28/28 checks (`verify=ok requests=12 checks=28`) and all **4,217,375** measured responses across 120 timed samples were validated inline.
+All 6 arms passed 28/28 checks (`verify=ok requests=12 checks=28`) and all **10,810,177** measured responses across 120 timed samples were validated inline.
 
 ## Results from This Host
 
-Measured with `SERVER_CPUS=22,28,39,168 CLIENT_CPUS=9,25,124,144,163,175,186,188 RUNS=5 WARMUP_PER_CLIENT=64 REQS_PER_CLIENT=250 MIN_SAMPLE_MS=2000 ./bench/web/mvc/run_mvc_bench.aln` ([raw samples, min/max, IQR, and percentiles](results.json)) after **AlienMVC Phase 5** (packed typed `exp.mvc.rowpack` Reader replies, direct `html-dx-render` `defview` documents, 256 KiB per-connection worker budget, zero-copy `ascii-lower`). Median of **5 rotated rounds** (`per-metric median across runs`, so p50/p99/RSS medians may come from different rounds than the req/s median), `W=4` workers pinned to 4 server cores (`22,28,39,168`), `32` concurrent clients pinned to 8 disjoint client cores (`9,25,124,144,163,175,186,188`), `64` warmup requests/client, `>= 2,000 ms` and `>= 8,000` validated requests per sample, on a shared Linux x86-64 KVM host (`AMD EPYC-Genoa Processor`, 192 visible vCPUs; 1-minute host load average **233.55 -> 205.77** during the sweep).
+Measured with `SERVER_CPUS=22,28,39,168 CLIENT_CPUS=9,25,124,144,163,175,186,188 RUNS=5 WARMUP_PER_CLIENT=64 REQS_PER_CLIENT=250 MIN_SAMPLE_MS=2000 ./bench/web/mvc/run_mvc_bench.aln` ([raw samples, min/max, IQR, and percentiles](results.json)) after **AlienMVC Phase 6** (per-Reader MVCC generation-stamped pre-chunked read cache in `exp.mvc.repo_fast`, strict-FIFO 32-batch Writer group commit with in-memory `_mvc_seq` coalescing, fail-closed empty-revocation `RevokeWm` fast path, throttled Reader delta lease keepalive, flat zero-frame `defview` + chunked `SafeHtml` + `exp.web.html_escape` SWAR escapers, zero-creep keep-alive arena turns, Wave 12B keep-alive head reuse, sharded `DrainCoord`, and bitmask singleton header checks). Median of **5 rotated rounds** (`per-metric median across runs`, so p50/p99/RSS medians may come from different rounds than the req/s median), `W=4` workers pinned to 4 server cores (`22,28,39,168`), `32` concurrent clients pinned to 8 disjoint client cores (`9,25,124,144,163,175,186,188`), `64` warmup requests/client, `>= 2,000 ms` and `>= 8,000` validated requests per sample, on a shared Linux x86-64 KVM host (`AMD EPYC-Genoa Processor`, 192 visible vCPUs; 1-minute host load average **193.68 -> 123.64** during the sweep).
 
 ### Throughput: Median and Min-Max Range (req/s, higher is better)
 
 | Workload | AlienMVC (`exp.mvc`) | Raw AlienWeb (`exp.web`) | AlienMVC / Raw | Go 1.27.3 | Bun 1.3.11 | Node.js v24 | Python 3.9 + SQLite |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **M1: SSR Index** (50 posts + 100 comments) | 2,286 (1.8k-2.9k) | 839 (743-1.2k) | **2.73x** | 1,758 (1.2k-2.0k) | **10,630** (5.4k-18.8k) | 6,707 (3.7k-8.7k) | 4,786 (1.1k-6.7k) |
-| **M2: JSON REST API** (`GET /api/v1/posts`) | 9,364 (5.2k-17.7k) | 5,315 (2.8k-10.2k) | **1.76x** | 15,207 (9.2k-21.1k) | **27,275** (21.1k-42.1k) | 22,355 (10.6k-43.7k) | 11,589 (8.0k-13.1k) |
-| **M3: Form POST Create** (CSRF + DB commit) | 6,132 (5.6k-8.4k) | 16,514 (9.8k-19.1k) | 0.37x | **48,146** (25.4k-63.1k) | 10,422 (9.0k-12.2k) | 10,920 (4.6k-11.4k) | 10,227 (8.0k-11.8k) |
-| **M4: Validation Error `422`** (SSR re-render) | 31,862 (17.3k-43.6k) | **52,798** (37.7k-74.1k) | 0.60x | 37,465 (19.6k-63.2k) | 32,351 (25.7k-54.8k) | 19,713 (8.2k-22.5k) | 13,238 (9.2k-24.1k) |
+| **M1: SSR Index** (50 posts + 100 comments) | 13,084 (6.3k-16.1k) | 4,275 (3.6k-5.1k) | **3.06x** | 4,318 (3.5k-4.5k) | **29,379** (25.9k-30.9k) | 18,262 (17.8k-19.1k) | 11,298 (8.7k-11.3k) |
+| **M2: JSON REST API** (`GET /api/v1/posts`) | 64,567 (55.2k-74.2k) | 27,137 (22.2k-29.2k) | **2.38x** | 54,235 (48.1k-61.1k) | **91,945** (70.4k-101.4k) | 49,470 (32.9k-54.2k) | 23,604 (18.0k-25.4k) |
+| **M3: Form POST Create** (CSRF + DB commit) | 39,094 (28.4k-42.9k) | 37,070 (26.7k-37.6k) | **1.05x** | **116,449** (95.4k-136.6k) | 23,902 (17.0k-26.9k) | 20,296 (13.3k-22.1k) | 9,468 (7.1k-10.8k) |
+| **M4: Validation Error `422`** (SSR re-render) | 92,758 (68.8k-103.8k) | **153,259** (114.2k-169.2k) | 0.61x | 84,549 (74.4k-88.6k) | 78,630 (47.1k-94.3k) | 27,249 (22.3k-28.7k) | 30,587 (22.5k-33.9k) |
 
-**HTTP/1.1 keep-alive verification**: AlienMVC achieved `0` reconnects across all M1 (`0 / 40,000`) and M3 (`0 / 70,579`) requests, and `99.91%-99.97%` connection reuse on M2 (`37 / 110,571`) and M4 (`254 / 294,205`), where the only closes are the intentional `MAX-CONN-REQS = 1000` per-connection nonce-slot cap in `lib/exp/mvc/app.aln`. All other arms recorded `0` reconnects.
+**HTTP/1.1 keep-alive verification**: AlienMVC achieved `0` reconnects across all M1 (`0 / 119,178`) and M3 (`0 / 380,968`) requests, `99.99%` connection reuse on M2 (`81 / 648,817`), and `99.98%` connection reuse on M4 (`158 / 912,791`), where the only closes are the intentional `MAX-CONN-REQS = 4095` per-connection nonce-slot cap in `lib/exp/mvc/app.aln` (preserving unique `(boot-epoch, slot + 16*k, seq)` AEAD nonces below direct slot `65535`). All other arms recorded `0` reconnects.
 
 ### Latency (`p50` / `p99` us, lower is better) & Peak RSS (`VmHWM`, MB across ALL workloads)
 
 | Workload | AlienMVC (`p50` / `p99`, RSS) | Raw AlienWeb (`p50` / `p99`, RSS) | Go 1.27 (`p50` / `p99`, RSS) | Bun 1.3 (`p50` / `p99`, RSS) | Node v24 (`p50` / `p99`, RSS) | Python 3.9 (`p50` / `p99`, RSS) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **M1** | 8,781 / 70,049 (`63.9 MB`) | 29,287 / 145,140 (`57.6 MB`) | 8,525 / 98,485 (**`18.2 MB`**) | **1,362** / 25,897 (`139.4 MB`) | 3,292 / **21,003** (`208.2 MB`) | 5,774 / 22,396 (`98.8 MB`*) |
-| **M2** | 1,226 / 18,746 (`28.7 MB`) | 3,267 / 34,176 (`34.7 MB`) | 557 / 22,822 (**`17.3 MB`**) | **285** / 15,426 (`117.9 MB`) | 679 / **12,679** (`183.9 MB`) | 1,747 / 23,091 (`97.9 MB`*) |
-| **M3** | 2,103 / 51,876 (`102.0 MB`) | 898 / 21,863 (`151.3 MB`) | **257** / **9,573** (**`65.1 MB`**) | 1,157 / 24,302 (`206.8 MB`) | 1,992 / 15,779 (`228.1 MB`) | 1,820 / 20,395 (`98.3 MB`*) |
-| **M4** | 562 / 8,864 (`25.5 MB`) | **230** / **7,310** (`25.9 MB`) | 314 / 9,658 (**`17.2 MB`**) | 259 / 16,481 (`136.4 MB`) | 1,033 / 11,853 (`176.4 MB`) | 1,460 / 17,475 (`98.3 MB`*) |
+| **M1** | 2,080 / 8,119 (`22.6 MB`) | 7,025 / 19,852 (`19.6 MB`) | 5,397 / 35,992 (**`18.1 MB`**) | **727** / 7,898 (`153.8 MB`) | 1,455 / 5,831 (`213.3 MB`) | 3,292 / **4,922** (`98.7 MB`*) |
+| **M2** | 406 / **2,117** (`23.0 MB`) | 1,011 / 4,101 (`18.7 MB`) | 363 / 2,852 (**`18.0 MB`**) | **211** / 3,382 (`130.8 MB`) | 496 / 3,193 (`205.9 MB`) | 1,218 / 3,732 (`98.0 MB`*) |
+| **M3** | 593 / 4,022 (`404.1 MB`) | 753 / 2,078 (`459.0 MB`) | **198** / **1,374** (`138.5 MB`) | 503 / 11,499 (`299.8 MB`) | 1,264 / 5,300 (`322.2 MB`) | 2,092 / 21,245 (**`98.2 MB`**\*) |
+| **M4** | 308 / 1,141 (`21.1 MB`) | **174** / **1,124** (`18.1 MB`) | 255 / 1,902 (**`16.9 MB`**) | 235 / 5,981 (`136.8 MB`) | 920 / 5,185 (`177.5 MB`) | 963 / 2,239 (`98.4 MB`*) |
 
-`*` Python runs 4 pre-forked processes; summed `VmHWM` across the process group is an upper bound on unique memory due to shared copy-on-write pages. AlienMVC, Raw AlienWeb, Go, Bun, and Node.js run as a single OS process each, where `VmHWM` is exact. **Go** achieves the lowest peak RSS on all four workloads (`17.2-18.2 MB` on M1/M2/M4, `65.1 MB` on M3); **AlienMVC** is second-lowest on M2 and M4 (`28.7 MB` and `25.5 MB`, beating Raw AlienWeb `34.7 MB` and `25.9 MB`, 4.1x-5.3x below Bun, and 6.4x-6.9x below Node.js), `63.9 MB` on M1 (2.2x below Bun, 3.3x below Node.js, reflecting the 256 KiB per-connection worker budget), and `102.0 MB` on high-volume M3 in-memory MVCC inserts (well below Raw AlienWeb `151.3 MB`, Bun `206.8 MB`, and Node.js `228.1 MB`).
+`*` Python runs 4 pre-forked processes; summed `VmHWM` across the process group is an upper bound on unique memory due to shared copy-on-write pages. AlienMVC, Raw AlienWeb, Go, Bun, and Node.js run as a single OS process each, where `VmHWM` is exact. On all read/validation workloads (M1, M2, M4), **AlienMVC** stays at **`21.1-23.0 MB`** peak RSS (down from `63.9 MB` on M1 in Phase 5, **5.7x-6.8x below Bun**, **8.4x-9.4x below Node.js**, and **4.3x-4.7x below Python**). On M3, AlienMVC commits ~78,000 in-memory MVCC rows per 2-second sample across 1 Writer + 4 Reader snapshots (`404.1 MB` vs Raw AlienWeb's `459.0 MB` at lower write volume).
 
 ### Matched Feature-Parity App LOC & Cold Compile Time
 
 | Implementation | App LOC (`wc -l`) | Ratio vs. `mvc_alien.aln` | Cold Compile (`results.json`) |
 | --- | ---: | ---: | ---: |
-| **Bench: `mvc_alien.aln`** (full AlienMVC M1-M4 + 50/100 seeder) | **211** | **1.0x (base)** | 20,256 ms (`--acr -O2`) |
+| **Bench: `mvc_alien.aln`** (full AlienMVC M1-M4 + 50/100 seeder) | **211** | **1.0x (base)** | 20,652 ms (`--acr -O2`) |
 | **Bench: `mvc_python.py`** (asyncio + SQLite WAL) | 393 | 1.9x larger | n/a (interpreted) |
 | **Bench: `mvc_bun.mjs` + `mvc_js_core.mjs`** | 396 | 1.9x larger | n/a (JIT) |
 | **Bench: `mvc_node.mjs` + `mvc_js_core.mjs`** | 396 | 1.9x larger | n/a (JIT) |
-| **Bench: `mvc_go.go`** (Go `net/http` + `html/template`) | 509 | **2.4x larger** | 3,568 ms (`go build`) |
-| **Bench: `mvc_raw_alienweb.aln`** (manual `exp.web` + `exp.db`) | 530 | **2.5x larger** | 15,514 ms (`--acr -O2`) |
-| *Reference example: `examples/mvc/alienmvc_board.aln`* (board + CSRF/JWT/migrations/SSE + self-test) | 195 | *(different feature subset than `alienweb_fullstack.aln` 1,036 LOC, which adds binary RPC/WebSocket/Wasm hosting)* | 19,954 ms (`--acr -O2`) |
+| **Bench: `mvc_go.go`** (Go `net/http` + `html/template`) | 509 | **2.4x larger** | 1,818 ms (`go build`) |
+| **Bench: `mvc_raw_alienweb.aln`** (manual `exp.web` + `exp.db`) | 530 | **2.5x larger** | 3,531 ms (`--acr -O2`) |
+| *Reference example: `examples/mvc/alienmvc_board.aln`* (board + CSRF/JWT/migrations/SSE + self-test) | 195 | *(different feature subset than `alienweb_fullstack.aln` 1,036 LOC, which adds binary RPC/WebSocket/Wasm hosting)* | 20,427 ms (`--acr -O2`) |
 
 ### `SafeHtmlBuilder` Microbenchmark (`mvc_html_micro.aln`)
 
@@ -80,25 +80,35 @@ Single-core (pinned to `SERVER_CPUS`), median (and min-max) of 5 rounds x 2,000 
 
 | Renderer | Output Size | Median Latency (min-max) | Median Throughput | Relative to Deferred `TablePage` |
 | --- | ---: | ---: | ---: | ---: |
-| **`deferred TablePage`** (`html-render-table-page-safe`, 100 rows) | 12,020 B | **17.9 us/page** (15.6-19.1) | **55,785 pages/s** | 1.00x |
-| **`defview` M1 Board** (Phase 5 `html-dx-render`, 50 posts + 100 comments) | 19,780 B | **51.0 us/page** (47.2-83.1) | **19,601 pages/s** | -- |
-| **`HtmlNode` tree** (`html-render-safe`, 100 rows) | 11,990 B | 61.6 us/page (60.5-67.1) | 16,222 pages/s | 0.29x |
-| **`SafeHtmlBuilder`** (imperative 100-row adversarial table) | 12,005 B | 100.4 us/page (88.6-125.7) | 9,957 pages/s | 0.18x |
+| **`deferred TablePage`** (`html-render-table-page-safe`, 100 rows) | 12,020 B | **18.4 us/page** (17.6-21.7) | **54,417 pages/s** | 1.00x |
+| **`defview` M1 Board** (Phase 6 `html-dx-render-flat`, 50 posts + 100 comments) | 19,780 B | **43.9 us/page** (43.1-52.7) | **22,777 pages/s** | -- |
+| **`HtmlNode` tree** (`html-render-safe`, 100 rows) | 11,990 B | 70.0 us/page (66.8-71.0) | 14,283 pages/s | 0.26x |
+| **`SafeHtmlBuilder`** (imperative 100-row adversarial table) | 12,005 B | 99.2 us/page (93.2-132.1) | 10,082 pages/s | 0.19x |
 
-## Analysis: Performance Profile & Remaining Hotspots
+## Analysis: Phase 6 Performance Gains & Remaining Headroom
 
-AlienMVC Phase 5 (`1c193eb91`) landed packed typed `exp.mvc.rowpack` Reader replies (replacing cross-actor `DbRow` HAMT deep copies), direct `html-dx-render` `defview` compilation (cutting `defview` M1 from `79.0` to **`51.0 us/page`**, min `47.2 us`, **`19,601 pages/s`**, faster than `HtmlNode` on a smaller 100-row table), a 256 KiB per-connection worker budget, and zero-copy `ascii-lower`. Note that this sweep ran under heavier background host load (**233.55 -> 205.77** vs **156.20 -> 244.28** previously), lowering absolute numbers unevenly across the six stacks (Raw AlienWeb's M2 median dropped 57% while Go/Bun/Node/Python dropped 27-44%); the in-sweep relative ratios below suggest Phase 5's direction rather than controlled noise-free speedups:
+AlienMVC Phase 6 landed general-purpose, security-preserving library optimizations across `lib/exp/mvc/` and `lib/exp/web/` (zero `src/` or crypto edits):
 
-- **M2 (`GET /api/v1/posts` Bearer JSON)**: AlienMVC's median (`9,364 req/s`, peak `17,664 req/s`, `28.7 MB` RSS) sits **1.76x** above Raw AlienWeb (`5,315 req/s`, `34.7 MB` RSS; per-round AlienMVC/Raw ratios `0.92x, 1.87x, 1.56x, 2.86x, 1.82x`, with Raw ahead in round 1), ranking 5th of 6 overall behind Bun, Node.js, Go, and Python.
-- **M1 (`GET /` SSR index)**: AlienMVC achieves **2,286 req/s** (4th of 6 overall), beating **Raw AlienWeb** by **2.73x** (`839 req/s`) and **Go** by **1.30x** (`1,758 req/s`).
-- **M4 (`422` SSR re-render)**: AlienMVC reaches **31,862 req/s** (`562 us` p50, `8.86 ms` p99, `25.5 MB` RSS; `0.60x` Raw AlienWeb with per-round ratios `0.33x-0.88x`), closely matching **Bun** (`32,351 req/s`, `0.98x`) at **5.3x lower RSS** (`25.5` vs `136.4 MB`), and beating **Node.js** (`19,713`, **1.62x**) and **Python** (`13,238`, **2.41x**). Raw AlienWeb leads all six stacks on M4 at **52,798 req/s** (`230 us` p50, `7.31 ms` p99).
-- **M3 (`POST /posts` DB commit)**: AlienMVC measures **6,132 req/s** (`0.37x` Raw AlienWeb `16,514 req/s`, down from `0.43x` in the previous sweep, 6th of 6 overall) because `MvcRepo` executes full `RowPrecondition` / `row-ver` CAS + uniqueness checks + 2-hop actor dispatch on each write, while keeping RSS at `102.0 MB` (vs `151.3 MB` Raw, `206.8 MB` Bun, `228.1 MB` Node.js).
+1. **Per-Reader MVCC generation-stamped pre-chunked read cache (`lib/exp/mvc/repo_fast.aln`, `lib/exp/mvc/model.aln`)**: caches bounded (`<= 16` entries, `<= 32 KiB`/entry, `<= 128 KiB` total) pre-sliced transport chunks keyed by canonical `ReadSubOp` and exact `DbSnap.tx-id`, resetting in O(1) on any write/delta/snapshot advance. Eliminates Reader old-gen `mmap`/`munmap` TLB shootdowns and redundant scans/packing on M1 and M2 while keeping strict MVCC consistency.
+2. **Strict-FIFO 32-batch Writer group commit & `_mvc_seq` coalescing (`lib/exp/mvc/model.aln`)**: drains up to 32 queued async write batches in strict FIFO order without reordering reads/barriers, buffers `_mvc_seq` increments in memory (writing `_mvc_seq` once per group), isolates failing preconditions/unique checks and non-fenced WAL encoding errors per batch, and broadcasts one coalesced delta per group. Combined with throttled Reader delta lease keepalive (250 ms cadence) and the fail-closed empty-`RevokeWm` fast path for anonymous `uid=0` checks, this moves AlienMVC's M3 ratio from `0.37x` to `1.05x` of Raw AlienWeb and `0.13x` to `0.34x` of unchanged Go.
+3. **Zero-creep keep-alive arena turns, sharded `DrainCoord` & Wave 12B head reuse (`lib/exp/mvc/app.aln`, `lib/exp/web/server.aln`, `lib/exp/mvc/params.aln`)**: runs steady keep-alive turns inside a fixnum-returning `(with-arena ...)` directly on the connection actor (eliminating worker actor spawn/kill `madvise` storms and nursery pointer creep), reuses byte-identical keep-alive `H1Head`s, validates singleton headers via a 7-bit bitmask, shards `DrainCoord` per acceptor (draining all shards simultaneously), and removes per-request middleware closure allocation.
+4. **Flat zero-frame `defview` + chunked `SafeHtml` + `exp.web.html_escape` (`lib/exp/mvc/view.aln`, `lib/exp/web/html.aln`, `lib/exp/web/html_escape.aln`)**: replaces per-iteration `DxFrame`/`vec` trees with sequential flat operands, pre-fuses plain/URL attribute leads at plan compile time, defers multi-chunk HTML concatenation across layout embeds until response framing, and switches `dec-packed-groups` / `collect-pks-loop` to affine `!map` FBIP updates.
 
-Remaining headroom toward closing the `AlienMVC / Raw AlienWeb` gap on M3 (`0.37x`) and M4 (`0.60x`) and competing with Bun/Node on M1/M2:
+**Cross-sweep host load context & within-sweep relative gains (Phase 5 -> Phase 6):**
 
-1. **Adversarial HTML escaping in `html-dx-render` (`51.0 us/page`)**: roughly 45% of remaining `defview` M1 render time is spent escaping the adversarial dataset's ~720 special bytes per page; vectorized multi-byte escape scanning can push `defview` closer to the 15-25 us target.
-2. **Per-connection worker actor retirement + full pipeline checks on M3/M4**: `exp.mvc.app` enforces canonical Host/singleton header checks, full `u-` spelling-conflict form decoding, and `row-ver` CAS + uniqueness checks on every write, plus retires per-connection worker actors every 64 requests / 256 KiB to keep RSS bounded (`25.5 MB` on M4, `102.0 MB` on M3 vs Raw AlienWeb's `151.3 MB`).
-3. **Imperative `SafeHtmlBuilder` struct churn (`100.4 us/page`)**: `defview` and `deflayout` now compile to `html-dx-render` direct programs (`51.0 us/page`), whereas imperative `SafeHtmlBuilder` helpers (such as `form-text-input` in `exp.mvc.form`) still allocate intermediate structs per call.
+- **Host load drop between sweeps**: the Phase 5 sweep ran at 1-minute host load `233.55 -> 205.77`, while the Phase 6 sweep ran at `193.68 -> 123.64`. Lower host load lifted the unchanged Go, Bun, Node.js, and Python baselines by `1.38x-3.57x` (Go rose `2.26x-3.57x` across M1-M4; Python M3 was `0.93x`), so raw cross-sweep throughput increases reflect **both** Phase 6 optimizations and lower host load.
+- **Within-sweep head-to-head relative gains** (isolating Phase 6 gains against the same-sweep baselines):
+  - **AlienMVC / Go 1.27** (unchanged baseline): M1 `1.30x -> 3.03x`, M2 `0.62x -> 1.19x`, M3 `0.13x -> 0.34x`, M4 `0.85x -> 1.10x` (`1.3x-2.6x` relative gain over unchanged Go across M1-M4).
+  - **AlienMVC / Raw AlienWeb** (Raw also picked up shared `exp.web` changes): M1 `2.73x -> 3.06x`, M2 `1.76x -> 2.38x`, M3 `0.37x -> 1.05x`, M4 `0.60x -> 0.61x`.
+
+**Phase 6 standings across all 6 stacks (same-sweep medians and min-max ranges):**
+
+- **M1 (`GET /` SSR index)**: AlienMVC records **13,084 req/s** (#3/6, range `6.3k-16.1k`, `2.08 ms` p50, `22.6 MB` RSS), ahead of **Raw AlienWeb** (**3.06x**, `3.6k-5.1k`) and **Go** (**3.03x**, `3.5k-4.5k`), and higher median than **Python** (**1.16x**, `8.7k-11.3k`, overlapping min-max ranges), while staying `6.8x-9.4x` lower RSS than Bun (`29.4k`, #1) and Node.js (`18.3k`, #2).
+- **M2 (`GET /api/v1/posts` Bearer JSON)**: AlienMVC records **64,567 req/s** (#2/6, range `55.2k-74.2k`, `406 us` p50, `23.0 MB` RSS), achieving the **#1 lowest `p99` latency of all 6 stacks (`2.12 ms`)** and ahead of **Go** (**1.19x**, `48.1k-61.1k`), **Node.js** (**1.31x**, `32.9k-54.2k`), **Raw AlienWeb** (**2.38x**, `22.2k-29.2k`), and **Python** (**2.74x**, `18.0k-25.4k`), trailing only Bun (`91.9k`, #1).
+- **M3 (`POST /posts` DB commit)**: AlienMVC records **39,094 req/s** (#2/6, range `28.4k-42.9k`, `593 us` p50), ahead of **Bun** (**1.64x**, `17.0k-26.9k`), **Node.js** (**1.93x**, `13.3k-22.1k`), and **Python** (**4.13x**, `7.1k-10.8k`), and higher median than **Raw AlienWeb** (**1.05x**, `26.7k-37.6k`, overlapping min-max ranges), trailing only Go (`116.4k`, #1, in-memory `RWMutex` slice without MVCC replicas).
+- **M4 (`422` SSR re-render)**: AlienMVC records **92,758 req/s** (#2/6 overall, highest among MVC/JS/Go/Python full-stack arms on M4 median, range `68.8k-103.8k`, `308 us` p50, `1.14 ms` p99, `21.1 MB` RSS), ahead of **Python** (**3.03x**, `22.5k-33.9k`) and **Node.js** (**3.40x**, `22.3k-28.7k`), and higher median than **Go** (**1.10x**, `74.4k-88.6k`) and **Bun** (**1.18x**, `47.1k-94.3k`) with overlapping min-max ranges, trailing only Raw AlienWeb (`153.3k`, #1).
+
+Remaining headroom: M1 still spills past the 64 KiB actor nursery once per request (triggering periodic major GCs under `ALIEN_ACR_NURSERY_KB=64`), and M3 replicates every committed row into 5 separate persistent HAMT/B-tree snapshots (1 Writer + 4 Readers) whereas Go updates a single lock-guarded slice.
 
 ### Method & Caveats
 
@@ -108,7 +118,7 @@ Remaining headroom toward closing the `AlienMVC / Raw AlienWeb` gap on M3 (`0.37
   - **Bun & Node.js**: 4 `SO_REUSEPORT` `worker_threads` with a main-thread write coordinator over JS arrays/maps, AES-256-GCM AEAD cookies, 64-byte BREACH-masked HMAC-SHA256 CSRF, HS256 JWT.
   - **Python**: SQLite 3 WAL on `tmpfs` (`PRAGMA synchronous=OFF`), stdlib SHA-256-CTR + HMAC-SHA256 authenticated cookies (stdlib-only, no third-party AEAD package), 64-byte BREACH-masked HMAC-SHA256 CSRF, HS256 JWT.
   - Compare whole configured stdlib-only stacks, not languages in isolation.
-- **Host load & aggregation**: although server (`22,28,39,168`) and client (`9,25,124,144,163,175,186,188`) were pinned to disjoint cores on a 192-vCPU host, shared background host load (`233.55 -> 205.77`) still causes round-to-round spread, so every table and chart reports the exact `[min-max]` range alongside the median across all 5 runs. Medians are computed per metric across the 5 runs (`meta.median_aggregation = "per-metric median across runs"`).
+- **Host load & aggregation**: although server (`22,28,39,168`) and client (`9,25,124,144,163,175,186,188`) were pinned to disjoint cores on a 192-vCPU host, shared background host load (`193.68 -> 123.64`) still causes round-to-round spread, so every table and chart reports the exact `[min-max]` range alongside the median across all 5 runs. Medians are computed per metric across the 5 runs (`meta.median_aggregation = "per-metric median across runs"`).
 
 ## Reproduce & Regenerate SVG
 
