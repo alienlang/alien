@@ -183,14 +183,14 @@ function xarStSkEdgeSrc() {
 // local
 /** @returns {string} */
 function xarStSkTouchSrc() {
-  return ("(struct State (count i64))\n" + ";; Start the counter at zero on a fresh app instance.\n" + "(def init () -> State (make-State 0))\n" + ";; Increment only on the counter button's committed tap binding.\n" + "(def update ((s State) (ev Event))\n" + "  (cons (if (= (ev-handler-id ev) 1) (make-State (+ (State-count s) 1)) s) nil))\n" + ";; Keep widget identities stable.\n" + "(def view ((s State))\n" + "  (let ((st (make-style -1 -1 0 16))\n" + "        (button-style (make-style 1536 704 0 0)))\n" + "    (v-vstack 1 st\n" + "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n" + "           (v-button 3 button-style \"Increment\" 1)))))\n");
+  return ("(struct State (count i64))\n" + ";; Start the counter at zero on a fresh app instance.\n" + "(def init () -> State (make-State 0))\n" + ";; Increment only on the counter button's committed tap binding.\n" + "(def update ((s State) (ev Event))\n" + "  (cons (if (= (ev-handler-id ev) 1) (make-State (+ (State-count s) 1)) s) nil))\n" + ";; Keep widget identities stable.\n" + "(def view ((s State))\n" + "  (let ((st (make-style -1 -1 0 536870911 0 536870911 16 16 16 16 16 0 1 -1 3 0 255))\n" + "        (button-style (make-style 1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))\n" + "    (v-vstack 1 st\n" + "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n" + "           (v-button 3 button-style \"Increment\" 1)))))\n");
 }
 
 /** Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin. */
 // local
 /** @returns {string} */
 function xarStSkRegressSrc() {
-  return ("(struct Pt (x i64) (y i64))\n" + "(data (Res a) (Ok (v a)) (Err (v a)))\n" + "(module m\n" + "  (data Color (Red) (Blue))\n" + "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n" + "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n" + "(def pair-guard ((p (pair i64 i64))) -> i64\n" + "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n" + "(def pt-guard ((pt Pt)) -> i64\n" + "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n" + "(def unwrap-or ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) v)))\n" + "(def unwrap-or-pos ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n" + "(def greet ((flag bool)) -> str\n" + "  (cat (if flag \"yes\" \"no\") \"!\"))\n" + "(def str-lens ((s str) (arr (vec i64))) -> i64\n" + "  (let ((s2 (cat s \"!\"))\n" + "        (t2 (sub s 0 1))\n" + "        (n2 (str (len arr))))\n" + "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n" + "(def mut-demo ((n i64)) -> i64\n" + "  (let ((acc 0) (step 1))\n" + "    (let* ((i 0) (k 2))\n" + "      (while (< i n)\n" + "        (setq acc (+ acc step))\n" + "        (setq i (+ i 1)))\n" + "      (+ acc k))))\n" + "(def color-code ((c m/Color)) -> i64\n" + "  (match c (m/Red 1) (m/Blue 2)))\n" + "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n");
+  return ("(struct Pt (x i64) (y i64))\n" + "(data (Res a) (Ok (v a)) (Err (v a)))\n" + "(module m\n" + "  (data Color (Red) (Blue))\n" + "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n" + "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n" + "(def pair-guard ((p (pair i64 i64))) -> i64\n" + "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n" + "(def pt-guard ((pt Pt)) -> i64\n" + "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n" + "(def unwrap-or ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) v)))\n" + "(def unwrap-or-pos ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n" + "(def greet ((flag bool)) -> str\n" + "  (cat (if flag \"yes\" \"no\") \"!\"))\n" + "(def str-lens ((s str) (arr (vec i64))) -> i64\n" + "  (let ((s2 (cat s \"!\"))\n" + "        (t2 (sub s 0 1))\n" + "        (n2 (str (len arr))))\n" + "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n" + "(def mut-demo ((n i64)) -> i64\n" + "  (let ((acc 0) (step 1))\n" + "    (let* ((i 0) (k 2))\n" + "      (while (< i n)\n" + "        (setq acc (+ acc step))\n" + "        (setq i (+ i 1)))\n" + "      (+ acc k))))\n" + "(def color-code ((c m/Color)) -> i64\n" + "  (match c (m/Red 1) (m/Blue 2)))\n" + "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n" + "(def packed-nums () -> (list i64)\n" + "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n");
 }
 
 /** Verify Swift H1/H2/M7/M8/L1 regressions against the rendered regression fixture. */
@@ -255,13 +255,17 @@ function xarStKotlinRegressOk(s) {
           "var i = 0L",
           "val k = 2L",
           "    // !caps: !ffi\n    // extern-c:",
-          "    // export-c:"
+          "    // export-c:",
+          "listOf(\n        10000L, 20000L, 30000L, 40000L, 50000L, 60000L, 70000L, 80000L, 90000L,\n        100000L, 110000L, 120000L, 130000L, 140000L\n    )"
         ))
           ? (
-            al_bool((!(al_truthy(xarStrContainsP(s, "s.size"))))) &&
+            al_bool((!(al_truthy(xarStrContainsP(s, "10000L,\n        20000L,"))))) &&
             (
-              al_bool((!(al_truthy(xarStrContainsP(s, "s2.size"))))) &&
-              al_bool((!(al_truthy(xarStrContainsP(s, "error(\"non-exhaustive\")")))))
+              al_bool((!(al_truthy(xarStrContainsP(s, "s.size"))))) &&
+              (
+                al_bool((!(al_truthy(xarStrContainsP(s, "s2.size"))))) &&
+                al_bool((!(al_truthy(xarStrContainsP(s, "error(\"non-exhaustive\")")))))
+              )
             )
           )
           : null
@@ -512,16 +516,22 @@ function xarStKotlin(td) {
     );
     const regOk = xarStKotlinRegressOk(ktReg);
     const annOk = xarStrContainsP(ktAnn, "// Alien: (struct state (count i64))");
-    const mobOk = xarHasAll(
-      ktMob,
-      "data class State(val count: Long)",
-      "fun init(): State {",
-      "State(0L)",
-      "State(s.count + 1L)",
-      "Pair(if (evHandlerId(ev) == 1L) State(s.count + 1L) else s, null)",
-      "vVstack(",
-      "\"Count: \" + s.count.toString()",
-      "vButton(3L, buttonStyle, \"Increment\", 1L)"
+    const mobOk = (
+      al_truthy(xarHasAll(
+        ktMob,
+        "data class State(val count: Long)",
+        "fun init(): State {",
+        "State(0L)",
+        "State(s.count + 1L)",
+        "Pair(if (evHandlerId(ev) == 1L) State(s.count + 1L) else s, null)",
+        "makeStyle(\n        -1L, -1L, 0L, 536870911L, 0L, 536870911L, 16L, 16L, 16L, 16L, 16L, 0L, 1L,\n        -1L, 3L, 0L, 255L\n    )",
+        "makeStyle(\n        1536L, 704L, 0L, 536870911L, 0L, 536870911L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,\n        -1L, 0L, 0L, 255L\n    )",
+        "vVstack(\n        1L,\n        st,\n        listOf(\n",
+        "\"Count: \" + s.count.toString()",
+        "vButton(3L, buttonStyle, \"Increment\", 1L)"
+      ))
+        ? al_bool((!(al_truthy(xarStrContainsP(ktMob, "-1L,\n        -1L,")))))
+        : null
     );
     const toolOk = xarStKotlinToolCheck(td, kt1);
     const ok = (

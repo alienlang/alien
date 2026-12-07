@@ -2821,6 +2821,8 @@ xrt_fmt_check_bench_files() ->
         "bench/multigrid/alien_arm.aln",
         "bench/stiff_ode/run.aln",
         "bench/stiff_ode/alien_arm.aln",
+        "bench/nlp_opt/run.aln",
+        "bench/nlp_opt/alien_arm.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
         "bench/cfd/run.aln",
@@ -2975,6 +2977,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_stiff_dae_test.aln",
         "tests/exp_stiff_dae_edge_test.aln",
         "tests/exp_stiff_dae_review_test.aln",
+        "tests/exp_nlp_opt_test.aln",
+        "tests/exp_nlp_opt_edge_test.aln",
+        "tests/exp_nlp_opt_review_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -4436,6 +4441,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-stiff-dae-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["stiff_dae"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-nlp-opt-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["nlp_opt"]),
             EnvS,
             Wd,
             nil

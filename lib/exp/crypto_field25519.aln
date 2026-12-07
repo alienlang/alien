@@ -192,29 +192,217 @@
   ;; Read a scalar bit with a byte address determined only by the public loop index.
   (def scalar-bit ((s str) (i i64)) -> i64 (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1))
 
-  ;; Advance the RFC 7748 Montgomery ladder in projective coordinates with masked swaps.
-  (def- x25519-ladder ((scalar str) (u Field) (i i64) (x2 Field) (z2 Field) (x3 Field) (z3 Field) (swap i64)) -> str
+  ;; Carry five coefficients lo[i] + R*hi[i] and return five bounded limbs via multiple values (zero allocation).
+  (defmacro fp5-carry (l0 h0 l1 h1 l2 h2 l3 h3 l4 h4)
+    `(let* ((cl0 ,l0) (ch0 ,h0) (cl1 ,l1) (ch1 ,h1) (cl2 ,l2) (ch2 ,h2) (cl3 ,l3) (ch3 ,h3) (cl4 ,l4) (ch4 ,h4)
+            (cv1 (fx+ cl1 (fx+ ch0 (fxshr cl0 51))))
+            (cv2 (fx+ cl2 (fx+ ch1 (fxshr cv1 51))))
+            (cv3 (fx+ cl3 (fx+ ch2 (fxshr cv2 51))))
+            (cv4 (fx+ cl4 (fx+ ch3 (fxshr cv3 51))))
+            (cv0 (fx+ (fxand cl0 2251799813685247) (fx* 19 (fx+ ch4 (fxshr cv4 51))))))
+       (values (fxand cv0 2251799813685247) (fx+ (fxand cv1 2251799813685247) (fxshr cv0 51))
+               (fxand cv2 2251799813685247) (fxand cv3 2251799813685247) (fxand cv4 2251799813685247))))
+
+  ;; Unroll five folded schoolbook products on flat limb variables a0..a4 and b0..b4, returning (values v0..v4).
+  (defmacro fp5-wide (mode)
+    (let* ((name (lambda (p i) (sym (cat p (str i)))))
+           (sum (lambda (self x xs) (if (null xs) x (self self (list 'fx+ x (car xs)) (cdr xs)))))
+           (loads (lambda (self i acc)
+                    (if (< i 0) acc
+                      (let* ((av (name "a" i)) (bv (name (if (eq mode 'mul) "b" "a") i)))
+                        (self self (- i 1)
+                          (append (list (list (name "a2_" i) (list 'fx* av 2))
+                                        (list (name "b19_" i) (list 'fx* bv 19))) acc))))))
+           (parts (lambda (self k i binds lows mids highs)
+                    (if (= i 5)
+                      (list binds (sum sum (car lows) (cdr lows))
+                            (list 'fx+ (sum sum (car mids) (cdr mids))
+                                  (list 'fxshl (sum sum (car highs) (cdr highs)) 9)))
+                      (let ((j (mod (+ 5 (- k i)) 5)))
+                        (if (or (and (eq mode 'sq) (> i j)) (and (eq mode 'scale) (not (= i k))))
+                          (self self k (+ i 1) binds lows mids highs)
+                          (let* ((x (name (if (and (eq mode 'sq) (< i j)) "a2_" "a") i))
+                                 (y (if (eq mode 'scale) 121665
+                                      (name (if (>= (+ i j) 5) "b19_" (if (eq mode 'mul) "b" "a")) j)))
+                                 (p (name "p" (+ (* 5 k) i))))
+                            (self self k (+ i 1) (cons (list p (list 'fx* x y)) binds)
+                                  (cons (list 'fxand p 2251799813685247) lows)
+                                  (cons (list 'fxand (list 'fxshr p 51) 511) mids)
+                                  (cons (list 'fxmulhi x y) highs))))))))
+           (coeffs (lambda (self k binds args)
+                     (if (< k 0) (list 'let* binds (cons 'fp5-carry args))
+                       (let ((p (parts parts k 0 nil nil nil nil)))
+                         (self self (- k 1) (append binds (car p)) (cons (nth 1 p) (cons (nth 2 p) args))))))))
+      (coeffs coeffs 4 (loads loads 4 nil) nil)))
+
+  ;; Allocation-free flat-limb addition modulo p.
+  (def- fp5-add ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                 (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fp5-carry (fx+ a0 b0) 0 (fx+ a1 b1) 0 (fx+ a2 b2) 0 (fx+ a3 b3) 0 (fx+ a4 b4) 0))
+
+  ;; Allocation-free flat-limb subtraction modulo p (adds 2p so every limb stays nonnegative).
+  (def- fp5-sub ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                 (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fp5-carry (fx+ (fx- a0 b0) 4503599627370458) 0 (fx+ (fx- a1 b1) 4503599627370494) 0
+               (fx+ (fx- a2 b2) 4503599627370494) 0 (fx+ (fx- a3 b3) 4503599627370494) 0
+               (fx+ (fx- a4 b4) 4503599627370494) 0))
+
+  ;; Allocation-free flat-limb multiplication modulo p.
+  (def- fp5-mul ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                 (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fp5-wide mul))
+
+  ;; Allocation-free flat-limb squaring modulo p.
+  (def- fp5-sqr ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fp5-wide sq))
+
+  ;; Allocation-free flat-limb multiplication by the Montgomery ladder constant 121665.
+  (def- fp5-a24 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fp5-wide scale))
+
+  ;; Allocation-free repeated squaring for a public addition-chain segment length.
+  (def- fp5-squares ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (count i64)) -> (values i64 i64 i64 i64 i64)
+    (if (fx= count 0)
+      (values a0 a1 a2 a3 a4)
+      (bind ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)) (fp5-sqr a0 a1 a2 a3 a4)
+        (fp5-squares r0 r1 r2 r3 r4 (fx- count 1)))))
+
+  ;; Allocation-free constant-time inversion z^(p-2) mod p; zero maps to zero for X25519.
+  (def- fp5-inv ((z0 i64) (z1 i64) (z2 i64) (z3 i64) (z4 i64)) -> (values i64 i64 i64 i64 i64)
+    (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (fp5-sqr z0 z1 z2 z3 z4)
+      (bind ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) (fp5-squares a0 a1 a2 a3 a4 2)
+        (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fp5-mul z0 z1 z2 z3 z4 b0 b1 b2 b3 b4)
+          (bind ((d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64)) (fp5-mul a0 a1 a2 a3 a4 c0 c1 c2 c3 c4)
+            (bind ((e0 i64) (e1 i64) (e2 i64) (e3 i64) (e4 i64)) (fp5-sqr d0 d1 d2 d3 d4)
+              (bind ((p5_0 i64) (p5_1 i64) (p5_2 i64) (p5_3 i64) (p5_4 i64)) (fp5-mul e0 e1 e2 e3 e4 c0 c1 c2 c3 c4)
+                (bind ((t0 i64) (t1 i64) (t2 i64) (t3 i64) (t4 i64)) (fp5-squares p5_0 p5_1 p5_2 p5_3 p5_4 5)
+                  (bind ((p10_0 i64) (p10_1 i64) (p10_2 i64) (p10_3 i64) (p10_4 i64))
+                    (fp5-mul t0 t1 t2 t3 t4 p5_0 p5_1 p5_2 p5_3 p5_4)
+                    (bind ((u0 i64) (u1 i64) (u2 i64) (u3 i64) (u4 i64)) (fp5-squares p10_0 p10_1 p10_2 p10_3 p10_4 10)
+                      (bind ((p20_0 i64) (p20_1 i64) (p20_2 i64) (p20_3 i64) (p20_4 i64))
+                        (fp5-mul u0 u1 u2 u3 u4 p10_0 p10_1 p10_2 p10_3 p10_4)
+                        (bind ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64))
+                          (fp5-squares p20_0 p20_1 p20_2 p20_3 p20_4 20)
+                          (bind ((p40_0 i64) (p40_1 i64) (p40_2 i64) (p40_3 i64) (p40_4 i64))
+                            (fp5-mul v0 v1 v2 v3 v4 p20_0 p20_1 p20_2 p20_3 p20_4)
+                            (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64))
+                              (fp5-squares p40_0 p40_1 p40_2 p40_3 p40_4 10)
+                              (bind ((p50_0 i64) (p50_1 i64) (p50_2 i64) (p50_3 i64) (p50_4 i64))
+                                (fp5-mul w0 w1 w2 w3 w4 p10_0 p10_1 p10_2 p10_3 p10_4)
+                                (bind ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64))
+                                  (fp5-squares p50_0 p50_1 p50_2 p50_3 p50_4 50)
+                                  (bind ((p100_0 i64) (p100_1 i64) (p100_2 i64) (p100_3 i64) (p100_4 i64))
+                                    (fp5-mul x0 x1 x2 x3 x4 p50_0 p50_1 p50_2 p50_3 p50_4)
+                                    (bind ((y0 i64) (y1 i64) (y2 i64) (y3 i64) (y4 i64))
+                                      (fp5-squares p100_0 p100_1 p100_2 p100_3 p100_4 100)
+                                      (bind ((p200_0 i64) (p200_1 i64) (p200_2 i64) (p200_3 i64) (p200_4 i64))
+                                        (fp5-mul y0 y1 y2 y3 y4 p100_0 p100_1 p100_2 p100_3 p100_4)
+                                        (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64) (q4 i64))
+                                          (fp5-squares p200_0 p200_1 p200_2 p200_3 p200_4 50)
+                                          (bind ((p250_0 i64) (p250_1 i64) (p250_2 i64) (p250_3 i64) (p250_4 i64))
+                                            (fp5-mul q0 q1 q2 q3 q4 p50_0 p50_1 p50_2 p50_3 p50_4)
+                                            (bind ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64))
+                                              (fp5-squares p250_0 p250_1 p250_2 p250_3 p250_4 5)
+                                              (fp5-mul r0 r1 r2 r3 r4 d0 d1 d2 d3 d4)))))))))))))))))))))))
+
+  ;; Canonicalize five bounded limbs modulo p and serialize to 32 little-endian bytes.
+  (def- fp5-to-bytes ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> str
+    (let* ((m 2251799813685247)
+           (c0 (fxshr (fx+ v0 19) 51)) (c1 (fxshr (fx+ v1 c0) 51))
+           (c2 (fxshr (fx+ v2 c1) 51)) (c3 (fxshr (fx+ v3 c2) 51)) (q (fxshr (fx+ v4 c3) 51))
+           (w0 (fx+ v0 (fx* 19 q))) (w1 (fx+ v1 (fxshr w0 51))) (w2 (fx+ v2 (fxshr w1 51)))
+           (w3 (fx+ v3 (fxshr w2 51))) (w4 (fx+ v4 (fxshr w3 51))))
+      (fp-store (fxand w0 m) (fxand w1 m) (fxand w2 m) (fxand w3 m) (fxand w4 m))))
+
+  ;; Store five bounded limbs into st[off..off+4] with a 52-bit identity mask so reloads stay provably in fixnum range.
+  (def- fp5-put ((st !i64-vec) (off i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> !i64-vec
+    (let* ((m 4503599627370495)
+           ((st !i64-vec) (put st off (fxand v0 m)))
+           ((st !i64-vec) (put st (fx+ off 1) (fxand v1 m)))
+           ((st !i64-vec) (put st (fx+ off 2) (fxand v2 m)))
+           ((st !i64-vec) (put st (fx+ off 3) (fxand v3 m))))
+      (put st (fx+ off 4) (fxand v4 m))))
+
+  ;; Conditionally swap (x2, z2) with (x3, z3) in st[5..25) under all-zeros/all-ones mask m.
+  (def- x25519-cswap ((st !i64-vec) (m i64) (j i64)) -> !i64-vec
+    (if (fx= j 5) st
+      (let* ((x2 (at st (fx+ 5 j))) (x3 (at st (fx+ 15 j))) (dx (fxand m (fxxor x2 x3)))
+             (z2 (at st (fx+ 10 j))) (z3 (at st (fx+ 20 j))) (dz (fxand m (fxxor z2 z3)))
+             ((st !i64-vec) (put st (fx+ 5 j) (fxand (fxxor x2 dx) 4503599627370495)))
+             ((st !i64-vec) (put st (fx+ 15 j) (fxand (fxxor x3 dx) 4503599627370495)))
+             ((st !i64-vec) (put st (fx+ 10 j) (fxand (fxxor z2 dz) 4503599627370495))))
+        (x25519-cswap (put st (fx+ 20 j) (fxand (fxxor z3 dz) 4503599627370495)) m (fx+ j 1)))))
+
+  ;; One allocation-free RFC 7748 Montgomery ladder step updating (x2, z2, x3, z3) in st[5..25).
+  (def- x25519-step ((st !i64-vec) (swap i64)) -> !i64-vec
+    (let* (((st !i64-vec) (x25519-cswap st (fx- 0 swap) 0))
+           (x2_0 (at st 5)) (x2_1 (at st 6)) (x2_2 (at st 7)) (x2_3 (at st 8)) (x2_4 (at st 9))
+           (z2_0 (at st 10)) (z2_1 (at st 11)) (z2_2 (at st 12)) (z2_3 (at st 13)) (z2_4 (at st 14))
+           (x3_0 (at st 15)) (x3_1 (at st 16)) (x3_2 (at st 17)) (x3_3 (at st 18)) (x3_4 (at st 19))
+           (z3_0 (at st 20)) (z3_1 (at st 21)) (z3_2 (at st 22)) (z3_3 (at st 23)) (z3_4 (at st 24)))
+      (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (fp5-add x2_0 x2_1 x2_2 x2_3 x2_4 z2_0 z2_1 z2_2 z2_3 z2_4)
+        (bind ((aa0 i64) (aa1 i64) (aa2 i64) (aa3 i64) (aa4 i64)) (fp5-sqr a0 a1 a2 a3 a4)
+          (bind ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) (fp5-sub x2_0 x2_1 x2_2 x2_3 x2_4 z2_0 z2_1 z2_2 z2_3 z2_4)
+            (bind ((bb0 i64) (bb1 i64) (bb2 i64) (bb3 i64) (bb4 i64)) (fp5-sqr b0 b1 b2 b3 b4)
+              (bind ((e0 i64) (e1 i64) (e2 i64) (e3 i64) (e4 i64)) (fp5-sub aa0 aa1 aa2 aa3 aa4 bb0 bb1 bb2 bb3 bb4)
+                (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fp5-add x3_0 x3_1 x3_2 x3_3 x3_4 z3_0 z3_1 z3_2 z3_3 z3_4)
+                  (bind ((d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64)) (fp5-sub x3_0 x3_1 x3_2 x3_3 x3_4 z3_0 z3_1 z3_2 z3_3 z3_4)
+                    (bind ((da0 i64) (da1 i64) (da2 i64) (da3 i64) (da4 i64)) (fp5-mul d0 d1 d2 d3 d4 a0 a1 a2 a3 a4)
+                      (bind ((cb0 i64) (cb1 i64) (cb2 i64) (cb3 i64) (cb4 i64)) (fp5-mul c0 c1 c2 c3 c4 b0 b1 b2 b3 b4)
+                        (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) (fp5-add da0 da1 da2 da3 da4 cb0 cb1 cb2 cb3 cb4)
+                          (bind ((df0 i64) (df1 i64) (df2 i64) (df3 i64) (df4 i64)) (fp5-sub da0 da1 da2 da3 da4 cb0 cb1 cb2 cb3 cb4)
+                            (bind ((nx2_0 i64) (nx2_1 i64) (nx2_2 i64) (nx2_3 i64) (nx2_4 i64))
+                              (fp5-mul aa0 aa1 aa2 aa3 aa4 bb0 bb1 bb2 bb3 bb4)
+                              (bind ((ae0 i64) (ae1 i64) (ae2 i64) (ae3 i64) (ae4 i64)) (fp5-a24 e0 e1 e2 e3 e4)
+                                (bind ((ea0 i64) (ea1 i64) (ea2 i64) (ea3 i64) (ea4 i64))
+                                  (fp5-add aa0 aa1 aa2 aa3 aa4 ae0 ae1 ae2 ae3 ae4)
+                                  (bind ((nz2_0 i64) (nz2_1 i64) (nz2_2 i64) (nz2_3 i64) (nz2_4 i64))
+                                    (fp5-mul e0 e1 e2 e3 e4 ea0 ea1 ea2 ea3 ea4)
+                                    (bind ((nx3_0 i64) (nx3_1 i64) (nx3_2 i64) (nx3_3 i64) (nx3_4 i64)) (fp5-sqr s0 s1 s2 s3 s4)
+                                      (bind ((ds0 i64) (ds1 i64) (ds2 i64) (ds3 i64) (ds4 i64)) (fp5-sqr df0 df1 df2 df3 df4)
+                                        (bind ((nz3_0 i64) (nz3_1 i64) (nz3_2 i64) (nz3_3 i64) (nz3_4 i64))
+                                          (fp5-mul (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) ds0 ds1 ds2 ds3 ds4)
+                                          (let* (((st !i64-vec) (fp5-put st 5 nx2_0 nx2_1 nx2_2 nx2_3 nx2_4))
+                                                 ((st !i64-vec) (fp5-put st 10 nz2_0 nz2_1 nz2_2 nz2_3 nz2_4))
+                                                 ((st !i64-vec) (fp5-put st 15 nx3_0 nx3_1 nx3_2 nx3_3 nx3_4)))
+                                            (fp5-put st 20 nz3_0 nz3_1 nz3_2 nz3_3 nz3_4))))))))))))))))))))))
+
+  ;; Advance the RFC 7748 Montgomery ladder in projective coordinates with masked swaps (zero per-step allocation).
+  (def- x25519-ladder ((scalar str) (st !i64-vec) (i i64) (swap i64)) -> str
     (if (fx< i 0)
-      (let ((x (fp-select x2 x3 swap)) (z (fp-select z2 z3 swap)))
-        (fp-to-bytes (fp-mul x (fp-inv z))))
-      (let* ((bit (scalar-bit scalar i)) (s (fxxor swap bit))
-             (nx2 (fp-select x2 x3 s)) (nz2 (fp-select z2 z3 s))
-             (nx3 (fp-select x3 x2 s)) (nz3 (fp-select z3 z2 s))
-             (a (fp-add nx2 nz2)) (aa (fp-square a)) (b (fp-sub nx2 nz2)) (bb (fp-square b))
-             (e (fp-sub aa bb)) (c (fp-add nx3 nz3)) (d (fp-sub nx3 nz3))
-             (da (fp-mul d a)) (cb (fp-mul c b)) (sum (fp-add da cb)) (diff (fp-sub da cb)))
-        (x25519-ladder scalar u (fx- i 1) (fp-mul aa bb)
-          (fp-mul e (fp-add aa (fp-a24 e))) (fp-square sum)
-          (fp-mul u (fp-square diff)) bit))))
+      (let (((st !i64-vec) (x25519-cswap st (fx- 0 swap) 0)))
+        (bind ((iz0 i64) (iz1 i64) (iz2 i64) (iz3 i64) (iz4 i64))
+          (fp5-inv (at st 10) (at st 11) (at st 12) (at st 13) (at st 14))
+          (bind ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64))
+            (fp5-mul (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) iz0 iz1 iz2 iz3 iz4)
+            (fp5-to-bytes r0 r1 r2 r3 r4))))
+      (let ((bit (scalar-bit scalar i)))
+        (x25519-ladder scalar (x25519-step st (fxxor swap bit)) (fx- i 1) bit))))
+
+  ;; Copy 32 scalar bytes into sb with RFC 7748 clamping on bytes 0 and 31 (public loop indices only).
+  (def- x25519-clamp-loop ((k str) (i i64) (sb !strbuf)) -> str
+    (if (fx= i 32) (strbuf-to-str sb)
+      (let* ((b (byte k i))
+             (c (cond ((fx= i 0) (fxand b 248)) ((fx= i 31) (fxor (fxand b 127) 64)) (t b))))
+        (x25519-clamp-loop k (fx+ i 1) (strbuf-push-byte! sb c)))))
 
   ;; Clamp a 32-byte scalar as required by the RFC 7748 Montgomery ladder and fixed-base multiplication.
   (def x25519-clamp-scalar ((k str)) -> str
-    (cat (bytes-byte (fxand (byte k 0) 248)) (sub k 1 31) (bytes-byte (fxor (fxand (byte k 31) 127) 64))))
+    (x25519-clamp-loop k 0 (strbuf-new 32)))
 
   ;; Compute the raw RFC 7748 value on two 32-byte strings. The caller owns length and all-zero checks.
   (def x25519-raw ((k str) (u str)) -> str
-    (let ((coord (fp-load u)))
-      (x25519-ladder (x25519-clamp-scalar k) coord 254 (fp-small 1) (fp-small 0) coord (fp-small 1) 0)))
+    (let* ((u0 (fxand (bytes-u56-at u 0) 2251799813685247))
+           (u1 (fxand (fxshr (bytes-u56-at u 6) 3) 2251799813685247))
+           (u2 (fxor (fxshr (bytes-u56-at u 12) 6) (fxshl (fxand (byte u 19) 1) 50)))
+           (u3 (fxand (fxshr (bytes-u56-at u 19) 1) 2251799813685247))
+           (u4 (fxand (fxshr (bytes-u56-at u 25) 4) 2251799813685247))
+           ((st !i64-vec) (i64-vec-make 25 0))
+           ((st !i64-vec) (fp5-put st 0 u0 u1 u2 u3 u4))
+           ((st !i64-vec) (put st 5 1))
+           ((st !i64-vec) (fp5-put st 15 u0 u1 u2 u3 u4))
+           ((st !i64-vec) (put st 20 1)))
+      (x25519-ladder (x25519-clamp-scalar k) st 254 0)))
 
   ;; Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
   ;; string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
