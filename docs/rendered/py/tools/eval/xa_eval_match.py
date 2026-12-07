@@ -2011,11 +2011,12 @@ def xae_sym_set_loop(stk: list[Any], acc: XaeStrSet) -> XaeStrSet:
 # compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_program(forms0, genv):
-    forms = xae_t18c_erase_forms(xae_norm_f64_lits(forms0), None)
-    _pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(forms, None, None))
-    _nxam = (xae_mac_chk_no_xam(forms) if al_truthy(xae_has_defmacro_p(forms)) else True)
-    hasmac = xae_has_defmacro_p(forms)
-    _pv0 = (xae_pvi_forms(forms) if al_truthy(hasmac) else xae_prevalidate(forms))
+    forms0a = xae_t18c_erase_forms(xae_norm_f64_lits(forms0), None)
+    _pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(forms0a, None, None))
+    _nxam = (xae_mac_chk_no_xam(forms0a) if al_truthy(xae_has_defmacro_p(forms0a)) else True)
+    hasmac = xae_has_defmacro_p(forms0a)
+    _pv0 = (xae_pvi_forms(forms0a) if al_truthy(hasmac) else xae_prevalidate(forms0a))
+    forms = xae_t21a_desugar_forms(forms0a)
     hasm = xae_mod_has_forms_p(forms)
     mres = (xae_expand_modules_with_privs_u(forms) if al_truthy(hasm) else [forms, {}, {}, {}, {}])
     expanded0 = al_at(mres, 0)
@@ -2071,12 +2072,13 @@ def xae_eval_program(forms0, genv):
         if (al_truthy(hasm) or (al_len(privmap) > 0))
         else True
     )
-    expanded = (
+    expanded_pre = (
         xae_mod_enforce_privs_loop(stripped, privmap, True, authcounts2, None)
         if (al_truthy(hasm) or (al_len(privmap) > 0))
         else expanded1
     )
-    _pv1 = (xae_prevalidate(expanded) if al_truthy(hasmac) else True)
+    _pv1 = (xae_prevalidate(expanded_pre) if al_truthy(hasmac) else True)
+    expanded = (xae_t21a_desugar_forms(expanded_pre) if al_truthy(hasmac) else expanded_pre)
     smap1 = xae_t15_prescan_assocs(expanded, xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv)))
     _smv = xae_smv_program(expanded, smap1)
     _tchk = xae_validate_top_types(expanded, smap1)

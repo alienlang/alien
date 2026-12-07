@@ -4295,50 +4295,53 @@ pub fn xan_thread_bad_head_p(hn: Val) -> Val {
                                                                                             (
                                                                                                 (hn == "defstruct") ||
                                                                                                 (
-                                                                                                    (hn == "data") ||
+                                                                                                    (hn == "newtype") ||
                                                                                                     (
-                                                                                                        (hn == "module") ||
+                                                                                                        (hn == "data") ||
                                                                                                         (
-                                                                                                            (hn == "import") ||
+                                                                                                            (hn == "module") ||
                                                                                                             (
-                                                                                                                (hn == "export") ||
+                                                                                                                (hn == "import") ||
                                                                                                                 (
-                                                                                                                    (hn == "setq") ||
+                                                                                                                    (hn == "export") ||
                                                                                                                     (
-                                                                                                                        (hn == "defvar") ||
+                                                                                                                        (hn == "setq") ||
                                                                                                                         (
-                                                                                                                            (hn == "while") ||
+                                                                                                                            (hn == "defvar") ||
                                                                                                                             (
-                                                                                                                                (hn == "with-arena") ||
+                                                                                                                                (hn == "while") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "catch-return") ||
+                                                                                                                                    (hn == "with-arena") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "return-val") ||
+                                                                                                                                        (hn == "catch-return") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "values") ||
+                                                                                                                                            (hn == "return-val") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "future") ||
+                                                                                                                                                (hn == "values") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "map") ||
+                                                                                                                                                    (hn == "future") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "->>") ||
+                                                                                                                                                        (hn == "map") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "quasiquote") ||
+                                                                                                                                                            (hn == "->>") ||
                                                                                                                                                             (
-                                                                                                                                                                (hn == "unquote") ||
+                                                                                                                                                                (hn == "quasiquote") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (hn == "unquote-splicing") ||
+                                                                                                                                                                    (hn == "unquote") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (hn == "defmacro") ||
+                                                                                                                                                                        (hn == "unquote-splicing") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (hn == "requires") ||
+                                                                                                                                                                            (hn == "defmacro") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (hn == "ensures") ||
+                                                                                                                                                                                (hn == "requires") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (hn == "decreases") ||
+                                                                                                                                                                                    (hn == "ensures") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (hn == "law") ||
-                                                                                                                                                                                        ((hn == "bidi-law") || ((hn == "verify-theorem") || ((hn == "nil") || (hn == "t"))))
+                                                                                                                                                                                        (hn == "decreases") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                            (hn == "law") ||
+                                                                                                                                                                                            ((hn == "bidi-law") || ((hn == "verify-theorem") || ((hn == "nil") || (hn == "t"))))
+                                                                                                                                                                                        )
                                                                                                                                                                                     )
                                                                                                                                                                                 )
                                                                                                                                                                             )

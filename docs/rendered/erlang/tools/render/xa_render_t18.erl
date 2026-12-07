@@ -1546,6 +1546,7 @@ xar_t18_walk(E, Index, Used, Lang) ->
                                             (H =:= struct) orelse
                                             (H =:= defstruct) orelse
                                             (H =:= data) orelse
+                                            (H =:= newtype) orelse
                                             (H =:= import) orelse
                                             (H =:= export)) of
                                             true -> E;

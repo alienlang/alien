@@ -1283,6 +1283,7 @@ func xatCompilerModules() any {
 		"xa_be_wasm_isel",
 		"xa_comp_mac",
 		"xa_comp_mac_struct",
+		"xa_comp_newtype",
 		"xa_comp_mac_match",
 		"xa_comp_mpat",
 		"xa_comp_mac_expand",
@@ -1303,6 +1304,7 @@ func xatCompilerModules() any {
 		"xa_comp_types_apply",
 		"xa_comp_types_chk",
 		"xa_comp_types_strict",
+		"xa_comp_nt_erase",
 		"xa_comp_o2",
 		"xa_comp_o2_rewrite",
 		"xa_comp_o2_fbip",
@@ -2450,7 +2452,8 @@ func xatThreadBadHeadP(h any) any {
 		alEqual(h, "values") ||
 		alEqual(h, "future") ||
 		alEqual(h, "map") ||
-		alEqual(h, "->>"))
+		alEqual(h, "->>") ||
+		alEqual(h, "newtype"))
 }
 
 // Check that a list is nil-terminated rather than dotted.

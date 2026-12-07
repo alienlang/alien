@@ -1909,7 +1909,7 @@ func xaModFilterPubMetas(metas any, privmap any, pubSet any, pubKeys any, sigTyp
 		keep := func() any {
 			if alEqual(mh, "__xa_type_meta") {
 				return alOr((xaSbHasP(nm, privmap) == nil), func() any { return inSig })
-			} else if alEqual(mh, "__xa_struct_meta") {
+			} else if alTruthy(xaStrIn(mh, "__xa_struct_meta", "__xa_newtype_meta")) {
 				if ((xaSbHasP(nm, privmap) == nil) || alTruthy(inSig)) {
 					return true
 				} else {
@@ -2793,7 +2793,7 @@ func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, chkTy
 				_auth := func() any { if alTruthy(alHead(cr)) { return true }; return func() any { panic(alCat("Module error: identifier cannot contain '/': ", alHead(names))) }() }()
 				_ok := xaModChkPrivLoopEx([]any{f}, privmap, own, chkTypesP)
 				return xaModEnforceLoop(alTail(forms), privmap, hasauth, alTail(cr), chkTypesP, alCons(f, acc))
-			} else if (alEqual(hn, "__xa_struct_meta") || alEqual(hn, "__xa_data_meta")) {
+			} else if alTruthy(xaStrIn(hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta")) {
 				if (alTruthy(hasauth) &&
 					pairp(alTail(f)) &&
 					stringp(nth(1, f)) &&
@@ -3469,6 +3469,8 @@ func xaTaCollectSdLoop(forms any, acc any) any {
 					func() any { if alEqual(hn, "data") { return "Data error" }; return "Struct error" }(),
 				)
 				return xaTaCollectSdLoop(alTail(forms), xaAvlPut(nth(0, hinfo), nth(1, hinfo), acc))
+			} else if alTruthy(xaNtMetaFormP(f)) {
+				return xaTaCollectSdLoop(alTail(forms), xaAvlPut(nth(1, f), nth(2, f), acc))
 			} else if (alEqual(hn, "__xa_struct_meta") || alEqual(hn, "__xa_data_meta")) {
 				nt := func() any { if (pairp(alTail(alTail(alTail(alTail(f))))) && numberp(nth(4, f))) { return nth(4, f) }; return 0 }()
 				return xaTaCollectSdLoop(alTail(forms), xaAvlPut(nth(1, f), nt, acc))
@@ -4639,7 +4641,8 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 				alEqual(hn, "__xa_mod_priv_meta") ||
 				alEqual(hn, "__xa_struct_meta") ||
 				alEqual(hn, "__xa_data_meta") ||
-				alEqual(hn, "__xa_type_meta")) {
+				alEqual(hn, "__xa_type_meta") ||
+				alEqual(hn, "__xa_newtype_meta")) {
 				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons(f, acc))
 			} else if alEqual(hn, "__xa_mod_top") {
 				ni := xaTaRwExprEval(nth(2, f), nil, sdmap, tamap, tlim, nil)
@@ -4863,7 +4866,10 @@ func xaExpandMacrosPreB(forms00 any, nodelim any) any {
 	)
 	stbl0 := xaTratMacAssocMap(pa, xaMacCollectStructs(forms, nil))
 	stbl := func() any { if (nodelim > 0) { return xaAvlPut("__sbx_nodelim", nodelim, stbl0) }; return stbl0 }()
-	res0 := xaMacExpandTopLoop(forms, stbl, alCons(1, alCons(alSym("lazy"), forms)), nil)
+	res0 := func() any {
+		rf := xaNtRwForms(forms, stbl0)
+		return xaMacExpandTopLoop(rf, stbl, alCons(1, alCons(alSym("lazy"), rf)), nil)
+	}()
 	return []any{res0, pa, stbl}
 }
 

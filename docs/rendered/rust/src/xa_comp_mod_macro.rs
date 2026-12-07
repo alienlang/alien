@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 17 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 18 effectful]
 // effects: xa-jit-call=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -282,23 +282,26 @@ pub fn xa_umac_reserved_p(hn: Val) -> Val {
                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                 (hn == "when-match") ||
                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        (hn.len() >= 5) &&
-                                                                                                                                                                                                                                        ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
-                                                                                                                                                                                                                                    ) ||
+                                                                                                                                                                                                                                    (hn == "newtype") ||
                                                                                                                                                                                                                                     (
                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                            (hn.len() >= 6) &&
-                                                                                                                                                                                                                                            ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+                                                                                                                                                                                                                                            (hn.len() >= 5) &&
+                                                                                                                                                                                                                                            ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
                                                                                                                                                                                                                                         ) ||
                                                                                                                                                                                                                                         (
                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                (hn.len() >= 7) &&
-                                                                                                                                                                                                                                                ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                                                                (hn.len() >= 6) &&
+                                                                                                                                                                                                                                                ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
                                                                                                                                                                                                                                             ) ||
                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                (hn.len() >= 8) &&
-                                                                                                                                                                                                                                                ((&hn[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    (hn.len() >= 7) &&
+                                                                                                                                                                                                                                                    ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                                                                ) ||
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    (hn.len() >= 8) &&
+                                                                                                                                                                                                                                                    ((&hn[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                                                                                                                                                                                                                                                )
                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                     )
@@ -3439,9 +3442,39 @@ pub fn xa_expand_user_macros_safe_opts(forms0: Val, allow_stash: Val, ifm: Val) 
     }
 }
 
-/// Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
+/// Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
+/// or `(nil . err-msg)`, with macro-generated newtype declarations desugared too.
 // !caps: (!try !jit)
 pub fn xa_expand_user_macros_try(forms0: Val) -> Val {
+    let dtry = xa_try(
+        (|| {
+            xa_nt_desugar_forms(forms0)
+        })
+    );
+    if (!(al_at(dtry, 0) == sym("ok"))) {
+        cons(None, (if stringp(al_at(dtry, 1)) { al_at(dtry, 1) } else { format_sexp(al_at(dtry, 1)) }))
+    } else {
+        let r = xa_expand_user_macros_try_core(al_at(dtry, 1));
+        if head(r).is_none() {
+            r
+        } else {
+            let etry = xa_try(
+                (|| {
+                    xa_nt_desugar_forms(head(tail(r)))
+                })
+            );
+            if (al_at(etry, 0) == sym("ok")) {
+                cons(true, cons(al_at(etry, 1), tail(tail(r))))
+            } else {
+                cons(None, (if stringp(al_at(etry, 1)) { al_at(etry, 1) } else { format_sexp(al_at(etry, 1)) }))
+            }
+        }
+    }
+}
+
+/// Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
+// !caps: (!try !jit)
+pub fn xa_expand_user_macros_try_core(forms0: Val) -> Val {
     let htry = xa_try(
         (|| {
             xa_umac_has_defmacro_p(forms0)
@@ -3509,7 +3542,7 @@ pub fn xa_expand_user_macros_opts(forms0: Val, allow_stash: Val) -> Val {
 /// returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 // !caps: !jit
 pub fn xa_expand_user_macros_pm(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
-    let forms1 = forms0;
+    let forms1 = xa_nt_desugar_forms(forms0);
     let spm = None;
     if xa_umac_has_defmacro_p(forms1).is_none() {
         let _chkx = xa_umac_chk_no_xam_defs(forms1);
@@ -3517,7 +3550,10 @@ pub fn xa_expand_user_macros_pm(forms0: Val, allow_stash: Val, ifm: Val) -> Val 
     } else {
         let r = xa_expand_user_macros_safe_opts(forms1, allow_stash, ifm);
         if al_truthy(&(head(r))) {
-            cons(head(tail(r)), (if tail(tail(r)).is_none() { spm } else { tail(tail(r)) }))
+            cons(
+                xa_nt_desugar_forms(head(tail(r))),
+                (if tail(tail(r)).is_none() { spm } else { tail(tail(r)) })
+            )
         } else {
             panic!("{}", concat("Macro expansion error: ", tail(r)));
         }

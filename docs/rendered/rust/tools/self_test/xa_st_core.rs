@@ -1108,6 +1108,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_be_wasm_isel",
         "xa_comp_mac",
         "xa_comp_mac_struct",
+        "xa_comp_newtype",
         "xa_comp_mac_match",
         "xa_comp_mpat",
         "xa_comp_mac_expand",
@@ -1128,6 +1129,7 @@ pub fn xat_compiler_modules() -> Val {
         "xa_comp_types_apply",
         "xa_comp_types_chk",
         "xa_comp_types_strict",
+        "xa_comp_nt_erase",
         "xa_comp_o2",
         "xa_comp_o2_rewrite",
         "xa_comp_o2_fbip",
@@ -2323,7 +2325,7 @@ pub fn xat_thread_bad_head_p(h: Val) -> Val {
                                                                                                                                 (h == "catch-return") ||
                                                                                                                                 (
                                                                                                                                     (h == "return-val") ||
-                                                                                                                                    ((h == "values") || ((h == "future") || ((h == "map") || (h == "->>"))))
+                                                                                                                                    ((h == "values") || ((h == "future") || ((h == "map") || ((h == "->>") || (h == "newtype")))))
                                                                                                                                 )
                                                                                                                             )
                                                                                                                         )

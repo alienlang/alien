@@ -1853,7 +1853,13 @@ function xanVcCondEqBrs(brs, tacc, facc) {
         (al_eq(kb, sym("bool")) || al_eq(kb, sym("null")))) ||
       (al_eq(xanT12SymView(ka), sym("sym")) && al_eq(xanT12SymView(kb), sym("sym"))) ||
       (al_eq(xanT12SymView(xanStripUtd(ka)), sym("sym")) && al_eq(xanT12SymView(kb), sym("sym"))) ||
-      (al_eq(xanT12SymView(ka), sym("sym")) && al_eq(xanT12SymView(xanStripUtd(kb)), sym("sym"))))) {
+      (al_eq(xanT12SymView(ka), sym("sym")) && al_eq(xanT12SymView(xanStripUtd(kb)), sym("sym"))) ||
+      (pairp(ka) &&
+        al_eq(head(ka), sym("tparam")) &&
+        (al_eq(kb, sym("bool")) || al_eq(kb, sym("null")) || al_eq(xanT12SymView(kb), sym("sym")))) ||
+      (pairp(kb) &&
+        al_eq(head(kb), sym("tparam")) &&
+        (al_eq(ka, sym("bool")) || al_eq(ka, sym("null")) || al_eq(xanT12SymView(ka), sym("sym")))))) {
       return xanVcCondEqBrs(tail(brs), cons(xanStAddTeq(st0, a, v2), tacc), cons(xanStAddTne(st0, a, v2), facc));
     } else {
       return cons(
@@ -2484,6 +2490,7 @@ function xanVcCondListPred(op, brs, tacc, facc) {
         return xanVcCondListPred(op, tail(brs), cons(ge1, tacc), cons(eq0, facc));
       }
     } else if ((al_truthy(xanUnionKindP(xanStripUtd(k))) ||
+      (pairp(xanStripUtd(k)) && al_eq(head(xanStripUtd(k)), sym("tparam"))) ||
       (al_eq(op, sym("pairp")) &&
         (al_truthy(xanOptKindP(xanStripUtd(k))) || al_truthy(xanNonnullValidatedKindP(xanStripUtd(k))))))) {
       const sp = xanVcSplitTypePredOne(op, vid, k, st);

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 273 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -580,10 +580,22 @@ function xat21LastSlash(s, i, last) {
 
 /**
  * Fresh empty declaration table:
- * 0 traits, 1 impls (list), 2 structs, 3 datas, 4 aliases, 5 defs, 6 makers, 7 ctors, 8 method->trait.
+ * 0 traits, 1 impls (list), 2 structs, 3 datas, 4 aliases, 5 defs, 6 makers, 7 ctors, 8 method->trait,
+ * 9 nominal aliases (Wave-T21 newtypes over a scalar, kept as their own type keys).
  */
 function xat21EmptySt() {
-  return [new Map(), null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
+  return [
+    new Map(),
+    null,
+    new Map(),
+    new Map(),
+    new Map(),
+    new Map(),
+    new Map(),
+    new Map(),
+    new Map(),
+    new Map()
+  ];
 }
 
 /** Register one trait and its method names. */
@@ -664,7 +676,15 @@ function xat21CollectB(forms, st) {
 
 /** Declaration table of a flattened program. */
 function xat21Collect(forms) {
-  return xat21CollectB(forms, xat21CollectA(forms, xat21EmptySt()));
+  return xat21CollectNt(forms, new Map());
+}
+
+/**
+ * Declaration table of a flattened program whose 0-arity aliases named in `nts` are nominal newtypes: they keep
+ * their own type key (never expanded to the base) and count as ground, so dispatch matches the compiler's.
+ */
+function xat21CollectNt(forms, nts) {
+  return xat21CollectB(forms, xat21CollectA(forms, mapPut(xat21EmptySt(), 9n, nts)));
 }
 
 /** Base of an inline-refined spelling: `(T pred)` and `(T b pred ...)` read as `T`; anything else unchanged. */
@@ -739,7 +759,7 @@ function xat21NormTy(ty, st, fuel) {
     return ty;
   } else if (al_truthy(xat21NameP(ty))) {
     const a = al_map_get_or(al_at(st, 4n), xat21Lc(ty), null);
-    if (((!(a === null)) && (al_at(a, 1n) === null))) {
+    if (((!(a === null)) && (al_at(a, 1n) === null) && (!(al_at(st, 9n)).has(xat21Lc(ty))))) {
       return xat21NormTy(xat21Unrefine(al_at(a, 2n)), st, al_wrap((fuel - 1n)));
     } else {
       return ty;
@@ -2119,7 +2139,10 @@ function xat21GroundP(ty, st) {
                                     ? true
                                     : al_or(
                                       xat21TypeHeadP(ty),
-                                      () => (al_bool((al_at(st, 2n)).has(s)) || al_bool((al_at(st, 3n)).has(s)))
+                                      () => (
+                                        al_bool((al_at(st, 2n)).has(s)) ||
+                                        (al_bool((al_at(st, 3n)).has(s)) || al_bool((al_at(st, 9n)).has(s)))
+                                      )
                                     )
                                 )
                             )
@@ -2919,10 +2942,15 @@ function xat21GenForms(gens, datas, rest) {
  * `dyn` is returned unchanged so the Wave-T18 checks keep their messages for unmodelled shapes.
  */
 function xat21DynDesugar(forms, pre, reach) {
+  return xat21DynDesugarNt(forms, pre, reach, new Map());
+}
+
+/** `xat21-dyn-desugar` with the nominal newtype aliases `nts` (lowercased names) kept as distinct packed types. */
+function xat21DynDesugarNt(forms, pre, reach, nts) {
   if ((!al_truthy(xat21HasDynP([forms])))) {
     return cons(true, forms);
   } else {
-    const st = xat21Collect(forms);
+    const st = xat21CollectNt(forms, nts);
     const w1 = xat21WalkAll(forms, st, reach, new Map(), [null, null], null, null, null);
     if ((al_at(w1, 3n) === null)) {
       return cons(true, forms);
@@ -2932,16 +2960,19 @@ function xat21DynDesugar(forms, pre, reach) {
         const body = xat21FinishForms(al_at(w2, 0n), al_at(w2, 2n), st, al_at(tab, 0n), al_at(tab, 2n), null);
         const gf = xat21GenForms(al_at(tab, 1n), null, null);
         const out = xat21App(head(gf), xat21App(body, xat21RwDynList(tail(gf), st, al_at(tab, 0n), null)));
-        const idx = xat21CgIndex(out, xat21Collect(out), new Map(), new Map());
+        const idx = xat21CgIndex(out, xat21CollectNt(out, nts), new Map(), new Map());
         return xat21LetOk((_d8(xat21ChkD8(mapKeys(head(idx)), idx)))(), cons(true, out));
       })());
     }
   }
 }
 
-/** `alien-verify` entry (Section 5.1): closed-world dyn elimination before the Wave-T18 pass. */
-function xanT21DynDesugar(forms, pre, reach) {
-  return xat21DynDesugar(forms, pre, reach);
+/**
+ * `alien-verify` entry (Section 5.1): closed-world dyn elimination before the Wave-T18 pass; `nts` names the Wave-T21
+ * newtypes over a scalar, which `alien-verify` models as 0-arity aliases but packs as their own nominal types.
+ */
+function xanT21DynDesugar(forms, pre, reach, nts) {
+  return xat21DynDesugarNt(forms, pre, reach, nts);
 }
 
 /** R1: an inline refinement type in a position that is not modelled. */

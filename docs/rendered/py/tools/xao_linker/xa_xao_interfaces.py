@@ -1815,7 +1815,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                 )
                                                 if al_num_eq(xal_list_len(f), 6)
                                                 else None
-                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"])) else (xal_xu_valid_p(h, m, f) if al_truthy(xal_xu_head_p(h)) else None)))))))))))))
+                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"])) else (xal_xu_valid_p(h, m, f) if al_truthy(xal_xu_head_p(h)) else None)))))))))))))
                                     )(string_downcase(str(head(f))))
                                     if symbolp(head(f))
                                     else None
@@ -2459,12 +2459,15 @@ def xal_iface_head_kw_p(tok: str) -> bool:
                 (
                     al_equal(tok, "defstruct") or
                     (
-                        al_equal(tok, "data") or
+                        al_equal(tok, "newtype") or
                         (
-                            al_equal(tok, "trait") or
+                            al_equal(tok, "data") or
                             (
-                                al_equal(tok, "impl") or
-                                (al_equal(tok, "type") or (al_equal(tok, "extern-c") or al_equal(tok, "export-c")))
+                                al_equal(tok, "trait") or
+                                (
+                                    al_equal(tok, "impl") or
+                                    (al_equal(tok, "type") or (al_equal(tok, "extern-c") or al_equal(tok, "export-c")))
+                                )
                             )
                         )
                     )
@@ -2684,6 +2687,7 @@ def xal_iface_hdr_atom(s: str, i: int, n: int, depth: int, bdepth: int, mode: in
             return (None, True)
         elif (al_equal(tok, "struct") or
             al_equal(tok, "defstruct") or
+            al_equal(tok, "newtype") or
             al_equal(tok, "data") or
             al_equal(tok, "type") or
             al_equal(tok, "export") or
@@ -3159,8 +3163,11 @@ def xal_xif_refine_plan(idx, mode, pins, imap, ictx, sums, orig_paths, paths, ha
                 al_or(
                     xal_xif_sd_needs_refine_p(idx, rec, ictx),
                     lambda: al_or(
-                        (al_bool((al_len(al_at(sum_2, 6)) > 0)) if al_truthy(has_iface) else None),
-                        lambda: xal_xif_tgen_retry_p(al_at(rec, 1))
+                        xal_t21a_needs_refine_p(idx, rec, ictx),
+                        lambda: al_or(
+                            (al_bool((al_len(al_at(sum_2, 6)) > 0)) if al_truthy(has_iface) else None),
+                            lambda: xal_xif_tgen_retry_p(al_at(rec, 1))
+                        )
                     )
                 )
                 if al_truthy(rec)
@@ -3317,6 +3324,8 @@ def xal_xif_meta_name(m: str):
 def xal_xif_meta_dup_key(m: str):
     if al_truthy(xal_t15_member_p(xal_t15_meta_head(m), ["__xa_impl_meta2", "__xa_xif_feat"])):
         return None
+    elif al_equal(xal_t15_meta_head(m), "__xa_newtype_meta"):
+        return xal_t21a_dup_key(m)
     elif al_truthy(xal_xu_head_p(xal_t15_meta_head(m))):
         return xal_xu_dup_key(m)
     else:
@@ -3365,7 +3374,7 @@ def xal_xif_dup_kind_msg(kind: str) -> str:
 
 # Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
 # reject cross-file module, type, or (trait, type) impl collisions.
-def xal_xif_dup_metas(ms: XalStrlist, idx: int, paths: XalStrlist, seen: XalIntmap) -> tuple[Any, XalIntmap]:
+def xal_xif_dup_metas(ms: XalStrlist, idx: int, paths: XalStrlist, seen: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     if (ms is None):
         return cons(None, seen)
     else:
@@ -3374,15 +3383,11 @@ def xal_xif_dup_metas(ms: XalStrlist, idx: int, paths: XalStrlist, seen: XalIntm
         if (kn is None):
             return xal_xif_dup_metas(tail(ms), idx, paths, seen)
         else:
-            key = (head(kn) + ":" + tail(kn))
-            prev = seen.get(key)
-            if ((not (prev is None)) and (not al_num_eq(prev, idx))):
-                return cons(
-                    (xal_xif_dup_kind_msg(head(kn)) + tail(kn) + " defined in both " + nth(prev, paths) + " and " + nth(idx, paths)),
-                    seen
-                )
+            r = xal_t21a_dup_step(m, kn, idx, paths, seen)
+            if al_truthy(head(r)):
+                return r
             else:
-                return xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, key, idx))
+                return xal_xif_dup_metas(tail(ms), idx, paths, tail(r))
 
 # `((method . trait) ...)` of every method the `__xa_trait_meta` records of one unit declare.
 def xal_xif_trait_methods_of(ms: XalStrlist, acc: list[Any]) -> list[Any]:
@@ -3763,7 +3768,7 @@ def xal_imported_descs(names: XalStrlist, tname: str, acc: list[Any]) -> list[An
         return xal_imported_descs(tail(names), tname, cons(cons(head(names), ("imported " + tname + "/" + head(names))), acc))
 
 # Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
-def xal_xif_dup_check(i: int, n: int, imap: XalIdxvecmap, paths: XalStrlist, seen: XalIntmap):
+def xal_xif_dup_check(i: int, n: int, imap: XalIdxvecmap, paths: XalStrlist, seen: dict[str, Any]):
     if (i >= n):
         return xal_xu_coherence(n, imap, paths)
     else:
@@ -3805,18 +3810,10 @@ def xal_xif_index_loop(i: int, n: int, imap: XalIdxvecmap, tmap: dict[str, XalIn
         sm = xal_xif_index_sigs(al_at(rec, 2), i, smap, msmap)
         return xal_xif_index_loop(al_wrap((i + 1)), n, imap, tm2, al_at(sm, 0), al_at(sm, 1))
 
-# Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
+# Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-info
 def xal_xif_context(imap: XalIdxvecmap, n: int, ovr: XalStrset) -> list[Any]:
     ix = xal_xif_index_loop(0, n, imap, {}, {}, {})
-    return [
-        imap,
-        al_at(ix, 0),
-        al_at(ix, 1),
-        al_at(ix, 2),
-        ovr,
-        None,
-        xal_t21_status_map(imap, map_keys(imap), {})
-    ]
+    return [imap, al_at(ix, 0), al_at(ix, 1), al_at(ix, 2), ovr, None, xal_t21a_build_info(imap)]
 
 # Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
 # other units stop treating them as the read-only builtin borrows (`xif-ustd` items, U4).
@@ -3858,11 +3855,11 @@ def xal_xif_add_idxs(idxs: XalIntlist, self: int, mods: XalIdxset) -> XalIdxset:
     else:
         return xal_xif_add_idxs(tail(idxs), self, (mods if al_num_eq(head(idxs), self) else map_put(mods, head(idxs), True)))
 
-# Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+# Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer's t21 marker.
 def xal_xif_add_sig(nm: str, self: int, ictx: list[Any], sigs: XalStrset) -> XalStrset:
     rec = (al_at(ictx, 2)).get(nm)
     if (al_truthy(rec) and (not al_num_eq(al_at(rec, 0), self))):
-        _chk = xal_t21_chk_producer_ctx(al_at(rec, 0), ictx)
+        xal_t21a_chk_producer(al_at(rec, 0), ictx)
         return map_put(sigs, nm, True)
     else:
         return sigs
@@ -3908,13 +3905,13 @@ def xal_xif_scan_imports(ibin: str, pos: int, n: int, self: int, ictx: list[Any]
         m, np = xal_read_str_at(ibin, pos)
         return xal_xif_scan_imports(ibin, np, n, self, ictx, xal_xif_add_idxs(al_map_get_or(al_at(ictx, 1), ("mod:" + m), None), self, mods), xal_xif_add_sig_names(al_map_get_or(al_at(ictx, 3), m, None), self, ictx, sigs))
 
-# Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
-def xal_xif_meta_items(idxs: XalIntlist, imap: XalIdxvecmap, acc: XalStrlist) -> XalStrlist:
+# Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer.
+def xal_xif_meta_items(idxs: XalIntlist, ictx: list[Any], acc: XalStrlist) -> XalStrlist:
     if (idxs is None):
         return acc
     else:
-        _chk = xal_t21_chk_producer(head(idxs), imap)
-        return xal_xif_meta_items(tail(idxs), imap, xal_xif_meta_items_one(al_at(imap.get(head(idxs)), 1), acc))
+        xal_t21a_chk_producer(head(idxs), ictx)
+        return xal_xif_meta_items(tail(idxs), ictx, xal_xif_meta_items_one(al_at((al_at(ictx, 0)).get(head(idxs)), 1), acc))
 
 # Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base
 # reservations and the Wave-T14 __xa_tgen_retry marker.
@@ -4183,7 +4180,7 @@ def xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset:
 
 # Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 def xal_xif_meta_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
-    return xal_t21_meta_text_for(al_at(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), 0), ictx)
+    return xal_t21a_meta_text_for(al_at(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), 0), ictx)
 
 # Interface item text for module `self` (or "" when it references no sibling interface names)
 def xal_xif_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
@@ -4199,7 +4196,7 @@ def xal_xif_text_of(ms: list[Any], cbin: str, ictx: list[Any]) -> str:
         al_num_eq(xal_list_len(map_keys(ustd)), 0)):
         return ""
     else:
-        return xal_t21_text_of(mods, snames, xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None), ictx)
+        return xal_t21a_text_of(mods, snames, ustd, ictx)
 
 # Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
 def xal_xif_drop_self[V](exts: list[tuple[str, V]], self_names: XalStrset, acc: list[tuple[str, V]]) -> list[tuple[str, V]]:

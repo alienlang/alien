@@ -85,6 +85,7 @@ export function xanRunSelfTest(): unknown {
   const p30 = xanStT18aPatterns();
   const pt18c = xanStT18cBorrows();
   const pt21 = xanStT21DynRefines();
+  const pt21a = xanStT21aNewtypes();
   const ok = (
     al_truthy(p1)
       ? (
@@ -141,7 +142,11 @@ export function xanRunSelfTest(): unknown {
                                                                                                             al_truthy(p27)
                                                                                                               ? (
                                                                                                                 al_truthy(p28)
-                                                                                                                  ? (al_truthy(p29) ? (al_truthy(p30) ? (al_truthy(pt18c) ? pt21 : null) : null) : null)
+                                                                                                                  ? (
+                                                                                                                    al_truthy(p29)
+                                                                                                                      ? (al_truthy(p30) ? (al_truthy(pt18c) ? (al_truthy(pt21) ? pt21a : null) : null) : null)
+                                                                                                                      : null
+                                                                                                                  )
                                                                                                                   : null
                                                                                                               )
                                                                                                               : null

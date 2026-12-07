@@ -1519,7 +1519,11 @@ def xa_gtyp_nth_front_loop(i, xs, acc):
 # and then with all non-covariant arguments partitioned first. Under `--strict-types` a successful fit then goes through
 # `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol.
 def xa_gtyp_chk_arg_pairs(hn, args, exps, state, dyn):
-    r = xa_gtyp_arg_pairs_fit(args, exps, dyn, 0)
+    r = (
+        xa_gtyp_arg_pairs_fit(args, exps, dyn, 0)
+        if al_truthy(xa_nt_gchk_refined_args(args, exps, state, dyn))
+        else None
+    )
     if (head(r) < 0):
         return xa_gtyp_strict_pid_fix(hn, args, exps, state, tail(r))
     else:

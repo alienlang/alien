@@ -472,6 +472,8 @@
     ((and (symbolp rt) (xa-trdyn-name-p (string-downcase (str rt)))) (xa-trdyn-pat-untestable (string-downcase (str rt))))
     ((and (pairp rt) (symbolp (car rt)) (xa-trdyn-name-p (string-downcase (str (car rt)))))
      (xa-trdyn-pat-untestable (string-downcase (str (car rt)))))
+    ((not (null (xa-nt-step-name rt stbl)))
+     (xa-mpat-tt-cont (xa-nt-rep-test v (car (xa-nt-rep (xa-nt-step-name rt stbl) stbl)) stbl) stbl gid kstk))
     ((symbolp rt)
      (let ((r (xa-mpat-tt-name rt v stbl gid)))
        (xa-mpat-tt-cont (car r) stbl (cdr r) kstk)))

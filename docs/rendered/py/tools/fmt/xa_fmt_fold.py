@@ -1012,6 +1012,10 @@ def xaf_collect_scope_defs(items, topdefs, mcnts):
                 sn = xaf_type_hdr_name(hdr_nd)
                 t2 = (topdefs if (sn is None) else xaf_add_struct_form_defs(sn, hdr_nd, tail(tail(xs)), topdefs))
                 return xaf_collect_scope_defs(tail(items), t2, mcnts)
+            elif (al_equal(hn, "newtype") and pairp(tail(xs))):
+                sn = xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
+                t2 = (topdefs if (sn is None) else xaf_t21a_add_newtype_defs(sn, tail(tail(xs)), topdefs))
+                return xaf_collect_scope_defs(tail(items), t2, mcnts)
             elif (al_equal(hn, "data") and pairp(tail(xs))):
                 dn = xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
                 t1 = (topdefs if (dn is None) else map_put(map_put(topdefs, dn, True), (dn + "-p"), True))
@@ -1049,7 +1053,6 @@ def xaf_macros_exports_list() -> XafStrlist:
         "and-let*",
         "let-result",
         "let-some",
-        "newtype",
         "do-with"
     ]
 
@@ -3888,6 +3891,14 @@ def xaf_xform_node_inner(nd, bound, flags):
                                 return (None, nd)
                             else:
                                 return xaf_xform_data_form(nd, items, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 110):
+                        if al_equal(hn, "newtype"):
+                            if al_truthy(xaf_decl_shadowed_p(hn, bound)):
+                                return (None, nd)
+                            else:
+                                return xaf_t21a_xform_newtype(nd, items, bound, flags)
                         else:
                             return xaf_xform_call_default(nd, items, bound, flags)
                     elif al_equal(__xar_case_k, 115):

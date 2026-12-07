@@ -2467,14 +2467,18 @@ func xalStructRawF64P(srec any) any {
 
 // Emits the Lean `AVal -> Bool` runtime type-guard predicate matching AOT's subtag check for struct `sn` (152/120/104).
 func xalStructGuardPred(sn any, srec any) any {
-	tag := xalLeanStr(alCat("__struct_", alStr(sn)))
-	nf := alStr(xalProperListLen(alAt(srec, 1)))
-	if alTruthy(xalStructRawI64P(srec)) {
-		return alCat("(aIsRawStruct 0 ", tag, " ", nf, ")")
-	} else if alTruthy(xalStructRawF64P(srec)) {
-		return alCat("(aIsRawStruct 1 ", tag, " ", nf, ")")
+	if alTruthy(xalT21aNtSrecP(srec)) {
+		return xalT21aNtGuardPred(srec)
 	} else {
-		return alCat("(aIsBoxedStruct ", tag, " ", nf, ")")
+		tag := xalLeanStr(alCat("__struct_", alStr(sn)))
+		nf := alStr(xalProperListLen(alAt(srec, 1)))
+		if alTruthy(xalStructRawI64P(srec)) {
+			return alCat("(aIsRawStruct 0 ", tag, " ", nf, ")")
+		} else if alTruthy(xalStructRawF64P(srec)) {
+			return alCat("(aIsRawStruct 1 ", tag, " ", nf, ")")
+		} else {
+			return alCat("(aIsBoxedStruct ", tag, " ", nf, ")")
+		}
 	}
 }
 
@@ -3950,13 +3954,18 @@ func xalParseDefstructFormWith(f any, tmap any) any {
 			eparams := alAt(hdr, 3)
 			r2 := alTail(alTail(f))
 			raw := xalDefstructRawFieldsWith(r2, tmap, tparams)
-			pres := xalParseParamList(raw)
-			if ((alHead(pres) == nil) || (!(alAt(alTail(pres), 3) == nil))) {
-				return nil
+			ntSr := xalT21aParseNtStruct(sn, raw, tparams, eparams, allParams)
+			if (!(ntSr == nil)) {
+				return ntSr
 			} else {
-				info := alTail(pres)
-				hasT := alOr(alAt(info, 2), func() any { return (!(allParams == nil)) })
-				return []any{sn, alAt(info, 0), alAt(info, 1), hasT, tparams, eparams, allParams}
+				pres := xalParseParamList(raw)
+				if ((alHead(pres) == nil) || (!(alAt(alTail(pres), 3) == nil))) {
+					return nil
+				} else {
+					info := alTail(pres)
+					hasT := alOr(alAt(info, 2), func() any { return (!(allParams == nil)) })
+					return []any{sn, alAt(info, 0), alAt(info, 1), hasT, tparams, eparams, allParams}
+				}
 			}
 		}
 	} else {

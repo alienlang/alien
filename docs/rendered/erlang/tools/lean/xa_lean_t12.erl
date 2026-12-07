@@ -1144,13 +1144,22 @@ xal_t14_ref_kind_p(K) ->
 xal_t14_ref_kind(Ty, TpEnv, Smap, Dmap) ->
     Base = xal_type_kind_in(al_car(al_cdr(Ty)), TpEnv, Smap, Dmap, nil),
     Binder = al_car(al_cdr(al_cdr(Ty))),
-    Vt = case ((Base =:= int) orelse (Base =:= str) orelse al_truthy(xal_t12_symish_p(Base))) of
+    Vt = case ((Base =:= int) orelse
+        (Base =:= str) orelse
+        al_truthy(xal_t12_symish_p(Base)) orelse
+        al_truthy(xal_t21a_nt_kind_p(Base, Smap))) of
         true -> al_put(#{}, Binder, Base);
         false -> nil
     end,
     Pred = case (Vt =:= nil orelse Vt =:= []) of
         true -> nil;
-        false -> xal_contract_prop(xal_t12_conj(al_cdr(al_cdr(al_cdr(Ty)))), Vt, #{}, al_vec([Smap, Dmap, nil, nil]))
+        false ->
+            xal_contract_prop(
+                xal_t12_conj(al_cdr(al_cdr(al_cdr(Ty)))),
+                Vt,
+                #{},
+                xal_t21a_ref_tenv(Base, Smap, Dmap)
+            )
     end,
     case (Pred =:= nil orelse Pred =:= []) of
         true -> nil;

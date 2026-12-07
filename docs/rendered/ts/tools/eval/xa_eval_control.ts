@@ -264,7 +264,7 @@ export function xaeEvalLetBndsD(bnds: unknown, lenv: unknown, genv: unknown, d: 
     const b = head(bnds);
     const vsym = (
       (pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null))
-        ? (symbolp(head(b)) ? head(b) : xaeExtractBindLhs(head(b)))
+        ? (symbolp(head(b)) ? head(b) : xaeT21aExtractBindLhs(head(b), xaeGenvStructs(genv)))
         : null
     );
     if ((!(vsym === null))) {
@@ -300,7 +300,7 @@ export function xaeEvalLetstarBndsD(bnds: unknown, lenv: unknown, genv: unknown,
     const b = head(bnds);
     if ((pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null))) {
       const lhs = head(b);
-      const vsym = (symbolp(lhs) ? lhs : xaeExtractBindLhs(lhs));
+      const vsym = (symbolp(lhs) ? lhs : xaeT21aExtractBindLhs(lhs, xaeGenvStructs(genv)));
       if ((!(vsym === null))) {
         const [v, ng0] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
         const nlenv = cons(cons(vsym, v), lenv);

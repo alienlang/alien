@@ -61,6 +61,8 @@ pub fn xae_run_suite_by_name(nm: Val) -> Val {
         xae_test_t18b()
     } else if (nm == "t21c") {
         xae_test_t21c()
+    } else if (nm == "t21a") {
+        xae_test_t21a()
     } else if (nm == "parity") {
         xae_test_parity()
     } else {
@@ -3026,6 +3028,7 @@ pub fn xae_run_self_test() -> i64 {
         "t18c",
         "t18b",
         "t21c",
+        "t21a",
         "parity"
     ], None, None)
 }

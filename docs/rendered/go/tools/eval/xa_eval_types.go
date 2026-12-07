@@ -460,7 +460,9 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 	} else if symbolp(texpr) {
 		s := stringDowncase(alStr(texpr))
 		if alTruthy(xaeSymBangP(texpr)) {
-			if alTruthy(intarg) {
+			if ((alLen(s) > 1) && alHas(smap, alSym(alCat("__nt_erased:", alSub(s, 1, alLen(s)))))) {
+				return xaeT21aValidateQualSym(nil, alSub(s, 1, alLen(s)), smap, intarg)
+			} else if alTruthy(intarg) {
 				return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level")
 			} else if alEqual(s, "!record") {
 				return xaeRaise("Type error: !record must be applied as (!record (:k T) ...)")
@@ -468,6 +470,9 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 				xaeCheckBangType(texpr)
 				return true
 			}
+		} else if (alTruthy(xaeT21aSymAmpP(texpr)) &&
+			alHas(smap, alSym(alCat("__nt_erased:", alSub(s, 1, alLen(s)))))) {
+			return xaeT21aValidateQualSym(true, alSub(s, 1, alLen(s)), smap, intarg)
 		} else if alTruthy(xaeAtomicTypeSymP(texpr)) {
 			if (alTruthy(intarg) && (alEqual(s, "t") || alEqual(s, "nil") || alEqual(s, "_"))) {
 				return xaeRaise(alCat("Type error: invalid type argument ", s))
@@ -494,10 +499,28 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 		} else {
 			hd := alHead(texpr)
 			args := alTail(texpr)
+			rawH := stringDowncase(alStr(hd))
 			isb := xaeSymBangP(hd)
-			s := func() any { if alTruthy(isb) { return xaeCheckBangType(hd) }; return stringDowncase(alStr(hd)) }()
+			isa := xaeT21aSymAmpP(hd)
+			isQnt := alAnd(
+				alOr(isb, func() any { return isa }),
+				func() any {
+					return ((alLen(rawH) > 1) && alHas(smap, alSym(alCat("__nt_erased:", alSub(rawH, 1, alLen(rawH))))))
+				},
+			)
+			s := func() any {
+				if alTruthy(isQnt) {
+					return alSub(rawH, 1, alLen(rawH))
+				} else if alTruthy(isb) {
+					return xaeCheckBangType(hd)
+				} else {
+					return rawH
+				}
+			}()
 			n := xaeProperListLenLoop(args, 0)
-			if alTruthy(xaeT12QuoteTypeP(texpr)) {
+			if alTruthy(isQnt) {
+				return xaeT21aValidateQualApp(isa, s, args, smap, tpset, effset, intarg)
+			} else if alTruthy(xaeT12QuoteTypeP(texpr)) {
 				xaeT12ChkSingleton(texpr)
 				return true
 			} else if alTruthy(xaeT15RecordHeadP(s)) {
@@ -894,7 +917,7 @@ func xaeExpandTypeIn(texpr any, smap any, tpset any, submap any, visiting any, b
 				}
 			} else if alEqual(hs, "dyn") {
 				return xaeT18bExpandDynIn(texpr, smap, tpset, submap, visiting, b0)
-			} else if alTruthy(xaeEffArgShapeP(hd)) {
+			} else if (alTruthy(xaeEffArgShapeP(hd)) && (!(alTruthy(xaeT21aQualNtHeadP(hd, smap))))) {
 				se := xaeSubstEffElems(texpr, submap, nil)
 				sz := func() any { if pairp(se) { return alWrap((1 + xaeProperListLenLoop(se, 0))) }; return 1 }()
 				if (budget < sz) {
@@ -1303,7 +1326,7 @@ func xaeTypeExprListP(xs any, smap any, tpset any) any {
 // Recognizes valid type expressions so return-type refinements (T pred) are not confused with parameterized types.
 func xaeTypeExprP(expr any, smap any, tpset any) any {
 	if symbolp(expr) {
-		s := xaeUnbangTypeStr(expr)
+		s := func() any { if alTruthy(xaeT21aSymAmpP(expr)) { return alSub(stringDowncase(alStr(expr)), 1, alLen(alStr(expr))) }; return xaeUnbangTypeStr(expr) }()
 		return alOr(
 			xaeAtomicTypeSymP(expr),
 			func() any {
@@ -1356,6 +1379,20 @@ func xaeTypeExprP(expr any, smap any, tpset any) any {
 			return alAnd((n == 2), func() any { return xaeTypeExprListP(args, smap, tpset) })
 		} else if (alTruthy(isBang) && alTruthy(xaeTypedVecHeadP(s))) {
 			return alAnd((n == 1), func() any { return xaeVecLenOkP(alHead(args)) })
+		} else if ((alTruthy(isBang) || alTruthy(xaeT21aSymAmpP(hd))) && alTruthy(xaeT21aQualNtHeadP(hd, smap))) {
+			nt := alSub(rawS, 1, alLen(rawS))
+			ar := xaeLookupTdeclArity(nt, smap)
+			return alAnd(
+				(!(ar == nil)),
+				func() any {
+					return alAnd(
+						(ar > 0),
+						func() any {
+							return alAnd((n == ar), func() any { return xaeTargListP(args, smap, tpset) })
+						},
+					)
+				},
+			)
 		} else if alTruthy(isBang) {
 			return nil
 		} else if alEqual(s, "vec") {
@@ -2092,7 +2129,9 @@ func xaeNormSymType(s any) any {
 // declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
 // alias already does and as the compiler and `lib/semver.aln` expect; every other name is unaffected.
 func xaeNormSymTypeIn(s string, smap any) any {
-	if ((alEqual(s, "num") || alEqual(s, "number")) &&
+	if alHas(smap, alSym(alCat("__nt_erased:", s))) {
+		return alGet(smap, alSym(alCat("__nt_erased:", s)))
+	} else if ((alEqual(s, "num") || alEqual(s, "number")) &&
 		(!(alGet(smap, alSym(alCat("__typ_decl:", s))) == nil))) {
 		return xaeStructPt(s)
 	} else {
@@ -2234,7 +2273,9 @@ func xaeNormType(typ0 any, tpset any, smap any) any {
 		return 0
 	} else if symbolp(typ) {
 		s := stringDowncase(alStr(typ))
-		if ((alLen(s) > 1) && (alAt(s, 0) == 33)) {
+		if ((alLen(s) > 1) &&
+			((alAt(s, 0) == 33) ||
+				((alAt(s, 0) == 38) && alHas(smap, alSym(alCat("__nt_erased:", alSub(s, 1, alLen(s)))))))) {
 			return xaeNormSymTypeIn(alSub(s, 1, alLen(s)), smap)
 		} else if alHas(tpset, s) {
 			return 0
@@ -2302,6 +2343,11 @@ func xaeNormType(typ0 any, tpset any, smap any) any {
 			return xaeStructPt(stringDowncase(alStr(alHead(alTail(typ)))))
 		} else if alEqual(hs, "dyn") {
 			return xaeT18bNormDyn(typ, smap)
+		} else if alHas(smap, alSym(alCat("__nt_erased:", hs))) {
+			return alGet(smap, alSym(alCat("__nt_erased:", hs)))
+		} else if (alTruthy(xaeT21aSymAmpP(alHead(typ))) &&
+			alHas(smap, alSym(alCat("__nt_erased:", alSub(hs, 1, alLen(hs)))))) {
+			return alGet(smap, alSym(alCat("__nt_erased:", alSub(hs, 1, alLen(hs)))))
 		} else {
 			return xaeStructPt(hs)
 		}
@@ -2909,6 +2955,8 @@ func xaeFieldTexprP(texpr any, tpset any, smap any) any {
 func xaeDefstructRawFields(r2 any, tpset any, smap any) any {
 	if (r2 == nil) {
 		return nil
+	} else if alTruthy(xaeT21aCarrierR2P(r2)) {
+		return xaeT21aUnwrapCarrierR2(r2)
 	} else if ((alTail(r2) == nil) && ((alHead(r2) == nil) || pairp(alHead(r2)))) {
 		f0 := alHead(r2)
 		if (f0 == nil) {
@@ -3131,9 +3179,11 @@ func xaeChkStructRedecl(nstr string, smap any) bool {
 }
 
 // Evaluates (struct/defstruct ...), registering metadata and binding constructor, predicate, accessors, and updaters.
-func xaeEvalDefstruct(args any, genv any) (any, any) {
+func xaeEvalDefstruct(args any, genv any) any {
 	if (!pairp(args)) {
 		return xaeRaise("defstruct requires struct name")
+	} else if alTruthy(xaeT21aCarrierArgsP(args)) {
+		return xaeT21aEvalNewtype(args, genv)
 	} else {
 		hinfo := xaeParseTypeHdr(alHead(args), "Struct error")
 		nstr := alAt(hinfo, 0)
@@ -3264,7 +3314,7 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 			g2,
 		)
 		g4 := xaeDefstructFieldsLoop(nstr, fields, 1, g3, pts, cpts, rawi64, fupds, xaeT12Tscope(tpset))
-		return sname, g4
+		return alValues(sname, g4)
 	}
 }
 

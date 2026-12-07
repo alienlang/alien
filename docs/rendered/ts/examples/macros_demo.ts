@@ -89,7 +89,7 @@ export type DemoAtom = string | bigint | readonly bigint[] | [string, ParseOut] 
 /** Strict top-level entry in the demo summary list. */
 export type DemoRow = string | readonly DemoAtom[];
 
-newtype(score, i64);
+export type Score = bigint & { readonly __brand: "Score" };
 
 /** Increments a number by 1; used as a bare-symbol step in some-> demos. */
 // local
@@ -423,7 +423,7 @@ export function demo(): readonly DemoRow[] {
   const k = asTo(3n, n, (n + 7n), (n * 2n), (100n - n));
   const l = condTo(10n, al_bool((2n > 1n)), 5n, al_bool((2n < 1n)), 99n, true, dbl);
   const m = andLetStar((x(lookupPos(scores, "alpha")))(y(safeHalf(x))), (x + y));
-  const nt = scoreVal(makeScore(42n));
+  const nt = ((42n as Score) as bigint);
   const lr = (() => {
     // let-result: short-circuits on Err
     const x = unwrapOk(checkPosRes(7n));

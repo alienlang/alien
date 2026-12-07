@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 24 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -41,14 +41,10 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
-function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
-  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
-  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
-}
 
 // module macros
 
-// export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
+// export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, do-with
 
 /** Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists. */
 // local
@@ -338,7 +334,7 @@ function macros__validFnSymP(s) {
       (
         al_bool((stringFind(low, "|", 0n) >= 0n)) ||
         al_bool((stringFind(
-          "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+          "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/do-with|",
           ("|" + (low + "|")),
           0n
         ) < 0n))
@@ -453,126 +449,6 @@ function macros__expandAndLet(bnds, body) {
       return [sym("let"), [b], [sym("if"), var_, macros__expandAndLet(rem, body), null]];
     }
   }
-}
-
-/** Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'. */
-// local
-function macros__validTypeIdentP(s) {
-  return (
-    al_truthy(macros__validBinderP(s))
-      ? (() => {
-        const low = stringDowncase(al_str(s));
-        return (
-          al_bool((stringFind(low, "|", 0n) >= 0n)) ||
-          al_bool((stringFind(
-            "|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
-            ("|" + (low + "|")),
-            0n
-          ) < 0n))
-        );
-      })()
-      : null
-  );
-}
-
-/** Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name). */
-// local
-function macros__checkNewtypeTparams(ps, seen) {
-  if ((ps === null)) {
-    return true;
-  } else {
-    const tp = head(ps);
-    const low = (
-      al_truthy(macros__validTypeIdentP(tp))
-        ? stringDowncase(al_str(tp))
-        : (() => { throw new Error(("newtype: invalid type parameter " + formatSexp(tp))); })()
-    );
-    if (al_truthy(member(low, seen))) {
-      throw new Error(("newtype: duplicate type parameter " + formatSexp(tp)));
-    } else {
-      return macros__checkNewtypeTparams(tail(ps), cons(low, seen));
-    }
-  }
-}
-
-/** Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params. */
-// local
-function macros__checkNewtypeHdr(hdr) {
-  if (symbolp(hdr)) {
-    if (al_truthy(macros__validTypeIdentP(hdr))) {
-      return true;
-    } else {
-      throw new Error(("newtype: invalid type name " + formatSexp(hdr)));
-    }
-  } else if ((pairp(hdr) &&
-    al_truthy(macros__properListP(hdr)) &&
-    al_truthy(macros__validTypeIdentP(head(hdr))))) {
-    if (pairp(tail(hdr))) {
-      return macros__checkNewtypeTparams(tail(hdr), [stringDowncase(al_str(head(hdr)))]);
-    } else {
-      throw new Error(("newtype: generic type header expects at least 1 type parameter " + formatSexp(hdr)));
-    }
-  } else {
-    throw new Error(("newtype: invalid type header " + formatSexp(hdr)));
-  }
-}
-
-/** Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'. */
-// local
-function macros__validTypeSymP(s) {
-  return (
-    symbolp(s)
-      ? (() => {
-        const low = stringDowncase(al_str(s));
-        const n = al_len(low);
-        return (
-          (n > 0n)
-            ? (
-              (!(al_equal(low, "_")))
-                ? (
-                  (!(al_at(low, 0n) === 47n))
-                    ? (
-                      (!(al_at(low, (n - 1n)) === 47n))
-                        ? (
-                          (al_at(low, 0n) === 33n)
-                            ? (
-                              (n > 1n)
-                                ? (() => {
-                                  const base = al_sub(low, 1n, n);
-                                  const p = tryParseLisp(base);
-                                  return (
-                                    (!(al_equal(base, "_")))
-                                      ? (
-                                        (!(al_at(base, 0n) === 47n))
-                                          ? (
-                                            al_eq(al_at(p, 0n), sym("ok"))
-                                              ? (
-                                                al_equal(al_at(p, 1n), [stringToSymbol(base)])
-                                                  ? macros__validSymP(stringToSymbol(base))
-                                                  : null
-                                              )
-                                              : null
-                                          )
-                                          : null
-                                      )
-                                      : null
-                                  );
-                                })()
-                                : null
-                            )
-                            : macros__validSymP(s)
-                        )
-                        : null
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        );
-      })()
-      : null
-  );
 }
 
 /** Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely. */
@@ -751,35 +627,6 @@ function macros__letResult(arg1, ...rest) {
 function macros__letSome(arg1, ...rest) {
   const p = macros__parseAdtLet(arg1, rest, "result/Some", "result/None", "let-some");
   return macros__expandLetSome(nth(2n, p), nth(3n, p), sym("o#"), 0n, nth(0n, p), nth(1n, p));
-}
-
-/**
- * Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
- * write (struct Name ((field BaseType))) directly since modules expand before user macros).
- */
-// macro
-function macros__newtype(hdr, baseType, ...rest) {
-  const _h = macros__checkNewtypeHdr(hdr);
-  const _t = (
-    (al_truthy(macros__validTypeSymP(baseType)) ||
-      (pairp(baseType) &&
-        al_truthy(macros__properListP(baseType)) &&
-        al_truthy(macros__validTypeSymP(head(baseType))) &&
-        pairp(tail(baseType))))
-      ? true
-      : (() => { throw new Error(("newtype: invalid base type " + formatSexp(baseType))); })()
-  );
-  const field = ((rest === null) ? sym("val") : ((pairp(rest) && (tail(rest) === null)) ? (() => {
-    const f = head(rest);
-    if ((al_truthy(macros__validBinderP(f)) &&
-      (!(al_equal(al_str(f), "_"))) &&
-      (!(al_equal(stringDowncase(al_str(f)), "p"))))) {
-      return f;
-    } else {
-      throw new Error(("newtype: invalid field name " + formatSexp(f)));
-    }
-  })() : (() => { throw new Error("newtype: expected (newtype Name BaseType [field-name])"); })()));
-  return [sym("struct"), hdr, [[field, baseType]]];
 }
 
 /**

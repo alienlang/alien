@@ -1230,14 +1230,17 @@ export function xalT14RefKind(ty: unknown, tpEnv: unknown, smap: unknown, dmap: 
   const base = xalTypeKindIn(head(tail(ty)), tpEnv, smap, dmap, null);
   const binder = head(tail(tail(ty)));
   const vt = (
-    (al_eq(base, sym("int")) || al_eq(base, sym("str")) || al_truthy(xalT12SymishP(base)))
+    (al_eq(base, sym("int")) ||
+      al_eq(base, sym("str")) ||
+      al_truthy(xalT12SymishP(base)) ||
+      al_truthy(xalT21aNtKindP(base, smap)))
       ? mapPut(new Map(), binder, base)
       : null
   );
   const pred = (
     (vt === null)
       ? null
-      : xalContractProp(xalT12Conj(tail(tail(tail(ty)))), vt, new Map(), [smap, dmap, null, null])
+      : xalContractProp(xalT12Conj(tail(tail(tail(ty)))), vt, new Map(), xalT21aRefTenv(base, smap, dmap))
   );
   if ((pred === null)) {
     return null;

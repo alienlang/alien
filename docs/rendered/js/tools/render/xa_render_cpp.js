@@ -3666,6 +3666,7 @@ function xarCppRenderCompoundCall(expr, hn, args, n, env, stbl) {
         )
       )
     )(xarCppRenderIife(expr, env, stbl)),
+    (xarT21aCallP(hn, env, stbl))(xarT21aCppCall(hn, args, env, stbl)),
     (xarAdtCtorHeadP(hn, env, stbl))(xarCppRenderAdtLit(hn, args, env, stbl)),
     t(
       (() => {

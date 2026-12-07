@@ -1263,7 +1263,12 @@ def xa_uq_eval_fn_args(args, idx, pu, fname, env, dead, uid, kstk, state):
     else:
         pt = (None if (pu is None) else head(pu))
         rpu = (None if (pu is None) else tail(pu))
-        return xa_uq_eval(head(args), (symbolp(head(args)) if al_truthy(xa_bor_slot_p(pt)) else None), env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1), rpu, fname, env], kstk), state)
+        a0 = (
+            head(xa_nt_unproj_args([head(args)], xa_nth_safe(4, state), None))
+            if al_truthy(xa_bor_slot_p(pt))
+            else head(args)
+        )
+        return xa_uq_eval(a0, (symbolp(a0) if al_truthy(xa_bor_slot_p(pt)) else None), env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1), rpu, fname, env], kstk), state)
 
 # Collects `(vuid . var-name)` pairs for every bare-symbol `!T` argument borrowed by a call so sibling args cannot consume them.
 def xa_uq_collect_ro_borrows(args, env, acc):
@@ -1301,14 +1306,16 @@ def xa_uq_eval_ro_args_loop(args, env, dead, uid, kstk, state):
         return xa_uq_eval(a0, symbolp(a0), env, dead, uid, cons([sym("ro-arg"), tail(args), env], kstk), state)
 
 # Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
-def xa_uq_eval_ro_args(args, env, dead, uid, kstk, state):
+def xa_uq_eval_ro_args(args0, env, dead, uid, kstk, state):
+    args = xa_nt_unproj_args(args0, xa_nth_safe(4, state), None)
     bs = xa_uq_collect_ro_borrows(args, env, None)
     return xa_uq_eval_ro_args_loop(args, env, dead, uid, (kstk if (bs is None) else cons([sym("chk-borrows"), bs], kstk)), state)
 
-# Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
-# position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+# Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only (a newtype field projection `(buf-val b)`
+# borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
+# `!T` owners), guards `v` against sibling consumption, and returns fresh.
 def xa_uq_eval_vec_push(bhn, args, env, dead, uid, kstk, state):
-    ro_arg = [nth(0, args)]
+    ro_arg = xa_nt_unproj_args([nth(0, args)], xa_nth_safe(4, state), None)
     bs = xa_uq_collect_ro_borrows(ro_arg, env, None)
     rbase = xa_uq_vecx_res_base(args, env)
     k1 = cons([sym("ret-fresh"), rbase], kstk)
@@ -1318,7 +1325,9 @@ def xa_uq_eval_vec_push(bhn, args, env, dead, uid, kstk, state):
 # Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
 # read-only borrows, updaters, and fresh constructors.
 def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
-    if al_equal(hn, "__xa_par_vec"):
+    if (al_truthy(xa_nt_cast_head_p(hn)) and pairp(tail(args))):
+        return xa_uq_eval(nth(1, args), borrow_p, env, dead, uid, kstk, state)
+    elif al_equal(hn, "__xa_par_vec"):
         return xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state)
     elif al_equal(hn, "__xa_par_ref"):
         if al_equal(xa_list_len(args), 2):
@@ -1342,7 +1351,7 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
             if ((al_equal(bhn, "map-get-or") or al_equal(bhn, "get-or") or al_equal(bhn, "vec-get-or")) and
                 al_equal(xa_list_len(args), 3) and
                 (al_truthy(is_bi) or (stypes is None) or (xa_sb_get_val((" ?user_std:" + bhn), stypes) is None))):
-                ro_pair = [nth(0, args), nth(1, args)]
+                ro_pair = cons(head(xa_nt_unproj_args([nth(0, args)], stypes, None)), [nth(1, args)])
                 bs = xa_uq_collect_ro_borrows(ro_pair, env, None)
                 k1 = cons([sym("ret-shared")], kstk)
                 k2 = (k1 if (bs is None) else cons([sym("chk-borrows"), bs], k1))

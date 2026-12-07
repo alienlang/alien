@@ -145,13 +145,7 @@ def xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_o
         else None
     )
     prety = (xa_o2_precheck_types_with(mod1c, mres0) if al_truthy(o2) else None)
-    mod1pre = (xa_o2_precheck_mod_with(mod1c, mres0) if al_truthy(o2) else mod1c)
-    mod1t = (
-        nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, al_bool((not (prety is None)))))
-        if al_truthy(o2)
-        else mod1pre
-    )
-    return xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, al_bool((prety is None)), True))
+    return xa_trace_cache_retcounts(head(xa_nte_stage(mod1c, mres0, o2, al_bool((not (prety is None))), None)))
 
 # Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
 # BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num / rt_w2p_alloc_vec_nil)

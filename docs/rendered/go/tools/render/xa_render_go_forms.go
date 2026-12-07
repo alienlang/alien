@@ -1984,10 +1984,14 @@ func xarGoRenderTopForm(f any, env any, stbl any, annotate any, docmap any, docP
 			(flen >= 2) &&
 			(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return xarGoRenderDataEnv(f, env, stbl)
-		} else if (alEqual(hn, "type") &&
+		} else if ((alEqual(hn, "type") || alEqual(hn, "newtype")) &&
 			(flen >= 3) &&
 			(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-			return xarGoRenderTypeAliasEnv(f, env, stbl)
+			if alEqual(hn, "newtype") {
+				return xarT21aRenderGoDecl(f, env, stbl)
+			} else {
+				return xarGoRenderTypeAliasEnv(f, env, stbl)
+			}
 		} else if (alEqual(hn, "defvar") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
 			vnm := xarGoSanitizeIdent(alStr(alHead(alTail(f))), xarEnvKw(env))
 			vval := func() any { if (flen >= 3) { return xarGoRenderExpr(alHead(alTail(alTail(f))), env, stbl) }; return "nil" }()

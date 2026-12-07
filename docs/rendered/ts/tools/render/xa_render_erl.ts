@@ -3207,6 +3207,7 @@ function xarErlRenderCollectionCall(hn: string, args: unknown, n: bigint, env: u
       "u8-vec-make"
     ),
     "al_vec_sum"(1n, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
+    (xarT21aErlCallP(hn, env, stbl))(xarT21aErlCall(hn, args, env, stbl)),
     (xarAdtCtorHeadP(hn, env, stbl))(
       (() => {
         const [_ak, _bk, vmem, _tm] = xarResolveAdtVar(hn, env, stbl);

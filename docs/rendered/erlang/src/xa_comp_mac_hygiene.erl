@@ -1237,8 +1237,8 @@ xa_mod_rw_type_list(Xs, Tpset, Env, Kstk) ->
 xa_mod_rw_type_eval(Texpr, Tpset, Env, Kstk) ->
     case is_atom(Texpr) of
         true -> S = al_str(Texpr),
-        case ((al_len(S) > 0) andalso (al_at(S, 0) =:= 33)) of
-            true -> xa_mod_rw_type_cont(Texpr, Tpset, Env, Kstk);
+        case ((al_len(S) > 1) andalso ((al_at(S, 0) =:= 33) orelse (al_at(S, 0) =:= 38))) of
+            true -> xa_mod_rw_type_cont(xa_nt_mod_rw_prefixed(Texpr, Tpset, Env), Tpset, Env, Kstk);
             false -> xa_mod_rw_type_cont(xa_mod_rw_sym(Texpr, Tpset, true, Env), Tpset, Env, Kstk)
         end;
         false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso
