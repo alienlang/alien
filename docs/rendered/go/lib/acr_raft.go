@@ -250,7 +250,7 @@ func makeRaftnodestate(id int64, term int64, role RaftRole, votedFor *int64, log
 	return RaftNodeState{Id: id, Term: term, Role: role, VotedFor: votedFor, Log: log, LastIndex: lastIndex, LastTerm: lastTerm, CommitIndex: commitIndex, LastApplied: lastApplied, SnapshotIndex: snapshotIndex, SnapshotTerm: snapshotTerm, SnapshotKv: snapshotKv, Kv: kv, NextIndex: nextIndex, MatchIndex: matchIndex, Alive: alive}
 }
 
-// Typed result payload returned to a client for one correlated request reference.
+// Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted).
 type RaftResult interface {
 	isRaftResult()
 }
@@ -272,6 +272,10 @@ type ResNotLeader struct {
 }
 
 func (ResNotLeader) isRaftResult() {}
+
+type ResNotReady struct{}
+
+func (ResNotReady) isRaftResult() {}
 
 type ResLeader struct {
 	LeaderId int64
@@ -2465,7 +2469,7 @@ func nodeHandleClient(rt RaftNodeRt, replyTo AlPid[RaftReplyMsg], ref int64, req
 			cmd := __xar_v.Cmd
 			_ = cmd
 			if (!alTruthy(raftReadReady(st))) {
-				send(replyTo, RaftReply{Ref: ref, Res: ResNotLeader{Hint: raftnodestateId(st)}})
+				send(replyTo, RaftReply{Ref: ref, Res: ResNotReady{}})
 				return rt
 			} else if alTruthy(configCmdP(cmd)) {
 				return handleConfigWrite(rt, replyTo, ref, cmd)
@@ -3695,8 +3699,8 @@ func sleepMs(ms int64) bool {
 	}
 }
 
-// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
-// untargeted calls retry redirects while budget remains.
+// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
+// remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
 // local
 // !caps: !actors
 func clientCall(cluster RaftCluster, target int64, req RaftClientReq, budget int64) *RaftResult {
@@ -3712,11 +3716,13 @@ func clientCall(cluster RaftCluster, target int64, req RaftClientReq, budget int
 		res := awaitReply(ref_2, budget)
 		if (res == nil) {
 			return nil
-		} else if ((target < 0) &&
-			(budget > 20) &&
+		} else if ((budget > 20) &&
 			alTruthy(func() any {
 				__xar_m := res
 				if _, ok := __xar_m.(ResNotLeader); ok {
+					return (target < 0)
+				}
+				if _, ok := __xar_m.(ResNotReady); ok {
 					return true
 				}
 				return nil

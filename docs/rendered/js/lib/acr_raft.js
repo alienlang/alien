@@ -108,14 +108,16 @@ class AcrRaft__RaftNodeState {
   }
 }
 
-/** Typed result payload returned to a client for one correlated request reference. */
-/** @typedef {{ tag: "AcrRaft__ResBool", ok: boolean } | { tag: "AcrRaft__ResVal", val: (string | null) } | { tag: "AcrRaft__ResNotLeader", hint: bigint } | { tag: "AcrRaft__ResLeader", leaderId: bigint } | { tag: "AcrRaft__ResState", st: (AcrRaft__RaftNodeState | null) } | { tag: "AcrRaft__ResVoters", voters: readonly bigint[] } | { tag: "AcrRaft__ResStats", forwarded: bigint, dropped: bigint, duplicated: bigint, reordered: bigint }} AcrRaft__RaftResult */
+/** Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted). */
+/** @typedef {{ tag: "AcrRaft__ResBool", ok: boolean } | { tag: "AcrRaft__ResVal", val: (string | null) } | { tag: "AcrRaft__ResNotLeader", hint: bigint } | { tag: "AcrRaft__ResNotReady" } | { tag: "AcrRaft__ResLeader", leaderId: bigint } | { tag: "AcrRaft__ResState", st: (AcrRaft__RaftNodeState | null) } | { tag: "AcrRaft__ResVoters", voters: readonly bigint[] } | { tag: "AcrRaft__ResStats", forwarded: bigint, dropped: bigint, duplicated: bigint, reordered: bigint }} AcrRaft__RaftResult */
 /** @param {boolean} ok @returns {AcrRaft__RaftResult} */
 function AcrRaft__ResBool(ok) { return { tag: "AcrRaft__ResBool", ok }; }
 /** @param {(string | null)} val @returns {AcrRaft__RaftResult} */
 function AcrRaft__ResVal(val) { return { tag: "AcrRaft__ResVal", val }; }
 /** @param {bigint} hint @returns {AcrRaft__RaftResult} */
 function AcrRaft__ResNotLeader(hint) { return { tag: "AcrRaft__ResNotLeader", hint }; }
+/** @returns {AcrRaft__RaftResult} */
+function AcrRaft__ResNotReady() { return { tag: "AcrRaft__ResNotReady" }; }
 /** @param {bigint} leaderId @returns {AcrRaft__RaftResult} */
 function AcrRaft__ResLeader(leaderId) { return { tag: "AcrRaft__ResLeader", leaderId }; }
 /** @param {(AcrRaft__RaftNodeState | null)} st @returns {AcrRaft__RaftResult} */
@@ -2105,7 +2107,7 @@ function acr_raft__nodeHandleClient(rt, replyTo, ref, req) {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ClientWrite")) {
       const cmd = __xar_m.cmd;
       if ((!al_truthy(acr_raft__raftReadReady(st)))) {
-        send(replyTo, AcrRaft__RaftReply(ref, AcrRaft__ResNotLeader(acr_raft__raftnodestateId(st))));
+        send(replyTo, AcrRaft__RaftReply(ref, AcrRaft__ResNotReady()));
         return rt;
       } else if (al_truthy(acr_raft__configCmdP(cmd))) {
         return acr_raft__handleConfigWrite(rt, replyTo, ref, cmd);
@@ -3205,8 +3207,8 @@ function acr_raft__sleepMs(ms) {
 }
 
 /**
- * Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
- * untargeted calls retry redirects while budget remains.
+ * Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
+ * remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
  */
 // local
 /** @param {AcrRaft__RaftCluster} cluster @param {bigint} target @param {AcrRaft__RaftClientReq} req @param {bigint} budget @caps !actors @returns {(AcrRaft__RaftResult | null)} */
@@ -3220,11 +3222,13 @@ function acr_raft__clientCall(cluster, target, req, budget) {
     const res = acr_raft__awaitReply(ref_2, budget);
     if ((res === null)) {
       return null;
-    } else if (((target < 0n) &&
-      (budget > 20n) &&
+    } else if (((budget > 20n) &&
       al_truthy((() => {
         const __xar_m = res;
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ResNotLeader")) {
+          return al_bool((target < 0n));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ResNotReady")) {
           return true;
         }
         return null;
