@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 255 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 259 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4557,48 +4557,108 @@ function xaBeWasmSimdFxGroups(tys, t, acc) {
   }
 }
 
-/** The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above). */
+/** Distinct source/destination offsets expose wrong address folding on either SIMD memory instruction. */
+function xaBeWasmSimdCopyCases() {
+  return [
+    [sym("simd_copy"), 16n, 32n],
+    [sym("simd_copy_zero"), 0n, 16n],
+    [sym("simd_copy_neg"), -16n, 0n],
+    [sym("simd_copy_wide"), 4097n, 4113n],
+    [sym("simd_copy_limit"), 4096n, 4112n]
+  ];
+}
+
+/** Emit one checked copy per offset pair, including both immediate fallback paths. */
+function xaBeWasmSimdCopyFns(cases, acc) {
+  if ((cases === null)) {
+    return reverse(acc);
+  } else {
+    const c = head(cases);
+    return xaBeWasmSimdCopyFns(tail(cases), cons(
+      [
+        sym("func"),
+        head(c),
+        [[sym("base"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
+        [
+          sym("block"),
+          sym("entry"),
+          [[sym("base"), sym("i64")]],
+          [sym("="), [sym("ptr"), sym("ptr")], [sym("l.i64.to.ptr"), sym("base")]],
+          [
+            sym("="),
+            [sym("x"), [sym("vec"), sym("i32"), 4n]],
+            [sym("v.load"), [sym("type"), [sym("vec"), sym("i32"), 4n]], sym("ptr"), [sym("i"), nth(1n, c)]]
+          ],
+          [
+            sym("v.store"),
+            [sym("type"), [sym("vec"), sym("i32"), 4n]],
+            sym("ptr"),
+            [sym("i"), nth(2n, c)],
+            sym("x")
+          ],
+          [sym("ret"), [sym("i"), 1n]]
+        ]
+      ],
+      acc
+    ));
+  }
+}
+
+/** Return the wrapped product on success or 1 on overflow (not a multiple of 8). */
+function xaBeWasmSimdFxMul8() {
+  return [
+    sym("func"),
+    sym("mul8_overflow"),
+    [[sym("x"), sym("i64")]],
+    sym("->"),
+    [sym("i64")],
+    [
+      sym("block"),
+      sym("entry"),
+      [[sym("x"), sym("i64")]],
+      [
+        sym("="),
+        [[sym("p"), sym("i64")], [sym("ov"), sym("b1")]],
+        [sym("l.mul.ovf"), sym("x"), [sym("i"), 8n]]
+      ],
+      [sym("br"), sym("ov"), sym("overflow"), sym("ok")]
+    ],
+    [sym("block"), sym("overflow"), null, [sym("ret"), [sym("i"), 1n]]],
+    [sym("block"), sym("ok"), null, [sym("ret"), sym("p")]]
+  ];
+}
+
+/** The SIMD128 fixture covers every lowered v.* op plus checked copies at the memarg folding boundaries. */
 function xaBeWasmSimdFixture() {
   const pre = [
     [sym("="), [sym("pa"), sym("ptr")], [sym("l.i64.to.ptr"), [sym("i"), 4096n]]],
     [sym("="), [sym("po"), sym("ptr")], [sym("l.i64.to.ptr"), [sym("i"), 8192n]]]
   ];
   const body = xaBeWasmSimdFxMisc(xaBeWasmSimdFxTys(), 0n, xaBeWasmSimdFxGroups(xaBeWasmSimdFxTys(), 0n, reverse(pre)));
-  return [
+  return cons(
     sym("air-module"),
-    sym("wasmsimd"),
-    [sym("attrs"), sym("privileged")],
-    [
-      sym("func"),
-      sym("simd_run"),
-      null,
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
-      append([sym("block"), sym("entry"), null], reverse(cons([sym("ret"), [sym("i"), 0n]], body)))
-    ],
-    [
-      sym("func"),
-      sym("simd_copy"),
-      [[sym("base"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
-      [
-        sym("block"),
-        sym("entry"),
-        [[sym("base"), sym("i64")]],
-        [sym("="), [sym("ptr"), sym("ptr")], [sym("l.i64.to.ptr"), sym("base")]],
-        [
-          sym("="),
-          [sym("x"), [sym("vec"), sym("i32"), 4n]],
-          [sym("v.load"), [sym("type"), [sym("vec"), sym("i32"), 4n]], sym("ptr"), [sym("i"), 16n]]
-        ],
-        [sym("v.store"), [sym("type"), [sym("vec"), sym("i32"), 4n]], sym("ptr"), [sym("i"), 32n], sym("x")],
-        [sym("ret"), [sym("i"), 1n]]
-      ]
-    ]
-  ];
+    cons(
+      sym("wasmsimd"),
+      cons(
+        [sym("attrs"), sym("privileged")],
+        cons(
+          [
+            sym("func"),
+            sym("simd_run"),
+            null,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
+            append([sym("block"), sym("entry"), null], reverse(cons([sym("ret"), [sym("i"), 0n]], body)))
+          ],
+          append(xaBeWasmSimdCopyFns(xaBeWasmSimdCopyCases(), null), [xaBeWasmSimdFxMul8()])
+        )
+      )
+    )
+  );
 }
 
 /** Encode a fixture function with an identity map for its calls into the shared check stub or host. */
@@ -4609,8 +4669,20 @@ function xaBeWasmSimdFn(fn, ty, np, mc) {
   return [
     ty,
     nth(2n, pp),
-    xaObjWasmPpFix(nth(0n, pp), xaObjWasmPpImpMap(0n, 5n, new Map()), nth(3n, pp), null)
+    xaObjWasmPpFix(nth(0n, pp), xaObjWasmPpImpMap(0n, 3n, new Map()), nth(3n, pp), null)
   ];
+}
+
+/** Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix. */
+function xaBeWasmSimdCopyEncode(fs, cases, i, mc, bodies, exports) {
+  if ((cases === null)) {
+    return cons(
+      reverse(cons(xaBeWasmSimdFn(head(fs), 4n, 1n, mc), bodies)),
+      reverse(cons(["mul8_overflow", 0n, i], exports))
+    );
+  } else {
+    return xaBeWasmSimdCopyEncode(tail(fs), tail(cases), al_wrap((i + 1n)), mc, cons(xaBeWasmSimdFn(head(fs), 4n, 1n, mc), bodies), cons([al_str(head(head(cases))), 0n, i], exports));
+  }
 }
 
 /**
@@ -4629,6 +4701,7 @@ function xaBeWasmSimdFixtureBytes() {
   const infos = mapPut(mapPut(mapPut(new Map(), "rt_wasm_fma", [1n]), "rt_wasm_oob_trap", [0n]), "__wasm_chk16_off", [2n]);
   const mc = mapPut(mapPut(new Map(), "nogc", new Map()), "fns", infos);
   const chk = nth(1n, xaBeWasmStubBody("__wasm_chk16_off", mc));
+  const copies = xaBeWasmSimdCopyEncode(tail(fs), xaBeWasmSimdCopyCases(), 4n, mc, [xaBeWasmSimdFn(head(fs), 0n, 0n, mc), [3n, null, reverse(chk)]], [["simd_run", 0n, 3n], ["memory", 2n, 0n]]);
   return xaObjWasmEmit(
     [
       cons(
@@ -4642,17 +4715,10 @@ function xaBeWasmSimdFixtureBytes() {
         ]
       ),
       cons(sym("imports"), [["host", "trap", 2n], ["host", "fma", 1n]]),
-      cons(
-        sym("funcs"),
-        [
-          [3n, null, reverse(chk)],
-          xaBeWasmSimdFn(head(fs), 0n, 0n, mc),
-          xaBeWasmSimdFn(nth(1n, fs), 4n, 1n, mc)
-        ]
-      ),
+      cons(sym("funcs"), head(copies)),
       cons(sym("memory"), [1n, 1n]),
       cons(sym("globals"), xaBeWasmGlobals(61440n, 0n, 0n)),
-      cons(sym("exports"), [["simd_run", 0n, 3n], ["simd_copy", 0n, 4n], ["memory", 2n, 0n]])
+      cons(sym("exports"), tail(copies))
     ]
   );
 }

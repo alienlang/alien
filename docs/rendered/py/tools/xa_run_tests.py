@@ -3012,7 +3012,7 @@ def xrt_compression_jobs(cfg):
         xrt_cmd_job("exp-lz4-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, None)
     ]
 
-# Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
+# Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 def xrt_mt_ml_jobs(cfg):
     repo = cfg.get("repo")
     wd = (repo if al_truthy(cfg.get("need-cd")) else None)

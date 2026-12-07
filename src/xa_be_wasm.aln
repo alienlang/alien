@@ -2872,30 +2872,60 @@
 (def xa-be-wasm-simd-fx-groups (tys t acc)
   (if (null tys) acc (xa-be-wasm-simd-fx-groups (cdr tys) (fx+ t 1) (xa-be-wasm-simd-fx-group t (car tys) acc))))
 
-;; The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above).
+;; Distinct source/destination offsets expose wrong address folding on either SIMD memory instruction.
+(def xa-be-wasm-simd-copy-cases ()
+  '((simd_copy 16 32) (simd_copy_zero 0 16) (simd_copy_neg -16 0) (simd_copy_wide 4097 4113)
+    (simd_copy_limit 4096 4112)))
+
+;; Emit one checked copy per offset pair, including both immediate fallback paths.
+(def xa-be-wasm-simd-copy-fns (cases acc)
+  (if (null cases) (reverse acc)
+    (let ((c (car cases)))
+      (xa-be-wasm-simd-copy-fns (cdr cases)
+        (cons (list 'func (car c) '((base i64)) '-> '(i64) '(attrs (effects read write))
+                (list 'block 'entry '((base i64)) '(= (ptr ptr) (l.i64.to.ptr base))
+                  (list '= '(x (vec i32 4)) (list 'v.load '(type (vec i32 4)) 'ptr (list 'i (nth 1 c))))
+                  (list 'v.store '(type (vec i32 4)) 'ptr (list 'i (nth 2 c)) 'x) '(ret (i 1))))
+              acc)))))
+
+;; Return the wrapped product on success or 1 on overflow (not a multiple of 8).
+(def xa-be-wasm-simd-fx-mul8 ()
+  '(func mul8_overflow ((x i64)) -> (i64)
+     (block entry ((x i64))
+       (= ((p i64) (ov b1)) (l.mul.ovf x (i 8)))
+       (br ov overflow ok))
+     (block overflow () (ret (i 1)))
+     (block ok () (ret p))))
+
+;; The SIMD128 fixture covers every lowered v.* op plus checked copies at the memarg folding boundaries.
 (def xa-be-wasm-simd-fixture ()
   (let* ((pre (list (list '= (list 'pa 'ptr) (list 'l.i64.to.ptr (list 'i 4096)))
                     (list '= (list 'po 'ptr) (list 'l.i64.to.ptr (list 'i 8192)))))
          (body (xa-be-wasm-simd-fx-misc (xa-be-wasm-simd-fx-tys) 0
                  (xa-be-wasm-simd-fx-groups (xa-be-wasm-simd-fx-tys) 0 (reverse pre)))))
-    (list 'air-module 'WasmSimd (list 'attrs 'privileged)
-      (list 'func 'simd_run nil '-> (list 'i64)
-        (list 'attrs (list 'effects 'read 'write))
-        (append (list 'block 'entry nil) (reverse (cons (list 'ret (list 'i 0)) body))))
-      '(func simd_copy ((base i64)) -> (i64)
-         (attrs (effects read write))
-         (block entry ((base i64))
-           (= (ptr ptr) (l.i64.to.ptr base))
-           (= (x (vec i32 4)) (v.load (type (vec i32 4)) ptr (i 16)))
-           (v.store (type (vec i32 4)) ptr (i 32) x)
-           (ret (i 1)))))))
+    (cons 'air-module
+      (cons 'WasmSimd
+        (cons '(attrs privileged)
+          (cons (list 'func 'simd_run nil '-> '(i64) '(attrs (effects read write))
+                  (append '(block entry nil) (reverse (cons '(ret (i 0)) body))))
+            (append (xa-be-wasm-simd-copy-fns (xa-be-wasm-simd-copy-cases) nil)
+              (list (xa-be-wasm-simd-fx-mul8)))))))))
 
 ;; Encode a fixture function with an identity map for its calls into the shared check stub or host.
 (def xa-be-wasm-simd-fn (fn ty np mc)
   (let* ((fx (xa-be-wasm-mk-fx fn nil nil nil mc))
          (r (xa-be-wasm-emit-body fn fx mc))
          (pp (xa-obj-wasm-pp-body (reverse (car r)) np (reverse (get fx "ltypes")) (list 126) 0)))
-    (list ty (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (xa-obj-wasm-pp-imp-map 0 5 (map)) (nth 3 pp) nil))))
+    (list ty (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (xa-obj-wasm-pp-imp-map 0 3 (map)) (nth 3 pp) nil))))
+
+;; Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
+(def xa-be-wasm-simd-copy-encode (fs cases i mc bodies exports)
+  (if (null cases)
+    (cons (reverse (cons (xa-be-wasm-simd-fn (car fs) 4 1 mc) bodies))
+          (reverse (cons (list "mul8_overflow" 0 i) exports)))
+    (xa-be-wasm-simd-copy-encode (cdr fs) (cdr cases) (fx+ i 1) mc
+      (cons (xa-be-wasm-simd-fn (car fs) 4 1 mc) bodies)
+      (cons (list (str (car (car cases))) 0 i) exports))))
 
 ;; Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
 ;; host.fma (rt_wasm_fma, function 1).
@@ -2906,16 +2936,18 @@
          (fs (if (car check) (xa-air-mod-funcs m) (error (xa-air-drv-join-errs (nth 1 check) ""))))
          (infos (put (put (put (map) "rt_wasm_fma" (list 1)) "rt_wasm_oob_trap" (list 0)) "__wasm_chk16_off" (list 2)))
          (mc (put (put (map) "nogc" (map)) "fns" infos))
-         (chk (nth 1 (xa-be-wasm-stub-body "__wasm_chk16_off" mc))))
+         (chk (nth 1 (xa-be-wasm-stub-body "__wasm_chk16_off" mc)))
+         (copies (xa-be-wasm-simd-copy-encode (cdr fs) (xa-be-wasm-simd-copy-cases) 4 mc
+                   (list (xa-be-wasm-simd-fn (car fs) 0 0 mc) (list 3 nil (reverse chk)))
+                   (list (list "simd_run" 0 3) (list "memory" 2 0)))))
     (xa-obj-wasm-emit
       (list (cons 'types (list (list nil (list 126)) (list (list 124 124 124) (list 124)) (list nil nil)
                               (list (list 126 126) (list 127)) (list (list 126) (list 126))))
             (cons 'imports (list (list "host" "trap" 2) (list "host" "fma" 1)))
-            (cons 'funcs (list (list 3 nil (reverse chk)) (xa-be-wasm-simd-fn (car fs) 0 0 mc)
-                              (xa-be-wasm-simd-fn (nth 1 fs) 4 1 mc)))
+            (cons 'funcs (car copies))
             (cons 'memory (list 1 1))
             (cons 'globals (xa-be-wasm-globals 61440 0 0))
-            (cons 'exports (list (list "simd_run" 0 3) (list "simd_copy" 0 4) (list "memory" 2 0)))))))
+            (cons 'exports (cdr copies))))))
 
 ;; Write the SIMD128 fixture from the test driver (`--call xa-be-wasm-simd-selftest-cli -- OUT.wasm`).
 (def xa-be-wasm-simd-selftest-cli () (!io !fs)

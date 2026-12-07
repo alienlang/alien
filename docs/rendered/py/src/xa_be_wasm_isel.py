@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 220 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1285,6 +1285,33 @@ def xa_be_wasm_shift(ins, kind, fx, mc, acc):
         tail(r1)
     )
 
+# Detect signed overflow by shifting the wrapped product back, avoiding division for positive powers of two.
+def xa_be_wasm_mul_pow2_ovf(ins, k, fx, mc, acc):
+    r = xa_be_wasm_op(head(xa_air_inst_args(ins)), 126, None, fx, mc, acc)
+    ds = xa_air_inst_dsts(ins)
+    x = fx.get("ta")
+    p = fx.get("tc")
+    a = xa_be_wasm_asm(head(r), ltee(x), i64(k), op(134), ltee(p), i64(k), op(135), lget(x), op(82))
+    a1 = (
+        xa_obj_wasm_drop(a)
+        if (tail(ds) is None)
+        else xa_be_wasm_set(xa_air_v_dst_name(nth(1, ds)), 127, fx, a)
+    )
+    return cons(xa_be_wasm_set(xa_air_v_dst_name(head(ds)), 126, fx, xa_obj_wasm_local_get(p, a1)), tail(r))
+
+# Avoid the generic multiply/divide overflow check for hot fixnum boxing and other constant shifts.
+def xa_be_wasm_mul_ovf(ins, fx, mc, acc):
+    b = nth(1, xa_air_inst_args(ins))
+    k = (
+        xa_air_opt_u64_pow2_exp(xa_air_v_op_arg1(b))
+        if al_eq(xa_air_v_op_tag(b), sym("imm-i"))
+        else -1
+    )
+    if ((k > 0) and (k < 63)):
+        return xa_be_wasm_mul_pow2_ovf(ins, k, fx, mc, acc)
+    else:
+        return xa_be_wasm_ovf(ins, "mul", fx, mc, acc)
+
 # Lower overflow-checked and carry ops producing (result, flag).
 def xa_be_wasm_ovf(ins, kind, fx, mc, acc):
     args = xa_air_inst_args(ins)
@@ -2430,7 +2457,7 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
         "l.sar"(xa_be_wasm_shift(ins, "sar", fx, mc, acc)),
         "l.add.ovf"(xa_be_wasm_ovf(ins, "add", fx, mc, acc)),
         "l.sub.ovf"(xa_be_wasm_ovf(ins, "sub", fx, mc, acc)),
-        "l.mul.ovf"(xa_be_wasm_ovf(ins, "mul", fx, mc, acc)),
+        "l.mul.ovf"(xa_be_wasm_mul_ovf(ins, fx, mc, acc)),
         "l.add.c"(xa_be_wasm_ovf(ins, "addc", fx, mc, acc)),
         "l.sub.c"(xa_be_wasm_ovf(ins, "subc", fx, mc, acc)),
         "l.sdiv"(xa_be_wasm_divrem(ins, "sdiv", fx, mc, acc)),

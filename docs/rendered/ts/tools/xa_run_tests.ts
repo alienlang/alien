@@ -3374,7 +3374,7 @@ export function xrtCompressionJobs(cfg: unknown): unknown {
   ];
 }
 
-/** Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan). */
+/** Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks. */
 export function xrtMtMlJobs(cfg: unknown): unknown {
   const repo = (cfg.get("repo") ?? null);
   const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
