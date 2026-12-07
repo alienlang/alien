@@ -10,7 +10,11 @@
  * (the software-isolated "sip" arms), and host Linux processes run the analogous workloads
  * (kvm_md_linux.c). Every arm of a workload must produce the same checksum.
  *
- * Usage: kvm_md_bench AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU0 CPU1 [--no-kvm]
+ * Usage:
+ *   kvm_md_bench AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU0 CPU1 [--no-kvm]
+ *   kvm_md_bench [--kernel ELF] [--offsets FILE] [--layout FILE] [--kvm-dev PATH]
+ *                [--timeout 1..3600] [--io-case 0..3] [--cpu0 N] [--cpu1 N]
+ *                probe|witness|verify|io_test
  * Output: META/SKIP/SAMPLE lines (parsed by bench/alien_os/run_kvm_md_bench.aln). */
 #define _GNU_SOURCE
 #include <elf.h>
@@ -22,6 +26,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,11 +39,23 @@
 #include <unistd.h>
 
 #include "kvm_md.h"
+#include "kvm_md_policy.h"
 #pragma GCC push_options
 #pragma GCC target("general-regs-only")
 #include "kvm_md_c_kernel.h"
 #pragma GCC pop_options
 #include "kvm_md_host.h"
+
+#ifdef KMD_HAVE_EMBEDDED_AOS
+extern const uint8_t kmd_embedded_aos_start[], kmd_embedded_aos_end[];
+extern const uint8_t kmd_embedded_offsets_start[], kmd_embedded_offsets_end[];
+extern const struct kmd_aos_layout kmd_embedded_layout;
+extern const uint8_t kmd_embedded_layout_end[];
+#endif
+
+#define KMD_ELF_MAX_PHDRS 64u
+#define KMD_ELF_MAX_BYTES ((uint64_t)(G_AOS_HI - G_AOS))
+#define KMD_OFFSETS_MAX_BYTES UINT64_C(65536)
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
 #define KMD_SANITIZED 1
@@ -67,6 +84,8 @@
 #define TCB_A2_RSP (U_STACK + 0x3000)
 
 extern const char kmd_kstart0[], kmd_kstart1[], kmd_sc0[], kmd_sc1[], kmd_exc0[], kmd_exc1[], kmd_compat_reject[];
+extern const char kmd_witness_preflight[], kmd_fatal_nosmap[], kmd_io_test[];
+extern const uint64_t kmd_exc_vectors0[32], kmd_exc_vectors1[32];
 extern const char kmd_irq40_1[], kmd_irq41_1[], kmd_irq42_1[], kmd_irq_noinv_sample1[], kmd_spurious0[], kmd_spurious1[];
 extern const char kmd_pollsrv1[], kmd_h_zero[], kmd_h_mmio_floor[];
 extern const char kmd_h_ipi_floor[], kmd_h_ipi_floor_ack[], kmd_h_shoot_floor[], kmd_h_shoot_floor_ack[];
@@ -80,6 +99,9 @@ extern const char ku_smp[], ku_spin[], ku_probe_secret[], ku_probe_kernel[], ku_
 extern const char ku_probe_tlb[], ku_probe_sse[], ku_probe_x87[];
 extern const char ku_probe_write_secret[], ku_probe_write_code[], ku_probe_nx[], ku_probe_sysret_clean[];
 extern const char ku_probe_pf_zero[], ku_probe_ep_wrap[], ku_probe_smp[], ku_probe_respawn[], ku_probe_vio[];
+extern const char ku_probe_flag_syscall[], ku_probe_flag_ud[], ku_probe_flag_ud_rip[];
+extern const char ku_probe_flag_pf[], ku_probe_flag_pf_rip[], ku_probe_flag_df_guard[];
+extern const char ku_probe_umip[], ku_probe_umip_sgdt[];
 #define UVA(sym) (U_CODE + (uint64_t)((sym) - __start_guest_user))
 
 /* ---- Kernel implementations: handler addresses ---- */
@@ -102,10 +124,53 @@ typedef int64_t (*hfn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 typedef struct {
     uint8_t *bytes;
     size_t size;
+    uint64_t file_size;
+    uint64_t entry;
+    uint64_t rx_lo;
+    uint64_t rx_pg_hi;
+    uint64_t rw_lo;
+    uint64_t elf_hash;
+    uint64_t offsets_hash;
     uint64_t trap_off;
     uint64_t off[H_COUNT];
 } AosImage;
 static AosImage aos;
+static pthread_t main_tid;
+static int main_tid_set;
+static volatile sig_atomic_t t1_stopping;
+static int64_t global_deadline_ns;
+static void kmd_cleanup_all(void);
+
+static int kmd_is_main_thread(void) {
+    return !main_tid_set || pthread_equal(pthread_self(), main_tid);
+}
+
+static _Noreturn void kmd_fail_exit(const char *msg) {
+    fprintf(stderr, "kvm_md_bench: %s\n", msg);
+    fflush(stderr);
+    if (!kmd_is_main_thread()) _exit(1);
+    kmd_cleanup_all();
+    exit(1);
+}
+
+static _Noreturn void kmd_no_kvm_exit(const char *msg, int err) {
+    if (err != 0)
+        fprintf(stderr, "kvm_md_bench: %s: %s\n", msg, strerror(err));
+    else
+        fprintf(stderr, "kvm_md_bench: %s\n", msg);
+    fflush(stderr);
+    if (!kmd_is_main_thread()) _exit(KMD_EXIT_NO_KVM);
+    kmd_cleanup_all();
+    exit(KMD_EXIT_NO_KVM);
+}
+
+static _Noreturn void kmd_probe_skip(const char *msg) {
+    printf("skip: %s\n", msg);
+    int rc = fflush(stdout);
+    if (!kmd_is_main_thread()) _exit(rc == EOF ? 1 : 0);
+    kmd_cleanup_all();
+    exit(rc == EOF ? 1 : 0);
+}
 
 /* Handler address of `impl` for the guest (identity-mapped) or the host (direct call). */
 static uint64_t hand(int impl, int h, int guest) {
@@ -128,6 +193,10 @@ static int64_t hcall(int impl, int h, int64_t a, int64_t b, int64_t c, int64_t d
 /* Use subtraction for file and address intervals; no unchecked start+length in header parsing. */
 static int extent(uint64_t start, uint64_t len, uint64_t lo, uint64_t hi) {
     return start >= lo && start <= hi && len <= hi - start;
+}
+
+static uint64_t align_up_page(uint64_t value) {
+    return (value + UINT64_C(4095)) & ~UINT64_C(4095);
 }
 
 static int elf_header_ok(const Elf64_Ehdr *e, uint64_t header_bytes, int allow_dyn) {
@@ -164,23 +233,256 @@ static int aos_headers_ok(const Elf64_Ehdr *e, const Elf64_Phdr p[2], uint64_t s
            size == padded;
 }
 
+/* ---- Pre-/dev/kvm validate-then-copy ELF64 loader ---- */
+struct kmd_elf_span {
+    uint64_t lo, hi, file_hi, pg_lo, pg_hi, off;
+    uint32_t flags;
+};
+
+struct kmd_elf_meta {
+    uint64_t entry, rx_lo, rx_filesz, rx_pg_hi, rw_lo, file_size;
+};
+
+static bool kmd_elf_validate_buf(const uint8_t *buf, size_t size, struct kmd_elf_meta *meta, const char **err) {
+    if (!buf || size < sizeof(Elf64_Ehdr) || size > KMD_ELF_MAX_BYTES) {
+        *err = "kernel image is empty or outside plausible ELF64 size";
+        return false;
+    }
+    Elf64_Ehdr eh;
+    memcpy(&eh, buf, sizeof(eh));
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_ident[EI_VERSION] != EV_CURRENT ||
+        eh.e_version != EV_CURRENT || eh.e_type != ET_EXEC || eh.e_machine != EM_X86_64 ||
+        eh.e_flags != 0 || eh.e_ehsize != sizeof(Elf64_Ehdr) || eh.e_phentsize != sizeof(Elf64_Phdr)) {
+        *err = "invalid ELF64 header (expected ELF64 LSB x86-64 ET_EXEC)";
+        return false;
+    }
+    if (eh.e_phnum == 0 || eh.e_phnum > KMD_ELF_MAX_PHDRS) {
+        *err = "bad ELF64 program header count";
+        return false;
+    }
+    const uint64_t ph_bytes = (uint64_t)eh.e_phnum * (uint64_t)sizeof(Elf64_Phdr);
+    if (eh.e_phoff < sizeof(eh) || (eh.e_phoff % _Alignof(Elf64_Phdr)) != 0 ||
+        eh.e_phoff > size || ph_bytes > size - eh.e_phoff) {
+        *err = "ELF64 program header table out of bounds";
+        return false;
+    }
+
+    struct kmd_elf_span spans[KMD_ELF_MAX_PHDRS];
+    size_t nspans = 0, rx_idx = 0, rw_idx = 0;
+    unsigned rx_count = 0, rw_count = 0;
+    bool entry_covered = false;
+    const uint64_t aos_window_hi = (uint64_t)G_IMG_LO + (uint64_t)(G_AOS_HI - G_AOS);
+
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        Elf64_Phdr ph;
+        memcpy(&ph, buf + eh.e_phoff + (uint64_t)i * sizeof(Elf64_Phdr), sizeof(ph));
+        if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset) {
+            *err = "ELF64 phdr file span out of bounds";
+            return false;
+        }
+        if (ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC ||
+            ph.p_type == PT_TLS || ph.p_type == PT_SHLIB) {
+            *err = "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS segment";
+            return false;
+        }
+        if (ph.p_type != PT_LOAD) continue;
+        if (ph.p_filesz > ph.p_memsz) {
+            *err = "PT_LOAD filesz > memsz";
+            return false;
+        }
+        if ((ph.p_flags & ~(uint32_t)(PF_R | PF_W | PF_X)) != 0u) {
+            *err = "PT_LOAD has unsupported p_flags bits";
+            return false;
+        }
+        if ((ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
+            *err = "W+X PT_LOAD segment";
+            return false;
+        }
+        if ((ph.p_flags & PF_R) == 0u) {
+            *err = "PT_LOAD without PF_R";
+            return false;
+        }
+        if (ph.p_align < 4096u || (ph.p_align & (ph.p_align - 1u)) != 0u) {
+            *err = "PT_LOAD p_align is not a power of two >= 4096";
+            return false;
+        }
+        if (((ph.p_offset ^ ph.p_vaddr) & (ph.p_align - 1u)) != 0u) {
+            *err = "PT_LOAD p_offset not congruent to p_vaddr modulo p_align";
+            return false;
+        }
+        const uint64_t addr = ph.p_paddr;
+        if (ph.p_vaddr != addr) {
+            *err = "PT_LOAD not identity-linked (p_vaddr != p_paddr)";
+            return false;
+        }
+        if (addr < 4096u) {
+            *err = "PT_LOAD below page 0x1000";
+            return false;
+        }
+        if (addr >= (uint64_t)G_MEM_SIZE || ph.p_memsz > (uint64_t)G_MEM_SIZE - addr) {
+            *err = "PT_LOAD out of guest RAM";
+            return false;
+        }
+        if (addr < (uint64_t)G_IMG_LO) {
+            *err = "PT_LOAD overlaps reserved low control/kernel pages";
+            return false;
+        }
+        const uint64_t end = addr + ph.p_memsz;
+        if (end > aos_window_hi) {
+            *err = "PT_LOAD overlaps reserved high/pool region";
+            return false;
+        }
+        const uint64_t pg_lo = addr & ~UINT64_C(4095);
+        const uint64_t pg_hi = (end == addr) ? (pg_lo + UINT64_C(4096)) : align_up_page(end);
+        for (size_t j = 0; j < nspans; ++j) {
+            const struct kmd_elf_span *prev = &spans[j];
+            if ((addr < prev->hi && prev->lo < end) ||
+                (end == addr && prev->lo <= addr && addr < prev->hi) ||
+                (prev->hi == prev->lo && addr <= prev->lo && prev->lo < end)) {
+                *err = "overlapping PT_LOAD segments";
+                return false;
+            }
+            if (pg_lo < prev->pg_hi && prev->pg_lo < pg_hi &&
+                ((ph.p_flags ^ prev->flags) & (PF_W | PF_X)) != 0u) {
+                *err = "PT_LOAD segments with conflicting W/X share a 4 KiB page";
+                return false;
+            }
+        }
+        spans[nspans] = (struct kmd_elf_span){
+            .lo = addr,
+            .hi = end,
+            .file_hi = addr + ph.p_filesz,
+            .pg_lo = pg_lo,
+            .pg_hi = pg_hi,
+            .off = ph.p_offset,
+            .flags = ph.p_flags,
+        };
+        if (ph.p_flags == (PF_R | PF_X)) {
+            rx_idx = nspans;
+            ++rx_count;
+            if (eh.e_entry >= addr && eh.e_entry < addr + ph.p_filesz)
+                entry_covered = true;
+        } else if (ph.p_flags == (PF_R | PF_W)) {
+            rw_idx = nspans;
+            ++rw_count;
+        } else {
+            *err = "PT_LOAD has unexpected permission combination";
+            return false;
+        }
+        ++nspans;
+    }
+
+    if (!entry_covered) {
+        *err = "entry point not covered by file-backed executable PT_LOAD";
+        return false;
+    }
+    const uint64_t header_end = sizeof(Elf64_Ehdr) + 2u * sizeof(Elf64_Phdr);
+    if (eh.e_entry < (uint64_t)G_IMG_LO + header_end) {
+        *err = "entry point inside ELF header";
+        return false;
+    }
+    if (eh.e_phnum != 2u || eh.e_phoff != sizeof(Elf64_Ehdr) || rx_count != 1u || rw_count != 1u || nspans != 2u) {
+        *err = "invalid K3 RX/RW PT_LOAD segment layout";
+        return false;
+    }
+    const struct kmd_elf_span *rx = &spans[rx_idx];
+    const struct kmd_elf_span *rw = &spans[rw_idx];
+    const uint64_t rx_filesz = rx->file_hi - rx->lo;
+    const uint64_t padded = align_up_page(rx_filesz);
+    if (rx->off != 0 || rx->lo != (uint64_t)G_IMG_LO || rx->file_hi != rx->hi || rx_filesz <= header_end ||
+        rw->file_hi != rw->lo || rw->hi != rw->lo || rw->off != padded || rw->lo != (uint64_t)G_IMG_LO + padded ||
+        size != padded) {
+        *err = "invalid K3 RX/RW PT_LOAD segment layout";
+        return false;
+    }
+    if (meta) {
+        meta->entry = eh.e_entry;
+        meta->rx_lo = rx->lo;
+        meta->rx_filesz = rx_filesz;
+        meta->rx_pg_hi = rx->pg_hi;
+        meta->rw_lo = rw->lo;
+        meta->file_size = size;
+    }
+    return true;
+}
+
+/* Read a regular file completely using O_NONBLOCK so FIFOs fail closed without blocking open(). */
+static bool kmd_read_regular_file(const char *path, size_t min_sz, size_t max_sz,
+                                  uint8_t **out_buf, size_t *out_sz, const char **err) {
+    *out_buf = NULL;
+    *out_sz = 0;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        *err = "cannot open file";
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)min_sz || (uint64_t)st.st_size > (uint64_t)max_sz) {
+        close(fd);
+        *err = "not a regular file of a plausible size";
+        return false;
+    }
+    const size_t size = (size_t)st.st_size;
+    uint8_t *buf = malloc(size > 0 ? size : 1u);
+    if (!buf) {
+        close(fd);
+        *err = "cannot allocate host buffer";
+        return false;
+    }
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t n = read(fd, buf + done, size - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            *err = "read error on file";
+            return false;
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+    unsigned char extra = 0;
+    ssize_t tail;
+    do {
+        tail = read(fd, &extra, 1);
+    } while (tail < 0 && errno == EINTR);
+    close(fd);
+    if (done != size || tail != 0) {
+        free(buf);
+        *err = "short or concurrent-growth read on file";
+        return false;
+    }
+    *out_buf = buf;
+    *out_sz = size;
+    return true;
+}
+
 /* Bind unique, strictly ordered routine offsets inside the RX segment [0, aos.size), with
  * entry < off < trap_off < aos.size (where "end" records the rt_prim_oob trap entry). */
-static int load_offsets(FILE *f, uint64_t entry) {
-    if (entry >= aos.size) return -1;
-    char line[192];
+static int load_offsets_buf(const uint8_t *buf, size_t len, uint64_t entry) {
+    if (!buf || len == 0 || entry >= aos.size) return -1;
     uint64_t previous = entry;
     unsigned found = 0;
-    while (fgets(line, sizeof line, f)) {
-        char *num = strchr(line, ' '), *end;
+    size_t pos = 0;
+    while (pos < len) {
+        const uint8_t *nl = memchr(buf + pos, '\n', len - pos);
+        if (!nl) return -1;
+        const size_t llen = (size_t)(nl - (buf + pos));
+        if (llen == 0 || llen >= 191u) return -1;
+        char line[192];
+        memcpy(line, buf + pos, llen);
+        line[llen] = '\0';
+        pos += llen + 1u;
+        char *num = strchr(line, ' ');
         if (!num || num == line) return -1;
         *num++ = '\0';
-        if (*num < '0' || *num > '9') return -1;
-        errno = 0;
-        uint64_t off = strtoull(num, &end, 10);
-        if (errno || strcmp(end, "\n") || off <= previous || off >= aos.size) return -1;
+        uint64_t off = 0;
+        if (!kmd_parse_u64_range(num, 0u, UINT64_MAX, &off) || off <= previous || off >= aos.size) return -1;
         if (!strcmp(line, "end")) {
-            if (found != (1u << H_COUNT) - 1 || fgetc(f) != EOF || ferror(f)) return -1;
+            if (found != (1u << H_COUNT) - 1 || pos != len) return -1;
             aos.trap_off = off;
             return 0;
         }
@@ -195,36 +497,108 @@ static int load_offsets(FILE *f, uint64_t entry) {
     return -1;
 }
 
-/* Snapshot trusted compiler output before marking it executable; never map a writable file as RX. */
-static void load_aos(const char *elf, const char *offsets) {
-    int fd = open(elf, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    struct stat st;
-    Elf64_Ehdr eh;
-    Elf64_Phdr ph[2];
-    if (fd < 0 || fstat(fd, &st)) die("open Alien-S image");
-    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)(sizeof eh + sizeof ph) ||
-        pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh ||
-        pread(fd, ph, sizeof ph, sizeof eh) != (ssize_t)sizeof ph || !aos_headers_ok(&eh, ph, (uint64_t)st.st_size)) {
-        fprintf(stderr, "kvm_md_bench: bad Alien-S image %s\n", elf);
-        exit(1);
+/* Validate and snapshot the Alien-S guest ELF, offsets, and optional/embedded layout BEFORE opening /dev/kvm. */
+static void load_aos_pre_kvm(const char *elf_path, const char *offsets_path, const char *layout_path) {
+    const char *err = NULL;
+    uint8_t *elf_owned = NULL, *off_owned = NULL, *lay_owned = NULL;
+    const uint8_t *elf_buf = NULL, *off_buf = NULL;
+    size_t elf_sz = 0, off_sz = 0;
+    const struct kmd_aos_layout *check_layout = NULL;
+    struct kmd_aos_layout file_layout;
+
+    if (elf_path != NULL) {
+        if (!kmd_read_regular_file(elf_path, sizeof(Elf64_Ehdr), KMD_ELF_MAX_BYTES, &elf_owned, &elf_sz, &err))
+            goto fail;
+        elf_buf = elf_owned;
+    } else {
+#ifdef KMD_HAVE_EMBEDDED_AOS
+        const uintptr_t s = (uintptr_t)kmd_embedded_aos_start, e = (uintptr_t)kmd_embedded_aos_end;
+        const uintptr_t ls = (uintptr_t)&kmd_embedded_layout, le = (uintptr_t)kmd_embedded_layout_end;
+        if (e <= s || le <= ls || le - ls != sizeof(struct kmd_aos_layout)) {
+            err = "embedded guest ELF or layout metadata size mismatch";
+            goto fail;
+        }
+        elf_buf = kmd_embedded_aos_start;
+        elf_sz = (size_t)(e - s);
+        check_layout = &kmd_embedded_layout;
+#else
+        err = "no kernel image specified and binary was built without embedded AOS image";
+        goto fail;
+#endif
     }
-    aos.size = ph[0].p_filesz;
+
+    struct kmd_elf_meta meta;
+    if (!kmd_elf_validate_buf(elf_buf, elf_sz, &meta, &err)) goto fail;
+
+    if (offsets_path != NULL) {
+        if (!kmd_read_regular_file(offsets_path, 8u, KMD_OFFSETS_MAX_BYTES, &off_owned, &off_sz, &err))
+            goto fail;
+        off_buf = off_owned;
+    } else {
+#ifdef KMD_HAVE_EMBEDDED_AOS
+        const uintptr_t s = (uintptr_t)kmd_embedded_offsets_start, e = (uintptr_t)kmd_embedded_offsets_end;
+        if (e <= s) {
+            err = "embedded offsets table is empty";
+            goto fail;
+        }
+        off_buf = kmd_embedded_offsets_start;
+        off_sz = (size_t)(e - s);
+#else
+        err = "no offsets file specified";
+        goto fail;
+#endif
+    }
+
+    if (layout_path != NULL) {
+        size_t lay_sz = 0;
+        if (!kmd_read_regular_file(layout_path, sizeof(struct kmd_aos_layout), sizeof(struct kmd_aos_layout),
+                                   &lay_owned, &lay_sz, &err) || lay_sz != sizeof(struct kmd_aos_layout)) {
+            err = "invalid guest layout metadata header or size";
+            goto fail;
+        }
+        memcpy(&file_layout, lay_owned, sizeof(file_layout));
+        check_layout = &file_layout;
+    }
+
+    memset(&aos, 0, sizeof aos);
+    aos.size = (size_t)meta.rx_filesz;
+    aos.file_size = meta.file_size;
+    aos.entry = meta.entry;
+    aos.rx_lo = meta.rx_lo;
+    aos.rx_pg_hi = meta.rx_pg_hi;
+    aos.rw_lo = meta.rw_lo;
+    aos.elf_hash = kmd_fnv1a64(elf_buf, elf_sz);
+    aos.offsets_hash = kmd_fnv1a64(off_buf, off_sz);
+    if (load_offsets_buf(off_buf, off_sz, meta.entry - (uint64_t)G_IMG_LO) != 0) {
+        err = "invalid Alien-S handler offsets";
+        goto fail;
+    }
+    if (check_layout != NULL &&
+        !kmd_layout_matches(check_layout, meta.entry, meta.rx_lo, meta.rx_filesz, meta.rx_pg_hi,
+                            meta.rw_lo, meta.file_size, aos.trap_off, aos.elf_hash, aos.offsets_hash)) {
+        err = "invalid guest layout metadata header or parity mismatch";
+        goto fail;
+    }
+
     aos.bytes = mmap(NULL, aos.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (aos.bytes == MAP_FAILED) die("mmap Alien-S image");
-    if (pread(fd, aos.bytes, aos.size, 0) != (ssize_t)aos.size ||
-        memcmp(aos.bytes, &eh, sizeof eh) || memcmp(aos.bytes + sizeof eh, ph, sizeof ph)) {
-        fprintf(stderr, "kvm_md_bench: incomplete or changed Alien-S image\n");
-        exit(1);
+    if (aos.bytes == MAP_FAILED) {
+        aos.bytes = NULL;
+        free(lay_owned), free(off_owned), free(elf_owned);
+        die("mmap Alien-S image");
     }
-    close(fd);
-    FILE *f = fopen(offsets, "r");
-    if (!f) die("open offsets");
-    if (load_offsets(f, eh.e_entry - G_IMG_LO)) {
-        fprintf(stderr, "kvm_md_bench: invalid Alien-S handler offsets\n");
-        exit(1);
+    memcpy(aos.bytes, elf_buf, aos.size);
+    if (mprotect(aos.bytes, aos.size, PROT_READ | PROT_EXEC)) {
+        free(lay_owned), free(off_owned), free(elf_owned);
+        die("mprotect Alien-S image");
     }
-    fclose(f);
-    if (mprotect(aos.bytes, aos.size, PROT_READ | PROT_EXEC)) die("mprotect Alien-S image");
+    free(lay_owned), free(off_owned), free(elf_owned);
+    return;
+
+fail:
+    free(lay_owned), free(off_owned), free(elf_owned);
+    fprintf(stderr, "kvm_md_bench: cannot load ELF64 guest kernel: %s\n", err ? err : "invalid ELF64 image");
+    kmd_cleanup_all();
+    exit(1);
 }
 
 /* ---- Kernel state shared by the guest and the single-address-space (sip) arms ---- */
@@ -302,12 +676,11 @@ static void ks_init(uint8_t *m, int impl) {
                       (int64_t)(uintptr_t)(m + ks + KS_BM), LEN_BM, (int64_t)(uintptr_t)(m + PT_B), 8192);
     if (g != 1) {
         fprintf(stderr, "kvm_md_bench: initial domain B build failed (%" PRId64 ")\n", g);
+        kmd_cleanup_all();
         exit(1);
     }
-    if (kmd_publish_respawn(m, m + PT_B)) {
-        fprintf(stderr, "kvm_md_bench: initial domain B publication refused\n");
-        exit(1);
-    }
+    if (kmd_publish_respawn(m, m + PT_B))
+        kmd_fail_exit("initial domain B publication refused");
 }
 
 /* FNV-1a over the kernel objects, both domains' page tables and B's image record (and the virtqueue). */
@@ -327,20 +700,32 @@ typedef struct {
     struct kvm_run *run[2];
     size_t run_size;
     uint64_t tsc_khz;
-    int pcid, invpcid, smep, smap;
+    int pcid, invpcid, smep, smap, umip;
+    int open_errno;
 } VM;
-static VM vmg;
+static VM vmg = {.kvm = -1, .vm = -1, .vcpu = {-1, -1}};
 static const char *kvm_skip_reason;
 static int single_vcpu;
+static pthread_t t1_thread;
+static int t1_started;
 
 static int env_one(const char *name) {
     const char *val = getenv(name);
     return val && !strcmp(val, "1");
 }
 
+static bool is_no_kvm_open_errno(int err) {
+    return err == ENOENT || err == ENODEV || err == ENXIO ||
+           err == EACCES || err == EPERM || err == ENOTDIR;
+}
+
+static bool is_no_kvm_vm_errno(int err) {
+    return err == ENODEV || err == ENXIO || err == EACCES || err == EPERM;
+}
+
 static void guest_close(VM *g) {
     for (int c = 0; c < 2; ++c) {
-        if (g->run[c] && g->run[c] != MAP_FAILED) munmap(g->run[c], g->run_size);
+        if (g->run[c] && g->run[c] != MAP_FAILED && g->run_size > 0) munmap(g->run[c], g->run_size);
         if (g->vcpu[c] >= 0) close(g->vcpu[c]);
         g->run[c] = NULL;
         g->vcpu[c] = -1;
@@ -360,8 +745,7 @@ static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd) {
         if (errno != E2BIG) die("KVM_GET_SUPPORTED_CPUID");
         free(cpuid);
     }
-    fprintf(stderr, "kvm_md_bench: KVM_GET_SUPPORTED_CPUID exceeds 4096 entries\n");
-    exit(1);
+    kmd_fail_exit("KVM_GET_SUPPORTED_CPUID exceeds 4096 entries");
 }
 
 static void set_gate(uint8_t *idt, int v, uint64_t h) {
@@ -434,9 +818,9 @@ static void guest_static(uint8_t *m) {
             p64(m, tss + 36 + 8 * (uint64_t)i, (c ? G_IST1 : G_IST0) - G_IST_STRIDE * (uint64_t)i);
         p16(m, tss + 102, 104);
         uint8_t *idt = m + (c ? G_IDT1 : G_IDT0);
-        uint64_t exc = (uint64_t)(uintptr_t)(c ? kmd_exc1 : kmd_exc0);
+        const uint64_t *vecs = c ? kmd_exc_vectors1 : kmd_exc_vectors0;
         uint64_t spur = (uint64_t)(uintptr_t)(c ? kmd_spurious1 : kmd_spurious0);
-        for (int v = 0; v < 256; ++v) set_gate(idt, v, v < 32 ? exc + 16 * (uint64_t)v : spur);
+        for (int v = 0; v < 256; ++v) set_gate(idt, v, v < 32 ? vecs[v] : spur);
         idt[16 * 3 + 5] = 0xee; /* #BP: DPL 3 so Ring-3 int3 reaches the handler (the exception floor) */
         if (c) {
             set_gate(idt, IPI_TLB, (uint64_t)(uintptr_t)kmd_irq40_1);
@@ -495,10 +879,17 @@ static int guest_image(uint8_t *m) {
     }
     const void *const stubs[] = {kmd_kstart0, kmd_kstart1, kmd_sc0, kmd_sc1, kmd_exc0, kmd_exc1, kmd_irq40_1,
                                  kmd_irq41_1, kmd_irq42_1, kmd_irq_noinv_sample1, kmd_spurious0, kmd_spurious1,
-                                 kmd_pollsrv1, kmd_compat_reject};
+                                 kmd_pollsrv1, kmd_compat_reject, kmd_witness_preflight, kmd_fatal_nosmap, kmd_io_test};
     for (unsigned s = 0; s < sizeof stubs / sizeof *stubs; ++s) {
         uint64_t at = (uintptr_t)stubs[s];
         if (!extent(at, 1, G_IMG_LO, G_IMG_HI) || (g64(m, G_KPT + 8 * (at >> 12)) & (PTE_P | PTE_W | PTE_NX)) != PTE_P)
+            return -1;
+    }
+    for (int v = 0; v < 32; ++v) {
+        uint64_t a0 = kmd_exc_vectors0[v], a1 = kmd_exc_vectors1[v];
+        if (!extent(a0, 4, G_IMG_LO, G_IMG_HI) || !extent(a1, 4, G_IMG_LO, G_IMG_HI) ||
+            (g64(m, G_KPT + 8 * (a0 >> 12)) & (PTE_P | PTE_W | PTE_NX)) != PTE_P ||
+            (g64(m, G_KPT + 8 * (a1 >> 12)) & (PTE_P | PTE_W | PTE_NX)) != PTE_P)
             return -1;
     }
     memcpy(m + G_AOS, aos.bytes, aos.size);
@@ -526,6 +917,11 @@ static int set_msr(int vcpu, uint32_t idx, uint64_t val) {
     return ioctl(vcpu, KVM_SET_MSRS, &msrs) == 1 ? 0 : -1;
 }
 
+static uint64_t expected_cr4(const VM *g, int pcid) {
+    return (1u << 5) | (1u << 7) | (1u << 9) | (1u << 10) | (1u << 18) | KMD_CR4_SMEP | KMD_CR4_SMAP |
+           (g->umip ? KMD_CR4_UMIP : 0u) | (pcid ? (1u << 17) : 0u);
+}
+
 /* Long-mode Ring-0 register state of vCPU c; `pcid` selects CR4.PCIDE. */
 static void vcpu_sregs(VM *g, int c, int pcid) {
     struct kvm_sregs sr;
@@ -544,17 +940,51 @@ static void vcpu_sregs(VM *g, int c, int pcid) {
     sr.idt.base = c ? G_IDT1 : G_IDT0;
     sr.idt.limit = 256 * 16 - 1;
     sr.cr3 = G_PML4_BOOT;
-    /* PAE, PGE, OSFXSR, OSXMMEXCPT, OSXSAVE, SMEP, SMAP, and optional PCIDE. */
-    uint64_t cr4 = (1u << 5) | (1u << 7) | (1u << 9) | (1u << 10) | (1u << 18) | (1u << 20) | (1u << 21) |
-                   (pcid ? 1u << 17 : 0);
+    /* PAE, PGE, OSFXSR, OSXMMEXCPT, OSXSAVE, SMEP, SMAP, conditional UMIP, and optional PCIDE. */
+    uint64_t cr4 = expected_cr4(g, pcid);
     uint64_t cr0 = 0x8005003b; /* PG, AM, WP, NE, ET, TS, MP, PE: TS prevents vector-state sharing. */
     uint64_t efer = (1u << 0) | (1u << 8) | (1u << 10) | (1u << 11); /* SCE, LME, LMA, NXE */
     sr.cr4 = cr4, sr.cr0 = cr0, sr.efer = efer;
     if (ioctl(g->vcpu[c], KVM_SET_SREGS, &sr) || ioctl(g->vcpu[c], KVM_GET_SREGS, &sr)) die("KVM vCPU paging state");
-    if ((sr.cr0 & cr0) != cr0 || sr.cr4 != cr4 || (sr.efer & efer) != efer) {
-        fprintf(stderr, "kvm_md_bench: KVM did not install the required paging protections\n");
-        exit(1);
+    if ((sr.cr0 & cr0) != cr0 || sr.cr4 != cr4 || (sr.efer & efer) != efer)
+        kmd_fail_exit("KVM did not install the required paging protections");
+}
+
+/* Attest live CR0/CR4/EFER/IDT/segment state and all 7 SYSCALL/SYSENTER MSRs via KVM_GET_SREGS/KVM_GET_MSRS. */
+static void verify_vcpu_sregs_and_msrs(VM *g, int c, int pcid) {
+    struct kvm_sregs sr;
+    if (ioctl(g->vcpu[c], KVM_GET_SREGS, &sr)) die("KVM_GET_SREGS");
+    const uint64_t cr0 = 0x8005003b;
+    const uint64_t cr4 = expected_cr4(g, pcid);
+    const uint64_t efer = (1u << 0) | (1u << 8) | (1u << 10) | (1u << 11);
+    if ((sr.cr0 & cr0) != cr0 || sr.cr4 != cr4 || (sr.efer & efer) != efer ||
+        sr.idt.base != (uint64_t)(c ? G_IDT1 : G_IDT0) || sr.idt.limit != 256 * 16 - 1 ||
+        sr.cs.selector != 0x08 || sr.ss.selector != 0x10)
+        kmd_fail_exit("vCPU SREGS attestation mismatch");
+
+    static const uint32_t indices[7] = {
+        KMD_MSR_STAR, KMD_MSR_LSTAR, KMD_MSR_CSTAR, KMD_MSR_FMASK,
+        KMD_MSR_SYSENTER_CS, KMD_MSR_SYSENTER_ESP, KMD_MSR_SYSENTER_EIP,
+    };
+    struct {
+        struct kvm_msrs hdr;
+        struct kvm_msr_entry entries[7];
+    } req;
+    memset(&req, 0, sizeof req);
+    req.hdr.nmsrs = 7;
+    for (unsigned i = 0; i < 7; ++i) {
+        req.entries[i].index = indices[i];
+        req.entries[i].data = ~UINT64_C(0);
     }
+    int n = ioctl(g->vcpu[c], KVM_GET_MSRS, &req.hdr);
+    if (n != 7) kmd_fail_exit("KVM_GET_MSRS returned incomplete SYSCALL/SYSENTER MSR set");
+    const uint64_t want_star = (UINT64_C(0x1b) << 48) | (UINT64_C(0x08) << 32);
+    const uint64_t want_lstar = (uint64_t)(uintptr_t)(c ? kmd_sc1 : kmd_sc0);
+    const uint64_t want_cstar = (uint64_t)(uintptr_t)kmd_compat_reject;
+    if (req.entries[0].data != want_star || req.entries[1].data != want_lstar ||
+        req.entries[2].data != want_cstar || req.entries[3].data != SFMASK ||
+        req.entries[4].data != 0 || req.entries[5].data != 0 || req.entries[6].data != 0)
+        kmd_fail_exit("vCPU SYSCALL/SYSENTER MSR attestation mismatch");
 }
 
 static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
@@ -564,7 +994,10 @@ static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
     if (msz <= 0 || (size_t)msz < sizeof(*g->run[c])) die("KVM_GET_VCPU_MMAP_SIZE");
     g->run_size = (size_t)msz;
     g->run[c] = mmap(NULL, g->run_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu[c], 0);
-    if (g->run[c] == MAP_FAILED) die("mmap kvm_run");
+    if (g->run[c] == MAP_FAILED) {
+        g->run[c] = NULL;
+        die("mmap kvm_run");
+    }
     if (ioctl(g->vcpu[c], KVM_SET_CPUID2, cpuid)) die("KVM_SET_CPUID2");
     vcpu_sregs(g, c, 0);
     struct kvm_xcrs xcrs;
@@ -575,7 +1008,9 @@ static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
     /* STAR: SYSRET selector base 0x1b (RPL 3: AMD copies the RPL into SS/CS as stored, like Linux). */
     if (set_msr(g->vcpu[c], 0xc0000081, (UINT64_C(0x1b) << 48) | (UINT64_C(0x08) << 32)) ||
         set_msr(g->vcpu[c], 0xc0000082, (uint64_t)(uintptr_t)(c ? kmd_sc1 : kmd_sc0)) ||
-        set_msr(g->vcpu[c], 0xc0000083, (uintptr_t)kmd_compat_reject) || set_msr(g->vcpu[c], 0xc0000084, SFMASK))
+        set_msr(g->vcpu[c], 0xc0000083, (uintptr_t)kmd_compat_reject) || set_msr(g->vcpu[c], 0xc0000084, SFMASK) ||
+        set_msr(g->vcpu[c], KMD_MSR_SYSENTER_CS, 0) || set_msr(g->vcpu[c], KMD_MSR_SYSENTER_ESP, 0) ||
+        set_msr(g->vcpu[c], KMD_MSR_SYSENTER_EIP, 0))
         die("KVM_SET_MSRS");
     /* xAPIC: software enable (SVR = 0x1ff); vCPU 0 latches vCPU 1 (APIC ID 1) as the ICR destination. */
     struct kvm_lapic_state la;
@@ -591,16 +1026,29 @@ static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
     return 0;
 }
 
-static int guest_open(VM *g) {
+static int guest_open(VM *g, const char *kvm_dev) {
     memset(g, 0, sizeof *g);
     g->kvm = g->vm = g->vcpu[0] = g->vcpu[1] = -1;
     if (KMD_SANITIZED) return kvm_skip_reason = "sanitizer build (Ring-0 code cannot call the sanitizer runtime)", -1;
     if ((uintptr_t)kmd_kstart0 < G_IMG_LO || (uintptr_t)kmd_kstart0 >= G_IMG_HI)
         return kvm_skip_reason = "executable not linked -no-pie at 0x400000", -1;
     if (__stop_guest_user - __start_guest_user > 8192) return kvm_skip_reason = "user code exceeds 2 pages", -1;
-    g->kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
-    if (g->kvm < 0) return kvm_skip_reason = "/dev/kvm not available", -1;
-    if (ioctl(g->kvm, KVM_GET_API_VERSION, 0) != 12) {
+    g->kvm = open(kvm_dev, O_RDWR | O_CLOEXEC);
+    if (g->kvm < 0) {
+        g->open_errno = errno;
+        if (!is_no_kvm_open_errno(g->open_errno)) die("open /dev/kvm");
+        return kvm_skip_reason = "/dev/kvm not available", -1;
+    }
+    int api = ioctl(g->kvm, KVM_GET_API_VERSION, 0);
+    if (api < 0) {
+        g->open_errno = errno;
+        if (g->open_errno == ENOTTY || g->open_errno == EINVAL) {
+            kvm_skip_reason = "KVM_GET_API_VERSION unavailable";
+            goto skip;
+        }
+        die("KVM_GET_API_VERSION");
+    }
+    if (api != 12) {
         kvm_skip_reason = "KVM API version != 12";
         goto skip;
     }
@@ -608,24 +1056,7 @@ static int guest_open(VM *g) {
         kvm_skip_reason = "KVM_CAP_IRQCHIP unavailable";
         goto skip;
     }
-    g->vm = ioctl(g->kvm, KVM_CREATE_VM, 0);
-    if (g->vm < 0) {
-        kvm_skip_reason = "KVM_CREATE_VM failed";
-        goto skip;
-    }
-    g->mem = mmap(NULL, G_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
-    if (g->mem == MAP_FAILED) die("mmap guest memory");
-    struct kvm_userspace_memory_region region = {0, 0, 0, G_MEM_SIZE, (uint64_t)(uintptr_t)g->mem};
-    if (ioctl(g->vm, KVM_SET_USER_MEMORY_REGION, &region)) die("KVM_SET_USER_MEMORY_REGION");
-    if (ioctl(g->vm, KVM_CREATE_IRQCHIP, 0)) {
-        kvm_skip_reason = "KVM_CREATE_IRQCHIP failed";
-        goto skip;
-    }
-    guest_static(g->mem);
-    if (guest_image(g->mem)) {
-        fprintf(stderr, "kvm_md_bench: invalid or overlapping guest image segments\n");
-        exit(1);
-    }
+    /* Query CPUID SMEP/SMAP/UMIP BEFORE installing any clac-prefixed IDT gates. */
     struct kvm_cpuid2 *cpuid = get_supported_cpuid(g->kvm);
     uint64_t xcr0 = 0;
     int nx_long_syscall = 0, xsave = 0;
@@ -641,6 +1072,7 @@ static int guest_open(VM *g) {
         if (e->function == 7) {
             g->smep = (e->ebx >> 7) & 1;
             g->smap = (e->ebx >> 20) & 1;
+            g->umip = (e->ecx >> 2) & 1;
         }
         if (e->function == 0xd) xcr0 = e->eax & 0xe7;
         if (e->function == 0x80000001) {
@@ -658,6 +1090,35 @@ static int guest_open(VM *g) {
         free(cpuid);
         kvm_skip_reason = "guest CPUID lacks long mode/SYSCALL/NX/SMEP/SMAP/XSAVE";
         goto skip;
+    }
+    g->vm = ioctl(g->kvm, KVM_CREATE_VM, 0);
+    if (g->vm < 0) {
+        g->open_errno = errno;
+        free(cpuid);
+        if (!is_no_kvm_vm_errno(g->open_errno)) die("KVM_CREATE_VM");
+        kvm_skip_reason = "KVM_CREATE_VM failed";
+        goto skip;
+    }
+    g->mem = mmap(NULL, G_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+    if (g->mem == MAP_FAILED) {
+        g->mem = NULL;
+        free(cpuid);
+        die("mmap guest memory");
+    }
+    struct kvm_userspace_memory_region region = {0, 0, 0, G_MEM_SIZE, (uint64_t)(uintptr_t)g->mem};
+    if (ioctl(g->vm, KVM_SET_USER_MEMORY_REGION, &region)) {
+        free(cpuid);
+        die("KVM_SET_USER_MEMORY_REGION");
+    }
+    if (ioctl(g->vm, KVM_CREATE_IRQCHIP, 0)) {
+        free(cpuid);
+        kvm_skip_reason = "KVM_CREATE_IRQCHIP failed";
+        goto skip;
+    }
+    guest_static(g->mem);
+    if (guest_image(g->mem)) {
+        free(cpuid);
+        kmd_fail_exit("invalid or overlapping guest image segments");
     }
     for (int c = 0; c < 2 - single_vcpu; ++c)
         if (vcpu_setup(g, c, cpuid, xcr0)) {
@@ -678,10 +1139,11 @@ skip:
 /* ---- Guest runs ---- */
 typedef struct { struct kvm_regs r; uint64_t exc[8]; int ok; } Exit;
 
-/* Check the entire OUT record before indexing the shared kvm_run mapping. */
+/* Check the entire OUT record through shared policy helpers before indexing the kvm_run mapping. */
 static int exit_io_ok(const struct kvm_run *run, size_t run_size) {
-    return run->exit_reason == KVM_EXIT_IO && run->io.direction == KVM_EXIT_IO_OUT && run->io.port == EXIT_PORT &&
-           run->io.size == 1 && run->io.count == 1 && extent(run->io.data_offset, 1, sizeof(*run), run_size);
+    return run && run->exit_reason == KVM_EXIT_IO &&
+           kmd_io_allowed(run->io.port, run->io.direction, run->io.size, run->io.count) &&
+           kmd_io_payload_valid(run, run_size);
 }
 
 /* Runs vCPU c until it reports through the exit port, serving virtio MMIO exits on the way. */
@@ -689,7 +1151,10 @@ static void vcpu_go(int c, Exit *x) {
     VM *g = &vmg;
     for (;;) {
         if (ioctl(g->vcpu[c], KVM_RUN, 0) < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
+            if (errno == EINTR || errno == EAGAIN) {
+                if (c == 1 && t1_stopping) return;
+                continue;
+            }
             die("KVM_RUN");
         }
         struct kvm_run *run = g->run[c];
@@ -698,21 +1163,41 @@ static void vcpu_go(int c, Exit *x) {
             if (c != 0 || run->mmio.phys_addr - G_VIRTIO >= LEN_VIRTIO) {
                 fprintf(stderr, "kvm_md_bench: unexpected MMIO on vCPU %d at %#llx\n", c,
                         (unsigned long long)run->mmio.phys_addr);
+                fflush(stderr);
+                if (!kmd_is_main_thread()) _exit(1);
+                kmd_cleanup_all();
                 exit(1);
             }
             vio_mmio(run);
             continue;
         }
-        if (exit_io_ok(run, g->run_size)) break;
+        if (run->exit_reason == KVM_EXIT_IO) {
+            if (!kmd_io_allowed(run->io.port, run->io.direction, run->io.size, run->io.count)) {
+                if (run->io.port != (uint16_t)EXIT_PORT)
+                    kmd_fail_exit("access to an unmodeled I/O port");
+                if (run->io.direction != KVM_EXIT_IO_OUT)
+                    kmd_fail_exit("disallowed I/O port direction");
+                kmd_fail_exit("disallowed I/O access width or count");
+            }
+            if (!kmd_io_payload_valid(run, g->run_size))
+                kmd_fail_exit("kvm_run I/O payload out of bounds");
+            break;
+        }
         if (ioctl(g->vcpu[c], KVM_GET_REGS, &x->r)) die("KVM_GET_REGS");
         fprintf(stderr, "kvm_md_bench: vCPU %d unexpected exit %u at rip %#llx\n", c, run->exit_reason,
                 (unsigned long long)x->r.rip);
+        fflush(stderr);
+        if (!kmd_is_main_thread()) _exit(1);
+        kmd_cleanup_all();
         exit(1);
     }
     if (ioctl(g->vcpu[c], KVM_GET_REGS, &x->r)) die("KVM_GET_REGS");
     const struct kvm_run *run = g->run[c];
     if (((const uint8_t *)run)[run->io.data_offset] != (uint8_t)x->r.rax) {
         fprintf(stderr, "kvm_md_bench: inconsistent exit port payload from vCPU %d\n", c);
+        fflush(stderr);
+        if (!kmd_is_main_thread()) _exit(1);
+        kmd_cleanup_all();
         exit(1);
     }
     memcpy(x->exc, g->mem + (c ? G_PCPU1 : G_PCPU0) + PC_EXC, sizeof x->exc);
@@ -765,6 +1250,7 @@ static void *vcpu1_main(void *arg) {
 }
 
 static void t1_stop(void) {
+    t1_stopping = 1;
     pthread_mutex_lock(&t1.mu);
     t1.quit = 1;
     pthread_cond_broadcast(&t1.cv);
@@ -801,7 +1287,8 @@ static const int wl_ops[W_COUNT] = {2, 2, 1, 2, 2, 1, 1, 1};
 
 /* Untimed VMM-initialized fixtures for the legacy traps and the hardening invariants. */
 enum { P_NONE, P_SLICE, P_U32, P_MMIO, P_NOINV, P_PF_ZERO, P_RESP_HIGH, P_OOM1, P_OOM2, P_EP_WRAP, P_SMP_WRAP,
-       P_SMP_FULL, P_BAD_FRAME, P_BAD_ALIGN, P_BAD_RESPAWN, P_VIO, P_TLB, P_BAD_RSP, P_BAD_FLAGS };
+       P_SMP_FULL, P_BAD_FRAME, P_BAD_ALIGN, P_BAD_RESPAWN, P_VIO, P_TLB, P_BAD_RSP, P_BAD_FLAGS,
+       P_WITNESS_RFL, P_DF_GUARD };
 
 typedef struct {
     int w, impl, pcid, probe;
@@ -815,6 +1302,13 @@ static void seed_hardening_probe(uint8_t *m, int probe) {
     case P_PF_ZERO:
         memset(m + FRAME(11), 0xa5, 8192);
         break;
+    case P_DF_GUARD: {
+        /* Reserve FRAME(11) as a sentinel guard page directly below the next allocated FRAME(12). */
+        m[bm + 1] |= 8;
+        for (uint64_t off = 0; off < 4096; off += 8) p64(m, FRAME(11) + off, UINT64_C(0xdeadbeefcafebabe));
+        memset(m + FRAME(12), 0xa5, 4096);
+        break;
+    }
     case P_RESP_HIGH:
         p64(m, PT_B + 4088, UPTE(11) | PTE_OWN);
         m[bm + 1] |= 8; /* extra owned page outside the old 64-entry scan */
@@ -973,6 +1467,11 @@ static void guest_prepare(const Run *rn) {
         p64(m, pc + PC_IRQ + 16, XD(6));
         p64(m, pc + PC_EXC, UINT64_MAX);
     }
+    if (rn->probe == P_WITNESS_RFL) {
+        p64(m, G_PCPU0 + PC_WITNESS_RFL, 1);
+        p64(m, G_PCPU0 + PC_ENTRY_RFL, KMD_DIRTY_AC_DF);
+        p64(m, G_PCPU0 + PC_TRAP_RFL, 0);
+    }
     memset(m + G_VQ, 0, LEN_VQ);
     p64(m, G_VQ + VQ_PA, G_VQ);
     for (int i = 8; i < 512; ++i) m[G_VQ + VQ_WBUF + i] = (uint8_t)(i * 7 + 3);
@@ -983,12 +1482,19 @@ static void guest_prepare(const Run *rn) {
 
 static void exit_dump(const char *what, const Exit *x);
 static int is_smp(int w) { return w == W_SHOOT || w == W_SMP_IPI || w == W_SMP_POLL; }
-static int64_t parse(const char *s, int64_t lo, int64_t hi);
 
 /* Size the fail-stop watchdog generously for workload/iteration count, or accept KMD_WATCHDOG_SECS. */
 static unsigned guest_watchdog_secs(const Run *rn, int64_t n) {
     const char *env = getenv("KMD_WATCHDOG_SECS");
-    if (env && *env) return (unsigned)parse(env, 1, 3600);
+    if (env && *env) {
+        uint64_t v = 0;
+        if (!kmd_parse_u64_range(env, 1u, 3600u, &v)) {
+            fprintf(stderr, "Usage: kvm_md_bench: bad KMD_WATCHDOG_SECS '%s'\n", env);
+            kmd_cleanup_all();
+            exit(2);
+        }
+        return (unsigned)v;
+    }
     int heavy = rn->w == W_BLK_ISR || rn->w == W_BLK_POLL || rn->w == W_SHOOT || rn->w == W_SMP_IPI;
     int64_t scaled = 120 + n / (heavy ? 2000 : 20000);
     return (unsigned)(scaled > 3600 ? 3600 : scaled);
@@ -1003,9 +1509,32 @@ static void guest_timed_out(int signal) {
     _exit(124);
 }
 
+static void kmd_wake_handler(int signal) { (void)signal; }
+
+static void kmd_arm_watchdog(unsigned int local_secs) {
+    if (global_deadline_ns > 0) {
+        int64_t rem_ns = global_deadline_ns - now_ns();
+        if (rem_ns <= 0) guest_timed_out(SIGALRM);
+        unsigned int rem = (unsigned int)((rem_ns + 999999999LL) / 1000000000LL);
+        alarm((local_secs > 0u && local_secs < rem) ? local_secs : rem);
+        return;
+    }
+    alarm(local_secs);
+}
+
+static void kmd_restore_watchdog(void) {
+    if (global_deadline_ns > 0) {
+        int64_t rem_ns = global_deadline_ns - now_ns();
+        if (rem_ns <= 0) guest_timed_out(SIGALRM);
+        alarm((unsigned int)((rem_ns + 999999999LL) / 1000000000LL));
+        return;
+    }
+    alarm(0);
+}
+
 /* Start the peer only for SMP workloads and stop it through the quit page after vCPU 0 exits. */
 static Exit guest_exec(const Run *rn, int64_t n, uint64_t *wall_ns) {
-    alarm(guest_watchdog_secs(rn, n));
+    kmd_arm_watchdog(guest_watchdog_secs(rn, n));
     for (int c = 0; c < 1 + is_smp(rn->w); ++c) vcpu_sregs(&vmg, c, rn->pcid);
     guest_prepare(rn);
     if (is_smp(rn->w)) {
@@ -1015,10 +1544,8 @@ static Exit guest_exec(const Run *rn, int64_t n, uint64_t *wall_ns) {
                                                                       : FRAME(F_ADATA) + 64));
         int64_t t0 = now_ns();
         while (__atomic_load_n(ready, __ATOMIC_ACQUIRE) == 0)
-            if (now_ns() - t0 > 5000000000LL) {
-                fprintf(stderr, "kvm_md_bench: vCPU 1 did not start\n");
-                exit(1);
-            }
+            if (now_ns() - t0 > 5000000000LL)
+                kmd_fail_exit("vCPU 1 did not start");
     }
     Exit x;
     memset(&x, 0, sizeof x);
@@ -1039,10 +1566,11 @@ static Exit guest_exec(const Run *rn, int64_t n, uint64_t *wall_ns) {
                             (unsigned long long)g64(vmg.mem, y.exc[5] + 8 * (uint64_t)k));
             fprintf(stderr, "  gdt1[4]=%#llx gdt1[5]=%#llx\n", (unsigned long long)g64(vmg.mem, G_GDT1 + 32),
                     (unsigned long long)g64(vmg.mem, G_GDT1 + 40));
+            kmd_cleanup_all();
             exit(1);
         }
     }
-    alarm(0);
+    kmd_restore_watchdog();
     return x;
 }
 
@@ -1076,11 +1604,13 @@ static Result guest_run(const Run *rn, int64_t n) {
         char what[96];
         snprintf(what, sizeof what, "%s/%s guest stopped", wl_names[rn->w], impl_names[rn->impl]);
         exit_dump(what, &x);
+        kmd_cleanup_all();
         exit(1);
     }
     if (vio_faults) {
         fprintf(stderr, "kvm_md_bench: %s/%s: the virtio device refused %" PRIu64 " driver actions\n", wl_names[rn->w],
                 impl_names[rn->impl], vio_faults);
+        kmd_cleanup_all();
         exit(1);
     }
     uint64_t sum = x.r.rsi;
@@ -1092,10 +1622,12 @@ static Result guest_run(const Run *rn, int64_t n) {
         snprintf(what, sizeof what, "%s/%s failed the independent payload/completion oracle", wl_names[rn->w],
                  impl_names[rn->impl]);
         exit_dump(what, &x);
+        kmd_cleanup_all();
         exit(1);
     }
     if (rn->w == W_SHOOT && rn->impl != I_FLOOR && x.r.rbx != 0) {
         fprintf(stderr, "kvm_md_bench: shootdown read %llu stale values with INVLPG\n", (unsigned long long)x.r.rbx);
+        kmd_cleanup_all();
         exit(1);
     }
     return (Result){x.r.rdi, fold_state(sum, vmg.mem, block), wall};
@@ -1232,6 +1764,14 @@ static int mapping_probe(int impl) {
             uint64_t want_ist = v == 2 ? 1 : v == 8 ? 2 : v == 18 ? 3 : 0;
             if (((g64(m, idt + 16 * (uint64_t)v) >> 32) & 7) != want_ist) return probe_fail("IDT gate IST index");
         }
+        const uint64_t *vecs = c ? kmd_exc_vectors1 : kmd_exc_vectors0;
+        for (int v = 0; v < 32; ++v) {
+            uint64_t addr = idt_gate_addr(m, idt, v);
+            if (addr != vecs[v]) return probe_fail("IDT exception gate target");
+            uint32_t prologue = 0;
+            memcpy(&prologue, m + addr, 4);
+            if (prologue != UINT32_C(0xca010ffc)) return probe_fail("IDT exception stub missing cld; clac prologue");
+        }
     }
     if (idt_gate_addr(m, G_IDT1, IPI_TLB_NOINV) != (uint64_t)(uintptr_t)kmd_spurious1 || g64(m, XD(6) + D_W0) != 0)
         return probe_fail("IPI_TLB_NOINV must be disarmed outside P_NOINV");
@@ -1315,7 +1855,144 @@ static int transport_probe(void) {
     if (exit_io_ok(&run, run_size)) return probe_fail("OUT count");
     run.io.count = 1, run.io.direction = KVM_EXIT_IO_IN;
     if (exit_io_ok(&run, run_size)) return probe_fail("OUT direction");
+    run.io.direction = KVM_EXIT_IO_OUT, run.io.size = 255, run.io.count = UINT32_MAX;
+    if (exit_io_ok(&run, run_size)) return probe_fail("OUT 64-bit size*count overflow");
     printf("META hardening_transport elf_format_ranges_wx_align_etdyn exit_direction_width_count_extent\n");
+    return 0;
+}
+
+/* Live Ring-0 preflight + Ring-3 AC/DF flag-leak (3/3 traps) + DF guard + conditional UMIP witness. */
+typedef struct {
+    uint64_t idt_vectors, dirty_traps, flag_leaks, cr4_features, umip_gp, umip_vec;
+} WitnessResult;
+
+static int witness_probes(WitnessResult *out, int emit_meta) {
+    WitnessResult wr;
+    memset(&wr, 0, sizeof wr);
+    uint8_t *m = vmg.mem;
+
+    /* 1. Run guest Ring-0 preflight with empty IDTR so guest itself verifies CPUID SMEP/SMAP/UMIP
+     *    BEFORE installing all 32 cld;clac-prefixed IDT gates on BOTH vCPU0 (G_IDT0) and vCPU1 (G_IDT1). */
+    vcpu_sregs(&vmg, 0, 0);
+    memset(m + G_IDT0, 0, 32 * 16);
+    memset(m + G_IDT1, 0, 32 * 16);
+    struct kvm_sregs sr;
+    if (ioctl(vmg.vcpu[0], KVM_GET_SREGS, &sr)) die("KVM_GET_SREGS");
+    sr.idt.base = 0;
+    sr.idt.limit = 0;
+    if (ioctl(vmg.vcpu[0], KVM_SET_SREGS, &sr)) die("KVM_SET_SREGS");
+
+    Exit x;
+    memset(&x, 0, sizeof x);
+    kmd_arm_watchdog(30);
+    vcpu_start(0, (uint64_t)(uintptr_t)kmd_witness_preflight, 0, 0);
+    vcpu_go(0, &x);
+    kmd_restore_watchdog();
+
+    const uint64_t pf_err = g64(m, G_PCPU0 + PC_PREFLIGHT_ERR);
+    const uint64_t cr4_feats = g64(m, G_PCPU0 + PC_CR4_FEATS);
+    const uint64_t idt_vecs = g64(m, G_PCPU0 + PC_IDT_VECS);
+    const uint64_t want_feats = KMD_FEAT_SMEP | KMD_FEAT_SMAP | (vmg.umip ? KMD_FEAT_UMIP : 0u);
+    if (x.r.rax != SYS_EXIT || pf_err != 0 || idt_vecs != 32u || cr4_feats != want_feats) {
+        fprintf(stderr, "kvm_md_bench: witness preflight failed rax=%#llx err=%" PRIu64 " idt=%" PRIu64 " feats=%#" PRIx64 " want=%#" PRIx64 "\n",
+                (unsigned long long)x.r.rax, pf_err, idt_vecs, cr4_feats, want_feats);
+        return probe_fail("guest CPUID/CR4/IDT preflight");
+    }
+    for (int c = 0; c < 2; ++c) {
+        const uint64_t idt = c ? G_IDT1 : G_IDT0;
+        const uint64_t *vecs = c ? kmd_exc_vectors1 : kmd_exc_vectors0;
+        for (int v = 0; v < 32; ++v) {
+            uint64_t addr = idt_gate_addr(m, idt, v);
+            uint32_t prologue = 0;
+            if (addr != vecs[v]) return probe_fail("preflight IDT exception vector mismatch");
+            memcpy(&prologue, m + addr, 4);
+            if (prologue != UINT32_C(0xca010ffc)) return probe_fail("preflight IDT stub missing cld; clac prologue");
+        }
+    }
+    verify_vcpu_sregs_and_msrs(&vmg, 0, 0);
+    wr.idt_vectors = idt_vecs;
+    wr.cr4_features = cr4_feats;
+
+    /* 2. Witness 1: Ring-3 AC|DF set across SYSCALL (PC_ENTRY_RFL captures raw CPL0 RFLAGS before any
+     *    cld/clac, proving IA32_FMASK cleared AC|DF atomically; PC_TRAP_RFL carries raw Ring-3 RFLAGS). */
+    Run rn = {W_IPC, I_AOS, vmg.pcid, P_WITNESS_RFL, UVA(ku_probe_flag_syscall)};
+    uint64_t wall = 0;
+    x = guest_exec(&rn, 1, &wall);
+    uint64_t trap_rfl = g64(m, G_PCPU0 + PC_TRAP_RFL);
+    uint64_t entry_rfl = g64(m, G_PCPU0 + PC_ENTRY_RFL);
+    if (x.r.rax != SYS_EXIT || (x.r.r12 & KMD_DIRTY_AC_DF) != 0) {
+        exit_dump("witness syscall", &x);
+        return probe_fail("witness syscall incoming RFLAGS");
+    }
+    if ((trap_rfl & KMD_DIRTY_AC_DF) == KMD_DIRTY_AC_DF) ++wr.dirty_traps;
+    if (((entry_rfl | x.r.rflags) & KMD_DIRTY_AC_DF) != 0) ++wr.flag_leaks;
+
+    /* 3. Witness 2: Ring-3 AC|DF set before #UD (vector 6; cleared by IDT stub cld; clac). */
+    rn.entry = UVA(ku_probe_flag_ud);
+    x = guest_exec(&rn, 1, &wall);
+    trap_rfl = g64(m, G_PCPU0 + PC_TRAP_RFL);
+    entry_rfl = g64(m, G_PCPU0 + PC_ENTRY_RFL);
+    if (x.r.rax != X_FATAL || x.exc[0] != 6 || x.exc[2] != UVA(ku_probe_flag_ud_rip) || x.exc[3] != USER_CS64) {
+        exit_dump("witness #UD", &x);
+        return probe_fail("witness #UD vector/RIP/CS");
+    }
+    if ((trap_rfl & KMD_DIRTY_AC_DF) == KMD_DIRTY_AC_DF) ++wr.dirty_traps;
+    if (((entry_rfl | x.r.rflags) & KMD_DIRTY_AC_DF) != 0) ++wr.flag_leaks;
+
+    /* 4. Witness 3: Ring-3 AC|DF set before #PF (vector 14 on supervisor G_KSTATE; cleared by IDT stub cld; clac). */
+    rn.entry = UVA(ku_probe_flag_pf);
+    x = guest_exec(&rn, 1, &wall);
+    trap_rfl = g64(m, G_PCPU0 + PC_TRAP_RFL);
+    entry_rfl = g64(m, G_PCPU0 + PC_ENTRY_RFL);
+    if (x.r.rax != X_FATAL || x.exc[0] != 14 || x.exc[1] != 5 ||
+        x.exc[2] != UVA(ku_probe_flag_pf_rip) || x.exc[6] != G_KSTATE) {
+        exit_dump("witness #PF", &x);
+        return probe_fail("witness #PF vector/err/cr2");
+    }
+    if ((trap_rfl & KMD_DIRTY_AC_DF) == KMD_DIRTY_AC_DF) ++wr.dirty_traps;
+    if (((entry_rfl | x.r.rflags) & KMD_DIRTY_AC_DF) != 0) ++wr.flag_leaks;
+
+    /* 5. Guard witness: Ring-3 DF=1 before demand #PF must zero FRAME(12) forward without touching lower FRAME(11). */
+    Run grn = {W_PF, I_AOS, vmg.pcid, P_DF_GUARD, UVA(ku_probe_flag_df_guard)};
+    x = guest_exec(&grn, 1, &wall);
+    if (x.r.rax != SYS_EXIT || x.r.r12 != 0) {
+        exit_dump("witness DF guard", &x);
+        return probe_fail("witness DF demand #PF guard");
+    }
+    for (uint64_t off = 0; off < 4096; off += 8) {
+        if (g64(m, FRAME(11) + off) != UINT64_C(0xdeadbeefcafebabe))
+            return probe_fail("witness DF=1 corrupted adjacent lower guard page");
+        if (g64(m, FRAME(12) + off) != 0)
+            return probe_fail("witness DF=1 failed to zero demand page");
+    }
+
+    if (wr.dirty_traps != 3u || wr.flag_leaks != 0u) {
+        fprintf(stderr, "kvm_md_bench: Ring-3 AC/DF witness mismatch dirty_traps=%" PRIu64 " flag_leaks=%" PRIu64 "\n",
+                wr.dirty_traps, wr.flag_leaks);
+        return probe_fail("Ring-3 AC/DF flag-leak witness");
+    }
+
+    /* 6. Conditional Ring-3 UMIP witness: sgdt to mapped RW U_DATA -> #GP (vector 13, err=0). */
+    if (vmg.umip) {
+        rn.entry = UVA(ku_probe_umip);
+        x = guest_exec(&rn, 1, &wall);
+        entry_rfl = g64(m, G_PCPU0 + PC_ENTRY_RFL);
+        if (x.r.rax != X_FATAL || x.exc[0] != 13 || x.exc[1] != 0 ||
+            x.exc[2] != UVA(ku_probe_umip_sgdt) || x.exc[3] != USER_CS64 ||
+            (entry_rfl & KMD_DIRTY_AC_DF) != 0) {
+            exit_dump("witness UMIP", &x);
+            return probe_fail("Ring-3 UMIP sgdt -> #GP witness");
+        }
+        wr.umip_gp = 1;
+        wr.umip_vec = x.exc[0];
+    }
+
+    if (out) *out = wr;
+    if (emit_meta)
+        printf("META hardening_witness idt_vectors=%" PRIu64 " dirty_traps=%" PRIu64 " flag_leaks=%" PRIu64
+               " umip=%d umip_gp=%" PRIu64 " umip_vec=%" PRIu64 " smep=%d smap=%d\n",
+               wr.idt_vectors, wr.dirty_traps, wr.flag_leaks, vmg.umip, wr.umip_gp, wr.umip_vec,
+               vmg.smep, vmg.smap);
     return 0;
 }
 
@@ -1659,6 +2336,7 @@ static void shootdown_control(int64_t n) {
     if (x.r.rax != SYS_EXIT || (sample != VAL_A && sample != VAL_B) || (last != VAL_A && last != VAL_B) ||
         (x.r.rbx == 0 && x.r.rsi != guest_expected(W_SHOOT, (uint64_t)n))) {
         exit_dump("shootdown control", &x);
+        kmd_cleanup_all();
         exit(1);
     }
     printf("META shootdown_control_noinvlpg_stale %llu/%" PRId64 "%s\n", (unsigned long long)x.r.rbx, n,
@@ -1726,8 +2404,42 @@ int64_t now_ns(void) {
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+static void kmd_cleanup_all(void) {
+    if (!kmd_is_main_thread()) return;
+    if (t1_started) {
+        t1_stop();
+        pthread_kill(t1_thread, SIGUSR1);
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+            ts.tv_sec += 3;
+            if (pthread_timedjoin_np(t1_thread, NULL, &ts) != 0) {
+                /* Bounded teardown: leave shared mappings alive for kernel reclaim on process exit. */
+                return;
+            }
+        } else {
+            alarm(5);
+            pthread_join(t1_thread, NULL);
+        }
+        t1_started = 0;
+    }
+    guest_close(&vmg);
+    if (sip_mem) {
+        free(sip_mem);
+        sip_mem = NULL;
+    }
+    if (aos.bytes && aos.bytes != MAP_FAILED && aos.size > 0) {
+        munmap(aos.bytes, aos.size);
+        aos.bytes = NULL;
+        aos.size = 0;
+    }
+}
+
 void die(const char *what) {
-    fprintf(stderr, "kvm_md_bench: %s: %s\n", what, strerror(errno));
+    int err = errno;
+    fprintf(stderr, "kvm_md_bench: %s: %s\n", what, strerror(err));
+    fflush(stderr);
+    if (!kmd_is_main_thread()) _exit(1);
+    kmd_cleanup_all();
     exit(1);
 }
 
@@ -1736,17 +2448,6 @@ void pin_self(int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     if (sched_setaffinity(0, sizeof set, &set)) die("sched_setaffinity");
-}
-
-static int64_t parse(const char *s, int64_t lo, int64_t hi) {
-    char *end;
-    errno = 0;
-    long long v = strtoll(s, &end, 10);
-    if (errno || end == s || *end || v < lo || v > hi) {
-        fprintf(stderr, "kvm_md_bench: bad numeric argument '%s'\n", s);
-        exit(2);
-    }
-    return v;
 }
 
 static uint64_t calibrate_tsc_khz(void) {
@@ -1783,8 +2484,8 @@ static void print_meta(int cpu0, int cpu1, uint64_t khz, int kvm_ok) {
     printf("META cpu0 %d\nMETA cpu1 %d\nMETA tsc_khz %" PRIu64 "\nMETA kvm %d\nMETA host_is_vm %d\n", cpu0, cpu1, khz,
            kvm_ok, hv);
     if (kvm_ok)
-        printf("META guest_pcid %d\nMETA guest_invpcid %d\nMETA guest_smep %d\nMETA guest_smap %d\n",
-               vmg.pcid, vmg.invpcid, vmg.smep, vmg.smap);
+        printf("META guest_pcid %d\nMETA guest_invpcid %d\nMETA guest_smep %d\nMETA guest_smap %d\nMETA guest_umip %d\n",
+               vmg.pcid, vmg.invpcid, vmg.smep, vmg.smap, vmg.umip);
 }
 
 static void emit(const char *group, const char *wl, const char *arm, int round, int64_t iters, int ops, Result r) {
@@ -1829,52 +2530,323 @@ static Result run_arm(int w, const Arm *a, int64_t n) {
 
 static int is_floor(const Arm *a) { return a->impl == I_FLOOR; }
 
-int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--segv-child")) linux_segv_child();
-    if (argc > 1 && !strcmp(argv[1], "--linux-arm")) return linux_arm_main(argc, argv);
-    int no_kvm = argc > 1 && !strcmp(argv[argc - 1], "--no-kvm");
-    if (argc - 1 - no_kvm != 6) {
-        fprintf(stderr, "Usage: %s AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU0 CPU1 [--no-kvm]\n", argv[0]);
-        return 2;
+enum kmd_mode { MODE_BENCH, MODE_PROBE, MODE_WITNESS, MODE_VERIFY, MODE_IO_TEST };
+
+typedef struct {
+    enum kmd_mode mode;
+    const char *kernel_path;
+    const char *offsets_path;
+    const char *layout_path;
+    const char *kvm_dev;
+    uint64_t io_case;
+    uint64_t timeout_sec;
+    int rounds;
+    int64_t iters;
+    int cpu0, cpu1;
+    bool custom_kvm_dev;
+    bool has_io_case;
+    bool has_cpu0, has_cpu1;
+    bool no_kvm;
+} KmdOpts;
+
+static _Noreturn void usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU0 CPU1 [--no-kvm]\n"
+            "       %s [--kernel ELF --offsets FILE --layout FILE] [--kvm-dev PATH]\n"
+            "          [--timeout 1..3600] [--io-case 0..3] [--cpu0 N] [--cpu1 N]\n"
+            "          probe|witness|verify|io_test\n",
+            prog, prog);
+    exit(2);
+}
+
+static void default_cpus_from_affinity(int *cpu0, int *cpu1) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) == 0) {
+        int found = 0, pick[2] = {0, 1};
+        for (int c = 0; c < CPU_SETSIZE && found < 2; ++c)
+            if (CPU_ISSET(c, &set)) pick[found++] = c;
+        if (found == 2) {
+            *cpu0 = pick[0];
+            *cpu1 = pick[1];
+            return;
+        }
+        if (found == 1) {
+            *cpu0 = pick[0];
+            *cpu1 = pick[0];
+            single_vcpu = 1;
+            return;
+        }
     }
-    int rounds = (int)parse(argv[3], 1, 99);
-    int64_t n = parse(argv[4], 1000, 50000000);
-    int cpu0 = (int)parse(argv[5], 0, CPU_SETSIZE - 1), cpu1 = (int)parse(argv[6], 0, CPU_SETSIZE - 1);
-    single_vcpu = env_one("KMD_SINGLE_VCPU");
-    if ((!single_vcpu && cpu0 == cpu1) || (single_vcpu && cpu0 != cpu1)) {
-        fprintf(stderr, "kvm_md_bench: CPU0 and CPU1 must differ unless KMD_SINGLE_VCPU=1\n");
-        return 2;
+    *cpu0 = 0;
+    *cpu1 = 1;
+}
+
+static void parse_cli_args(int argc, char **argv, KmdOpts *o) {
+    const char *prog = (argc > 0 && argv[0]) ? argv[0] : "kvm_md_bench";
+    memset(o, 0, sizeof *o);
+    o->kvm_dev = "/dev/kvm";
+    bool have_timeout = false;
+    const char *pos[8];
+    int npos = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--kernel")) {
+            if (o->kernel_path || i + 1 >= argc || !kmd_path_arg_valid(argv[i + 1])) usage(prog);
+            o->kernel_path = argv[++i];
+        } else if (!strcmp(a, "--offsets")) {
+            if (o->offsets_path || i + 1 >= argc || !kmd_path_arg_valid(argv[i + 1])) usage(prog);
+            o->offsets_path = argv[++i];
+        } else if (!strcmp(a, "--layout")) {
+            if (o->layout_path || i + 1 >= argc || !kmd_path_arg_valid(argv[i + 1])) usage(prog);
+            o->layout_path = argv[++i];
+        } else if (!strcmp(a, "--kvm-dev")) {
+            if (o->custom_kvm_dev || i + 1 >= argc || !kmd_path_arg_valid(argv[i + 1])) usage(prog);
+            o->kvm_dev = argv[++i];
+            o->custom_kvm_dev = true;
+        } else if (!strcmp(a, "--timeout")) {
+            if (have_timeout || i + 1 >= argc || !kmd_parse_u64_range(argv[i + 1], 1u, 3600u, &o->timeout_sec))
+                usage(prog);
+            have_timeout = true;
+            ++i;
+        } else if (!strcmp(a, "--io-case")) {
+            if (o->has_io_case || i + 1 >= argc || !kmd_parse_u64_range(argv[i + 1], 0u, 3u, &o->io_case))
+                usage(prog);
+            o->has_io_case = true;
+            ++i;
+        } else if (!strcmp(a, "--cpu0")) {
+            uint64_t v = 0;
+            if (o->has_cpu0 || i + 1 >= argc || !kmd_parse_u64_range(argv[i + 1], 0u, CPU_SETSIZE - 1, &v))
+                usage(prog);
+            o->cpu0 = (int)v;
+            o->has_cpu0 = true;
+            ++i;
+        } else if (!strcmp(a, "--cpu1")) {
+            uint64_t v = 0;
+            if (o->has_cpu1 || i + 1 >= argc || !kmd_parse_u64_range(argv[i + 1], 0u, CPU_SETSIZE - 1, &v))
+                usage(prog);
+            o->cpu1 = (int)v;
+            o->has_cpu1 = true;
+            ++i;
+        } else if (!strcmp(a, "--no-kvm")) {
+            if (o->no_kvm) usage(prog);
+            o->no_kvm = true;
+        } else if (a[0] == '-') {
+            usage(prog);
+        } else {
+            if (npos >= 6) usage(prog);
+            pos[npos++] = a;
+        }
     }
-    pin_self(cpu0);
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    load_aos(argv[1], argv[2]);
-    if (transport_probe()) return 1;
-    sip_mem = aligned_alloc(4096, G_MEM_SIZE);
-    if (!sip_mem) die("aligned_alloc");
-    t1.cpu = cpu1;
-    int kvm_ok = !no_kvm && guest_open(&vmg) == 0;
-    if (no_kvm) kvm_skip_reason = "--no-kvm";
-    pthread_t th;
-    if (kvm_ok) {
-        struct sigaction sa = {.sa_handler = guest_timed_out};
-        sigemptyset(&sa.sa_mask);
-        if (sigaction(SIGALRM, &sa, NULL)) die("sigaction SIGALRM");
-        if (!single_vcpu && pthread_create(&th, NULL, vcpu1_main, NULL)) die("pthread_create");
+
+    if (npos == 1) {
+        if (o->no_kvm) usage(prog);
+        if (!strcmp(pos[0], "probe")) o->mode = MODE_PROBE;
+        else if (!strcmp(pos[0], "witness")) o->mode = MODE_WITNESS;
+        else if (!strcmp(pos[0], "verify")) o->mode = MODE_VERIFY;
+        else if (!strcmp(pos[0], "io_test")) o->mode = MODE_IO_TEST;
+        else usage(prog);
+        if ((o->mode == MODE_IO_TEST) != o->has_io_case) usage(prog);
+        /* Require --kernel, --offsets, and --layout together so external kernels never mix with
+         * embedded offsets or bypass kmd_aos_layout parity. */
+        if ((o->kernel_path != NULL || o->offsets_path != NULL || o->layout_path != NULL) &&
+            !(o->kernel_path != NULL && o->offsets_path != NULL && o->layout_path != NULL))
+            usage(prog);
+        if (!o->has_cpu0 && !o->has_cpu1) {
+            default_cpus_from_affinity(&o->cpu0, &o->cpu1);
+        } else if (o->has_cpu0 && !o->has_cpu1) {
+            o->cpu1 = o->cpu0;
+            single_vcpu = 1;
+        } else if (!o->has_cpu0 && o->has_cpu1) {
+            usage(prog);
+        }
+        return;
     }
-    uint64_t host_khz = calibrate_tsc_khz();
-    uint64_t khz = kvm_ok && vmg.tsc_khz ? vmg.tsc_khz : host_khz;
-    print_meta(cpu0, cpu1, khz, kvm_ok);
-    printf("META host_tsc_khz %" PRIu64 "\n", host_khz);
-    if (!kvm_ok) {
-        printf("SKIP %s\n", kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
-        if (env_one("KMD_REQUIRE_KVM")) return 1;
-    } else if (!vmg.pcid) printf("SKIP guest CPUID lacks PCID (PCID arms)\n");
-    if (single_vcpu) printf("SKIP K3 SMP arms and probes: single-vCPU mode\n");
-    if (kvm_ok && (trap_probes() || isolation_probes(I_AOS) || isolation_probes(I_C) || tlb_probe() || hardening_probes()))
+
+    if (npos == 6 && !o->kernel_path && !o->offsets_path && !o->has_io_case && !o->has_cpu0 && !o->has_cpu1) {
+        o->mode = MODE_BENCH;
+        if (!kmd_path_arg_valid(pos[0]) || !kmd_path_arg_valid(pos[1])) usage(prog);
+        o->kernel_path = pos[0];
+        o->offsets_path = pos[1];
+        uint64_t r = 0, it = 0, c0 = 0, c1 = 0;
+        if (!kmd_parse_u64_range(pos[2], 1u, 99u, &r) ||
+            !kmd_parse_u64_range(pos[3], 1000u, 50000000u, &it) ||
+            !kmd_parse_u64_range(pos[4], 0u, CPU_SETSIZE - 1, &c0) ||
+            !kmd_parse_u64_range(pos[5], 0u, CPU_SETSIZE - 1, &c1))
+            usage(prog);
+        o->rounds = (int)r;
+        o->iters = (int64_t)it;
+        o->cpu0 = (int)c0;
+        o->cpu1 = (int)c1;
+        return;
+    }
+
+    usage(prog);
+}
+
+static int run_verify_mode(void) {
+    if (transport_probe() || witness_probes(NULL, 1) || trap_probes() || isolation_probes(I_AOS) ||
+        isolation_probes(I_C) || tlb_probe() || hardening_probes())
         return 1;
     uint64_t fz = fuzz(I_C, 200000);
     if (fuzz(I_AOS, 200000) != fz) {
         fprintf(stderr, "kvm_md_bench: differential fuzz mismatch\n");
+        return 1;
+    }
+    if (!single_vcpu) shootdown_control(500);
+    const int64_t base_n = 20000;
+    int checked = 0;
+    for (int w = 0; w < W_COUNT; ++w) {
+        if (single_vcpu && is_smp(w)) continue;
+        int64_t wn = base_n / wl_arms[w].div;
+        if (wn < 200) wn = 200;
+        uint64_t want = 0;
+        int have = 0;
+        for (int k = 0; k < wl_arms[w].n; ++k) {
+            const Arm *a = &wl_arms[w].a[k];
+            if (!arm_ok(a, 1) || is_floor(a)) continue;
+            Result r = run_arm(w, a, wn);
+            if (!have) want = r.sum, have = 1;
+            else if (r.sum != want) {
+                fprintf(stderr, "kvm_md_bench: verify checksum mismatch %s/%s: %016" PRIx64 " != %016" PRIx64 "\n",
+                        wl_names[w], a->name, r.sum, want);
+                return 1;
+            }
+        }
+        if (have) ++checked;
+    }
+    const int expected_wl = single_vcpu ? (W_COUNT - 3) : W_COUNT;
+    if (checked != expected_wl) {
+        fprintf(stderr, "kvm_md_bench: verify checked %d workloads, expected %d\n", checked, expected_wl);
+        return 1;
+    }
+    printf("verify ok workloads=%d expected=%d aos_c_parity=ok fuzz_hash=%016" PRIx64 "\n", checked, expected_wl, fz);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    main_tid = pthread_self();
+    main_tid_set = 1;
+    if (argc == 2 && !strcmp(argv[1], "--segv-child")) linux_segv_child();
+    if (argc > 1 && !strcmp(argv[1], "--linux-arm")) return linux_arm_main(argc, argv);
+
+    KmdOpts opts;
+    parse_cli_args(argc, argv, &opts);
+
+    /* Install SIGALRM (and wake-only SIGUSR1 for bounded vCPU1 teardown) BEFORE arming any alarm(). */
+    struct sigaction sa = {.sa_handler = guest_timed_out};
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGALRM, &sa, NULL)) die("sigaction SIGALRM");
+    struct sigaction sa_wake = {.sa_handler = kmd_wake_handler};
+    sigemptyset(&sa_wake.sa_mask);
+    if (sigaction(SIGUSR1, &sa_wake, NULL)) die("sigaction SIGUSR1");
+    if (opts.timeout_sec > 0u) {
+        global_deadline_ns = now_ns() + (int64_t)opts.timeout_sec * 1000000000LL;
+        alarm((unsigned int)opts.timeout_sec);
+    }
+
+    if (env_one("KMD_SINGLE_VCPU")) single_vcpu = 1;
+    if (opts.mode == MODE_BENCH) {
+        if ((!single_vcpu && opts.cpu0 == opts.cpu1) || (single_vcpu && opts.cpu0 != opts.cpu1)) {
+            fprintf(stderr, "Usage: kvm_md_bench: CPU0 and CPU1 must differ unless KMD_SINGLE_VCPU=1\n");
+            return 2;
+        }
+    } else if (opts.mode == MODE_PROBE || opts.mode == MODE_WITNESS || opts.mode == MODE_IO_TEST) {
+        single_vcpu = 1;
+    } else if (opts.cpu0 == opts.cpu1) {
+        single_vcpu = 1;
+    }
+
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
+    /* Validate-then-copy ELF64 guest kernel + offsets + layout BEFORE opening /dev/kvm. */
+    load_aos_pre_kvm(opts.kernel_path, opts.offsets_path, opts.layout_path);
+
+    pin_self(opts.cpu0);
+    sip_mem = aligned_alloc(4096, G_MEM_SIZE);
+    if (!sip_mem) die("aligned_alloc");
+    t1.cpu = opts.cpu1;
+
+    int kvm_ok = !opts.no_kvm && guest_open(&vmg, opts.kvm_dev) == 0;
+    if (opts.no_kvm) kvm_skip_reason = "--no-kvm";
+
+    if (!kvm_ok && opts.mode != MODE_BENCH) {
+        const char *why = kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable";
+        if (env_one("KMD_REQUIRE_KVM")) kmd_fail_exit(why);
+        if (opts.mode == MODE_PROBE && !opts.custom_kvm_dev) kmd_probe_skip(why);
+        kmd_no_kvm_exit(why, vmg.open_errno);
+    }
+
+    if (kvm_ok && !single_vcpu) {
+        if (pthread_create(&t1_thread, NULL, vcpu1_main, NULL)) die("pthread_create");
+        t1_started = 1;
+    }
+
+    if (opts.mode == MODE_IO_TEST) {
+        Exit x;
+        memset(&x, 0, sizeof x);
+        kmd_arm_watchdog(30);
+        vcpu_sregs(&vmg, 0, 0);
+        vcpu_start(0, (uint64_t)(uintptr_t)kmd_io_test, opts.io_case, 0);
+        vcpu_go(0, &x);
+        kmd_restore_watchdog();
+        kmd_fail_exit("io_test guest unexpectedly completed without policy abort");
+    }
+
+    if (opts.mode == MODE_PROBE) {
+        WitnessResult wr;
+        if (witness_probes(&wr, 0) != 0) kmd_fail_exit("probe witness checks failed");
+        if (vmg.tsc_khz == 0 && env_one("KMD_REQUIRE_KVM")) kmd_fail_exit("KVM_GET_TSC_KHZ unavailable");
+        if (vmg.tsc_khz == 0 && !opts.custom_kvm_dev) kmd_probe_skip("KVM_GET_TSC_KHZ unavailable");
+        if (vmg.tsc_khz == 0) kmd_fail_exit("KVM_GET_TSC_KHZ unavailable");
+        puts("ok");
+        kmd_cleanup_all();
+        return 0;
+    }
+
+    if (opts.mode == MODE_WITNESS) {
+        WitnessResult wr;
+        if (witness_probes(&wr, 0) != 0) kmd_fail_exit("witness checks failed");
+        printf("witness ok idt_vectors=%" PRIu64 " dirty_traps=%" PRIu64 " flag_leaks=%" PRIu64
+               " umip=%d umip_gp=%" PRIu64 " umip_vec=%" PRIu64 " smep=%d smap=%d\n",
+               wr.idt_vectors, wr.dirty_traps, wr.flag_leaks, vmg.umip, wr.umip_gp, wr.umip_vec,
+               vmg.smep, vmg.smap);
+        kmd_cleanup_all();
+        return 0;
+    }
+
+    if (opts.mode == MODE_VERIFY) {
+        int rc = run_verify_mode();
+        kmd_cleanup_all();
+        return rc;
+    }
+
+    if (transport_probe()) {
+        kmd_cleanup_all();
+        return 1;
+    }
+    uint64_t host_khz = calibrate_tsc_khz();
+    uint64_t khz = kvm_ok && vmg.tsc_khz ? vmg.tsc_khz : host_khz;
+    print_meta(opts.cpu0, opts.cpu1, khz, kvm_ok);
+    printf("META host_tsc_khz %" PRIu64 "\n", host_khz);
+    if (!kvm_ok) {
+        printf("SKIP %s\n", kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
+        if (env_one("KMD_REQUIRE_KVM"))
+            kmd_fail_exit(kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
+        if (opts.custom_kvm_dev)
+            kmd_no_kvm_exit(kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable", vmg.open_errno);
+    } else if (!vmg.pcid) printf("SKIP guest CPUID lacks PCID (PCID arms)\n");
+    if (single_vcpu) printf("SKIP K3 SMP arms and probes: single-vCPU mode\n");
+    if (kvm_ok && (witness_probes(NULL, 1) || trap_probes() || isolation_probes(I_AOS) || isolation_probes(I_C) ||
+                   tlb_probe() || hardening_probes())) {
+        kmd_cleanup_all();
+        return 1;
+    }
+    uint64_t fz = fuzz(I_C, 200000);
+    if (fuzz(I_AOS, 200000) != fz) {
+        fprintf(stderr, "kvm_md_bench: differential fuzz mismatch\n");
+        kmd_cleanup_all();
         return 1;
     }
     printf("META fuzz_steps 200000\nMETA fuzz_hash %016" PRIx64 "\n", fz);
@@ -1883,7 +2855,7 @@ int main(int argc, char **argv) {
     uint64_t expect[W_COUNT] = {0};
     int have[W_COUNT] = {0};
     for (int w = 0; w < W_COUNT; ++w) {
-        int64_t wn = n / wl_arms[w].div;
+        int64_t wn = opts.iters / wl_arms[w].div;
         if (!wl_on(w)) continue;
         fprintf(stderr, "  warmup %s (%" PRId64 " iterations/arm)\n", wl_names[w], wn);
         for (int k = 0; k < wl_arms[w].n; ++k) {
@@ -1895,23 +2867,25 @@ int main(int argc, char **argv) {
             else if (r.sum != expect[w]) {
                 fprintf(stderr, "kvm_md_bench: checksum mismatch %s/%s: %016" PRIx64 " != %016" PRIx64 "\n",
                         wl_names[w], a->name, r.sum, expect[w]);
+                kmd_cleanup_all();
                 return 1;
             }
         }
         if (have[w]) printf("META checksum_%s %016" PRIx64 "\n", wl_names[w], expect[w]);
     }
-    for (int round = 0; round < rounds; ++round) {
+    for (int round = 0; round < opts.rounds; ++round) {
         for (int w = 0; w < W_COUNT; ++w) {
-            int64_t wn = n / wl_arms[w].div;
+            int64_t wn = opts.iters / wl_arms[w].div;
             if (!wl_on(w)) continue;
             fprintf(stderr, "  round %d/%d guest/SIP %s (%" PRId64 " iterations/arm)\n",
-                    round + 1, rounds, wl_names[w], wn);
+                    round + 1, opts.rounds, wl_names[w], wn);
             for (int j = 0; j < wl_arms[w].n; ++j) {
                 const Arm *a = &wl_arms[w].a[(j + round) % wl_arms[w].n];
                 if (!arm_ok(a, kvm_ok)) continue;
                 Result r = run_arm(w, a, wn);
                 if (!is_floor(a) && r.sum != expect[w]) {
                     fprintf(stderr, "kvm_md_bench: checksum drift %s/%s\n", wl_names[w], a->name);
+                    kmd_cleanup_all();
                     return 1;
                 }
                 emit(a->sip ? "sip" : "guest", wl_names[w], a->name, round, wn, wl_ops[w], r);
@@ -1923,13 +2897,13 @@ int main(int argc, char **argv) {
                 (getenv("KMD_ONLY") && *getenv("KMD_ONLY") &&
                                            strcmp(getenv("KMD_ONLY"), linux_arms[l].workload)))
                 continue;
-            int64_t ln = n / linux_arms[l].div;
+            int64_t ln = opts.iters / linux_arms[l].div;
             if (ln < 1) ln = 1;
             fprintf(stderr, "  round %d/%d Linux %s/%s (%" PRId64 " iterations)\n",
-                    round + 1, rounds, linux_arms[l].workload, linux_arms[l].name, ln);
+                    round + 1, opts.rounds, linux_arms[l].workload, linux_arms[l].name, ln);
             Result r;
             const char *why = NULL;
-            if (linux_run(l, ln, cpu0, cpu1, &r, &why)) {
+            if (linux_run(l, ln, opts.cpu0, opts.cpu1, &r, &why)) {
                 if (round == 0) printf("SKIP linux %s %s: %s\n", linux_arms[l].workload, linux_arms[l].name, why);
                 continue;
             }
@@ -1937,21 +2911,14 @@ int main(int argc, char **argv) {
             if (r.sum != linux_expect(l, ln)) {
                 fprintf(stderr, "kvm_md_bench: linux arm %s checksum %016" PRIx64 " != %016" PRIx64 "\n",
                         linux_arms[l].name, r.sum, linux_expect(l, ln));
+                kmd_cleanup_all();
                 return 1;
             }
             emit("linux", linux_arms[l].workload, linux_arms[l].name, round, ln, linux_arms[l].ops, r);
         }
     }
-    if (kvm_ok) {
-        if (!single_vcpu) {
-            alarm(30);
-            t1_stop();
-            if (pthread_join(th, NULL)) die("pthread_join");
-            alarm(0);
-        }
-        guest_close(&vmg);
-    }
-    free(sip_mem);
-    munmap(aos.bytes, aos.size);
+    if (kvm_ok && !single_vcpu) kmd_arm_watchdog(30);
+    kmd_cleanup_all();
+    alarm(0);
     return 0;
 }

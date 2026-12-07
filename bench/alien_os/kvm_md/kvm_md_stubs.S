@@ -7,17 +7,17 @@
  * six words in rdi, rsi, rdx, rcx, r8, r9. */
 #include "kvm_md.h"
 
-/* User context save into the TCB in %rsp (rsp itself already saved through %r10). */
+/* User context save into the TCB in %r8 (user rsp already saved in %r10, %rsp is on the kernel stack). */
 .macro SAVE_USER
-    mov %r10, T_RSP(%rsp)
-    mov %rcx, T_RIP(%rsp)
-    mov %r11, T_RFL(%rsp)
-    mov %rbx, T_RBX(%rsp)
-    mov %rbp, T_RBP(%rsp)
-    mov %r12, T_R12(%rsp)
-    mov %r13, T_R13(%rsp)
-    mov %r14, T_R14(%rsp)
-    mov %r15, T_R15(%rsp)
+    mov %r10, T_RSP(%r8)
+    mov %rcx, T_RIP(%r8)
+    mov %r11, T_RFL(%r8)
+    mov %rbx, T_RBX(%r8)
+    mov %rbp, T_RBP(%r8)
+    mov %r12, T_R12(%r8)
+    mov %r13, T_R13(%r8)
+    mov %r14, T_R14(%r8)
+    mov %r15, T_R15(%r8)
 .endm
 
 /* Loads the six ABI words of the descriptor in %r10 (w0/w1 only without KIND_USER) and calls it. */
@@ -149,6 +149,23 @@
     bts $63, %r8
 .endm
 
+/* Dedicated architectural exception stub (0..31): unconditional cld; clac first, then error/vector. */
+.macro KMD_ISR c, v
+.pushsection .rodata,"a",@progbits
+    .quad kmd_exc\c\()_\v
+.popsection
+    .p2align 4
+kmd_exc\c\()_\v:
+    cld
+    clac
+.if (\v == 8) | (\v == 10) | (\v == 11) | (\v == 12) | (\v == 13) | (\v == 14) | (\v == 17) | (\v == 21) | (\v == 29) | (\v == 30)
+.else
+    pushq $0
+.endif
+    pushq $\v
+    jmp kmd_exc_common\c
+.endm
+
 .macro CPU_STUBS c, pc, kstack
     .text
     .p2align 6
@@ -170,6 +187,7 @@ kmd_kstart\c:
     mov T_R14(%r10), %r14
     mov T_R15(%r10), %r15
     CHECK_SYSRET \c
+    movq $\kstack, \pc+PC_SAVED_RSP
     mov %r8, %rsp
     xor %eax, %eax
     xor %edi, %edi
@@ -181,15 +199,23 @@ kmd_kstart\c:
 
     .p2align 6
     .globl kmd_sc\c
-/* SYSCALL entry: rax = number, rdi/rsi = arguments; rcx/r11 = user rip/rflags. */
+/* SYSCALL entry: rax = number, rdi/rsi = arguments; rcx/r11 = user rip/rflags.
+ * IA32_FMASK atomically clears TF|IF|DF|IOPL|NT|RF|AC before instruction 0. Load and consume the
+ * single-use kernel RSP before any stack use, and capture raw CPL0 RFLAGS before any cld/clac. */
 kmd_sc\c:
     mov %rsp, %r10
-    mov \pc+PC_CUR, %rsp
-    SAVE_USER
-    mov T_KTAB(%rsp), %r10
-    mov $\kstack, %rsp
+    mov \pc+PC_SAVED_RSP, %rsp
+    test %rsp, %rsp
+    jz kmd_sc_nosaved\c
+    movq $0, \pc+PC_SAVED_RSP
+    cmpq $0, \pc+PC_WITNESS_RFL
+    jne kmd_sc_cap_rfl\c
+kmd_sc_after_rfl\c:
     cmp $NSYS, %rax
     jae kmd_exit\c
+    mov \pc+PC_CUR, %r8
+    SAVE_USER
+    mov T_KTAB(%r8), %r10
     shl $6, %eax
     add %rax, %r10
     mov %r10, \pc+PC_DESC
@@ -218,6 +244,7 @@ kmd_retstatus\c:
     mov T_R14(%r10), %r14
     mov T_R15(%r10), %r15
     CHECK_SYSRET \c
+    movq $\kstack, \pc+PC_SAVED_RSP
     mov %r8, %rsp
     xor %edi, %edi
     mov T_CAP0(%r10), %rsi
@@ -225,6 +252,25 @@ kmd_retstatus\c:
     xor %r9d, %r9d
     xor %r10d, %r10d
     sysretq
+
+kmd_sc_cap_rfl\c:
+    pushfq
+    popq %r9
+    mov %r9, \pc+PC_ENTRY_RFL
+    mov %r11, \pc+PC_TRAP_RFL
+    xor %r9d, %r9d
+    jmp kmd_sc_after_rfl\c
+
+/* Single-use RSP was already consumed: allow only a Ring-0 rt_prim_oob trap from the Alien-S RX image. */
+kmd_sc_nosaved\c:
+    mov $\kstack, %rsp
+    cmp $SYS_ALIEN_TRAP, %rax
+    jne kmd_badret\c
+    lea -G_AOS(%rcx), %r9
+    cmp $(G_AOS_HI - G_AOS), %r9
+    jae kmd_badret\c
+    xor %r9d, %r9d
+    jmp kmd_exit\c
 
 /* IPC: only an accepted send switches CR3. Status never shares the payload register. */
 kmd_switch\c:
@@ -279,26 +325,35 @@ kmd_badret\c:
     out %al, $EXIT_PORT
     jmp kmd_badret\c
 
-/* Exception vectors 0..31: push a zero error code where the CPU pushes none, then the vector. */
+/* Exception vectors 0..31: each stub begins with unconditional cld; clac and records its address
+ * in kmd_exc_vectors\c. */
+.pushsection .rodata,"a",@progbits
+    .balign 8
+    .globl kmd_exc_vectors\c
+kmd_exc_vectors\c:
+.popsection
     .p2align 4
     .globl kmd_exc\c
 kmd_exc\c:
     .irp v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-    .p2align 4
-    .if (\v == 8) | (\v == 10) | (\v == 11) | (\v == 12) | (\v == 13) | (\v == 14) | (\v == 17) | (\v == 21) | (\v == 29) | (\v == 30)
-    .else
-    pushq $0
-    .endif
-    pushq $\v
-    jmp kmd_exc_common\c
+    KMD_ISR \c, \v
     .endr
 
 kmd_exc_common\c:
     PUSH_ALL
-    clac /* SYSCALL clears AC via SFMASK; an IDT gate does not. */
-    cld /* rep stos and the handler ABI require DF=0. */
-    testb $3, F_CS(%rsp)
+    cmpq $USER_CS64, F_CS(%rsp)
+    jne kmd_fatal\c
+    cmpq $0, \pc+PC_WITNESS_RFL
+    jne kmd_exc_cap_rfl\c
+kmd_exc_after_rfl\c:
+    mov $0x10, %ecx
+    mov %cx, %ds
+    mov %cx, %es
+    mov %cx, %ss
+    mov \pc+PC_SAVED_RSP, %rcx
+    test %rcx, %rcx
     jz kmd_fatal\c
+    movq $0, \pc+PC_SAVED_RSP
     mov \pc+PC_CUR, %r10
     mov T_FAULT(%r10), %r10
     test %r10, %r10
@@ -344,9 +399,21 @@ kmd_excret\c:
     /* Validate the Ring-3 return frame immediately before IRETQ; fatal faults (such as an NX
      * instruction-fetch #PF on a data RIP) stop in kmd_fatal without ever returning to Ring 3. */
     CHECK_IRET \c, \pc, F_RIP, F_CS, F_RFL, F_RSP, F_SS
+    movq $\kstack, \pc+PC_SAVED_RSP
     POP_ALL
     add $16, %rsp
     iretq
+
+/* Out-of-line witness-only exception RFLAGS capture: keeps regular benchmark exceptions free of
+ * pushfq overhead. Note: PC_ENTRY_RFL is sampled after the vector stub's unconditional cld; clac;
+ * raw pre-scrub Ring-3 RFLAGS is preserved in F_RFL(%rsp) and recorded in PC_TRAP_RFL. */
+kmd_exc_cap_rfl\c:
+    pushfq
+    popq %rcx
+    mov %rcx, \pc+PC_ENTRY_RFL
+    mov F_RFL(%rsp), %rcx
+    mov %rcx, \pc+PC_TRAP_RFL
+    jmp kmd_exc_after_rfl\c
 
 /* The stopped domain has reserved pages, but no mappings until this continuation publishes them. */
 kmd_respawn\c:
@@ -496,6 +563,10 @@ kmd_spurious\c:
     cld
 kmd_irq_return\c:
     CHECK_IRET \c, \pc, 120, 128, 136, 144, 152
+    testb $3, 128(%rsp)
+    jz 79f
+    movq $\kstack, \pc+PC_SAVED_RSP
+79:
     POP_ALL
     iretq
 
@@ -528,6 +599,163 @@ kmd_compat_reject:
     mov $X_BADRET, %eax
     out %al, $EXIT_PORT
     jmp kmd_compat_reject
+
+/* clac-free fatal path for CPUID/CR4 preflight so a non-SMAP vCPU exits cleanly with diagnostic. */
+    .p2align 4
+    .globl kmd_fatal_nosmap
+kmd_fatal_nosmap:
+    mov %rdi, G_PCPU0+PC_PREFLIGHT_ERR
+    mov $X_FATAL, %eax
+    out %al, $EXIT_PORT
+    jmp kmd_fatal_nosmap
+
+/* Guest Ring-0 preflight: checks CPUID SMEP/SMAP/UMIP and enforces CR4 BEFORE installing any
+ * clac-prefixed IDT gates, then installs and verifies all 32 architectural exception vectors 0..31. */
+    .p2align 4
+    .globl kmd_witness_preflight
+kmd_witness_preflight:
+    cld
+    mov $G_KSTACK0, %rsp
+    movq $0, G_PCPU0+PC_PREFLIGHT_ERR
+    movq $0, G_PCPU0+PC_CR4_FEATS
+    movq $0, G_PCPU0+PC_IDT_VECS
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lpf_nosmap
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    bt $7, %ebx
+    jnc 1f
+    or $KMD_CR4_SMEP, %r8
+    or $KMD_FEAT_SMEP, %r9
+1:  bt $20, %ebx
+    jnc 2f
+    or $KMD_CR4_SMAP, %r8
+    or $KMD_FEAT_SMAP, %r9
+2:  bt $2, %ecx
+    jnc 3f
+    or $KMD_CR4_UMIP, %r8
+    or $KMD_FEAT_UMIP, %r9
+3:  mov %r9d, %eax
+    and $(KMD_FEAT_SMEP | KMD_FEAT_SMAP), %eax
+    cmp $(KMD_FEAT_SMEP | KMD_FEAT_SMAP), %eax
+    jne .Lpf_nosmap
+    mov %cr4, %rax
+    or %r8, %rax
+    mov %rax, %cr4
+    mov %cr4, %rcx
+    and %r8, %rcx
+    cmp %r8, %rcx
+    jne .Lpf_cr4fail
+    mov %r9, G_PCPU0+PC_CR4_FEATS
+    /* SMEP/SMAP are verified and active: install and check all 32 cld;clac-prefixed IDT gates 0..31
+     * for BOTH vCPU0 (G_IDT0) and vCPU1 (G_IDT1) before executing lidt on G_IDT0. */
+    lea kmd_exc_vectors0(%rip), %rsi
+    mov $G_IDT0, %rdi
+    call .Lpf_install_idt
+    lea kmd_exc_vectors1(%rip), %rsi
+    mov $G_IDT1, %rdi
+    call .Lpf_install_idt
+    sub $16, %rsp
+    movw $4095, (%rsp)
+    movq $G_IDT0, 2(%rsp)
+    lidt (%rsp)
+    add $16, %rsp
+    movq $32, G_PCPU0+PC_IDT_VECS
+    mov $SYS_EXIT, %eax
+    out %al, $EXIT_PORT
+    jmp kmd_exit0
+
+/* Verify 32 pairwise-distinct cld;clac-prefixed exception stubs in (%rsi) and install into (%rdi). */
+.Lpf_install_idt:
+    xor %ecx, %ecx
+4:  mov (%rsi,%rcx,8), %rax
+    cmpl $0xca010ffc, (%rax) /* exact cld (0xfc) ; clac (0x0f 0x01 0xca) */
+    jne .Lpf_idtfail
+    xor %edx, %edx
+5:  cmp %ecx, %edx
+    jae 6f
+    cmp (%rsi,%rdx,8), %rax
+    je .Lpf_idtfail
+    inc %edx
+    jmp 5b
+6:  xor %r10d, %r10d
+    cmp $2, %ecx
+    jne 7f
+    mov $1, %r10d
+7:  cmp $8, %ecx
+    jne 8f
+    mov $2, %r10d
+8:  cmp $18, %ecx
+    jne 9f
+    mov $3, %r10d
+9:  mov $0x8e, %r11d
+    cmp $3, %ecx
+    jne 10f
+    mov $0xee, %r11d
+10: mov %rax, %rdx
+    and $0xffff, %rdx
+    or $(0x08 << 16), %rdx
+    shl $32, %r10
+    or %r10, %rdx
+    shl $40, %r11
+    or %r11, %rdx
+    mov %rax, %r10
+    shr $16, %r10
+    and $0xffff, %r10
+    shl $48, %r10
+    or %r10, %rdx
+    mov %rcx, %r11
+    shl $4, %r11
+    mov %rdx, (%rdi,%r11)
+    mov %rax, %rdx
+    shr $32, %rdx
+    mov %rdx, 8(%rdi,%r11)
+    inc %ecx
+    cmp $32, %ecx
+    jb 4b
+    ret
+.Lpf_nosmap:
+    mov $49, %edi
+    jmp kmd_fatal_nosmap
+.Lpf_cr4fail:
+    mov $50, %edi
+    jmp kmd_fatal_nosmap
+.Lpf_idtfail:
+    mov $51, %edi
+    jmp kmd_fatal_nosmap
+
+/* Ring-0 negative KVM_EXIT_IO policy trigger (rdi = case 0..3); host must abort without resuming. */
+    .p2align 4
+    .globl kmd_io_test
+kmd_io_test:
+    cld
+    mov $G_KSTACK0, %rsp
+    cmp $0, %rdi
+    jne 1f
+    mov $0x42, %al
+    out %al, $0x80
+    jmp 9f
+1:  cmp $1, %rdi
+    jne 2f
+    mov $SYS_EXIT, %ax
+    out %ax, $EXIT_PORT
+    jmp 9f
+2:  cmp $2, %rdi
+    jne 3f
+    in $EXIT_PORT, %al
+    jmp 9f
+3:  cmp $3, %rdi
+    jne 9f
+    mov $SYS_EXIT, %eax
+    out %eax, $EXIT_PORT
+9:  mov $X_FATAL, %eax
+    out %al, $EXIT_PORT
+    jmp 9b
 
 /* SIP fault continuation: RAM base, PTE address, frame PA. Same validate, zero, then present
  * sequence as the guest stub; returns 0, or -1 without any store for an invalid frame. */
@@ -1195,6 +1423,60 @@ ku_probe_caps:
     syscall
     mov %rax, %rbp
     mov U_DATA, %rdi
+    mov $SYS_EXIT, %eax
+    syscall
+    ud2
+
+/* Live Ring-3 AC/DF flag-leak and UMIP witnesses. */
+    .globl ku_probe_flag_syscall
+/* Witness 1: observe incoming SYSRETQ RFLAGS (AC|DF clear), set AC|DF, enter SYSCALL (FMASK clears both). */
+ku_probe_flag_syscall:
+    pushfq
+    popq %r12
+    pushfq
+    orq $KMD_DIRTY_AC_DF, (%rsp)
+    popfq
+    mov $SYS_EXIT, %eax
+    syscall
+    ud2
+
+    .globl ku_probe_flag_ud, ku_probe_flag_ud_rip
+/* Witness 2: set AC|DF in Ring 3 before #UD (vector 6); IDT stub cld;clac must clear both. */
+ku_probe_flag_ud:
+    pushfq
+    orq $KMD_DIRTY_AC_DF, (%rsp)
+    popfq
+ku_probe_flag_ud_rip:
+    ud2
+
+    .globl ku_probe_flag_pf, ku_probe_flag_pf_rip
+/* Witness 3: set AC|DF in Ring 3 before #PF (vector 14 on supervisor G_KSTATE); IDT stub must clear both. */
+ku_probe_flag_pf:
+    pushfq
+    orq $KMD_DIRTY_AC_DF, (%rsp)
+    popfq
+ku_probe_flag_pf_rip:
+    mov G_KSTATE, %rax
+    ud2
+
+    .globl ku_probe_flag_df_guard
+/* Guard witness: set DF=1 in Ring 3 before demand #PF; ZERO_PTE rep stosq must walk forward only. */
+ku_probe_flag_df_guard:
+    pushfq
+    orq $0x400, (%rsp)
+    popfq
+    mov U_DEMAND, %r12
+    cld
+    mov $SYS_EXIT, %eax
+    syscall
+    ud2
+
+    .globl ku_probe_umip, ku_probe_umip_sgdt
+/* UMIP witness: sgdt to mapped RW U_DATA must raise #GP (vector 13, err=0) when CR4.UMIP is active. */
+ku_probe_umip:
+    mov $U_DATA, %eax
+ku_probe_umip_sgdt:
+    sgdt (%rax)
     mov $SYS_EXIT, %eax
     syscall
     ud2
