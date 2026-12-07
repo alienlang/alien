@@ -2877,6 +2877,92 @@
       (list 'xa-air-mir-dump "neg" nil nil
         (list (list "xfn_w8c_22" 0 80 t (list (list 0 "xfn_w8c_22") (list 21)) (list (list 1 2) (list "xjtbl_w8" 3))))))))
 
+;; Negative suite group 45 (tail-call result typing: a raw `f64` or empty return cannot take the result of a
+;; ret-guarded or tagged-val tail call, and direct and module-defined tailcall.rt callees must return the caller's types).
+(def- xav-air-neg-group-45 () -> list
+  (list
+    ;; 756. a ret-guarded closure tail call from a function returning a raw f64
+    (cons "air-neg-tcclo-guard-raw-f64-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> (f64)
+           (block entry ((c val) (x val))
+             (tailcall.clo c x (attr ret-guard "f64") (attr pure t))))))
+    ;; 757. an unguarded closure tail call from a function returning a raw f64
+    (cons "air-neg-tcclo-raw-f64-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> (f64)
+           (block entry ((c val) (x val))
+             (tailcall.clo c x (attr pure t))))))
+    ;; 758. an unguarded rt_b_funcall tail call (a tagged-val target) from a function returning a raw f64
+    (cons "air-neg-tcrt-funcall-raw-f64-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> (f64)
+           (block entry ((c val) (x val))
+             (tailcall.rt (sym rt_b_funcall) c x)))))
+    ;; 759. a ret-guarded rt_b_apply tail call from a function returning a raw f64
+    (cons "air-neg-tcrt-apply-guard-raw-f64-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> (f64)
+           (block entry ((c val) (x val))
+             (tailcall.rt (sym rt_b_apply) c x (attr ret-guard "f64"))))))
+    ;; 760. a direct tail call to a val-returning function from a function returning a raw f64
+    (cons "air-neg-tc-val-callee-raw-f64-ret"
+      '(air-module m
+         (func g ((y val)) -> (val)
+           (block entry ((y val))
+             (ret y)))
+         (func f ((x val)) -> (f64)
+           (block entry ((x val))
+             (tailcall (sym g) x)))))
+    ;; 761. a direct tail call to a raw-f64-returning function from a function returning a val
+    (cons "air-neg-tc-raw-f64-callee-val-ret"
+      '(air-module m
+         (func g ((y f64)) -> (f64)
+           (block entry ((y f64))
+             (ret y)))
+         (func f ((x f64)) -> (val)
+           (block entry ((x f64))
+             (tailcall (sym g) x)))))
+    ;; 762. an unguarded tailcall.rt to a module function returning a raw f64 from a function returning a val
+    (cons "air-neg-tcrt-module-raw-f64-callee-val-ret"
+      '(air-module m
+         (func rt_raw_f64 ((y f64)) -> (f64)
+           (block entry ((y f64))
+             (ret y)))
+         (func f ((x f64)) -> (val)
+           (block entry ((x f64))
+             (tailcall.rt (sym rt_raw_f64) x)))))
+    ;; 763. an unguarded tailcall.rt to a module function returning a raw i64 from a function returning a raw f64
+    (cons "air-neg-tcrt-module-raw-i64-callee-f64-ret"
+      '(air-module m
+         (func rt_raw_i64 ((y i64)) -> (i64)
+           (block entry ((y i64))
+             (ret y)))
+         (func f ((x i64)) -> (f64)
+           (block entry ((x i64))
+             (tailcall.rt (sym rt_raw_i64) x)))))
+    ;; 764. an unguarded tailcall.rt to a module function returning two vals from a function returning one
+    (cons "air-neg-tcrt-module-val2-callee-val-ret"
+      '(air-module m
+         (func rt_val2 ((y val)) -> (val val)
+           (block entry ((y val))
+             (ret y y)))
+         (func f ((x val)) -> (val)
+           (block entry ((x val))
+             (tailcall.rt (sym rt_val2) x)))))
+    ;; 765. a closure tail call from a function returning no values
+    (cons "air-neg-tcclo-void-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> ()
+           (block entry ((c val) (x val))
+             (tailcall.clo c x (attr pure t))))))
+    ;; 766. an rt_b_funcall tail call from a function returning no values
+    (cons "air-neg-tcrt-funcall-void-ret"
+      '(air-module m
+         (func f ((c val) (x val)) -> ()
+           (block entry ((c val) (x val))
+             (tailcall.rt (sym rt_b_funcall) c x)))))))
+
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
   (xav-amir-cat-segs
@@ -2890,9 +2976,10 @@
       (xav-air-neg-group-29) (xav-air-neg-group-30) (xav-air-neg-group-31) (xav-air-neg-group-32)
       (xav-air-neg-group-33) (xav-air-neg-group-34) (xav-air-neg-group-35) (xav-air-neg-group-36)
       (xav-air-neg-group-37) (xav-air-neg-group-38) (xav-air-neg-group-39) (xav-air-neg-group-40)
-      (xav-air-neg-group-41) (xav-air-neg-group-42) (xav-air-negative-tests-r2-03)
+      (xav-air-neg-group-41) (xav-air-neg-group-42)
+      (xav-air-negative-tests-r2-03)
       (xav-air-negative-tests-r2-03-sib-xmm) (xav-air-negative-tests-r65-xmm)
       (xav-air-negative-tests-r65-xpc-tc) (xav-air-negative-tests-r67-tc)
       (xav-air-negative-tests-r69-w10-ror) (xav-air-negative-tests-r71-rmw-partial)
       (xav-air-negative-tests-r73-low1-low2) (xav-air-negative-tests-r75-low2) (xav-air-neg-group-43)
-      (xav-air-neg-group-44)) nil))
+      (xav-air-neg-group-44) (xav-air-neg-group-45)) nil))

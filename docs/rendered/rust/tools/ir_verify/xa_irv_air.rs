@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3635,10 +3635,60 @@ pub fn xav_air_rt_returns_val_p(cn: Option<String>, sigm: HashMap<String, Val>) 
     }
 }
 
+/// Whether a tailcall.rt target outside the module returns tagged values (xa-air-v-rt-tagged-val-name-p): a closure
+/// dispatcher or an rt_b_* builtin other than rt_b_error, which never returns.
+// local
+fn xav_air_rt_tagged_val_name_p(cn: Option<String>) -> bool {
+    (
+        stringp(cn) &&
+        (
+            (!(cn == "rt_b_error")) &&
+            (
+                (cn == "rt_call_clo") ||
+                (
+                    (cn == "rt_call_clo_vec") ||
+                    (
+                        (cn.len() >= 5) &&
+                        ((&cn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_b_")
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Results `crets` of an unguarded tail callee (a direct or module-defined tailcall.rt target) the caller can hand back
+/// unchanged (xa-air-v-check-tailcall-rets): identical types, or no more vals than an all-val caller returns.
+// local
+fn xav_air_tail_rets_err(op: String, cn: Val, crets: Val, frets: Val) -> Option<String> {
+    if (al_truthy(&(xav_air_all_val_tys_p(crets))) &&
+        al_truthy(&(xav_air_all_val_tys_p(frets))) &&
+        (xav_list_len(crets) <= xav_list_len(frets))) {
+        None
+    } else if (crets == frets) {
+        None
+    } else {
+        concat(op, " to ", xav_air_ty_name(cn), " return types do not match the caller's result types")
+    }
+}
+
+/// Error for a closure or tagged-val runtime tail call unless the caller returns one or more vals.
+// local
+fn xav_air_tail_val_ret_err(head_2: String, frets: Val) -> Option<String> {
+    if (pairp(frets) && al_truthy(&(xav_air_all_val_tys_p(frets)))) {
+        None
+    } else if frets.is_none() {
+        concat(head_2, " requires an all-val caller return signature (the caller returns no values)")
+    } else {
+        concat(head_2, " requires an all-val caller return signature")
+    }
+}
+
 /// Tail-call typing (xa-air-v-check-term-struct): a direct tail call names a module function, passes its parameter
-/// types and returns the caller's result types (an all-val callee may return fewer than an all-val caller); a
-/// closure tail call takes val callee/arguments and needs an all-val caller return signature; a `ret-guard` needs a
-/// valid kind, a single-val caller and a val-returning target.
+/// types and returns the caller's result types (an all-val callee may return fewer than an all-val caller), as does an
+/// unguarded tailcall.rt to a module function; a closure tail call takes val callee/arguments and needs a caller that
+/// returns one or more vals, as does a tailcall.rt to a tagged-val runtime target; a `ret-guard` needs a valid kind, a
+/// single-val caller and a val-returning target.
 pub fn xav_air_tailcall_types_err(op: String, args: Val, cls: Val, env: Vec<Val>) -> Option<String> {
     let val_ty = al_at(env, 2);
     let frets = al_at(env, 4);
@@ -3646,6 +3696,11 @@ pub fn xav_air_tailcall_types_err(op: String, args: Val, cls: Val, env: Vec<Val>
     let direct_p = ((op == "tailcall") || (op == "tailcall.u"));
     let sig = xav_air_direct_sig(op, args, al_at(env, 1));
     let cn = xav_air_callee_name(args);
+    let rt_sig = if ((op == "tailcall.rt") && (!cn.is_none())) {
+        al_map_get_or(al_at(env, 1), cn, None)
+    } else {
+        None
+    };
     if (al_truthy(&(head(rg))) && (!al_truthy(&(xav_air_ret_guard_kind_p(tail(rg)))))) {
         concat("Invalid ret-guard kind on ", op)
     } else if (al_truthy(&(head(rg))) &&
@@ -3657,27 +3712,31 @@ pub fn xav_air_tailcall_types_err(op: String, args: Val, cls: Val, env: Vec<Val>
     } else if al_truthy(&(direct_p)) {
         al_or(
             xav_air_opnds_match_err(tail(args), head(sig), val_ty, concat(op, " argument"), 0, None),
-            || (if al_truthy(&(head(rg))) { if al_truthy(&(xav_air_all_val_tys_p(tail(sig)))) {
-                None
+            || if al_truthy(&(head(rg))) {
+                if al_truthy(&(xav_air_all_val_tys_p(tail(sig)))) {
+                    None
+                } else {
+                    concat(op, " to ", xav_air_ty_name(cn), " ret-guard callee must return val results")
+                }
             } else {
-                concat(op, " to ", xav_air_ty_name(cn), " ret-guard callee must return val results")
-            } } else { (if (al_truthy(&(xav_air_all_val_tys_p(tail(sig)))) &&
-                al_truthy(&(xav_air_all_val_tys_p(frets))) &&
-                (xav_list_len(tail(sig)) <= xav_list_len(frets))) { None } else { (if (tail(sig) == frets) { None } else { concat(op, " to ", xav_air_ty_name(cn), " return types do not match the caller's result types") }) }) })
+                xav_air_tail_rets_err(op, cn, tail(sig), frets)
+            }
         )
     } else if (op == "tailcall.clo") {
         al_or(
             xav_air_opnds_in_err(args, "val", val_ty, op, 0),
-            || if al_truthy(&(xav_air_all_val_tys_p(frets))) {
-                None
-            } else {
-                "tailcall.clo requires an all-val caller return signature"
-            }
+            || (if al_truthy(&(head(rg))) { None } else { xav_air_tail_val_ret_err(op, frets) })
         )
     } else if (al_truthy(&(head(rg))) &&
         (op == "tailcall.rt") &&
         (!(al_truthy(&(xav_air_rt_returns_val_p(cn, al_at(env, 1))))))) {
         concat("tailcall.rt ret-guard target must return tagged val: ", xav_air_ty_name(cn))
+    } else if (al_truthy(&(head(rg))) || (!(op == "tailcall.rt"))) {
+        None
+    } else if (!rt_sig.is_none()) {
+        xav_air_tail_rets_err(op, cn, tail(rt_sig), frets)
+    } else if al_truthy(&(xav_air_rt_tagged_val_name_p(cn))) {
+        xav_air_tail_val_ret_err(concat("tailcall.rt to ", xav_air_ty_name(cn)), frets)
     } else {
         None
     }

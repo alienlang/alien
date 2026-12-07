@@ -1861,17 +1861,40 @@
     ((or (equal cn "rt_call_clo") (equal cn "rt_call_clo_vec")) t)
     (t (and (fx>= (len cn) 5) (equal (sub cn 0 5) "rt_b_")))))
 
+;; Whether a tailcall.rt target outside the module returns tagged values (xa-air-v-rt-tagged-val-name-p): a closure
+;; dispatcher or an rt_b_* builtin other than rt_b_error, which never returns.
+(def- xav-air-rt-tagged-val-name-p ((cn (? str))) -> bool
+  (and (stringp cn) (not (equal cn "rt_b_error"))
+       (or (equal cn "rt_call_clo") (equal cn "rt_call_clo_vec") (and (fx>= (len cn) 5) (equal (sub cn 0 5) "rt_b_")))))
+
+;; Results `crets` of an unguarded tail callee (a direct or module-defined tailcall.rt target) the caller can hand back
+;; unchanged (xa-air-v-check-tailcall-rets): identical types, or no more vals than an all-val caller returns.
+(def- xav-air-tail-rets-err ((op str) cn crets frets) -> (? str)
+  (cond
+    ((and (xav-air-all-val-tys-p crets) (xav-air-all-val-tys-p frets) (fx<= (xav-list-len crets) (xav-list-len frets))) nil)
+    ((equal crets frets) nil)
+    (t (cat op " to " (xav-air-ty-name cn) " return types do not match the caller's result types"))))
+
+;; Error for a closure or tagged-val runtime tail call unless the caller returns one or more vals.
+(def- xav-air-tail-val-ret-err ((head str) frets) -> (? str)
+  (cond
+    ((and (pairp frets) (xav-air-all-val-tys-p frets)) nil)
+    ((null frets) (cat head " requires an all-val caller return signature (the caller returns no values)"))
+    (t (cat head " requires an all-val caller return signature"))))
+
 ;; Tail-call typing (xa-air-v-check-term-struct): a direct tail call names a module function, passes its parameter
-;; types and returns the caller's result types (an all-val callee may return fewer than an all-val caller); a
-;; closure tail call takes val callee/arguments and needs an all-val caller return signature; a `ret-guard` needs a
-;; valid kind, a single-val caller and a val-returning target.
+;; types and returns the caller's result types (an all-val callee may return fewer than an all-val caller), as does an
+;; unguarded tailcall.rt to a module function; a closure tail call takes val callee/arguments and needs a caller that
+;; returns one or more vals, as does a tailcall.rt to a tagged-val runtime target; a `ret-guard` needs a valid kind, a
+;; single-val caller and a val-returning target.
 (def xav-air-tailcall-types-err ((op str) args cls (env vec)) -> (? str)
   (let* ((val-ty (at env 2))
          (frets (at env 4))
          (rg (xav-air-clause-attr cls "ret-guard"))
          (direct-p (or (equal op "tailcall") (equal op "tailcall.u")))
          (sig (xav-air-direct-sig op args (at env 1)))
-         (cn (xav-air-callee-name args)))
+         (cn (xav-air-callee-name args))
+         (rt-sig (if (and (equal op "tailcall.rt") (not (null cn))) (get-or (at env 1) cn nil) nil)))
     (cond
       ((and (car rg) (not (xav-air-ret-guard-kind-p (cdr rg)))) (cat "Invalid ret-guard kind on " op))
       ((and (car rg) (or (at env 5) (not (and (pairp frets) (null (cdr frets)) (equal (car frets) "val")))))
@@ -1880,21 +1903,16 @@
        (cat op " target must be a function of this module (got " (xav-air-ty-name cn) ")"))
       (direct-p
        (or (xav-air-opnds-match-err (cdr args) (car sig) val-ty (cat op " argument") 0 nil)
-           (cond
-             ((car rg)
-              (if (xav-air-all-val-tys-p (cdr sig)) nil (cat op " to " (xav-air-ty-name cn) " ret-guard callee must return val results")))
-             ((and (xav-air-all-val-tys-p (cdr sig)) (xav-air-all-val-tys-p frets)
-                   (fx<= (xav-list-len (cdr sig)) (xav-list-len frets)))
-              nil)
-             ((equal (cdr sig) frets) nil)
-             (t (cat op " to " (xav-air-ty-name cn) " return types do not match the caller's result types")))))
+           (if (car rg)
+             (if (xav-air-all-val-tys-p (cdr sig)) nil (cat op " to " (xav-air-ty-name cn) " ret-guard callee must return val results"))
+             (xav-air-tail-rets-err op cn (cdr sig) frets))))
       ((equal op "tailcall.clo")
-       (or (xav-air-opnds-in-err args "val" val-ty op 0)
-           (if (xav-air-all-val-tys-p frets)
-             nil
-             "tailcall.clo requires an all-val caller return signature")))
+       (or (xav-air-opnds-in-err args "val" val-ty op 0) (if (car rg) nil (xav-air-tail-val-ret-err op frets))))
       ((and (car rg) (equal op "tailcall.rt") (not (xav-air-rt-returns-val-p cn (at env 1))))
        (cat "tailcall.rt ret-guard target must return tagged val: " (xav-air-ty-name cn)))
+      ((or (car rg) (not (equal op "tailcall.rt"))) nil)
+      ((not (null rt-sig)) (xav-air-tail-rets-err op cn (cdr rt-sig) frets))
+      ((xav-air-rt-tagged-val-name-p cn) (xav-air-tail-val-ret-err (cat "tailcall.rt to " (xav-air-ty-name cn)) frets))
       (t nil))))
 
 ;; Check a terminator (xa-air-v-check-term-struct): a known terminator op of the right arity, a b1 br condition, a val

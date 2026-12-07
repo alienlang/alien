@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
 
 /// Negative suite group 20, suite entries 284-302 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
@@ -10897,6 +10897,291 @@ fn xav_air_neg_group_44() -> Vec<Val> {
     ]
 }
 
+/// Negative suite group 45 (tail-call result typing: a raw `f64` or empty return cannot take the result of a
+/// ret-guarded or tagged-val tail call, and direct and module-defined tailcall.rt callees must return the caller's types).
+// local
+fn xav_air_neg_group_45() -> Vec<Val> {
+    vec![
+        cons(
+            "air-neg-tcclo-guard-raw-f64-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![
+                            sym("tailcall.clo"),
+                            sym("c"),
+                            sym("x"),
+                            vec![sym("attr"), sym("ret-guard"), "f64"],
+                            vec![sym("attr"), sym("pure"), true]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tcclo-raw-f64-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall.clo"), sym("c"), sym("x"), vec![sym("attr"), sym("pure"), true]]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tcrt-funcall-raw-f64-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_b_funcall")], sym("c"), sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tcrt-apply-guard-raw-f64-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![
+                            sym("tailcall.rt"),
+                            vec![sym("sym"), sym("rt_b_apply")],
+                            sym("c"),
+                            sym("x"),
+                            vec![sym("attr"), sym("ret-guard"), "f64"]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tc-val-callee-raw-f64-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("g"),
+                    vec![vec![sym("y"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![sym("block"), sym("entry"), vec![vec![sym("y"), sym("val")]], vec![sym("ret"), sym("y")]]
+                ],
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall"), vec![sym("sym"), sym("g")], sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tc-raw-f64-callee-val-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("g"),
+                    vec![vec![sym("y"), sym("f64")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![sym("block"), sym("entry"), vec![vec![sym("y"), sym("f64")]], vec![sym("ret"), sym("y")]]
+                ],
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("x"), sym("f64")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("x"), sym("f64")]],
+                        vec![sym("tailcall"), vec![sym("sym"), sym("g")], sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tcrt-module-raw-f64-callee-val-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("rt_raw_f64"),
+                    vec![vec![sym("y"), sym("f64")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![sym("block"), sym("entry"), vec![vec![sym("y"), sym("f64")]], vec![sym("ret"), sym("y")]]
+                ],
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("x"), sym("f64")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("x"), sym("f64")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_raw_f64")], sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tcrt-module-raw-i64-callee-f64-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("rt_raw_i64"),
+                    vec![vec![sym("y"), sym("i64")]],
+                    sym("->"),
+                    vec![sym("i64")],
+                    vec![sym("block"), sym("entry"), vec![vec![sym("y"), sym("i64")]], vec![sym("ret"), sym("y")]]
+                ],
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("x"), sym("i64")]],
+                    sym("->"),
+                    vec![sym("f64")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("x"), sym("i64")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_raw_i64")], sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tcrt-module-val2-callee-val-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("rt_val2"),
+                    vec![vec![sym("y"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val"), sym("val")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("y"), sym("val")]],
+                        vec![sym("ret"), sym("y"), sym("y")]
+                    ]
+                ],
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_val2")], sym("x")]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tcclo-void-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    None,
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall.clo"), sym("c"), sym("x"), vec![sym("attr"), sym("pure"), true]]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-neg-tcrt-funcall-void-ret",
+            vec![
+                sym("air-module"),
+                sym("m"),
+                vec![
+                    sym("func"),
+                    sym("f"),
+                    vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                    sym("->"),
+                    None,
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("c"), sym("val")], vec![sym("x"), sym("val")]],
+                        vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_b_funcall")], sym("c"), sym("x")]
+                    ]
+                ]
+            ]
+        )
+    ]
+}
+
 /// Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 pub fn xav_air_negative_tests() -> Val {
     xav_amir_cat_segs(
@@ -10953,7 +11238,8 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_negative_tests_r73_low1_low2(),
             xav_air_negative_tests_r75_low2(),
             xav_air_neg_group_43(),
-            xav_air_neg_group_44()
+            xav_air_neg_group_44(),
+            xav_air_neg_group_45()
         ],
         None
     )
