@@ -282,6 +282,8 @@ func xrtFmtCheckBenchFiles() []string {
 		"bench/quantum/run.aln",
 		"bench/netflow/alien_arm.aln",
 		"bench/netflow/run.aln",
+		"bench/queue_rely/alien_arm.aln",
+		"bench/queue_rely/run.aln",
 		"bench/textidx/alien_arm.aln",
 		"bench/textidx/run.aln",
 	}
@@ -811,6 +813,8 @@ func xrtFmtCheckTestFilesC() []any {
 		"tests/nurbs_review_test.aln",
 		"tests/netflow_test.aln",
 		"tests/netflow_edge_test.aln",
+		"tests/queue_rely_test.aln",
+		"tests/queue_rely_edge_test.aln",
 		"tests/textidx_test.aln",
 		"tests/textidx_edge_test.aln",
 	}
@@ -1018,6 +1022,7 @@ func xrtWave1LibJobsB() []XrtLibJobSpec {
 		pkgJob("lib-stoch-test", []any{"stoch"}),
 		pkgJob("lib-quantum-test", []any{"quantum"}),
 		pkgJob("lib-netflow-test", []any{"netflow"}),
+		pkgJob("lib-queue-rely-test", []any{"queue_rely"}),
 		pkgJob("lib-textidx-test", []any{"textidx"}),
 	}
 }

@@ -284,6 +284,8 @@ function xa_run_tests_lib__xrtFmtCheckBenchFiles() {
     "bench/quantum/run.aln",
     "bench/netflow/alien_arm.aln",
     "bench/netflow/run.aln",
+    "bench/queue_rely/alien_arm.aln",
+    "bench/queue_rely/run.aln",
     "bench/textidx/alien_arm.aln",
     "bench/textidx/run.aln"
   ];
@@ -811,6 +813,8 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesC() {
     "tests/nurbs_review_test.aln",
     "tests/netflow_test.aln",
     "tests/netflow_edge_test.aln",
+    "tests/queue_rely_test.aln",
+    "tests/queue_rely_edge_test.aln",
     "tests/textidx_test.aln",
     "tests/textidx_edge_test.aln"
   ];
@@ -1025,6 +1029,7 @@ function xa_run_tests_lib__xrtWave1LibJobsB() {
     xa_run_tests_lib__pkgJob("lib-stoch-test", ["stoch"]),
     xa_run_tests_lib__pkgJob("lib-quantum-test", ["quantum"]),
     xa_run_tests_lib__pkgJob("lib-netflow-test", ["netflow"]),
+    xa_run_tests_lib__pkgJob("lib-queue-rely-test", ["queue_rely"]),
     xa_run_tests_lib__pkgJob("lib-textidx-test", ["textidx"])
   ];
 }
