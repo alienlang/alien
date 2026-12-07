@@ -103,16 +103,16 @@
       (cons (cat verb " " res " (struct Wrap (r (Result i64 Verb))) (def mk0 () -> (Result i64 sym) (Err 'nope))"
                  " (def use-wrap ((w Wrap)) -> i64 (ensures (or (= result 1) (= result 2)))"
                  " (match (Wrap-r w) ((Ok _) 1) ((Err v) (case v ((get) 1) ((post) 2) (else 99)))))"
-                 " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (use-wrap (make-Wrap (vec-ref (vec (mk0) 0) 0))))")
+                 " (def (go !e) ((f (fn () i64 !e))) -> i64 !e (let ((k 0)) (use-wrap (make-Wrap (vec-ref (vec (mk0) 0) k)))))")
             "calls or references 'use-wrap'")
       (cons (cat verb " " res " (data Outer (OWrap (r (Result i64 Verb)))) (def mk0 () -> (Result i64 sym) (Err 'nope))"
                  " (def use-outer ((o Outer)) -> i64 (ensures (or (= result 1) (= result 2)))"
                  " (match o ((OWrap (Ok _)) 1) ((OWrap (Err v)) (case v ((get) 1) ((post) 2) (else 99)))))"
-                 " (def (entry !e) () -> i64 !e (use-outer (OWrap (vec-ref (vec (mk0) 0) 0))))")
+                 " (def (entry !e) () -> i64 !e (let ((k 0)) (use-outer (OWrap (vec-ref (vec (mk0) 0) k)))))")
             "calls or references 'use-outer'")
       (cons (cat port " " ep " (def mk-ok () -> Ep (Ok 80))"
-                 " (def (entry !e) () -> i64 !e (let* ((x (vec-ref (vec (mk-ok) 0) 0))"
-                 " (y (vec-ref (vec (vec-set x 1 (- 0 5)) 0) 0))) (vec-len y)))")
+                 " (def (entry !e) () -> i64 !e (let* ((k 0) (x (vec-ref (vec (mk-ok) 0) k))"
+                 " (y (vec-ref (vec (vec-set x 1 (- 0 5)) 0) k))) (vec-len y)))")
             "uses 'vec-set'")
       (cons (cat port " " ep " (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Ok p) p) ((No) 1)))"
                  " (def bad ((xs (vec Ep))) -> i64 (requires (> (vec-len xs) 0)) (ensures (>= result 1)) (pl (vec-ref xs 0)))")

@@ -17,7 +17,7 @@
   ;; Erases a value's static type without touching its representation, so classified raw JSON values and BigInts
   ;; never meet a narrowing parameter guard.
   (def- (cast a b) ((x a)) -> b
-    (vec-ref (vec 0 x) 1))
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; True when every byte of s in [i, n) is an ASCII digit.
   (def- all-digits? ((s str) (i i64) (n i64)) -> bool
