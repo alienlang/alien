@@ -142,14 +142,19 @@
                     (f64- (f64* 0.5 (sq q)) (f64* 0.16666666666666666 (f64* (sq n) (f64/ d3 d1)))))))
         (f64- x (f64/ top bot)))))
 
-  ;; Once the bracket is two adjacent doubles, accepts the endpoint nearer the target time when the
-  ;; neighbour's residual has the opposite sign. Near x = +-1 one ulp of x moves T by more than 2e-13 T.
+  ;; Once the bracket is two adjacent doubles, accepts the endpoint nearer the target time when the neighbour's
+  ;; residual is finite with the opposite sign and the accepted time is within 1e-6 of the target. Near x = +-1 one
+  ;; ulp of x moves T by more than 2e-13 T; a coarser residual means the flight time is not representable. The
+  ;; neighbours x = -1 (T is NaN) and x = +1 on a revolution curve (T is +Inf) never bracket a root.
   (def- adjacent-root ((x f64) (delta f64) (other f64) (target f64) (ll f64) (d f64) (m f64)) -> f64
-    (let ((rest (f64- (tof other ll d m) target)))
+    (let* ((rest (f64- (tof other ll d m) target)) (near (and (fin rest) (f64< (ab rest) (ab delta)))))
       (cond
         ((f64< (ab delta) (f64* 2.0e-13 target)) x)
-        ((not (or (and (f64< delta 0.0) (not (f64< rest 0.0))) (and (f64> delta 0.0) (not (f64> rest 0.0))))) -2.0)
-        ((and (fin rest) (f64< (ab rest) (ab delta)) (f64> other -1.0)) other)
+        ((not (and (fin rest) (f64> other -1.0)
+                   (or (and (f64< delta 0.0) (not (f64< rest 0.0))) (and (f64> delta 0.0) (not (f64> rest 0.0))))
+                   (f64< (if near (ab rest) (ab delta)) (f64* 1.0e-6 target))))
+         -2.0)
+        (near other)
         (t x))))
 
   ;; Keeps every Householder iterate on the selected monotone branch; bisects on overshoot.
