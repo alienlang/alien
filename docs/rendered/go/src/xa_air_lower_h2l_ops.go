@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 107 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5093,6 +5093,86 @@ func xaAirH2lVsAction(dsts any, vs any) any {
 		}
 	} else {
 		return nil
+	}
+}
+
+// True when operand list `args` references SSA variable `vn`.
+// local
+func xaAirH2lArgsHasVarP(args any, vn any) any {
+	if (args == nil) {
+		return nil
+	} else if (alEq(xaAirVOpTag(alHead(args)), alSym("var")) && alEqual(xaAirVOpArg1(alHead(args)), vn)) {
+		return true
+	} else {
+		return xaAirH2lArgsHasVarP(alTail(args), vn)
+	}
+}
+
+// True when `insts[j..lim)` reaches an `h.fx.*` instruction consuming `dst` after only pure non-trapping `h.const`/`copy` ops.
+// local
+func xaAirH2lFxNextP(insts any, j any, lim any, dst any) any {
+	if (j >= lim) {
+		return nil
+	} else {
+		ni := alVecRef(insts, j)
+		nop := alStr(xaAirInstOp(ni))
+		if (alEqual(nop, "h.const") || alEqual(nop, "h.copy") || alEqual(nop, "l.copy")) {
+			return xaAirH2lFxNextP(insts, alWrap((j + 1)), lim, dst)
+		} else if (alTruthy(stringEqAt(nop, 0, "h.fx.")) &&
+			((!(xaAirH2lFxBinLOp(nop) == nil)) ||
+				(!(xaAirH2lFxCmpLOp(nop) == nil)) ||
+				alEqual(nop, "h.fx.mul") ||
+				alEqual(nop, "h.fx.shl") ||
+				alEqual(nop, "h.fx.shr") ||
+				alEqual(nop, "h.fx.div") ||
+				alEqual(nop, "h.fx.mod")) &&
+			alTruthy(xaAirH2lArgsHasVarP(xaAirInstArgs(ni), dst))) {
+			return true
+		} else {
+			return nil
+		}
+	}
+}
+
+// Tag an `rt_b_i64_vec_ref` call with transient `fxuse` when its result is immediately consumed by `h.fx.*`
+// (after only pure constants/copies) and the receiver may be an `i64-vec`, so out-of-range lanes trap `int` directly.
+func xaAirH2lMaybeFxuseInst(ins any, insts any, i any, n any, valtbl any, blocks any, st any) any {
+	op := alStr(xaAirInstOp(ins))
+	dsts := xaAirInstDsts(ins)
+	args := xaAirInstArgs(ins)
+	if (alEqual(op, "call.rt") &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil) &&
+		(!(nth(0, alHead(dsts)) == nil)) &&
+		(xaListLen(args) == 3) &&
+		alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym")) &&
+		alEqual(alStr(xaAirVOpArg1(nth(0, args))), "rt_b_i64_vec_ref") &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+		alTruthy(xaAirH2lOpMayBeKindP(
+			xaAirH2lSubstOp(nth(1, args), xaAirH2lStSubst(st)),
+			xaAirH2lStKmap(st),
+			valtbl,
+			blocks,
+			"i64-vec",
+		)) &&
+		alTruthy(xaAirH2lFxNextP(
+			insts,
+			alWrap((i + 1)),
+			func() any { if (alWrap((i + 6)) < n) { return alWrap((i + 6)) }; return n }(),
+			nth(0, alHead(dsts)),
+		))) {
+		return xaAirMkInst(
+			dsts,
+			xaAirInstOp(ins),
+			args,
+			xaAirInstFacts(ins),
+			xaAirInstSrc(ins),
+			alCons([]any{"fxuse", true}, xaAirInstAttrs(ins)),
+		)
+	} else {
+		return ins
 	}
 }
 

@@ -1724,11 +1724,16 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
     }
     case 118n:
     {
-      if ((al_equal(nm, "rt_b_vec_ref") || al_equal(nm, "rt_b_vec_make"))) {
+      if ((al_equal(nm, "rt_b_vec_ref") ||
+        al_equal(nm, "rt_b_vec_make") ||
+        al_equal(nm, "rt_b_vecx_append") ||
+        al_equal(nm, "rt_b_vecx_push") ||
+        al_equal(nm, "rt_b_vecx_take") ||
+        al_equal(nm, "rt_b_vecx_drop"))) {
         return 2n;
-      } else if (al_equal(nm, "rt_b_vec_set")) {
+      } else if ((al_equal(nm, "rt_b_vec_set") || al_equal(nm, "rt_b_vecx_sub"))) {
         return 3n;
-      } else if ((al_equal(nm, "rt_b_vecp") || al_equal(nm, "rt_b_vec_len"))) {
+      } else if ((al_equal(nm, "rt_b_vecp") || al_equal(nm, "rt_b_vec_len") || al_equal(nm, "rt_b_vecx_tail"))) {
         return 1n;
       } else {
         return -1n;

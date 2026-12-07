@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -17,6 +17,7 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Seed the kind map from function and block parameter facts, in lowering order.
@@ -1994,82 +1995,6 @@ pub fn xa_air_h2l_fp_mat_one(p: Val, c: Val, st: Val) -> Val {
     )
 }
 
-/// True when operand list `args` references SSA variable `vn`.
-// local
-fn xa_air_h2l_args_has_var_p(args: Val, vn: Val) -> Val {
-    if args.is_none() {
-        None
-    } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) && (xa_air_v_op_arg1(head(args)) == vn)) {
-        true
-    } else {
-        xa_air_h2l_args_has_var_p(tail(args), vn)
-    }
-}
-
-/// True when `insts[j..lim)` reaches an `h.fx.*` instruction consuming `dst` after only pure non-trapping `h.const`/`copy` ops.
-// local
-fn xa_air_h2l_fx_next_p(insts: Val, j: Val, lim: Val, dst: Val) -> Val {
-    if (j >= lim) {
-        None
-    } else {
-        let ni = al_vec_ref(insts, j);
-        let nop = xa_air_inst_op(ni).to_string();
-        if ((nop == "h.const") || (nop == "h.copy") || (nop == "l.copy")) {
-            xa_air_h2l_fx_next_p(insts, al_wrap((j + 1)), lim, dst)
-        } else if (al_truthy(&(string_eq_at(nop, 0, "h.fx."))) &&
-            ((!xa_air_h2l_fx_bin_l_op(nop).is_none()) ||
-                (!xa_air_h2l_fx_cmp_l_op(nop).is_none()) ||
-                (nop == "h.fx.mul") ||
-                (nop == "h.fx.shl") ||
-                (nop == "h.fx.shr") ||
-                (nop == "h.fx.div") ||
-                (nop == "h.fx.mod")) &&
-            al_truthy(&(xa_air_h2l_args_has_var_p(xa_air_inst_args(ni), dst)))) {
-            true
-        } else {
-            None
-        }
-    }
-}
-
-/// Tag an `rt_b_i64_vec_ref` call with transient `fxuse` when its result is immediately consumed by `h.fx.*`
-/// (after only pure constants/copies) and the receiver may be an `i64-vec`, so out-of-range lanes trap `int` directly.
-// local
-fn xa_air_h2l_maybe_fxuse_inst(ins: Val, insts: Val, i: Val, n: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
-    let op = xa_air_inst_op(ins).to_string();
-    let dsts = xa_air_inst_dsts(ins);
-    let args = xa_air_inst_args(ins);
-    if ((op == "call.rt") &&
-        pairp(dsts) &&
-        tail(dsts).is_none() &&
-        (!(nth(0, head(dsts))).is_none()) &&
-        (xa_list_len(args) == 3) &&
-        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) &&
-        ((xa_air_v_op_arg1(nth(0, args))).to_string() == "rt_b_i64_vec_ref") &&
-        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
-        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
-        (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
-        al_truthy(&(xa_air_h2l_op_may_be_kind_p(
-            xa_air_h2l_subst_op(nth(1, args), xa_air_h2l_st_subst(st)),
-            xa_air_h2l_st_kmap(st),
-            valtbl,
-            blocks,
-            "i64-vec"
-        ))) &&
-        al_truthy(&(xa_air_h2l_fx_next_p(insts, al_wrap((i + 1)), (if (al_wrap((i + 6)) < n) { al_wrap((i + 6)) } else { n }), nth(0, head(dsts)))))) {
-        xa_air_mk_inst(
-            dsts,
-            xa_air_inst_op(ins),
-            args,
-            xa_air_inst_facts(ins),
-            xa_air_inst_src(ins),
-            cons(vec!["fxuse", true], xa_air_inst_attrs(ins))
-        )
-    } else {
-        ins
-    }
-}
-
 /// Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
 pub fn xa_air_h2l_insts_loop(insts: Val, i: Val, n: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
     if (i >= n) {
@@ -3110,14 +3035,15 @@ pub fn xa_air_h2l_bce_minlen(r: Val, ml: Val) -> Val {
     }
 }
 
-/// Record `i < len r`.
+/// Record `i < len r` and propagate through dominating H2L-local ` lin:` length relations.
 pub fn xa_air_h2l_bce_add_ub(i: Val, r: Val, ml: Val) -> Val {
     let cur = xa_sb_get_val(concat("B|", i), ml);
-    if al_truthy(&(xa_air_h2l_bce_mem_p(r, cur))) {
+    let ml1 = if al_truthy(&(xa_air_h2l_bce_mem_p(r, cur))) {
         ml
     } else {
         xa_sb_put(concat("B|", i), cons(r, cur), ml)
-    }
+    };
+    xa_air_lin_ub_closure(i, r, ml1)
 }
 
 /// Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
@@ -3224,9 +3150,8 @@ pub fn xa_air_h2l_bce_idx_len(i: Val, rel: Val, truth: Val, r: Val, ml: Val) -> 
     }
 }
 
-/// Relational facts of branch condition `c-op` taking value `truth`: an equality of two length reads merges their
-/// classes, a length read against an index bounds the index, and a constant against an index bounds it from either side.
-/// `lenof` maps each length-read result to `(root . kind)`.
+/// Relational facts of branch condition `c-op` taking value `truth`: compound exact linear relations, equality of
+/// two length reads, length read against index, and constant against index. `lenof` maps length reads to `(root . kind)`.
 pub fn xa_air_h2l_bce_cond_fact(c_op: Val, truth: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val, ml: Val) -> Val {
     let ins = if al_eq(xa_air_v_op_tag(c_op), sym("var")) {
         xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(c_op), valtbl, blocks)
@@ -3236,18 +3161,19 @@ pub fn xa_air_h2l_bce_cond_fact(c_op: Val, truth: Val, subst: Val, valtbl: Val, 
     if ins.is_none() {
         ml
     } else {
-        let rel = xa_air_h2l_vs_rel(xa_air_inst_op(ins).to_string());
+        let op = xa_air_inst_op(ins).to_string();
+        let rel = xa_air_h2l_vs_rel(op);
         let args = xa_air_inst_args(ins);
         if (rel.is_none() || (!(xa_list_len(args) == 2))) {
             ml
         } else {
-            xa_air_h2l_bce_cmp_fact(rel, truth, nth(0, args), nth(1, args), subst, valtbl, blocks, lenof, ml)
+            xa_air_h2l_bce_cmp_fact(op, rel, truth, nth(0, args), nth(1, args), subst, valtbl, blocks, lenof, ml)
         }
     }
 }
 
 /// Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`.
-pub fn xa_air_h2l_bce_cmp_fact(rel: Val, truth: Val, a: Val, b: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val, ml: Val) -> Val {
+pub fn xa_air_h2l_bce_cmp_fact(op: Val, rel: Val, truth: Val, a: Val, b: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val, ml: Val) -> Val {
     let la = if al_eq(xa_air_v_op_tag(a), sym("var")) {
         xa_sb_get_val(xa_air_v_op_arg1(a), lenof)
     } else {
@@ -3260,30 +3186,32 @@ pub fn xa_air_h2l_bce_cmp_fact(rel: Val, truth: Val, a: Val, b: Val, subst: Val,
     };
     let ka = (if la.is_none() { xa_air_h2l_bce_const(a, valtbl, blocks) } else { None });
     let kb = (if lb.is_none() { xa_air_h2l_bce_const(b, valtbl, blocks) } else { None });
+    let lp = xa_air_lin_cmp_pair(op, a, b, la, lb, ka, kb, subst, valtbl, blocks, lenof);
+    let ml1 = (if lp.is_none() { ml } else { xa_air_lin_cmp_fact(op, rel, truth, head(lp), tail(lp), ml) });
     if ((!la.is_none()) && (!lb.is_none())) {
         if (al_truthy(&(truth)) && al_eq(rel, sym("eq"))) {
-            xa_air_h2l_bce_eqlen(head(la), head(lb), ml)
+            xa_air_h2l_bce_eqlen(head(la), head(lb), ml1)
         } else {
-            ml
+            ml1
         }
     } else if (!la.is_none()) {
         if kb.is_none() {
-            xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(b, subst), xa_air_h2l_vs_flip(rel), truth, head(la), ml)
+            xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(b, subst), xa_air_h2l_vs_flip(rel), truth, head(la), ml1)
         } else {
-            ml
+            ml1
         }
     } else if (!lb.is_none()) {
         if ka.is_none() {
-            xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(a, subst), rel, truth, head(lb), ml)
+            xa_air_h2l_bce_idx_len(xa_air_h2l_vs_root(a, subst), rel, truth, head(lb), ml1)
         } else {
-            ml
+            ml1
         }
     } else if (ka.is_none() && (!kb.is_none())) {
-        xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(a, subst), rel, truth, kb, ml)
+        xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(a, subst), rel, truth, kb, ml1)
     } else if (kb.is_none() && (!ka.is_none())) {
-        xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(b, subst), xa_air_h2l_vs_flip(rel), truth, ka, ml)
+        xa_air_h2l_bce_idx_const(xa_air_h2l_vs_root(b, subst), xa_air_h2l_vs_flip(rel), truth, ka, ml1)
     } else {
-        ml
+        ml1
     }
 }
 
@@ -3349,17 +3277,32 @@ pub fn xa_air_h2l_bce_var_read_ops(v_op: Val, i_op: Val, subst: Val, valtbl: Val
 }
 
 /// True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
-/// class or below a constant that the class's proven minimum length reaches.
+/// class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
 pub fn xa_air_h2l_bce_inb_p(r: Val, i: Val, ml: Val) -> Val {
     if (!(xa_sb_get_val(concat("Z|", i), ml)).is_none()) {
-        al_or(
-            xa_air_h2l_bce_any_mem_p(xa_sb_get_val(concat("B|", i), ml), xa_air_h2l_bce_class(r, ml)),
-            || {
-                let k = xa_sb_get_val(concat("K|", i), ml);
-                let m = xa_air_h2l_bce_minlen(r, ml);
-                (numberp(k) && (numberp(m) && (k <= m)))
-            }
-        )
+        {
+            let bi = xa_sb_get_val(concat("B|", i), ml);
+            let cls = xa_air_h2l_bce_class(r, ml);
+            al_or(
+                xa_air_h2l_bce_any_mem_p(bi, cls),
+                || al_or(
+                    if pairp(bi) {
+                        if (!(xa_sb_get_val(concat(" lin?|", r), ml)).is_none()) {
+                            xa_air_lin_bfs(bi, None, cls, ml, HashMap::new(), 32)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    },
+                    || {
+                        let k = xa_sb_get_val(concat("K|", i), ml);
+                        let m = xa_air_h2l_bce_minlen(r, ml);
+                        (numberp(k) && (numberp(m) && (k <= m)))
+                    }
+                )
+            )
+        }
     } else {
         None
     }
@@ -3377,11 +3320,8 @@ pub fn xa_air_h2l_bce_inst(op: Val, ins: Val, subst: Val, valtbl: Val, blocks: V
     }
 }
 
-/// Loop-header induction for block `b`: a `val` parameter is non-negative when every incoming argument is. An argument
-/// on an edge from an already walked predecessor must be proven by that block's end facts; one on a back edge (from a
-/// block not walked yet) is assumed when it is the parameter itself, a non-negative constant or a sum, and becomes an
-/// obligation `(pred param arg)` that `xa-air-h2l-bce-obl-fail` checks against the finished walk. `deny` lists
-/// parameters whose obligations failed in an earlier round (`t` denies all). Returns `(ml . obl)`.
+/// Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
+/// relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
 pub fn xa_air_h2l_bce_induct(b: Val, blocks: Val, preds_m: Val, subst: Val, valtbl: Val, ends: Val, deny: Val, ml: Val, obl: Val) -> Val {
     let blk = al_vec_ref(blocks, b);
     let ps = xa_air_blk_params(blk);
@@ -3400,14 +3340,20 @@ pub fn xa_air_h2l_bce_induct_params(ps: Val, j: Val, bname: Val, preds: Val, blo
     } else {
         let p = head(ps);
         let pn = xa_air_v_param_name(p);
-        let r = if (pn.is_none() ||
-                (!(xa_air_v_param_type(p).to_string() == "val")) ||
-                al_truthy(&(xa_sb_has_p(pn, deny)))) {
+        let vp = ((!pn.is_none()) && (xa_air_v_param_type(p).to_string() == "val"));
+        let r = if ((!al_truthy(&(vp))) || al_truthy(&(xa_sb_has_p(pn, deny)))) {
             cons(None, None)
         } else {
             xa_air_h2l_bce_induct_edges(preds, j, pn, bname, blocks, subst, valtbl, ends, None)
         };
-        xa_air_h2l_bce_induct_params(tail(ps), al_wrap((j + 1)), bname, preds, blocks, subst, valtbl, ends, deny, (if al_truthy(&(head(r))) { xa_air_h2l_bce_add_ge0(pn, ml) } else { ml }), (if al_truthy(&(head(r))) { xa_append_fast(tail(r), obl) } else { obl }))
+        let ml1 = (if al_truthy(&(head(r))) { xa_air_h2l_bce_add_ge0(pn, ml) } else { ml });
+        let obl1 = (if al_truthy(&(head(r))) { xa_append_fast(tail(r), obl) } else { obl });
+        let lr = if ((!al_truthy(&(vp))) || al_truthy(&(xa_sb_has_p(concat("L|", pn), deny)))) {
+            cons(ml1, obl1)
+        } else {
+            xa_air_lin_induct_param(preds, j, pn, bname, blocks, subst, ends, ml1, obl1)
+        };
+        xa_air_h2l_bce_induct_params(tail(ps), al_wrap((j + 1)), bname, preds, blocks, subst, valtbl, ends, deny, head(lr), tail(lr))
     }
 }
 
@@ -3485,20 +3431,451 @@ pub fn xa_air_h2l_bce_back_arg_p(a: Val, pn: Val, subst: Val, valtbl: Val, block
     }
 }
 
-/// Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge: the
-/// argument must be proven non-negative by the end facts of its predecessor block.
+/// Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge:
+/// `ge0` obligations require non-negativity, `'lin` obligations require the exact unchanged dominating SSA value.
 pub fn xa_air_h2l_bce_obl_fail(obl: Val, subst: Val, valtbl: Val, blocks: Val, ends: Val, acc: Val) -> Val {
     if obl.is_none() {
         acc
     } else {
         let o = head(obl);
-        let pend = xa_sb_get_val(nth(0, o), ends);
+        let is_lin = al_eq(head(o), sym("lin"));
+        let pend = xa_sb_get_val(nth((if al_truthy(&(is_lin)) { 1 } else { 0 }), o), ends);
         let ok = if (!pend.is_none()) {
-            xa_air_h2l_bce_ge0_p(nth(2, o), subst, valtbl, blocks, nth(1, pend))
+            if al_truthy(&(is_lin)) {
+                (
+                    ((nth(5, o) == nth(2, o)) || (nth(5, o) == nth(4, o))) &&
+                    (!(xa_sb_get_val(concat(" lin?|", nth(3, o)), nth(1, pend))).is_none())
+                )
+            } else {
+                xa_air_h2l_bce_ge0_p(nth(2, o), subst, valtbl, blocks, nth(1, pend))
+            }
         } else {
             None
         };
-        xa_air_h2l_bce_obl_fail(tail(obl), subst, valtbl, blocks, ends, (if al_truthy(&(ok)) { acc } else { xa_sb_put(nth(1, o), true, acc) }))
+        xa_air_h2l_bce_obl_fail(tail(obl), subst, valtbl, blocks, ends, if al_truthy(&(ok)) {
+            acc
+        } else {
+            xa_sb_put((if al_truthy(&(is_lin)) { concat("L|", nth(2, o)) } else { nth(1, o) }), true, acc)
+        })
+    }
+}
+
+/// True when `n` is an exact integer within the H2L linear arithmetic budget.
+// local
+fn xa_air_lin_ok_p(n: Val) -> Val {
+    (numberp(n) && ((!f64p(n)) && ((n >= -268435454) && (n <= 268435454))))
+}
+
+/// Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms.
+// local
+fn xa_air_lin_add_term(root: Val, sc: Val, ts: Val, acc: Val) -> Val {
+    if (sc == 0) {
+        xa_rev_prepend(acc, ts)
+    } else if ts.is_none() {
+        if (xa_list_len(acc) >= 16) {
+            sym("bad")
+        } else {
+            cons(cons(root, sc), reverse(acc))
+        }
+    } else if (head(head(ts)) == root) {
+        let nc = (tail(head(ts)) + sc);
+        if (!al_truthy(&(xa_air_lin_ok_p(nc)))) {
+            sym("bad")
+        } else if (nc == 0) {
+            xa_rev_prepend(acc, tail(ts))
+        } else {
+            xa_rev_prepend(acc, cons(cons(root, nc), tail(ts)))
+        }
+    } else {
+        xa_air_lin_add_term(root, sc, tail(ts), cons(head(ts), acc))
+    }
+}
+
+/// Exact promoting binary arithmetic `(kind a0 a1)` of `ins` (`h.add`/`h.sub`/`h.mul` or `rt_b_add`/`sub`/`mul`), else nil.
+// local
+fn xa_air_lin_arith_op(ins: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let args = xa_air_inst_args(ins);
+    let n = xa_list_len(args);
+    if ((n == 2) && ((op == "h.add") || (op == "h.sub") || (op == "h.mul"))) {
+        vec![
+            (if (op == "h.add") { sym("add") } else { (if (op == "h.sub") { sym("sub") } else { sym("mul") }) }),
+            nth(0, args),
+            nth(1, args)
+        ]
+    } else if ((n == 3) && (op == "call.rt") && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+        let cn = xa_air_v_op_arg1(head(args)).to_string();
+        if (cn == "rt_b_add") {
+            vec![sym("add"), nth(1, args), nth(2, args)]
+        } else if (cn == "rt_b_sub") {
+            vec![sym("sub"), nth(1, args), nth(2, args)]
+        } else if (cn == "rt_b_mul") {
+            vec![sym("mul"), nth(1, args), nth(2, args)]
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tail-recursively resolve worklist `stk` of `(scale operand depth)` into `(c0 . terms)` over exact promoting arithmetic.
+// local
+fn xa_air_lin_eval_stk(stk: Val, c0: Val, ts: Val, steps: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val) -> Val {
+    if stk.is_none() {
+        cons(c0, ts)
+    } else {
+        let it = head(stk);
+        let rem = tail(stk);
+        let sc = nth(0, it);
+        let op = nth(1, it);
+        let dp = nth(2, it);
+        if ((dp > 8) || (steps >= 32)) {
+            None
+        } else {
+            let k = xa_air_h2l_bce_const(op, valtbl, blocks);
+            if (!k.is_none()) {
+                let nc = (c0 + (sc * k));
+                if (al_truthy(&(xa_air_lin_ok_p(k))) && al_truthy(&(xa_air_lin_ok_p(nc)))) {
+                    xa_air_lin_eval_stk(rem, nc, ts, al_wrap((steps + 1)), subst, valtbl, blocks, lenof)
+                } else {
+                    None
+                }
+            } else if (!(al_eq(xa_air_v_op_tag(op), sym("var")))) {
+                None
+            } else {
+                let vn = xa_air_v_op_arg1(op);
+                let lo0 = xa_sb_get_val(vn, lenof);
+                let rv = (if lo0.is_none() { xa_air_h2l_resolve_var(vn, subst, 0) } else { vn });
+                let lo = (if lo0.is_none() { xa_sb_get_val(rv, lenof) } else { lo0 });
+                if (!lo.is_none()) {
+                    let nt = xa_air_lin_add_term(head(lo), sc, ts, None);
+                    if al_eq(nt, sym("bad")) {
+                        None
+                    } else {
+                        xa_air_lin_eval_stk(rem, c0, nt, al_wrap((steps + 1)), subst, valtbl, blocks, lenof)
+                    }
+                } else {
+                    let ins = xa_air_h2l_vs_def_inst(rv, valtbl, blocks);
+                    let ao = (if ins.is_none() { None } else { xa_air_lin_arith_op(ins) });
+                    let dp1 = al_wrap((dp + 1));
+                    if ao.is_none() {
+                        None
+                    } else if al_eq(head(ao), sym("add")) {
+                        xa_air_lin_eval_stk(cons(vec![sc, nth(1, ao), dp1], cons(vec![sc, nth(2, ao), dp1], rem)), c0, ts, al_wrap((steps + 1)), subst, valtbl, blocks, lenof)
+                    } else if al_eq(head(ao), sym("sub")) {
+                        let nsc = (0 - sc);
+                        if al_truthy(&(xa_air_lin_ok_p(nsc))) {
+                            xa_air_lin_eval_stk(cons(vec![sc, nth(1, ao), dp1], cons(vec![nsc, nth(2, ao), dp1], rem)), c0, ts, al_wrap((steps + 1)), subst, valtbl, blocks, lenof)
+                        } else {
+                            None
+                        }
+                    } else {
+                        let k0 = xa_air_h2l_bce_const(nth(1, ao), valtbl, blocks);
+                        let mc = (if k0.is_none() { xa_air_h2l_bce_const(nth(2, ao), valtbl, blocks) } else { k0 });
+                        let arg = (if k0.is_none() { nth(1, ao) } else { nth(2, ao) });
+                        let nsc = (if ((!mc.is_none()) && al_truthy(&(xa_air_lin_ok_p(mc)))) { (sc * mc) } else { None });
+                        if ((!nsc.is_none()) && al_truthy(&(xa_air_lin_ok_p(nsc)))) {
+                            xa_air_lin_eval_stk(cons(vec![nsc, arg, dp1], rem), c0, ts, al_wrap((steps + 1)), subst, valtbl, blocks, lenof)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms.
+// local
+fn xa_air_lin_sub_ts(bts: Val, ts: Val) -> Val {
+    if (bts.is_none() || al_eq(ts, sym("bad"))) {
+        ts
+    } else {
+        let nc = (0 - tail(head(bts)));
+        if al_truthy(&(xa_air_lin_ok_p(nc))) {
+            xa_air_lin_sub_ts(tail(bts), xa_air_lin_add_term(head(head(bts)), nc, ts, None))
+        } else {
+            sym("bad")
+        }
+    }
+}
+
+/// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+// local
+fn xa_air_lin_sub(ea: Val, eb: Val, cshift: Val) -> Val {
+    let c0 = ((head(ea) - head(eb)) - cshift);
+    let ts = if al_truthy(&(xa_air_lin_ok_p(c0))) {
+        xa_air_lin_sub_ts(tail(eb), tail(ea))
+    } else {
+        sym("bad")
+    };
+    if al_eq(ts, sym("bad")) {
+        None
+    } else {
+        cons(c0, ts)
+    }
+}
+
+/// Partition term alist `ts` into `(pos . neg)` with positive magnitudes on both sides.
+// local
+fn xa_air_lin_split(ts: Val, pos: Val, neg: Val) -> Val {
+    if ts.is_none() {
+        cons(pos, neg)
+    } else if (tail(head(ts)) > 0) {
+        xa_air_lin_split(tail(ts), cons(head(ts), pos), neg)
+    } else {
+        xa_air_lin_split(tail(ts), pos, cons(cons(head(head(ts)), (0 - tail(head(ts)))), neg))
+    }
+}
+
+/// Record `len(p) >= len(q)` in H2L-local ` lin:` state (capped at 16 peers per key) and mark both roots.
+// local
+fn xa_air_lin_put_ge(p: Val, q: Val, ml: Val) -> Val {
+    if (p.is_none() || q.is_none() || (p == q)) {
+        ml
+    } else {
+        let k = concat(" lin:", q);
+        let cur = xa_sb_get_val(k, ml);
+        let ml1 = if (al_truthy(&(xa_air_h2l_bce_mem_p(p, cur))) || (xa_list_len(cur) >= 16)) {
+            ml
+        } else {
+            xa_sb_put(k, cons(p, cur), ml)
+        };
+        xa_sb_put(concat(" lin?|", p), true, xa_sb_put(concat(" lin?|", q), true, ml1))
+    }
+}
+
+/// Derive `len(p) >= len(q)` (and minimum length transfer) for each `(q . dq)` in `neg` with `dq >= cp` and `c >= 0`.
+// local
+fn xa_air_lin_rec_neg(p: Val, cp: Val, c: Val, neg: Val, ml: Val) -> Val {
+    if neg.is_none() {
+        ml
+    } else {
+        let it = head(neg);
+        let q = head(it);
+        let dq = tail(it);
+        let ml1 = if ((dq >= cp) && (!(p == q))) {
+            {
+                let ml0 = xa_air_lin_put_ge(p, q, ml);
+                let mq = xa_air_h2l_bce_minlen(q, ml0);
+                let mp = (if mq.is_none() { None } else { (mq + al_wrap(al_div(c, cp))) });
+                if ((!mp.is_none()) && al_truthy(&(xa_air_lin_ok_p(mp)))) {
+                    xa_air_h2l_vs_raise(p, mp, ml0)
+                } else {
+                    ml0
+                }
+            }
+        } else {
+            ml
+        };
+        xa_air_lin_rec_neg(p, cp, c, tail(neg), ml1)
+    }
+}
+
+/// Record bounds from exact inequality `c0 + sum(ci * len(ri)) >= 0`: single positive term and non-negative offset only.
+// local
+fn xa_air_lin_record_ge(diff: Val, ml: Val) -> Val {
+    if diff.is_none() {
+        ml
+    } else {
+        let c = (0 - head(diff));
+        let sp = xa_air_lin_split(tail(diff), None, None);
+        let pos = head(sp);
+        if ((c < 0) || pos.is_none() || (!tail(pos).is_none())) {
+            ml
+        } else {
+            let p = head(head(pos));
+            let cp = tail(head(pos));
+            let minp = (if (c > 0) { al_wrap(al_div((c + (cp - 1)), cp)) } else { 0 });
+            let ml1 = if ((minp > 0) && al_truthy(&(xa_air_lin_ok_p(minp)))) {
+                xa_air_h2l_vs_raise(p, minp, ml)
+            } else {
+                ml
+            };
+            xa_air_lin_rec_neg(p, cp, c, tail(sp), ml1)
+        }
+    }
+}
+
+/// Evaluated pair `(ea . eb)` when `a REL b` is a qualifying exact promoting linear length comparison, else nil.
+// local
+fn xa_air_lin_cmp_pair(op: Val, a: Val, b: Val, la: Val, lb: Val, ka: Val, kb: Val, subst: Val, valtbl: Val, blocks: Val, lenof: Val) -> Val {
+    if (!((op == "h.num.eq") || (op == "h.ge") || (op == "h.gt") || (op == "h.le") || (op == "h.lt"))) {
+        None
+    } else if ((op == "h.num.eq") && (!la.is_none()) && (!lb.is_none())) {
+        None
+    } else if (((!la.is_none()) && (!kb.is_none())) ||
+        ((!lb.is_none()) && (!ka.is_none())) ||
+        ((!ka.is_none()) && (!kb.is_none()))) {
+        None
+    } else {
+        let ea = xa_air_lin_eval_stk(vec![vec![1, a, 0]], 0, None, 0, subst, valtbl, blocks, lenof);
+        let eb = if ea.is_none() {
+            None
+        } else {
+            xa_air_lin_eval_stk(vec![vec![1, b, 0]], 0, None, 0, subst, valtbl, blocks, lenof)
+        };
+        if ((!eb.is_none()) && (pairp(tail(ea)) || pairp(tail(eb)))) {
+            cons(ea, eb)
+        } else {
+            None
+        }
+    }
+}
+
+/// Record exact linear length relations on the taken edge of `op` (`ea REL eb` with truth value `truth`).
+// local
+fn xa_air_lin_cmp_fact(op: Val, rel: Val, truth: Val, ea: Val, eb: Val, ml: Val) -> Val {
+    if (op == "h.num.eq") {
+        if al_truthy(&(truth)) {
+            xa_air_lin_record_ge(xa_air_lin_sub(eb, ea, 0), xa_air_lin_record_ge(xa_air_lin_sub(ea, eb, 0), ml))
+        } else {
+            ml
+        }
+    } else if ((al_truthy(&(truth)) && al_eq(rel, sym("ge"))) ||
+        ((!al_truthy(&(truth))) && al_eq(rel, sym("lt")))) {
+        xa_air_lin_record_ge(xa_air_lin_sub(ea, eb, 0), ml)
+    } else if ((al_truthy(&(truth)) && al_eq(rel, sym("gt"))) ||
+        ((!al_truthy(&(truth))) && al_eq(rel, sym("le")))) {
+        xa_air_lin_record_ge(xa_air_lin_sub(ea, eb, 1), ml)
+    } else if ((al_truthy(&(truth)) && al_eq(rel, sym("le"))) ||
+        ((!al_truthy(&(truth))) && al_eq(rel, sym("gt")))) {
+        xa_air_lin_record_ge(xa_air_lin_sub(eb, ea, 0), ml)
+    } else if ((al_truthy(&(truth)) && al_eq(rel, sym("lt"))) ||
+        ((!al_truthy(&(truth))) && al_eq(rel, sym("ge")))) {
+        xa_air_lin_record_ge(xa_air_lin_sub(eb, ea, 1), ml)
+    } else {
+        ml
+    }
+}
+
+/// Bounded BFS over `Q|` and ` lin:`: when `i` is non-nil records into `B|i` (returning `ml`), else tests `targets` hit.
+// local
+fn xa_air_lin_bfs(stk: Val, i: Val, targets: Val, ml: Val, seen: Val, steps: Val) -> Val {
+    if (stk.is_none() || (steps <= 0)) {
+        if i.is_none() {
+            None
+        } else {
+            ml
+        }
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if al_truthy(&(xa_sb_has_p(x, seen))) {
+            xa_air_lin_bfs(rem, i, targets, ml, seen, steps)
+        } else if (i.is_none() && al_truthy(&(xa_air_h2l_bce_mem_p(x, targets)))) {
+            true
+        } else {
+            let cur = (if i.is_none() { None } else { xa_sb_get_val(concat("B|", i), ml) });
+            let ml1 = if (i.is_none() || al_truthy(&(xa_air_h2l_bce_mem_p(x, cur))) || (xa_list_len(cur) >= 32)) {
+                ml
+            } else {
+                xa_sb_put(concat("B|", i), cons(x, cur), ml)
+            };
+            let s1 = xa_append_fast(
+                xa_air_h2l_bce_class(x, ml1),
+                xa_append_fast(xa_sb_get_val(concat(" lin:", x), ml1), rem)
+            );
+            xa_air_lin_bfs(s1, i, targets, ml1, xa_sb_put(x, true, seen), al_wrap((steps - 1)))
+        }
+    }
+}
+
+/// Propagate `i < len(r)` to every `p` with `len(p) >= len(r) + C` (`C >= 0`) via H2L-local ` lin:` relations.
+// local
+fn xa_air_lin_ub_closure(i: Val, r: Val, ml: Val) -> Val {
+    if ((xa_sb_get_val(concat(" lin?|", r), ml)).is_none() &&
+        (xa_sb_get_val(concat("Q|", r), ml)).is_none()) {
+        ml
+    } else {
+        xa_air_lin_bfs(xa_air_h2l_bce_class(r, ml), i, None, ml, HashMap::new(), 32)
+    }
+}
+
+/// Scan edges `eds` from one predecessor for parameter `j` (`pn`) linear invariance: returns `(ok fwd bargs)`.
+// local
+fn xa_air_lin_induct_args(eds: Val, j: Val, pn: Val, pend: Val, subst: Val, ml: Val, fwd: Val, bargs: Val) -> Val {
+    if eds.is_none() {
+        vec![true, fwd, bargs]
+    } else {
+        let ed = head(eds);
+        let args = tail(ed);
+        let a = (if (j < xa_list_len(args)) { nth(j, args) } else { None });
+        if (a.is_none() || (!(al_eq(xa_air_v_op_tag(a), sym("var"))))) {
+            vec![None, None, None]
+        } else {
+            let anm = xa_air_v_op_arg1(a);
+            if (!pend.is_none()) {
+                let sk = xa_air_h2l_resolve_var(anm, subst, 0);
+                if ((!(anm == pn)) &&
+                    (!(xa_sb_get_val(concat(" lin?|", sk), ml)).is_none()) &&
+                    (fwd.is_none() || (fwd == anm))) {
+                    xa_air_lin_induct_args(tail(eds), j, pn, pend, subst, ml, anm, bargs)
+                } else {
+                    vec![None, None, None]
+                }
+            } else {
+                xa_air_lin_induct_args(tail(eds), j, pn, pend, subst, ml, fwd, cons(cons(head(ed), anm), bargs))
+            }
+        }
+    }
+}
+
+/// Collect forward dominating SSA value `fwd` and unwalked back-edge args across all predecessors `preds`.
+// local
+fn xa_air_lin_induct_edges(preds: Val, j: Val, pn: Val, bname: Val, blocks: Val, subst: Val, ends: Val, ml: Val, fwd: Val, bargs: Val) -> Val {
+    if preds.is_none() {
+        vec![true, fwd, bargs]
+    } else {
+        let pd = head(preds);
+        let term = xa_air_blk_term(al_vec_ref(blocks, pd));
+        let eds = if term.is_none() {
+            None
+        } else {
+            xa_sb_get_val(bname, xa_air_h2l_rec_edge_args(xa_air_term_args(term), pd, HashMap::new()))
+        };
+        let r = if eds.is_none() {
+            vec![None, None, None]
+        } else {
+            xa_air_lin_induct_args(eds, j, pn, xa_sb_get_val(pd, ends), subst, ml, fwd, bargs)
+        };
+        if al_truthy(&(head(r))) {
+            xa_air_lin_induct_edges(tail(preds), j, pn, bname, blocks, subst, ends, ml, nth(1, r), nth(2, r))
+        } else {
+            vec![None, None, None]
+        }
+    }
+}
+
+/// Verify every back-edge arg is the exact raw SSA name `pn` or `fwd` (no alias equivalence); returns `(ok . obls)`.
+// local
+fn xa_air_lin_induct_backs(bargs: Val, pn: Val, fwd: Val, src: Val, acc: Val) -> Val {
+    if bargs.is_none() {
+        cons(true, acc)
+    } else if ((tail(head(bargs)) == pn) || (tail(head(bargs)) == fwd)) {
+        xa_air_lin_induct_backs(tail(bargs), pn, fwd, src, cons(vec![sym("lin"), head(head(bargs)), pn, src, fwd, tail(head(bargs))], acc))
+    } else {
+        cons(None, None)
+    }
+}
+
+/// Carry H2L-local linear relations onto block parameter `pn` only when every back edge passes the exact unchanged SSA value.
+// local
+fn xa_air_lin_induct_param(preds: Val, j: Val, pn: Val, bname: Val, blocks: Val, subst: Val, ends: Val, ml: Val, obl: Val) -> Val {
+    let r = xa_air_lin_induct_edges(preds, j, pn, bname, blocks, subst, ends, ml, None, None);
+    let fwd = nth(1, r);
+    if (head(r).is_none() || fwd.is_none()) {
+        cons(ml, obl)
+    } else {
+        let src = xa_air_h2l_resolve_var(fwd, subst, 0);
+        let br = xa_air_lin_induct_backs(nth(2, r), pn, fwd, src, None);
+        if head(br).is_none() {
+            cons(ml, obl)
+        } else {
+            cons(xa_air_lin_put_ge(src, pn, xa_air_lin_put_ge(pn, src, ml)), xa_append_fast(tail(br), obl))
+        }
     }
 }
 

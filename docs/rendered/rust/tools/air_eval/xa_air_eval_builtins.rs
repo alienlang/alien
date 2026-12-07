@@ -509,6 +509,24 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "vec-set" => {
             "rt_b_vec_set"
         }
+        "vec-append" => {
+            "rt_b_vecx_append"
+        }
+        "vec-push" => {
+            "rt_b_vecx_push"
+        }
+        "vec-sub" => {
+            "rt_b_vecx_sub"
+        }
+        "vec-take" => {
+            "rt_b_vecx_take"
+        }
+        "vec-drop" => {
+            "rt_b_vecx_drop"
+        }
+        "vec-tail" => {
+            "rt_b_vecx_tail"
+        }
         "string-eq-at" | "bytes-span-eq" => {
             "rt_b_string_eq_at"
         }
@@ -3624,7 +3642,7 @@ fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         xaire_exec_l_rt(inst, st)
     } else if __xar_case_k == sym("l.alloc") || __xar_case_k == sym("l.alloc.fill") || __xar_case_k == sym("l.tag") || __xar_case_k == sym("l.addr") || __xar_case_k == sym("l.load") || __xar_case_k == sym("l.load.imm") || __xar_case_k == sym("l.load.vol") || __xar_case_k == sym("l.store") || __xar_case_k == sym("l.store.vol") || __xar_case_k == sym("l.loadx") || __xar_case_k == sym("l.storex") || __xar_case_k == sym("l.store.wb") || __xar_case_k == sym("l.memcpy") || __xar_case_k == sym("l.memset") || __xar_case_k == sym("l.tc.load") || __xar_case_k == sym("l.tc.store") || __xar_case_k == sym("l.load.acq") || __xar_case_k == sym("l.load.sc") || __xar_case_k == sym("l.store.rel") || __xar_case_k == sym("l.store.sc") || __xar_case_k == sym("l.cas") || __xar_case_k == sym("l.xchg") || __xar_case_k == sym("l.xadd") {
         xaire_eval_l_mem(inst, st)
-    } else if __xar_case_k == sym("v.load") || __xar_case_k == sym("v.store") || __xar_case_k == sym("v.add") || __xar_case_k == sym("v.mul") || __xar_case_k == sym("v.fma") || __xar_case_k == sym("v.broadcast") || __xar_case_k == sym("v.cmpeq") || __xar_case_k == sym("v.cmpgt") || __xar_case_k == sym("v.movemask") || __xar_case_k == sym("v.reduce") || __xar_case_k == sym("v.or") || __xar_case_k == sym("v.widen") || __xar_case_k == sym("v.extract") || __xar_case_k == sym("v.zeroupper") {
+    } else if __xar_case_k == sym("v.load") || __xar_case_k == sym("v.store") || __xar_case_k == sym("v.add") || __xar_case_k == sym("v.sub") || __xar_case_k == sym("v.mul") || __xar_case_k == sym("v.div") || __xar_case_k == sym("v.sqrt") || __xar_case_k == sym("v.min") || __xar_case_k == sym("v.max") || __xar_case_k == sym("v.fma") || __xar_case_k == sym("v.broadcast") || __xar_case_k == sym("v.cmpeq") || __xar_case_k == sym("v.cmpgt") || __xar_case_k == sym("v.movemask") || __xar_case_k == sym("v.reduce") || __xar_case_k == sym("v.or") || __xar_case_k == sym("v.and") || __xar_case_k == sym("v.xor") || __xar_case_k == sym("v.widen") || __xar_case_k == sym("v.extract") || __xar_case_k == sym("v.zeroupper") {
         xaire_eval_simd(inst, st)
     } else {
         (None, vec![sym("trap"), "user", concat("unsupported instruction: ", nth(2, inst))])

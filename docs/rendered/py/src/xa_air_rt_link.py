@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 137 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -311,8 +311,9 @@ def xa_air_rt_bclo_add_specs(specs, m):
         clbl = ("rt_clo_" + sfx)
         return xa_air_rt_bclo_add_specs(tail(specs), xa_sb_put(clbl, [flbl, arity], m))
 
-# Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
-def xa_air_rt_bclo_table():
+# First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency).
+# local
+def xa_air_rt_bclo_table_a():
     m0 = xa_air_rt_bclo_add_specs([
         ["cons", 2],
         ["car", 1],
@@ -462,7 +463,7 @@ def xa_air_rt_bclo_table():
         ["shm_ring_call", 3],
         ["shm_ring_close", 1]
     ], {})
-    m1 = xa_air_rt_bclo_add_specs([
+    return xa_air_rt_bclo_add_specs([
         ["bytes_skip_ws", 2],
         ["bytes_scan_atom", 2],
         ["bytes_find_byte", 3],
@@ -565,7 +566,12 @@ def xa_air_rt_bclo_table():
         ["hmac_sha256", 2],
         ["xa_jit_sandbox_isolated", -1]
     ], m0)
-    m2 = xa_air_rt_bclo_add_specs([
+
+# Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins).
+# local
+def xa_air_rt_bclo_table_b(m1):
+    __th_1 = m1
+    __th_2 = xa_air_rt_bclo_add_specs([
         ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
         ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
         ["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
@@ -623,8 +629,8 @@ def xa_air_rt_bclo_table():
         ["sys_fd_write_ptr", 3],
         ["sys_fd_read_bytes", 2],
         ["sys_fd_write_bytes", 4]
-    ], m1)
-    m3 = xa_air_rt_bclo_add_specs([
+    ], __th_1)
+    __th_3 = xa_air_rt_bclo_add_specs([
         ["fd_open", 3],
         ["fd_close", 1],
         ["fd_size", 1],
@@ -691,8 +697,8 @@ def xa_air_rt_bclo_table():
         ["uring_close", 1],
         ["uring_ring_pwrite_sync", 5],
         ["uring_ring_pread_u8", 4]
-    ], m2)
-    m4 = xa_air_rt_bclo_add_specs([
+    ], __th_2)
+    return xa_air_rt_bclo_add_specs([
         ["bytes_u16_at", 2],
         ["bytes_u56_at", 2],
         ["bytes_u16be_at", 2],
@@ -734,9 +740,18 @@ def xa_air_rt_bclo_table():
         ["bits_to_f64", 1],
         ["i64_popcnt", 1],
         ["i64_ctz", 1],
-        ["i64_clz", 1]
-    ], m3)
-    return m4
+        ["i64_clz", 1],
+        ["vecx_append", 2],
+        ["vecx_push", 2],
+        ["vecx_sub", 3],
+        ["vecx_take", 2],
+        ["vecx_drop", 2],
+        ["vecx_tail", 1]
+    ], __th_3)
+
+# Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
+def xa_air_rt_bclo_table():
+    return xa_air_rt_bclo_table_b(xa_air_rt_bclo_table_a())
 
 # Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
 # and in-place forms), else nil.

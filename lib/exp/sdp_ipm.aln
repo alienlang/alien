@@ -81,11 +81,34 @@
       dst
       (matmul-bt-row a bt (f64-vec-set dst (fx+ a0 j) (dot-slice a a0 bt (fx* n j) 0 n 0.0)) n a0 (fx+ j 1))))
 
+  ;; Four interleaved row dots of `matmul-bt-row` (row a0 of A against rows j..j+3 of B^T, base b0 = n*j): each
+  ;; accumulator adds a[a0+k] * bt[b0 + r*n + k] for k in order, exactly as `dot-slice` does for its entry alone.
+  (def- mm4-dot ((a &f64-vec) (bt &f64-vec) (dst !f64-vec) (n i64) (a0 i64) (j i64) (b0 i64) (k i64)
+                 (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx>= k n)
+      (mm4-store a bt dst n a0 j s0 s1 s2 s3)
+      (let* ((ak (f64-vec-ref a (fx+ a0 k))) (t0 (f64+ s0 (f64* ak (f64-vec-ref bt (fx+ b0 k)))))
+             (t1 (f64+ s1 (f64* ak (f64-vec-ref bt (fx+ (fx+ b0 n) k)))))
+             (t2 (f64+ s2 (f64* ak (f64-vec-ref bt (fx+ (fx+ b0 (fx* 2 n)) k)))))
+             (t3 (f64+ s3 (f64* ak (f64-vec-ref bt (fx+ (fx+ b0 (fx* 3 n)) k))))))
+        (mm4-dot a bt dst n a0 j b0 (fx+ k 1) t0 t1 t2 t3))))
+
+  ;; Stores the four entries of `mm4-dot` and continues the row with the next four columns (or one at a time).
+  (def- mm4-store ((a &f64-vec) (bt &f64-vec) (dst !f64-vec) (n i64) (a0 i64) (j i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64))
+    -> !f64-vec
+    (let* (((d0 !f64-vec) (f64-vec-set dst (fx+ a0 j) s0)) ((d1 !f64-vec) (f64-vec-set d0 (fx+ a0 (fx+ j 1)) s1))
+           ((d2 !f64-vec) (f64-vec-set d1 (fx+ a0 (fx+ j 2)) s2)) ((d3 !f64-vec) (f64-vec-set d2 (fx+ a0 (fx+ j 3)) s3)))
+      (mm-row a bt d3 n a0 (fx+ j 4))))
+
+  ;; Row a0 of A * B^T from column j on, four columns per pass while four remain.
+  (def- mm-row ((a &f64-vec) (bt &f64-vec) (dst !f64-vec) (n i64) (a0 i64) (j i64)) -> !f64-vec
+    (if (fx<= (fx+ j 4) n) (mm4-dot a bt dst n a0 j (fx* n j) 0 0.0 0.0 0.0 0.0) (matmul-bt-row a bt dst n a0 j)))
+
   ;; Computes dense n x n matrix product A * B via B^T for unit-stride inner dots.
   (def- matmul-bt-loop ((a &f64-vec) (bt &f64-vec) (dst !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
     (if (fx>= i n)
       dst
-      (matmul-bt-loop a bt (matmul-bt-row a bt dst n (fx* i n) 0) n (fx+ i 1) 0)))
+      (matmul-bt-loop a bt (mm-row a bt dst n (fx* i n) 0) n (fx+ i 1) 0)))
 
   ;; Computes A * B where B is known symmetric (B^T = B, skipping transpose).
   (def- matmul-sym-r ((a &f64-vec) (bsym &f64-vec) (n i64)) -> f64-vec
