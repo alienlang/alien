@@ -29647,7 +29647,7 @@ static bool rt_vit_adamw(RtState *st, char **toks, int ntoks, char *errcode, cha
 }
 
 /* ---------------------------------------------------------------------------------------------
- * VIT_GEMM: cuBLASLt GEMM with an exhaustive per-shape algorithm search (up to 32 heuristic
+ * VIT_GEMM: cuBLASLt GEMM with an exhaustive per-shape algorithm search (up to 48 heuristic
  * candidates, split-K and tile variants included, each timed outside capture) and a caller-owned
  * workspace, so a tuned GEMM replays inside CUDA Graphs without any shared workspace.
  * --------------------------------------------------------------------------------------------- */
@@ -29728,7 +29728,7 @@ static cublasStatus_t rt_vit_gemm_run(RtState *st, VtGemmEntry *e, const RtLtAlg
                       algo_ws ? (void *)(uintptr_t)ws : NULL, algo_ws, st->cu.stream);
 }
 
-/* Times every heuristic candidate (2 warmups + 5 timed runs each, CUDA events, outside capture) and
+/* Times every heuristic candidate (2 warmups + 7 timed runs each, CUDA events, outside capture) and
  * keeps the fastest; returns false only when no candidate runs. */
 static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdeviceptr a, CUdeviceptr b,
                              CUdeviceptr d, CUdeviceptr ws, char *errcode, char *errbuf, size_t errsz) {
@@ -29804,8 +29804,6 @@ static VtGemmEntry *rt_vit_gemm_entry(RtState *st, VtGemmEntry key, CUdeviceptr 
             VT_ERR("ERR_OOM", "VIT_GEMM: cache allocation failed");
             return NULL;
         }
-        const uint32_t reduction = 2; /* keep split-K partial sums in the FP32 compute type */
-        lt->pref_set(c->pref, RT_LT_PREF_REDUCTION_SCHEME_MASK, &reduction, sizeof(reduction));
         st->cu.vit_gemm = c;
     }
     VtGemmCache *c = (VtGemmCache *)st->cu.vit_gemm;
@@ -29846,14 +29844,14 @@ static VtGemmEntry *rt_vit_gemm_entry(RtState *st, VtGemmEntry key, CUdeviceptr 
     }
     if (c->pref_ws != key.ws) {
         uint64_t w = (uint64_t)key.ws;
-        lt->pref_set(c->pref, RT_LT_PREF_MAX_WORKSPACE_BYTES, &w, sizeof(w));
+        (void)lt->pref_set(c->pref, RT_LT_PREF_MAX_WORKSPACE_BYTES, &w, sizeof(w));
         c->pref_ws = key.ws;
     }
     /* Use aggressive reduction schemes (all) for small GEMMs (better split-K discovery),
      * conservative (inplace + compute type) for large GEMMs where existing heuristics are strong. */
     {
         const uint32_t reduction = (key.m <= 2048 && key.n <= 2048) ? 7u : 3u;
-        lt->pref_set(c->pref, RT_LT_PREF_REDUCTION_SCHEME_MASK, &reduction, sizeof(reduction));
+        (void)lt->pref_set(c->pref, RT_LT_PREF_REDUCTION_SCHEME_MASK, &reduction, sizeof(reduction));
     }
     VtGemmEntry *e = &c->e[free_slot];
     *e = key;
