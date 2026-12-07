@@ -192269,7 +192269,10 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                   (xa-be-a64-peep-fpd-env ir1s safe-slot-min) 0
                   nil nil nil nil nil (cons nil nil) nil nil (map) nil))
            (ir2d (xa-be-a64-peep-strip-dead-blks ir2))
-           (ir3 (xa-be-a64-peep-dce-retarget ir2d (nth 1 info) call-use-m)))
+           ;; Flag-dead labels of the forward pass's output: that pass drops a label's compare when every incoming edge
+           ;; already computed it (`cmp-sig`), so `info`'s flag map would call those labels' live flags dead.
+           (flag-m2 (nth 1 (xa-be-a64-peep-label-info-ex ir2d (map) (map) (map) (map) (map))))
+           (ir3 (xa-be-a64-peep-dce-retarget ir2d flag-m2 call-use-m)))
       (xa-be-a64-peep-mvclr-opt ir3 sv-m))))
 
 ;; Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
@@ -215117,6 +215120,19 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (append (list (list 'lbl "cmp0_fn") (list 'and-bm 9 10 0 0) (list 'cmp-i 9 0))
             tail)))
 
+;; Regression: the forward pass drops label 34's repeated `cmp x9, x23` (its only edge already set those flags), so
+;; the backward pass must keep `lsl + cmp + b.le 34` unfused: a swapped `cmp-r-lsl` would invert what 34's reader sees.
+(def xa-be-a64-shcmp-reuse-selftest ()
+  (let ((out (xa-be-a64-peephole
+               (list (list 'lbl "shcmp_reuse") (list 'ldur-x 4 19 3) (list 'ubfm 9 4 61 60) (list 'cmp-r 9 23)
+                     (list 'bcond "le" 34) (list 'movn 0 63 0) (list 'b 44) (list 'lbl 34) (list 'cmp-r 9 23)
+                     (list 'bcond "lt" 35) (list 'movn 0 31 0) (list 'b 44) (list 'lbl 35) (list 'movz 0 8 0)
+                     (list 'lbl 44) (list 'ret)))))
+    (if (and (not (xa-be-a64-ir-has-op-p out 'cmp-r-lsl)) (xa-be-a64-ir-has-exact-op-p out (list 'cmp-r 9 23))
+             (xa-be-a64-ir-has-exact-op-p out (list 'bcond "le" 34)))
+      t
+      (error (cat "a64 shifted-compare flag-reuse selftest failed: " (format-sexp out))))))
+
 ;; Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
 ;; carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
 (def xa-be-a64-cmp0-tst-selftest ()
@@ -215858,7 +215874,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-r12-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
@@ -348495,122 +348511,12 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (xa-acr-p-proc-blks blocks (fx+ i 1) nb fn-name user-fns valtbl rets preempt-p headers poll-inst
         (cons nblk acc) (fx+ n-rw (fx+ rw-i rw-t)) (fx+ n-polls (if need-poll 1 0))))))
 
-;;; ----------------------------------------------------------------------------
-;;; Foreign-pointer rematerialization (preemption only)
-;;; ----------------------------------------------------------------------------
-;;; -O2 LICM and FFI loop versioning hoist `(l.i64.to.ptr a) (cap ffi)` out of safepoint-free loops, so the raw
-;;; foreign `ptr` is live across the loop header. A preemption poll at that header is a GC safepoint, and rule P1
-;;; forbids a `ptr` live across one. Before the polls go in, every use of such a pointer outside its defining block
-;;; reads a fresh copy defined at the top of the using block (after the poll) from the same `i64` operand, which
-;;; dominates the original definition and so the use. The machine code only loses the hoisted register move.
-
-;; True when an instruction attribute list carries the `(cap ffi)` foreign-pointer marker.
-(def- xa-acr-p-rm-ffi-attr-p (attrs)
-  (cond
-    ((not (pairp attrs)) nil)
-    ((equal (car attrs) (list "cap" "ffi")) t)
-    (t (xa-acr-p-rm-ffi-attr-p (cdr attrs)))))
-
-;; The single `ptr` destination name of a `(l.i64.to.ptr x) (cap ffi)` instruction, or nil.
-(def- xa-acr-p-rm-def-name (ins)
-  (let* ((ds (xa-air-inst-dsts ins))
-         (d0 (if (and (pairp ds) (null (cdr ds))) (car ds) nil)))
-    (if (and (pairp d0) (equal (str (nth 1 d0)) "ptr")
-             (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.i64.to.ptr")
-             (xa-acr-p-rm-ffi-attr-p (xa-air-inst-attrs ins)))
-      (car d0)
-      nil)))
-
-;; Map from each foreign `ptr` name defined in insts[i..n) of block b to `(b . defining-inst)`.
-(def- xa-acr-p-rm-defs-insts (insts (i i64) (n i64) (b i64) m)
-  (if (fx>= i n)
-    m
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (nm (xa-acr-p-rm-def-name ins)))
-      (xa-acr-p-rm-defs-insts insts (fx+ i 1) n b (if (null nm) m (put m nm (cons b ins)))))))
-
-;; Foreign `ptr` definitions of blocks[b..nb) (see xa-acr-p-rm-defs-insts).
-(def- xa-acr-p-rm-defs (blocks (b i64) (nb i64) m)
-  (if (fx>= b nb)
-    m
-    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks b))))
-      (xa-acr-p-rm-defs blocks (fx+ b 1) nb (xa-acr-p-rm-defs-insts insts 0 (xa-air-v-ninsts insts) b m)))))
-
-;; Walks operand list ops (then the pending lists of stk) and adds each foreign `ptr` defined outside block b to
-;; acc `(seen . names-in-first-use-order)`; descends into `blk-ref` edge arguments and `sw-arm` targets.
-(def- xa-acr-p-rm-ops (ops stk defs (b i64) acc)
-  (cond
-    ((not (pairp ops)) (if (null stk) acc (xa-acr-p-rm-ops (car stk) (cdr stk) defs b acc)))
-    ((not (pairp (car ops))) (xa-acr-p-rm-ops (cdr ops) stk defs b acc))
-    ((eq (car (car ops)) 'var)
-     (let* ((nm (nth 1 (car ops)))
-            (d (get defs nm)))
-       (xa-acr-p-rm-ops (cdr ops) stk defs b
-         (if (or (null d) (fx= (car d) b) (has (car acc) nm)) acc (cons (put (car acc) nm t) (cons nm (cdr acc)))))))
-    ((eq (car (car ops)) 'blk-ref) (xa-acr-p-rm-ops (nth 2 (car ops)) (cons (cdr ops) stk) defs b acc))
-    ((eq (car (car ops)) 'sw-arm) (xa-acr-p-rm-ops (list (nth 2 (car ops))) (cons (cdr ops) stk) defs b acc))
-    (t (xa-acr-p-rm-ops (cdr ops) stk defs b acc))))
-
-;; Foreign pointers used by insts[i..n) of block b but defined elsewhere, accumulated as in xa-acr-p-rm-ops.
-(def- xa-acr-p-rm-uses (insts (i i64) (n i64) defs (b i64) acc)
-  (if (fx>= i n)
-    acc
-    (xa-acr-p-rm-uses insts (fx+ i 1) n defs b
-      (xa-acr-p-rm-ops (xa-air-inst-args (xa-air-v-inst-at insts i)) nil defs b acc))))
-
-;; The block-local copies of the pointers names (reversed onto acc) plus the substitution old -> copy.
-(def- xa-acr-p-rm-copies (names defs (b i64) acc subst)
-  (if (null names)
-    (cons acc subst)
-    (let* ((ins (cdr (get defs (car names))))
-           (d0 (car (xa-air-inst-dsts ins)))
-           (nn (cat (str (car names)) "_acrm" (str b)))
-           (cp (xa-air-mk-inst (list (cons nn (cdr d0))) (xa-air-inst-op ins) (xa-air-inst-args ins)
-                 (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
-      (xa-acr-p-rm-copies (cdr names) defs b (cons cp acc) (put subst (car names) (list 'var nn))))))
-
-;; insts[i..n) appended to the reversed list acc, as a vector.
-(def- xa-acr-p-rm-cat (insts (i i64) (n i64) acc)
-  (if (fx>= i n)
-    (xa-air-list-to-vec (reverse acc))
-    (xa-acr-p-rm-cat insts (fx+ i 1) n (cons (xa-air-v-inst-at insts i) acc))))
-
-;; Block b with its cross-block foreign-pointer uses rematerialized at its top, or blk itself when it has none.
-(def- xa-acr-p-rm-blk (blk (b i64) defs)
-  (let* ((insts (xa-air-blk-insts blk))
-         (n (xa-air-v-ninsts insts))
-         (term (xa-air-blk-term blk))
-         (u0 (xa-acr-p-rm-uses insts 0 n defs b (cons (map) nil)))
-         (u1 (if (null term) u0 (xa-acr-p-rm-ops (xa-air-term-args term) nil defs b u0))))
-    (if (or (fx= b 0) (null (cdr u1)))
-      blk
-      (let* ((cs (xa-acr-p-rm-copies (reverse (cdr u1)) defs b nil (map)))
-             (sinsts (xa-air-opt-subst-insts-if-changed (xa-acr-p-rm-cat insts 0 n nil) 0 n (cdr cs))))
-        (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-          (xa-acr-p-rm-cat sinsts 0 n (car cs)) (xa-air-opt-subst-term term (cdr cs)) (xa-air-blk-attrs blk))))))
-
-;; blocks[b..nb) through xa-acr-p-rm-blk, as a reversed-then-restored list.
-(def- xa-acr-p-rm-blks (blocks (b i64) (nb i64) defs acc)
-  (if (fx>= b nb)
-    (reverse acc)
-    (xa-acr-p-rm-blks blocks (fx+ b 1) nb defs (cons (xa-acr-p-rm-blk (xa-air-v-blk-at blocks b) b defs) acc))))
-
-;; fn with every foreign `ptr` read outside its defining block rematerialized there (see the section header);
-;; fn itself when it defines no foreign pointer.
-(def- xa-acr-p-remat-ffi-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (xa-air-v-nblks blocks))
-         (defs (xa-acr-p-rm-defs blocks 0 nb (map))))
-    (if (fx= (map-len defs) 0)
-      fn
-      (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-acr-p-rm-blks blocks 0 nb defs nil))))))
-
 ;; Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
 ;; Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
 ;; writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
-;; ownership proof made before it, and hoisted foreign pointers are rematerialized (xa-acr-p-remat-ffi-fn).
+;; ownership proof made before it.
 (def- xa-acr-p-proc-fn (fn0 user-fns preempt-p poll-inst)
-  (let* ((fn (if preempt-p (xa-acr-p-remat-ffi-fn (xa-air-pwf-uncarry-fn (xa-air-opt-loop-unforce-fn fn0))) fn0))
+  (let* ((fn (if preempt-p (xa-air-pwf-uncarry-fn (xa-air-opt-loop-unforce-fn fn0)) fn0))
          (fname (xa-air-fn-name fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks)))
