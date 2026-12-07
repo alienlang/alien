@@ -99,6 +99,7 @@
          (res (line-with (at r 1) "shoot result=")))
     (report (and (fx= (at r 0) 0) (equal (field res "result") "ok")
                    (fx= (ifield res "faults") (fx* 32 (fx- cpus 1))) (fx<= (ifield res "stale_max") 1)
+                   (fx= (ifield res "final_revoked") 1)
                    (fx>= (ifield res "ipis") (fx* 32 (fx- cpus 1))))
             (cat kind " TLB shootdown cpus=" (str cpus))
             (if (fx= (len res) 0) (cat "rc=" (str (at r 0)) " " (at r 2)) res))))
@@ -143,12 +144,13 @@
              (x-path (cat work "/smp-net-leaves.x64.airdump"))
              (a (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" a-path) ""))
              (x (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" x-path) ""))
-             (n-x64 (length (nth 4 (car (parse-lisp (read-file x-path)))))))
+             (a-out (s/trim (cat (at a 1) (at a 2))))
+             (x-out (s/trim (cat (at x 1) (at x 2)))))
         (list
-          (report (fx= (at a 0) 0) "AArch64 MIR --strict-unpriv (all leaves)" (s/trim (at a 1)))
-          (report (and (fx= (at x 0) 0) (fx>= n-x64 45))
-                  (cat "x86-64 emitted MIR --strict-unpriv: " (str n-x64) "/" (str n-x64) " leaves")
-                  (if (fx= (at x 0) 0) (s/trim (at x 1)) (s/trim (cat (at x 1) (at x 2))))))))))
+          (report (and (fx= (at a 0) 0) (fx= (ifield a-out "mir_fns") 45))
+                  "AArch64 emitted MIR --strict-unpriv (45 leaves)" a-out)
+          (report (and (fx= (at x 0) 0) (fx= (ifield x-out "mir_fns") 45))
+                  "x86-64 emitted MIR --strict-unpriv (45 leaves)" x-out))))))
 
 ;; Read an unsigned 16-bit little-endian integer from buf at off.
 (def- u16-le ((buf str) (off i64)) -> i64
@@ -165,13 +167,13 @@
 (def- patch-bytes ((buf str) (off i64) (rep str)) -> str
   (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
 
-;; Find the file offset of the nth PT_LOAD program header (0-indexed), or -1.
-(def- find-load-phdr ((buf str) (phoff i64) (i i64) (n i64) (want i64) (seen i64)) -> i64
+;; Locates a program header by tag and zero-based occurrence for loader diagnostics.
+(def- find-phdr ((buf str) (phoff i64) (i i64) (n i64) (tag i64) (want i64)) -> i64
   (if (fx>= i n) -1
     (let ((off (fx+ phoff (fx* i 56))))
-      (if (fx= (u32-le buf off) 1)
-        (if (fx= seen want) off (find-load-phdr buf phoff (fx+ i 1) n want (fx+ seen 1)))
-        (find-load-phdr buf phoff (fx+ i 1) n want seen)))))
+      (if (fx= (u32-le buf off) tag)
+        (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
+        (find-phdr buf phoff (fx+ i 1) n tag want)))))
 
 ;; Compiles and runs vnet_unit_test.c to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
 (def- check-vnet-unit ((work str)) -> sym (!fs-ro !exec !io)
@@ -201,31 +203,34 @@
     (and (fx= (at r 0) 1) (fx>= (string-find err "cannot load PVH ELF kernel" 0) 0)
          (fx>= (string-find err want 0) 0))))
 
-;; Tests kvm_smp_net ELF64 loader rejection of W+X, PA 0 alias, filesz > memsz, and overlapping PT_LOAD.
+;; Checks ELF64 segment bounds and a truncated Xen entry note before any vCPU runs.
 (def- check-vmm-elf ((work str)) -> sym (!fs-ro !fs !exec !io)
   (let* ((raw (read-file (cat work "/smpnet-aos.elf")))
          (phoff (u32-le raw 32))
          (phnum (u16-le raw 56))
-         (p0 (find-load-phdr raw phoff 0 phnum 0 0))
-         (p1 (find-load-phdr raw phoff 0 phnum 1 0))
+         (p0 (find-phdr raw phoff 0 phnum 1 0))
+         (p1 (find-phdr raw phoff 0 phnum 1 1))
+         (pn (find-phdr raw phoff 0 phnum 4 0))
          (z8 (cat (bytes-u32 0) (bytes-u32 0))))
-    (if (or (fx< p0 0) (fx< p1 0))
-      (report nil "kvm_smp_net ELF64 loader guards" "cannot locate first two PT_LOAD headers")
+    (if (or (fx< p0 0) (fx< p1 0) (fx< pn 0))
+      (report nil "kvm_smp_net ELF64 loader guards" "missing PT_LOAD or PT_NOTE headers")
       (let ((ok (and (reject-bad-elf work 0 (patch-bytes raw (fx+ p0 4) (bytes-u32 7)) "W+X PT_LOAD")
                      (reject-bad-elf work 1 (patch-bytes raw (fx+ p0 24) z8) "below page 0x1000")
                      (reject-bad-elf work 2 (patch-bytes raw (fx+ p0 40) (bytes-u32 1)) "filesz > memsz")
-                     (reject-bad-elf work 3 (patch-bytes raw p1 (sub raw p0 (fx+ p0 56))) "overlapping PT_LOAD"))))
-        (report ok "kvm_smp_net ELF64 loader guards" "W+X, PA 0, filesz>memsz, overlap rejected")))))
+                     (reject-bad-elf work 3 (patch-bytes raw p1 (sub raw p0 (fx+ p0 56))) "overlapping PT_LOAD")
+                     (reject-bad-elf work 4 (patch-bytes raw (fx+ pn 32) (bytes-u32 16)) "truncated ELF note payload"))))
+        (report ok "kvm_smp_net ELF64 loader guards" "W+X, PA 0, filesz>memsz, overlap and truncated note rejected")))))
 
 ;; Verifies live kernel isolation (CR0.TS|MP, SMEP/SMAP, W^X, EFER.SCE=0, page 0 unmapped) across all 4 vCPUs.
 (def- check-prot ((work str) (kind str)) -> sym (!fs-ro !exec !io)
-  (let* ((r (vmm work kind 4 nil "prot\nhalt\n"))
-         (line (line-with (at r 1) "prot "))
-         (ok (and (fx= (at r 0) 0) (fx>= (string-find line "prot ok " 0) 0)
+  (let* ((r (vmm work kind 4 nil "prot\nprot\nprot\nhalt\n"))
+         (good (lines-with (at r 1) "prot ok "))
+         (line (if (null good) "" (car good)))
+         (ok (and (fx= (at r 0) 0) (fx= (length good) 3)
                   (equal (field line "cpus") "4") (equal (field line "cr0_ts") "1")
                   (equal (field line "smep") "1") (equal (field line "smap") "1")
                   (equal (field line "wx") "1") (equal (field line "no_sce") "1")
-                  (equal (field line "page0") "unmapped"))))
+                  (equal (field line "nmi_ist") "1") (equal (field line "page0") "unmapped"))))
     (report ok (cat kind " 4-vCPU kernel isolation (W^X, page0, CR0.TS, SMEP/SMAP)")
             (if (fx= (len line) 0) (cat "rc=" (str (at r 0)) " " (at r 2)) line))))
 
@@ -530,6 +535,16 @@
          (sr (check-smp-races work kind)))
     (list b1 b2 b4 pr s1 s2 s4 t2 t4 st sr)))
 
+;; Verifies the dedicated fatal NMI vector exits without returning to the serial shell.
+(def- check-nmi ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work "aos" 4 nil "nmi-test\nhalt\n"))
+         (out (at r 1))
+         (why (s/trim (at r 2))))
+    (report (and (fx= (at r 0) 1) (fx>= (string-find out "entering fatal handler" 0) 0)
+                 (fx< (string-find out "kernel panic" 0) 0)
+                 (fx>= (string-find why "guest halted on NMI" 0) 0))
+            "SMP fatal NMI gate and IST" why)))
+
 ;; Runs every check on an already built work directory; returns the statuses.
 (def- run-all ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
   (let* ((v (check-verify work))
@@ -550,8 +565,9 @@
          (repp (report (car rp) "wire stdout-interleaving & stability stress (poll 5x)" (cdr rp)))
          (rn (if (null d0) (cons nil "skipped: baseline digest failed") (repeat-net-loop work "notify" 1 3 d0)))
          (repn (report (car rn) "wire stdout-interleaving & stability stress (notify 3x)" (cdr rn)))
-         (tr (check-trap work)))
-    (append v (list vu ve lr cl) ga gc (list (car an) (car ap) (car cn) (car cp) same repp repn tr))))
+         (tr (check-trap work))
+         (nmi (check-nmi work)))
+    (append v (list vu ve lr cl) ga gc (list (car an) (car ap) (car cn) (car cp) same repp repn tr nmi))))
 
 ;; Preflight, build into WORKDIR (or a fresh temporary directory), run, summarize; exit 0 only without failures.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
