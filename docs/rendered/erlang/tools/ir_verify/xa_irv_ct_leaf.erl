@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 134 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/4, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_syms/8, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
+-export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret_ecc/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_x64_ecc_leaves/0, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_adx/6, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/4, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_syms/8, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
 
 %% Public value with unsigned upper bound ub (-1 = unbounded; bounds past 2^32 widen to unbounded).
 % -spec xcl_pv(integer()) -> integer().
@@ -1093,6 +1093,23 @@ xcl_sec_keys(St, Ks, Acc) ->
             )
     end.
 
+%% ECC arithmetic leaves must clear scratch registers and flags, or restore their public entry values.
+% -spec xcl_ret_ecc(any(), integer(), any()) -> any().
+xcl_ret_ecc(Cx, I, St) ->
+    case (not (al_at(maps:get("pol", Cx, nil), 0) =:= 3)) of
+        true -> Cx;
+        false ->
+            Lim = case (maps:get("arch", Cx, nil) =:= "aarch64") of
+                true -> 31;
+                false -> 16
+            end,
+            Ks = xcl_sec_keys(St, xcl_range(0, Lim, [80]), nil),
+            case (Ks =:= nil orelse Ks =:= []) of
+                true -> Cx;
+                false -> xcl_err_k(Cx, I, "gpr", "missing zeroization: secret left in ECC registers or flags at ret")
+            end
+    end.
+
 %% Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 % -spec xcl_ret(any(), integer(), any()) -> any().
 xcl_ret(Cx, I, St) ->
@@ -1106,12 +1123,13 @@ xcl_ret(Cx, I, St) ->
         true -> xcl_err(Cx0, I, "secret link register x30 at ret");
         false -> Cx0
     end,
+    Cx1_1 = xcl_ret_ecc(Cx1, I, St),
     Vs = xcl_sec_keys(St, (maps:get("wipe-gprs", Cx, nil) ++ al_at(Av, 2)), nil),
     Cx2 = case (Vs =:= nil orelse Vs =:= []) of
-        true -> Cx1;
+        true -> Cx1_1;
         false ->
             xcl_err_k(
-                Cx1,
+                Cx1_1,
                 I,
                 "vec",
                 ("missing zeroization: secret left in " ++ string_join(xcl_mapl(fun(K) -> xcl_kname(Cx, K) end, Vs), ",") ++ " at ret")
@@ -1300,8 +1318,22 @@ xcl_resolve(Im, Om, N, Addr, I, Lead, Errs) ->
             end
     end.
 
+%% The x86-64 ECC arithmetic leaves share the stricter register scrub policy and allow no verdict branches.
+xcl_x64_ecc_leaves() ->
+    [
+        "rt_fe25519_mul_hw",
+        "rt_fe25519_sq_hw",
+        "rt_fe25519_add_hw",
+        "rt_fe25519_sub_hw",
+        "rt_p256_mont_mul_hw",
+        "rt_p256_mont_sq_hw",
+        "rt_p256_add_hw",
+        "rt_p256_sub_hw"
+    ].
+
 %% Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-%% probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
+%% probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+%% pointer arguments with the ECC register and flag scrub.
 % -spec xcl_policy(string(), string()) -> any().
 xcl_policy(Arch, Name) ->
     Tbl = case (Arch =:= "aarch64") of
@@ -1337,7 +1369,13 @@ xcl_policy(Arch, Name) ->
                 ["rt_sha256_blocks_shani", 2, 0]
             ]
     end,
-    xcl_policy_find(Tbl, Name).
+    case ((Arch =:= "x86-64") andalso (Name =:= "rt_ecc_hw_probe")) of
+        true -> al_vec([0, 0]);
+        false -> case ((Arch =:= "x86-64") andalso al_truthy(member(Name, xcl_x64_ecc_leaves()))) of
+            true -> al_vec([3, 0]);
+            false -> xcl_policy_find(Tbl, Name)
+        end
+    end.
 
 %% Linear lookup in a policy table.
 % -spec xcl_policy_find(any(), string()) -> any().
@@ -1374,21 +1412,25 @@ xcl_known_leaves(Arch) ->
                 "rt_pqmul_a64"
             ];
         false ->
-            [
-                "rt_aead_hw_probe",
-                "rt_sha512_hw_probe",
-                "rt_pqc_hw_probe",
-                "rt_aead_aes128_ecb_hw",
-                "rt_aead_aes128_gcm_hw",
-                "rt_aead_aes256_gcm_hw",
-                "rt_aead_chacha20_avx2",
-                "rt_sha512_blocks_hw",
-                "rt_keccak1x_hw",
-                "rt_keccak4x_hw",
-                "rt_ntt_avx2",
-                "rt_pqmul_avx2",
-                "rt_sha256_blocks_shani"
-            ]
+            xav_append_fast(
+                [
+                    "rt_aead_hw_probe",
+                    "rt_sha512_hw_probe",
+                    "rt_pqc_hw_probe",
+                    "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes128_gcm_hw",
+                    "rt_aead_aes256_gcm_hw",
+                    "rt_aead_chacha20_avx2",
+                    "rt_sha512_blocks_hw",
+                    "rt_keccak1x_hw",
+                    "rt_keccak4x_hw",
+                    "rt_ntt_avx2",
+                    "rt_pqmul_avx2",
+                    "rt_sha256_blocks_shani",
+                    "rt_ecc_hw_probe"
+                ],
+                xcl_x64_ecc_leaves()
+            )
     end.
 
 %% Arch info (vec sp-key flags-key vector-keys pubm) for policy kind pk.
@@ -2576,24 +2618,57 @@ xcl_x86_sse(Code, P0, Q, End, Pf, Rex, B) ->
         end
     end.
 
-%% Three-byte map 0F 38 (pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+%% ADX preserves every flag except its own carry bit. The shared flags key joins all flags, so it is both read
+%% and written, even when the two explicit operands are public.
+% -spec xcl_x86_adx(string(), integer(), integer(), integer(), integer(), integer()) -> any().
+xcl_x86_adx(Code, P0, Q, End, Pf, Rex) ->
+    Mr = xcl_modrm(Code, al_wrap((Q + 1)), End, Rex),
+    case (Mr =:= nil orelse Mr =:= []) of
+        true -> xcl_bad(0, "truncated ADX operand");
+        false ->
+            G = al_at(Mr, 2),
+            N = al_wrap((al_wrap((al_wrap((Q - P0)) + 1)) + al_at(Mr, 0))),
+            xcl_eop(
+                N,
+                0,
+                Mr,
+                [al_at(Mr, 3)],
+                case ((Rex band 8) =:= 0) of
+                    true -> 4;
+                    false -> 8
+                end,
+                true,
+                nil,
+                [G, 80],
+                [G, 80],
+                case (Pf =:= 1) of
+                    true -> "adcx";
+                    false -> "adox"
+                end
+            )
+    end.
+
+%% Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
 % -spec xcl_x86_0f38(string(), integer(), integer(), integer(), integer(), integer()) -> any().
 xcl_x86_0f38(Code, P0, Q, End, Pf, Rex) ->
     case (Q >= End) of
         true -> xcl_bad(0, "truncated");
         false ->
             B = al_at(Code, Q),
-            case ((Pf =:= 1) andalso al_truthy(member(B, [0, 220, 221, 222, 223, 4, 11, 28, 29, 30]))) of
-                true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sse38", nil, nil, nil);
-                false -> case ((Pf =:= 1) andalso (B =:= 219)) of
-                    true -> xcl_xop(Code, P0, Q, End, Rex, 1, 16, 0, "aesimc", nil, nil, nil);
-                    false -> case ((Pf =:= 1) andalso (B =:= 23)) of
-                        true -> xcl_xop(Code, P0, Q, End, Rex, 3, 16, 0, "ptest", nil, nil, nil);
-                        false -> case ((Pf =:= 0) andalso (B =:= 203)) of
-                            true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha256rnds2", nil, nil, [16]);
-                            false -> case ((Pf =:= 0) andalso ((B =:= 204) orelse (B =:= 205))) of
-                                true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha256msg", nil, nil, nil);
-                                false -> xcl_bad(al_wrap((al_wrap((Q - P0)) + 1)), ("unknown opcode 0x0f 0x38 0x" ++ xcl_hex(B)))
+            case ((B =:= 246) andalso ((Pf =:= 1) orelse (Pf =:= 4))) of
+                true -> xcl_x86_adx(Code, P0, Q, End, Pf, Rex);
+                false -> case ((Pf =:= 1) andalso al_truthy(member(B, [0, 220, 221, 222, 223, 4, 11, 28, 29, 30]))) of
+                    true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sse38", nil, nil, nil);
+                    false -> case ((Pf =:= 1) andalso (B =:= 219)) of
+                        true -> xcl_xop(Code, P0, Q, End, Rex, 1, 16, 0, "aesimc", nil, nil, nil);
+                        false -> case ((Pf =:= 1) andalso (B =:= 23)) of
+                            true -> xcl_xop(Code, P0, Q, End, Rex, 3, 16, 0, "ptest", nil, nil, nil);
+                            false -> case ((Pf =:= 0) andalso (B =:= 203)) of
+                                true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha256rnds2", nil, nil, [16]);
+                                false -> case ((Pf =:= 0) andalso ((B =:= 204) orelse (B =:= 205))) of
+                                    true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sha256msg", nil, nil, nil);
+                                    false -> xcl_bad(al_wrap((al_wrap((Q - P0)) + 1)), ("unknown opcode 0x0f 0x38 0x" ++ xcl_hex(B)))
+                                end
                             end
                         end
                     end
@@ -2791,7 +2866,7 @@ xcl_vex_op(Code, P0, Q, End, Rx, Mm, Pp, L, V) ->
         false ->
             F = xcl_vex_form(Mm, Pp, O),
             Mr = xcl_modrm(Code, al_wrap((Q + 1)), End, Rx),
-            case ((F =:= 0) orelse (Mr =:= nil orelse Mr =:= [])) of
+            case ((F =:= 0) orelse (Mr =:= nil orelse Mr =:= []) orelse ((F =:= 8) andalso (not (L =:= 0)))) of
                 true -> xcl_bad(N1, ("unmodeled VEX opcode map " ++ al_str(Mm) ++ " 0x" ++ xcl_hex(O)));
                 false ->
                     Isz = case ((Mm =:= 3) orelse ((Mm =:= 1) andalso (O >= 112) andalso (O =< 115))) of

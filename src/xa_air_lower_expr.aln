@@ -563,21 +563,29 @@
     ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
     ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
     ((and (fx= argc 6) (or (equal bn "u8-vec-hamming-rows") (equal bn "u8-vec-adc-rows"))) 5)
-    ((or (and (fx= argc 4) (equal bn "f64-beam-reset")) (and (fx= argc 7) (equal bn "f64-beam-merge"))
-         (and (fx= argc 2) (equal bn "f64-beam-pop")) (and (fx= argc 3) (equal bn "f64-beam-sort"))
-         (and (fx= argc 10) (equal bn "f32-vec-rng-select"))
-         (and (fx= argc 10) (equal bn "f32-beam-step"))
-         (and (fx= argc 10) (equal bn "f32-beam-search"))
-         (and (fx= argc 4) (or (equal bn "i64-vec-ntt") (equal bn "i64-vec-pqmul"))))
+    ((or (and (fx= argc 4) (equal bn "f64-beam-reset"))
+       (and (fx= argc 7) (equal bn "f64-beam-merge"))
+       (and (fx= argc 2) (equal bn "f64-beam-pop"))
+       (and (fx= argc 3) (equal bn "f64-beam-sort"))
+       (and (fx= argc 10) (equal bn "f32-vec-rng-select"))
+       (and (fx= argc 10) (equal bn "f32-beam-step"))
+       (and (fx= argc 10) (equal bn "f32-beam-search"))
+       (and (fx= argc 4)
+         (or (equal bn "i64-vec-ntt")
+           (equal bn "i64-vec-pqmul")
+           (equal bn "i64-vec-ecc"))))
      0)
     (t -1)))
 
 ;; Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-;; `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+;; `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, else f64-vec.
 (def xa-air-l-ro-upd-base (bn)
   (cond
     ((equal bn "f32-vec-rng-select") "i32-vec")
-    ((or (equal bn "i64-vec-ntt") (equal bn "i64-vec-pqmul")) "i64-vec")
+    ((or (equal bn "i64-vec-ntt")
+       (equal bn "i64-vec-pqmul")
+       (equal bn "i64-vec-ecc"))
+     "i64-vec")
     (t "f64-vec")))
 
 ;; Argument index of the container an ownership-preserving update builtin returns, else -1.
@@ -1898,7 +1906,6 @@
 
          (t
           (xa-air-l-cont (list 'err "air-lower: unknown continuation frame") rem st)))))))
-
 
 ;; Upgrade `(name type)` destination specs into `(name type nil)` block-parameter triples with empty fact lists.
 (def xa-air-l-params-add-nil-facts (dsts acc)

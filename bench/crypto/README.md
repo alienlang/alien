@@ -6,7 +6,7 @@ Pinned, interleaved, SHA-256-cross-verified comparison of Alien `-O2` against Op
 
 ```sh
 mkdir -p /tmp/crypto-bench
-./bench/crypto/run.aln /tmp/crypto-bench 7 5    # <scratch-dir> <cpu-pin> [rounds, default 5]
+GOFIPS140=off ./bench/crypto/run.aln /tmp/crypto-bench 7 5    # <scratch-dir> <cpu-pin> [rounds, default 5]
 ```
 
 The runner needs `build/alien` (override with `$ALIEN_BIN`), `taskset` and `uptime`. The OpenSSL arm (`gcc` + OpenSSL >= 3.5 headers and `-lcrypto`, override the compiler with `$CC`) and the Go arm (Go >= 1.26, override with `$ALIEN_GO_BIN`) are optional: a missing tool or a failed build prints `[SKIP] ...` and the run continues with the remaining arms.
@@ -53,26 +53,26 @@ Like the OpenSSL `EVP_PKEY` and Go key objects, which decode and expand a key on
 
 ## Baseline Measurements
 
-Wave 7 re-measurement: AMD EPYC Genoa x86-64 (AES-NI, PCLMULQDQ, VAES, VPCLMULQDQ, SHA-NI, AVX2, AVX-512, BMI2), Linux, one pinned core (`taskset -c 7`), 5 interleaved rounds (`./bench/crypto/run.aln <dir> 7 5`), OpenSSL 3.5.9, Go 1.27.3, Alien `-O2` from this branch. Before timing, all 16 Alien SHA-256 output digests matched OpenSSL bit for bit (16/16) and all 15 workloads Go exports matched Go (15/16, ChaCha20-Poly1305 skipped as described above). Throughput: MB/s (10^6 bytes; AEAD rows count each 16 KiB payload once per seal+open pair) or ops/s.
+AMD EPYC Genoa x86-64, Linux, one pinned core (`taskset -c 7`), five interleaved rounds, OpenSSL 3.5.9, Go 1.27.3 and Alien `-O2` with BMI2+ADX ECC. `GOFIPS140=off` selects the Go standard library rather than the host's certified module, which lacks ML-DSA. Before timing, all 16 Alien SHA-256 output digests matched OpenSSL and all 15 workloads exported by Go matched Go. The host was shared; P-256 verify had a 15.3% interquartile range. Throughput: MB/s (10^6 bytes, counting each AEAD payload once per seal+open pair) or ops/s.
 
 | Workload | Iters | Unit | Alien -O2 | OpenSSL | Go | Alien/OpenSSL | Alien/Go |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| aes128gcm_16k | 20000 | MB/s | 2,264 (+-1.5%) | 7,590 (+-2.1%) | 2,331 (+-3.6%) | **0.30x** | 0.97x |
-| aes256gcm_16k | 20000 | MB/s | 1,964 (+-4.0%) | 6,666 (+-2.1%) | 2,128 (+-1.7%) | **0.29x** | **0.92x** |
-| chacha20poly1305_16k | 10000 | MB/s | 1,188 (+-0.2%) | 1,646 (+-0.2%) | SKIP | **0.72x** | n/a |
-| sha256_64k | 10000 | MB/s | 1,449 (+-0.1%) | 1,446 (+-0.1%) | 1,446 (+-0.1%) | 1.00x | 1.00x |
-| sha512_64k | 10000 | MB/s | 643 (+-2.3%) | 824 (+-2.5%) | 722 (+-1.9%) | **0.78x** | **0.89x** |
-| sha3_256_16k | 2000 | MB/s | 368 (+-3.8%) | 434 (+-0.3%) | 314 (+-1.9%) | **0.85x** | 1.17x |
-| x25519 | 1000 | ops/s | 10,127 (+-0.9%) | 15,224 (+-0.3%) | 11,652 (+-3.7%) | **0.67x** | **0.87x** |
-| ed25519_sign | 1000 | ops/s | 20,469 (+-5.2%) | 31,356 (+-4.0%) | 44,980 (+-4.3%) | **0.65x** | **0.46x** |
-| ed25519_verify | 1000 | ops/s | 5,397 (+-0.5%) | 10,825 (+-4.9%) | 19,901 (+-4.6%) | **0.50x** | **0.27x** |
-| p256_sign | 1000 | ops/s | 13,904 (+-0.1%) | 43,991 (+-1.5%) | 38,611 (+-1.0%) | **0.32x** | **0.36x** |
-| p256_verify | 1000 | ops/s | 5,134 (+-0.3%) | 16,989 (+-0.7%) | 14,822 (+-0.5%) | **0.30x** | **0.35x** |
-| mlkem768_keygen | 1000 | ops/s | 34,485 (+-1.0%) | 21,174 (+-5.7%) | 15,102 (+-4.5%) | 1.63x | 2.28x |
-| mlkem768_encaps | 1000 | ops/s | 64,089 (+-0.7%) | 33,885 (+-1.8%) | 14,731 (+-2.0%) | 1.89x | 4.35x |
-| mlkem768_decaps | 1000 | ops/s | 40,135 (+-0.4%) | 21,892 (+-1.2%) | 14,931 (+-1.8%) | 1.83x | 2.69x |
-| mldsa65_sign | 100 | ops/s | 1,297 (+-4.9%) | 999 (+-5.3%) | 1,358 (+-0.7%) | 1.30x | **0.95x** |
-| mldsa65_verify | 300 | ops/s | 13,448 (+-3.3%) | 5,280 (+-0.9%) | 10,920 (+-0.7%) | 2.55x | 1.23x |
+| aes128gcm_16k | 20000 | MB/s | 5,621 (+-0.2%) | 7,013 (+-3.3%) | 2,278 (+-4.5%) | **0.80x** | 2.47x |
+| aes256gcm_16k | 20000 | MB/s | 5,082 (+-1.4%) | 6,459 (+-0.3%) | 2,076 (+-1.2%) | **0.79x** | 2.45x |
+| chacha20poly1305_16k | 10000 | MB/s | 1,165 (+-3.9%) | 1,618 (+-1.0%) | SKIP | **0.72x** | n/a |
+| sha256_64k | 10000 | MB/s | 1,435 (+-0.6%) | 1,437 (+-0.5%) | 1,428 (+-0.9%) | 1.00x | 1.00x |
+| sha512_64k | 10000 | MB/s | 633 (+-0.5%) | 823 (+-1.6%) | 719 (+-2.2%) | **0.77x** | **0.88x** |
+| sha3_256_16k | 2000 | MB/s | 374 (+-4.0%) | 421 (+-0.6%) | 310 (+-0.6%) | **0.89x** | 1.21x |
+| x25519 | 1000 | ops/s | 16,302 (+-3.0%) | 14,687 (+-1.9%) | 11,091 (+-2.6%) | 1.11x | 1.47x |
+| ed25519_sign | 1000 | ops/s | 34,360 (+-2.8%) | 30,409 (+-2.3%) | 45,634 (+-1.0%) | 1.13x | **0.75x** |
+| ed25519_verify | 1000 | ops/s | 15,227 (+-0.7%) | 11,126 (+-6.1%) | 18,310 (+-10.0%) | 1.37x | **0.83x** |
+| p256_sign | 1000 | ops/s | 26,848 (+-4.6%) | 41,003 (+-0.6%) | 35,765 (+-2.0%) | **0.65x** | **0.75x** |
+| p256_verify | 1000 | ops/s | 9,897 (+-15.3%) | 16,374 (+-3.3%) | 14,349 (+-1.4%) | **0.60x** | **0.69x** |
+| mlkem768_keygen | 1000 | ops/s | 34,196 (+-1.5%) | 19,358 (+-1.9%) | 14,627 (+-1.4%) | 1.77x | 2.34x |
+| mlkem768_encaps | 1000 | ops/s | 64,434 (+-5.6%) | 28,744 (+-1.6%) | 14,158 (+-3.4%) | 2.24x | 4.55x |
+| mlkem768_decaps | 1000 | ops/s | 40,393 (+-2.7%) | 18,977 (+-2.1%) | 14,672 (+-1.2%) | 2.13x | 2.75x |
+| mldsa65_sign | 100 | ops/s | 1,801 (+-0.9%) | 992 (+-0.5%) | 1,353 (+-1.3%) | 1.82x | 1.33x |
+| mldsa65_verify | 300 | ops/s | 17,710 (+-1.0%) | 5,338 (+-0.8%) | 4,696 (+-2.7%) | 3.32x | 3.77x |
 
 ### SIMD PQC, scalar Keccak and pre-expanded keys: before vs after
 

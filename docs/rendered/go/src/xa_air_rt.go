@@ -776,6 +776,15 @@ func xaAirRtNogcExtP(fnm any) any {
 		alEqual(fnm, "rt_keccak1x_hw") ||
 		alEqual(fnm, "rt_pqmul_avx2") ||
 		alEqual(fnm, "rt_ntt_avx2") ||
+		alEqual(fnm, "rt_ecc_hw_probe") ||
+		alEqual(fnm, "rt_fe25519_mul_hw") ||
+		alEqual(fnm, "rt_fe25519_sq_hw") ||
+		alEqual(fnm, "rt_p256_mont_mul_hw") ||
+		alEqual(fnm, "rt_p256_mont_sq_hw") ||
+		alEqual(fnm, "rt_fe25519_add_hw") ||
+		alEqual(fnm, "rt_fe25519_sub_hw") ||
+		alEqual(fnm, "rt_p256_add_hw") ||
+		alEqual(fnm, "rt_p256_sub_hw") ||
 		alEqual(fnm, "rt_ffi_bmi2_probe") ||
 		alEqual(fnm, "rt_ffi_leb128_dec_bmi2") ||
 		alEqual(fnm, "rt_ffi_leb128_enc_bmi2"))
@@ -806,15 +815,24 @@ func xaAirRtDefaultSigs() any {
 	m_21 := xaSbPut("rt_keccak1x_hw", []any{"i64"}, m_20)
 	m_22 := xaSbPut("rt_pqmul_avx2", []any{"i64"}, m_21)
 	m_23 := xaSbPut("rt_ntt_avx2", []any{"i64"}, m_22)
-	m_24 := xaSbPut("rt_ffi_bmi2_probe", []any{"i64"}, m_23)
-	m_25 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"val"}, m_24)
-	m_26 := xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"val"}, m_25)
-	m_27 := xaSbPut("rt_b_xa_try", []any{"val"}, m_26)
-	m_28 := xaSbPut("rt_unwind_return", nil, m_27)
-	m_29 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_28)
-	m_30 := xaSbPut("rt_restore_heap_regs", nil, m_29)
-	m_31 := xaSbPut("xa_init_program", nil, m_30)
-	return m_31
+	m_24 := xaSbPut("rt_ecc_hw_probe", []any{"i64"}, m_23)
+	m_25 := xaSbPut("rt_fe25519_mul_hw", []any{"i64"}, m_24)
+	m_26 := xaSbPut("rt_fe25519_sq_hw", []any{"i64"}, m_25)
+	m_27 := xaSbPut("rt_p256_mont_mul_hw", []any{"i64"}, m_26)
+	m_28 := xaSbPut("rt_p256_mont_sq_hw", []any{"i64"}, m_27)
+	m_29 := xaSbPut("rt_fe25519_add_hw", []any{"i64"}, m_28)
+	m_30 := xaSbPut("rt_fe25519_sub_hw", []any{"i64"}, m_29)
+	m_31 := xaSbPut("rt_p256_add_hw", []any{"i64"}, m_30)
+	m_32 := xaSbPut("rt_p256_sub_hw", []any{"i64"}, m_31)
+	m_33 := xaSbPut("rt_ffi_bmi2_probe", []any{"i64"}, m_32)
+	m_34 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"val"}, m_33)
+	m_35 := xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"val"}, m_34)
+	m_36 := xaSbPut("rt_b_xa_try", []any{"val"}, m_35)
+	m_37 := xaSbPut("rt_unwind_return", nil, m_36)
+	m_38 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_37)
+	m_39 := xaSbPut("rt_restore_heap_regs", nil, m_38)
+	m_40 := xaSbPut("xa_init_program", nil, m_39)
+	return m_40
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

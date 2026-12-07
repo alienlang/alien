@@ -214,7 +214,7 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
         "str"
     } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
         "str"
-    } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul")))) {
+    } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
         "i64-vec"
     } else {
         0
@@ -271,6 +271,14 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
     } else if ((argc == 4) && (hn == "i64-vec-pqmul")) {
         if (idx < 3) {
             "i64-vec"
+        } else {
+            1
+        }
+    } else if ((argc == 4) && (hn == "i64-vec-ecc")) {
+        if (idx == 0) {
+            "i64-vec"
+        } else if (idx == 1) {
+            "str"
         } else {
             1
         }
@@ -475,7 +483,7 @@ pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
     )
 }
 
-/// The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+/// The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 /// forms, each returning an i64-vec or raising.
 pub fn xa_word_ntt_rt_p(rtn: Val) -> Val {
     xa_str_in(
@@ -483,7 +491,9 @@ pub fn xa_word_ntt_rt_p(rtn: Val) -> Val {
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
         "rt_b_i64_vec_pqmul",
-        "rt_fbip_i64_vec_pqmul"
+        "rt_fbip_i64_vec_pqmul",
+        "rt_b_i64_vec_ecc",
+        "rt_fbip_i64_vec_ecc"
     )
 }
 
@@ -513,7 +523,9 @@ pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
         "rt_b_bytes_keccak_xof4x",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",
-        "rt_fbip_i64_vec_pqmul"
+        "rt_fbip_i64_vec_pqmul",
+        "rt_b_i64_vec_ecc",
+        "rt_fbip_i64_vec_ecc"
     )
 }
 

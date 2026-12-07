@@ -860,10 +860,11 @@ func xaAirM4bNonjitStubsIr(rtNames any) any {
 	a3 := func() any { if (xaSbHasP("rt_w2s_jit_cli_cleanup", rtNames) == nil) { return xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) }; return a2 }()
 	base := reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3))
 	withAead := func() any { if alTruthy(xaRtAeadNeededP(rtNames)) { return xaAppendFast(base, xaRtAeadX64Ir()) }; return base }()
+	withEcc := func() any { if alTruthy(xaRtEccNeededP(rtNames)) { return xaAppendFast(withAead, xaRtEccX64Ir()) }; return withAead }()
 	if alTruthy(xaRtFfiBmi2NeededP(rtNames)) {
-		return xaAppendFast(withAead, xaRtFfiBmi2X64Ir())
+		return xaAppendFast(withEcc, xaRtFfiBmi2X64Ir())
 	} else {
-		return withAead
+		return withEcc
 	}
 }
 
@@ -879,7 +880,7 @@ func xaAirM4bJitErrI64Stubs(i any, acc any) any {
 	}
 }
 
-// Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD HW leaves for M4b.
+// Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD + ECC HW leaves for M4b.
 func xaAirM4bJitCompatIr() any {
 	return xaAppendFast(
 		reverse(
@@ -909,7 +910,7 @@ func xaAirM4bJitCompatIr() any {
 				),
 			),
 		),
-		xaAppendFast(xaRtAeadX64Ir(), xaRtFfiBmi2X64Ir()),
+		xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir())),
 	)
 }
 

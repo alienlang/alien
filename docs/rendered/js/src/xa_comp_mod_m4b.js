@@ -802,10 +802,11 @@ function xaAirM4bNonjitStubsIr(rtNames) {
   );
   const base = reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3));
   const withAead = (al_truthy(xaRtAeadNeededP(rtNames)) ? xaAppendFast(base, xaRtAeadX64Ir()) : base);
+  const withEcc = (al_truthy(xaRtEccNeededP(rtNames)) ? xaAppendFast(withAead, xaRtEccX64Ir()) : withAead);
   if (al_truthy(xaRtFfiBmi2NeededP(rtNames))) {
-    return xaAppendFast(withAead, xaRtFfiBmi2X64Ir());
+    return xaAppendFast(withEcc, xaRtFfiBmi2X64Ir());
   } else {
-    return withAead;
+    return withEcc;
   }
 }
 
@@ -818,7 +819,7 @@ function xaAirM4bJitErrI64Stubs(i, acc) {
   }
 }
 
-/** Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD HW leaves for M4b. */
+/** Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD + ECC HW leaves for M4b. */
 function xaAirM4bJitCompatIr() {
   return xaAppendFast(
     reverse(
@@ -845,7 +846,7 @@ function xaAirM4bJitCompatIr() {
         jmp("rt_i64_to_val")
       ))
     ),
-    xaAppendFast(xaRtAeadX64Ir(), xaRtFfiBmi2X64Ir())
+    xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir()))
   );
 }
 

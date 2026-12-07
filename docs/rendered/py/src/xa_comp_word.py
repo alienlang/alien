@@ -214,7 +214,7 @@ def xa_word_ret_type(hn, argc):
         return "str"
     elif (al_equal(argc, 1) and al_truthy(xa_word_sha512_p(hn))):
         return "str"
-    elif (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul"))):
+    elif (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))):
         return "i64-vec"
     else:
         return 0
@@ -264,6 +264,13 @@ def xa_word_arg_type(hn, argc, idx):
     elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-pqmul")):
         if (idx < 3):
             return "i64-vec"
+        else:
+            return 1
+    elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ecc")):
+        if al_equal(idx, 0):
+            return "i64-vec"
+        elif al_equal(idx, 1):
+            return "str"
         else:
             return 1
     else:
@@ -450,7 +457,7 @@ def xa_word_rt_arity1_p(rtn):
         )
     )
 
-# The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+# The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 # forms, each returning an i64-vec or raising.
 def xa_word_ntt_rt_p(rtn):
     return xa_str_in(
@@ -458,7 +465,9 @@ def xa_word_ntt_rt_p(rtn):
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
         "rt_b_i64_vec_pqmul",
-        "rt_fbip_i64_vec_pqmul"
+        "rt_fbip_i64_vec_pqmul",
+        "rt_b_i64_vec_ecc",
+        "rt_fbip_i64_vec_ecc"
     )
 
 # Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
@@ -486,7 +495,9 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_bytes_keccak_xof4x",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",
-        "rt_fbip_i64_vec_pqmul"
+        "rt_fbip_i64_vec_pqmul",
+        "rt_b_i64_vec_ecc",
+        "rt_fbip_i64_vec_ecc"
     )
 
 # True when both backend kits give runtime label `rtn` the fixed arity `n`.

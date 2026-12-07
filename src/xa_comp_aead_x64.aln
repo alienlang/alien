@@ -2253,3 +2253,178 @@
       xa-rt-keccak4x-onto
       xa-rt-ntt-avx2-onto
       xa-rt-pqmul-avx2-onto)))
+
+;;; ----------------------------------------------------------------------------
+;;; 9. BMI2 + ADX field multiply leaves for the `i64-vec-ecc` VM (GF(2^255 - 19) and Montgomery P-256)
+;;; ----------------------------------------------------------------------------
+;;; `rt_fe25519_mul_hw` / `rt_p256_mont_mul_hw(rdi = d, rsi = a, rdx = b)` and `rt_fe25519_sq_hw` /
+;;; `rt_p256_mont_sq_hw(rdi = d, rsi = a, rdx = n >= 1)` (n squarings) on 4 x 64-bit little-endian slots: a mulx
+;;; schoolbook product with the two adcx / adox carry chains into r8..r15, then the fold by 38 (result below 2^256)
+;;; or the word-serial Montgomery reduction (m = t[i] since -p^-1 = 1 mod 2^64, result canonical below p via cmovc).
+;;; Straight-line code: no secret branch or address, no stack data but the public squaring count; rax..rdx, rsi and
+;;; r8..r11 are zeroed and rbx, rbp, r12..r15 restored before `ret` (rax = 1).
+
+;; Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.
+(def- xa-ecc-adx (acc pfx dst src)
+  (xa-aead-emit-bytes acc (list pfx (+ 72 (if (>= dst 8) 4 0) (if (>= src 8) 1 0)) 15 56 246 (xa-aead-modrm dst src))))
+
+;; Emit a REX.W group-1 `op r64, imm8` (ext 5 = sub, 3 = sbb; imm sign-extended).
+(def- xa-ecc-grp1-i8 (acc ext r imm)
+  (xa-aead-emit-bytes acc (list (+ 72 (if (>= r 8) 1 0)) 131 (+ 192 (* ext 8) (mod r 8)) (fxand imm 255))))
+
+;; Emit `cmovc r64 dst, r64 src`.
+(def- xa-ecc-cmovc (acc dst src)
+  (xa-aead-emit-bytes acc (list (+ 72 (if (>= dst 8) 4 0) (if (>= src 8) 1 0)) 15 66 (xa-aead-modrm dst src))))
+
+;; One product row i >= 1: t[i..i+4) += a * b_i with t[i+4] fresh (rcx, rbp scratch, rax zeroed with the flags).
+(def- xa-ecc-row (acc i bb)
+  (let* ((t (+ 8 i))
+         (a0 (xa-asm (xa-aead-ldq acc 2 bb (* 8 i)) (xor-rr 0 0)))
+         (a1 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx-m a0 5 1 6 0) 102 t 1) 243 (+ t 1) 5))
+         (a2 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx-m a1 5 1 6 8) 102 (+ t 1) 1) 243 (+ t 2) 5))
+         (a3 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx-m a2 5 1 6 16) 102 (+ t 2) 1) 243 (+ t 3) 5)))
+    (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx-m a3 (+ t 4) 1 6 24) 102 (+ t 3) 1) 243 (+ t 4) 0) 102 (+ t 4) 0)))
+
+;; t[0..8) in r8..r15 = [rsi] * [bb] (bb = rbx for a product, rsi for a square).
+(def- xa-ecc-prod (acc bb)
+  (let* ((a0 (xa-aead-mulx-m (xa-aead-ldq acc 2 bb 0) 9 8 6 0))
+         (a1 (xa-asm (xa-aead-mulx-m a0 10 1 6 8) (add-rr 9 1)))
+         (a2 (xa-asm (xa-aead-mulx-m a1 11 1 6 16) (adc-rr 10 1)))
+         (a3 (xa-aead-adc-ri8 (xa-asm (xa-aead-mulx-m a2 12 1 6 24) (adc-rr 11 1)) 12 0)))
+    (xa-ecc-row (xa-ecc-row (xa-ecc-row a3 1 bb) 2 bb) 3 bb)))
+
+;; t[0..8) in r8..r15 = [rsi]^2: the six cross products on the adcx / adox chains, doubled, plus the four squares
+;; (rcx, rbp, rbx scratch).
+(def- xa-ecc-sqr (acc)
+  (let* ((a0 (xa-aead-mulx-m (xa-aead-mulx-m (xa-aead-ldq acc 2 6 0) 10 9 6 8) 11 1 6 16))
+         (a1 (xa-asm (xa-aead-mulx-m (xa-asm a0 (xor-rr 0 0) (adc-rr 10 1)) 12 5 6 24) (mov-rm 2 6 8) (adc-rr 11 5)))
+         (a2 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx-m (xa-asm (xa-aead-adc-ri8 a1 12 0) (xor-rr 13 13)) 5 1 6 16) 102 11 1)
+               243 12 5))
+         (a3 (xa-ecc-adx (xa-ecc-adx (xa-asm (xa-aead-mulx-m a2 5 1 6 24) (mov-rm 2 6 16)) 102 12 1) 243 13 5))
+         (a4 (xa-asm (xa-aead-mulx-m (xa-aead-adc-ri8 a3 13 0) 14 1 6 24) (mov-rm 2 6 0) (xor-rr 15 15)))
+         (a5 (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx a4 102 9 9) 243 13 1) 102 10 10) 243 14 15))
+         (a6 (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-asm (xa-aead-mulx a5 5 8 2) (mov-rm 2 6 8)) 102 11 11) 243 9 5) 102 12 12))
+         (a7 (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-asm (xa-aead-mulx a6 3 1 2) (mov-rm 2 6 16)) 102 13 13) 243 10 1) 102 14 14))
+         (a8 (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-asm (xa-aead-mulx a7 5 1 2) (mov-rm 2 6 24)) 243 11 3)
+                                       102 15 15) 243 12 1) 243 13 5)))
+    (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a8 3 1 2) 243 14 1) 243 15 3)))
+
+;; Store r(base)..r(base + 3) to [rdi].
+(def- xa-ecc-store4 (acc base)
+  (xa-aead-stq (xa-aead-stq (xa-aead-stq (xa-aead-stq acc 7 0 base) 7 8 (+ base 1)) 7 16 (+ base 2)) 7 24 (+ base 3)))
+
+;; [rdi] = r8..r11 + 38 r12..r15, folded below 2^256.
+(def- xa-ecc-red25519 (acc)
+  (let* ((a0 (xa-asm acc (mov-ri 2 38) (xor-rr 0 0)))
+         (a1 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a0 5 1 12) 102 8 1) 243 9 5))
+         (a2 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a1 5 1 13) 102 9 1) 243 10 5))
+         (a3 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a2 5 1 14) 102 10 1) 243 11 5))
+         (a4 (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a3 12 1 15) 102 11 1) 243 12 0) 102 12 0))
+         (a5 (xa-asm (xa-aead-mulx a4 5 1 12) (add-rr 8 1) (adc-rr 9 0) (adc-rr 10 0) (adc-rr 11 0)
+               (sbb-rr 1 1) (and-ri 1 38) (add-rr 8 1))))
+    (xa-ecc-store4 a5 8)))
+
+;; One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]), carries into
+;; rbx.
+(def- xa-ecc-pstep (acc i)
+  (let* ((t (+ 8 i))
+         (a0 (xa-asm (xa-aead-mulx (xa-asm acc (mov-rr 2 t)) 5 1 6) (mov-rr 0 t) (shl-ri 0 32) (shr-ri 2 32)
+               (add-rr (+ t 1) 0) (adc-rr (+ t 2) 2) (adc-rr (+ t 3) 1) (adc-rr (+ t 4) 5))))
+    (xa-ecc-adc0 a0 (+ t 5))))
+
+;; Propagate the carry through r(k)..r15 into rbx.
+(def- xa-ecc-adc0 (acc k)
+  (if (> k 15) (xa-aead-adc-ri8 acc 3 0) (xa-ecc-adc0 (xa-aead-adc-ri8 acc k 0) (+ k 1))))
+
+;; [rdi] = r8..r15 * 2^-256 mod p, canonical (four steps, then subtract p unless it borrows: cmovc keeps the sum).
+(def- xa-ecc-redp256 (acc)
+  (let* ((a0 (xa-asm acc (mov-ri 6 -4294967295) (xor-rr 3 3)))
+         (a1 (xa-ecc-pstep (xa-ecc-pstep (xa-ecc-pstep (xa-ecc-pstep a0 0) 1) 2) 3))
+         (a2 (xa-asm a1 (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15) (mov-ri 0 4294967295)))
+         (a3 (xa-ecc-grp1-i8 (xa-asm (xa-ecc-grp1-i8 a2 5 12 -1) (sbb-rr 13 0)) 3 14 0))
+         (a4 (xa-ecc-grp1-i8 (xa-asm a3 (sbb-rr 15 6)) 3 3 0))
+         (a5 (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc a4 12 8) 13 9) 14 10) 15 11)))
+    (xa-ecc-store4 a5 12)))
+
+;; Reduction for field f (0 = 2^255 - 19, 1 = P-256).
+(def- xa-ecc-red (acc f) (if (= f 0) (xa-ecc-red25519 acc) (xa-ecc-redp256 acc)))
+
+;; Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1.
+(def- xa-ecc-exit (acc)
+  (xa-asm acc (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (xor-rr 11 11)
+    (pop 15) (pop 14) (pop 13) (pop 12) (pop 5) (pop 3) (mov-ri 0 1) (ret)))
+
+;; Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a * b in field f.
+(def- xa-rt-ecc-mul-onto (acc lbl f)
+  (let ((a0 (xa-asm acc (label lbl) (push 3) (push 5) (push 12) (push 13) (push 14) (push 15) (mov-rr 3 2))))
+    (xa-ecc-exit (xa-ecc-red (xa-ecc-prod a0 3) f))))
+
+;; Emit `lbl(rdi = d, rsi = a, rdx = n)`: d = a^(2^n) in field f (n >= 1 squarings; the public count lives at [rsp]).
+(def- xa-rt-ecc-sq-onto (acc lbl f)
+  (let* ((lp (cat ".L" lbl "_lp"))
+         (a0 (xa-asm acc (label lbl) (push 3) (push 5) (push 12) (push 13) (push 14) (push 15) (push 2) (label lp)))
+         (a1 (xa-ecc-red (xa-ecc-sqr a0) f)))
+    (xa-ecc-exit (xa-asm a1 (mov-rr 6 7) (mov-rm 0 4 0) (sub-ri 0 1) (mov-mr 4 0 0) (jcc "ne" lp) (pop 0) (xor-rr 0 0)))))
+
+;; Load [rsi] into r8..r11 and add (sub-p nil) or subtract [rdx] with the carry chain.
+(def- xa-ecc-load-op (acc sub-p)
+  (let ((a0 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq acc 8 6 0) 9 6 8) 10 6 16) 11 6 24)))
+    (xa-aead-gm (xa-aead-gm (xa-aead-gm (xa-aead-gm a0 (if sub-p '(43) '(3)) 8 2 0 nil) (if sub-p '(27) '(19)) 9 2 8 nil)
+                  (if sub-p '(27) '(19)) 10 2 16 nil)
+      (if sub-p '(27) '(19)) 11 2 24 nil)))
+
+;; Fold the carry (add) or borrow (sub) of r8..r11 twice as +-38 (GF(2^255 - 19), result below 2^256).
+(def- xa-ecc-fold38 (acc sub-p)
+  (let* ((e (if sub-p 3 2))
+         (a0 (xa-asm acc (sbb-rr 0 0) (and-ri 0 38)))
+         (a1 (if sub-p (xa-asm a0 (sub-rr 8 0)) (xa-asm a0 (add-rr 8 0))))
+         (a2 (xa-ecc-grp1-i8 (xa-ecc-grp1-i8 (xa-ecc-grp1-i8 a1 e 9 0) e 10 0) e 11 0))
+         (a3 (xa-asm a2 (sbb-rr 0 0) (and-ri 0 38))))
+    (if sub-p (xa-asm a3 (sub-rr 8 0)) (xa-asm a3 (add-rr 8 0)))))
+
+;; With rax = 0 (keep) or -1 (add p): r8..r11 += p & rax (rcx, rdx clobbered).
+(def- xa-ecc-addp-mask (acc)
+  (xa-asm acc (mov-ri 1 4294967295) (mov-ri 2 -4294967295) (and-rr 1 0) (and-rr 2 0)
+    (add-rr 8 0) (adc-rr 9 1) (adc-rr 10 6) (adc-rr 11 2)))
+
+;; Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a + b (sub-p nil) or a - b in field f; caller-saved registers only.
+(def- xa-rt-ecc-addsub-onto (acc lbl f sub-p)
+  (let* ((a0 (xa-asm acc (label lbl) (xor-rr 0 0)))
+         (a1 (xa-ecc-load-op a0 sub-p))
+         (a2 (cond ((= f 0) (xa-ecc-fold38 a1 sub-p))
+                   (sub-p (xa-ecc-addp-mask (xa-asm a1 (sbb-rr 0 0) (xor-rr 6 6))))
+                   (t (xa-ecc-addp-mask
+                        (xa-ecc-grp1-i8
+                          (xa-asm (xa-ecc-grp1-i8 (xa-asm a1 (adc-rr 0 0) (mov-ri 1 4294967295) (mov-ri 2 -4294967295)
+                                                    (xor-rr 6 6))
+                                    5 8 -1)
+                            (sbb-rr 9 1) (sbb-rr 10 6) (sbb-rr 11 2))
+                          3 0 0))))))
+    (xa-asm (xa-ecc-store4 a2 8) (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10)
+      (xor-rr 11 11) (mov-ri 0 1) (ret))))
+
+;; Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when BMI2 (CPUID.7.0:EBX bit 8)
+;; and ADX (bit 19) are present (with OSXSAVE + AVX state), else 1.
+(def- xa-rt-ecc-probe-onto (acc)
+  (xa-rt-env-cpuid-probe-onto acc "rt_ecc_hw_probe" ".Lecp_" '(1162431553 1330536270 1599555679 1027818309) 524544 1 3))
+
+;; True when the field VM is present in the shaken runtime routine set `rt-names`.
+(def xa-rt-ecc-needed-p (rt-names)
+  (not (null (xa-sb-has-p "rt_w1d_ecc_hw_flags" rt-names))))
+
+;; Emit the ECC probe and the eight field multiply / add / subtract leaves as an xa-asm IR list.
+(def xa-rt-ecc-x64-ir ()
+  (reverse
+    (xa-rt-ecc-addsub-onto
+      (xa-rt-ecc-addsub-onto
+        (xa-rt-ecc-addsub-onto
+          (xa-rt-ecc-addsub-onto
+            (xa-rt-ecc-sq-onto
+              (xa-rt-ecc-mul-onto
+                (xa-rt-ecc-sq-onto (xa-rt-ecc-mul-onto (xa-rt-ecc-probe-onto nil) "rt_fe25519_mul_hw" 0) "rt_fe25519_sq_hw" 0)
+                "rt_p256_mont_mul_hw" 1)
+              "rt_p256_mont_sq_hw" 1)
+            "rt_fe25519_add_hw" 0 nil)
+          "rt_fe25519_sub_hw" 0 t)
+        "rt_p256_add_hw" 1 nil)
+      "rt_p256_sub_hw" 1 t)))

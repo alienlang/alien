@@ -1233,7 +1233,7 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 		(alEqual(argc, 10) && alEqual(hn, "f32-vec-rng-select")) ||
 		(alEqual(argc, 10) && alEqual(hn, "f32-beam-step")) ||
 		(alEqual(argc, 10) && alEqual(hn, "f32-beam-search")) ||
-		(alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul")))) {
+		(alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
 		return 0
 	} else {
 		return -1

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1221,6 +1221,8 @@ export function xctRtKind(name: string): unknown {
     return "vntt";
   } else if ((al_equal(name, "rt_b_i64_vec_pqmul") || al_equal(name, "rt_fbip_i64_vec_pqmul"))) {
     return "vpqmul";
+  } else if ((al_equal(name, "rt_b_i64_vec_ecc") || al_equal(name, "rt_fbip_i64_vec_ecc"))) {
+    return "vecc";
   } else if ((al_equal(name, "rt_b_bytes_keccak_f1600") ||
     al_equal(name, "rt_b_bytes_keccak_absorb") ||
     al_equal(name, "rt_b_bytes_keccak_sponge") ||
@@ -1322,6 +1324,8 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
     return xctRtNtt(c, name, args, site, where);
   } else if (al_equal(kind, "vpqmul")) {
     return xctRtPqmul(c, name, args, site, where);
+  } else if (al_equal(kind, "vecc")) {
+    return xctRtEcc(c, name, args, site, where);
   } else if (al_equal(kind, "keccak")) {
     return xctRtKeccak(c, name, args, site, where);
   } else if (al_equal(kind, "hmac")) {
@@ -1497,6 +1501,36 @@ export function xctRtPqmul(c: XaiCfgMap, name: string, args: readonly unknown[],
     return [xctRgWriteLoop(c3, xctBaseIds(a0), 16n, taint, fx), a0];
   } else {
     return [xctRgPut(c3, site, null, taint, fx, "i64vec"), xctPtrAv(site, "i64vec")];
+  }
+}
+
+/**
+ * CT summary of `i64-vec-ecc` (`rt_b_` copy, `rt_fbip_` in place): the state pointer and length, the program
+ * string (pointer, length and content: it fixes every lane and code address) and lo / hi must be public; the field
+ * VM touches lanes at program-fixed addresses only, so the state content taint carries over. Lanes are provably in
+ * fixnum range afterwards only when hi carries the statically known sanitize bit (4096 -> tagged bit 32768), which
+ * makes the runtime mask every lane to 52 bits ([0, 2^52)) before returning.
+ */
+export function xctRtEcc(c: XaiCfgMap, name: string, args: readonly unknown[], site: string, where: string): unknown {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a3 = xctArg(args, 3n);
+  const san = (al_truthy(xctKnownP(a3)) ? al_bool((!((xctKo(a3) & 32768n) === 0n))) : null);
+  const c1 = xctNeedPub(xctNeedPub(c, a0, ("object pointer passed to " + name), where), a1, ("program pointer passed to " + name), where);
+  const c2 = xctNeedPub(xctNeedPub(c1, xctArg(args, 2n), ("range passed to " + name), where), a3, ("range passed to " + name), where);
+  const [ms, mfx] = xctRgReadLoop(c2, append(xctBaseIds(a0), xctBaseIds(a1)), 8n, null, true);
+  const [ps, pfx] = xctRgReadLoop(c2, xctBaseIds(a1), 16n, null, true);
+  const [s, fx] = xctRgReadLoop(c2, xctBaseIds(a0), 16n, null, true);
+  const c3 = (
+    al_truthy(ms)
+      ? xctViol(c2, (where + ": secret vector or program length passed to " + name))
+      : c2
+  );
+  const c4 = (al_truthy(ps) ? xctViol(c3, (where + ": secret program passed to " + name)) : c3);
+  if (((san === null) && al_equal(name, "rt_fbip_i64_vec_ecc"))) {
+    return [xctRgWriteLoop(c4, xctBaseIds(a0), 16n, s, null), a0];
+  } else {
+    return [xctRgPut(c4, site, null, s, san, "i64vec"), xctPtrAv(site, "i64vec")];
   }
 }
 
