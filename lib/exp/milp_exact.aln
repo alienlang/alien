@@ -8,6 +8,19 @@
           dual-lower-bound outward-rhs difference-upper add-lower dot-lower dot-upper
           recession? recession-ray anchor? standard-anchor? row-within? basis-lower-bound refined-dual refined-ray negative-column basis-ray basis-anchor?)
 
+  ;; Binary64 |x| exactly as stats_num/abs, expanded inline: --caps builds keep small calls out of line, which would
+  ;; box the operand and the result of every call.
+  (defmacro abs-f (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; The larger operand exactly as stats_num/max-f (the second one on a tie or NaN), expanded inline.
+  (defmacro max-f (x y) `(let ((a# ,x) (b# ,y)) (if (f64> a# b#) a# b#)))
+
+  ;; The smaller operand exactly as stats_num/min-f (the second one on a tie or NaN), expanded inline.
+  (defmacro min-f (x y) `(let ((a# ,x) (b# ,y)) (if (f64< a# b#) a# b#)))
+
+  ;; Finiteness exactly as stats_num/finite? (x - x is zero only for a finite x), expanded inline.
+  (defmacro finite-f? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
   ;; Greatest common divisor of positive fixnum denominators.
   (def- gcd-i64 ((a i64) (b i64)) -> i64
     (if (fx= b 0) a (gcd-i64 b (fx- a (fx* (fx/ a b) b)))))
@@ -15,12 +28,12 @@
   ;; Largest finite absolute entry of d, or -1.0 if any entry is non-finite.
   (def- max-abs ((d f64-vec) (i i64) (best f64)) -> f64
     (if (fx= i (len d)) best
-      (let ((v (n/abs (f64-vec-ref d i))))
-        (if (not (n/finite? v)) -1.0 (max-abs d (fx+ i 1) (n/max-f best v))))))
+      (let ((v (abs-f (f64-vec-ref d i))))
+        (if (not (finite-f? v)) -1.0 (max-abs d (fx+ i 1) (max-f best v))))))
 
   ;; Continued-fraction best rational convergent p/q to x in [0, 1] with 1 <= q <= max-den.
   (def- cf-approx ((x f64) (max-den i64) (p0 i64) (q0 i64) (p1 i64) (q1 i64) (steps i64)) -> (values i64 i64)
-    (if (or (not (n/finite? x)) (f64> x 1e15)) (values p1 q1)
+    (if (or (not (finite-f? x)) (f64> x 1e15)) (values p1 q1)
       (let ((a (f64->int x)))
         (if (and (fx> q1 0) (fx> a (fx/ (fx- max-den q0) q1))) (values p1 q1)
           (let ((p2 (fx+ (fx* a p1) p0)) (q2 (fx+ (fx* a q1) q0)) (rem (f64- x (f64 a))))
@@ -37,7 +50,7 @@
   ;; Collects bounded rational convergents and builds the integer-scaled vector, or nil on LCM overflow past 2^52.
   (def- rat-collect ((d f64-vec) (mx f64) (max-den i64) (ps !i64-vec) (qs !i64-vec) (j i64) (lcm i64)) -> (? f64-vec)
     (if (fx= j (len d)) (rat-build d ps qs lcm (f64-vec-make (len d) 0.0) 0)
-      (let ((r (f64/ (n/abs (f64-vec-ref d j)) mx)))
+      (let ((r (f64/ (abs-f (f64-vec-ref d j)) mx)))
         (if (f64< r 1e-13)
           (rat-collect d mx max-den (put ps j 0) (put qs j 1) (fx+ j 1) lcm)
           (bind ((p i64) (q i64)) (cf-approx r max-den 0 1 1 0 24)
@@ -64,7 +77,7 @@
 
   ;; Common small integral rows use fixnum-sized inputs with no byte conversion.
   (def- exact ((x f64)) -> Dyadic
-    (if (f64< (n/abs x) 4503599627370496.0)
+    (if (f64< (abs-f x) 4503599627370496.0)
       (let ((m (f64->int x))) (if (f64= (f64 m) x) (make-dyadic m 0) (decode x)))
       (decode x)))
 
@@ -134,7 +147,7 @@
   (def- pow2-log2 ((x f64)) -> (? i64)
     (cond
       ((f64= x 1.0) 0)
-      ((not (and (n/finite? x) (f64> x 0.0))) nil)
+      ((not (and (finite-f? x) (f64> x 0.0))) nil)
       (t (let* ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
                 (top (bytes-u16-at b 6)) (exp (fxand (fxshr top 4) 2047))
                 (low (fxand (bytes-u56-at b 0) 4503599627370495)))
@@ -158,7 +171,7 @@
     (if (fx= r h) (if any-nz out nil)
       (let ((pr (f64-vec-ref pi r)))
         (cond
-          ((or (not (n/finite? pr)) (f64< pr 0.0)) nil)
+          ((or (not (finite-f? pr)) (f64< pr 0.0)) nil)
           ((f64= pr 0.0) (build-lambdas pi row-scales extras h (fx+ r 1) out any-nz))
           (t (let ((e1 (pow2-log2 (f64-vec-ref row-scales r)))
                    (e2 (pow2-log2 (f64-vec-ref extras r))))
@@ -240,7 +253,7 @@
   ;; Finds (min . max) binary exponents of nonzero entries in column j across rows 0..h-1.
   (def- col-exp-range ((a f64-vec) (w i64) (h i64) (j i64) (r i64) (lo i64) (hi i64) (found bool)) -> (pair i64 i64)
     (if (fx= r h) (if found (cons lo hi) (cons 0 0))
-      (let ((v (n/abs (f64-vec-ref a (fx+ (fx* r w) j)))))
+      (let ((v (abs-f (f64-vec-ref a (fx+ (fx* r w) j)))))
         (if (f64= v 0.0) (col-exp-range a w h j (fx+ r 1) lo hi found)
           (let ((e (floor-log2 v)))
             (col-exp-range a w h j (fx+ r 1)
@@ -452,7 +465,7 @@
     (if (fx= r h) (if found best nil)
       (let ((pr (f64-vec-ref pi r)))
         (cond
-          ((or (not (n/finite? pr)) (f64< pr 0.0)) nil)
+          ((or (not (finite-f? pr)) (f64< pr 0.0)) nil)
           ((f64= pr 0.0) (max-lam-exp pi row-scales extras h (fx+ r 1) best found))
           (t (let ((e1 (pow2-log2 (f64-vec-ref row-scales r)))
                    (e2 (pow2-log2 (f64-vec-ref extras r))))
@@ -552,10 +565,35 @@
 
   ;; Computes a row or column product, parameterized by stride for the packed matrix.
   (def- cert-dot ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (neg bool) (sum Dyadic)) -> Dyadic
-    (if (fx= i (len x)) sum
-      (let ((v (f64-vec-ref x i)))
-        (cert-dot a x (fx+ k stride) stride (fx+ i 1) neg
-          (term sum (f64-vec-ref a k) (if neg (f64- 0.0 v) v))))))
+    (cert-loop a x k stride i neg (dyadic-value sum) (dyadic-exponent sum)))
+
+  ;; The integer value of an integral lane below 2^52 (the lanes exact maps to exponent 0 without decoding), else nil.
+  (defmacro small-int (x)
+    `(let ((v# ,x)) (if (f64< (abs-f v#) 4503599627370496.0) (let ((m# (f64->int v#))) (if (f64= (f64 m#) v#) m# nil)) nil)))
+
+  ;; The exact strided dot product with the accumulator carried as value * 2^exponent, so no Dyadic is allocated per
+  ;; term; the accumulated value equals the term/plus fold exactly (only the value is ever observed). An integral lane
+  ;; below 2^52 is negated as an integer, so no float is boxed on the fast path.
+  (def- cert-loop ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (neg bool) (sv int) (se i64)) -> Dyadic
+    (if (fx= i (len x)) (make-dyadic sv se)
+      (let ((xv (f64-vec-ref x i)) (av (f64-vec-ref a k)))
+        (if (or (f64= av 0.0) (f64= xv 0.0)) (cert-loop a x (fx+ k stride) stride (fx+ i 1) neg sv se)
+          (let ((ia (small-int av)) (ix (small-int xv)))
+            (if (and (fixnump ia) (fixnump ix)) (cert-add a x k stride i neg sv se (* ia (if neg (fx- 0 ix) ix)) 0)
+              (cert-slow a x k stride i neg sv se av (if neg (f64- 0.0 xv) xv))))))))
+
+  ;; The general term through exact decoding of both lanes.
+  (def- cert-slow ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (neg bool) (sv int) (se i64) (av f64) (b f64)) -> Dyadic
+    (let ((p (exact av)) (q (exact b)))
+      (cert-add a x k stride i neg sv se (* (dyadic-value p) (dyadic-value q)) (fx+ (dyadic-exponent p) (dyadic-exponent q)))))
+
+  ;; Adds the nonzero term v * 2^e to the accumulator without dropping bits below either exponent, then continues.
+  (def- cert-add ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (neg bool) (sv int) (se i64) (v int) (e i64)) -> Dyadic
+    (let ((next (fx+ k stride)) (j (fx+ i 1)))
+      (cond ((and (fixnump sv) (fx= sv 0)) (cert-loop a x next stride j neg v e))
+            ((fx= e se) (cert-loop a x next stride j neg (+ sv v) se))
+            ((fx< e se) (cert-loop a x next stride j neg (+ (* sv (power (fx- se e) 2 1)) v) e))
+            (t (cert-loop a x next stride j neg (+ sv (* v (power (fx- e se) 2 1))) se)))))
 
   ;; Floors the dyadic to an exactly representable binary64 significand and exponent.
   (def- round-down ((v int) (e i64)) -> f64
@@ -576,8 +614,8 @@
   ;; Nudges non-unit ratios outward and verifies the rounded product exactly against the RHS.
   (def- upper-ratio ((b f64) (a f64)) -> (? f64)
     (let* ((v (f64/ b a)) (u (if (or (f64= b 0.0) (f64= a 1.0)) v
-                             (f64+ v (n/max-f 4.9406564584124654e-324 (f64* 5e-16 v)))))
-           (slack (if (n/finite? u) (term (exact (f64- 0.0 b)) a u) (make-dyadic -1 0))))
+                             (f64+ v (max-f 4.9406564584124654e-324 (f64* 5e-16 v)))))
+           (slack (if (finite-f? u) (term (exact (f64- 0.0 b)) a u) (make-dyadic -1 0))))
       (if (>= (dyadic-value slack) 0) u nil)))
 
   ;; Never invents a cap for an unbounded nonnegative coordinate.
@@ -585,50 +623,90 @@
     (if (fx= i (len b)) best
       (let* ((k (fx* i w)) (u (f64-vec-ref b i)) (v (f64-vec-ref a (fx+ k j)))
              (cap (if (and (not (f64< u 0.0)) (f64> v 0.0) (nonnegative-row? a k (fx+ k w))) (upper-ratio u v) nil)))
-        (upper-cap a b w j (fx+ i 1) (cond ((null cap) best) ((null best) cap) (t (n/min-f best cap)))))))
+        (upper-cap a b w j (fx+ i 1) (cond ((null cap) best) ((null best) cap) (t (min-f best cap)))))))
+
+  ;; Reads the exponent of column slot pair j; every stored exponent is a fixnum.
+  (defmacro slot-exp (v j) `(let ((e# (at ,v (fx+ (fx* 2 ,j) 1)))) (if (fixnump e#) e# 0)))
+
+  ;; Seeds each column slot pair 2j, 2j+1 with the exact cost as value and binary exponent.
+  (def- seed-columns ((c f64-vec) (j i64) (out (!vec int))) -> (!vec int)
+    (if (fx= j (len c)) out
+      (let ((d (exact (f64-vec-ref c j))))
+        (seed-columns c (fx+ j 1) (put (put out (fx* 2 j) (dyadic-value d)) (fx+ (fx* 2 j) 1) (dyadic-exponent d))))))
+
+  ;; Adds the nonzero term v * 2^e to column slot pair j without dropping bits below either exponent.
+  (def- slot-add ((out (!vec int)) (j i64) (v int) (e i64)) -> (!vec int)
+    (let* ((k (fx* 2 j)) (sv (at out k)) (se (slot-exp out j)))
+      (cond ((and (fixnump sv) (fx= sv 0)) (put (put out k v) (fx+ k 1) e))
+            ((fx= e se) (put out k (+ sv v)))
+            ((fx< e se) (put (put out k (+ (* sv (power (fx- se e) 2 1)) v)) (fx+ k 1) e))
+            (t (put out k (+ sv (* v (power (fx- e se) 2 1))))))))
+
+  ;; Adds a_{off+j} * bv * 2^be to column slot pair j for the nonzero lanes j.. of one row.
+  (def- add-row ((a f64-vec) (off i64) (w i64) (j i64) (bv int) (be i64) (out (!vec int))) -> (!vec int)
+    (if (fx>= j w) out
+      (let ((av (f64-vec-ref a (fx+ off j))))
+        (if (f64= av 0.0) (add-row a off w (fx+ j 1) bv be out)
+          (let ((ia (small-int av)))
+            (if (fixnump ia) (add-row a off w (fx+ j 1) bv be (slot-add out j (* ia bv) be))
+              (let ((p (exact av)))
+                (add-row a off w (fx+ j 1) bv be (slot-add out j (* (dyadic-value p) bv) (fx+ (dyadic-exponent p) be))))))))))
+
+  ;; Adds every row's terms a_ij * (-y_i); rows with a zero multiplier contribute nothing and are skipped.
+  (def- sum-rows ((a f64-vec) (y f64-vec) (w i64) (i i64) (out (!vec int))) -> (vec int)
+    (if (fx= i (len y)) out
+      (let ((b (f64- 0.0 (f64-vec-ref y i))))
+        (if (f64= b 0.0) (sum-rows a y w (fx+ i 1) out)
+          (let ((d (exact b)))
+            (sum-rows a y w (fx+ i 1) (add-row a (fx* i w) w 0 (dyadic-value d) (dyadic-exponent d) out)))))))
+
+  ;; The exact reduced costs c_j - A'_j y of all columns in one contiguous row-major pass; exact sums do not depend on
+  ;; the order, so each slot pair holds the value the column-wise certificate dot product would.
+  (def- column-sums ((a f64-vec) (c f64-vec) (y f64-vec)) -> (vec int)
+    (sum-rows a y (len c) 0 (seed-columns c 0 (vec-make (fx* 2 (len c)) 0))))
 
   ;; Exact Lagrangian minimization over z>=0 and any independently proved finite upper faces.
-  (def- residual-correction ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (j i64) (sum Dyadic)) -> (? Dyadic)
+  (def- residual-correction ((a f64-vec) (b f64-vec) (c f64-vec) (cols (vec int)) (j i64) (sum Dyadic)) -> (? Dyadic)
     (if (fx= j (len c)) sum
-      (let* ((w (len c)) (r (cert-dot a y j w 0 t (exact (f64-vec-ref c j)))))
-        (if (>= (dyadic-value r) 0) (residual-correction a b c y (fx+ j 1) sum)
+      (let ((w (len c)) (rv (at cols (fx* 2 j))) (re (slot-exp cols j)))
+        (if (>= rv 0) (residual-correction a b c cols (fx+ j 1) sum)
           (let ((cap (upper-cap a b w j 0 nil)))
             (if (null cap) nil
               (let ((u (exact cap)))
-                (residual-correction a b c y (fx+ j 1)
-                  (plus sum (* (dyadic-value r) (dyadic-value u)) (fx+ (dyadic-exponent r) (dyadic-exponent u)))))))))))
+                (residual-correction a b c cols (fx+ j 1)
+                  (plus sum (* rv (dyadic-value u)) (fx+ re (dyadic-exponent u)))))))))))
 
   ;; Certifies an actual lower bound for the supplied standard form, not merely objective agreement.
   (def dual-lower-bound ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> (? f64)
     (if (and (fx= (len b) (len y)) (= (len a) (* (len b) (len c)))
              (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c)
              (n/finite-vector? y) (nonpositive? y 0))
-      (let ((v (residual-correction a b c y 0 (cert-dot b y 0 1 0 nil (make-dyadic 0 0)))))
+      (let ((v (residual-correction a b c (column-sums a c y) 0 (cert-dot b y 0 1 0 nil (make-dyadic 0 0)))))
         (if (null v) (recovered-bound a b c y 16384)
-          (let ((d (round-down (dyadic-value v) (dyadic-exponent v)))) (if (n/finite? d) d nil)))) nil))
+          (let ((d (round-down (dyadic-value v) (dyadic-exponent v)))) (if (finite-f? d) d nil)))) nil))
 
   ;; Provides an outward-rounded affine RHS so a shifted tableau cannot exclude a source point.
   (def outward-rhs ((a f64-vec) (offset f64-vec) (start int) (b f64) (flip bool) (exponent int)) -> (? f64)
     (if (and (fixnump start) (fx>= start 0) (<= (+ start (len offset)) (len a))
-             (fixnump exponent) (fx>= exponent -1074) (fx<= exponent 1023) (n/finite? b)
+             (fixnump exponent) (fx>= exponent -1074) (fx<= exponent 1023) (finite-f? b)
              (finite-segment? a start (fx+ start (len offset))) (n/finite-vector? offset))
       (let* ((v (cert-dot a offset start 1 0 flip (exact (if flip b (f64- 0.0 b)))))
              (u (f64- 0.0 (round-down (dyadic-value v) (fx- (dyadic-exponent v) exponent)))))
-        (if (n/finite? u) u nil)) nil))
+        (if (finite-f? u) u nil)) nil))
 
   ;; Checks only the source row rather than repeatedly scanning the entire model.
   (def- finite-segment? ((a f64-vec) (k i64) (end i64)) -> bool
-    (or (fx= k end) (and (n/finite? (f64-vec-ref a k)) (finite-segment? a (fx+ k 1) end))))
+    (or (fx= k end) (and (finite-f? (f64-vec-ref a k)) (finite-segment? a (fx+ k 1) end))))
 
   ;; Rounds a singleton explicit upper face outward, even across a cancellation.
   (def difference-upper ((a f64) (b f64)) -> f64
-    (if (and (n/finite? a) (n/finite? b))
+    (if (and (finite-f? a) (finite-f? b))
       (let ((v (term (exact b) a -1.0))) (f64- 0.0 (round-down (dyadic-value v) (dyadic-exponent v))))
       (f64 "nan")))
 
   ;; Carries a proven lower bound across an affine objective translation.
   (def add-lower ((a f64) (b f64)) -> f64
-    (if (and (n/finite? a) (n/finite? b))
+    (if (and (finite-f? a) (finite-f? b))
       (let ((v (term (exact a) b 1.0))) (round-down (dyadic-value v) (dyadic-exponent v)))
       (f64 "nan")))
 
@@ -673,11 +751,11 @@
       ((res/Err _) nil)
       ((res/Ok x)
         (cond
-          ((not (n/finite? x)) nil)
+          ((not (finite-f? x)) nil)
           ((not (q/rat-lt v (rat-f64 x))) x)
           (t
            (let* ((d (decode x)) (z (round-down (- (dyadic-value d) 1) (dyadic-exponent d))))
-             (if (n/finite? z) z nil)))))))
+             (if (finite-f? z) z nil)))))))
 
   ;; Revalidates every reduced cost, borrowing only independently proved nonnegative row caps.
   (def- rational-correction ((a f64-vec) (b f64-vec) (c f64-vec) (y (vec q/Rat)) (j i64) (sum q/Rat)) -> (? f64)
@@ -732,7 +810,7 @@
   ;; The binary64 value equal to integer v, or nil when v is not exactly representable.
   (def- exact-lane ((v int)) -> (? f64)
     (match (q/rat-to-f64 (q/rat-from-int v))
-      ((res/Ok x) (if (and (n/finite? x) (q/rat-eq (rat-f64 x) (q/rat-from-int v))) x nil))
+      ((res/Ok x) (if (and (finite-f? x) (q/rat-eq (rat-f64 x) (q/rat-from-int v))) x nil))
       ((res/Err _) nil)))
 
   ;; Integral lanes that binary64 represents exactly, at any magnitude, need no tolerance downstream.
@@ -745,7 +823,7 @@
   (def- rounded-lanes ((x (vec q/Rat)) (i i64) (out !f64-vec)) -> (? f64-vec)
     (if (fx= i (len x)) out
       (match (q/rat-to-f64 (at x i))
-        ((res/Ok v) (if (n/finite? v) (rounded-lanes x (fx+ i 1) (put out i v)) nil))
+        ((res/Ok v) (if (finite-f? v) (rounded-lanes x (fx+ i 1) (put out i v)) nil))
         ((res/Err _) nil))))
 
   ;; Publishes the proved direction rather than the unproved approximation it was recovered from.
@@ -796,7 +874,7 @@
   ;; Applies a caller-selected tolerance and row sense to an exact dyadic residual rather than to rounded b +/- tol.
   (def row-within? ((a f64-vec) (x f64-vec) (off int) (rhs f64) (sense int) (tol f64)) -> bool
     (and (fixnump off) (fx>= off 0) (<= (+ off (len x)) (len a)) (fixnump sense) (fx>= sense -1) (fx<= sense 1)
-      (n/finite? tol) (n/finite? rhs) (not (f64< tol 0.0))
+      (finite-f? tol) (finite-f? rhs) (not (f64< tol 0.0))
       (let ((v (cert-dot a x off 1 0 nil (exact (f64- 0.0 rhs)))))
         (and (or (fx= sense 1) (<= (dyadic-value (term v tol -1.0)) 0))
           (or (fx= sense -1) (>= (dyadic-value (term v tol 1.0)) 0))))))
@@ -963,14 +1041,14 @@
   ;; Scans column j for its largest entry, then swaps that row into place and clears the rows below.
   (def- gauss-step ((m !f64-vec) (w i64) (k i64) (j i64) (i i64) (best i64) (mag f64)) -> !f64-vec
     (if (fx= i k) (gauss-clear (gauss-swap m w j best j) w k j (fx+ j 1))
-      (let ((v (n/abs (f64-vec-ref m (fx+ (fx* i w) j)))))
+      (let ((v (abs-f (f64-vec-ref m (fx+ (fx* i w) j)))))
         (if (f64> v mag) (gauss-step m w k j (fx+ i 1) i v) (gauss-step m w k j (fx+ i 1) best mag)))))
 
   ;; Partial-pivoting forward elimination of a k x (k + 1) augmented system; nil on a zero pivot.
   (def- gauss-forward ((m !f64-vec) (k i64) (j i64)) -> (? f64-vec)
     (if (fx= j k) m
       (let (((n !f64-vec) (gauss-step m (fx+ k 1) k j j j 0.0)))
-        (if (f64> (n/abs (f64-vec-ref n (fx+ (fx* j (fx+ k 1)) j))) 0.0) (gauss-forward n k (fx+ j 1)) nil))))
+        (if (f64> (abs-f (f64-vec-ref n (fx+ (fx* j (fx+ k 1)) j))) 0.0) (gauss-forward n k (fx+ j 1)) nil))))
 
   ;; Back substitution carrying the partial row sum, so the solution vector is only read by builtins.
   (def- gauss-back ((m f64-vec) (k i64) (i i64) (j i64) (s f64) (x !f64-vec)) -> f64-vec
@@ -995,7 +1073,7 @@
   ;; Sum of |a_ij * y_i| over a column, the scale of its binary64 reduced-cost error.
   (def- column-magnitude ((a f64-vec) (y f64-vec) (w i64) (j i64) (i i64) (s f64)) -> f64
     (if (fx= i (len y)) s
-      (column-magnitude a y w j (fx+ i 1) (f64+ s (n/abs (f64* (f64-vec-ref a (fx+ (fx* i w) j)) (f64-vec-ref y i)))))))
+      (column-magnitude a y w j (fx+ i 1) (f64+ s (abs-f (f64* (f64-vec-ref a (fx+ (fx* i w) j)) (f64-vec-ref y i)))))))
 
   ;; Targets each basic reduced cost at margin times its magnitude instead of an unattainable exact zero.
   ;; The phase-I artificial (label -1) keeps its normalizing target 1.
@@ -1005,7 +1083,7 @@
         (shifted-costs a c y cols margin (fx+ r 1)
           (put out r (if (fx< j 0) 1.0
                        (let ((cj (f64-vec-ref c j)))
-                         (f64- cj (f64* margin (column-magnitude a y (len c) j 0 (n/abs cj)))))))))))
+                         (f64- cj (f64* margin (column-magnitude a y (len c) j 0 (abs-f cj)))))))))))
 
   ;; Tight-row coefficient of a basic column; the phase-I artificial column is -1 in every row.
   (def- column-entry ((a f64-vec) (w i64) (row i64) (col i64)) -> f64
@@ -1032,7 +1110,7 @@
   ;; Places the tight-row prices in source row order with the nonpositive sign the certificate requires.
   (def- spread-dual ((x f64-vec) (rows i64-vec) (q i64) (out !f64-vec)) -> f64-vec
     (if (fx= q (len x)) out
-      (spread-dual x rows (fx+ q 1) (put out (i64-vec-ref rows q) (n/min-f 0.0 (f64-vec-ref x q))))))
+      (spread-dual x rows (fx+ q 1) (put out (i64-vec-ref rows q) (min-f 0.0 (f64-vec-ref x q))))))
 
   ;; Moves a terminal basis's dual inside its basic reduced-cost constraints by a relative margin with one
   ;; refined binary64 solve. With phase1 the artificial column joins the basis, so the result is a candidate
@@ -1041,7 +1119,7 @@
                     -> (? f64-vec)
     (let ((w (len c)) (h (len b)))
       (if (not (and (= (len a) (* h w)) (fx= (len y) h) (fx= (len basic) h) (fx= (len free) (fx+ w 1))
-                    (n/finite-vector? a) (n/finite-vector? c) (n/finite-vector? y) (n/finite? margin) (not (f64< margin 0.0)))) nil
+                    (n/finite-vector? a) (n/finite-vector? c) (n/finite-vector? y) (finite-f? margin) (not (f64< margin 0.0)))) nil
         (let* ((js (selected-labels basic 0 (if phase1 -1 0) w 256 nil)) (ss (selected-labels free 0 w (fx+ w h) 256 nil)) (k (len js)))
           (if (or (fx= k 0) (not (fx= k (len ss)))) nil
             (let* ((cols (label-lanes js 0 0 (i64-vec-make k 0))) (rows (label-lanes ss w 0 (i64-vec-make k 0)))
@@ -1074,13 +1152,13 @@
   (def- ray-row-magnitude ((a f64-vec) (w i64) (r i64) (cols i64-vec) (d f64-vec) (q i64) (s f64)) -> f64
     (if (fx= q (len cols)) s
       (ray-row-magnitude a w r cols d (fx+ q 1)
-        (f64+ s (n/abs (f64* (f64-vec-ref a (fx+ (fx* r w) (i64-vec-ref cols q))) (f64-vec-ref d q)))))))
+        (f64+ s (abs-f (f64* (f64-vec-ref a (fx+ (fx* r w) (i64-vec-ref cols q))) (f64-vec-ref d q)))))))
 
   ;; Each tight row moves by minus its entering coefficient and, when d is given, a strict 2^-44 relative margin.
   (def- ray-targets ((a f64-vec) (w i64) (cols i64-vec) (rows i64-vec) (entering i64) (d (? f64-vec)) (q i64) (out !f64-vec)) -> !f64-vec
     (if (fx= q (len rows)) out
       (let* ((r (i64-vec-ref rows q)) (base (entering-entry a w r entering))
-             (margin (if (null d) 0.0 (f64* 5.684341886080802e-14 (ray-row-magnitude a w r cols d 0 (n/abs base))))))
+             (margin (if (null d) 0.0 (f64* 5.684341886080802e-14 (ray-row-magnitude a w r cols d 0 (abs-f base))))))
         (ray-targets a w cols rows entering d (fx+ q 1) (put out q (f64- (f64- 0.0 base) margin))))))
 
   ;; Row q holds the basic-column coefficients of tight row rows[q], followed by its target change.
@@ -1094,7 +1172,7 @@
   ;; Expands basic-column changes into a nonnegative standard-form direction with a unit entering step.
   (def- ray-spread ((x f64-vec) (cols i64-vec) (q i64) (out !f64-vec)) -> !f64-vec
     (if (fx= q (len x)) out
-      (ray-spread x cols (fx+ q 1) (put out (i64-vec-ref cols q) (n/max-f 0.0 (f64-vec-ref x q))))))
+      (ray-spread x cols (fx+ q 1) (put out (i64-vec-ref cols q) (max-f 0.0 (f64-vec-ref x q))))))
 
   ;; Solves one ray system with an exact-residual refinement step.
   (def- ray-solve ((a f64-vec) (w i64) (cols i64-vec) (rows i64-vec) (rhs f64-vec)) -> (? f64-vec)

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 144 fns, 18 structs | 86 effectful]
+% [Alien pure view (erlang) | 146 fns, 18 structs | 88 effectful]
 % effects: spawn=11
 -module(acr_h2).
 -export([make_h2frame/4, h2frame_ftype/1, h2frame_flags/1, h2frame_stream_id/1, h2frame_payload/1, hpackctx_entries/1, hpackctx_size/1, hpackctx_max_size/1, acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_int_decode/3, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_request_async_within/6, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_cancel_stream/2, acr_h2_ping/3, acr_h2_close/1]).
@@ -29,7 +29,7 @@
 
 %% Writer actor state: open-stream send windows (swins doubles as the set of streams the writer
 %% may still send on), pending DATA, and the coordinator to notify when a stream ends or resets.
--record(h2wstate, {tr, hpack, conn_win, peer_init_win, max_frame, swins, pending, closed, srv_owner, cli_owner, out}).
+-record(h2wstate, {tr, hpack, conn_win, peer_init_win, max_frame, swins, pending, closed, srv_owner, cli_owner, out, rcache}).
 
 %% Result of one round-robin pass draining pending outbound DATA frames.
 -record(drainpassres, {ws, progressed}).
@@ -240,7 +240,7 @@ h2server_with_port(Rec, Val) -> Rec#h2server{port = Val}.
 h2server_mgr(#h2server{mgr = Val}) -> Val.
 h2server_with_mgr(Rec, Val) -> Rec#h2server{mgr = Val}.
 
-make_h2wstate(Tr, Hpack, ConnWin, PeerInitWin, MaxFrame, Swins, Pending, Closed, SrvOwner, CliOwner, Out) -> #h2wstate{tr = Tr, hpack = Hpack, conn_win = ConnWin, peer_init_win = PeerInitWin, max_frame = MaxFrame, swins = Swins, pending = Pending, closed = Closed, srv_owner = SrvOwner, cli_owner = CliOwner, out = Out}.
+make_h2wstate(Tr, Hpack, ConnWin, PeerInitWin, MaxFrame, Swins, Pending, Closed, SrvOwner, CliOwner, Out, Rcache) -> #h2wstate{tr = Tr, hpack = Hpack, conn_win = ConnWin, peer_init_win = PeerInitWin, max_frame = MaxFrame, swins = Swins, pending = Pending, closed = Closed, srv_owner = SrvOwner, cli_owner = CliOwner, out = Out, rcache = Rcache}.
 h2wstate_p(X) -> is_record(X, h2wstate).
 h2wstate_tr(#h2wstate{tr = Val}) -> Val.
 h2wstate_with_tr(Rec, Val) -> Rec#h2wstate{tr = Val}.
@@ -264,6 +264,8 @@ h2wstate_cli_owner(#h2wstate{cli_owner = Val}) -> Val.
 h2wstate_with_cli_owner(Rec, Val) -> Rec#h2wstate{cli_owner = Val}.
 h2wstate_out(#h2wstate{out = Val}) -> Val.
 h2wstate_with_out(Rec, Val) -> Rec#h2wstate{out = Val}.
+h2wstate_rcache(#h2wstate{rcache = Val}) -> Val.
+h2wstate_with_rcache(Rec, Val) -> Rec#h2wstate{rcache = Val}.
 
 make_drainpassres(Ws, Progressed) -> #drainpassres{ws = Ws, progressed = Progressed}.
 drainpassres_p(X) -> is_record(X, drainpassres).
@@ -303,11 +305,11 @@ acr_h2_decode_frame(Buf, MaxFrameSize) ->
                         false -> al_sub(Buf, al_wrap((9 + Plen)), Blen)
                     end,
                     Frame = make_h2frame(Ftype, Flags, Sid, Payload),
-                    _XarT18Tmp872 = acr_h2_hpack:validate_h2_frame(Frame),
-                    case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+                    _XarT18Tmp880 = acr_h2_hpack:validate_h2_frame(Frame),
+                    case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
                         true -> {h2frameok, Frame, Rest};
                         false ->
-                            Verr = _XarT18Tmp872,
+                            Verr = _XarT18Tmp880,
                             {h2frameerr, al_car(Verr), al_cdr(Verr)}
                     end
                 end
@@ -527,11 +529,11 @@ transport_write_all(Tr, Data, TimeoutMs) ->
     case (N =:= 0) of
         true -> true;
         false ->
-            _XarT18Tmp872 = transport_write(Tr, Data, TimeoutMs),
-            case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+            _XarT18Tmp880 = transport_write(Tr, Data, TimeoutMs),
+            case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
                 true -> nil;
                 false ->
-                    Wrote = _XarT18Tmp872,
+                    Wrote = _XarT18Tmp880,
                     case (Wrote =< 0) of
                         true -> nil;
                         false -> case (Wrote >= N) of
@@ -547,11 +549,11 @@ transport_write_all(Tr, Data, TimeoutMs) ->
 % !caps: (!io !actors)
 % -spec transport_read_more(h2transport(), integer(), integer(), list(string())) -> h2exactres().
 transport_read_more(Tr, Rem, TimeoutMs, Chunks) ->
-    _XarT18Tmp872 = transport_read(Tr, acr_h2_hpack:fx_max(4096, Rem), TimeoutMs),
-    case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+    _XarT18Tmp880 = transport_read(Tr, acr_h2_hpack:fx_max(4096, Rem), TimeoutMs),
+    case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
         true -> h2exacteof();
         false ->
-            Chunk = _XarT18Tmp872,
+            Chunk = _XarT18Tmp880,
             N = al_len(Chunk),
             case (N =:= 0) of
                 true -> h2exacteof();
@@ -608,23 +610,23 @@ acr_h2_response(Status, Headers, Body) ->
 %% Return the :method string from an HTTP/2 request record.
 % -spec acr_h2_req_method(h2reqmap()) -> string().
 acr_h2_req_method(Req) ->
-    _XarT18Tmp872 = Req,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':method', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Req,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':method', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':method', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':method', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            M = _XarT18Tmp874,
+            M = _XarT18Tmp882,
             M;
         false -> erlang:error(match_failure)
     end.
@@ -632,23 +634,23 @@ acr_h2_req_method(Req) ->
 %% Return the :path string from an HTTP/2 request record.
 % -spec acr_h2_req_path(h2reqmap()) -> string().
 acr_h2_req_path(Req) ->
-    _XarT18Tmp872 = Req,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':path', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Req,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':path', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':path', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':path', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            P = _XarT18Tmp874,
+            P = _XarT18Tmp882,
             P;
         false -> erlang:error(match_failure)
     end.
@@ -656,23 +658,23 @@ acr_h2_req_path(Req) ->
 %% Return the :scheme string from an HTTP/2 request record.
 % -spec acr_h2_req_scheme(h2reqmap()) -> string().
 acr_h2_req_scheme(Req) ->
-    _XarT18Tmp872 = Req,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':scheme', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Req,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':scheme', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':scheme', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':scheme', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            S = _XarT18Tmp874,
+            S = _XarT18Tmp882,
             S;
         false -> erlang:error(match_failure)
     end.
@@ -680,23 +682,23 @@ acr_h2_req_scheme(Req) ->
 %% Return the :authority string from an HTTP/2 request record.
 % -spec acr_h2_req_authority(h2reqmap()) -> string().
 acr_h2_req_authority(Req) ->
-    _XarT18Tmp872 = Req,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':authority', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Req,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':authority', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':authority', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':authority', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            A = _XarT18Tmp874,
+            A = _XarT18Tmp882,
             A;
         false -> erlang:error(match_failure)
     end.
@@ -704,23 +706,23 @@ acr_h2_req_authority(Req) ->
 %% Return the :headers map from an HTTP/2 request record.
 % -spec acr_h2_req_headers(h2reqmap()) -> #{string() => string()}.
 acr_h2_req_headers(Req) ->
-    _XarT18Tmp872 = Req,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':headers', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Req,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':headers', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':headers', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':headers', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            H = _XarT18Tmp874,
+            H = _XarT18Tmp882,
             H;
         false -> erlang:error(match_failure)
     end.
@@ -728,23 +730,23 @@ acr_h2_req_headers(Req) ->
 %% Return the :body string from an HTTP/2 request record.
 % -spec acr_h2_req_body(h2reqmap()) -> string().
 acr_h2_req_body(Req) ->
-    _XarT18Tmp872 = Req,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':body', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Req,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':body', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':body', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':body', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            B = _XarT18Tmp874,
+            B = _XarT18Tmp882,
             B;
         false -> erlang:error(match_failure)
     end.
@@ -752,23 +754,23 @@ acr_h2_req_body(Req) ->
 %% Return the :status code from an HTTP/2 response record.
 % -spec acr_h2_resp_status(h2respmap()) -> integer().
 acr_h2_resp_status(Resp) ->
-    _XarT18Tmp872 = Resp,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':status', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Resp,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':status', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':status', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':status', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            S = _XarT18Tmp874,
+            S = _XarT18Tmp882,
             S;
         false -> erlang:error(match_failure)
     end.
@@ -776,23 +778,23 @@ acr_h2_resp_status(Resp) ->
 %% Return the :headers map from an HTTP/2 response record.
 % -spec acr_h2_resp_headers(h2respmap()) -> #{string() => string()}.
 acr_h2_resp_headers(Resp) ->
-    _XarT18Tmp872 = Resp,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':headers', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Resp,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':headers', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':headers', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':headers', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            H = _XarT18Tmp874,
+            H = _XarT18Tmp882,
             H;
         false -> erlang:error(match_failure)
     end.
@@ -800,23 +802,23 @@ acr_h2_resp_headers(Resp) ->
 %% Return the :body string from an HTTP/2 response record.
 % -spec acr_h2_resp_body(h2respmap()) -> string().
 acr_h2_resp_body(Resp) ->
-    _XarT18Tmp872 = Resp,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':body', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Resp,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':body', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':body', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':body', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            B = _XarT18Tmp874,
+            B = _XarT18Tmp882,
             B;
         false -> erlang:error(match_failure)
     end.
@@ -824,23 +826,23 @@ acr_h2_resp_body(Resp) ->
 %% Return the request trailer fields (kept apart from :headers so trailers never override them).
 % -spec acr_h2_req_trailers(h2reqmap()) -> #{string() => string()}.
 acr_h2_req_trailers(Req) ->
-    _XarT18Tmp872 = Req,
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':trailers', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Req,
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':trailers', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':trailers', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':trailers', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp873) andalso al_truthy(_XarT18Tmp875)) of
+    case (al_truthy(_XarT18Tmp881) andalso al_truthy(_XarT18Tmp883)) of
         true ->
-            Tr = _XarT18Tmp874,
+            Tr = _XarT18Tmp882,
             Tr;
         false -> erlang:error(match_failure)
     end.
@@ -897,6 +899,10 @@ write_header_block(Ws, Sid, Hblock, Off, EndStream, First) ->
         true -> 4;
         false -> 0
     end,
+    Seg = case ((Off =:= 0) andalso al_truthy(IsLast)) of
+        true -> Hblock;
+        false -> al_sub(Hblock, Off, al_wrap((Off + Take)))
+    end,
     Ws1 = writer_write(
         Ws,
         acr_h2_encode_frame(
@@ -906,7 +912,7 @@ write_header_block(Ws, Sid, Hblock, Off, EndStream, First) ->
             end,
             (FEs bor FEh),
             Sid,
-            al_sub(Hblock, Off, al_wrap((Off + Take)))
+            Seg
         )
     ),
     case (al_truthy(IsLast) orelse al_truthy(h2wstate_closed(Ws1))) of
@@ -946,35 +952,35 @@ writer_emit_evs(Ws, Evs) ->
             Ev = al_car(Evs),
             case (Ev < 0) of
                 true -> begin
-                    _XarT18Tmp872 = So,
-                    case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+                    _XarT18Tmp880 = So,
+                    case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
                         true -> nil;
                         false ->
-                            S = _XarT18Tmp872,
+                            S = _XarT18Tmp880,
                             (S ! h2srvctlack())
                     end
                 end,
-                _XarT18Tmp872_1 = Co,
-                case (_XarT18Tmp872_1 =:= nil orelse _XarT18Tmp872_1 =:= false) of
+                _XarT18Tmp880_1 = Co,
+                case (_XarT18Tmp880_1 =:= nil orelse _XarT18Tmp880_1 =:= false) of
                     true -> nil;
                     false ->
-                        C = _XarT18Tmp872_1,
+                        C = _XarT18Tmp880_1,
                         (C ! {h2clictlack})
                 end;
                 false -> begin
-                    _XarT18Tmp872_2 = So,
-                    case (_XarT18Tmp872_2 =:= nil orelse _XarT18Tmp872_2 =:= false) of
+                    _XarT18Tmp880_2 = So,
+                    case (_XarT18Tmp880_2 =:= nil orelse _XarT18Tmp880_2 =:= false) of
                         true -> nil;
                         false ->
-                            S_1 = _XarT18Tmp872_2,
+                            S_1 = _XarT18Tmp880_2,
                             (S_1 ! h2srvwriterev(al_wrap(al_div(Ev, 2)), (Ev band 1)))
                     end
                 end,
-                _XarT18Tmp872_3 = Co,
-                case (_XarT18Tmp872_3 =:= nil orelse _XarT18Tmp872_3 =:= false) of
+                _XarT18Tmp880_3 = Co,
+                case (_XarT18Tmp880_3 =:= nil orelse _XarT18Tmp880_3 =:= false) of
                     true -> nil;
                     false ->
-                        C_1 = _XarT18Tmp872_3,
+                        C_1 = _XarT18Tmp880_3,
                         (C_1 ! {h2cliwriterev, al_wrap(al_div(Ev, 2)), (Ev band 1)})
                 end
             end,
@@ -998,7 +1004,7 @@ writer_fail(Ws) ->
     end.
 
 %% Hand the whole batch to ONE transport write (a single TLS record / sendto when it fits), then
-%% release its deferred events; a failed write closes the transport via writer-fail first.
+%% release its deferred events; server events batch into one H2SrvWriterEvs message to cut lock contention.
 % local
 % !caps: (!io !actors)
 % -spec writer_flush(h2wstate(), integer()) -> h2wstate().
@@ -1017,7 +1023,14 @@ writer_flush(Ws, Tmo) ->
         true -> Ws;
         false -> writer_fail(Ws)
     end,
-    writer_emit_evs(Ws1, lists:reverse(h2outbuf_evs(Ob))),
+    Evs = h2outbuf_evs(Ob),
+    So = h2wstate_srv_owner(Ws1),
+    case ((not (So =:= nil orelse So =:= [])) andalso
+        (not (Evs =:= nil orelse Evs =:= [])) andalso
+        al_null(h2wstate_cli_owner(Ws1))) of
+        true -> (So ! h2srvwriterevs(lists:reverse(Evs)));
+        false -> writer_emit_evs(Ws1, lists:reverse(Evs))
+    end,
     h2wstate_with_out(Ws1, outbuf_new()).
 
 %% Flush queued wire bytes and close the transport, returning t iff BOTH flush and transport close succeeded.
@@ -1175,30 +1188,75 @@ drain_pending_all(Ws) ->
             end
     end.
 
-%% HPACK-encode and emit a header block for sid; an empty body ends the stream, otherwise the body
-%% is queued behind the stream's existing send window (kept from pre-response WINDOW_UPDATEs).
+%% Emit a pre-encoded HPACK block and body; small bodies with open flow-control windows write directly.
+% local
+% !caps: (!io !actors)
+% -spec writer_emit_block(h2wstate(), integer(), string(), string()) -> h2wstate().
+writer_emit_block(Ws, Sid, Hblock, Body) ->
+    Blen = al_len(Body),
+    Ws1 = write_header_block(Ws, Sid, Hblock, 0, (Blen =:= 0), true),
+    case al_truthy(h2wstate_closed(Ws1)) of
+        true -> Ws1;
+        false -> case (Blen =:= 0) of
+            true -> h2wstate_with_swins(writer_notify(Ws1, Sid, 0), maps:remove(Sid, h2wstate_swins(Ws1)));
+            false -> Sw = h2wstate_swins(Ws1),
+            Swin = case maps:is_key(Sid, Sw) of
+                true -> maps:get(Sid, Sw, nil);
+                false -> h2wstate_peer_init_win(Ws1)
+            end,
+            Cwin = h2wstate_conn_win(Ws1),
+            case (al_null(h2wstate_pending(Ws1)) andalso
+                (Blen =< Cwin) andalso
+                (Blen =< Swin) andalso
+                (Blen =< h2wstate_max_frame(Ws1))) of
+                true ->
+                    Ws2 = writer_write(Ws1, acr_h2_encode_frame(0, 1, Sid, Body)),
+                    case al_truthy(h2wstate_closed(Ws2)) of
+                        true -> Ws2;
+                        false ->
+                            writer_notify(
+                                h2wstate_with_swins(h2wstate_with_conn_win(Ws2, al_wrap((Cwin - Blen))), maps:remove(Sid, Sw)),
+                                Sid,
+                                0
+                            )
+                    end;
+                false ->
+                    drain_pending_all(
+                        h2wstate_with_pending(
+                            h2wstate_with_swins(
+                                Ws1,
+                                case maps:is_key(Sid, Sw) of
+                                    true -> Sw;
+                                    false -> al_put(Sw, Sid, Swin)
+                                end
+                            ),
+                            (h2wstate_pending(Ws1) ++ [make_h2pendingdata(Sid, Body, 0, true)])
+                        )
+                    )
+            end
+        end
+    end.
+
+%% HPACK-encode and emit a header block for sid with optional body.
 % local
 % !caps: (!io !actors)
 % -spec writer_send_headers(h2wstate(), integer(), list({string(), string()}), #{string() => string()}, string()) -> h2wstate().
 writer_send_headers(Ws, Sid, Pseudo, Headers, Body) ->
-    Reg = map_to_header_pairs(Headers, maps:keys(Headers), nil),
-    Enc = acr_h2_hpack_encode(h2wstate_hpack(Ws), (Pseudo ++ Reg), true),
-    Ws1 = h2wstate_with_hpack(Ws, al_cdr(Enc)),
-    NoBody = (al_len(Body) =:= 0),
-    Ws2 = write_header_block(Ws1, Sid, al_car(Enc), 0, NoBody, true),
-    case al_truthy(h2wstate_closed(Ws2)) of
-        true -> Ws2;
-        false -> case al_truthy(NoBody) of
-            true -> h2wstate_with_swins(writer_notify(Ws2, Sid, 0), maps:remove(Sid, h2wstate_swins(Ws2)));
-            false -> Sw = h2wstate_swins(Ws2),
-            Sw1 = case maps:is_key(Sid, Sw) of
-                true -> Sw;
-                false -> al_put(Sw, Sid, h2wstate_peer_init_win(Ws2))
-            end,
-            Pend = (h2wstate_pending(Ws2) ++ [make_h2pendingdata(Sid, Body, 0, true)]),
-            drain_pending_all(h2wstate_with_pending(h2wstate_with_swins(Ws2, Sw1), Pend))
-        end
-    end.
+    Enc = acr_h2_hpack_encode(
+        h2wstate_hpack(Ws),
+        (Pseudo ++ map_to_header_pairs(Headers, maps:keys(Headers), nil)),
+        true
+    ),
+    writer_emit_block(h2wstate_with_hpack(Ws, al_cdr(Enc)), Sid, al_car(Enc), Body).
+
+%% Emit a response using the single-slot HPACK response cache via acr_h2_conn/resp-hpack-encode.
+% local
+% !caps: (!io !actors)
+% -spec writer_send_resp(h2wstate(), integer(), integer(), #{string() => string()}, string()) -> h2wstate().
+writer_send_resp(Ws, Sid, St, Headers, Body) ->
+    Res = resp_hpack_encode(h2wstate_hpack(Ws), h2wstate_rcache(Ws), St, Headers),
+    Ws1 = h2wstate_with_rcache(h2wstate_with_hpack(Ws, al_at(Res, 1)), al_at(Res, 2)),
+    writer_emit_block(Ws1, Sid, al_at(Res, 0), Body).
 
 %% Apply a peer WINDOW_UPDATE: connection overflow is a GOAWAY, stream overflow resets only that
 %% stream (notifying the coordinator), and updates for streams the writer no longer tracks are ignored.
@@ -1252,7 +1310,8 @@ writer_peer_settings(Ws, Mf, Iw, Ht) ->
                 nil,
                 h2wstate_srv_owner(Ws),
                 h2wstate_cli_owner(Ws),
-                h2wstate_out(Ws)
+                h2wstate_out(Ws),
+                nil
             ),
             case al_truthy(stream_wins_overflow_p(Sw1, maps:keys(Sw1))) of
                 true -> writer_close(writer_write(Ws1, acr_h2_frame_goaway(0, 3, "initial window size overflow")), 5000);
@@ -1303,7 +1362,7 @@ h2_writer_loop(Ws) ->
                     true -> status;
                     false -> 500
                 end,
-                h2_writer_loop(writer_send_headers(Ws, sid, [al_cons(":status", al_str(St))], headers, body))
+                h2_writer_loop(writer_send_resp(Ws, sid, St, headers, body))
         end;
         _ -> h2_writer_loop(writer_window_update(Ws, sid, inc));
         _ -> h2_writer_loop(writer_peer_settings(Ws, 'new-max-frame', 'new-init-win', 'new-hdr-tbl'));
@@ -1344,11 +1403,11 @@ read_frame_from_transport(Tr, Buf, MaxFrame) ->
                 case transport_read_exact(Tr, buf1, Plen, -1) of
                     _ -> make_readframeres(eof, nil, 0, "", "");
                     _ -> Frame = make_h2frame(Ftype, Flags, Sid, payload),
-                    _XarT18Tmp872 = acr_h2_hpack:validate_h2_frame(Frame),
-                    case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+                    _XarT18Tmp880 = acr_h2_hpack:validate_h2_frame(Frame),
+                    case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
                         true -> make_readframeres(ok, Frame, 0, "", buf2);
                         false ->
-                            Verr = _XarT18Tmp872,
+                            Verr = _XarT18Tmp880,
                             make_readframeres(err, nil, al_car(Verr), al_cdr(Verr), "")
                     end;
                     _ -> nil
@@ -1415,51 +1474,51 @@ h2_srv_reader_loop(Tr, Buf, MaxFrame, Coord, Credits) ->
 % !caps: (!io !actors !e)
 % -spec srv_worker_run(fun((h2reqmap()) -> h2respmap()), pid(), pid(), integer(), h2reqmap()) -> boolean().
 srv_worker_run(Handler, Writer, Coord, Sid, Req) ->
-    _XarT18Tmp872 = Handler(Req),
-    _XarT18Tmp873 = is_map(_XarT18Tmp872),
-    _XarT18Tmp874 = case al_truthy(_XarT18Tmp873) of
-        true -> maps:get(':status', _XarT18Tmp872, nil);
+    _XarT18Tmp880 = Handler(Req),
+    _XarT18Tmp881 = is_map(_XarT18Tmp880),
+    _XarT18Tmp882 = case al_truthy(_XarT18Tmp881) of
+        true -> maps:get(':status', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp875 = case al_truthy(_XarT18Tmp873) of
+    _XarT18Tmp883 = case al_truthy(_XarT18Tmp881) of
         true ->
-            case (_XarT18Tmp874 =:= nil orelse _XarT18Tmp874 =:= false) of
-                true -> is_map_key(':status', _XarT18Tmp872);
+            case (_XarT18Tmp882 =:= nil orelse _XarT18Tmp882 =:= false) of
+                true -> is_map_key(':status', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    _XarT18Tmp876 = case al_truthy(_XarT18Tmp873) of true -> _XarT18Tmp875; false -> nil end,
-    _XarT18Tmp877 = case al_truthy(_XarT18Tmp876) of
-        true -> maps:get(':headers', _XarT18Tmp872, nil);
+    _XarT18Tmp884 = case al_truthy(_XarT18Tmp881) of true -> _XarT18Tmp883; false -> nil end,
+    _XarT18Tmp885 = case al_truthy(_XarT18Tmp884) of
+        true -> maps:get(':headers', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp878 = case al_truthy(_XarT18Tmp876) of
+    _XarT18Tmp886 = case al_truthy(_XarT18Tmp884) of
         true ->
-            case (_XarT18Tmp877 =:= nil orelse _XarT18Tmp877 =:= false) of
-                true -> is_map_key(':headers', _XarT18Tmp872);
+            case (_XarT18Tmp885 =:= nil orelse _XarT18Tmp885 =:= false) of
+                true -> is_map_key(':headers', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    _XarT18Tmp879 = case al_truthy(_XarT18Tmp876) of true -> _XarT18Tmp878; false -> nil end,
-    _XarT18Tmp880 = case al_truthy(_XarT18Tmp879) of
-        true -> maps:get(':body', _XarT18Tmp872, nil);
+    _XarT18Tmp887 = case al_truthy(_XarT18Tmp884) of true -> _XarT18Tmp886; false -> nil end,
+    _XarT18Tmp888 = case al_truthy(_XarT18Tmp887) of
+        true -> maps:get(':body', _XarT18Tmp880, nil);
         false -> nil
     end,
-    _XarT18Tmp881 = case al_truthy(_XarT18Tmp879) of
+    _XarT18Tmp889 = case al_truthy(_XarT18Tmp887) of
         true ->
-            case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
-                true -> is_map_key(':body', _XarT18Tmp872);
+            case (_XarT18Tmp888 =:= nil orelse _XarT18Tmp888 =:= false) of
+                true -> is_map_key(':body', _XarT18Tmp880);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp879) andalso al_truthy(_XarT18Tmp881)) of
+    case (al_truthy(_XarT18Tmp887) andalso al_truthy(_XarT18Tmp889)) of
         true ->
-            Status = _XarT18Tmp874,
-            Hdrs = _XarT18Tmp877,
-            Body = _XarT18Tmp880,
+            Status = _XarT18Tmp882,
+            Hdrs = _XarT18Tmp885,
+            Body = _XarT18Tmp888,
             (Coord ! h2srvworkerdone(Sid, self(), srv_small_job_p(acr_h2_req_body(Req), Body))),
             (Writer ! h2wsendresp(Sid, Status, Hdrs, Body)),
             true;
@@ -1519,11 +1578,11 @@ spawn_srv_worker(Handler, Writer) ->
 % -spec srv_dispatch(h2srvstate(), integer(), string(), string(), string(), string(), #{string() => string()}, #{string() => string()}, string(), fun((h2reqmap()) -> h2respmap())) -> h2srvstate().
 srv_dispatch(Ss, Sid, Method, Path, Scheme, Authority, Headers, Trailers, Body, Handler) ->
     W = begin
-        _XarT18Tmp872 = srv_worker_take(Ss),
-        case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+        _XarT18Tmp880 = srv_worker_take(Ss),
+        case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
             true -> spawn_srv_worker(Handler, h2srvstate_writer(Ss));
             false ->
-                Pooled = _XarT18Tmp872,
+                Pooled = _XarT18Tmp880,
                 Pooled
         end
     end,
@@ -1920,6 +1979,7 @@ h2_srv_coord_loop(Ss, Tr, Handler) ->
         srv_stop_workers(Ss),
         'proto-err';
         _ -> h2_srv_coord_loop(srv_apply_writer_ev(Ss, sid, kind), Tr, Handler);
+        _ -> h2_srv_coord_loop(srv_apply_writer_evs(Ss, evs), Tr, Handler);
         _ -> h2_srv_coord_loop(
             h2srvstate_with_ctl_pending(Ss, acr_h2_hpack:fx_max(0, al_wrap((h2srvstate_ctl_pending(Ss) - 1)))),
             Tr,
@@ -1932,13 +1992,13 @@ h2_srv_coord_loop(Ss, Tr, Handler) ->
                 false -> error(invalid_message)
             end;
         _ -> h2_srv_coord_loop(srv_worker_idle_exit(Ss, w), Tr, Handler);
-        _ -> _XarT18Tmp872 = srv_on_frame(Ss, frame, Handler),
-        case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+        _ -> _XarT18Tmp880 = srv_on_frame(Ss, frame, Handler),
+        case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
             true ->
                 srv_stop_workers(Ss),
                 closed;
             false ->
-                R = _XarT18Tmp872,
+                R = _XarT18Tmp880,
                 h2_srv_coord_loop(srv_grant_credit(R), Tr, Handler)
         end
     end.
@@ -1977,7 +2037,8 @@ acr_h2_serve_transport_opts(Tr, Handler, MaxBody, MaxStreams) ->
             nil,
             Coord,
             nil,
-            outbuf_new()
+            outbuf_new(),
+            nil
         )
     ) end, nil) end),
                         Reader = spawn(fun() -> al_apply(fun() -> acr_supervisor:link(Coord),
@@ -2051,11 +2112,11 @@ h2_srv_mgr_loop(Handler, Lfd, MaxBody, MaxStreams, Acc, Conns) ->
 % !caps: (!io !actors !e)
 % -spec acr_h2_start_opts(integer(), fun((h2reqmap()) -> h2respmap()), integer(), integer()) -> h2server() | nil.
 acr_h2_start_opts(Port, Handler, MaxBody, MaxStreams) ->
-    _XarT18Tmp872 = acr_net:acr_tcp_listen_opt(Port),
-    case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+    _XarT18Tmp880 = acr_net:acr_tcp_listen_opt(Port),
+    case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
         true -> nil;
         false ->
-            Lp = _XarT18Tmp872,
+            Lp = _XarT18Tmp880,
             Lfd = al_car(Lp),
             Bport = al_cdr(Lp),
             Mgr = spawn(fun() -> al_apply(fun() -> Mself = self(),
@@ -2136,11 +2197,11 @@ fail_all_ping_waiters(Waiters, Ks, Cself) ->
         false ->
             W = maps:get(al_car(Ks), Waiters, nil),
             begin
-                _XarT18Tmp872 = h2pingwait_reply_to(W),
-                case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+                _XarT18Tmp880 = h2pingwait_reply_to(W),
+                case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
                     true -> nil;
                     false ->
-                        Rt = _XarT18Tmp872,
+                        Rt = _XarT18Tmp880,
                         (Rt ! {h2pingans, Cself, h2pingwait_token(W), nil})
                 end
             end,
@@ -2209,11 +2270,11 @@ cli_ctl_emit(Cs, Wire) ->
 % !caps: !actors
 % -spec cli_send_ctl(h2clistate(), string()) -> h2clistate() | nil.
 cli_send_ctl(Cs, Wire) ->
-    _XarT18Tmp872 = cli_ctl_reserve(Cs),
-    case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+    _XarT18Tmp880 = cli_ctl_reserve(Cs),
+    case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
         true -> nil;
         false ->
-            Res = _XarT18Tmp872,
+            Res = _XarT18Tmp880,
             cli_ctl_emit(Res, Wire)
     end.
 
@@ -2535,11 +2596,11 @@ cli_on_settings(Cs, Payload) ->
     case (not al_truthy(acr_h2_hpack:h2settingsvals_ok(Sv))) of
         true -> cli_fatal(Cs, acr_h2_hpack:h2settingsvals_err_code(Sv), "invalid peer SETTINGS");
         false ->
-            _XarT18Tmp872 = cli_ctl_reserve(Cs),
-            case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+            _XarT18Tmp880 = cli_ctl_reserve(Cs),
+            case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
                 true -> nil;
                 false ->
-                    Acked = _XarT18Tmp872,
+                    Acked = _XarT18Tmp880,
                     Writer = h2clistate_writer(Acked),
                     (Writer ! h2wpeersettings(
     acr_h2_hpack:h2settingsvals_max_frame(Sv),
@@ -2618,11 +2679,11 @@ cli_on_ping(Cs, Flags, Payload) ->
             true -> Cs;
             false -> W = maps:get(Payload, Pings, nil),
             begin
-                _XarT18Tmp872 = h2pingwait_reply_to(W),
-                case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+                _XarT18Tmp880 = h2pingwait_reply_to(W),
+                case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
                     true -> nil;
                     false ->
-                        Rt = _XarT18Tmp872,
+                        Rt = _XarT18Tmp880,
                         (Rt ! {h2pingans, self(), h2pingwait_token(W), Payload})
                 end
             end,
@@ -2867,11 +2928,11 @@ h2_cli_coord_loop(Cs) ->
         cli_wake_reader(Cs),
         cli_fail_everything(Cs, {h2err, Detail}),
         'proto-err';
-        {h2cliinframe, Frame} -> _XarT18Tmp872 = cli_on_frame(Cs, Frame),
-        case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+        {h2cliinframe, Frame} -> _XarT18Tmp880 = cli_on_frame(Cs, Frame),
+        case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
             true -> closed;
             false ->
-                R = _XarT18Tmp872,
+                R = _XarT18Tmp880,
                 h2_cli_coord_loop(cli_grant_credit(R))
         end
     end.
@@ -2901,7 +2962,8 @@ acr_h2_connect_transport_opts(Tr, Authority, Scheme, MaxBody) ->
             nil,
             nil,
             Cself,
-            outbuf_new()
+            outbuf_new(),
+            nil
         )
     ) end, nil) end),
     Reader = spawn(fun() -> al_apply(fun() -> transport_watch(Tr),
@@ -2949,11 +3011,11 @@ acr_h2_connect_transport(Tr, Authority, Scheme) ->
 % !caps: (!io !actors)
 % -spec acr_h2_connect_opts(string(), integer(), integer()) -> h2client() | nil.
 acr_h2_connect_opts(Host, Port, MaxBody) ->
-    _XarT18Tmp872 = acr_net:acr_tcp_connect_opt(Host, Port, 10000),
-    case (_XarT18Tmp872 =:= nil orelse _XarT18Tmp872 =:= false) of
+    _XarT18Tmp880 = acr_net:acr_tcp_connect_opt(Host, Port, 10000),
+    case (_XarT18Tmp880 =:= nil orelse _XarT18Tmp880 =:= false) of
         true -> nil;
         false ->
-            Fd = _XarT18Tmp872,
+            Fd = _XarT18Tmp880,
             acr_h2_connect_transport_opts(
                 acr_h2_tcp_transport(Fd),
                 (Host ++ ":" ++ al_str(Port)),
