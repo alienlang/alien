@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 31 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 33 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3550,7 +3550,190 @@ function xavA64RunRealDumps(comp: string, td: string, rtA: readonly unknown[], r
 }
 
 /**
- * Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
+ * Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
+ * through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
+ */
+// local
+function xavA64CtSimdCases(): readonly unknown[] {
+  return [
+    [
+      "a64-ct-v-smin-vn",
+      "xfn_ct_smin1",
+      "secret",
+      [
+        [sym("lbl"), "xfn_ct_smin1"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-smin"), sym("s4"), 3n, 1n, 2n],
+        [sym("fmov-xd"), 2n, 3n],
+        [sym("cbz"), 2n, "L1"],
+        [sym("lbl"), "L1"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      "a64-ct-v-smin-vm",
+      "xfn_ct_smin2",
+      "secret",
+      [
+        [sym("lbl"), "xfn_ct_smin2"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-smin"), sym("s4"), 3n, 2n, 1n],
+        [sym("fmov-xd"), 2n, 3n],
+        [sym("cbz"), 2n, "L1"],
+        [sym("lbl"), "L1"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      "a64-ct-v-smax-vn",
+      "xfn_ct_smax1",
+      "secret",
+      [
+        [sym("lbl"), "xfn_ct_smax1"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-smax"), sym("s4"), 3n, 1n, 2n],
+        [sym("fmov-xd"), 2n, 3n],
+        [sym("cbz"), 2n, "L1"],
+        [sym("lbl"), "L1"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      "a64-ct-v-smax-vm",
+      "xfn_ct_smax2",
+      "secret",
+      [
+        [sym("lbl"), "xfn_ct_smax2"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-smax"), sym("s4"), 3n, 2n, 1n],
+        [sym("fmov-xd"), 2n, 3n],
+        [sym("cbz"), 2n, "L1"],
+        [sym("lbl"), "L1"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      "a64-ct-v-sub-vn",
+      "xfn_ct_sub1",
+      "secret",
+      [
+        [sym("lbl"), "xfn_ct_sub1"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-sub"), sym("s4"), 3n, 1n, 2n],
+        [sym("fmov-xd"), 2n, 3n],
+        [sym("cbz"), 2n, "L1"],
+        [sym("lbl"), "L1"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      "a64-ct-v-sub-vm",
+      "xfn_ct_sub2",
+      "secret",
+      [
+        [sym("lbl"), "xfn_ct_sub2"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-sub"), sym("s4"), 3n, 2n, 1n],
+        [sym("fmov-xd"), 2n, 3n],
+        [sym("cbz"), 2n, "L1"],
+        [sym("lbl"), "L1"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      "a64-ct-v-and-vn",
+      "xfn_ct_and1",
+      "secret",
+      [
+        [sym("lbl"), "xfn_ct_and1"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-and"), sym("b16"), 3n, 1n, 2n],
+        [sym("fmov-xd"), 2n, 3n],
+        [sym("cbz"), 2n, "L1"],
+        [sym("lbl"), "L1"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      "a64-ct-v-and-vm",
+      "xfn_ct_and2",
+      "secret",
+      [
+        [sym("lbl"), "xfn_ct_and2"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-and"), sym("b16"), 3n, 2n, 1n],
+        [sym("fmov-xd"), 2n, 3n],
+        [sym("cbz"), 2n, "L1"],
+        [sym("lbl"), "L1"],
+        [sym("ret")]
+      ]
+    ],
+    [
+      "a64-ct-v-fsub-fp-sink",
+      "xfn_ct_fsub1",
+      "floating-point MIR opcode v-fsub",
+      [
+        [sym("lbl"), "xfn_ct_fsub1"],
+        [sym("fmov-dx"), 1n, 0n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-fsub"), sym("s4"), 3n, 1n, 2n],
+        [sym("ret")]
+      ]
+    ]
+  ];
+}
+
+/** Run every AArch64 CT SIMD taint case via `xcb-check-mir`, asserting each rejects with its expected violation substring. */
+// local
+function xavA64RunCtSimdLoop(cases: readonly unknown[], rtA: readonly unknown[], cnt: bigint): [boolean, bigint, string | null] {
+  if ((cases === null)) {
+    return [true, cnt, null];
+  } else {
+    const c = head(cases);
+    const nm = nth(0n, c);
+    const lbl = nth(1n, c);
+    const want = nth(2n, c);
+    const insts = nth(3n, c);
+    const mir = [[lbl, 0n, 0n, true, insts]];
+    const [ok, msg, viols] = xcbCheckMir(null, mir, lbl, [0n], new Map(), null, rtA, "a64");
+    const joined = bytesConcat(
+      xavListFold(
+        ((acc: readonly unknown[], v: any): readonly unknown[] => {
+          return cons(al_str(v), cons(" ", acc));
+        }),
+        null,
+        viols
+      )
+    );
+    if (al_truthy(ok)) {
+      return [null, cnt, ("A64 CT SIMD negative unexpectedly passed: " + nm)];
+    } else if ((!(al_truthy(xavStrContainsP(joined, want))))) {
+      return [null, cnt, ("A64 CT SIMD wrong reason: " + nm + " (want \"" + want + "\", got \"" + joined + "\" / " + msg + ")")];
+    } else {
+      return xavA64RunCtSimdLoop(tail(cases), rtA, al_wrap((cnt + 1n)));
+    }
+  }
+}
+
+/**
+ * Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
  * Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
  */
 /** @caps (!fs !exec !try) */
@@ -3599,11 +3782,16 @@ export function xavRunA64Selftest(comp: string, td: string, rtA: readonly unknow
     if ((okn === null)) {
       return [null, nn, np, null, errn];
     } else {
-      const [okr, rf, ri, logs, errr] = xavA64RunRealDumps(comp, td, rtA, rtB, verbose);
-      if ((okr === null)) {
-        return [null, nn, np, logs, errr];
+      const [okct, nct, errct] = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0n);
+      if ((okct === null)) {
+        return [null, nn, np, null, errct];
       } else {
-        return [true, nn, np, logs, ("a64_fns=" + al_str(rf) + " a64_insts=" + al_str(ri))];
+        const [okr, rf, ri, logs, errr] = xavA64RunRealDumps(comp, td, rtA, rtB, verbose);
+        if ((okr === null)) {
+          return [null, nn, np, logs, errr];
+        } else {
+          return [true, al_wrap((nn + nct)), np, logs, ("a64_fns=" + al_str(rf) + " a64_insts=" + al_str(ri))];
+        }
       }
     }
   }

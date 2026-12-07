@@ -121595,10 +121595,10 @@ pF U2 ^ !pF0 xA8w
           (cond
             ((and (not (null l0)) (not (null l1)) (or (eq (car l0) 'vec) (eq (car l1) 'vec)))
              (list 'bin vop l0 l1))
-            ((and (or (equal ety "f64") (equal ety "f32")) (equal op "l.fadd")
+            ((and (equal ety "f64") (equal op "l.fadd")
                   (not (null l1)) (eq (car l1) 'vec))
              (xa-air-opt-lv-match-axpy (nth 0 args) (nth 1 l1) ety kind sc nil lp iv fx))
-            ((and (or (equal ety "f64") (equal ety "f32")) (equal op "l.fadd")
+            ((and (equal ety "f64") (equal op "l.fadd")
                   (not (null l0)) (eq (car l0) 'vec))
              (xa-air-opt-lv-match-axpy (nth 1 args) (nth 1 l0) ety kind sc t lp iv fx))
             (t nil)))))))
@@ -121615,10 +121615,11 @@ pF U2 ^ !pF0 xA8w
           (list 'bin "v.mul" t0 u1)
           nil)))))
 
-;; Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])`, preserving scalar operand order for
-;; IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
+;; Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])` for `f64` only (scalar `f32` saxpy
+;; widens to `f64` before adding and rounds once, whereas `mulps+addps` rounds the intermediate product), preserving
+;; scalar operand order for IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
 (def xa-air-opt-lv-match-axpy (mul-op b-vec ety kind (sc i64) add-swap lp iv fx)
-  (if (not (equal (xa-air-opt-loop-def-op mul-op fx) "l.fmul"))
+  (if (or (not (equal ety "f64")) (not (equal (xa-air-opt-loop-def-op mul-op fx) "l.fmul")))
     nil
     (let* ((ma (xa-air-opt-loop-def-args mul-op fx))
            (m0 (xa-air-opt-lv-map-leaf (nth 0 ma) ety kind sc nil lp iv fx))
@@ -122354,8 +122355,9 @@ pF U2 ^ !pF0 xA8w
           (xa-air-mk-term "br" (list (car ok) (list 'blk-ref (vec-ref lp 5) rem-args) (list 'blk-ref (vec-ref lp 5) dps)) nil nil)
           nil)))))
 
-;; Recognizes an `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block `br l.fcmp`):
-;; returns `#(ety vop src aidx cidx acc-first-p)` or nil.
+;; Recognizes an element-first `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block
+;; `br l.fcmp`): returns `#(ety vop src aidx cidx)` or nil. Accumulator-first forms are refused because a NaN element
+;; can overwrite `acc` and later be washed out by a subsequent element, making reduction order observable.
 (def xa-air-opt-lv-match-flt-mm (lp iv fx)
   (let* ((blocks (vec-ref fx 0)) (blkidx (vec-ref fx 1)) (bids (vec-ref lp 2))
          (nb (xa-list-len bids))
@@ -122373,7 +122375,7 @@ pF U2 ^ !pF0 xA8w
   (let* ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0)))))
     (xa-air-opt-lv-find-fmm2-param hps 0 lp iv fx)))
 
-;; Scans header params for a 2-block `f64` `l.fmin`/`l.fmax` accumulator.
+;; Scans header params for a 2-block element-first `f64` `l.fmin`/`l.fmax` accumulator (`l.fmin x acc`).
 (def xa-air-opt-lv-find-fmm2-param (hps (k i64) lp iv fx)
   (if (null hps)
     nil
@@ -122387,15 +122389,14 @@ pF U2 ^ !pF0 xA8w
                   (not (xa-air-opt-lv-other-inv-p hps0 0 (vec-ref iv 0) (list k) lp fx)))
             nil
             (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
-                   (acc-first (equal a0 (list 'var pn)))
-                   (xop (cond (acc-first a1) ((equal a1 (list 'var pn)) a0) (t nil)))
+                   (xop (if (equal a1 (list 'var pn)) a0 nil))
                    (s64 (if (null xop) nil (xa-air-opt-lv-loadx-op xop "f64" 8 11 "f64-vec" lp iv fx)))
                    (s32 (if (or (null xop) (not (null s64))) nil (xa-air-opt-lv-f32-load xop lp iv fx))))
-              (cond ((not (null s64)) (vec "f64" vop s64 k -1 acc-first))
-                    ((not (null s32)) (vec "f32" vop s32 k -1 acc-first))
+              (cond ((not (null s64)) (vec "f64" vop s64 k -1))
+                    ((not (null s32)) (vec "f32" vop s32 k -1))
                     (t nil)))))))))
 
-;; Matches a 3-block `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache companion param `cidx`).
+;; Matches a 3-block element-first `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache param `cidx`).
 (def xa-air-opt-lv-match-flt-mm-3b (tblk lp iv fx)
   (let* ((blocks (vec-ref fx 0)) (lbid (vec-ref lp 3)) (lblk (vec-ref blocks lbid))
          (lps (xa-air-blk-params lblk)) (nlps (xa-list-len lps))
@@ -122424,10 +122425,10 @@ pF U2 ^ !pF0 xA8w
                  (f-is-a (equal (nth 0 f-as) (list 'var anm)))
                  (xop (cond ((and f-is-a (not t-is-a)) (nth 0 t-as)) ((and t-is-a (not f-is-a)) (nth 0 f-as)) (t nil)))
                  (dir (if (null xop) nil (xa-air-opt-lv-mm-dir cc (nth 1 fa) (nth 2 fa) xop (list 'var anm) f-is-a)))
-                 (s64 (if (null dir) nil (xa-air-opt-lv-loadx-op xop "f64" 8 11 "f64-vec" lp iv fx)))
-                 (s32 (if (or (null dir) (not (null s64))) nil (xa-air-opt-lv-f32-load xop lp iv fx))))
-            (cond ((not (null s64)) (vec "f64" (car dir) s64 aidx cidx (cdr dir)))
-                  ((not (null s32)) (vec "f32" (car dir) s32 aidx cidx (cdr dir)))
+                 (s64 (if (or (null dir) (cdr dir)) nil (xa-air-opt-lv-loadx-op xop "f64" 8 11 "f64-vec" lp iv fx)))
+                 (s32 (if (or (null dir) (cdr dir) (not (null s64))) nil (xa-air-opt-lv-f32-load xop lp iv fx))))
+            (cond ((not (null s64)) (vec "f64" (car dir) s64 aidx cidx))
+                  ((not (null s32)) (vec "f32" (car dir) s32 aidx cidx))
                   (t nil))))))))
 
 ;; Emits the 2-wide `v2f64` or 4-wide `v4f32` `min`/`max` reduction loop with bit-exact NaN and -0.0/+0.0 exit guard.
@@ -122466,32 +122467,30 @@ pF U2 ^ !pF0 xA8w
         (cons (xa-air-opt-loop-assemble fn fx lp (map) (list dblk (nth 0 vh) (car vbody) vexit) (vec-ref dk 0))
               (nth 1 vh))))))
 
-;; Builds the `f32`/`f64` `min`/`max` reduction loop body preserving exact scalar operand order: returns `(blk . taken)`.
+;; Builds the element-first `f32`/`f64` `min`/`max` reduction loop body (`v.min`/`v.max ld acc`): returns `(blk . taken)`.
 (def xa-air-opt-lv-flt-mm-body (vb-nm vh-nm hvars evars xv msrc iv spec vty (lanes i64) fx taken)
   (let* ((sc (if (fx= lanes 4) 4 8))
          (ms0 (xa-air-opt-loop-ms taken))
          (off (xa-air-opt-lv-byte-off xv iv sc 11 ms0 fx))
          (ld (xa-air-opt-loop-emit (cdr off) "lv_ld" vty "v.load" (list (list 'imm-type vty) msrc (car off)) fx))
-         (args (if (vec-ref spec 5) (list (nth 0 evars) (car ld)) (list (car ld) (nth 0 evars))))
-         (va2 (xa-air-opt-loop-emit (cdr ld) "lv_va" vty (vec-ref spec 1) args fx))
+         (va2 (xa-air-opt-loop-emit (cdr ld) "lv_va" vty (vec-ref spec 1) (list (car ld) (nth 0 evars)) fx))
          (in (xa-air-opt-lv-step-iv xv iv lanes (cdr va2) fx))
          (args1 (xa-air-opt-lv-set-nth hvars (vec-ref iv 0) (car in) 0 nil))
          (blk (xa-air-mk-blk -1 vb-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr in) 0)))
                 (xa-air-opt-loop-jump (list 'blk-ref vh-nm (append args1 (list (car va2))))) nil)))
     (cons blk (vec-ref (cdr in) 1))))
 
-;; Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines with `acc` using `sop` (`l.fmin`/`l.fmax`).
-(def xa-air-opt-lv-flt-mm-lane (vop (k i64) f32-p sop acc-first acc ms fx)
+;; Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines element-first with `acc` via `l.fmin`/`l.fmax`.
+(def xa-air-opt-lv-flt-mm-lane (vop (k i64) f32-p sop acc ms fx)
   (let* ((e0 (xa-air-opt-loop-emit ms "lv_el" (if f32-p "f32" "f64") "v.extract"
                (list (list 'imm-type (if f32-p "f32" "f64")) vop (list 'imm-i k)) fx))
-         (ef (if f32-p (xa-air-opt-loop-emit (cdr e0) "lv_ew" "f64" "l.cvt.f64.f32" (list (car e0)) fx) e0))
-         (args (if acc-first (list acc (car ef)) (list (car ef) acc))))
-    (xa-air-opt-loop-emit (cdr ef) "lv_rd" "f64" sop args fx)))
+         (ef (if f32-p (xa-air-opt-loop-emit (cdr e0) "lv_ew" "f64" "l.cvt.f64.f32" (list (car e0)) fx) e0)))
+    (xa-air-opt-loop-emit (cdr ef) "lv_rd" "f64" sop (list (car ef) acc) fx)))
 
-;; Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero/NaN fallback exit block.
+;; Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero fallback exit block.
 (def xa-air-opt-lv-flt-mm-exit (ve-nm lp dps spec vty fx taken)
   (let* ((f32-p (equal (vec-ref spec 0) "f32")) (sop (if (equal (vec-ref spec 1) "v.min") "l.fmin" "l.fmax"))
-         (aidx (vec-ref spec 3)) (cidx (vec-ref spec 4)) (af (vec-ref spec 5))
+         (aidx (vec-ref spec 3)) (cidx (vec-ref spec 4))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
          (r (xa-air-opt-loop-name-vals hps fx (map) taken))
          (eps0 (xa-air-opt-loop-ren-params hps (car r) nil))
@@ -122499,25 +122498,18 @@ pF U2 ^ !pF0 xA8w
          (va-n (xa-air-opt-licm-fresh "lv_ea" "_" 0 (vec-ref fx 2) (cdr r)))
          (ms0 (xa-air-opt-loop-ms (put (cdr r) va-n t)))
          (vop (list 'var va-n))
-         (r0 (xa-air-opt-lv-flt-mm-lane vop 0 f32-p sop af (nth aidx hvs) ms0 fx))
-         (r1 (xa-air-opt-lv-flt-mm-lane vop 1 f32-p sop af (car r0) (cdr r0) fx))
+         (r0 (xa-air-opt-lv-flt-mm-lane vop 0 f32-p sop (nth aidx hvs) ms0 fx))
+         (r1 (xa-air-opt-lv-flt-mm-lane vop 1 f32-p sop (car r0) (cdr r0) fx))
          (rf (if f32-p
-               (let ((r2 (xa-air-opt-lv-flt-mm-lane vop 2 t sop af (car r1) (cdr r1) fx)))
-                 (xa-air-opt-lv-flt-mm-lane vop 3 t sop af (car r2) (cdr r2) fx))
+               (let ((r2 (xa-air-opt-lv-flt-mm-lane vop 2 t sop (car r1) (cdr r1) fx)))
+                 (xa-air-opt-lv-flt-mm-lane vop 3 t sop (car r2) (cdr r2) fx))
                r1))
          (cz (xa-air-opt-loop-emit (cdr rf) "lv_cz" "b1" "l.fcmp" (list (list 'imm-sym "oeq") (car rf) (list 'imm-f "0.0")) fx))
-         (bad (if af
-                (let* ((cn (xa-air-opt-loop-emit (cdr cz) "lv_cn" "b1" "l.fcmp" (list (list 'imm-sym "uno") (car rf) (car rf)) fx))
-                       (z0 (xa-air-opt-loop-emit (cdr cn) "lv_z0" "i64" "l.zext" (list (list 'imm-type "i64") (car cz)) fx))
-                       (z1 (xa-air-opt-loop-emit (cdr z0) "lv_z1" "i64" "l.zext" (list (list 'imm-type "i64") (car cn)) fx))
-                       (bo (xa-air-opt-loop-emit (cdr z1) "lv_bo" "i64" "l.or" (list (car z0) (car z1)) fx)))
-                  (xa-air-opt-loop-emit (cdr bo) "lv_bd" "b1" "l.ne" (list (car bo) (list 'imm-i 0)) fx))
-                cz))
-         (cnil (if (fx>= cidx 0) (xa-air-opt-loop-emit (cdr bad) "lv_nl" "val" "h.const" (list (list 'imm-nil)) fx) (cons nil (cdr bad))))
+         (cnil (if (fx>= cidx 0) (xa-air-opt-loop-emit (cdr cz) "lv_nl" "val" "h.const" (list (list 'imm-nil)) fx) (cons nil (cdr cz))))
          (rem1 (xa-air-opt-lv-set-nth hvs aidx (car rf) 0 nil))
          (rem2 (if (fx>= cidx 0) (xa-air-opt-lv-set-nth rem1 cidx (car cnil) 0 nil) rem1)))
     (xa-air-mk-blk -1 ve-nm (append eps0 (list (list va-n vty))) (xa-air-list-to-vec (reverse (vec-ref (cdr cnil) 0)))
-      (xa-air-mk-term "br" (list (car bad) (list 'blk-ref (vec-ref lp 5) dps) (list 'blk-ref (vec-ref lp 5) rem2)) nil nil)
+      (xa-air-mk-term "br" (list (car cz) (list 'blk-ref (vec-ref lp 5) dps) (list 'blk-ref (vec-ref lp 5) rem2)) nil nil)
       nil)))
 
 ;;; ============================================================================
@@ -195479,6 +195471,16 @@ pF U2 ^ !pF0 xA8w
     ((v-mul s4 30 31 0) 1319149566)
     ((v-mla h4 1 2 3) 241407041)
     ((v-mla s4 31 30 29) 1321048031)
+    ((v-smin b8 0 1 2) 237136928)
+    ((v-smin b16 3 4 5) 1311075459)
+    ((v-smin h8 9 10 11) 1315663177)
+    ((v-smin s4 15 16 17) 1320250895)
+    ((v-smax b8 0 1 2) 237134880)
+    ((v-smax b16 31 30 29) 1312647135)
+    ((v-smax h8 4 5 6) 1315333284)
+    ((v-smax s4 10 11 12) 1319921002)
+    ((v-bsl b8 0 1 2) 778181664)
+    ((v-bsl b16 31 30 29) 1853693919)
     ((v-cmeq b16 0 1 2) 1847757856)
     ((v-cmeq s2 3 4 5) 782601347)
     ((v-cmeq d2 6 7 8) 1860734182)
@@ -195578,7 +195580,8 @@ pF U2 ^ !pF0 xA8w
 ;; 1..esize, lane indices past the 128-bit register (including ones whose product with the lane width would wrap a
 ;; fixnum) and register-offset scales other than 0/1.
 (def xa-be-a64-neon-bad-forms ()
-  '((v-mul d2 0 1 2) (v-mla d2 0 1 2) (v-addv s2 0 1) (v-addv d2 0 1) (v-sminv d2 0 1) (v-orr s4 0 1 2)
+  '((v-mul d2 0 1 2) (v-mla d2 0 1 2) (v-smin d2 0 1 2) (v-smax d2 0 1 2) (v-bsl s4 0 1 2)
+    (v-addv s2 0 1) (v-addv d2 0 1) (v-sminv d2 0 1) (v-orr s4 0 1 2)
     (v-fadd b16 0 1 2) (v-fmla h8 0 1 2) (v-add q4 0 1 2) (v-add s4 32 0 0) (v-ushr b16 0 1 0)
     (v-ushr b16 0 1 9) (v-usra d2 0 1 65) (v-dup-elt d2 0 1 2) (v-dup-elt b16 0 1 16) (v-umov-b 0 1 16)
     (v-smov-s 0 1 4) (v-dup-d 0 1 2) (v-movi0 32) (ldr-rq 0 1 2 2) (v-dup-gpr x2 0 1) (v-mov 0 32)
