@@ -1288,7 +1288,10 @@ head comparison per compound pattern; the checker runs `xa-mty-*` only on `__xa_
   names a trait and uses only slot-4 type variables and listed effect parameters, and that every listed effect
   parameter appears in the effect position of at least one listed constraint (the Section 3.2 rule 9 determination
   rule, re-checked on import). The manifest-wide overlap check (`xal-t15-overlap-p`) never reads index 6. Wave-T11
-  `__xa_impl_meta` records (no effect slot) seed as all-`!pure` (Section 3.2 rule 11).
+  `__xa_impl_meta` records (no effect slot) seed as all-`!pure` (Section 3.2 rule 11), so an impl that declares an
+  effect parameter or writes an effect argument always publishes `__xa_impl_meta2`: `xa-trmp-meta2-impl-p` reads that
+  slot from the impl form alone, including for an impl of a trait a sibling unit declares, which this unit's
+  interface pass does not know as a Wave-T15 trait.
 - **Signatures.** `xa-xif-sig-line` prints `(dyn (<qualified-trait> <E> ... (= (<A>) T) ...))` canonically (effect
   arguments as sorted capability lists, `!pure` written explicitly) and `&` types verbatim;
   `xa-xif-raw-has-param-p` and `xa-xif-hdr-tpset` treat `&` like `!`. On the linker side,
