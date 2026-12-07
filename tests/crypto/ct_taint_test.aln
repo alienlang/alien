@@ -124,11 +124,12 @@
        "(def- leak-arg7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (k i64)) -> i64 (if (fx> k 5) a b))\n"
        "(def- leak-arg9 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (k i64)) -> i64\n"
        "  (if (fx> k 5) (fx+ a j) (fx+ b h)))\n"
+       "(def- leak-vlist ((k i64)) -> i64 (len (i64-vec-from-list (list k 1 2))))\n"
        "(def xa-cli-main () !io\n"
        "  (progn (print (leak-branch 3 4)) (print (leak-table \"abcdefgh\" 3)) (print (leak-div 3))\n"
        "         (print (leak-shift 3)) (print (leak-len 3)) (print (leak-alias 3 \"abcdefgh\"))\n"
        "         (print (leak-early-eq \"ab\" \"ab\" 0 2)) (print (leak-arg7 1 2 3 4 5 6 7 8))\n"
-       "         (print (leak-arg9 1 2 3 4 5 6 7 8 9 10)) 0))\n"))
+       "         (print (leak-arg9 1 2 3 4 5 6 7 8 9 10)) (print (leak-vlist 3)) 0))\n"))
 
 ;; Synthetic post-RA MIR dump of one function xfn_t with the given instruction text (after its entry label).
 (def- mir-dump ((insts str)) -> str
@@ -190,6 +191,13 @@
     (list "tc-unaligned-slot-secret" "(34 7 3) (71 236 7) (21)" "secret store into the thread control block")
     (list "tc-extra-arg-roundtrip" "(34 7 3) (71 512 7) (70 1 512) (10 1 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "tc-unwritten-value-slot" "(70 1 528) (21)" "that no analyzed code writes")
+    (list "tc-mvcount-load-before-store" "(70 1 216) (10 1 1) (5 \"g\" 2) (10 7 0) (5 \"e\" 2) (0 2) (4 1 8) (71 216 1) (21)"
+          "jcc e on secret RFLAGS")
+    (list "tc-mvcount-load-after-rt-call"
+          "(1 3 7) (4 1 8) (71 216 1) (4 7 32) (9 \"rt_alloc\") (70 1 216) (10 1 1) (5 \"g\" 2) (10 3 0) (5 \"e\" 2) (0 2) (21)"
+          "jcc e on secret RFLAGS")
+    (list "tc-mvroot-load-before-store" "(70 1 232) (10 1 0) (5 \"e\" 2) (10 7 0) (5 \"e\" 2) (0 2) (4 1 0) (71 232 1) (21)"
+          "jcc e on secret RFLAGS")
     (list "rt-alloc-public-size" "(4 7 32) (9 \"rt_alloc\") (21)" "")
     (list "rt-alloc-secret-size" "(9 \"rt_alloc\") (21)" "secret allocation length passed to rt_alloc")
     (list "hp-store-reload-branch" "(3 12 8 7) (2 1 12 8) (10 1 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
@@ -331,6 +339,12 @@
           "cbz on secret register x2")
     (list "a64-tc-indexed-value-slot" "(ubfm 1 0 61 60) (movz 2 512 0) (str-rx 1 28 2 0) (ret)" "secret store into the thread control block")
     (list "a64-mv-count-decided" "(movz 16 8 0) (str-x 16 28 216) (ldr-x 17 28 216) (cmp-i 17 1) (bcond \"gt\" 2) (cbz 0 2) (lbl 2) (ret)" "")
+    (list "a64-mv-count-load-before-store"
+          "(ldr-x 17 28 216) (cmp-i 17 1) (bcond \"gt\" 2) (cbz 0 2) (lbl 2) (movz 16 8 0) (str-x 16 28 216) (ret)"
+          "cbz on secret register x0")
+    (list "a64-mv-count-load-after-rt-call"
+          "(mov-rr 19 0) (movz 16 8 0) (str-x 16 28 216) (movz 0 32 0) (bl \"rt_alloc\") (ldr-x 17 28 216) (cmp-i 17 1) (bcond \"gt\" 2) (cbz 19 2) (lbl 2) (ret)"
+          "cbz on secret register x19")
     (list "a64-mv-count-unknown" "(str-x 1 28 216) (ldr-x 17 28 216) (cmp-i 17 1) (bcond \"gt\" 2) (cbz 0 2) (lbl 2) (ret)"
           "cbz on secret register x0")
     (list "a64-ccmp-cond-true" "(movz 1 8 0) (cmp-i 1 8) (ccmp-i 1 1 4 \"eq\") (bcond \"gt\" 2) (cbz 0 2) (lbl 2) (ret)" "")
@@ -676,7 +690,8 @@
                       (list "leak-div:0" "variable-latency") (list "leak-shift:0" "secret variable shift count")
                       (list "leak-len:0" "secret capacity") (list "leak-alias:0" "secret table lookup")
                       (list "leak-early-eq:0s,1s" "secret branch") (list "leak-arg7:7" "secret branch")
-                      (list "leak-arg9:9" "secret branch")))
+                      (list "leak-arg9:9" "secret branch")
+                      (list "leak-vlist:0x" "secret list content passed to rt_b_i64_vec_from_list")))
          (r (run-verify ivf (ct-args (map-firsts cases) (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
          (out (car r))
          (tg (arch-tags a64-p))

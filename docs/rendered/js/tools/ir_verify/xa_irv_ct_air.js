@@ -1035,8 +1035,13 @@ function xctRtWrite(c, kind, name, args, site, where) {
   } else if (al_equal(kind, "sbnew")) {
     return [xctRgPut(xctNeedPub(c, a0, ("capacity passed to " + name), where), site, null, null, null, "sbuf"), xctPtrAv(site, "sbuf")];
   } else if (al_equal(kind, "vlist")) {
-    const c1 = xctNeedPub(c, a0, ("list pointer passed to " + name), where);
-    return [xctRgPut(c1, site, null, xctReachSecretP(c1, a0), null, "i64vec"), xctPtrAv(site, "i64vec")];
+    const c0 = xctNeedPub(c, a0, ("list pointer passed to " + name), where);
+    const c1 = (
+      al_truthy(xctReachSecretP(c0, a0))
+        ? xctViol(c0, (where + ": secret list content passed to " + name + " (secret-dependent spine walk, allocation length and element tag dispatch)"))
+        : c0
+    );
+    return [xctRgPut(c1, site, null, null, null, "i64vec"), xctPtrAv(site, "i64vec")];
   } else if (al_equal(kind, "alloc")) {
     return [xctRgPut(xctNeedPub(c, a0, ("allocation length passed to " + name), where), site, null, null, null, "obj"), xctPtrAv(site, "obj")];
   } else if (al_equal(kind, "sbpush")) {
