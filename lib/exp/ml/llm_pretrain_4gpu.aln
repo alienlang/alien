@@ -1336,7 +1336,7 @@
   ;; Runs only the DP gradient collectives of one step and waits for the comm stream.
   (def pt-comm-only! ((e PtEngine)) -> any (!io !net !try)
     (each! (append (g e "micro") (g e "opt"))
-           (lambda (it) (if (eq (car it) 'sync) (funcall (nth 2 it) 0) nil)))
+           (lambda (it) (if (eq (car it) 'sync) (run-host-op! e (nth 2 it) 0) nil)))
     (if (fx> (ptengine-world e) 1) (must (cst/nccl-comm-sync! (es e)) "comm sync") nil)
     (must (rt/rt-sync (es e)) "sync comm-only"))
 
