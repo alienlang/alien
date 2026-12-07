@@ -2657,7 +2657,13 @@ pub fn xa_rstl_mk_apply(shape: Val, args: Val, k: Val, rmap: Val) -> Val {
     let lead = head(sp);
     let tl = head(tail(sp));
     let proper = xa_rstl_tail_proper_p(tl, rmap);
-    if (n < k) {
+    if (al_truthy(&(proper)) &&
+        pairp(tl) &&
+        symbolp(head(tl)) &&
+        (!(string_downcase(head(tl).to_string()) == "quote")) &&
+        ((n + xa_list_len(tail(tl))) >= k)) {
+        xa_rstl_mk_call(shape, xa_append_fast(lead, tail(tl)), k)
+    } else if (n < k) {
         xa_rstl_apply_narrow(shape, lead, (k - n), tl, proper)
     } else if al_truthy(&(proper)) {
         xa_rstl_apply_wide(shape, lead, k, tl)
@@ -3319,12 +3325,14 @@ pub fn xa_num_exact_err(fname: Val, hn: Val) -> Val {
     panic!("{}", concat("Type error in ", concat(fname, concat(": operands of ", concat(hn, " must be all exact integers or all f64")))));
 }
 
-/// Exactness class of a generic-pass builtin call's already-inferred argument types.
+/// Exactness class of a generic-pass builtin call's already-inferred argument types (a flow-refined rigid
+/// parameter `("tp" a kind)` counts as its refined kind, so a `numberp`-refined `int` never mixes with `f64`).
 pub fn xa_gtyp_num_fold(args: Val, subst: Val, acc: Val) -> Val {
     if args.is_none() {
         acc
     } else {
-        xa_gtyp_num_fold(tail(args), subst, xa_num_exact_join(acc, xa_gtyp_deref(head(args), subst)))
+        let t0 = xa_gtyp_deref(head(args), subst);
+        xa_gtyp_num_fold(tail(args), subst, xa_num_exact_join(acc, al_or(xa_gtyp_tp_ref_kind(t0), || t0)))
     }
 }
 

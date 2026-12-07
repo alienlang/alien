@@ -2741,7 +2741,13 @@ export function xaRstlMkApply(shape: unknown, args: unknown, k: unknown, rmap: u
   const lead = head(sp);
   const tl = head(tail(sp));
   const proper = xaRstlTailProperP(tl, rmap);
-  if ((n < k)) {
+  if ((al_truthy(proper) &&
+    pairp(tl) &&
+    symbolp(head(tl)) &&
+    (!(al_equal(stringDowncase(al_str(head(tl))), "quote"))) &&
+    ((n + xaListLen(tail(tl))) >= k))) {
+    return xaRstlMkCall(shape, xaAppendFast(lead, tail(tl)), k);
+  } else if ((n < k)) {
     return xaRstlApplyNarrow(shape, lead, (k - n), tl, proper);
   } else if (al_truthy(proper)) {
     return xaRstlApplyWide(shape, lead, k, tl);
@@ -3433,12 +3439,16 @@ export function xaNumExactErr(fname: unknown, hn: unknown): unknown {
   throw new Error(("Type error in " + (fname + (": operands of " + (hn + " must be all exact integers or all f64")))));
 }
 
-/** Exactness class of a generic-pass builtin call's already-inferred argument types. */
+/**
+ * Exactness class of a generic-pass builtin call's already-inferred argument types (a flow-refined rigid
+ * parameter `("tp" a kind)` counts as its refined kind, so a `numberp`-refined `int` never mixes with `f64`).
+ */
 export function xaGtypNumFold(args: unknown, subst: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return acc;
   } else {
-    return xaGtypNumFold(tail(args), subst, xaNumExactJoin(acc, xaGtypDeref(head(args), subst)));
+    const t0 = xaGtypDeref(head(args), subst);
+    return xaGtypNumFold(tail(args), subst, xaNumExactJoin(acc, al_or(xaGtypTpRefKind(t0), () => t0)));
   }
 }
 

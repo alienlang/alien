@@ -848,6 +848,16 @@ function xavRunRslotsUbndUnitTests(rtA) {
   const f39 = xavRsPut(0n, -328n, sym("fx"));
   const c0 = xavRsPut(0n, -16n, sym("custom"));
   const c39 = xavRsPut(0n, -328n, sym("custom"));
+  const d0 = xavRsPut(0n, -16n, sym("adr"));
+  const d19 = xavRsPut(0n, -168n, sym("adr"));
+  const d39 = xavRsPut(0n, -328n, sym("adr"));
+  const cl0 = xavRsPut(0n, -16n, sym("clob"));
+  const cl19 = xavRsPut(0n, -168n, sym("clob"));
+  const n0 = xavRsPut(0n, -16n, sym("nfx-nil"));
+  const n19 = xavRsPut(0n, -168n, sym("nfx-nil"));
+  const n39 = xavRsPut(0n, -328n, sym("nfx-nil"));
+  const t0 = xavRsPut(0n, -16n, true);
+  const t19 = xavRsPut(0n, -168n, true);
   const stPre = xavAmirMkSt(
     -16n,
     0n,
@@ -889,6 +899,24 @@ function xavRunRslotsUbndUnitTests(rtA) {
     al_eq(xavRsGet(xavRslotsMerge(a39, f39), -328n), true) &&
     al_eq(xavRsGet(xavRslotsMerge(a39, a39), -328n), sym("alloc"))))) {
     return [null, "rslots unit failed: slot 18/19/39 'alloc merge mismatch"];
+  } else if ((!(numberp(d0) &&
+    numberp(n0) &&
+    numberp(cl0) &&
+    al_eq(xavRsGet(d0, -16n), sym("adr")) &&
+    al_eq(xavRsGet(n0, -16n), sym("nfx-nil")) &&
+    al_eq(xavRsGet(xavRslotsMerge(d0, t0), -16n), sym("adr")) &&
+    al_eq(xavRsGet(xavRslotsMerge(d19, t19), -168n), sym("adr")) &&
+    al_eq(xavRsGet(xavRslotsMerge(d0, cl0), -16n), sym("clob")) &&
+    al_eq(xavRsGet(xavRslotsMerge(cl19, d19), -168n), sym("clob")) &&
+    al_eq(xavRsGet(xavRslotsMerge(a19, d19), -168n), sym("adr")) &&
+    al_eq(xavRsGet(xavRslotsMerge(d39, f39), -328n), sym("adr")) &&
+    al_eq(xavRsGet(xavRslotsMerge(n0, 0n), -16n), sym("nfx-nil")) &&
+    al_eq(xavRsGet(xavRslotsMerge(n19, f19), -168n), sym("nfx-nil")) &&
+    al_eq(xavRsGet(xavRslotsMerge(n39, f39), -328n), sym("nfx-nil")) &&
+    al_truthy(xavAmirRslotsHasGcP(d0, true, true, 1n)) &&
+    al_truthy(xavAmirRslotsHasGcP(cl0, true, true, 1n)) &&
+    (!(al_truthy(xavAmirRslotsHasGcP(n0, true, true, 1n))))))) {
+    return [null, "rslots unit failed: packed 'clob/'adr/'nfx-nil lattice or GC-slot check mismatch"];
   } else if ((!(al_eq(xavRsGet(c0, -16n), sym("custom")) &&
     al_truthy(xavAmirRslotsHasGcP(c0, true, true, 1n)) &&
     (xavRsGet(xavRslotsMerge(f39, c39), -328n) === null) &&

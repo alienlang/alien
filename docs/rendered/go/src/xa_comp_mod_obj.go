@@ -852,41 +852,26 @@ func xaObjIrInsertAfter(ir any, pat any, ins any, acc any) any {
 }
 
 // Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
-// SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
-// main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+// Delegates tc-r15/Win64 and SysV stubs to `xa_be_x64.aln` helpers.
 func xaObjX64StandaloneCbEnterIr(tcR15P any) any {
 	if alTruthy(tcR15P) {
-		return []any{
-			[]any{0, "rt_lib_enter"},
-			[]any{16, 0, "rt_sa_main_tc"},
-			[]any{10, 0, 0},
-			[]any{5, "e", ".Lrt_sa_enter_fail"},
-			[]any{16, 1, "rt_sa_main_sp_hi"},
-			[]any{22, 4, 1},
-			[]any{5, "ae", ".Lrt_sa_enter_fail"},
-			[]any{2, 1, 0, 504},
-			[]any{12, 1, 65536},
-			[]any{5, "b", ".Lrt_sa_enter_ok"},
-			[]any{22, 4, 1},
-			[]any{5, "b", ".Lrt_sa_enter_fail"},
-			[]any{0, ".Lrt_sa_enter_ok"},
-			[]any{21},
-			[]any{0, ".Lrt_sa_enter_fail"},
-			[]any{4, 0, 0},
-			[]any{21},
-		}
+		return xaBeX64StandaloneCbEnterTcr15Ir()
 	} else {
-		return []any{[]any{0, "rt_lib_enter"}, []any{70, 0, 0}, []any{1, 2, 0}, []any{21}}
+		return xaBeX64StandaloneCbEnterSysvIr()
 	}
 }
 
-// Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+// Zero-initialized 8-byte-aligned standalone main-TC anchor and live-thread list slots (x86-64 IR data forms).
 func xaObjX64SaAnchorData() any {
 	return []any{
 		[]any{50},
 		[]any{0, "rt_sa_main_tc"},
 		[]any{46, 0},
 		[]any{0, "rt_sa_main_sp_hi"},
+		[]any{46, 0},
+		[]any{0, "rt_sa_thr_lock"},
+		[]any{46, 0},
+		[]any{0, "rt_sa_thr_head"},
 		[]any{46, 0},
 	}
 }
@@ -902,14 +887,9 @@ func xaObjA64SaAnchorData() any {
 	}
 }
 
-// Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
-func xaObjX64SaAnchorMain(mainIr any) any {
-	return xaObjIrInsertAfter(
-		mainIr,
-		[]any{9, "rt_init_main_tc"},
-		[]any{[]any{17, "rt_sa_main_tc", 15}, []any{17, "rt_sa_main_sp_hi", 4}},
-		nil,
-	)
+// Register the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and the C main frame rsp right after rt_init_main_tc.
+func xaObjX64SaAnchorMain(mainIr any, tcR15P any) any {
+	return xaObjIrInsertAfter(mainIr, []any{9, "rt_init_main_tc"}, xaBeX64SaAnchorIns(tcR15P), nil)
 }
 
 // Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
@@ -970,14 +950,13 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	expIr := xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs)
 	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
 	saP := xaObjSaAnchorP(libP, exps, cbs)
-	saSlotsP := alAnd(saP, func() any { return alOr(tcR15P, func() any { return win64P }) })
 	cbEnterIr := func() any { if alTruthy(saP) { return xaObjX64StandaloneCbEnterIr(alOr(tcR15P, func() any { return win64P })) }; return nil }()
 	mainIr0 := func() any { if alTruthy(libP) { return nil }; return xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) }()
 	entryIr := func() any {
 		if alTruthy(libP) {
 			return xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc)
-		} else if alTruthy(saSlotsP) {
-			return xaObjX64SaAnchorMain(mainIr0)
+		} else if alTruthy(saP) {
+			return xaObjX64SaAnchorMain(mainIr0, alOr(tcR15P, func() any { return win64P }))
 		} else {
 			return mainIr0
 		}
@@ -989,7 +968,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			expIr,
 			cbIr,
 			trampIr,
-			func() any { if (alTruthy(tcR15P) || alTruthy(win64P)) { return nil }; return xaBeX64EmitPthreadStartTramp() }(),
+			func() any { if (alTruthy(tcR15P) || alTruthy(win64P)) { return nil }; return xaBeX64EmitPthreadStartTramp(saP) }(),
 			xaObjFlattenIrsRev(rtIrs, nil),
 			xaObjFlattenIrsRev(uIrs, nil),
 			initIr,
@@ -1003,7 +982,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	)
 	rtBssLabels := alTail(alTail(rtSplit))
 	udata0 := xaBuildUserDataPooled(modf)
-	udata := func() any { if alTruthy(saSlotsP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
+	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
 	ncode := xaNormInsts(codeAll)
 	ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), udata))
 	watch := xaObjStrSetLoop(

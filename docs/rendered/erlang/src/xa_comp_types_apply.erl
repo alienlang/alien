@@ -115,11 +115,9 @@ end, Dyn4);
         end
     end.
 
-%% Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-%% `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
-%% `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
-%% effectful callback extracted from a container still demands its capability instead of escaping unchecked;
-%% its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
+%% Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
+%% `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
+%% `xa-gtyp-eval-apply-like`.
 xa_gtyp_eval_ho_bi_core(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
     case ((Hn =:= "map-fold") andalso (Argc =:= 3)) of
         true -> xa_gtyp_apply_map_fold(Hn, ArgsOrig, ArgVals, Env, State, Dyn);
@@ -144,154 +142,141 @@ xa_gtyp_eval_ho_bi_core(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
                 (Argc =:= 2) andalso
                 (not al_null(xa_gtyp_apply_vec_elem(ArgsOrig, ArgVals, Env, State, al_car(Dyn))))) of
                 true -> al_cons(["g", "vec", [al_car(xa_gtyp_apply_vec_elem(ArgsOrig, ArgVals, Env, State, al_car(Dyn)))]], Dyn);
-                false -> case ((Hn =:= "apply") andalso
-                    (is_list(ArgVals) andalso ArgVals =/= []) andalso
-                    al_truthy(begin
-                        Ft0 = xa_gtyp_deref(al_car(ArgVals), al_car(Dyn)),
-                        ((is_list(Ft0) andalso Ft0 =/= []) andalso (al_car(Ft0) =:= "fn"))
-                    end)) of
-                    true -> Ft = xa_gtyp_deref(al_car(ArgVals), al_car(Dyn)),
-                    _Sl0_1 = case (is_list(ArgsOrig) andalso ArgsOrig =/= []) of
-                        true -> xa_gtyp_chk_strict_lam_args([al_car(ArgsOrig)], nil, State, Dyn);
-                        false -> true
-                    end,
-                    Dyn1 = xa_gtyp_chk_apply_claims(
-                        al_cdr(ArgVals),
-                        case (is_list(ArgsOrig) andalso ArgsOrig =/= []) of
-                            true -> al_cdr(ArgsOrig);
-                            false -> nil
-                        end,
-                        al_nth(1, Ft),
-                        Env,
-                        State,
-                        Dyn
-                    ),
-                    xa_gtyp_call_fn_type("apply", Ft, al_nth(1, Ft), nil, Env, State, Dyn1);
-                    false -> case (((Hn =:= "pmap-vec") orelse (Hn =:= "pmap")) andalso (Argc =:= 2)) of
-                        true -> Ctor = case (Hn =:= "pmap-vec") of
-                            true -> "vec";
-                            false -> "list"
-                        end,
-                        Gid = al_cdr(Dyn),
-                        Ua = ["uv", Gid],
-                        Ub = ["uv", (Gid + 1)],
-                        Fexp = ["fn", [Ua], Ub],
-                        Cexp = ["g", Ctor, [Ua]],
-                        Dyn1_1 = xa_gtyp_ho_het_chk(Hn, al_nth(1, ArgVals), State, al_cons(al_car(Dyn), (Gid + 2))),
-                        Dyn2 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Fexp, Cexp], State, Dyn1_1),
-                        _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, [Fexp, Cexp], State, Dyn2),
-                        Dyn3 = xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, [Fexp, Cexp], Env, State, Dyn2),
-                        _Wp = xa_gtyp_chk_worker_pure(Hn, al_car(ArgVals), State, Dyn3),
-                        Rb = xa_gtyp_resolve_eval(Ub, al_car(Dyn3), nil),
-                        case ((Rb =:= nil orelse Rb =:= []) orelse al_null(xa_gtyp_own_uv_or_nil(Rb, (Gid + 1)))) of
-                            true -> al_cons(Ctor, Dyn3);
-                            false -> al_cons(["g", Ctor, [Rb]], Dyn3)
-                        end;
-                        false -> case ((Hn =:= "pfold") andalso (Argc =:= 4)) of
-                            true -> Gid_1 = al_cdr(Dyn),
-                            Ua_1 = ["uv", Gid_1],
-                            Ub_1 = ["uv", (Gid_1 + 1)],
-                            Uacc = ["uv", (Gid_1 + 2)],
-                            Uret = ["uv", (Gid_1 + 3)],
-                            Fexp_1 = ["fn", [Ua_1], Ub_1],
-                            Cexp_1 = ["fn", [Uacc, Ub_1], Uret],
-                            Dyn0 = xa_gtyp_ho_het_chk(Hn, al_nth(3, ArgVals), State, al_cons(al_car(Dyn), (Gid_1 + 4))),
-                            Txs = xa_gtyp_vn_unindex(xa_gtyp_deref(al_nth(3, ArgVals), al_car(Dyn0))),
-                            Dyn1_2 = case ((Txs =:= "i64-vec") orelse (Txs =:= "i32-vec") orelse (Txs =:= "u8-vec")) of
-                                true -> xa_gtyp_chk_arg_pairs(Hn, ["i64"], [Ua_1], State, Dyn0);
-                                false -> case ((Txs =:= "f64-vec") orelse (Txs =:= "f32-vec")) of
-                                    true -> xa_gtyp_chk_arg_pairs(Hn, ["f64"], [Ua_1], State, Dyn0);
-                                    false -> case ((Txs =:= nil orelse Txs =:= []) orelse
-                                        ((is_list(Txs) andalso Txs =/= []) andalso (al_car(Txs) =:= "uv"))) of
-                                        true -> al_cons(xa_gtyp_absorb_unk_deep(Ua_1, al_car(Dyn0)), al_cdr(Dyn0));
-                                        false -> Dyn0
-                                    end
-                                end
+                false -> case ((Hn =:= "apply") andalso (is_list(ArgVals) andalso ArgVals =/= [])) of
+                    true -> xa_gtyp_eval_apply_like("apply", ArgsOrig, ArgVals, Env, State, Dyn);
+                    false -> case ((Hn =:= "spawn") andalso
+                        (Argc =:= 2) andalso
+                        al_truthy(al_at(State, 10)) andalso
+                        (is_list(ArgVals) andalso ArgVals =/= [])) of
+                        true -> xa_gtyp_eval_apply_like("spawn", ArgsOrig, ArgVals, Env, State, Dyn);
+                        false -> case (((Hn =:= "pmap-vec") orelse (Hn =:= "pmap")) andalso (Argc =:= 2)) of
+                            true -> Ctor = case (Hn =:= "pmap-vec") of
+                                true -> "vec";
+                                false -> "list"
                             end,
-                            Xexp = case ((Txs =:= "vec") orelse
-                                ((is_list(Txs) andalso Txs =/= []) andalso
-                                    (al_car(Txs) =:= "h") andalso
-                                    (al_nth(1, Txs) =:= "vec")) orelse
-                                ((is_list(Txs) andalso Txs =/= []) andalso
-                                    (al_car(Txs) =:= "g") andalso
-                                    ((al_nth(1, Txs) =:= "vec") orelse (al_nth(1, Txs) =:= "tuple")))) of
-                                true -> ["g", "vec", [Ua_1]];
-                                false -> case ((Txs =:= "list") orelse
-                                    (Txs =:= "pair") orelse
-                                    (Txs =:= "nil") orelse
+                            Gid = al_cdr(Dyn),
+                            Ua = ["uv", Gid],
+                            Ub = ["uv", (Gid + 1)],
+                            Fexp = ["fn", [Ua], Ub],
+                            Cexp = ["g", Ctor, [Ua]],
+                            Dyn1 = xa_gtyp_ho_het_chk(Hn, al_nth(1, ArgVals), State, al_cons(al_car(Dyn), (Gid + 2))),
+                            Dyn2 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Fexp, Cexp], State, Dyn1),
+                            _Pe = xa_gtyp_strict_pid_chk_erasure(Hn, ArgVals, [Fexp, Cexp], State, Dyn2),
+                            _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, [Fexp, Cexp], State, Dyn2),
+                            Dyn3 = xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, [Fexp, Cexp], Env, State, Dyn2),
+                            _Wp = xa_gtyp_chk_worker_pure(Hn, al_car(ArgVals), State, Dyn3),
+                            Rb = xa_gtyp_resolve_eval(Ub, al_car(Dyn3), nil),
+                            case ((Rb =:= nil orelse Rb =:= []) orelse al_null(xa_gtyp_own_uv_or_nil(Rb, (Gid + 1)))) of
+                                true -> al_cons(Ctor, Dyn3);
+                                false -> al_cons(["g", Ctor, [Rb]], Dyn3)
+                            end;
+                            false -> case ((Hn =:= "pfold") andalso (Argc =:= 4)) of
+                                true -> Gid_1 = al_cdr(Dyn),
+                                Ua_1 = ["uv", Gid_1],
+                                Ub_1 = ["uv", (Gid_1 + 1)],
+                                Uacc = ["uv", (Gid_1 + 2)],
+                                Uret = ["uv", (Gid_1 + 3)],
+                                Fexp_1 = ["fn", [Ua_1], Ub_1],
+                                Cexp_1 = ["fn", [Uacc, Ub_1], Uret],
+                                Dyn0 = xa_gtyp_ho_het_chk(Hn, al_nth(3, ArgVals), State, al_cons(al_car(Dyn), (Gid_1 + 4))),
+                                Txs = xa_gtyp_vn_unindex(xa_gtyp_deref(al_nth(3, ArgVals), al_car(Dyn0))),
+                                Dyn1_1 = case ((Txs =:= "i64-vec") orelse (Txs =:= "i32-vec") orelse (Txs =:= "u8-vec")) of
+                                    true -> xa_gtyp_chk_arg_pairs(Hn, ["i64"], [Ua_1], State, Dyn0);
+                                    false -> case ((Txs =:= "f64-vec") orelse (Txs =:= "f32-vec")) of
+                                        true -> xa_gtyp_chk_arg_pairs(Hn, ["f64"], [Ua_1], State, Dyn0);
+                                        false -> case ((Txs =:= nil orelse Txs =:= []) orelse
+                                            ((is_list(Txs) andalso Txs =/= []) andalso (al_car(Txs) =:= "uv"))) of
+                                            true -> al_cons(xa_gtyp_absorb_unk_deep(Ua_1, al_car(Dyn0)), al_cdr(Dyn0));
+                                            false -> Dyn0
+                                        end
+                                    end
+                                end,
+                                Xexp = case ((Txs =:= "vec") orelse
                                     ((is_list(Txs) andalso Txs =/= []) andalso
                                         (al_car(Txs) =:= "h") andalso
-                                        (al_nth(1, Txs) =:= "list")) orelse
+                                        (al_nth(1, Txs) =:= "vec")) orelse
                                     ((is_list(Txs) andalso Txs =/= []) andalso
                                         (al_car(Txs) =:= "g") andalso
-                                        ((al_nth(1, Txs) =:= "list") orelse (al_nth(1, Txs) =:= "pair")))) of
-                                    true -> ["g", "list", [Ua_1]];
-                                    false -> case (al_truthy(xa_gtyp_packed_vec_str_p(Txs)) orelse
-                                        (Txs =:= nil orelse Txs =:= []) orelse
-                                        (Txs =:= "__err__") orelse
-                                        ((is_list(Txs) andalso Txs =/= []) andalso (al_car(Txs) =:= "uv"))) of
-                                        true -> nil;
-                                        false -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to pfold expected vec/list/packed-vec, got " ++ xa_gtyp_fmt_eval(Txs, al_car(Dyn1_2), nil)))))
+                                        ((al_nth(1, Txs) =:= "vec") orelse (al_nth(1, Txs) =:= "tuple")))) of
+                                    true -> ["g", "vec", [Ua_1]];
+                                    false -> case ((Txs =:= "list") orelse
+                                        (Txs =:= "pair") orelse
+                                        (Txs =:= "nil") orelse
+                                        ((is_list(Txs) andalso Txs =/= []) andalso
+                                            (al_car(Txs) =:= "h") andalso
+                                            (al_nth(1, Txs) =:= "list")) orelse
+                                        ((is_list(Txs) andalso Txs =/= []) andalso
+                                            (al_car(Txs) =:= "g") andalso
+                                            ((al_nth(1, Txs) =:= "list") orelse (al_nth(1, Txs) =:= "pair")))) of
+                                        true -> ["g", "list", [Ua_1]];
+                                        false -> case (al_truthy(xa_gtyp_packed_vec_str_p(Txs)) orelse
+                                            (Txs =:= nil orelse Txs =:= []) orelse
+                                            (Txs =:= "__err__") orelse
+                                            ((is_list(Txs) andalso Txs =/= []) andalso (al_car(Txs) =:= "uv"))) of
+                                            true -> nil;
+                                            false -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to pfold expected vec/list/packed-vec, got " ++ xa_gtyp_fmt_eval(Txs, al_car(Dyn1_1), nil)))))
+                                        end
                                     end
-                                end
-                            end,
-                            Exps = [Fexp_1, Cexp_1, Uacc, Xexp],
-                            Dyn2_1 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, Exps, State, Dyn1_2),
-                            _Sl_1 = xa_gtyp_chk_strict_lam_args(ArgsOrig, Exps, State, Dyn2_1),
-                            Dyn3_1 = xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, Exps, Env, State, Dyn2_1),
-                            _Wp_1 = xa_gtyp_chk_workers_pure(Hn, [al_nth(0, ArgVals), al_nth(1, ArgVals)], State, Dyn3_1),
-                            Tinit0 = xa_gtyp_resolve_eval(Uacc, al_car(Dyn3_1), nil),
-                            Tinit = xa_gtyp_own_uv_or_nil(Tinit0, (Gid_1 + 2)),
-                            Tret0 = xa_gtyp_resolve_eval(Uret, al_car(Dyn3_1), nil),
-                            Tret = xa_gtyp_own_uv_or_nil(Tret0, (Gid_1 + 3)),
-                            Dyn4 = case ((not (Tret =:= nil orelse Tret =:= [])) andalso (not (Tret =:= "__err__"))) of
-                                true ->
-                                    Gid4 = al_cdr(Dyn3_1),
-                                    Uret2 = ["uv", Gid4],
-                                    Cexp2 = ["fn", [Tret, xa_gtyp_resolve_eval(Ub_1, al_car(Dyn3_1), nil)], Uret2],
-                                    C0 = al_nth(1, ArgsOrig),
-                                    Dyn4a = al_cons(al_car(Dyn3_1), (Gid4 + 1)),
-                                    case ((is_list(C0) andalso C0 =/= []) andalso
-                                        is_atom(al_car(C0)) andalso
-                                        (al_str(al_car(C0)) =:= "lambda")) of
-                                        true -> xa_gtyp_refine_lambda_args(Hn, [C0], [al_nth(1, ArgVals)], [Cexp2], Env, State, Dyn4a);
-                                        false -> xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], [Cexp2], State, Dyn4a)
-                                    end;
-                                false -> Dyn3_1
-                            end,
-                            case (Tinit =:= "__err__") of
-                                true -> al_cons(Tret, Dyn4);
-                                false -> case (Tret =:= "__err__") of
-                                    true -> al_cons(Tinit, Dyn4);
-                                    false -> case (Tinit =:= nil orelse Tinit =:= []) of
-                                        true -> al_cons(case al_truthy(xa_gtyp_claim_bot_p([Tret], al_car(Dyn4))) of
+                                end,
+                                Exps = [Fexp_1, Cexp_1, Uacc, Xexp],
+                                Dyn2_1 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, Exps, State, Dyn1_1),
+                                _Pe_1 = xa_gtyp_strict_pid_chk_erasure(Hn, ArgVals, Exps, State, Dyn2_1),
+                                _Sl_1 = xa_gtyp_chk_strict_lam_args(ArgsOrig, Exps, State, Dyn2_1),
+                                Dyn3_1 = xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, Exps, Env, State, Dyn2_1),
+                                _Wp_1 = xa_gtyp_chk_workers_pure(Hn, [al_nth(0, ArgVals), al_nth(1, ArgVals)], State, Dyn3_1),
+                                Tinit0 = xa_gtyp_resolve_eval(Uacc, al_car(Dyn3_1), nil),
+                                Tinit = xa_gtyp_own_uv_or_nil(Tinit0, (Gid_1 + 2)),
+                                Tret0 = xa_gtyp_resolve_eval(Uret, al_car(Dyn3_1), nil),
+                                Tret = xa_gtyp_own_uv_or_nil(Tret0, (Gid_1 + 3)),
+                                Dyn4 = case ((not (Tret =:= nil orelse Tret =:= [])) andalso (not (Tret =:= "__err__"))) of
+                                    true ->
+                                        Gid4 = al_cdr(Dyn3_1),
+                                        Uret2 = ["uv", Gid4],
+                                        Cexp2 = ["fn", [Tret, xa_gtyp_resolve_eval(Ub_1, al_car(Dyn3_1), nil)], Uret2],
+                                        C0 = al_nth(1, ArgsOrig),
+                                        Dyn4a = al_cons(al_car(Dyn3_1), (Gid4 + 1)),
+                                        case ((is_list(C0) andalso C0 =/= []) andalso
+                                            is_atom(al_car(C0)) andalso
+                                            (al_str(al_car(C0)) =:= "lambda")) of
+                                            true -> xa_gtyp_refine_lambda_args(Hn, [C0], [al_nth(1, ArgVals)], [Cexp2], Env, State, Dyn4a);
+                                            false -> xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], [Cexp2], State, Dyn4a)
+                                        end;
+                                    false -> Dyn3_1
+                                end,
+                                case (Tinit =:= "__err__") of
+                                    true -> al_cons(Tret, Dyn4);
+                                    false -> case (Tret =:= "__err__") of
+                                        true -> al_cons(Tinit, Dyn4);
+                                        false -> case (Tinit =:= nil orelse Tinit =:= []) of
+                                            true -> al_cons(case al_truthy(xa_gtyp_claim_bot_p([Tret], al_car(Dyn4))) of
     true -> nil;
     false -> Tret
 end, Dyn4);
-                                        false -> case (Tret =:= nil orelse Tret =:= []) of
-                                            true -> al_cons(case al_truthy(xa_gtyp_claim_bot_p([Tinit], al_car(Dyn4))) of
+                                            false -> case (Tret =:= nil orelse Tret =:= []) of
+                                                true -> al_cons(case al_truthy(xa_gtyp_claim_bot_p([Tinit], al_car(Dyn4))) of
     true -> nil;
     false -> Tinit
 end, Dyn4);
-                                            false -> Ur = xa_gtyp_unify_one(Tinit, Tret, Dyn4),
-                                            case al_truthy(al_car(Ur)) of
-                                                true ->
-                                                    Dyn5 = al_cdr(Ur),
-                                                    al_cons(xa_gtyp_bot_keep(Tinit, Tret, al_car(Dyn5)), Dyn5);
-                                                false ->
-                                                    Ur2 = xa_gtyp_unify_one(Tret, Tinit, Dyn4),
-                                                    case al_truthy(al_car(Ur2)) of
-                                                        true ->
-                                                            Dyn5_1 = al_cdr(Ur2),
-                                                            al_cons(xa_gtyp_bot_keep(Tret, Tinit, al_car(Dyn5_1)), Dyn5_1);
-                                                        false -> al_cons(["u", Tinit, Tret], Dyn4)
-                                                    end
+                                                false -> Ur = xa_gtyp_unify_one(Tinit, Tret, Dyn4),
+                                                case al_truthy(al_car(Ur)) of
+                                                    true ->
+                                                        Dyn5 = al_cdr(Ur),
+                                                        al_cons(xa_gtyp_bot_keep(Tinit, Tret, al_car(Dyn5)), Dyn5);
+                                                    false ->
+                                                        Ur2 = xa_gtyp_unify_one(Tret, Tinit, Dyn4),
+                                                        case al_truthy(al_car(Ur2)) of
+                                                            true ->
+                                                                Dyn5_1 = al_cdr(Ur2),
+                                                                al_cons(xa_gtyp_bot_keep(Tret, Tinit, al_car(Dyn5_1)), Dyn5_1);
+                                                            false -> al_cons(["u", Tinit, Tret], Dyn4)
+                                                        end
+                                                end
                                             end
                                         end
                                     end
-                                end
-                            end;
-                            false -> nil
+                                end;
+                                false -> nil
+                            end
                         end
                     end
                 end
@@ -1037,7 +1022,8 @@ xa_gtyp_gen_union_eval(Ms, Spec, State, Dyn, Acc) ->
                 true -> Iptypes0;
                 false -> xa_gtyp_inst_eff_ptypes(Iptypes0, Fneff, nil)
             end,
-            Dyn2a = al_cdr(xa_gtyp_arg_pairs_fit(Av, Iptypes, Dyn1, 0)),
+            Dyn2a = xa_gtyp_strict_pid_fix(Hn, Av, Iptypes, State, al_cdr(xa_gtyp_arg_pairs_fit(Av, Iptypes, Dyn1, 0))),
+            _Pe = xa_gtyp_strict_pid_chk_erasure(Hn, Av, Iptypes, State, Dyn2a),
             Dyn2 = xa_gtyp_eff_tp_note_ref(Hn, xa_gtyp_tmap_names(Tmap1), Tmap1, State, Dyn2a),
             Emap = case (Fneff =:= nil orelse Fneff =:= []) of
                 true -> nil;
@@ -1332,6 +1318,7 @@ xa_gtyp_apcv_mono(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Grhit, Curfn, Ft
                         false -> al_cons(ArgVals, Dyn)
                     end,
                     Dyn2a_1 = xa_gtyp_chk_arg_pairs(Hn, al_car(La), Iptypes, State, al_cdr(La)),
+                    _Pe = xa_gtyp_strict_pid_chk_erasure(Hn, al_car(La), Iptypes, State, Dyn2a_1),
                     _Sl_1 = case al_truthy(al_at(State, 10)) of
                         true -> xa_gtyp_chk_strict_lam_args(ArgsOrig, Iptypes, State, Dyn2a_1);
                         false -> true
@@ -1407,7 +1394,9 @@ xa_gtyp_apcv_plain(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Grhit, Curfn, F
                 true -> xa_gtyp_lit_args(ArgsOrig, ArgVals, Ptypes, Env, State, Dyn, nil);
                 false -> al_cons(ArgVals, Dyn)
             end,
-            xa_gtyp_chk_arg_pairs(Hn, al_car(La), Ptypes, State, al_cdr(La));
+            Dn = xa_gtyp_chk_arg_pairs(Hn, al_car(La), Ptypes, State, al_cdr(La)),
+            _Pe = xa_gtyp_strict_pid_chk_erasure(Hn, al_car(La), Ptypes, State, Dn),
+            Dn;
             false -> case ((Hasf =:= nil orelse Hasf =:= []) orelse (Argc =:= Par)) of
                 true -> xa_gtyp_chk_any_args(Hn, ArgVals, State, Dyn);
                 false -> Dyn
@@ -1516,6 +1505,7 @@ xa_gtyp_apcv_gen(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Ghit, Grhit, Curf
 % local
 xa_gtyp_apcv_gen_check(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Rawps, Rawret, Fhit, Fneff, Tmap1, Iptypes0, Iptypes, La, Grhit, Curfn, Ft2, St0, Isinf, Grtbl) ->
     Dyn2a = xa_gtyp_chk_arg_pairs(Hn, al_car(La), Iptypes, State, al_cdr(La)),
+    _Pe = xa_gtyp_strict_pid_chk_erasure(Hn, al_car(La), Iptypes, State, Dyn2a),
     _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, Iptypes, State, Dyn2a),
     Dyn2b = xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, Iptypes, Env, State, Dyn2a),
     Dyn2 = xa_gtyp_eff_tp_note_ref(Hn, xa_gtyp_tmap_names(Tmap1), Tmap1, State, Dyn2b),
@@ -2129,7 +2119,9 @@ xa_gtyp_mfld_spec(Args) ->
 %% Types an ADT `match` field binder exactly as the generated accessor call `(acc v)` would be typed, so the binder
 %% carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
 %% value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
-%% own erased typing (an unknown effect charges `!dyn`); a locally shadowed accessor name leaves the binder `any`.
+%% own erased typing (an unknown effect charges `!dyn`); under `--strict-types`, rigid type parameters evaluate `rhs`
+%% directly (preserving opaque `<a#e>`) and non-ADT or shadowed-accessor scrutinees carrying typed `(pid M)` or rigid
+%% parameters bind a fresh opaque rigid type instead of `any`.
 xa_gtyp_eval_mfld(Rhs, Spec, Env, Kstk, State, Dyn) ->
     Vs = case ((is_list(Rhs) andalso Rhs =/= []) andalso
         al_pairp(al_cdr(Rhs)) andalso
@@ -2151,23 +2143,40 @@ xa_gtyp_eval_mfld(Rhs, Spec, Env, Kstk, State, Dyn) ->
     AdtP = ((is_list(Vt) andalso (Vt =:= ("struct:" ++ Tname))) orelse
         ((is_list(Vt) andalso Vt =/= []) andalso (al_car(Vt) =:= "g") andalso (al_nth(1, Vt) =:= Tname))),
     Shad = (not al_null(xa_avl_get(Acc, al_car(Env)))),
-    case (al_truthy(Shad) orelse (Vs =:= nil orelse Vs =:= [])) of
-        true -> xa_gtyp_cont(nil, Env, Kstk, State, Dyn);
-        false ->
-            xa_gtyp_apply_call(
-                Acc,
-                [Vs],
-                [
-                    case al_truthy(AdtP) of
-                        true -> Vt;
-                        false -> nil
-                    end
-                ],
+    StrictP = al_at(State, 10),
+    case (al_truthy(StrictP) andalso (is_list(Vt) andalso Vt =/= []) andalso (al_car(Vt) =:= "tp")) of
+        true -> xa_gtyp_eval(Rhs, Env, Kstk, State, Dyn);
+        false -> case (al_truthy(StrictP) andalso
+            (not (Vt =:= nil orelse Vt =:= [])) andalso
+            ((not al_truthy(AdtP)) orelse al_truthy(Shad)) andalso
+            (al_truthy(xa_gtyp_type_has_typed_pid_p(Vt, al_car(Dyn))) orelse
+                al_truthy(xa_gtyp_type_has_tp_p(Vt, al_car(Dyn))))) of
+            true -> Gid = al_cdr(Dyn),
+            xa_gtyp_cont(
+                ["tp", al_cons(nil, ("#mf:" ++ al_str(Gid)))],
                 Env,
                 Kstk,
                 State,
-                Dyn
-            )
+                al_cons(al_car(Dyn), (Gid + 1))
+            );
+            false -> case (al_truthy(Shad) orelse (Vs =:= nil orelse Vs =:= [])) of
+                true -> xa_gtyp_cont(nil, Env, Kstk, State, Dyn);
+                false -> xa_gtyp_apply_call(
+                    Acc,
+                    [Vs],
+                    [
+                        case al_truthy(AdtP) of
+                            true -> Vt;
+                            false -> nil
+                        end
+                    ],
+                    Env,
+                    Kstk,
+                    State,
+                    Dyn
+                )
+            end
+        end
     end.
 
 %% Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),

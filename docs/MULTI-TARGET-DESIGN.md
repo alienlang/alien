@@ -239,7 +239,7 @@ Audited against every raw numeric TC offset across all `src/xa_*.aln` modules (n
 |---|---:|---|---|
 | `ffi-saved-hp` | `70016` | `nil` | Persisted nursery bump pointer (`hp`) across C boundaries |
 | `ffi-saved-hl` | `70024` | `nil` | Persisted nursery limit (`hl`) across C boundaries |
-| `ffi-host-gs` | `70032` | `nil` | Saved host `gs:` base on x86-64 `--lib` mode |
+| `ffi-host-gs` | `70032` | `nil` | Saved host `gs:` base on x86-64 in `--lib` mode and standalone `--out-obj` (inherited by spawned threads; `0` makes `--out-obj` skip the `extern-c` swap) |
 | `ffi-depth` | `70040` | `nil` | Reentrancy nesting depth (`0` = outside Alien, `>=1` = inside) |
 | `ffi-last-err` | `70048` | `nil` | `1` iff the immediately completed export call trapped (`TC+65536` `errbuf` holds NUL-terminated UTF-8 message) |
 | `ffi-saved-fp` | `70056` | `nil` | Head of explicit FFI Alien FP-segment chain (skips all C frames during reentrant GC) |
@@ -276,11 +276,11 @@ C-ABI lifecycle routines (`rt_lib_ensure_init_locked`, `rt_lib_tc_destroy`, `ali
 - **Outbound FP-chain & `hp`/`hl` flush** (when `lib-mode-p` is true or module has `export-c`):
   1. Push 2-qword segment node on stack: `{ prev_seg = TC[70056], outer_fp = fp }`; store `&node` into `TC[70056]`.
   2. Flush `hp -> TC[70016]`, `hl -> TC[70024]`.
-  3. **On x86-64 `--lib`**: save `my_tc` (`gs:[0]`) into a stack spill slot, restore host `old_gs = gs:[70032]` into `gs:` *before* loading `rdi..r9` (`wrgsbase` if `rt_has_fsgsbase != 0`, else `arch_prctl(ARCH_SET_GS, old_gs)`, keeping `rax/rcx/r11` clobber-safe).
+  3. **On x86-64 `--lib` and standalone `--out-obj`**: save `my_tc` (`gs:[0]`) into a stack spill slot, restore host `old_gs = gs:[70032]` into `gs:` *before* loading `rdi..r9` (`wrgsbase` if `rt_has_fsgsbase != 0`, else `arch_prctl(ARCH_SET_GS, old_gs)`, keeping `rax/rcx/r11` clobber-safe). A standalone `--out-obj` keeps `old_gs` in a second spill slot and skips this step and the post-call restore when it is `0` (the host never set `gs:`), across both register-only and >6-GPR / >8-FPR stack-arg calls. Standalone SysV `rt_lib_enter` checks the main-thread stack anchor (`rt_sa_main_tc`/`rt_sa_main_sp_hi`, lock-free) and falls back to the registered live spawned-thread list (`rt_sa_thr_head` guarded by `rt_sa_thr_lock`, linked/unlinked by `rt_thr_pthread_start`), swapping `gs:` back to the Alien TC on `export-c`/`ffi-callback` re-entry when a non-zero `host_gs` is active while failing closed with `0` on foreign pthreads; trampolines skip overwriting `TC[70032]` and exit `gs:` writes whenever `old_gs == TC`.
   4. Load fixed args (`rdi..r9`/`xmm0..7` on x64 with `al = num_fp_args` if `nfixed > 0`; `x0..x7`/`d0..d7` on AArch64, and on Darwin/iOS with `nfixed > 0` and `argc > nfixed`, store variadic args `nfixed..` at `[sp + 0]`, `[sp + 8]`, ... in 16B-aligned stack space).
   5. Emit `call ext_sym` (`R_X86_64_PLT32`) or `bl ext_sym` (`R_AARCH64_CALL26` / `ARM64_RELOC_BRANCH26` with `_`).
   6. **Post-call restore**:
-     - On x86-64 `--lib`: preserve return `rax`/`xmm0` across `arch_prctl(ARCH_SET_GS, my_tc)` (or 1-instruction `wrgsbase` without clobbering `rax`/`xmm0`), then reload return reg.
+     - On x86-64 `--lib` and `--out-obj` (unless step 3 was skipped): preserve return `rax`/`xmm0` across `arch_prctl(ARCH_SET_GS, my_tc)` (or 1-instruction `wrgsbase` without clobbering `rax`/`xmm0`), then reload return reg.
      - Reload `hp = TC[70016]`, `hl = TC[70024]`.
      - Pop segment node: restore `TC[70056] = prev_seg`.
 

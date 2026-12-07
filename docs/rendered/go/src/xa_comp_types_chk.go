@@ -2254,7 +2254,19 @@ func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, msets an
 	midx := func() any { if (gidx == nil) { return nil }; return xaGtypBuildMono(mapKeys(gidx), gidx, tpidx, efidx, alltp, st1, map[any]any{}) }()
 	fnidx := func() any { if (ft2 == nil) { return nil }; return xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, map[any]any{}) }()
 	st0a := alPut(alPut(alPut(alPut(alPut(alPut(alPut(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", hasUstd), " ?has-struct-data", hasSd)
-	st0b := func() any { if alTruthy(hasGen) { return xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, alPut(st0a, " ?gtyp-msets", msets))) }; return st0a }()
+	st0b := func() any {
+		if alTruthy(hasGen) {
+			return xaGtypWithFnNoms(
+				keys,
+				xaGtypWithPidNoms(
+					keys,
+					xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, alPut(st0a, " ?gtyp-msets", msets))),
+				),
+			)
+		} else {
+			return st0a
+		}
+	}()
 	evtbl := func() any { if alTruthy(hasGen) { return xaGtypEffvarTbl(keys, st0b) }; return nil }()
 	st0_2 := func() any { if (evtbl == nil) { return st0b }; return alPut(st0b, " ?effcov", evtbl) }()
 	eligible := xaGtypInferNames(names, funs, st0_2, hasGen, nil)

@@ -236,25 +236,32 @@
            (let* ((v (f64-vec-ref b (fx- q 1))) (scale (m/exp v)) (inv (m/exp (f64- 0.0 v))))
              (and (f64> scale 0.0) (n/finite? scale) (f64> inv 0.0) (n/finite? inv))))))
 
-  ;; Checks the tag and all fields before any fit-derived computation or projection.
-  (def- (fit-valid? a) ((v a)) -> bool
-    (and (vecp v) (fx= (len v) 5) (equal (at v 0) '__struct_exp.survival_aft/aftfit)
-         (symbolp (at v 1)) (family? (at v 1)) (f64-vecp (at v 2)) (f64-vecp (at v 3)) (f64-vecp (at v 4))
-         (params? (at v 2) (at v 3) (at v 4))))
+  ;; Validates raw tag and field invariants, returning a typed AftFit or nil.
+  (def- (checked-fit a) ((v a)) -> (? AftFit)
+    (if (and (vecp v) (fx= (len v) 5) (equal (at v 0) '__struct_exp.survival_aft/aftfit))
+      (let ((fam (at v 1)) (b (at v 2)) (se (at v 3)) (ll (at v 4)))
+        (if (and (symbolp fam) (family? fam) (f64-vecp b) (f64-vecp se) (f64-vecp ll)
+                 (params? b se ll))
+          (make-aftfit fam b se ll)
+          nil))
+      nil))
 
   ;; Returns [coefficients, standard errors, log likelihood], all in original covariate units.
   (def (surv-aft-summary a) ((v a)) -> (r/Result (vec f64-vec) str)
-    (if (and (vecp v) (fit-valid? v)) (r/Ok (vec (at v 2) (at v 3) (at v 4))) (r/Err "survival: invalid AFT fit")))
+    (let ((f (checked-fit v)))
+      (if (null f) (r/Err "survival: invalid AFT fit")
+        (r/Ok (vec (aftfit-beta f) (aftfit-se f) (aftfit-likelihood f))))))
 
   ;; Returns the conditional median for one covariate row, or Err if unrepresentable.
   (def (surv-aft-median a) ((fit0 a) (row f64-vec)) -> (r/Result f64 str)
-    (if (not (and (vecp fit0) (fit-valid? fit0))) (r/Err "survival: invalid AFT fit")
-      (let* ((b (at fit0 2)) (p (fx- (f64-vec-len b) 2)))
-        (if (not (and (fx= (f64-vec-len row) p) (n/finite-vector? row))) (r/Err "survival: invalid prediction row")
-          (let* ((mu (location row b 0 0 p (f64-vec-ref b 0)))
-                 (offset (if (eq (at fit0 1) 'weibull) (f64* -0.36651292058166432701 (m/exp (f64-vec-ref b (fx+ p 1)))) 0.0))
-                 (med (m/exp (f64+ mu offset))))
-            (if (and (f64> med 0.0) (n/finite? med)) (r/Ok med) (r/Err "survival: conditional median out of range")))))))
+    (let ((f (checked-fit fit0)))
+      (if (null f) (r/Err "survival: invalid AFT fit")
+        (let* ((b (aftfit-beta f)) (p (fx- (f64-vec-len b) 2)))
+          (if (not (and (fx= (f64-vec-len row) p) (n/finite-vector? row))) (r/Err "survival: invalid prediction row")
+            (let* ((mu (location row b 0 0 p (f64-vec-ref b 0)))
+                   (offset (if (eq (aftfit-family f) 'weibull) (f64* -0.36651292058166432701 (m/exp (f64-vec-ref b (fx+ p 1)))) 0.0))
+                   (med (m/exp (f64+ mu offset))))
+              (if (and (f64> med 0.0) (n/finite? med)) (r/Ok med) (r/Err "survival: conditional median out of range"))))))))
 
   ;; Validates query times: zero is meaningful for prediction but not for estimation.
   (def- query-times? ((v f64-vec) (i i64) (size i64)) -> bool
@@ -273,12 +280,13 @@
 
   ;; Predicts conditional survival at caller-supplied times for one original-scale covariate row.
   (def (surv-aft-survival a b) ((obj a) (row f64-vec) (ts f64-vec) (limits b)) -> (r/Result f64-vec str)
-    (if (not (and (vecp obj) (fit-valid? obj))) (r/Err "survival: invalid AFT fit")
-      (let* ((coef (at obj 2)) (p (fx- (f64-vec-len coef) 2)) (size (f64-vec-len ts)) (cap (c/limits-cap limits)))
-        (if (not (and (fx> cap 0) (fx<= size cap) (fx= p (f64-vec-len row)) (n/finite-vector? row) (query-times? ts 0 size)))
-          (r/Err "survival: invalid prediction inputs")
-          (let ((mu (location row coef 0 0 p (f64-vec-ref coef 0))) (inv (m/exp (f64- 0.0 (f64-vec-ref coef (fx+ p 1))))))
-            (if (not (n/finite? mu)) (r/Err "survival: non-finite prediction location")
-              (let ((v (predict (at obj 1) ts 0 size mu inv (f64-vec-make size 0.0))))
-                (if (n/finite-vector? v) (r/Ok v) (r/Err "survival: non-finite survival prediction")))))))))
+    (let ((f (checked-fit obj)))
+      (if (null f) (r/Err "survival: invalid AFT fit")
+        (let* ((coef (aftfit-beta f)) (p (fx- (f64-vec-len coef) 2)) (size (f64-vec-len ts)) (cap (c/limits-cap limits)))
+          (if (not (and (fx> cap 0) (fx<= size cap) (fx= p (f64-vec-len row)) (n/finite-vector? row) (query-times? ts 0 size)))
+            (r/Err "survival: invalid prediction inputs")
+            (let ((mu (location row coef 0 0 p (f64-vec-ref coef 0))) (inv (m/exp (f64- 0.0 (f64-vec-ref coef (fx+ p 1))))))
+              (if (not (n/finite? mu)) (r/Err "survival: non-finite prediction location")
+                (let ((v (predict (aftfit-family f) ts 0 size mu inv (f64-vec-make size 0.0))))
+                  (if (n/finite-vector? v) (r/Ok v) (r/Err "survival: non-finite survival prediction"))))))))))
 )

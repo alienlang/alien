@@ -396,18 +396,28 @@ pub fn xa_gtyp_nom_tbl_claim_p(t0: Val, key: Val, subst: Val) -> Val {
     }
 }
 
-/// True when rigid type parameter `nm` is marked effect-carrying in `subst` (`" ?efftp"`, seeded by `xa-gtyp-init-dyn`
-/// for the generic re-check `xa-gtyp-eff-tp-recheck` runs once a call instantiates it with a claiming type).
+/// True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked effect-carrying in `subst`
+/// (`" ?efftp"`, seeded by `xa-gtyp-init-dyn` for the generic re-check `xa-gtyp-eff-tp-recheck` runs on claiming calls).
 pub fn xa_gtyp_tp_marked_p(nm: Val, subst: Val) -> Val {
     let ms = (if subst.is_none() { None } else { subst.get(" ?efftp") });
-    (if (!ms.is_none()) { xa_sb_has_p(nm, ms) } else { None })
+    let root = xa_gtyp_tp_root_name(nm);
+    if (!ms.is_none()) {
+        (if (!(root == "")) { xa_sb_has_p(root, ms) } else { None })
+    } else {
+        None
+    }
 }
 
-/// True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
-/// a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+/// True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked as owing a negative effect
+/// obligation (`" ?effntp"`): the re-check of a generic a call instantiates with such a type, as `(launder pure-g)`.
 pub fn xa_gtyp_tp_nmarked_p(nm: Val, subst: Val) -> Val {
     let ms = (if subst.is_none() { None } else { subst.get(" ?effntp") });
-    (if (!ms.is_none()) { xa_sb_has_p(nm, ms) } else { None })
+    let root = xa_gtyp_tp_root_name(nm);
+    if (!ms.is_none()) {
+        (if (!(root == "")) { xa_sb_has_p(root, ms) } else { None })
+    } else {
+        None
+    }
 }
 
 /// Joins two field-use variances in the lattice `'none < ('cov, 'contra) < 'inv` (`'invt`, invariant for type parameters but effect-transparent, normalizes to `'inv` at the parameter).
@@ -847,7 +857,7 @@ pub fn xa_gtyp_res_tp_out_p(nm: Val, stk: Val, n: Val) -> Val {
         if pairp(x).is_none() {
             xa_gtyp_res_tp_out_p(nm, rem, (n + 1))
         } else if (head(x) == "tp") {
-            if ((!(al_eq(pol, sym("neg")))) && (nth(1, x) == nm)) {
+            if ((!(al_eq(pol, sym("neg")))) && (xa_gtyp_tp_root_name(nth(1, x)) == nm)) {
                 true
             } else {
                 xa_gtyp_res_tp_out_p(nm, rem, (n + 1))
@@ -1285,9 +1295,9 @@ pub fn xa_gtyp_push_all_to_one(xs: Val, target: Val, stk: Val) -> Val {
     }
 }
 
-/// Recognizes a rigid type parameter proven to be a vector in the current branch.
+/// Tests whether a type term is a `vecp`-refined rigid type parameter `("tp" name "vec")`.
 pub fn xa_gtyp_vec_tp_p(tp: Val) -> Val {
-    (pairp(tp) && ((head(tp) == "tp") && (xa_nth_safe(2, tp) == "vec")))
+    (xa_gtyp_tp_ref_kind(tp) == "vec")
 }
 
 /// Tests if a type requires only the outer vector kind and makes no claim about its elements.
@@ -1304,7 +1314,7 @@ pub fn xa_gtyp_vec_any_p(tp: Val, subst: Val) -> Val {
     )
 }
 
-/// Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")` or a
+/// Reports whether a type term contains any flow-refined rigid parameter `("tp" name kind)` or a
 /// heterogeneous list type that records its element types.
 pub fn xa_gtyp_has_vec_tp_p(stk: Val) -> Val {
     if stk.is_none() {
@@ -1314,7 +1324,7 @@ pub fn xa_gtyp_has_vec_tp_p(stk: Val) -> Val {
         let rem = tail(stk);
         if (!pairp(t0)) {
             xa_gtyp_has_vec_tp_p(rem)
-        } else if al_truthy(&(xa_gtyp_vec_tp_p(t0))) {
+        } else if (!xa_gtyp_tp_ref_kind(t0).is_none()) {
             true
         } else if ((head(t0) == "g") || (head(t0) == "m")) {
             let s1 = xa_rev_prepend(nth(2, t0), rem);
@@ -1348,13 +1358,13 @@ pub fn xa_gtyp_has_vec_tp_p(stk: Val) -> Val {
     }
 }
 
-/// Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term and
-/// dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
+/// Explicit-stack worker replacing every flow-refined `("tp" name kind)` with `("tp" name)` inside a compound type
+/// term and dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
 /// `"values"` flags, and `"g"` / `"h"` vector literal slot lists.
 pub fn xa_gtyp_strip_vec_tp_ev(t0: Val, kstk: Val) -> Val {
     if (!pairp(t0)) {
         xa_gtyp_strip_vec_tp_cont(t0, kstk)
-    } else if al_truthy(&(xa_gtyp_vec_tp_p(t0))) {
+    } else if (!xa_gtyp_tp_ref_kind(t0).is_none()) {
         xa_gtyp_strip_vec_tp_cont(vec!["tp", nth(1, t0)], kstk)
     } else if ((head(t0) == "g") || (head(t0) == "m")) {
         let as_ = nth(2, t0);
@@ -1484,7 +1494,7 @@ pub fn xa_gtyp_strip_vec_tp_cont(val: Val, kstk: Val) -> Val {
     }
 }
 
-/// Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
+/// Strips flow-sensitive predicate refinements from rigid `"tp"` parameters before storing into `subst` or containers,
 /// together with the element types a heterogeneous list literal records: a type variable or container slot
 /// may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
 pub fn xa_gtyp_strip_vec_tp(tp: Val) -> Val {
@@ -1496,7 +1506,7 @@ pub fn xa_gtyp_strip_vec_tp(tp: Val) -> Val {
         } else {
             xa_gtyp_strip_het_list(tp)
         }
-    } else if al_truthy(&(xa_gtyp_vec_tp_p(tp))) {
+    } else if (!xa_gtyp_tp_ref_kind(tp).is_none()) {
         vec!["tp", nth(1, tp)]
     } else if al_truthy(&(xa_gtyp_has_vec_tp_p(vec![tp]))) {
         xa_gtyp_strip_vec_tp_ev(tp, None)
@@ -2168,6 +2178,8 @@ pub fn xa_gtyp_init_dyn(st0: Val, wlim: Val, w: Val) -> Val {
         let cl = xa_sb_get_val(" ?eclaims", st0);
         let ncl = xa_sb_get_val(" ?enclaims", st0);
         let tv = xa_sb_get_val(" ?tvar", st0);
+        let pn = xa_sb_get_val(" ?pidnoms", st0);
+        let fn_ = xa_sb_get_val(" ?fnnoms", st0);
         let mk = xa_sb_get_val(" ?efftp", st0);
         let nmk = xa_sb_get_val(" ?effntp", st0);
         let ec = xa_sb_get_val(" ?effcov", st0);
@@ -2176,8 +2188,10 @@ pub fn xa_gtyp_init_dyn(st0: Val, wlim: Val, w: Val) -> Val {
         let s2 = (if cl.is_none() { s1 } else { xa_avl_put(" ?eclaims", cl, s1) });
         let s3 = (if tv.is_none() { s2 } else { xa_avl_put(" ?tvar", tv, s2) });
         let s4 = (if ec.is_none() { s3 } else { xa_avl_put(" ?effcov", ec, s3) });
-        let s5 = (if nmk.is_none() { s4 } else { xa_avl_put(" ?effntp", nmk, s4) });
-        cons((if mk.is_none() { s5 } else { xa_avl_put(" ?efftp", mk, s5) }), gid)
+        let s5 = (if pn.is_none() { s4 } else { xa_avl_put(" ?pidnoms", pn, s4) });
+        let s6 = (if fn_.is_none() { s5 } else { xa_avl_put(" ?fnnoms", fn_, s5) });
+        let s7 = (if nmk.is_none() { s6 } else { xa_avl_put(" ?effntp", nmk, s6) });
+        cons((if mk.is_none() { s7 } else { xa_avl_put(" ?efftp", mk, s7) }), gid)
     }
 }
 
@@ -2402,93 +2416,114 @@ pub fn xa_gtyp_eff_eq_p(e1: Val, e2: Val) -> Val {
 /// so every compound (`(? T)`, `(fn ...)` with its effects, `(tuple ...)`, `(vec ...)`, `(pair ...)`,
 /// `(list ...)`, `(map ...)`, `(or ...)`, `(pid ...)`, `(future ...)`, structs and ADTs) is compared
 /// recursively instead of unifying with a wider or nullable partner. Gradual `any`, `__err__` and unbound
-/// `("uv" ...)` slots stay open so inference can still bind them.
+/// `("uv" ...)` slots stay open so inference can still bind them; during `--strict-types` pid re-checking
+/// (`" ?spid_rechk"`), an actual bare `pid` outside any nested `(pid M)` protocol also meets a rebound `(pid M)`.
 pub fn xa_gtyp_inv_eq_loop(stk: Val, subst: Val) -> Val {
     if stk.is_none() {
         true
     } else {
         let pr = head(stk);
         let rem = tail(stk);
-        let a = xa_gtyp_deref(head(pr), subst);
-        let b = xa_gtyp_deref(tail(pr), subst);
-        if (a.is_none() || b.is_none()) {
-            xa_gtyp_inv_eq_loop(rem, subst)
-        } else if ((a == "__err__") || (b == "__err__")) {
-            xa_gtyp_inv_eq_loop(rem, subst)
-        } else if ((pairp(a) && (head(a) == "uv")) || (pairp(b) && (head(b) == "uv"))) {
-            xa_gtyp_inv_eq_loop(rem, subst)
-        } else if (stringp(a) && stringp(b)) {
-            if (a == b) {
-                xa_gtyp_inv_eq_loop(rem, subst)
-            } else {
-                None
-            }
-        } else if (pairp(a).is_none() || pairp(b).is_none()) {
-            if (a == b) {
-                xa_gtyp_inv_eq_loop(rem, subst)
-            } else {
-                None
-            }
-        } else if (al_truthy(&(xa_gtrec_term_p(a))) && al_truthy(&(xa_gtrec_term_p(b)))) {
-            let r = xa_gtrec_inv_eq_push(a, b, subst, rem);
-            if al_eq(r, sym("fail")) {
-                None
-            } else {
-                xa_gtyp_inv_eq_loop(r, subst)
-            }
-        } else if (head(a) == head(b)).is_none() {
-            None
-        } else if al_truthy(&(xa_gtyp_or_p(a))) {
-            if (al_truthy(&(xa_gtyp_or_p(b))) && al_truthy(&(xa_gtyp_or_set_eq_p(nth(1, a), nth(1, b))))) {
-                xa_gtyp_inv_eq_loop(rem, subst)
-            } else {
-                None
-            }
-        } else if (head(a) == "?") {
-            xa_gtyp_inv_eq_loop(cons(cons(nth(1, a), nth(1, b)), rem), subst)
-        } else if (head(a) == "u") {
-            xa_gtyp_inv_eq_loop(cons(cons(nth(1, a), nth(1, b)), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
-        } else if (head(a) == "tp") {
-            if (nth(1, a) == nth(1, b)) {
-                xa_gtyp_inv_eq_loop(rem, subst)
-            } else {
-                None
-            }
-        } else if (head(a) == "eff") {
-            if al_truthy(&(xa_gtyp_eff_eq_p(a, b))) {
-                xa_gtyp_inv_eq_loop(rem, subst)
-            } else {
-                None
-            }
-        } else if (head(a) == "fn") {
-            if ((xa_list_len(nth(1, a)) == xa_list_len(nth(1, b))) &&
-                al_truthy(&(xa_gtyp_eff_eq_p(xa_gtyp_fn_eff(a), xa_gtyp_fn_eff(b))))) {
-                xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
-            } else {
-                None
-            }
-        } else if (head(a) == "values") {
-            if (xa_list_len(nth(1, a)) == xa_list_len(nth(1, b))) {
-                xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), rem), subst)
-            } else {
-                None
-            }
-        } else if (head(a) == "vn") {
-            if ((nth(1, a) == nth(1, b)) && (nth(3, a) == nth(3, b))) {
-                xa_gtyp_inv_eq_loop(cons(cons(nth(2, a), nth(2, b)), rem), subst)
-            } else {
-                None
-            }
-        } else if ((head(a) == "g") || (head(a) == "m")) {
-            if ((nth(1, a) == nth(1, b)) && (xa_list_len(nth(2, a)) == xa_list_len(nth(2, b)))) {
-                xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem), subst)
-            } else {
-                None
-            }
-        } else if (a == b) {
-            xa_gtyp_inv_eq_loop(rem, subst)
+        if al_eq(head(pr), sym("xa-spid-restore")) {
+            xa_gtyp_inv_eq_loop(rem, xa_avl_put(" ?spid_rechk", tail(pr), subst))
         } else {
-            None
+            let a = xa_gtyp_deref(head(pr), subst);
+            let b = xa_gtyp_deref(tail(pr), subst);
+            if (a.is_none() || b.is_none()) {
+                xa_gtyp_inv_eq_loop(rem, subst)
+            } else if ((a == "__err__") || (b == "__err__")) {
+                xa_gtyp_inv_eq_loop(rem, subst)
+            } else if ((pairp(a) && (head(a) == "uv")) || (pairp(b) && (head(b) == "uv"))) {
+                xa_gtyp_inv_eq_loop(rem, subst)
+            } else if ((!(subst.get(" ?spid_rechk")).is_none()) &&
+                (a == "pid") &&
+                pairp(b) &&
+                (head(b) == "g") &&
+                (nth(1, b) == "pid")) {
+                xa_gtyp_inv_eq_loop(rem, subst)
+            } else if (stringp(a) && stringp(b)) {
+                if (a == b) {
+                    xa_gtyp_inv_eq_loop(rem, subst)
+                } else {
+                    None
+                }
+            } else if (pairp(a).is_none() || pairp(b).is_none()) {
+                if (a == b) {
+                    xa_gtyp_inv_eq_loop(rem, subst)
+                } else {
+                    None
+                }
+            } else if (al_truthy(&(xa_gtrec_term_p(a))) && al_truthy(&(xa_gtrec_term_p(b)))) {
+                let r = xa_gtrec_inv_eq_push(a, b, subst, rem);
+                if al_eq(r, sym("fail")) {
+                    None
+                } else {
+                    xa_gtyp_inv_eq_loop(r, subst)
+                }
+            } else if (head(a) == head(b)).is_none() {
+                None
+            } else if al_truthy(&(xa_gtyp_or_p(a))) {
+                if (al_truthy(&(xa_gtyp_or_p(b))) && al_truthy(&(xa_gtyp_or_set_eq_p(nth(1, a), nth(1, b))))) {
+                    xa_gtyp_inv_eq_loop(rem, subst)
+                } else {
+                    None
+                }
+            } else if (head(a) == "?") {
+                xa_gtyp_inv_eq_loop(cons(cons(nth(1, a), nth(1, b)), rem), subst)
+            } else if (head(a) == "u") {
+                xa_gtyp_inv_eq_loop(cons(cons(nth(1, a), nth(1, b)), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
+            } else if (head(a) == "tp") {
+                if (nth(1, a) == nth(1, b)) {
+                    xa_gtyp_inv_eq_loop(rem, subst)
+                } else {
+                    None
+                }
+            } else if (head(a) == "eff") {
+                if al_truthy(&(xa_gtyp_eff_eq_p(a, b))) {
+                    xa_gtyp_inv_eq_loop(rem, subst)
+                } else {
+                    None
+                }
+            } else if (head(a) == "fn") {
+                if ((xa_list_len(nth(1, a)) == xa_list_len(nth(1, b))) &&
+                    al_truthy(&(xa_gtyp_eff_eq_p(xa_gtyp_fn_eff(a), xa_gtyp_fn_eff(b))))) {
+                    xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
+                } else {
+                    None
+                }
+            } else if (head(a) == "values") {
+                if (xa_list_len(nth(1, a)) == xa_list_len(nth(1, b))) {
+                    xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), rem), subst)
+                } else {
+                    None
+                }
+            } else if (head(a) == "vn") {
+                if ((nth(1, a) == nth(1, b)) && (nth(3, a) == nth(3, b))) {
+                    xa_gtyp_inv_eq_loop(cons(cons(nth(2, a), nth(2, b)), rem), subst)
+                } else {
+                    None
+                }
+            } else if ((head(a) == "g") || (head(a) == "m")) {
+                if ((nth(1, a) == nth(1, b)) && (xa_list_len(nth(2, a)) == xa_list_len(nth(2, b)))) {
+                    if ((nth(1, a) == "pid") && (!(subst.get(" ?spid_rechk")).is_none())) {
+                        xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(2, a), nth(2, b), cons(cons(sym("xa-spid-restore"), true), rem)), xa_avl_put(" ?spid_rechk", None, subst))
+                    } else {
+                        xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem), subst)
+                    }
+                } else {
+                    None
+                }
+            } else if ((head(a) == "h") &&
+                (nth(1, a) == nth(1, b)) &&
+                pairp(xa_nth_safe(2, a)) &&
+                pairp(xa_nth_safe(2, b)) &&
+                (xa_list_len(nth(2, a)) == xa_list_len(nth(2, b)))) {
+                xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem), subst)
+            } else if (a == b) {
+                xa_gtyp_inv_eq_loop(rem, subst)
+            } else {
+                None
+            }
         }
     }
 }
@@ -2802,7 +2837,11 @@ pub fn xa_gtyp_inv_arg_mode_ok_p(mode: Val, a: Val, b: Val, subst: Val) -> Val {
 pub fn xa_gtyp_inv_args_ok_p(name: Val, mode: Val, as_: Val, bs: Val, subst: Val, idx: Val) -> Val {
     if (as_.is_none() || bs.is_none()) {
         true
-    } else if al_truthy(&(xa_gtyp_inv_arg_mode_ok_p(xa_gtyp_inv_mode_at(name, mode, idx, subst), head(as_), head(bs), subst))) {
+    } else if al_truthy(&(xa_gtyp_inv_arg_mode_ok_p(xa_gtyp_inv_mode_at(name, mode, idx, subst), head(as_), head(bs), if ((name == "pid") && (!(subst.get(" ?spid_rechk")).is_none())) {
+        xa_avl_put(" ?spid_rechk", None, subst)
+    } else {
+        subst
+    }))) {
         xa_gtyp_inv_args_ok_p(name, mode, tail(as_), tail(bs), subst, (idx + 1))
     } else {
         None
@@ -2946,15 +2985,43 @@ pub fn xa_gtyp_unify_one(t1: Val, t2: Val, dyn_: Val) -> Val {
     }
 }
 
-/// Directionally checks that actual type `ta` satisfies expected type `tk`: allows a `vecp`-refined rigid
-/// parameter `("tp" a "vec")` to upcast to `"vec"`, `(vec any)`, or `(? vec)` without unifying in reverse.
+/// Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
+/// upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
+/// rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
+/// `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
 pub fn xa_gtyp_compat_one(ta: Val, tk: Val, dyn_: Val) -> Val {
     let subst = head(dyn_);
     let da = xa_gtyp_deref(ta, subst);
     let dk = xa_gtyp_deref(tk, subst);
     let dk0 = (if (pairp(dk) && (head(dk) == "?")) { xa_gtyp_deref(nth(1, dk), subst) } else { dk });
-    if (al_truthy(&(xa_gtyp_vec_tp_p(da))) && al_truthy(&(xa_gtyp_vec_any_p(dk0, subst)))) {
-        cons(true, dyn_)
+    let rk = xa_gtyp_tp_ref_kind(da);
+    if ((!rk.is_none()) &&
+        (!dk0.is_none()) &&
+        (!(pairp(dk) && (head(dk) == "uv"))) &&
+        (!(pairp(dk0) && (head(dk0) == "tp"))) &&
+        (xa_gtyp_eff_cast_bad_p(dk, subst)).is_none() &&
+        (xa_gtyp_type_has_typed_pid_p(dk, subst)).is_none()) {
+        let ur = xa_gtyp_unify_one(ta, tk, dyn_);
+        if al_truthy(&(head(ur))) {
+            ur
+        } else if al_truthy(&(xa_gtyp_tp_scalar_ref_p(rk))) {
+            xa_gtyp_unify_one(rk, dk, dyn_)
+        } else if (rk == "fn") {
+            if (dk0 == "fn") {
+                cons(true, dyn_)
+            } else {
+                cons(None, dyn_)
+            }
+        } else if al_truthy(&(xa_gtyp_tp_poly_ref_p(rk))) {
+            let vw = xa_gtyp_tp_poly_view(da, dk0, xa_gtyp_subst_strict_p(subst));
+            if vw.is_none() {
+                cons(None, dyn_)
+            } else {
+                xa_gtyp_unify_one(vw, dk, dyn_)
+            }
+        } else {
+            cons(None, dyn_)
+        }
     } else {
         xa_gtyp_unify_one(ta, tk, dyn_)
     }

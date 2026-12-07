@@ -2,6 +2,12 @@
 -module(alien_mod).
 -export([xav_amir_xidx_taint_p/5, xav_amir_step_inst/13, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/4, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_bounds_loop/4, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_lbl_insts/3, xav_amir_dup_jtbl_fns/2, xav_amir_dup_lbl_fns/2, xav_amir_dup_lbl_err/1, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_ir_shape_err/4, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_shape_err/1, xav_amir_dump_shape_err/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
 
+%% Inline fast-path macro for `xav-amir-step-fpm-fast`: avoids a 10-arg call (4 `gs:[512..]` extra-args) on ~85% of
+%% instructions where `fpm` is empty, `nhr-cs3 == 0`, and `ins` cannot introduce a frame/TC/code-label entry.
+% @macro
+xav_amir_step_fpm_inline(Ins, PrevIns, Op, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3) ->
+    ['if', ['and', ['fx=', ['map-len', Fpm], 0], ['fx=', NhrCs3, 0], ['not', ['or', ['fx=', Op, 15], ['fx=', Op, 16], ['fx=', Op, 53], ['fx=', Op, 70], ['fx=', Op, 76], ['fx=', Op, 148], ['and', ['fx=', Op, 1], ['let', [['_s', ['xav-i2', Ins]]], ['or', ['fx=', '_s', 4], ['fx=', '_s', 5]]]], ['and', ['fx=', Op, 14], ['let', [['_b', ['xav-i2', Ins]]], ['or', ['fx=', '_b', 4], ['fx=', '_b', 5]]]], ['and', ['not', ['fx=', Wmask, 0]], ['not', ['fx=', [fxand, Rmask, 48], 0]]]]]], Fpm, ['xav-amir-step-fpm-fast', Ins, PrevIns, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3]].
+
 %% Compute updated `fpm` across one instruction, bypassing all 5 provenance/label helpers in O(1) when `fpm` is empty
 %% and `ins` cannot introduce a frame, TC, code-label, or no-heap-regs entry.
 % local
@@ -391,7 +397,6 @@ xav_amir_step_regs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
     Base = ((MiBits bsr 4) band 15),
     Width = ((MiBits bsr 10) band 63),
     Rerr = case ((al_len(Fpm) =:= 0) andalso
-        (xav_amir_escape_src(Ins) < 0) andalso
         (not ((Mkind =:= 3) orelse
             (Mkind =:= 4) orelse
             (Mkind =:= 5) orelse
@@ -482,6 +487,7 @@ xav_amir_step_cs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, MetaNg
     Rslots = al_at(St, 6),
     Soffs = al_at(St, 7),
     Aux = al_at(St, 8),
+    Nfx = al_at(St, 9),
     Fpm = al_at(St, 10),
     Framed = xav_flag_pm(Flags, 1),
     Mkind = (MiBits band 15),
@@ -711,27 +717,62 @@ end)),
                         end
                     end
             end,
-            Aux1 = xav_amir_fx_slot_load(
-                xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Amask, Wmask, al_at(St, 9)),
-                Ins,
-                Rsp,
-                Framed,
-                Rslots,
-                Fpm
-            ),
-            Fpm1 = xav_amir_step_fpm_fast(Ins, PrevIns, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3),
-            Cd1 = xav_amir_clob_dead_step(
+            Aux0 = case (Wmask =:= 0) of
+                true -> Aux;
+                false -> xav_amir_step_aux(Ins, PrevIns, PrevAux, St, Wmask)
+            end,
+            Aux1 = case ((Op =:= 2) andalso al_truthy(Framed) andalso (not (Rslots =:= 0))) of
+                true -> xav_amir_fx_slot_load(Aux0, Ins, Rsp, Framed, Rslots, Fpm);
+                false -> Aux0
+            end,
+            Fpm1 = xav_amir_step_fpm_inline(Ins, PrevIns, Op, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3),
+            NhrSeed = case (NhrCs0 =:= NhrCs3) of
+                true -> 0;
+                false ->
+                    (case (((NhrCs0 band 1) =:= 0) andalso (not ((NhrCs3 band 1) =:= 0))) of
+    true -> 4096;
+    false -> 0
+end bor case (((NhrCs0 band 2) =:= 0) andalso (not ((NhrCs3 band 2) =:= 0))) of
+    true -> 8192;
+    false -> 0
+end)
+            end,
+            CdIn = al_at(St, 13),
+            Cd0 = case (((CdIn band 2097151) =:= 0) andalso (not ((Op =:= 71) orelse (Op =:= 150)))) of
+                true -> CdIn;
+                false ->
+                    xav_amir_clob_dead_step(
+                        Ins,
+                        PrevIns,
+                        Rsp,
+                        Framed,
+                        Rslots,
+                        Fpm,
+                        CdIn,
+                        al_at(St, 11),
+                        al_at(St, 12),
+                        Rmask,
+                        Wmask
+                    )
+            end,
+            Cd0b = case (NhrSeed =:= 0) of
+                true -> Cd0;
+                false -> (Cd0 bor al_wrap((NhrSeed bsl 21)))
+            end,
+            Cd1 = xav_amir_adr_cd_fast(
                 Ins,
                 PrevIns,
-                Rsp,
-                Framed,
-                Rslots,
+                Op,
+                Mkind,
+                Base,
+                St,
+                Cd0b,
                 Fpm,
-                al_at(St, 13),
-                al_at(St, 11),
-                al_at(St, 12),
+                Amask,
+                Aux,
                 Rmask,
-                Wmask
+                Wmask,
+                CodeLbls
             ),
             case ((Op =:= 18) orelse (Op =:= 20) orelse (Op =:= 19)) of
                 true -> xav_amir_step_push_pop(Ins, St, FnName, Idx, MetaNgc, F4, Soffs1, Am1, B1, Aux1, Fpm1, Cd1);
@@ -783,9 +824,12 @@ xav_amir_step_push_pop(Ins, St, FnName, Idx, MetaNgc, F4, Soffs1, Am1, B1, Aux1,
     Rsp = al_at(St, 0),
     Nslots = al_at(St, 1),
     Flags = al_at(St, 2),
+    Amask = al_at(St, 3),
     Vk = al_at(St, 5),
     Rslots = al_at(St, 6),
+    Aux = al_at(St, 8),
     Nfx = al_at(St, 9),
+    Fpm = al_at(St, 10),
     Ubnds = al_at(St, 11),
     Um = al_at(St, 12),
     Framed = xav_flag_pm(Flags, 1),
@@ -851,11 +895,22 @@ xav_amir_step_push_pop(Ins, St, FnName, Idx, MetaNgc, F4, Soffs1, Am1, B1, Aux1,
                     Nrslots = case (al_truthy(Framed) andalso (not al_truthy(IsProSave)) andalso (Poff =< -16)) of
                         true ->
                             Rk = xav_vk_get(Vk, R),
-                            case ((Rk =:= 2) orelse (Rk =:= 0)) of
-                                true -> xav_rs_put(Rslots, Poff, true);
-                                false -> case al_truthy(xav_nfx_p(Nfx, R)) of
-                                    true -> xav_rs_put(Rslots, Poff, nfx);
-                                    false -> xav_rs_del(Rslots, Poff)
+                            case al_truthy(xav_amir_adr_reg_p(R, Amask, Aux, Fpm, al_at(St, 13))) of
+                                true -> xav_rs_put(Rslots, Poff, adr);
+                                false -> case ((Rk =:= 2) orelse (Rk =:= 0)) of
+                                    true -> xav_rs_put(Rslots, Poff, true);
+                                    false -> case al_truthy(xav_nfx_p(Nfx, R)) of
+                                        true -> xav_rs_put(
+                                            Rslots,
+                                            Poff,
+                                            case ((not al_truthy(xav_cd_np60_p(al_at(St, 13)))) orelse
+                                                al_truthy(xav_amir_nfx_ptr_p(Nfx, al_at(St, 13), R))) of
+                                                true -> nfx;
+                                                false -> 'nfx-nil'
+                                            end
+                                        );
+                                        false -> xav_rs_del(Rslots, Poff)
+                                    end
                                 end
                             end;
                         false -> Rslots
@@ -924,7 +979,14 @@ xav_amir_step_push_pop(Ins, St, FnName, Idx, MetaNgc, F4, Soffs1, Am1, B1, Aux1,
                     Nrslots_1 = case (al_truthy(Framed) andalso (Poff_1 =< -16)) of
                         true ->
                             case (Imm =:= 7) of
-                                true -> xav_rs_put(Rslots, Poff_1, nfx);
+                                true -> xav_rs_put(
+                                    Rslots,
+                                    Poff_1,
+                                    case al_truthy(xav_cd_np60_p(al_at(St, 13))) of
+                                        true -> 'nfx-nil';
+                                        false -> nfx
+                                    end
+                                );
                                 false -> case (al_mod(Imm, 8) =:= 0) of
                                     true -> xav_rs_del(Rslots, Poff_1);
                                     false -> xav_rs_put(Rslots, Poff_1, true)
@@ -989,7 +1051,7 @@ xav_amir_step_push_pop(Ins, St, FnName, Idx, MetaNgc, F4, Soffs1, Am1, B1, Aux1,
                                         true -> nil;
                                         false -> Soffs1
                                     end,
-                                    Nrslots_2 = case al_truthy(Framed) of
+                                    Nrslots_2 = case (al_truthy(Framed) andalso (not (Rtag =:= adr))) of
                                         true -> xav_rs_del(Rslots, Poff_2);
                                         false -> Rslots
                                     end,
@@ -997,10 +1059,11 @@ xav_amir_step_push_pop(Ins, St, FnName, Idx, MetaNgc, F4, Soffs1, Am1, B1, Aux1,
                                         true -> 2;
                                         false -> case (Poff_2 > -16) of
                                             true -> 2;
-                                            false -> case ((Rtag =:= nfx) orelse (Rtag =:= fx)) of
+                                            false -> case ((Rtag =:= nfx) orelse (Rtag =:= 'nfx-nil') orelse (Rtag =:= fx)) of
                                                 true -> 1;
                                                 false -> case (Rtag =:= uninit) of
                                                     true -> case ((not al_truthy(xav_flag_pm(F4, 1024))) orelse
+                                                        al_truthy(xav_cd_k57_p(al_at(St, 13))) orelse
                                                         al_truthy(xav_amir_is_gc_slot_p(Framed, HasPushi, Nhi, Poff_2))) of
                                                         true -> 2;
                                                         false -> 3
@@ -1018,7 +1081,7 @@ xav_amir_step_push_pop(Ins, St, FnName, Idx, MetaNgc, F4, Soffs1, Am1, B1, Aux1,
                                         R_1,
                                         case al_truthy(Framed) of
                                             true ->
-                                                ((not (R_1 =:= 5)) andalso (Poff_2 =< -16) andalso (Rtag =:= nfx));
+                                                ((not (R_1 =:= 5)) andalso (Poff_2 =< -16) andalso ((Rtag =:= nfx) orelse (Rtag =:= 'nfx-nil')));
                                             false -> nil
                                         end
                                     ),
@@ -1326,13 +1389,16 @@ end)};
                                                                     true -> xav_vk_set(xav_vk_set(xav_vk_set(Vk1a, 2, 1), 1, 1), 8, 1);
                                                                     false -> Vk1a
                                                                 end,
+                                                                R12NhrP = ((al_len(Fpm) > 0) andalso (not ((al_map_get_or(Fpm, 39, 0) band 5) =:= 0))),
                                                                 Nam = case al_truthy(IsGcCall) of
-                                                                    true ->
-                                                                        case al_truthy(IsAllocCall) of
-                                                                            true -> 4097;
-                                                                            false -> 4096
-                                                                        end;
-                                                                    false -> ((Am1 band 53256) bor 4096)
+                                                                    true -> case al_truthy(IsAllocCall) of
+                                                                        true -> 4097;
+                                                                        false -> 4096
+                                                                    end;
+                                                                    false -> case al_truthy(R12NhrP) of
+                                                                        true -> (Am1 band 49160);
+                                                                        false -> ((Am1 band 53256) bor 4096)
+                                                                    end
                                                                 end,
                                                                 Nb1 = case al_truthy(IsGcCall) of
                                                                     true -> 0;
@@ -1409,10 +1475,12 @@ end)};
 
 %% Post-call slot-13 word: a user call marks every caller-saved GPR it may leave behind (`gset`) dead and any other
 %% call keeps the dead marks of registers it does not return (`gclr`); a multi-value count set or published before
-%% the call turns bad, since the callee may leave rdx/rcx/r8 garbage under a still-valid marker.
+%% the call turns bad; `cd.adr` clears clobbered GPRs, `cd.ptr60` clears clobbered GPRs + `rax` and sets bit 0 when
+%% `tgt` returns a non-fixnum pointer, and sticky bit 20 / bits 53..55 (`k57..59`) are preserved.
 % local
 % -spec xav_amir_call_dead_cd(integer(), any(), integer(), integer()) -> integer().
 xav_amir_call_dead_cd(Cd, Tgt, Gset, Gclr) ->
+    Wcall = (Gset bor Gclr),
     C0 = xav_cd_dead(Cd),
     Cprev = (C0 band ((Gclr bxor 65535) band 65535)),
     C1 = case al_truthy(xav_mv_user_call_p(Tgt)) of
@@ -1424,9 +1492,17 @@ xav_amir_call_dead_cd(Cd, Tgt, Gset, Gclr) ->
         true -> (Mv0 bor 8);
         false -> 0
     end,
-    case ((C1 =:= C0) andalso (Mv1 =:= Mv0)) of
+    A0 = xav_cd_adr(Cd),
+    A1 = (A0 band ((Wcall bxor 65535) band 65535)),
+    P0 = xav_cd_ptr60(Cd),
+    PCl = (P0 band (((Wcall bor 1) bxor 65535) band 65535)),
+    P1 = case (al_truthy(xav_cd_np60_p(Cd)) andalso al_truthy(xav_rt_nonfx_ret_p(Tgt))) of
+        true -> (PCl bor 1);
+        false -> PCl
+    end,
+    case ((C1 =:= C0) andalso (Mv1 =:= Mv0) andalso (A1 =:= A0) andalso (P1 =:= P0)) of
         true -> Cd;
-        false -> xav_cd_pack(C1, Mv1, Cd)
+        false -> (C1 bor (al_wrap((Mv1 bsl 16)) bor ((Cd band 135107988822163456) bor (al_wrap((A1 bsl 21)) bor al_wrap((P1 bsl 37))))))
     end.
 
 %% Transfer for conditional tail jcc, ret (21), jmp (7/8) and jmp-r (60) R3 checks; every other instruction updates
@@ -1639,9 +1715,13 @@ end)};
                                             true -> Cm1;
                                             false -> (Cm1 bor xav_bitm(D))
                                         end,
-                                        Ncd = case (Cm2 =:= Cm0) of
+                                        Ncd0 = case (Cm2 =:= Cm0) of
                                             true -> Cd1;
                                             false -> xav_cd_pack(Cm2, xav_cd_mv(Cd1), Cd1)
+                                        end,
+                                        Ncd = case al_truthy(xav_amir_adr_reg_p(S, Amask, Aux, Fpm, al_at(St, 13))) of
+                                            true -> Ncd0;
+                                            false -> xav_cd_clr_adr(Ncd0, xav_bitm(D))
                                         end,
                                         {values, true, xav_amir_mk_st(
     Rsp,
@@ -1676,17 +1756,35 @@ end)};
                                             Nfx,
                                             CodeLbls,
                                             Fpm,
-                                            xav_cd_dead(al_at(St, 13))
+                                            al_at(St, 13)
                                         ),
                                         Nfl = xav_flag_clr(F4, 512),
-                                        RawLd = xav_amir_raw_load_p(Ins, Rsp, Framed, xav_flag_pm(F4, 1024), Rslots, Aux1, Fpm),
+                                        RawLd = case ((Op =:= 2) orelse
+                                            (Op =:= 70) orelse
+                                            (Op =:= 44) orelse
+                                            (Op =:= 187) orelse
+                                            (Op =:= 72) orelse
+                                            (Op =:= 73) orelse
+                                            (Op =:= 74)) of
+                                            true ->
+                                                xav_amir_raw_load_p(Ins, St, xav_flag_pm(F4, 1024), Aux1);
+                                            false -> nil
+                                        end,
+                                        Ldst = case al_truthy(RawLd) of
+                                            true -> xav_amir_load_dst(Ins);
+                                            false -> -1
+                                        end,
                                         Nvk_1 = case al_truthy(RawLd) of
-                                            true -> xav_vk_set(Nvk0, xav_amir_load_dst(Ins), 2);
+                                            true -> xav_vk_set(Nvk0, Ldst, 2);
                                             false -> Nvk0
                                         end,
                                         Nnfx_1 = case al_truthy(RawLd) of
-                                            true -> xav_nfx_clr(Nnfx0, xav_amir_load_dst(Ins));
+                                            true -> xav_nfx_clr(Nnfx0, Ldst);
                                             false -> Nnfx0
+                                        end,
+                                        Ncd_1 = case al_truthy(RawLd) of
+                                            true -> xav_cd_clr_ptr60(Cd1, xav_bitm(Ldst));
+                                            false -> Cd1
                                         end,
                                         case ((Nfl =:= Flags) andalso
                                             (Am1 =:= Amask) andalso
@@ -1697,7 +1795,7 @@ end)};
                                             (Aux1 =:= Aux) andalso
                                             (Nnfx_1 =:= Nfx) andalso
                                             (Fpm1 =:= Fpm) andalso
-                                            (Cd1 =:= al_at(St, 13))) of
+                                            (Ncd_1 =:= al_at(St, 13))) of
                                             true -> {values, true, St, nil};
                                             false ->
                                                 {values, true, xav_amir_mk_st(
@@ -1714,7 +1812,7 @@ end)};
     Fpm1,
     Ubnds,
     Um,
-    Cd1
+    Ncd_1
 ), nil}
                                         end
                                     end
@@ -1745,25 +1843,26 @@ xav_vk_fx_mask_loop(Vk, Mask, R) ->
             )
     end.
 
-%% Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
-%% frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), untagged heap-object
-%% pointers (`aux >> 32`, field 8) and local code labels or exact label addresses (fpm keys 36, 37: a 16-byte aligned
-%% label passes the guard yet is never a value) of state `st`.
+%% Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, unborrowed
+%% r12/r13 (`xav-amir-fixed-adr-mask`), frame- and TC-derived copies (`fpm`, field 10), allocation-pointer copies
+%% (`amask`, field 3), untagged heap-object pointers (`aux >> 32`, field 8), local code labels or exact label addresses
+%% (fpm keys 36, 37), and extra address-provenance registers (`cd.adr`, slot 13 bits 21..36) of state `st`.
 % -spec xav_fx_vk_mask(integer(), xai_amir_st()) -> integer().
 xav_fx_vk_mask(Mask, St) ->
     Fpm = al_at(St, 10),
-    Deny = (12336 bor ((al_at(St, 3) band 65535) bor (((al_at(St, 8) bsr 32) band 65535) bor case (al_len(Fpm) =:= 0) of
+    Deny = (xav_amir_fixed_adr_mask(Fpm) bor ((al_at(St, 3) band 65535) bor (((al_at(St, 8) bsr 32) band 65535) bor (xav_cd_adr(al_at(St, 13)) bor case (al_len(Fpm) =:= 0) of
     true -> 0;
     false -> (al_map_get_or(Fpm, 36, 0) bor al_map_get_or(Fpm, 37, 0))
-end))),
+end)))),
     xav_fx_vk_mask_loop((Mask band (Deny bxor 65535)), Fpm, 0).
 
-%% Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
+%% Clear the bits of `mask` whose register has a frame-pointer or thread-context provenance entry in `fpm`.
 % -spec xav_fx_vk_mask_loop(integer(), xai_fp_map(), integer()) -> integer().
 xav_fx_vk_mask_loop(Mask, Fpm, R) ->
     case ((R >= 16) orelse (al_len(Fpm) =:= 0)) of
         true -> Mask;
-        false -> case ((not ((Mask band xav_bitm(R)) =:= 0)) andalso maps:is_key(R, Fpm)) of
+        false -> case ((not ((Mask band xav_bitm(R)) =:= 0)) andalso
+            (maps:is_key(R, Fpm) orelse maps:is_key(al_wrap((R + 16)), Fpm))) of
             true -> xav_fx_vk_mask_loop((Mask bxor xav_bitm(R)), Fpm, al_wrap((R + 1)));
             false -> xav_fx_vk_mask_loop(Mask, Fpm, al_wrap((R + 1)))
         end
@@ -2123,7 +2222,7 @@ xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, Jinfo, NextTailK,
                         xav_fpm_catch_changed(F4),
                         Nub,
                         Num,
-                        al_at(St, 13)
+                        xav_cd_clr_ptr60(al_at(St, 13), 3137)
                     ),
                     Nstc = xav_amir_st_cfi(
                         Nst,
@@ -2171,13 +2270,14 @@ xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, Jinfo, NextTailK,
                 CurVk = al_at(St, 5),
                 CurAux = al_at(St, 8),
                 CurNfx = al_at(St, 9),
-                case ((al_len(al_at(St, 10)) =:= 0) andalso
-                    (not al_truthy(xav_flag_pm(al_at(St, 2), 512))) andalso
+                case ((not al_truthy(xav_flag_pm(al_at(St, 2), 512))) andalso
                     ((Op =:= 0) orelse
                         (Op =:= 10) orelse
                         (Op =:= 13) orelse
                         (Op =:= 22) orelse
                         (Op =:= 28) orelse
+                        (Op =:= 75) orelse
+                        (Op =:= 191) orelse
                         (((Op =:= 5) orelse (Op =:= 6)) andalso maps:is_key(xav_lbl_key(xav_i2(Ins)), L2b)) orelse
                         (((Op =:= 7) orelse (Op =:= 8)) andalso maps:is_key(xav_lbl_key(xav_i1(Ins)), L2b)))) of
                     true ->
@@ -2676,9 +2776,23 @@ xav_amir_make_edges_fx(Succs, St, FallBlk, FxBlk, FxMask, FxSlot, ZBlk, ZMask, C
                         (not (Fvm =:= 0)) andalso
                         (not (FxSlot =:= nil orelse FxSlot =:= [])) andalso
                         al_truthy(xav_flag_pm(Fl0, 1)) andalso
-                        ((Rtag =:= nil orelse Rtag =:= []) orelse (Rtag =:= nfx) orelse (Rtag =:= fx))) of
+                        ((Rtag =:= nil orelse Rtag =:= []) orelse
+                            (Rtag =:= nfx) orelse
+                            (Rtag =:= 'nfx-nil') orelse
+                            (Rtag =:= fx))) of
                         true -> xav_rs_put(al_at(St, 6), FxSlot, fx);
                         false -> al_at(St, 6)
+                    end,
+                    Ncd0 = begin
+                        Cd = al_at(St, 13),
+                        case (al_truthy(DoMv) andalso (not ((Cd band 262) =:= 0))) of
+                            true -> (Cd band (262 bxor -1));
+                            false -> Cd
+                        end
+                    end,
+                    Ncd = case al_truthy(DoFx) of
+                        true -> xav_cd_clr_ptr60(Ncd0, Fvm);
+                        false -> Ncd0
                     end,
                     xav_amir_st_cfi_of(
                         xav_amir_mk_st(
@@ -2695,13 +2809,7 @@ xav_amir_make_edges_fx(Succs, St, FallBlk, FxBlk, FxMask, FxSlot, ZBlk, ZMask, C
                             al_at(St, 10),
                             al_at(St, 11),
                             al_at(St, 12),
-                            begin
-                                Cd = al_at(St, 13),
-                                case (al_truthy(DoMv) andalso (not ((Cd band 262) =:= 0))) of
-                                    true -> (Cd band (262 bxor -1));
-                                    false -> Cd
-                                end
-                            end
+                            Ncd
                         ),
                         St
                     );
@@ -3301,7 +3409,17 @@ xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
             L2b = al_nth(4, IdxRes),
             Llist = al_nth(5, IdxRes),
             NeedUbnd = al_nth(6, IdxRes),
-            In0 = al_put(#{}, 0, xav_amir_entry_st()),
+            NeedPtr60 = al_nth(7, IdxRes),
+            In0 = al_put(#{}, 0, case al_truthy(NeedPtr60) of
+    true ->
+        xav_amir_st_cfi(
+            xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, 72057594037927936),
+            2049,
+            1024,
+            nil
+        );
+    false -> xav_amir_entry_st()
+end),
             case (Flen =:= 6) of
                 true ->
                     {values, Jok, Jerr, JtblMap, Claimed} = xav_amir_build_jtbl_map(al_nth(5, Fent), L2b, FnName, #{}, #{}),

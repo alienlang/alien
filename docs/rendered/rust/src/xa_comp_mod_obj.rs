@@ -699,37 +699,28 @@ pub fn xa_obj_ir_insert_after(ir: Val, pat: Val, ins: Val, acc: Val) -> Val {
 }
 
 /// Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
-/// SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
-/// main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
+/// Delegates tc-r15/Win64 and SysV stubs to `xa_be_x64.aln` helpers.
 pub fn xa_obj_x64_standalone_cb_enter_ir(tc_r15_p: Val) -> Val {
     if al_truthy(&(tc_r15_p)) {
-        vec![
-            vec![0, "rt_lib_enter"],
-            vec![16, 0, "rt_sa_main_tc"],
-            vec![10, 0, 0],
-            vec![5, "e", ".Lrt_sa_enter_fail"],
-            vec![16, 1, "rt_sa_main_sp_hi"],
-            vec![22, 4, 1],
-            vec![5, "ae", ".Lrt_sa_enter_fail"],
-            vec![2, 1, 0, 504],
-            vec![12, 1, 65536],
-            vec![5, "b", ".Lrt_sa_enter_ok"],
-            vec![22, 4, 1],
-            vec![5, "b", ".Lrt_sa_enter_fail"],
-            vec![0, ".Lrt_sa_enter_ok"],
-            vec![21],
-            vec![0, ".Lrt_sa_enter_fail"],
-            vec![4, 0, 0],
-            vec![21]
-        ]
+        xa_be_x64_standalone_cb_enter_tcr15_ir()
     } else {
-        vec![vec![0, "rt_lib_enter"], vec![70, 0, 0], vec![1, 2, 0], vec![21]]
+        xa_be_x64_standalone_cb_enter_sysv_ir()
     }
 }
 
-/// Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+/// Zero-initialized 8-byte-aligned standalone main-TC anchor and live-thread list slots (x86-64 IR data forms).
 pub fn xa_obj_x64_sa_anchor_data() -> Val {
-    vec![vec![50], vec![0, "rt_sa_main_tc"], vec![46, 0], vec![0, "rt_sa_main_sp_hi"], vec![46, 0]]
+    vec![
+        vec![50],
+        vec![0, "rt_sa_main_tc"],
+        vec![46, 0],
+        vec![0, "rt_sa_main_sp_hi"],
+        vec![46, 0],
+        vec![0, "rt_sa_thr_lock"],
+        vec![46, 0],
+        vec![0, "rt_sa_thr_head"],
+        vec![46, 0]
+    ]
 }
 
 /// Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
@@ -743,9 +734,9 @@ pub fn xa_obj_a64_sa_anchor_data() -> Val {
     ]
 }
 
-/// Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
-pub fn xa_obj_x64_sa_anchor_main(main_ir: Val) -> Val {
-    xa_obj_ir_insert_after(main_ir, vec![9, "rt_init_main_tc"], vec![vec![17, "rt_sa_main_tc", 15], vec![17, "rt_sa_main_sp_hi", 4]], None)
+/// Register the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and the C main frame rsp right after rt_init_main_tc.
+pub fn xa_obj_x64_sa_anchor_main(main_ir: Val, tc_r15_p: Val) -> Val {
+    xa_obj_ir_insert_after(main_ir, vec![9, "rt_init_main_tc"], xa_be_x64_sa_anchor_ins(tc_r15_p), None)
 }
 
 /// Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
@@ -811,11 +802,6 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     );
     let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map);
     let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
-    let sa_slots_p = if al_truthy(&(sa_p)) {
-        (if al_truthy(&(tc_r15_p)) { tc_r15_p } else { win64_p })
-    } else {
-        None
-    };
     let cb_enter_ir = if al_truthy(&(sa_p)) {
         xa_obj_x64_standalone_cb_enter_ir((if al_truthy(&(tc_r15_p)) { tc_r15_p } else { win64_p }))
     } else {
@@ -826,7 +812,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     } else {
         xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes)
     };
-    let entry_ir = (if al_truthy(&(lib_p)) { xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) } else { (if al_truthy(&(sa_slots_p)) { xa_obj_x64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
+    let entry_ir = (if al_truthy(&(lib_p)) { xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) } else { (if al_truthy(&(sa_p)) { xa_obj_x64_sa_anchor_main(main_ir0, (if al_truthy(&(tc_r15_p)) { tc_r15_p } else { win64_p })) } else { main_ir0 }) });
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
         cb_enter_ir,
@@ -836,7 +822,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         if (al_truthy(&(tc_r15_p)) || al_truthy(&(win64_p))) {
             None
         } else {
-            xa_be_x64_emit_pthread_start_tramp()
+            xa_be_x64_emit_pthread_start_tramp(sa_p)
         },
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
@@ -849,11 +835,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     );
     let rt_bss_labels = tail(tail(rt_split));
     let udata0 = xa_build_user_data_pooled(modf);
-    let udata = if al_truthy(&(sa_slots_p)) {
-        xa_append_fast(udata0, xa_obj_x64_sa_anchor_data())
-    } else {
-        udata0
-    };
+    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
     let ncode = xa_norm_insts(code_all);
     let ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata));
     let watch = xa_obj_str_set_loop((if al_truthy(&(lib_p)) { xa_ffi_lifecycle_names(lib_pfx) } else { vec!["main"] }), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new()));

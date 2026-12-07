@@ -1246,7 +1246,7 @@
                   (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) td1 nursery-bytes)))
                   (entry-ir (cond
                               (lib-p (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil))
-                              (sa-p (xa-obj-x64-sa-anchor-main main-ir0))
+                              (sa-p (xa-obj-x64-sa-anchor-main main-ir0 t))
                               (t main-ir0)))
                   (code-all (xa-obj-flatten-irs-rev
                               (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir asm-norm

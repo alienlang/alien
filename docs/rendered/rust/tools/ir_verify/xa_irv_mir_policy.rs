@@ -988,7 +988,10 @@ fn xav_amir_staged_slots_bad_p(rslots: XaiRslotsMap, lo: i64, hi: i64) -> bool {
         None
     } else if al_truthy(&({
         let v = xav_rs_get(rslots, lo);
-        ((!v.is_none()) && ((!(al_eq(v, sym("nfx")))) && (!(al_eq(v, sym("fx"))))))
+        (
+            (!v.is_none()) &&
+            ((!(al_eq(v, sym("nfx")))) && ((!(al_eq(v, sym("nfx-nil")))) && (!(al_eq(v, sym("fx"))))))
+        )
     })) {
         true
     } else {
@@ -2320,11 +2323,11 @@ pub fn xav_amir_clob_spill_p(ins: Vec<Val>, c0: i64, rsp: i64, framed: bool, fpm
     }
 }
 
-/// Advance the packed slot-13 word `cd` (xav-amir-mk-st: dead GPR mask, multi-value publication word, sticky
-/// `'clob`-spill bit) across one non-call instruction, returning `cd` itself when nothing changed (the common case).
+/// Advance the call-clobber fields of packed slot-13 word `cd` (bits 0..15 dead GPR mask, 16..19 multi-value publication
+/// word, bit 20 sticky `'clob`-spill marker) across one non-call instruction while preserving R2-03 bits 21..55 untouched.
 pub fn xav_amir_clob_dead_step(ins: Vec<Val>, prev_ins: Val, rsp: i64, framed: bool, rslots: XaiRslotsMap, fpm: XaiFpMap, cd: i64, ubnds: XaiIntIntMap, um: i64, rmask: i64, wmask: i64) -> i64 {
     let op = head(ins);
-    if ((cd == 0) && (!((op == 71) || (op == 150)))) {
+    if (((cd & 2097151) == 0) && (!((op == 71) || (op == 150)))) {
         cd
     } else {
         let c0 = xav_cd_dead(cd);
@@ -2349,7 +2352,7 @@ pub fn xav_amir_clob_dead_step(ins: Vec<Val>, prev_ins: Val, rsp: i64, framed: b
         if ((c1 == c0) && (mv1 == mv0) && (sp1 == (cd & 1048576))) {
             cd
         } else {
-            xav_cd_pack(c1, mv1, sp1)
+            xav_cd_pack(c1, mv1, (sp1 | (cd & 144115188073758720)))
         }
     }
 }

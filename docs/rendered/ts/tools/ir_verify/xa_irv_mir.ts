@@ -1436,12 +1436,69 @@ export function xavAmirCheckBoundsLoop<V>(insts: readonly unknown[], idx: bigint
 }
 
 /**
- * RW masks extending xav-inst-rw-masks for R5 opcodes 140..150: setcc (140) writes only the low byte of its register
- * and keeps bits 8..63, so it reads that register as well (like movzx-rb 141).
+ * RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
+ * (avoiding a second dispatch into xav-inst-rw-masks on ~90% of instructions).
  */
 export function xavAmirRwMasks(ins: unknown): unknown {
   const op = head(ins);
   switch (op) {
+    case 0n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 8n:
+    case 9n:
+    case 20n:
+    case 21n:
+    case 75n:
+    case 150n:
+    case 186n:
+    case 191n:
+    {
+      return [0n, 0n, 0n, 0n];
+    }
+    case 1n:
+    case 2n:
+    case 14n:
+    {
+      return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
+    }
+    case 3n:
+    {
+      return [(xavBitm(xavI1(ins)) | xavBitm(xavI3(ins))), 0n, 0n, 0n];
+    }
+    case 4n:
+    case 15n:
+    case 16n:
+    case 19n:
+    case 70n:
+    {
+      return [0n, xavBitm(xavI1(ins)), 0n, 0n];
+    }
+    case 10n:
+    case 13n:
+    case 18n:
+    case 142n:
+    {
+      return [xavBitm(xavI1(ins)), 0n, 0n, 0n];
+    }
+    case 11n:
+    case 12n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    {
+      const b = xavBitm(xavI1(ins));
+      return [b, b, 0n, 0n];
+    }
+    case 22n:
+    case 28n:
+    {
+      return [(xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), 0n, 0n, 0n];
+    }
     case 140n:
     {
       const b = xavBitm(xavI2(ins));
@@ -1451,10 +1508,6 @@ export function xavAmirRwMasks(ins: unknown): unknown {
     {
       const b = xavBitm(xavI1(ins));
       return [b, b, 0n, 0n];
-    }
-    case 142n:
-    {
-      return [xavBitm(xavI1(ins)), 0n, 0n, 0n];
     }
     case 143n:
     {
@@ -1472,11 +1525,6 @@ export function xavAmirRwMasks(ins: unknown): unknown {
     {
       return [(xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)), 0n, 0n];
     }
-    case 150n:
-    case 186n:
-    {
-      return [0n, 0n, 0n, 0n];
-    }
     default:
     {
       return xavInstRwMasks(ins);
@@ -1484,10 +1532,64 @@ export function xavAmirRwMasks(ins: unknown): unknown {
   }
 }
 
-/** Memory access classification extending xav-mem-access-info for R5 opcodes 142..144 */
+/** Memory access classification extending xav-mem-access-info for R5 opcodes 142..144 with direct hot-op fast paths. */
 export function xavAmirMemInfo(ins: unknown): unknown {
   const op = head(ins);
   switch (op) {
+    case 0n:
+    case 1n:
+    case 4n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 8n:
+    case 9n:
+    case 10n:
+    case 11n:
+    case 12n:
+    case 13n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 18n:
+    case 19n:
+    case 20n:
+    case 21n:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 37n:
+    case 70n:
+    case 71n:
+    case 75n:
+    case 76n:
+    case 77n:
+    case 140n:
+    case 141n:
+    case 145n:
+    case 148n:
+    case 150n:
+    case 163n:
+    case 186n:
+    case 191n:
+    {
+      return [0n, 0n, 0n, 0n];
+    }
+    case 2n:
+    {
+      return [1n, xavI2(ins), xavI3(ins), 8n];
+    }
+    case 3n:
     case 142n:
     {
       return [3n, xavI1(ins), xavI2(ins), 8n];
@@ -1508,7 +1610,7 @@ export function xavAmirMemInfo(ins: unknown): unknown {
 }
 
 /**
- * AIR MIR abstract state (13-element flat vector for O(1) indexed access):
+ * AIR MIR abstract state (14-element flat vector for O(1) indexed access):
  *   0: rsp           (int <= 0, multiple of 8)
  *   1: nslots        (int >= 0 from prologue push-i)
  *   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
@@ -1520,7 +1622,7 @@ export function xavAmirMemInfo(ins: unknown): unknown {
  *   3: alloc-mask    (16-bit mask of GPRs holding fresh heap ptrs from r12/rt_alloc or r12+8k)
  *   4: r12-bump      (16-bit mask of GPRs holding r12+8k / alloc+8k)
  *   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
- *   6: raw-slots     (packed rbp-off -> t|'alloc|'nfx|'fx|'uninit|'clob slot tags, xav-rs-get / xav-rs-put)
+ *   6: raw-slots     (packed rbp-off -> t|'alloc|'nfx|'nfx-nil|'fx|'uninit|'clob|'adr slot tags, xav-rs-get / xav-rs-put)
  *   7: saved-offs    (nil when empty, or 5-element i64 vec [o3 o12 o13 o14 o15], 0 = absent)
  *   8: aux           (60-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask,
  *                     bits 48..59 = dec-mask of rax..r11, xav-amir-dec-has-p)
@@ -1529,12 +1631,15 @@ export function xavAmirMemInfo(ins: unknown): unknown {
  *                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
  *                     the catch-chain facts, xav-fpm-drop-catch-facts; key 35 the catch stack, xav-amir-cstack-step;
  *                     keys 36 and 37 the local-code-label and exact-label-address GPR masks, xav-amir-llbl-step;
- *                     keys 38 and 39 no-heap-regs metadata/state; never holds ubnds or the slot-13 word)
+ *                     keys 38 and 39 no-heap-regs metadata/state; never holds ubnds or slot-13 `cd`/R2-03 fields)
  *  11: ubnds         (HAMT map of GPR 0..15 -> exclusive unsigned upper bound u > 0)
  *  12: um            (16-bit bitmask of GPRs present in ubnds)
- *  13: cd            (packed call-clobber word, kept out of fp-map so P3's empty-fpm fast paths survive user calls:
- *                     bits 0..15 the call-clobbered dead GPR mask, bits 16..19 the multi-value publication word
- *                     `count | 8*bad`, bit 20 the sticky 'clob-spill marker; xav-amir-clob-dead-step)
+ *  13: cd            (57-bit packed call-clobber & R2-03 word, kept out of fp-map so P3's empty-fpm fast paths survive:
+ *                     bits 0..15 call-clobbered dead GPR mask, 16..19 multi-value publication word `count | 8*bad`,
+ *                     bit 20 sticky 'clob-spill marker, bits 21..36 R2-03 extra address-provenance GPR mask (`adr`),
+ *                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
+ *                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
+ *                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
  *  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
  *                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
  *                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
@@ -1573,14 +1678,14 @@ export function xavCdMv(cd: unknown): unknown {
   return [sym("fxand"), [sym("fxshr"), cd, 16n], 15n];
 }
 
-/** Pack a state slot-13 word from its dead GPR mask, multi-value publication word and sticky `'clob`-spill bit 20. */
-export function xavCdPack(dead: bigint, mv: bigint, spill: bigint): bigint {
-  return (dead | (al_wrap((mv << 16n)) | (spill & 1048576n)));
+/** Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, and R2-03 bits 21..56. */
+export function xavCdPack(dead: bigint, mv: bigint, hi: bigint): bigint {
+  return (dead | (al_wrap((mv << 16n)) | (hi & 144115188074807296n)));
 }
 
 /**
- * Join two slot-13 words at a CFG merge: dead masks and spill bits unite, multi-value publication words keep the
- * larger proven count (more registers checked at `ret`) and either bad flag.
+ * Join two slot-13 words at a CFG merge: dead masks, spill bit, and R2-03 `adr`/`ptr60`/taint bits unite, while
+ * multi-value publication words keep the larger proven count (more registers checked at `ret`) and either bad flag.
  */
 export function xavCdJoin(a: bigint, b: bigint): bigint {
   if ((a === b)) {
@@ -1715,11 +1820,17 @@ export function xavAmirTagPtrBaseP(r: bigint, vk: bigint, amask: bigint, aux: bi
 }
 
 /**
- * Update packed header-word (`hdr`), proven-fixnum (`fx`), untagged header-pointer (`untag`) and decoded-fixnum (`dec`,
+ * Update packed header-word (`hdr`), proven-fixnum (`fx`), untagged header-pointer (`untag`), and decoded-fixnum (`dec`,
  * xav-amir-step-dec) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
  */
-export function xavAmirStepAux(ins: readonly unknown[], prevIns: unknown, prevAux: bigint, aux: bigint, vk: bigint, amask: bigint, wmask: bigint, nfx: bigint): bigint {
+export function xavAmirStepAux(ins: readonly unknown[], prevIns: unknown, prevAux: bigint, st: XaiAmirSt, wmask: bigint): bigint {
   const op = head(ins);
+  const amask = al_at(st, 3n);
+  const vk = al_at(st, 5n);
+  const aux = al_at(st, 8n);
+  const nfx = al_at(st, 9n);
+  const fpm = al_at(st, 10n);
+  const cd = al_at(st, 13n);
   const notw = ((wmask ^ 65535n) & 65535n);
   const h0 = (aux & notw);
   const fx0 = ((aux >> 16n) & notw);
@@ -1734,9 +1845,22 @@ export function xavAmirStepAux(ins: readonly unknown[], prevIns: unknown, prevAu
     al_truthy(xavAmirTagPtrBaseP(xavI1(ins), vk, amask, aux))) ? (u0 | xavBitm(xavI1(ins))) : (((op === 14n) &&
     ((xavI3(ins) === -5n) || (xavI3(ins) === -2n) || (xavI3(ins) === -1n)) &&
     al_truthy(xavAmirTagPtrBaseP(xavI2(ins), vk, amask, aux))) ? (u0 | xavBitm(xavI1(ins))) : (((op === 1n) && al_truthy(xavAmirUntagHasP(aux, xavI2(ins)))) ? (u0 | xavBitm(xavI1(ins))) : u0))));
-  const fx1 = (((op === 34n) && (((xavI2(ins) & 63n) >= 3n) || al_truthy(xavAmirFxHasP(aux, xavI1(ins))))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 4n) && al_equal(al_mod(xavI2(ins), 8n), 0n)) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 31n) && ((xavI2(ins) & 7n) === 0n)) ? (fx0 | xavBitm(xavI1(ins))) : ((((op === 24n) || (op === 27n) || (op === 163n)) && (xavI1(ins) === xavI2(ins))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 77n) &&
-    (al_equal(al_mod(xavI3(ins), 8n), 0n) || al_truthy(xavAmirFxHasP(aux, xavI2(ins))))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 1n) && al_truthy(xavAmirFxHasP(aux, xavI2(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 37n) &&
+  const fx1 = (((op === 34n) &&
+    (((xavI2(ins) & 63n) >= 3n) || al_truthy(xavAmirFxHasP(aux, xavI1(ins)))) &&
+    (!(al_truthy(xavAmirAdrRegP(xavI1(ins), amask, aux, fpm, cd))))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 4n) && al_equal(al_mod(xavI2(ins), 8n), 0n)) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 31n) &&
+    ((xavI2(ins) & 7n) === 0n) &&
+    (al_equal(xavI2(ins), 0n) ||
+      ((!(al_truthy(xavAmirNfxPtrP(nfx, cd, xavI1(ins))))) &&
+        (!(al_truthy(xavAmirAdrRegP(xavI1(ins), amask, aux, fpm, cd))))))) ? (fx0 | xavBitm(xavI1(ins))) : ((((op === 24n) || (op === 27n) || (op === 163n)) && (xavI1(ins) === xavI2(ins))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 77n) &&
+    (al_equal(al_mod(xavI3(ins), 8n), 0n) || al_truthy(xavAmirFxHasP(aux, xavI2(ins)))) &&
+    (!(al_truthy(xavAmirAdrRegP(xavI2(ins), amask, aux, fpm, cd))))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 1n) && al_truthy(xavAmirFxHasP(aux, xavI2(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 37n) &&
+    (!(al_truthy(xavAmirAdrRegP(xavI1(ins), amask, aux, fpm, cd)))) &&
+    (!(al_truthy(xavAmirAdrRegP(xavI2(ins), amask, aux, fpm, cd)))) &&
     (al_truthy(xavAmirFxHasP(aux, xavI1(ins))) || al_truthy(xavAmirFxHasP(aux, xavI2(ins))))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 26n) &&
+    (!(al_truthy(xavAmirNfxPtrP(nfx, cd, xavI1(ins))))) &&
+    (!(al_truthy(xavAmirNfxPtrP(nfx, cd, xavI2(ins))))) &&
+    (!(al_truthy(xavAmirAdrRegP(xavI1(ins), amask, aux, fpm, cd)))) &&
+    (!(al_truthy(xavAmirAdrRegP(xavI2(ins), amask, aux, fpm, cd)))) &&
     (al_truthy(xavAmirFxHasP(aux, xavI1(ins))) || al_truthy(xavAmirFxHasP(aux, xavI2(ins))))) ? (fx0 | xavBitm(xavI1(ins))) : ((((op === 23n) || (op === 24n) || (op === 25n) || (op === 27n)) &&
     al_truthy(xavAmirFxHasP(aux, xavI1(ins))) &&
     al_truthy(xavAmirFxHasP(aux, xavI2(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : ((((op === 11n) || (op === 12n)) &&
@@ -1744,7 +1868,8 @@ export function xavAmirStepAux(ins: readonly unknown[], prevIns: unknown, prevAu
     al_truthy(xavAmirFxHasP(aux, xavI1(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 14n) && ((xavI3(ins) & 7n) === 0n) && al_truthy(xavAmirFxHasP(aux, xavI2(ins)))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 148n) &&
     ((xavI5(ins) & 7n) === 0n) &&
     al_truthy(xavAmirFxHasP(aux, xavI2(ins))) &&
-    ((xavI4(ins) === 3n) || al_truthy(xavAmirFxHasP(aux, xavI3(ins))))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 12n) &&
+    (((xavI4(ins) === 3n) && (!(al_truthy(xavAmirAdrRegP(xavI3(ins), amask, aux, fpm, cd))))) ||
+      al_truthy(xavAmirFxHasP(aux, xavI3(ins))))) ? (fx0 | xavBitm(xavI1(ins))) : (((op === 12n) &&
     (xavI2(ins) === 8n) &&
     (!(prevIns === null)) &&
     (head(prevIns) === 35n) &&
@@ -2099,9 +2224,18 @@ export function xavAmirTaintStoreRange(lo: bigint, hi: bigint, rslots: XaiRslots
 export function xavAmirRslotsHasGcLoop(ks: XaiIntList, ov: XaiRslotsOv, framed: boolean, hasPushi: boolean, nslots: bigint): boolean {
   if ((ks === null)) {
     return null;
-  } else if (((!(al_eq((ov.get(head(ks)) ?? null), sym("nfx")))) &&
-    (!(al_eq((ov.get(head(ks)) ?? null), sym("fx")))) &&
-    al_truthy(xavAmirIsGcSlotP(framed, hasPushi, nslots, head(ks))))) {
+  } else if (al_truthy((() => {
+    const v = (ov.get(head(ks)) ?? null);
+    return (
+      (!(al_eq(v, sym("nfx"))))
+        ? (
+          (!(al_eq(v, sym("nfx-nil"))))
+            ? ((!(al_eq(v, sym("fx")))) ? xavAmirIsGcSlotP(framed, hasPushi, nslots, head(ks)) : null)
+            : null
+        )
+        : null
+    );
+  })())) {
     return true;
   } else {
     return xavAmirRslotsHasGcLoop(tail(ks), ov, framed, hasPushi, nslots);
@@ -2477,7 +2611,7 @@ export function xavAmirRslotsBadLoop(ks: unknown, ov: XaiRslotsOv, framed: unkno
     return null;
   } else if (al_truthy((() => {
     const v = (ov.get(head(ks)) ?? null);
-    if ((al_eq(v, sym("nfx")) || al_eq(v, sym("fx")))) {
+    if ((al_eq(v, sym("nfx")) || al_eq(v, sym("nfx-nil")) || al_eq(v, sym("fx")))) {
       return null;
     } else if (al_eq(v, sym("uninit"))) {
       return xavAmirIsGcSlotP(framed, hasPushi, lo, head(ks));
@@ -2598,51 +2732,75 @@ function xavTcRawLoadP(p: unknown, disp: unknown): boolean {
  * cmpxchg (72..74). A load through any other raw base stays "any": the backend addresses heap fields through raw
  * `lea r, [obj + off - tag]` pointers.
  */
-export function xavAmirRawLoadP(ins: readonly unknown[], rsp: bigint, framed: boolean, rcFrame: boolean, rslots: XaiRslotsMap, aux1: bigint, fpm: XaiFpMap): boolean {
-  const op = head(ins);
-  if ((op === 70n)) {
-    return al_bool((!(al_truthy(xavTcValueOffP(nth(2n, ins))))));
-  } else if ((op === 2n)) {
-    const base = nth(2n, ins);
-    const off = nth(3n, ins);
-    const be = xavFpBaseEa(base, rsp, framed, fpm);
-    if (al_eq(be, sym("raw"))) {
-      return true;
-    } else if ((al_truthy(framed) && numberp(be))) {
-      const roff = al_wrap((al_wrap((be + off)) + 8n));
+export function xavAmirRawLoadP(ins: readonly unknown[], st: XaiAmirSt, rcFrame: boolean, aux1: bigint): boolean {
+  const rsp = al_at(st, 0n);
+  const framed = xavFlagPm(al_at(st, 2n), 1n);
+  const rslots = al_at(st, 6n);
+  const fpm = al_at(st, 10n);
+  const cd = al_at(st, 13n);
+  switch (head(ins)) {
+    case 70n:
+    {
+      return al_bool((!(al_truthy(xavTcValueOffP(nth(2n, ins))))));
+    }
+    case 2n:
+    {
+      const base = nth(2n, ins);
+      const off = nth(3n, ins);
+      const be = xavFpBaseEa(base, rsp, framed, fpm);
+      if (al_eq(be, sym("raw"))) {
+        return true;
+      } else if ((al_truthy(framed) && numberp(be))) {
+        const roff = al_wrap((al_wrap((be + off)) + 8n));
+        return (
+          (!((roff & 7n) === 0n))
+            ? true
+            : (
+              (roff > -16n)
+                ? true
+                : (
+                  al_truthy(((!al_truthy(rcFrame)) ? true : xavCdK57P(cd)))
+                    ? al_eq(xavRsGet(rslots, roff), sym("uninit"))
+                    : null
+                )
+            )
+        );
+      } else if (numberp(be)) {
+        return true;
+      } else if (al_truthy(xavTcRawLoadP(xavFpmTcProv(fpm, base), off))) {
+        return true;
+      } else {
+        return xavAmirHdrHasP(aux1, nth(1n, ins));
+      }
+    }
+    case 44n:
+    case 187n:
+    {
       return (
-        al_bool((!((roff & 7n) === 0n))) ||
+        al_bool((!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null))) ||
         (
-          al_bool((roff > -16n)) ||
-          (al_bool((!al_truthy(rcFrame))) && al_eq(xavRsGet(rslots, roff), sym("uninit")))
+          al_bool((!(xavFpBaseEa(nth(3n, ins), rsp, framed, fpm) === null))) ||
+          (
+            al_bool((!(xavFpmTcProv(fpm, nth(2n, ins)) === null))) ||
+            al_bool((!(xavFpmTcProv(fpm, nth(3n, ins)) === null)))
+          )
         )
       );
-    } else if (numberp(be)) {
-      return true;
-    } else if (al_truthy(xavTcRawLoadP(xavFpmTcProv(fpm, base), off))) {
-      return true;
-    } else {
-      return xavAmirHdrHasP(aux1, nth(1n, ins));
     }
-  } else if (((op === 44n) || (op === 187n))) {
-    return (
-      al_bool((!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null))) ||
-      (
-        al_bool((!(xavFpBaseEa(nth(3n, ins), rsp, framed, fpm) === null))) ||
-        (
-          al_bool((!(xavFpmTcProv(fpm, nth(2n, ins)) === null))) ||
-          al_bool((!(xavFpmTcProv(fpm, nth(3n, ins)) === null)))
-        )
-      )
-    );
-  } else if (((op === 72n) || (op === 73n) || (op === 74n))) {
-    return (
-      (!(xavFpBaseEa(nth(1n, ins), rsp, framed, fpm) === null))
-        ? true
-        : xavTcRawLoadP(xavFpmTcProv(fpm, nth(1n, ins)), nth(2n, ins))
-    );
-  } else {
-    return null;
+    case 72n:
+    case 73n:
+    case 74n:
+    {
+      return (
+        (!(xavFpBaseEa(nth(1n, ins), rsp, framed, fpm) === null))
+          ? true
+          : xavTcRawLoadP(xavFpmTcProv(fpm, nth(1n, ins)), nth(2n, ins))
+      );
+    }
+    default:
+    {
+      return null;
+    }
   }
 }
 
@@ -2752,9 +2910,22 @@ export function xavAmirLoadDst(ins: readonly unknown[]): bigint {
 }
 
 /** Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!) */
-export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk: bigint, prevAux: bigint, prevNfx: bigint, rsp: bigint, framed: boolean, hasPushi: boolean, nslots: bigint, amask: bigint, aux: bigint, vk: bigint, rslots: XaiRslotsMap, nfx: bigint, codeLbls: XaiStrSet, fpm: XaiFpMap, dead: bigint): unknown {
+export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk: bigint, prevAux: bigint, prevNfx: bigint, rsp: bigint, framed: boolean, hasPushi: boolean, nslots: bigint, amask: bigint, aux: bigint, vk: bigint, rslots: XaiRslotsMap, nfx: bigint, codeLbls: XaiStrSet, fpm: XaiFpMap, cd: bigint): unknown {
   const op = head(ins);
   switch (op) {
+    case 1n:
+    {
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      return [xavVkSet(vk, d, xavVkGet(vk, s)), rslots, xavNfxPut(nfx, d, xavNfxP(nfx, s))];
+    }
+    case 4n:
+    {
+      const d = xavI1(ins);
+      const imm = xavI2(ins);
+      const isNil = al_equal(imm, 7n);
+      return [xavVkSet(vk, d, ((al_truthy(isNil) || al_equal(al_mod(imm, 8n), 0n)) ? 1n : 2n)), rslots, xavNfxPut(nfx, d, isNil)];
+    }
     case 140n:
     {
       const d = xavI2(ins);
@@ -2804,23 +2975,11 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
       if ((al_truthy(framed) && numberp(be))) {
         const roff = al_wrap((al_wrap((be + off)) + 8n));
         if ((((roff & 7n) === 0n) && (roff <= -16n))) {
-          const nv = (al_equal(imm, 7n) ? sym("nfx") : (al_equal(al_mod(imm, 8n), 0n) ? sym("fx") : true));
+          const nv = (al_equal(imm, 7n) ? (al_truthy(xavCdNp60P(cd)) ? sym("nfx-nil") : sym("nfx")) : (al_equal(al_mod(imm, 8n), 0n) ? sym("fx") : true));
           return [vk, xavRsPut(rslots, roff, nv), nfx];
         } else {
           return [vk, xavAmirTaintStoreRange(roff, al_wrap((roff + 8n)), rslots), nfx];
         }
-      } else {
-        return [vk, rslots, nfx];
-      }
-    }
-    case 144n:
-    {
-      const base = xavI1(ins);
-      const off = xavI2(ins);
-      const be = xavFpBaseEa(base, rsp, framed, fpm);
-      if ((al_truthy(framed) && numberp(be))) {
-        const roff = al_wrap((al_wrap((be + off)) + 8n));
-        return [vk, xavAmirTaintStoreRange(roff, al_wrap((roff + 2n)), rslots), nfx];
       } else {
         return [vk, rslots, nfx];
       }
@@ -2833,8 +2992,9 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
       const scale = xavI4(ins);
       const disp = xavI5(ins);
       const bk = xavVkGet(vk, base);
-      const ik = ((scale === 3n) ? 1n : xavVkGet(vk, idx));
-      const infx = ((scale === 3n) ? null : xavNfxP(nfx, idx));
+      const sh3 = (al_bool((scale === 3n)) && al_bool((!(al_truthy(xavAmirAdrRegP(idx, amask, aux, fpm, cd))))));
+      const ik = (al_truthy(sh3) ? 1n : xavVkGet(vk, idx));
+      const infx = (al_truthy(sh3) ? null : xavNfxP(nfx, idx));
       const k = (((bk === 2n) ||
         (ik === 2n) ||
         al_truthy(xavNfxP(nfx, base)) ||
@@ -2846,10 +3006,79 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
     {
       return [vk, rslots, nfx];
     }
-    case 177n:
+    case 31n:
     {
       const d = xavI1(ins);
-      return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
+      const imm = xavI2(ins);
+      if (((!(al_equal(imm, 0n))) &&
+        (al_truthy(xavAmirNfxPtrP(nfx, cd, d)) || al_truthy(xavAmirAdrRegP(d, amask, aux, fpm, cd))))) {
+        return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
+      } else {
+        return xavUpdateVkind(
+          ins,
+          prevIns,
+          prevVk,
+          prevNfx,
+          rsp,
+          framed,
+          nslots,
+          vk,
+          rslots,
+          null,
+          nfx,
+          codeLbls,
+          fpm
+        );
+      }
+    }
+    case 34n:
+    {
+      const d = xavI1(ins);
+      const cnt = (xavI2(ins) & 63n);
+      if (((!(cnt === 0n)) && al_truthy(xavAmirAdrRegP(d, amask, aux, fpm, cd)))) {
+        return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
+      } else {
+        return xavUpdateVkind(
+          ins,
+          prevIns,
+          prevVk,
+          prevNfx,
+          rsp,
+          framed,
+          nslots,
+          vk,
+          rslots,
+          null,
+          nfx,
+          codeLbls,
+          fpm
+        );
+      }
+    }
+    case 77n:
+    {
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      const imm = xavI3(ins);
+      if (((!(al_equal(imm, 0n))) && al_truthy(xavAmirAdrRegP(s, amask, aux, fpm, cd)))) {
+        return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
+      } else {
+        return xavUpdateVkind(
+          ins,
+          prevIns,
+          prevVk,
+          prevNfx,
+          rsp,
+          framed,
+          nslots,
+          vk,
+          rslots,
+          null,
+          nfx,
+          codeLbls,
+          fpm
+        );
+      }
     }
     case 12n:
     {
@@ -2884,8 +3113,17 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
     {
       const d = xavI1(ins);
       const s = xavI2(ins);
-      const isFxAnd = al_or(xavAmirFxHasP(aux, d), () => xavAmirFxHasP(aux, s));
-      if (al_truthy(isFxAnd)) {
+      const isBad = al_or(
+        xavAmirNfxPtrP(nfx, cd, d),
+        () => al_or(
+          xavAmirNfxPtrP(nfx, cd, s),
+          () => al_or(xavAmirAdrRegP(d, amask, aux, fpm, cd), () => xavAmirAdrRegP(s, amask, aux, fpm, cd))
+        )
+      );
+      const isFxAnd = ((!al_truthy(isBad)) ? al_or(xavAmirFxHasP(aux, d), () => xavAmirFxHasP(aux, s)) : null);
+      if (al_truthy(isBad)) {
+        return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
+      } else if (al_truthy(isFxAnd)) {
         return [xavVkSet(vk, d, 1n), rslots, xavNfxClr(nfx, d)];
       } else {
         return xavUpdateVkind(
@@ -2909,11 +3147,18 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
     {
       const d = xavI1(ins);
       const s = xavI2(ins);
-      const isFxProd = al_or(
-        xavAmirFxHasP(aux, d),
-        () => al_or(xavAmirFxHasP(aux, s), () => xavAmirDecProdP(aux, vk, nfx, d, s))
+      const isAdr = al_or(xavAmirAdrRegP(d, amask, aux, fpm, cd), () => xavAmirAdrRegP(s, amask, aux, fpm, cd));
+      const isFxProd = (
+        (!al_truthy(isAdr))
+          ? al_or(
+            xavAmirFxHasP(aux, d),
+            () => al_or(xavAmirFxHasP(aux, s), () => xavAmirDecProdP(aux, vk, nfx, d, s))
+          )
+          : null
       );
-      if (al_truthy(isFxProd)) {
+      if (al_truthy(isAdr)) {
+        return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
+      } else if (al_truthy(isFxProd)) {
         return [xavVkSet(vk, d, 1n), rslots, xavNfxClr(nfx, d)];
       } else {
         return xavUpdateVkind(
@@ -2971,6 +3216,8 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
         (xavI2(prevIns) === 8n) &&
         al_truthy(xavAmirHdrHasP(prevAux, base)))) {
         return [xavVkSet(vk, dst, 1n), rslots, xavNfxClr(nfx, dst)];
+      } else if (((base === 12n) && ((amask & 4096n) === 0n))) {
+        return xavAmirVkLeaBorrowedR12(dst, disp, prevIns, vk, rslots, nfx, codeLbls);
       } else {
         return xavUpdateVkind(
           ins,
@@ -3003,7 +3250,18 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
           vk,
           dst,
           xavFrameLoadKind(roff, -16n, rslots, xavAmirIsGcSlotP(framed, hasPushi, nslots, roff))
-        ), rslots, xavNfxPut(nfx, dst, (al_bool(((roff & 7n) === 0n)) && al_eq(xavRsGet(rslots, roff), sym("nfx"))))];
+        ), rslots, xavNfxPut(
+          nfx,
+          dst,
+          (
+            ((roff & 7n) === 0n)
+              ? (() => {
+                const rt = xavRsGet(rslots, roff);
+                return (al_eq(rt, sym("nfx")) || al_eq(rt, sym("nfx-nil")));
+              })()
+              : null
+          )
+        )];
       } else if (numberp(be)) {
         return [xavVkSet(vk, dst, 2n), rslots, xavNfxClr(nfx, dst)];
       } else {
@@ -3012,65 +3270,66 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
     }
     case 3n:
     {
-      const base = xavI1(ins);
-      const off = xavI2(ins);
-      const src = xavI3(ins);
-      const be = xavFpBaseEa(base, rsp, framed, fpm);
-      if ((al_truthy(framed) && numberp(be))) {
-        const roff = al_wrap((al_wrap((be + off)) + 8n));
-        if ((((roff & 7n) === 0n) && (roff <= -16n))) {
-          const sk = xavVkGet(vk, src);
-          if ((!((dead & xavBitm(src)) === 0n))) {
-            return [vk, xavRsPut(rslots, roff, sym("clob")), nfx];
-          } else if (((sk === 1n) && al_truthy(xavAmirFxHasP(aux, src)))) {
-            return [vk, xavRsPut(rslots, roff, sym("fx")), nfx];
-          } else if (((sk === 2n) || (sk === 0n))) {
-            return [vk, xavRsPut(rslots, roff, true), nfx];
-          } else if (al_truthy(xavNfxP(nfx, src))) {
-            return [vk, xavRsPut(rslots, roff, sym("nfx")), nfx];
-          } else {
-            return [vk, xavRsDel(rslots, roff), nfx];
-          }
-        } else {
-          return [vk, xavAmirTaintStoreRange(roff, al_wrap((roff + 8n)), rslots), nfx];
-        }
-      } else {
+      const b = xavI1(ins);
+      if (((al_len(fpm) === 0n) && (!(b === 4n)) && (!(b === 5n)))) {
         return [vk, rslots, nfx];
+      } else {
+        return xavAmirVkMovMr(ins, rsp, framed, amask, aux, vk, rslots, nfx, fpm, cd);
       }
     }
     default:
     {
-      return xavAmirUpdateVkindB(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed, hasPushi, nslots, amask, aux, vk, rslots, nfx, codeLbls, fpm);
+      return xavAmirUpdateVkindB(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed, hasPushi, nslots, amask, aux, vk, rslots, nfx, codeLbls, fpm, cd);
     }
   }
 }
 
 /** Continues xav-amir-update-vkind for partial, lock RMW and float/SIMD stores over AIR slots; others defer to xav-update-vkind. */
 // local
-function xavAmirUpdateVkindB(ins: readonly unknown[], prevIns: unknown, prevVk: bigint, prevAux: bigint, prevNfx: bigint, rsp: bigint, framed: boolean, hasPushi: boolean, nslots: bigint, amask: bigint, aux: bigint, vk: bigint, rslots: XaiRslotsMap, nfx: bigint, codeLbls: XaiStrSet, fpm: XaiFpMap): unknown {
+function xavAmirUpdateVkindB(ins: readonly unknown[], prevIns: unknown, prevVk: bigint, prevAux: bigint, prevNfx: bigint, rsp: bigint, framed: boolean, hasPushi: boolean, nslots: bigint, amask: bigint, aux: bigint, vk: bigint, rslots: XaiRslotsMap, nfx: bigint, codeLbls: XaiStrSet, fpm: XaiFpMap, cd: bigint): unknown {
   const op = head(ins);
   switch (op) {
     case 39n:
+    case 144n:
     case 136n:
     {
-      const base = nth(1n, ins);
-      const off = nth(2n, ins);
-      const width = ((op === 136n) ? 4n : 1n);
-      const be = xavFpBaseEa(base, rsp, framed, fpm);
-      if ((al_truthy(framed) && numberp(be))) {
-        const roff = al_wrap((al_wrap((be + off)) + 8n));
-        return [vk, xavAmirTaintStoreRange(roff, al_wrap((roff + width)), rslots), nfx];
-      } else {
-        return [vk, rslots, nfx];
-      }
+      return xavAmirVkPartialMr(
+        ins,
+        (() => {
+          switch (op) {
+            case 136n:
+            {
+              return 4n;
+            }
+            case 144n:
+            {
+              return 2n;
+            }
+            default:
+            {
+              return 1n;
+            }
+          }
+        })(),
+        rsp,
+        framed,
+        amask,
+        aux,
+        vk,
+        rslots,
+        nfx,
+        fpm,
+        cd
+      );
     }
     case 72n:
     case 73n:
     case 74n:
     {
-      const base = nth(1n, ins);
-      const off = nth(2n, ins);
-      const d = ((op === 74n) ? 0n : nth(3n, ins));
+      const base = xavI1(ins);
+      const off = xavI2(ins);
+      const src = xavI3(ins);
+      const d = ((op === 74n) ? 0n : src);
       const be = xavFpBaseEa(base, rsp, framed, fpm);
       const fp = (al_truthy(framed) ? numberp(be) : null);
       const roff = (al_truthy(fp) ? al_wrap((al_wrap((be + off)) + 8n)) : 0n);
@@ -3078,11 +3337,18 @@ function xavAmirUpdateVkindB(ins: readonly unknown[], prevIns: unknown, prevVk: 
       const dk = ((op === 74n) ? xavVkJoin1(lk, xavVkGet(vk, 0n)) : lk);
       const ln = (
         al_truthy(fp)
-          ? (al_bool(((roff & 7n) === 0n)) && al_eq(xavRsGet(rslots, roff), sym("nfx")))
+          ? (
+            ((roff & 7n) === 0n)
+              ? (() => {
+                const rt = xavRsGet(rslots, roff);
+                return (al_eq(rt, sym("nfx")) || al_eq(rt, sym("nfx-nil")));
+              })()
+              : null
+          )
           : null
       );
       const dnfx = ((op === 74n) ? (al_truthy(ln) ? ln : xavNfxP(nfx, 0n)) : ln);
-      const nrslots = (al_truthy(fp) ? xavAmirTaintStoreRange(roff, al_wrap((roff + 8n)), rslots) : rslots);
+      const nrslots = (al_truthy(fp) ? xavAmirRmwRslots(op, roff, src, amask, aux, nfx, rslots, fpm, cd) : rslots);
       return [xavVkSet(vk, d, dk), nrslots, xavNfxPut(nfx, d, dnfx)];
     }
     case 96n:
@@ -3093,8 +3359,8 @@ function xavAmirUpdateVkindB(ins: readonly unknown[], prevIns: unknown, prevVk: 
     case 128n:
     case 151n:
     {
-      const base = nth(1n, ins);
-      const off = nth(2n, ins);
+      const base = xavI1(ins);
+      const off = xavI2(ins);
       const width = (() => {
         switch (op) {
           case 115n:
@@ -3119,7 +3385,12 @@ function xavAmirUpdateVkindB(ins: readonly unknown[], prevIns: unknown, prevVk: 
       const be = xavFpBaseEa(base, rsp, framed, fpm);
       if ((al_truthy(framed) && numberp(be))) {
         const roff = al_wrap((al_wrap((be + off)) + 8n));
-        return [vk, xavAmirTaintStoreRange(roff, al_wrap((roff + width)), rslots), nfx];
+        const r1 = xavAmirTaintStoreRange(roff, al_wrap((roff + width)), rslots);
+        return [vk, (
+          (!al_truthy(xavCdK57P(cd)))
+            ? r1
+            : xavAmirAdrStoreRange(xavAlignDown8(roff), al_wrap((roff + width)), r1)
+        ), nfx];
       } else {
         return [vk, rslots, nfx];
       }
@@ -3814,12 +4085,15 @@ export function xavFpmCallClobber(fpm: XaiFpMap, mask: bigint, r: bigint): XaiFp
 
 /**
  * True when GPR `r` of state `st` may be handed to a catch handler as a catch-return value: no frame or TC provenance,
- * no local code label or exact label address (fpm keys 36, 37: the handler receives it in an unmarked rax, see
- * xav-amir-handler-st), no call-clobbered dead value (state slot 13) and a value the handler may root (tagged or any),
+ * no local code label or exact label address (fpm keys 36, 37), no defense-in-depth R2-03 extra address mark (`cd.adr`,
+ * where all current `cd.adr` producers also leave vk raw: the handler receives it in an unmarked rax, see
+ * xav-amir-handler-st), no call-clobbered dead value (`cd.dead`), and a value the handler may root (tagged or any),
  * never a raw or uninitialized word (a forged word stays forged in the handler, xav-amir-handler-dlv-cfi).
  */
 export function xavAmirDeliverOkP(st: XaiAmirSt, r: bigint): boolean {
   const fpm = al_at(st, 10n);
+  const cd = al_at(st, 13n);
+  const b = xavBitm(r);
   const k = xavVkGet(al_at(st, 5n), r);
   return (
     (
@@ -3828,12 +4102,12 @@ export function xavAmirDeliverOkP(st: XaiAmirSt, r: bigint): boolean {
         al_bool((!fpm.has(r))) &&
         (
           al_bool((!(fpm.has(al_wrap((r + 16n)))))) &&
-          al_bool((((al_map_get_or(fpm, 36n, 0n) | al_map_get_or(fpm, 37n, 0n)) & xavBitm(r)) === 0n))
+          al_bool((((al_map_get_or(fpm, 36n, 0n) | al_map_get_or(fpm, 37n, 0n)) & b) === 0n))
         )
       )
     ) &&
     (
-      al_bool(((xavCdDead(al_at(st, 13n)) & xavBitm(r)) === 0n)) &&
+      al_bool((((xavCdDead(cd) | xavCdAdr(cd)) & b) === 0n)) &&
       (al_bool((k === 1n)) || al_bool((k === 3n)))
     )
   );
@@ -3938,7 +4212,7 @@ function xavAmirLlblRawSt(st: XaiAmirSt): XaiAmirSt {
     } else {
       const keep = ((m ^ 65535n) & 65535n);
       const aux = al_at(st, 8n);
-      return xavAmirMkSt(al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), al_at(st, 3n), al_at(st, 4n), xavVkClobberMaskLoop(al_at(st, 5n), m, 0n), al_at(st, 6n), al_at(st, 7n), xavAmirPackAux((aux & keep), ((aux >> 16n) & keep), ((aux >> 32n) & keep)), (al_at(st, 9n) & keep), fpm, al_at(st, 11n), al_at(st, 12n), al_at(st, 13n));
+      return xavAmirMkSt(al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), al_at(st, 3n), al_at(st, 4n), xavVkClobberMaskLoop(al_at(st, 5n), m, 0n), al_at(st, 6n), al_at(st, 7n), xavAmirPackAux((aux & keep), ((aux >> 16n) & keep), ((aux >> 32n) & keep)), (al_at(st, 9n) & keep), fpm, al_at(st, 11n), al_at(st, 12n), xavCdClrPtr60(al_at(st, 13n), m));
     }
   }
 }
@@ -4364,7 +4638,7 @@ function xavAmirElblEscapeErr(ins: readonly unknown[], be: unknown, tcbp: unknow
  * from throw state `s` (xav-amir-throw-edge): the frame as `s` holds it (slots, GC count, saved roots), rsp and rbp
  * restored from the record (rsp-h), the record popped (catch stack `rest`); rax the delivered value (tagged and
  * unmarked: both unwind paths copy rdi into rax, and every delivery site refuses an rdi with provenance or an fpm key
- * 36/37 mark, xav-amir-deliver-err), r9 and r10 the popped record and its prev link (TC pointers of unknown
+ * 36/37/56 mark, xav-amir-deliver-err), r9 and r10 the popped record and its prev link (TC pointers of unknown
  * offset), r11 the handler address (both unwind paths enter through `jmp r11`, so r11 is a local code label, fpm key
  * 36, and the handler can never call or jump back into itself in an unchecked state), rbx/r14/r15 what the thrower
  * left (raw, dirty, frame and TC pointers of unknown offset), the other caller-saved GPRs raw with the provenance `s`
@@ -4380,7 +4654,8 @@ export function xavAmirHandlerSt(s: XaiAmirSt, rspH: bigint, rest: readonly unkn
   const f2 = xavFpmTcTaintMask(xavFpmTaintMask(f1, 49160n, 0n), 49160n, 0n);
   const f3 = (pairp(rest) ? mapPut(f2, 35n, rest) : (f2.has(35n) ? mapDel(f2, 35n) : f2));
   const scd = al_at(s, 13n);
-  const hcd = xavCdPack((326n | (xavCdDead(scd) & ((3585n ^ 65535n) & 65535n))), 0n, scd);
+  const hcd0 = xavCdPack((326n | (xavCdDead(scd) & ((3585n ^ 65535n) & 65535n))), 0n, scd);
+  const hcd = xavCdClrPtr60(xavCdClrAdr(hcd0, 1n), 61439n);
   return xavAmirStCfi(
     xavAmirMkSt(rspH, al_at(s, 1n), xavFlagSet(xavFlagSet(xavFlagClr(al_at(s, 2n), 14848n), 16384n), 448n), 4096n, 0n, xavVkSet(xavVkClobberMaskLoop(al_at(s, 5n), 53198n, 0n), 0n, 1n), al_at(s, 6n), al_at(s, 7n), xavAmirPackAux(0n, 0n, 0n), (al_at(s, 9n) & 4096n), f3, new Map(), 0n, hcd),
     4294901758n,
